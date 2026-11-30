@@ -72,9 +72,21 @@ func TestDecodeMsgDelegateRejectsDuplicateAndMissingFields(t *testing.T) {
 		want  string
 	}{
 		{
-			name:  "duplicate delegator",
-			input: append(append([]byte(nil), valid...), encodeString(1, "akash1other")...),
-			want:  "delegator_address appears twice",
+			// The duplicate delegator is placed adjacent to the first one (field 1 twice,
+			// before fields 2 and 3) so it is in canonical field order and the refusal is
+			// the per-field "appears twice" guard, not the walker's out-of-order check (which
+			// would fire first if the second field-1 came after field-3). Repeated fields are
+			// legal and may be adjacent; a *scalar* field appearing twice is refused by its
+			// own guard.
+			name: "duplicate delegator",
+			input: func() []byte {
+				b := encodeString(1, "akash1source")
+				b = append(b, encodeString(1, "akash1other")...)
+				b = append(b, encodeString(2, "akashvaloper1validator")...)
+				b = append(b, encodeLengthDelimited(3, coin)...)
+				return b
+			}(),
+			want: "delegator_address appears twice",
 		},
 		{
 			name:  "missing validator",
