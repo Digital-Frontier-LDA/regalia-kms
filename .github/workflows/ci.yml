@@ -49,6 +49,18 @@ jobs:
           go build ./...
           go build -tags piv ./...
 
+      - name: Check sidecar build version stamps
+        shell: bash
+        run: |
+          sidecar="$RUNNER_TEMP/regalia-sops-kms"
+          default_version="git-$(git rev-parse --verify HEAD)"
+          env -u REGALIA_VERSION tools/build-regalia-sops-kms.sh "$sidecar"
+          v="$("$sidecar" --version)"
+          test "$v" = "$default_version"
+          REGALIA_VERSION=v0.1.0-rc.1+ci tools/build-regalia-sops-kms.sh "$sidecar"
+          v="$("$sidecar" --version)"
+          test "$v" = "v0.1.0-rc.1+ci"
+
       # umask 002, not the runner's 022: t.TempDir() and checked-out files take their mode from
       # the umask, and every loader here refuses group-writable input. Fixtures that only pass
       # because the umask happened to trim the group bit would otherwise stay green until a
@@ -989,8 +1001,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 mmdebstrap debian-archive-keyring \
             swtpm swtpm-tools tpm2-tools cryptsetup-bin wireguard-tools nftables iproute2 cpio e2fsprogs ovmf dosfstools openssl
-      - name: Build the KMS host image (build-rootfs.sh) at the boot's snapshot
-        run: sudo bash deploy/baremetal/image/build-rootfs.sh --snapshot 20261023T210712Z --go "$(command -v go)" --out "$RUNNER_TEMP/image"
+      - name: Build the KMS image and check the explicit daemon version
+        shell: bash
+        run: |
+          version=v0.1.0-rc.1+ci
+          # The builder checks the installed daemon's version before writing the record.
+          sudo bash deploy/baremetal/image/build-rootfs.sh --snapshot 20261023T210712Z \
+            --go "$(command -v go)" --out "$RUNNER_TEMP/image" --version "$version"
+          jq -e --arg version "$version" '.version == $version' "$RUNNER_TEMP/image/rootfs-build.json"
       - name: The verity /usr boots (install-host.sh's disk, usrhash=, dm-verity, /var in the initrd, A/B, the factory /etc)
         run: sudo REGALIA_DIAG_DIR="$RUNNER_TEMP/unlock-diag" REGALIA_EXPECT_KVM=1 REGALIA_GO="$(command -v go)" REGALIA_BOOT_CASES=verity REGALIA_BOOT_IMAGE="$RUNNER_TEMP/image" REGALIA_BOOT_MIRROR=https://snapshot.debian.org/archive/debian/20261023T210712Z/ REGALIA_BOOT_SECURITY_MIRROR=https://snapshot.debian.org/archive/debian-security/20261023T210712Z/ bash e2e/unlock-boot-qemu.sh
       - name: Keep the software TPM's logs and the consoles
