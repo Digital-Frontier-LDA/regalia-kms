@@ -1229,11 +1229,7 @@ jobs:
         id: boot-guards
         run: |
           python3 -BEs -m unittest -v \
-            tests.test_baremetal_uki.Build.test_another_package_cannot_supply_the_right_payload \
-            tests.test_baremetal_uki.Build.test_embedded_microcode_refuses_before_output_or_ukify \
-            tests.test_baremetal_uki.Build.test_an_initrd_for_another_kernel_package_is_refused \
-            tests.test_baremetal_uki.Build.test_release_refuses_without_microcode \
-            tests.test_baremetal_uki.Build.test_release_refuses_microcode_with_the_wrong_hash \
+            tests.test_baremetal_uki.Build \
             tests.test_baremetal_uki.Records.test_legacy_rejects_pin_claims_and_v2_requires_matching_claims_for_every_role \
             tests.test_baremetal_uki.BootPinFile.test_malformed_https_authority_is_rejected_when_loading_the_pin \
             tests.test_baremetal_rootfs_packages.TheHostsPackages \
