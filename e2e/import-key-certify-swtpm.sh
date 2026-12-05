@@ -25,7 +25,7 @@ pass=0; fail=0
 P(){ printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 F(){ printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 hdr(){ printf '\n\033[1m### %s\033[0m\n' "$1"; }
-for t in swtpm tpm2_createek tpm2_createak tpm2_makecredential tpm2_certify tpm2_loadexternal tpm2_createprimary openssl python3; do
+for t in swtpm tpm2_createek tpm2_create tpm2_load tpm2_makecredential tpm2_certify tpm2_loadexternal tpm2_createprimary openssl python3; do
   command -v "$t" >/dev/null || { echo "import-key-certify-swtpm: $t is required (swtpm, tpm2-tools, openssl, python3)"; exit 2; }
 done
 sudo -n true 2>/dev/null || { echo "import-key-certify-swtpm: needs sudo (seal-hsm-pin.sh runs as root)"; exit 2; }

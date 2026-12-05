@@ -12,7 +12,7 @@ WHAT IT MAKES, each on the host and never imported (ADR-0002 D5's rule, applied 
   * the EK and a restricted signing AK, persistent in the TPM (attest.node_init, 0x81010001/0x81010002);
   * the SIGNING KEY (#199, schema v4's signing_key: signkey.py), persistent at 0x81010003, usable only under
     PolicyAuthorize of the system-phase PCR key given with --system-pub, and certified by the AK;
-  * the WG-SERVICE key, /etc/regalia/wg-service.key, root 0600;
+  * the WG-SERVICE key, /etc/regalia/wg-service.key, root 0600 (kept on /var: hostpaths, #61);
   * the WG-BOOT key, kept root 0600 in the enrolment directory until `commit` seals it to this TPM.
 It READS, and records in the bundle, the serial of every hardware token the node serves from (#363), in each form a
 backend pins it: its SmartCard-HSM's PKCS#11 serial, and its YubiKey's decimal serial (PIV) and OpenPGP-applet PKCS#11
@@ -71,12 +71,12 @@ import sys
 import tempfile
 import time
 
-from deploy.baremetal import attest, espcreds, measurements, membership, ownerauth, signkey
+from deploy.baremetal import attest, espcreds, hostpaths, measurements, membership, ownerauth, signkey
 
 SCHEMA_JOURNAL = "regalia.enrol-journal/v1"
 SCHEMA_BUNDLE = "regalia.enrol-bundle/v1"
 ENROL_DIR = "/var/lib/regalia-enrol"
-WG_SERVICE_KEY = "/etc/regalia/wg-service.key"
+WG_SERVICE_KEY = "/etc/regalia/wg-service.key"      # its /etc name; written at its /var name (stored, #61)
 EK_CERT_INDICES = ("0x01c00002", "0x01c0000a")       # TCG EK credential profile: RSA 2048, ECC P-256
 NODE_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 WG_KEY = re.compile(r"[A-Za-z0-9+/]{43}=")
@@ -89,6 +89,20 @@ class Refused(Exception):
 def require(cond, message):
     if not cond:
         raise Refused(message)
+
+
+def stored(path):
+    """Where enrolment writes, and reads back, one of this host's /etc files: its /var name (hostpaths.persistent).
+    / is a tmpfs on a verity-/usr host and /etc is made from the image at every boot, so a file written under /etc
+    would be gone at the next (#61); its /etc name is a link to the /var one (units/00-regalia-etc.tmpfiles.conf), which
+    readers keep. An /etc path that is not one of hostpaths.PER_HOST is refused. A path outside /etc (a test's
+    directory) is itself."""
+    if path == "/etc" or path.startswith("/etc/"):
+        try:
+            return hostpaths.persistent(path)
+        except hostpaths.NotPerHost as e:
+            raise Refused(str(e))
+    return path
 
 
 def _write_private(path, data, exclusive=True):
@@ -234,11 +248,11 @@ def identity(journal, directory, run, owner_auth=None):
         if ek_h not in persistent_handles(run):
             _run(["tpm2_createek", "-c", attest.EK_HANDLE, "-G", "rsa", "-u", os.path.join(d, "ek.pub")], run, text=True)
         ctx, ak_pub = os.path.join(d, "ak.ctx"), os.path.join(d, "ak.pub")
-        _run(["tpm2_createak", "-C", attest.EK_HANDLE, "-c", ctx, "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", ak_pub],
-             run, text=True)
+        attest.create_ak(ctx, ak_pub, run=run)
         with open(ak_pub, "rb") as f:
             ak_blob = f.read()
-        ak_name = attest.name_of(attest.public_area(ak_blob, "the AK")).hex()
+        name, _ = attest.ak_identity(ak_blob, require_noda=True)
+        ak_name = name.hex()
         journal.doc["steps"]["identity"]["ak_name"] = ak_name       # recorded BEFORE it is made persistent
         _atomic_json(journal.path, journal.doc)
         with ownerauth.owner_call(owner_auth) as (owner, kw):
@@ -379,7 +393,8 @@ def ssh_host_pub(path=SSH_HOST_KEY):
         with open(path) as f:
             line = f.read(4096).strip()
     except FileNotFoundError:
-        raise Refused("%s is missing: this host has no Ed25519 SSH host key (ssh-keygen -A makes one)" % path)
+        raise Refused("%s is missing: this host has no Ed25519 SSH host key (on a verity-/usr host it is kept on /var, #61: "
+                      "ssh-keygen -t ed25519 -N '' -f %s)" % (path, stored(SSH_HOST_KEY[:-len(".pub")])))
     fields = line.split()
     require(len(fields) >= 2 and fields[0] == "ssh-ed25519", "%s is not an ssh-ed25519 public key" % path)
     try:
@@ -775,7 +790,7 @@ def init(node_id, system_pub, directory=ENROL_DIR, wg_service_key=WG_SERVICE_KEY
     signing = signing_key(journal, directory, system_pub, ids, run)     # after the EK checks: nothing more is made on a refusal
     hsm_serials = tokens(journal, module, run)
     ssh_key = ssh_host(journal, ssh_host_key)
-    service = wg_key(journal, "wg_service", wg_service_key, run)
+    service = wg_key(journal, "wg_service", stored(wg_service_key), run)
     boot = wg_key(journal, "wg_boot", os.path.join(directory, "wg-boot.key"), run)
     bundle = {"schema": SCHEMA_BUNDLE, "node_id": node_id,
               "ek_public": ids["ek_public"], "ek_name": ids["ek_name"],
@@ -804,9 +819,46 @@ def fingerprint(root_key):
     return hashlib.sha256(bytes.fromhex(root_key)).hexdigest()
 
 
-def _check_replacement_step(envelopes, root_key, node_id, replace):
-    """The step of the chain that first names `node_id`: a replacement only with `replace`, and `replace` only for one."""
+def sole_node_replacement(envelopes, root_key, node_id):
+    """regalia-kms-dx7.19: the node `node_id` replaces when the chain's LAST manifest is the first to name it and is a
+    single-node chain's replacement after the owner's revocation (replacement.check_sole_node_replacement): the
+    manifest before it revoked the only live node of the one before that as REVOKED_STOLEN, and this one, root-signed,
+    enrols `node_id` in its place. None for any other chain: a gap epoch between, or a later tip, which may already
+    carry heartbeats, stays on the usual rules. A chain that looks like one and breaks the rules is refused."""
     from deploy.baremetal import replacement
+    manifests, current = [], None
+    for envelope in envelopes:
+        current = membership.accept(current, envelope, root_key)
+        manifests.append(current)
+        if node_id in membership.validate(current):
+            break
+    if len(manifests) != len(envelopes) or len(manifests) < 3 or node_id not in membership.validate(manifests[-1]):
+        return None
+    before, revoked, candidate = manifests[-3:]
+    if any(m.get("topology", {}).get("profile") != membership.SINGLE_NODE for m in (before, revoked, candidate)):
+        return None
+    live = [n for n, entry in membership.validate(before).items() if entry["state"] not in replacement.TERMINAL]
+    if len(live) != 1 or membership.validate(revoked).get(live[0], {}).get("state") != "REVOKED_STOLEN":
+        return None
+    try:
+        replacement.check_sole_node_replacement(before, revoked, candidate, live[0], node_id)
+    except membership.Refused as refusal:
+        raise Refused("the replacement of %s by %s after the owner's revocation is refused: %s" % (live[0], node_id, refusal))
+    return live[0]
+
+
+def _check_replacement_step(envelopes, root_key, node_id, replace):
+    """The step of the chain that first names `node_id`: a replacement only with `replace`, and `replace` only for one.
+    Returns the ID of the node it replaces after the owner's revocation (sole_node_replacement), else None."""
+    from deploy.baremetal import replacement
+    sole = sole_node_replacement(envelopes, root_key, node_id)
+    if sole is not None:
+        epoch = envelopes[-1]["manifest"]["epoch"]
+        require(replace is not None, "the manifest that first names %s (epoch %d) is the replacement of %s after the owner's "
+                "revocation: enrolled only with `commit --replace %s`" % (node_id, epoch, sole, sole))
+        require(replace == sole, "the manifest that first names %s (epoch %d) does not replace %s (it replaces %s after its "
+                "revocation): not the replacement typed" % (node_id, epoch, replace, sole))
+        return sole
     previous = None
     for envelope in envelopes:
         current = membership.accept(previous, envelope, root_key)
@@ -822,7 +874,7 @@ def _check_replacement_step(envelopes, root_key, node_id, replace):
     if replace is None:
         require(not retired, "the manifest that first names %s (epoch %d) retires %s: it is a replacement, enrolled only with "
                 "`commit --replace %s`" % (node_id, current["epoch"], ", ".join(retired), retired[0] if retired else ""))
-        return
+        return None
     require(previous is not None, "%s is named from epoch 1: it replaces nobody" % node_id)
     require(replace in retired, "the manifest that first names %s (epoch %d) does not replace %s%s: not the replacement typed"
             % (node_id, current["epoch"], replace, " (it retires %s)" % ", ".join(retired) if retired else ""))
@@ -832,6 +884,7 @@ def _check_replacement_step(envelopes, root_key, node_id, replace):
         replacement._check_replacement(previous, current, replace, node_id, policy_version_may_change=True)
     except membership.Refused as refusal:
         raise Refused("the replacement of %s by %s is refused: %s" % (replace, node_id, refusal))
+    return None
 
 
 def check_manifest(directory, chain, root_key, typed, document, replace=None):
@@ -849,7 +902,8 @@ def check_manifest(directory, chain, root_key, typed, document, replace=None):
     identity of any node ever listed reused, nothing else changed). A replacement is never enrolled by accident as
     a plain addition, nor an addition as a replacement of a node the operator did not name. The measurement
     document of that step is the root's ceremony to compare (measurements.check_replacement); enrolment asserts the
-    identities."""
+    identities. Under the single-node profile the owner revokes the only node and the root's NEXT manifest enrols its
+    replacement (regalia-kms-dx7.19, sole_node_replacement): that too only with `replace` = the revoked node's ID."""
     require(isinstance(root_key, str) and re.fullmatch(r"[0-9a-f]{64}", root_key), "the root key is 64 lower-case hex")
     typed = re.sub(r"[\s:]", "", (typed or "").lower())
     require(re.fullmatch(r"[0-9a-f]{64}", typed), "the fingerprint typed is not 64 hex digits")
@@ -864,11 +918,19 @@ def check_manifest(directory, chain, root_key, typed, document, replace=None):
         raise Refused("the manifest chain is refused: %s" % refusal)
     nodes = membership.validate(manifest)
     node_id = bundle["node_id"]
-    _check_replacement_step(envelopes, root_key, node_id, replace)
+    sole = _check_replacement_step(envelopes, root_key, node_id, replace)
     require(node_id in nodes, "the manifest does not name this host (%s)" % node_id)
     node = nodes[node_id]
     require(membership.CAPABILITIES[node["state"]] & {"request", "serve"},
             "the manifest names %s %s: a node in that state is not enrolled" % (node_id, node["state"]))
+    # a single-node node enrols at its genesis, or as the replacement the root enrols right after the owner revoked the
+    # only node (regalia-kms-dx7.19): it is then the only signer of its epoch's heartbeat, and its counter starts at 0
+    # (define_first_counter). Any other later one would have no source for its first heartbeat, and commit would stop
+    # after installing (CodeRabbit on #734): refused here, before anything is written.
+    require(manifest.get("topology", {}).get("profile") != membership.SINGLE_NODE or manifest["epoch"] == 1 or sole is not None,
+            "a single-node manifest enrols its node at epoch 1, or as the replacement that follows the owner's revocation of "
+            "its only node, not at epoch %d: its first heartbeat would have no source (regalia-kms-dx7.19). Nothing was written"
+            % manifest["epoch"])
     wg = {k: base64.b64decode(bundle[k]).hex() for k in ("wg_service_pub", "wg_boot_pub")}
     mine_all = [("ek_name", bundle["ek_name"]), ("ak_name", bundle["ak_name"]),
                 ("wg_service_pub", wg["wg_service_pub"]), ("wg_boot_pub", wg["wg_boot_pub"])]
@@ -905,6 +967,54 @@ def signing_note(directory, manifest):
 
 
 NODE_JSON = "/etc/regalia/node.json"
+# regalia-kms-dx7.26: while it exists, neither etcd nor the daemon starts (units/*/10-restore-pending.conf); the same as
+# etcdconf.RESTORE_PENDING and restore.PENDING (held equal by a test)
+RESTORE_PENDING = "/etc/regalia/restore-pending"
+RESTORE_PENDING_SCHEMA = "regalia.restore-pending/v1"
+
+
+def hold_restore_pending(manifest, marker, node_json, bootstrap, out=sys.stdout):
+    """regalia-kms-dx7.26: under the single-node profile, a commit WITHOUT --bootstrap enrols a node whose disk holds no etcd
+    history (a replacement: its etcd would form a new, empty cluster, and the daemon serve on it at state epoch 0), so it
+    writes `marker` (its /var name), whole and its directory fsynced, BEFORE `node_json` is installed: no crash leaves
+    node.json without it. Etcd and the daemon then stay stopped at every boot until restore.py exchanges in a store holding a
+    raised state epoch, which removes it. Nothing is written at genesis (--bootstrap: no history exists to lose), under
+    multi-node, or once node.json is there (a resumed commit: its first run decided). A marker already there is never
+    removed here; under --bootstrap it is named. Returns whether it was written."""
+    if membership.profile(manifest) != membership.SINGLE_NODE:
+        return False
+    if bootstrap:
+        if os.path.lexists(marker):
+            print("NOTE: %s is kept: etcd and the daemon stay stopped at every boot while it is there. If this is the cluster's "
+                  "genesis (no etcd history ever existed), remove it by hand; if this disk replaced a lost one, keep it and "
+                  "restore etcd (restore.py run)" % marker, file=out)
+        return False
+    if os.path.lexists(node_json):
+        return False
+    directory = os.path.dirname(marker)
+    _ensure_trusted_dir(directory)
+    data = (json.dumps({"schema": RESTORE_PENDING_SCHEMA, "reason": "enrol commit: a single-node node enrolled without --bootstrap "
+                        "(a replacement disk, no etcd history); removed by restore.py once its restored store is exchanged in",
+                        "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, sort_keys=True) + "\n").encode()
+    tmp = marker + ".enrol-new"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+        os.fchmod(fd, 0o644)
+    finally:
+        os.close(fd)
+    os.replace(tmp, marker)
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    print("RESTORE-PENDING: %s written: etcd and the daemon stay stopped at every boot until an etcd restore (restore.py run) "
+          "raises the state epoch on this node" % marker, file=out)
+    return True
 
 
 def node_config(node_id, root_key, example, site):
@@ -935,9 +1045,11 @@ def _install(journal, step, path, data, prefix=""):
     the bytes go to a temporary file whose exact name is journalled first, and are published with link(2),
     which fails if the target exists (a rename would replace it silently). A file already there, or one that
     appears meanwhile, is accepted only if it is byte-for-byte what this step writes (a resumed run); anything
-    else is refused and left. Enrolment never overwrites a node's configuration (re-enrolment is #76)."""
-    require((path.startswith(CONFIG_DIR) or path == CHRONY_CONF) and os.path.normpath(path) == path and "\0" not in path,
-            "%s is not under %s: enrolment writes configuration only there (and %s)" % (path, CONFIG_DIR, CHRONY_CONF))
+    else is refused and left. Enrolment never overwrites a node's configuration (re-enrolment is #76). `path` is the
+    file's /var name (stored, #61): /etc is made from the image at every boot, and its /etc name links there."""
+    config_dir, chrony_conf = stored(CONFIG_DIR.rstrip("/")) + "/", stored(CHRONY_CONF)
+    require((path.startswith(config_dir) or path == chrony_conf) and os.path.normpath(path) == path and "\0" not in path,
+            "%s is not under %s: enrolment writes configuration only there (and %s)" % (path, config_dir, chrony_conf))
     target = prefix + path
     digest = hashlib.sha256(data).hexdigest()
     facts = {k: v for k, v in journal.get(step).items() if k not in ("state", "at")}
@@ -993,9 +1105,9 @@ def install_config(journal, node_id, root_key, example, site, prefix=""):
     for key in ("site", "measurements"):
         require(config[key].startswith(CONFIG_DIR), "node.json puts %s at %s, outside %s" % (key, config[key], CONFIG_DIR))
     pretty = lambda doc: (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()        # noqa: E731
-    _install(journal, "config", config["site"], pretty(site), prefix)
-    _install(journal, "config", CHRONY_CONF, authtime.conf(config["time_servers"]).encode(), prefix)
-    _install(journal, "config", NODE_JSON, pretty(config), prefix)
+    _install(journal, "config", stored(config["site"]), pretty(site), prefix)
+    _install(journal, "config", stored(CHRONY_CONF), authtime.conf(config["time_servers"]).encode(), prefix)
+    _install(journal, "config", stored(NODE_JSON), pretty(config), prefix)
     return config
 
 
@@ -1012,6 +1124,18 @@ def first_epoch(envelopes, root_key, node_id):
         if node_id in membership.validate(current):
             return current["epoch"]
     return None
+
+
+def is_genesis_member(envelopes, root_key, node_id):
+    """Whether `node_id` is exactly a GENESIS member: first named at epoch 1 of the verified chain. `--bootstrap`
+    is refused UNLESS this holds (a commit under --bootstrap whose verified chain proves otherwise is not the
+    network's first bring-up). first_epoch > 1 is a node that joined after heartbeats ran. None is a node no
+    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:922,
+    `require(node_id in nodes, ...)`); this None arm is kept as defence in depth and fails closed, because a
+    signing KMS never treats "unknown" as genesis."""
+    epoch = first_epoch(envelopes, root_key, node_id)
+    # None (not named by any manifest) is not == 1, so the guard refuses it: fail closed
+    return epoch == 1
 
 
 def anchor_and_store(config_path, chain, run=subprocess.run, owner_auth=None):
@@ -1239,7 +1363,8 @@ def probe_heartbeats(config_path, run=subprocess.run):
     return envelopes, failures
 
 
-def define_first_counter(config_path, manifest, probed, directory, owner_auth, bootstrap=False, run=subprocess.run, now=None):
+def define_first_counter(config_path, manifest, probed, directory, owner_auth, bootstrap=False, run=subprocess.run, now=None,
+                         sole_replacement=False):
     """#419, as ROOT, under v4: the heartbeat counter's one definition, from heartbeats the root parent VERIFIES ITSELF
     (heartbeat.verify under `manifest`, pure: no network, no owner authorization; regalia-kms-24). `probed` is what
     probe_heartbeats fetched, as regalia-sync: (envelopes, failures). Defined at max(highest verified sequence - 1, 0), so
@@ -1250,7 +1375,12 @@ def define_first_counter(config_path, manifest, probed, directory, owner_auth, b
     applies, Freshness._live). So a probe that withholds the newest and returns an older valid one can lower the start
     by at most one heartbeat lifetime, within the jump bound by construction; one that returns nothing live makes it
     refuse (regalia-kms-d9). Already defined: adopted only as defined here. Returns the value it was defined at, or None
-    when it was there already."""
+    when it was there already.
+    `sole_replacement`: the manifest is a single-node chain's replacement after the owner's revocation (check_manifest,
+    sole_node_replacement; regalia-kms-dx7.19). This node is its epoch's only heartbeat signer, so no source can hold a
+    heartbeat under it, and with nothing verified the counter starts at 0 without --bootstrap: a heartbeat binds its
+    epoch and manifest digest, nothing signed before this epoch verifies under it, and the node's own first heartbeat,
+    sequence 1, is the next one. Adoption on a resume and the half-defined refusal are as for every enrolment."""
     from deploy.baremetal import heartbeat, node as node_module
     with open(config_path, "rb") as f:
         cfg = node_module.validate(membership.load(f.read(node_module.MAX_BYTES + 1), node_module.MAX_BYTES))
@@ -1281,6 +1411,9 @@ def define_first_counter(config_path, manifest, probed, directory, owner_auth, b
         start = max(max(verified) - 1, 0)
         counter.define_at(start)
         return start
+    if sole_replacement:
+        counter.define_at(0)
+        return 0
     require(bootstrap, "no source gave a heartbeat that verifies under epoch %d (%s): the node cannot start its heartbeat counter "
             "yet; run commit again once one answers (or, at a network's bootstrap, before any heartbeat was ever issued, "
             "with --bootstrap)" % (manifest["epoch"], "; ".join(failures) or "none reachable"))
@@ -1437,7 +1570,28 @@ def _quote_with(node):
     return quote
 
 
-def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run, aks=None, out=sys.stdout, config_path=None):
+def owner_exchange(directory, out=sys.stdout, typed=None):
+    """enrolpeer.request_owner_path's `exchange` at the console (single-node, regalia-kms-dx7.5): the request is written to
+    owner-path-request.json in the enrolment directory (public values only), the enrolment key's fingerprint is shown, and
+    the path of the owner's answer (owner.py contribute --wrapped-out) is typed at the host's console. This process keeps
+    the one-time key until then."""
+    def exchange(request, fingerprint):
+        path = os.path.join(directory, "owner-path-request.json")
+        _atomic_json(path, request)
+        os.chmod(path, 0o644)
+        print("OWNER PATH: carry %s to the owner's machine and run there:\n"
+              "  owner.py contribute --request owner-path-request.json ... (it asks for the fingerprint below)\n"
+              "  the enrolment key's SHA-256: %s\n"
+              "Keep this command running; then bring back the file it writes (--wrapped-out)." % (path, fingerprint), file=out)
+        from deploy.baremetal import keyfd
+        answer = (typed or keyfd.tty_line)("Path of the owner's answer file: ")
+        require(answer, "no answer file was given: nothing was written to the disk")
+        with open(answer.strip(), "rb") as f:
+            return membership.load(f.read(membership.MAX_BYTES + 1), membership.MAX_BYTES)
+    return exchange
+
+
+def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run, aks=None, out=sys.stdout, config_path=None, owner=None):
     """Design steps 6 and 7 of #190, after `commit` (resumable, run again until it finishes):
       1. the AKs both ways, as regalia-sync (`aks`, default run_aks_as_sync);
       2. as root, this node's LUKS path from every peer that may authorize (enrolpeer.request_path), each
@@ -1447,6 +1601,8 @@ def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run
          removes it.
     A path the journal holds but the header no longer has (a reseal, a killed keyslot) is asked for again.
     `recovery()` returns the recovery key (typed at the console) as a bytearray, zeroed here once used.
+    Under the single-node profile (regalia-kms-dx7.5) the one peer is the owner: no AK step, and the path comes from
+    the owner's machine through `owner` (owner_exchange by default; enrolpeer.request_owner_path).
     Returns the peers still without a path."""
     from deploy.baremetal import enrolpeer, node as node_module, unlock
     node_id = _bundle(directory)["node_id"]
@@ -1471,9 +1627,11 @@ def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run
     config_path = config_path or NODE_JSON
     node = node_module.Node(node_module.load(config_path), run)
     manifest = node.manifest()
-    peers = peers_to_enrol(manifest, node.node_id)
+    single = membership.profile(manifest) == membership.SINGLE_NODE
+    # under single-node the owner is the one peer (docs/design/single-node.md 4.5): there is no other node to ask
+    peers = [unlock.OWNER] if single else peers_to_enrol(manifest, node.node_id)
     require(peers, "no other node may authorize under epoch %d: no path can be made" % manifest["epoch"])
-    ak_results = (aks or run_aks_as_sync)(config_path)
+    ak_results = {unlock.OWNER: "ok"} if single else (aks or run_aks_as_sync)(config_path)
     local = local_contribution(journal, directory)
     session = node_module.boot_session(node.runtime)      # (ID hex, key): the one this boot presents to everyone
     lost = set(without_path(peers))
@@ -1490,8 +1648,14 @@ def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run
             if key is None:
                 key = recovery()
             try:
-                result = enrolpeer.request_path(manifest, node.node_id, peer, _ask_for(node, manifest, peer), session, _quote_with(node),
-                                                local, sealed_local, device, key, run)
+                if single:
+                    with open(os.path.join(directory, "bundle.json"), "rb") as f:
+                        ak_public = bytes.fromhex(membership.load(f.read(membership.MAX_BYTES + 1))["ak_public"])
+                    result = enrolpeer.request_owner_path(manifest, node.node_id, owner or owner_exchange(directory, out), ak_public,
+                                                          local, sealed_local, device, key, run)
+                else:
+                    result = enrolpeer.request_path(manifest, node.node_id, peer, _ask_for(node, manifest, peer), session, _quote_with(node),
+                                                    local, sealed_local, device, key, run)
             except (Refused, membership.Refused, attest.Refused, OSError) as refusal:
                 missing.append("%s (%s)" % (peer, refusal))
                 continue
@@ -1536,6 +1700,12 @@ def _tool():
     return text if re.fullmatch(r"[A-Za-z0-9._+-]{1,128}", text) else "unknown"
 
 
+def record_peers(nodes, peers):
+    """The record's `peers`: the AK of each peer that gave a path. The owner (a single-node host's one peer, dx7.5) has no
+    AK and no manifest entry: only its path is recorded."""
+    return [{"peer": p, "ak_name": nodes[p]["ak_name"]} for p in peers if p != membership.OWNER]
+
+
 def write_record(journal, directory, node, manifest, peers, run=subprocess.run, now=time.time, tool=_tool):
     """Design step 8 of #190: the enrolment record, public values only, signed by this node's AK in a TPM quote over
     its system-phase PCRs (attest.quote_document: qualifying data = the record's digest under its own label), so it
@@ -1564,7 +1734,7 @@ def write_record(journal, directory, node, manifest, peers, run=subprocess.run, 
                                 "epoch": hw.value(), "record": list(hw.record())},
                      "heartbeat": {"index": counter.index, "base": counter.base_index}},
               "espcreds": {k: v for k, v in journal.get("espcreds").items() if k not in ("state", "at")},
-              "peers": [{"peer": p, "ak_name": nodes[p]["ak_name"]} for p in peers], "paths": paths,
+              "peers": record_peers(nodes, peers), "paths": paths,
               "tool": tool(), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now()))}
     payload = membership.canonical(record)
     from deploy.baremetal import trails
@@ -2123,7 +2293,7 @@ def commit_owner_auth(manifest, given, root_key, node_id, run=subprocess.run, di
     if given is not None:
         ownerauth.require_held(given[1], directory)
     owner_auth = None if given is None else ownerauth.confirm(given[0], given[1], root_key, node_id)
-    if manifest["schema"] == membership.SCHEMA_V4:
+    if manifest["schema"] in membership.QUORUM_SCHEMAS:
         ownerauth.require_production(run=run)
         require(owner_auth is not None, "under %s the TPM's owner authorization is set and enrolment takes it from this "
                 "node's envelope: gpg --decrypt ownerauth-%s.yk.gpg | enrol commit ... --ownerauth ownerauth.record.json"
@@ -2150,6 +2320,24 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     identity(journal, directory, run)                               # a done identity is re-checked by Name at both handles
     recheck_signing_key(journal, directory, run)                    # and the signing key at its own (#199; CodeRabbit on #358)
     manifest = check_manifest(directory, chain, root_key, typed, document, replace)
+    # regalia-kms-dx7.19: a single-node replacement after the owner's revocation starts its own heartbeat counter
+    sole = replace is not None and sole_node_replacement(chain if isinstance(chain, list) else [chain], root_key,
+                                                         journal.doc["node_id"]) == replace
+    # --bootstrap is the network's GENESIS (epoch 1, no replacement): the owner's own first bring-up, where no etcd
+    # history exists to lose (regalia-kms-dx7.26). It is refused when the verified chain proves this host is not exactly
+    # a genesis member: a later epoch (heartbeats were issued), a replacement (--replace typed, or the sole node's
+    # revocation), or this node not first named at epoch 1 -- is_genesis_member is the last of these, and its None case
+    # (a node no manifest names) fails closed because a signing KMS never treats "unknown" as genesis. It is refused
+    # here, before anything is written. The refusal names the marker (restore.py mark-pending) and the re-enrolment's
+    # own path (enrol commit without --bootstrap). A re-enrolment on the SAME epoch-1 manifest cannot be told apart from
+    # genesis: the operator holds the marker by hand (ETCD.md).
+    if bootstrap and (manifest["epoch"] != 1 or replace or sole
+                      or not is_genesis_member(chain if isinstance(chain, list) else [chain], root_key,
+                                               journal.doc["node_id"])):
+        raise Refused("--bootstrap is the network's genesis (epoch 1, no replacement): the verified manifest proves this "
+                       "is not one, so it is refused before anything is written. A re-enrolment of a lost disk runs "
+                       "`enrol commit` without --bootstrap (the marker written as its first persistent write); "
+                       "`restore.py mark-pending` holds the marker while it is decided. Nothing was written")
     owner_auth = commit_owner_auth(manifest, ownerauth_given, root_key, journal.doc["node_id"], run, directory)
     note = signing_note(directory, manifest)
     if note:
@@ -2158,22 +2346,24 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     if boot is not None:                                            # checked before anything is written
         initrd_pub = approved_image(boot["image"], boot["record"], boot["initrd_pub"], boot["system_pub"],
                                     boot["secure_boot_cert"], document, journal.doc["node_id"], run)
+    # regalia-kms-dx7.26: a single-node replacement's first persistent write, before node.json
+    hold_restore_pending(manifest, prefix + stored(RESTORE_PENDING), prefix + stored(NODE_JSON), bootstrap, out)
     config = install_config(journal, journal.doc["node_id"], root_key, example, site, prefix)
     _hand_over(prefix + config["state_dir"], as_sync is None)
     # the measurements document the manifest commits to, into the node's store by digest (#332), regalia-sync's,
     # before the anchor: the store commits no epoch whose document it does not hold
     store_documents(prefix + config["state_dir"], document, as_sync is None)
     journal.started("anchor")
-    production = manifest["schema"] == membership.SCHEMA_V4
+    production = manifest["schema"] in membership.QUORUM_SCHEMAS
     if production:                                  # #419: the owner's definitions here, as root; the sync step gets none
         # no regalia-sync process meanwhile: its service's locks are not these, so only that keeps its writers out
         # while root defines (regalia-kms-d9); it was also the handoff's guard
         _no_sync_process(run)
-        defined = define_anchors(prefix + NODE_JSON, chain, directory, owner_auth, run)
+        defined = define_anchors(prefix + stored(NODE_JSON), chain, directory, owner_auth, run)
         if defined:
             print("DEFINED as root, under the node's policy: %s" % ", ".join(defined), file=out)
     owner = {} if owner_auth is None or production else {"owner_auth": owner_auth}   # a lab chain's owner-written writes
-    epoch, digest = (as_sync or run_as_sync)(prefix + NODE_JSON, chain if isinstance(chain, list) else [chain], **owner)
+    epoch, digest = (as_sync or run_as_sync)(prefix + stored(NODE_JSON), chain if isinstance(chain, list) else [chain], **owner)
     require(epoch == manifest["epoch"] and digest == membership.digest(manifest),
             "the anchor stands at epoch %d (%s), not at the manifest checked (%d)" % (epoch, digest[:16], manifest["epoch"]))
     journal.done("anchor", epoch=epoch, digest=digest)
@@ -2182,15 +2372,19 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
         # the network's bootstrap (--bootstrap)
         journal.started("heartbeat_first")
         if production:                              # #419: fetched as regalia-sync, verified and defined here
-            probed = (probe or run_probe_as_sync)(prefix + NODE_JSON)
-            start = define_first_counter(prefix + NODE_JSON, manifest, probed, directory, owner_auth, bootstrap, run)
+            probed = (probe or run_probe_as_sync)(prefix + stored(NODE_JSON))
+            start = define_first_counter(prefix + stored(NODE_JSON), manifest, probed, directory, owner_auth, bootstrap, run,
+                                         sole_replacement=sole)
             sequence, left = start, None
             print("FIRST HEARTBEAT: %s" % ("the counter was defined already" if start is None else
+                                          "sole-node replacement: the counter starts at 0; the node signs heartbeat 1 itself"
+                                          if sole and start == 0 else
                                           "the counter defined at %d, by this process from heartbeats it verified; the node's "
                                           "sync takes the next at its first pull" % start), file=out)
         else:
-            sequence, left = (first_beat or run_first_heartbeat_as_sync)(prefix + NODE_JSON, bootstrap=bootstrap, **owner)
-        journal.done("heartbeat_first", sequence=sequence, bootstrap=bool(bootstrap and sequence == 0 and left is None))
+            sequence, left = (first_beat or run_first_heartbeat_as_sync)(prefix + stored(NODE_JSON), bootstrap=bootstrap, **owner)
+        journal.done("heartbeat_first", sequence=sequence, bootstrap=bool(bootstrap and sequence == 0 and left is None and not sole),
+                     **({"replacement": True} if sole else {}))
         if not production:
             print("FIRST HEARTBEAT: %s" % ("nothing to do (a heartbeat held, or the counter defined)" if sequence is None else
                                           "network bootstrap: the counter starts at 0" if left is None else
@@ -2202,7 +2396,7 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
         print("SEALED to this TPM and the initrd key, on the ESP: %s" % ", ".join(
             "%s (sha256 %s, %d bytes)" % (f, v["sha256"][:16], v["size"]) for f, v in sorted(files.items())), file=out)
         from deploy.baremetal import node as node_module
-        anchor = node_module.Node(node_module.load(prefix + NODE_JSON), run).anchor()
+        anchor = node_module.Node(node_module.load(prefix + stored(NODE_JSON)), run).anchor()
         record = render_credentials(journal, boot["esp"], site, chain, root_key, anchor)
         print("RENDERED the boot credentials onto the ESP; PCR 12 the peers must expect: %s (from %s)" % (
             record["pcr12"], ", ".join(c["file"] for c in record["credentials"])), file=out)

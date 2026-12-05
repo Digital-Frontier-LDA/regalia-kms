@@ -45,6 +45,9 @@ type Router interface {
 
 type Policy interface {
 	Evaluate(context.Context, policy.Request) policy.Decision
+	// ReservesCosmosSequence is the single-node collector requirement's view of the policy:
+	// will an allowed request of this content reserve a Cosmos account sequence?
+	ReservesCosmosSequence(objectID, operation, contentType string) bool
 }
 
 type Auditor interface {
@@ -62,13 +65,15 @@ type Hardware interface {
 }
 
 type Coordinator struct {
-	authorizer       Authorizer
-	router           Router
-	policy           Policy
-	audit            Auditor
-	runner           Runner
-	hardware         Hardware
-	policyDigest     string
+	authorizer   Authorizer
+	router       Router
+	policy       Policy
+	audit        Auditor
+	runner       Runner
+	hardware     Hardware
+	policyDigest string
+	// policyHead reports the policy spend journal's head for the authorized record; nil records none.
+	policyHead       func() (uint64, string)
 	approvers        *approval.KeySet
 	authorizerDigest string
 	now              func() time.Time
@@ -77,6 +82,17 @@ type Coordinator struct {
 	// nodeID is this node as the membership manifest spells it (SetNodeID): the only signer an
 	// approval is verified for here (#432 G3).
 	nodeID string
+	// The single-node collector requirement (regalia-kms-dx7.9, SetSingleNodeCollectorRequirement):
+	// under the single-node profile's self-issued lease a stateful operation is refused while no
+	// audit collector is configured. The mode is the LIVE admission, read from the gate's own answer
+	// on each request (singleNodeMode: admission.ModeSingle when admitted): a node the lease service
+	// admits single AFTER the daemon started is refused from the first stateful operation, and a node
+	// the lease service stops admitting is no longer refused at all (it is not-admitted, and that
+	// refusal comes first). collectorConfigured is the configured sink; an outage is not a refusal.
+	// statelessOperations names what is served instead (SetStatelessOperations).
+	singleNodeMode      func(context.Context) bool
+	collectorConfigured bool
+	statelessOperations map[string]bool
 
 	// droppedMu guards droppedRecords, which Execute writes from concurrent request
 	// goroutines and the metrics handler reads.
@@ -123,6 +139,16 @@ type ObjectAdmission interface {
 	RefusesObject(ctx context.Context, objectID string) string
 }
 
+// ModeAdmission is an Admission that also reports the mode its answer was made under
+// (admission.Status.Mode: ModeLease, ModeRecovery, ModeSingle). The coordinator reads it to apply
+// the single-node collector requirement (regalia-kms-dx7.9) to the same answer it already checks,
+// without a second read of the file. An Admission that does not report a mode is not one: the
+// requirement is set only by SetSingleNodeCollectorRequirement, and only against a gate that does.
+type ModeAdmission interface {
+	Admission
+	Mode(ctx context.Context) string
+}
+
 // RequireAdmission makes every operation need a runtime lease. Call it before the coordinator
 // serves. The runner the coordinator was built with must be an admission runner over the same gate:
 // this check refuses before any policy state is spent, that one stops an operation whose lease
@@ -136,6 +162,38 @@ func (coordinator *Coordinator) RequireAdmission(gate Admission) {
 // another signer is refused by name.
 func (coordinator *Coordinator) SetNodeID(nodeID string) {
 	coordinator.nodeID = nodeID
+}
+
+// SetSingleNodeCollectorRequirement turns on the single-node collector requirement (regalia-kms-dx7.9,
+// PA decision D2): while the gate reports the single-node profile's self-issued lease (admission.ModeSingle)
+// and no audit collector is configured, a STATEFUL operation is refused, before any policy state is
+// reserved. The mode is read from the gate's own answer on every request, not snapshotted at startup:
+// the lease service writes the admission file after the daemon opens (main.go: the gate is opened
+// before the file exists), so a single node that starts unadmitted is still refused once it is
+// admitted, and a node that is no longer admitted is refused "not-admitted" instead, by the earlier
+// check, whatever it served as. The collector's presence is the configured sink (auditSinkFor), and
+// a collector that is configured but unreachable is not a refusal (it ships later and the backlog
+// alerts). The operations that reserve state are the stateless-operation set's complement, named by
+// SetStatelessOperations; everything the daemon serves that is not named there is stateful.
+// The gate must report its mode (ModeAdmission): the production gate does, and so does the test's.
+func (coordinator *Coordinator) SetSingleNodeCollectorRequirement(gate ModeAdmission, collectorConfigured bool) {
+	coordinator.singleNodeMode = func(ctx context.Context) bool {
+		return gate.Mode(ctx) == admission.ModeSingle
+	}
+	coordinator.collectorConfigured = collectorConfigured
+}
+
+// SetStatelessOperations names the operations that reserve no policy or opstate state and are
+// served under a single-node admission with no audit collector (regalia-kms-dx7.9): a sign and a
+// decrypt spend nothing the trail would record as done. Every other operation this daemon serves is
+// stateful — it reserves a spend-once nonce and quota, a Cosmos sequence, or a data key bound to
+// that spend — and is refused instead.
+func (coordinator *Coordinator) SetStatelessOperations(operations ...string) {
+	set := make(map[string]bool, len(operations))
+	for _, operation := range operations {
+		set[operation] = true
+	}
+	coordinator.statelessOperations = set
 }
 
 // RecordAdmission writes the audit event for a change in this node's admission: it began to hold a
@@ -183,6 +241,37 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// while the operation runs and after it.
 	if coordinator.admission != nil && !coordinator.admission.Ready(ctx) {
 		coordinator.recordOrCount(ctx, request, registry.Route{}, "deny", "not-admitted", started, false, nil)
+		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	// A SINGLE NODE'S ONE DISK IS ITS ONLY HISTORY (regalia-kms-dx7.9, PA decision D2). Under the
+	// single-node profile's self-issued lease a STATEFUL operation — one that reserves policy or
+	// opstate state: a spend-once nonce and quota, a Cosmos sequence, a data key bound to that spend —
+	// is refused while no audit collector is configured, BEFORE any of that state is reserved: a
+	// replayed disk would replay the spend, and with no off-host copy nothing could ever say so. The
+	// mode is the gate's LIVE answer, read above (the same answer whose admission this check just
+	// passed, and the same one the runner re-checks while the operation runs): the refusal follows
+	// the admission, not a startup reading of it. A collector that is configured but unreachable is
+	// not a refusal: the trail ships later and the backlog alerts. A stateless operation (named by
+	// SetStatelessOperations) keeps serving; ONE operation that name is not enough for — a sign that
+	// carries a Cosmos transaction also reserves the policy's state (the account sequence the
+	// trail records as spent), so it is refused like the rest, before the reservation. Multi-node
+	// and a single node with a configured collector are unchanged.
+	contentType := request.ContentType
+	if contentType == "" {
+		contentType = DataKeyContentType
+	}
+	// The requirement is one: single admission, no configured collector. Under it a request is
+	// refused when the POLICY says it will reserve a spend the trail records — a nonce, a quota,
+	// a Cosmos sequence, a data key — and the stateless set is that spend's own acceptance:
+	// what the PA decided a node without the collector may still spend (the D2 set's complement
+	// stays served, and its nonce and quota are the accepted spend). The one shape the name
+	// cannot cover is the sign that carries a Cosmos transaction: it is named stateless, but
+	// its policy also reserves the account sequence, and the sequence is the spend a replayed
+	// disk can make.
+	if coordinator.singleNodeMode != nil && !coordinator.collectorConfigured && coordinator.singleNodeMode(ctx) &&
+		(!coordinator.statelessOperations[request.Operation] ||
+			coordinator.policy.ReservesCosmosSequence(request.ObjectID, request.Operation, contentType)) {
+		coordinator.recordOrCount(ctx, request, registry.Route{}, "deny", "collector-not-configured", started, false, nil)
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	// A KEY THE OWNER DISABLED ON A LONE SURVIVOR IS NOT SERVED (owner item 212), and no key is while the survivor's
@@ -280,10 +369,6 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		coordinator.recordOrCount(ctx, request, registry.Route{}, "deny", outcome, started, false, nil)
 		return api.Result{}, failure(code, status, retryable)
 	}
-	contentType := request.ContentType
-	if contentType == "" {
-		contentType = DataKeyContentType
-	}
 	policyRequest := policy.Request{
 		RequestID: request.RequestID, Principal: request.Principal, ObjectID: request.ObjectID,
 		Purpose: request.Context.Purpose, Environment: request.Context.Environment, Operation: request.Operation,
@@ -313,13 +398,21 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		Environment: request.Context.Environment, Nonce: request.Context.Nonce,
 		ExpiresAt: request.Context.ExpiresAt, Payload: approvalPayload(request), Signer: coordinator.nodeID,
 	})
-	if contentType == "application/vnd.cosmos.tx+protobuf" {
+	if contentType == policy.CosmosSignDocContentType {
 		parsed, err := policy.ParseCosmosSignDoc(request.Data)
 		if err != nil {
 			coordinator.recordOrCount(ctx, request, route, "deny", "policy-cosmos-malformed", started, false, policyRequest.VerifiedApprovers)
 			return api.Result{}, failure("INVALID_ARGUMENT", http.StatusBadRequest, false)
 		}
 		policyRequest.Cosmos = parsed
+		// A SIGNATURE ONLY COUNTS IF IT CAN BE CHECKED AGAINST A KEY THE TOKEN DOES NOT CHOOSE
+		// (regalia-kms-35b AC4): the SignDoc's own signer key, or the binding's pin. With neither,
+		// refuse here -- before policy reserves a sequence and before the token is called -- rather
+		// than sign and then have nothing to check the answer against. See cosmosSignerBound.
+		if !cosmosSignerBound(route.Algorithm, route.Binding.PublicKeySHA256, parsed.SignerPublicKey) {
+			coordinator.recordOrCount(ctx, request, route, "deny", "cosmos-signer-key-unbound", started, false, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("INVALID_ARGUMENT", http.StatusBadRequest, false)
+		}
 	}
 	decision := coordinator.policy.Evaluate(ctx, policyRequest)
 	if !decision.Allowed {
@@ -355,12 +448,28 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		}
 		var backendErr error
 		data := request.Data
-		if contentType == "application/vnd.cosmos.tx+protobuf" {
+		cosmos := contentType == "application/vnd.cosmos.tx+protobuf"
+		if cosmos {
+			// THE DIGEST A VERIFIER RECOMPUTES. ParseCosmosSignDoc refused every encoding but the
+			// canonical one, so request.Data is the canonical SignDoc and sha256 of it is what a
+			// chain checks the signature against. The token signs it with pre-hashed ECDSA
+			// (CKM_ECDSA), which hashes nothing further (regalia-kms-35b).
 			digest := sha256.Sum256(data)
 			data = digest[:]
 		}
 		output, outputType, backendErr = coordinator.hardware.Execute(operationCtx, route, request.Operation, request.Format, contentType, data, request.EnvelopeAAD)
-		return backendErr
+		if backendErr != nil || !cosmos {
+			return backendErr
+		}
+		// A COSMOS SIGNATURE IS VERIFIED BEFORE IT COUNTS (regalia-kms-35b): see verifyCosmosSignature.
+		// The key is read inside the same run, from the same route, so it is the key of the binding
+		// that just signed; it must match the pin and the SignDoc's signer key wherever they exist.
+		// A failed read is the token's outage, returned as such (retryable), not a bad signature.
+		publicKey, _, keyErr := coordinator.hardware.Execute(operationCtx, route, "public-key", "", "", nil, nil)
+		if keyErr != nil {
+			return keyErr
+		}
+		return verifyCosmosSignature(route.Algorithm, route.Binding.PublicKeySHA256, publicKey, policyRequest.Cosmos.SignerPublicKey, data, output)
 	})
 	if err != nil {
 		zero(output)
@@ -382,6 +491,16 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		if errors.Is(err, admission.ErrNotAdmitted) {
 			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
 			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		// THE TOKEN ANSWERED AND THE ANSWER DOES NOT VERIFY under the object's registered key: a
+		// wrong key, a corrupted or high-S signature, or a public key that is not the pinned one.
+		// Never success, and not retryable as an outage: it is a defect in the token or this daemon
+		// that an operator must look at. Policy's reservation stands (the sequence was spent on the
+		// attempt), and there is no supported re-initialisation yet: the account stays blocked at that
+		// sequence (regalia-kms-4t4). See COSMOS-SUPPORT.md for what an operator does meanwhile.
+		if errors.Is(err, errCosmosSignatureUnverified) {
+			coordinator.recordOrCount(ctx, request, route, "allow", "signature-unverified", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
 		}
 		coordinator.recordOrCount(ctx, request, route, "allow", "backend-failed", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, classifyExecution(err)
@@ -452,7 +571,7 @@ func (coordinator *Coordinator) recordOrCount(ctx context.Context, request api.R
 // that was lost. Errors returned after the event became durable are excluded -- see audit.Durable.
 //
 // LABELLED BY OUTCOME, and the cardinality is bounded by construction rather than by hope: every
-// value is a compile-time literal. Seven are fixed strings at the call sites, four come from the
+// value is a compile-time literal. Nine are fixed strings at the call sites, four come from the
 // routing branch, and the policy reasons are `policy-<Code>:<Rule>` where Code is one of five
 // constants and Rule one of twelve, all of them literals in internal/policy. None derives from
 // request data, configuration, or anything a caller controls -- which is the property that makes an
@@ -469,15 +588,30 @@ func (coordinator *Coordinator) DroppedAuditRecords() map[string]uint64 {
 	return dropped
 }
 
+// SetPolicyHead gives the coordinator the policy spend journal's head (policy.FileState.Head), which
+// the "authorized" record then carries off-host (epic #40 gap .1.2): that record is acknowledged
+// before the card is touched, so the collector's copy says how far the journal had reached.
+func (coordinator *Coordinator) SetPolicyHead(head func() (uint64, string)) {
+	coordinator.policyHead = head
+}
+
 func (coordinator *Coordinator) record(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string) error {
-	return coordinator.audit.Record(ctx, audit.Draft{
+	draft := audit.Draft{
 		Timestamp: coordinator.now(), RequestID: request.RequestID, Principal: request.Principal,
 		Decision: decision, ObjectID: request.ObjectID, Purpose: request.Context.Purpose,
 		Operation: request.Operation, DeviceID: route.Binding.DeviceID, Outcome: outcome,
 		LatencyMilliseconds: max(coordinator.now().Sub(started).Milliseconds(), 0),
 		RegistryDigest:      coordinator.router.Digest(), PolicyDigest: coordinator.policyDigest,
 		RBACDigest: coordinator.authorizerDigest, VerifiedApprovers: approvers,
-	}, requireRemote)
+	}
+	// The authorized record only: it is written after policy reserved, and acknowledged off-host
+	// before the card is touched. An empty journal (sequence 0) has no position to carry.
+	if outcome == "authorized" && coordinator.policyHead != nil {
+		if sequence, hash := coordinator.policyHead(); sequence > 0 {
+			draft.PolicySequence, draft.PolicyHash = sequence, hash
+		}
+	}
+	return coordinator.audit.Record(ctx, draft, requireRemote)
 }
 
 // payloadBytes measures what policy's payload cap should govern: the ciphertext for a

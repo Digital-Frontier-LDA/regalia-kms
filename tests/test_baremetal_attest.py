@@ -377,7 +377,10 @@ class Verification(unittest.TestCase):
 
     def measurement(self):
         with open(os.path.join(self.d, "state.json")) as f:
-            return json.load(f)["nodes"]["site-a"].get("measurement")
+            held = json.load(f)["nodes"]["site-a"].get("measurement")
+        if held is not None and "nonce" in held:
+            held = {k: v for k, v in held.items() if k != "nonce"}   # the nonce names the verification (dx7.8), not the sighting
+        return held
 
     def test_during_an_update_either_accepted_set_passes_and_the_verdict_names_it(self):
         self.staged(("image-1", FW, PCRS), ("image-2", FW, NEXT_PCRS))
@@ -663,14 +666,32 @@ class Verification(unittest.TestCase):
         def policy(*sets):
             return {"schema": attest.POLICY_SCHEMA, "nodes": {"site-a": {"ek_name": self.ek_name.hex(), "accepted": list(sets)}}}
         signing = {"initrd": "1a" * 32, "system": "5b" * 32, "secure_boot_cert": "5c" * 32}
-        attest.validate_policy(policy(dict(self.one("a", self.IMAGE1), signing=signing)))
+        usr = "6e" * 32
+        attest.validate_policy(policy(dict(self.one("a", self.IMAGE1), signing=signing, usr_roothash=usr)))
+        # ... and the /usr it runs (#61 K61V-3): the usrhash= of its UKI, required with "signing", allowed nowhere else
+        usrs = (
+            ("a signed set naming no /usr", "a signed image's set must name its /usr root hash (usr_roothash",
+             dict(self.one("a", self.IMAGE1), signing=signing)),
+            ("a /usr root hash not hex", "usr_roothash must be 64 lowercase hex", dict(self.one("a", self.IMAGE1), signing=signing, usr_roothash="6E" * 32)),
+            ("a /usr root hash too short", "usr_roothash must be 64 lowercase hex", dict(self.one("a", self.IMAGE1), signing=signing, usr_roothash="6e" * 31)),
+            ("a /usr root hash not a string", "usr_roothash must be 64 lowercase hex", dict(self.one("a", self.IMAGE1), signing=signing, usr_roothash=None)),
+            ("a /usr on an unsigned set", "only a signed image's set (one that names its signing keys) names its /usr root hash",
+             dict(self.one("a", self.IMAGE1), usr_roothash=usr)),
+            ("a /usr on a set with no per-phase PCR 11", "only a signed image's set (one that names its signing keys) names its /usr",
+             dict(self.one("a", None), usr_roothash=usr)),
+            ("the old name of the field (#478)", "fields mismatch", dict(self.one("a", self.IMAGE1), signing=signing, usr_roothash=usr, rootfs_sha256=usr)),
+        )
+        for label, reason, entry in usrs:
+            with self.subTest(label), self.assertRaises(attest.Refused) as caught:
+                attest.validate_policy(policy(entry))
+            self.assertIn(reason, str(caught.exception))
         cases = (
-            ("a field missing", "signing fields mismatch", dict(self.one("a", self.IMAGE1), signing={"initrd": "1a" * 32, "system": "5b" * 32})),
-            ("a field more", "signing fields mismatch", dict(self.one("a", self.IMAGE1), signing=dict(signing, pcrpkey="77" * 32))),
-            ("not hex", "signing.system must be 64 lowercase hex", dict(self.one("a", self.IMAGE1), signing=dict(signing, system="5B" * 32))),
+            ("a field missing", "signing fields mismatch", dict(self.one("a", self.IMAGE1), usr_roothash=usr, signing={"initrd": "1a" * 32, "system": "5b" * 32})),
+            ("a field more", "signing fields mismatch", dict(self.one("a", self.IMAGE1), usr_roothash=usr, signing=dict(signing, pcrpkey="77" * 32))),
+            ("not hex", "signing.system must be 64 lowercase hex", dict(self.one("a", self.IMAGE1), usr_roothash=usr, signing=dict(signing, system="5B" * 32))),
             ("one key for both phases", "the two phases' PCR keys must be two keys",
-             dict(self.one("a", self.IMAGE1), signing=dict(signing, system="1a" * 32))),
-            ("not an object", "signing must be an object", dict(self.one("a", self.IMAGE1), signing=[])),
+             dict(self.one("a", self.IMAGE1), usr_roothash=usr, signing=dict(signing, system="1a" * 32))),
+            ("not an object", "signing must be an object", dict(self.one("a", self.IMAGE1), usr_roothash=usr, signing=[])),
             ("on a set with no per-phase PCR 11", "only a set with per-phase PCR 11", dict(self.one("a", None), signing=signing)),
         )
         for label, reason, entry in cases:
@@ -854,7 +875,11 @@ class Node(unittest.TestCase):
                     os.environ["TPM2TOOLS_TCTI"] = tcti
                 self.calls = []
                 attest.node_init(self.d, run=self.run_tool)
-                self.assertEqual([c[0] for c in self.calls][:3], ["tpm2_createek", "tpm2_createak", "tpm2_evictcontrol"])
+                self.assertEqual([c[0] for c in self.calls if c[0] != "tpm2_flushcontext"],
+                                 ["tpm2_createek", "tpm2_startauthsession", "tpm2_policysecret", "tpm2_create",
+                                  "tpm2_startauthsession", "tpm2_policysecret", "tpm2_load", "tpm2_evictcontrol"])
+                create = next(c for c in self.calls if c[0] == "tpm2_create")
+                self.assertEqual(int(create[create.index("-a") + 1], 0), 0x00050472)
                 self.assertEqual(["tpm2_flushcontext", "-t"] in self.calls, flushed)
 
     def test_a_bad_pcr_list_or_a_tpm_failure_is_a_refusal(self):

@@ -19,13 +19,16 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, membership, sitecfg, uki, unlock
+from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, membership, sitecfg, trails, uki, unlock
 import tests.test_baremetal_unlock as tub
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
@@ -123,12 +126,262 @@ def no_shell(test, said):
     test.assertNotRegex(said, r"Emergency Shell|Rescue Shell|Give root password|emergency mode")
 
 
+# a line systemd forwarded from the journal to the console (the wrong-usrhash image and slot B): its unit descriptions,
+# "Emergency Shell" among them, are the journal's, not something the console offers
+JOURNAL_LINE = re.compile(r"(?m)^.*\bsystemd\[1\]: .*$")
+
+
+def usr_device_missing(said, roothash, booted):
+    """What the console of a boot whose usrhash= is `roothash` lacks of the proof that it failed BECAUSE its /usr is not
+    on the disk, [] when nothing (#722 review). `booted` is the root hash of the /usr that IS there: the half of
+    `roothash` that differs from it is a PARTUUID no partition carries (the data or the hash partition,
+    systemd-veritysetup-generator's convention). Its device times out, so systemd-veritysetup@usr cannot start, so
+    /dev/mapper/usr never appears and the initrd cannot mount /usr: in this order, as systemd says it in the initrd's
+    journal (on the console through systemd.journald.forward_to_console=1). A boot that fails for any other reason
+    (killed, another device, another unit) lacks at least one of them."""
+    def unit(half):
+        uuid = "-".join((half[0:8], half[8:12], half[12:16], half[16:20], half[20:32]))
+        return "dev-disk-by\\x2dpartuuid-%s.device" % uuid.replace("-", "\\x2d")
+    absent = [mine for mine, there in ((roothash[:32], booted[:32]), (roothash[32:], booted[32:])) if mine != there]
+    expected = ["Timed out waiting for device " + unit(half) for half in absent] + [
+        "Dependency failed for systemd-veritysetup@usr.service", "Timed out waiting for device dev-mapper-usr.device",
+        "Dependency failed for sysroot-usr.mount"]
+    missing, at = [], 0
+    for line in expected:
+        found = said.find(line, at)
+        if found < 0:
+            missing.append(line)
+        else:
+            at = found
+    return missing if absent else ["a root hash that names no other /usr than the one on the disk"]
+
+
 def unattended(test, said):
     """Nobody typed (boot() was given no recovery), yet the root came up: the client's answer opened it. The prompt is
     up all the same, from the start (#70: the client answers beside the console, never in front of it)."""
     test.assertRegex(said, PROMPT.pattern.decode())
     test.assertIn("regalia-unlock: gave the key of ", said)
     test.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+
+
+def initrd_unit(test, console, unit):
+    prefix = f"REGALIA-E2E-INITRD regalia-{unit} "
+    test.assertIn(prefix + "journal=ok", console, f"missing current-boot journal for {unit}")
+    return "\n".join(line[len(prefix):] for line in console.splitlines() if line.startswith(prefix))
+
+
+# ---- the verity /usr's boots (#61 K61V-4): what each boot's report says, parsed (e2e/lib/boot-guest/e2e-report) ----
+
+def verity_proof(said):
+    """The boot's REGALIA-E2E-VERITY line as {"usr", "root", "var": "SOURCE:FSTYPE", "status", "roothash"}, or None."""
+    found = re.search(r"REGALIA-E2E-VERITY usr=(\S*) root=(\S*) var=(\S*) status=(\S+) roothash=(\S+)", said)
+    return dict(zip(("usr", "root", "var", "status", "roothash"), found.groups())) if found else None
+
+
+def unit_states(said):
+    """{unit: {"load", "active", "result", "started" (monotonic µs, 0 = its main process never started; a timer's or a
+    path unit's: when it became active), "enabled", "condition", "assert" (yes/no, the per-host units' line only: None
+    otherwise)}}. A unit reported twice is its last line."""
+    units = {}
+    for m in re.finditer(r"REGALIA-E2E-UNIT (\S+) state=([^/\s]*)/([^/\s]*)/(\S*) started=(\S+) enabled=(\S+)(?: condition=(\S+) assert=(\S+))?", said):
+        started = int(m.group(5)) if m.group(5).isdigit() else 0
+        units[m.group(1)] = {"load": m.group(2), "active": m.group(3), "result": m.group(4), "started": started, "enabled": m.group(6),
+                             "condition": m.group(7), "assert": m.group(8)}
+    return units
+
+
+def firewall_state(said):
+    """The REGALIA-E2E-FIREWALL line as {"table", "input-policy", "ruleset-file"}, or None."""
+    found = re.search(r"REGALIA-E2E-FIREWALL table=(\S+) input-policy=(\S+) ruleset-file=(\S+)", said)
+    return dict(zip(("table", "input-policy", "ruleset-file"), found.groups())) if found else None
+
+
+def kms_unit(said):
+    """The REGALIA-E2E-KMSUNIT line as {"dropins": [path, ...], "credentials": str}, or None."""
+    found = re.search(r"REGALIA-E2E-KMSUNIT dropins=(\S*) credentials=(\S*)", said)
+    return {"dropins": [p for p in found.group(1).split(",") if p], "credentials": found.group(2)} if found else None
+
+
+def machine(said):
+    """The REGALIA-E2E-MACHINE line as {"id", "kept", "first-boot", "etc-links"}, or None."""
+    found = re.search(r"REGALIA-E2E-MACHINE id=(\S+) kept=(\S+) first-boot=(\S+) etc-links=(\d+)", said)
+    return dict(zip(("id", "kept", "first-boot", "etc-links"), found.groups())) if found else None
+
+
+def boot_entry(said):
+    """BootCurrent and the label of the entry it names (REGALIA-E2E-BOOTENTRY), or (None, None)."""
+    found = re.search(r"REGALIA-E2E-BOOTENTRY current=(\S+) entry=(.*)", said)
+    if not found:
+        return None, None
+    label = re.match(r"Boot[0-9A-Fa-f]{4}\*? (.*?)(?:\t| HD\(| PciRoot\(| VenHw\(|$)", found.group(2).strip())
+    return found.group(1), (label.group(1).strip() if label else None)
+
+
+def exporter_state(said):
+    """The REGALIA-E2E-EXPORTER lines (regalia-kms-r1s.17) as {"state", "result", "restarts", "journal", "listen",
+    "etclink", "etctarget", "failed_units", "key", "settled"}, or None: the enabled unit's condition-skip, by
+    name. The journal is UNFILTERED (a negative check on it greps systemd's own lines for the failure's words).
+    `settled` is the REGALIA-E2E-PROBE settled line: the report is a job of multi-user.target and its own
+    is-system-running would read "starting", so the settled state comes from the test's probe that runs after
+    the target's last job. `key` is the server key's mode:owner (0640:root:prometheus on the configured boot).
+    A boot whose report predates the lines has None or "" (an assertion on a verity boot is the test's own, not
+    the report's)."""
+    unit = re.search(r"REGALIA-E2E-EXPORTER unit=(\S+) result=(\S+) restarts=(\S+)", said)
+    if not unit:
+        return None
+    found = re.search(r"REGALIA-E2E-EXPORTER journal=(.*)", said)
+    listen_line = re.search(r"REGALIA-E2E-EXPORTER listen=(\S+) etclink=(\S+) etctarget=(\S+) failed-units=(\S+)(?: key=(\S+))?", said)
+    if listen_line:
+        listen, etclink, etctarget, failed = listen_line.group(1), listen_line.group(2), listen_line.group(3), listen_line.group(4)
+        key = listen_line.group(5) or ""
+    else:
+        # the pre-r1s.17.1 format: listen only, no etclink/etctarget/failed-units
+        listen_only = re.search(r"REGALIA-E2E-EXPORTER listen=(.*)", said)
+        listen = listen_only.group(1) if listen_only else ""
+        etclink = etctarget = failed = key = ""
+    settled = re.search(r"REGALIA-E2E-PROBE settled is-system-running=(\S+)", said)
+    return {"state": unit.group(1), "result": unit.group(2), "restarts": unit.group(3),
+            "journal": found.group(1) if found else "", "listen": listen,
+            "etclink": etclink, "etctarget": etctarget, "failed_units": failed, "key": key,
+            "settled": settled.group(1) if settled else ""}
+
+
+def exporter_probes(said):
+    """The REGALIA-E2E-PROBE lines (the mTLS cases of the boot where the test's web.yml is staged) as
+    {name: "ok 200 14|refused ...|denied 403|..."}, or {}. "done" is the report's own end marker, dropped here.
+    The console is a tty (QEMU's -serial stdio), so the report's `> /dev/console` lines end in a carriage
+    return the raw capture keeps; it is stripped here, not in the report (the value the assertions read is the
+    probe's own word, and a trailing \\r is the console's, not the probe's)."""
+    return {m.group(1): m.group(2).rstrip("\r\n ") for m in re.finditer(r"REGALIA-E2E-PROBE (\S+) http=(.*)", said)
+            if m.group(1) != "done"}
+
+
+def esp_mount(said):
+    """Parse the exact ESP mount and write probe reported by the guest."""
+    found = re.search(r"REGALIA-E2E-ESP ([^\r\n]+)", said)
+    if not found:
+        return None
+    fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field)
+    required = {"mount", "source", "partuuid", "type", "options", "super-options",
+                "probe", "boot-competing", "kernel", "modules-tree", "target"}
+    return fields if required <= fields.keys() else None
+
+
+class VerityReport(unittest.TestCase):
+    """The parsers of the verity boots' report lines, on lines as e2e-report writes them (no guest needed)."""
+    SAID = ("REGALIA-E2E-VERITY usr=/dev/mapper/usr:erofs root=tmpfs:tmpfs var=/dev/mapper/root:ext4 status=verified roothash=" + "ab" * 32 + "\n"
+            "REGALIA-E2E-BOOTENTRY current=0003 entry=Boot0003* regalia e2e HD(1,GPT,0f0e,0x800,0x200000)/\\EFI\\Linux\\e2e.efi\n"
+            "REGALIA-E2E-MACHINE id=" + "1" * 32 + " kept=" + "1" * 32 + " first-boot=yes etc-links=0\n"
+            "REGALIA-E2E-UNIT regalia-kms.service state=loaded/activating/exit-code started=81234567 enabled=enabled\n"
+            "REGALIA-E2E-UNIT apparmor.service state=loaded/inactive/success started=0 enabled=enabled\n"
+            "REGALIA-E2E-UNIT nftables.service state=loaded/inactive/success started=0 enabled=gated condition=no assert=yes\n"
+            "REGALIA-E2E-FIREWALL table=absent input-policy=none ruleset-file=absent\n"
+            "REGALIA-E2E-KMSUNIT dropins=/usr/lib/systemd/system/regalia-kms.service.d/apparmor.conf,/run/systemd/generator/regalia-kms.service.d/50-regalia-credentials.conf credentials=\n")
+
+    def test_the_proof_line(self):
+        self.assertEqual(verity_proof(self.SAID), {"usr": "/dev/mapper/usr:erofs", "root": "tmpfs:tmpfs", "var": "/dev/mapper/root:ext4",
+                                                   "status": "verified", "roothash": "ab" * 32})
+        self.assertIsNone(verity_proof("nothing"))
+
+    def test_the_units(self):
+        units = unit_states(self.SAID)
+        self.assertEqual(units["regalia-kms.service"]["started"], 81234567)
+        self.assertEqual(units["apparmor.service"], {"load": "loaded", "active": "inactive", "result": "success", "started": 0, "enabled": "enabled",
+                                                     "condition": None, "assert": None})
+        self.assertEqual((units["nftables.service"]["condition"], units["nftables.service"]["assert"]), ("no", "yes"))
+
+    def test_the_firewall_and_the_kms_unit(self):
+        self.assertEqual(firewall_state(self.SAID), {"table": "absent", "input-policy": "none", "ruleset-file": "absent"})
+        self.assertEqual(kms_unit(self.SAID)["dropins"][1], "/run/systemd/generator/regalia-kms.service.d/50-regalia-credentials.conf")
+        self.assertEqual(kms_unit(self.SAID)["credentials"], "")
+        self.assertIsNone(firewall_state("nothing"))
+        self.assertIsNone(kms_unit("nothing"))
+
+    def test_the_machine_and_the_entry(self):
+        self.assertEqual(machine(self.SAID)["etc-links"], "0")
+        self.assertEqual(boot_entry(self.SAID), ("0003", "regalia e2e"))
+        self.assertEqual(boot_entry("REGALIA-E2E-BOOTENTRY current=0001 entry=Boot0001* UEFI Misc Device PciRoot(0x0)/Pci(0x3,0x0)"),
+                         ("0001", "UEFI Misc Device"))
+        self.assertEqual(boot_entry(""), (None, None))
+
+    def test_the_esp_line(self):
+        """The REGALIA-E2E-ESP line (regalia-kms-9tv), as e2e-report writes it: the shipped automount's source,
+        partuuid, type, per-mount options, the vfat super-options (the masks, the filesystem's options, not the
+        per-mount ones), the probe (write/read/remove), and the absence of a competing /boot mount."""
+        line = ("REGALIA-E2E-ESP mount=ok source=/dev/disk/by-partuuid/11223344-5566-7788-99aa-bbccddeeff00 "
+                "partuuid=11223344-5566-7788-99aa-bbccddeeff00 type=vfat options=rw,nosuid,nodev,noexec,relatime "
+                "super-options=fmask=0077,dmask=0077 probe=ok boot-competing=absent kernel=6.12.0 modules-tree=absent target=/efi")
+        self.assertEqual(esp_mount(line), {"mount": "ok",
+                                           "source": "/dev/disk/by-partuuid/11223344-5566-7788-99aa-bbccddeeff00",
+                                           "partuuid": "11223344-5566-7788-99aa-bbccddeeff00",
+                                           "type": "vfat", "options": "rw,nosuid,nodev,noexec,relatime",
+                                           "super-options": "fmask=0077,dmask=0077", "probe": "ok",
+                                           "boot-competing": "absent", "kernel": "6.12.0", "modules-tree": "absent", "target": "/efi"})
+        failed = ("REGALIA-E2E-ESP mount=failed source= partuuid= type= options= "
+                  "super-options= probe=none boot-competing=absent kernel=6.12.0 modules-tree=absent target=")
+        self.assertEqual(esp_mount(failed)["mount"], "failed")
+        self.assertIsNone(esp_mount("nothing"))
+        # the line's OLD shape (the per-mount options carrying the masks, no partuuid or probe) is not this report's
+        old = ("REGALIA-E2E-ESP mount=ok source=/dev/disk/by-partuuid/11223344-5566-7788-99aa-bbccddeeff00 type=vfat "
+               "options=rw,nosuid,nodev,noexec,fmask=0077,dmask=0077 boot-competing=absent kernel=6.12.0 modules-tree=absent")
+        self.assertIsNone(esp_mount(old))
+
+    def test_the_exporter_state_and_probes(self):
+        """regalia-kms-r1s.17: the exporter's lines, as e2e-report writes them. The skipped line is a unit whose
+        ConditionPathExists held it (inactive/dead/no, no restarts, no listener, its /etc link dangling, the host
+        running); the started line is the configured boot (active/running/yes, 127.0.0.1:9100 only). The probes'
+        cases are the mTLS assertions, by name: the trusted client got its metrics, the unauthenticated and the
+        foreign-CA clients were refused at the TLS layer, and plaintext was refused. A mutant that removes the
+        guard, or starts the exporter on the package default, reads as one of the other shapes, and the assertions
+        fail on the line, not on a later PCR or the boot's outcome."""
+        skipped = ("REGALIA-E2E-EXPORTER unit=inactive/dead/no result=success restarts=0\n"
+                   "REGALIA-E2E-EXPORTER journal=none\n"
+                   "REGALIA-E2E-EXPORTER listen=none etclink=/var/lib/regalia-etc/default/prometheus-node-exporter etctarget=absent failed-units=0\n"
+                   "REGALIA-E2E-PROBE settled is-system-running=running\n")
+        self.assertEqual(exporter_state(skipped), {"state": "inactive/dead/no", "result": "success", "restarts": "0",
+                                                   "journal": "none", "listen": "none",
+                                                   "etclink": "/var/lib/regalia-etc/default/prometheus-node-exporter",
+                                                   "etctarget": "absent", "failed_units": "0", "key": "",
+                                                   "settled": "running"})
+        # the build 8 shape (the failure this guard removes): resources, a restart, the environment file's name,
+        # and systemd's own line for the failure in the UNFILTERED journal (a filtered capture would not hold it)
+        failed = ("REGALIA-E2E-EXPORTER unit=activating/start-limit/no result=resources restarts=4\n"
+                  "REGALIA-E2E-EXPORTER journal=prometheus-node-exporter.service: Failed to load environment files: No such file or directory|prometheus-node-exporter.service: Failed with result 'resources'.\n"
+                  "REGALIA-E2E-EXPORTER listen=none etclink=/var/lib/regalia-etc/default/prometheus-node-exporter etctarget=absent failed-units=1\n"
+                  "REGALIA-E2E-PROBE settled is-system-running=degraded\n")
+        self.assertEqual(exporter_state(failed)["state"], "activating/start-limit/no")
+        self.assertIn("Failed to load environment", exporter_state(failed)["journal"])
+        self.assertIn("Failed with result", exporter_state(failed)["journal"])
+        self.assertEqual(exporter_state(failed)["failed_units"], "1")
+        self.assertEqual(exporter_state(failed)["settled"], "degraded")
+        started = ("REGALIA-E2E-EXPORTER unit=active/running/yes result=success restarts=0\n"
+                   "REGALIA-E2E-EXPORTER journal=none\n"
+                   "REGALIA-E2E-EXPORTER listen=192.0.2.10:9100 etclink=/var/lib/regalia-etc/default/prometheus-node-exporter etctarget=present failed-units=0 key=root:prometheus:640\n"
+                   "REGALIA-E2E-PROBE settled is-system-running=running\n")
+        self.assertEqual(exporter_state(started)["listen"], "192.0.2.10:9100")
+        self.assertEqual(exporter_state(started)["etctarget"], "present")
+        self.assertEqual(exporter_state(started)["key"], "root:prometheus:640")
+        self.assertEqual(exporter_state(started)["settled"], "running")
+        self.assertIsNone(exporter_state("nothing"))
+        # the probes: the configured boot's four cases, by name, with the report's own end marker dropped
+        probes = ("REGALIA-E2E-PROBE trusted http=ok 200 14\n"
+                  "REGALIA-E2E-PROBE missing http=refused reason=[SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED]\n"
+                  "REGALIA-E2E-PROBE wrong http=refused reason=[SSL: TLSV1_ALERT_UNKNOWN_CA]\n"
+                  "REGALIA-E2E-PROBE plaintext http=refused reason=non-tls\n"
+                  "REGALIA-E2E-PROBE done\n")
+        self.assertEqual(exporter_probes(probes), {"trusted": "ok 200 14",
+                                                   "missing": "refused reason=[SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED]",
+                                                   "wrong": "refused reason=[SSL: TLSV1_ALERT_UNKNOWN_CA]",
+                                                   "plaintext": "refused reason=non-tls"})
+        # a regression to the package default (no TLS, every address) reads as none of the cases' refusals
+        plaintext = ("REGALIA-E2E-PROBE trusted http=ok 200 14\n"
+                     "REGALIA-E2E-PROBE missing http=ok 200 14\n"
+                     "REGALIA-E2E-PROBE wrong http=ok 200 14\n"
+                     "REGALIA-E2E-PROBE plaintext http=ok 200\n"
+                     "REGALIA-E2E-PROBE done\n")
+        self.assertIn("ok", exporter_probes(plaintext)["missing"], "an unauthenticated client got metrics")
+        self.assertIn("ok", exporter_probes(plaintext)["plaintext"], "plaintext was accepted")
+        self.assertEqual(exporter_probes("nothing"), {})
 
 
 class HostTpmFault(unittest.TestCase):
@@ -267,6 +520,41 @@ class EspMountFailure(unittest.TestCase):
         self.assertIn("stderr: (empty)", esp_mount_failure("/dev/loop7p1", None, 32, "", "", ""))
 
 
+class PreGenesisFixture(unittest.TestCase):
+    def test_first_boot_has_no_membership_anchor_or_chain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "disk.img").touch()
+            (root / "e2e.efi").touch()
+            (root / "esp/loader/credentials").mkdir(parents=True)
+            (root / "esp/EFI/BOOT").mkdir(parents=True)
+
+            fixture = OnQemu()
+            fixture.d, fixture.m1 = directory, {}
+            fixture.tcti, fixture.pids = {"a": "synthetic"}, {"a": 123}
+            fixture.partition_appeared_after = 0
+            fixture.partition = Mock(return_value=("/dev/loop-test", "/dev/loop-testp1"))
+            fixture.network = Mock()
+            fixture.on = Mock()
+            fixture.addCleanup = Mock()
+
+            # Exercise the real QEMU setup and ESP writer over an ordinary directory.
+            with (patch.object(sys.modules[__name__], "BOOT", directory),
+                  patch.object(sys.modules[__name__], "run", return_value=Mock(stdout="YWJj", returncode=0)),
+                  patch.object(tub.OnSwtpm, "setUp"), patch.object(os, "kill"),
+                  patch.object(membership, "HighWater") as high_water,
+                  patch.object(membership, "accept_chain"), patch.object(membership.Store, "_digests")):
+                fixture.setUp()
+                self.assertEqual(fixture.esp({}), {})
+
+            with self.subTest(evidence="TPM"):
+                high_water.return_value.define.assert_not_called()
+                high_water.return_value.anchor.assert_not_called()
+            with self.subTest(evidence="ESP"):
+                self.assertFalse((root / "esp" / bootcreds.CHAIN_ON_ESP).exists(),
+                                 "the ESP chain would make render refuse instead of skipping")
+
+
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh")
 class OnQemu(tub.OnSwtpm):
     # the fixtures of OnSwtpm are reused, not its tests
@@ -299,13 +587,7 @@ class OnQemu(tub.OnSwtpm):
         super().setUp()                                     # the three TPMs with their AKs, the manifest, the peers b and c
         self.image = BOOT + "/disk.img"
         self.disk = None                                    # the LUKS2 partition, through a loop device while the guest is off
-        # #66 B3: the chain the guest's ESP carries, signed by the root the image trusts, and the guest's TPM anchored
-        # to it (as enrolment leaves a host: the high-water at the chain's epoch, its manifest recorded), so the
-        # initrd's render verifies it against the TPM and refuses any other chain, however well signed
-        self.chain = [self.signed(self.m1)]
-        anchor = membership.HighWater("0x1500016", tcti=self.tcti["a"], lock_path=self.d + "/a-hw.lock")
-        anchor.define()
-        anchor.anchor(1, membership.Store._digests([membership.accept_chain(None, self.chain, self.signed({})["signature"]["key"])]))
+        self.chain = None                                   # boot 1 has neither ESP membership nor a TPM anchor
         # the guest's TPM is `a`: provisioned above through its socket, from here on QEMU's
         self.on("a", attest.tpm2, "shutdown", "-c")
         os.kill(self.pids.pop("a"), 15)
@@ -415,8 +697,8 @@ class OnQemu(tub.OnSwtpm):
     def esp(self, named, image="e2e"):
         """Puts exactly these credentials ({name: bytes}) in the ESP's loader/credentials, as <name>.cred, and
         `image` (<image>.efi of REGALIA_BOOT_DIR, signed by e2e/unlock-boot-qemu.sh) as the one boot image, and
-        the membership chain (self.chain, #66 B3) at EFI/regalia/membership.json, and returns the credential
-        files as systemd-stub will read them. Nothing else changes on the ESP."""
+        the membership chain (self.chain, #66 B3) at EFI/regalia/membership.json once enrolled.
+        Returns the credential files as systemd-stub will read them."""
         loop, part = self.partition(1)
         mnt = self.d + "/esp"
         os.makedirs(mnt, exist_ok=True)
@@ -439,9 +721,16 @@ class OnQemu(tub.OnSwtpm):
                 with open(os.path.join(where, name), "wb") as f:
                     f.write(content)
             shutil.copyfile("%s/%s.efi" % (BOOT, image), mnt + "/EFI/BOOT/BOOTX64.EFI")
-            os.makedirs(mnt + "/EFI/regalia", exist_ok=True)
-            with open(mnt + "/" + bootcreds.CHAIN_ON_ESP, "wb") as f:
-                f.write(membership.canonical(self.chain))
+            # and at the installer's own path (install-host.sh: \EFI\Linux\e2e.efi, its firmware entry's loader), when the
+            # disk has one: what an update leaves, the image to boot at the path the entry names (#61 K61V-4)
+            if os.path.isdir(mnt + "/EFI/Linux"):
+                shutil.copyfile("%s/%s.efi" % (BOOT, image), mnt + "/EFI/Linux/e2e.efi")
+            chain_path = Path(mnt) / bootcreds.CHAIN_ON_ESP
+            if self.chain is None:
+                chain_path.unlink(missing_ok=True)
+            else:
+                chain_path.parent.mkdir(parents=True, exist_ok=True)
+                chain_path.write_bytes(membership.canonical(self.chain))
         finally:
             unmounted = not mounted or run(["umount", mnt], capture_output=True).returncode == 0
             run(["losetup", "-d", loop], capture_output=True)
@@ -449,16 +738,20 @@ class OnQemu(tub.OnSwtpm):
         return files
 
     def boot(self, label, credentials=None, enrol_disk=None, recovery=False, timeout=None, smbios=None, smbios_strings=(), image="e2e",
-             watch=None):
+             watch=None, nvram=None, recovery_delay=1):
         """One boot of the guest under OVMF, to power-off, with `credentials` and `image` on its ESP. Returns what its
         console said. With `recovery`, the recovery key is typed whenever the console asks for a passphrase; when it is
         a function of (console so far, seconds since start), only once that says so (and what it returns, when that is
-        bytes, is typed instead). `watch`, a function of the same, is
+        bytes, is typed instead). The console settles for `recovery_delay` seconds before input.
+        `watch`, a function of the same, is
         called as the console grows (to change the network under the guest), and the times it returned true are kept in
         self.watched."""
         self.on_esp = self.esp(credentials or {}, image)
-        variables = "%s/vars-%s.fd" % (self.d, label)
-        shutil.copyfile(OVMF + "/OVMF_VARS_4M.fd", variables)
+        # the firmware's variables: fresh for every boot, or with `nvram` one store kept from boot to boot (a host's
+        # NVRAM, where the installer's firmware entry stays: #61 K61V-4)
+        variables = "%s/vars-%s.fd" % (self.d, nvram or label)
+        if not (nvram and os.path.exists(variables)):
+            shutil.copyfile(OVMF + "/OVMF_VARS_4M.fd", variables)
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
         timeout = timeout or (600 if kvm else 2400)
         ctrl = self.d + "/a.ctrl"
@@ -520,7 +813,7 @@ class OnQemu(tub.OnSwtpm):
                     typed = recovery and prompts > answered and (recovery is True or recovery(text, elapsed))
                     if typed:
                         answered = prompts
-                        time.sleep(1)
+                        time.sleep(recovery_delay)
                         qemu.stdin.write((typed if isinstance(typed, bytes) else tub.RECOVERY) + b"\n")
                         qemu.stdin.flush()
                 elif qemu.poll() is not None:
@@ -549,8 +842,9 @@ class OnQemu(tub.OnSwtpm):
                 print("    " + line.strip()[:300], file=sys.stderr)
         return text
 
-    def enrolment_disk(self, local, wg_private):
-        """The second disk of the enrolment boot: what the running guest seals to its own TPM."""
+    def enrolment_disk(self, local, wg_private, extra=None):
+        """The second disk of the enrolment boot: what the running guest seals to its own TPM (and `extra`, {name:
+        bytes}, what e2e/lib/boot-guest/e2e-enrol acts on when it is there: esp-partuuid, chrony.conf)."""
         image, mnt = self.d + "/enrol.img", self.d + "/enrol"
         with open(image, "wb") as f:
             f.truncate(16 * 1024 * 1024)
@@ -560,11 +854,28 @@ class OnQemu(tub.OnSwtpm):
             self.assertEqual(run(argv, capture_output=True).returncode, 0, argv)
         with open(BOOT + "/initrd.pub", "rb") as f:
             initrd_public = f.read()
-        for name, content in (("local.bin", local), ("wg-boot.key", wg_private.encode() + b"\n"), ("initrd.pub", initrd_public)):
+        for name, content in (("local.bin", local), ("wg-boot.key", wg_private.encode() + b"\n"), ("initrd.pub", initrd_public),
+                              *sorted((extra or {}).items())):
             with open(os.open("%s/%s" % (mnt, name), os.O_WRONLY | os.O_CREAT, 0o600), "wb") as f:
                 f.write(content)
         self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
         return image, mnt
+
+    def esp_proof(self, said):
+        """Verify the shipped mount against partition 1 of the host-side disk image."""
+        esp = esp_mount(said)
+        self.assertIsNotNone(esp, "no REGALIA-E2E-ESP line")
+        self.assertEqual((esp["mount"], esp["target"], esp["type"], esp["modules-tree"]),
+                         ("ok", "/efi", "vfat", "absent"), esp)
+        disk_esp = run(["sfdisk", "--part-uuid", self.image, "1"],
+                      capture_output=True, text=True, check=True).stdout.strip().lower()
+        self.assertTrue(disk_esp, "the disk's ESP partition has no PARTUUID")
+        self.assertEqual(esp["partuuid"].lower(), disk_esp, esp)
+        self.assertEqual(set(esp["options"].split(",")), {"rw", "nosuid", "nodev", "noexec", "relatime"}, esp)
+        self.assertTrue({"fmask=0077", "dmask=0077"} <= set(esp["super-options"].split(",")), esp)
+        self.assertEqual(esp["probe"], "ok", esp)
+        self.assertEqual(esp["boot-competing"], "absent", esp)
+        print("boot proof: ESP", esp, file=sys.stderr)
 
     def test_a_host_boots_through_a_peer_and_with_no_peer_it_asks_for_the_recovery_key(self):
         # boot 1, ENROLMENT: nothing is enrolled and no credential is given. The client has no configuration and
@@ -575,12 +886,20 @@ class OnQemu(tub.OnSwtpm):
         image, mnt = self.enrolment_disk(local, self.keys["a", "boot"][0])
         said = self.boot("1-enrolment", enrol_disk=image, recovery=True)
         self.assertRegex(said, PROMPT.pattern.decode())
-        # with no file on the ESP the two units do not start (a path that is not there is fatal), and the console
-        # asks promptly: nothing waits on the socket for a client that never came
+        for unit, diagnostic in (
+            ("boot-render", "no site credential: expected pre-genesis skip"),
+            ("wg-boot", "regalia-wg-boot: expected pre-genesis skip"),
+            ("unlock", "regalia-unlock: expected pre-genesis skip"),
+        ):
+            with self.subTest(pre_genesis_unit=unit):
+                journal = initrd_unit(self, said, unit)
+                self.assertIn(diagnostic, journal, f"{unit} did not skip before credential setup")
+                self.assertNotRegex(journal, r"Failed (?:with result|to start|to set up credentials)|243/CREDENTIALS")
         print("boot 1: the console asked %.0f s after the guest started" % self.prompted_after, file=sys.stderr)
         self.assertLess(self.prompted_after, 120)
         self.assertIn("REGALIA-E2E-ENROLLED", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        self.esp_proof(said)
         self.assertEqual(run(["mount", "-o", "loop,ro", image, mnt], capture_output=True).returncode, 0)
         def text(name):
             with open("%s/%s" % (mnt, name)) as f:
@@ -614,7 +933,7 @@ class OnQemu(tub.OnSwtpm):
             return {"accepted": [{"label": label, "tpm_firmware_version": firmware,
                                   "pcrs": {"7": pcrs["7"], "12": pcr12}, "phases": {phase: {"11": built["pcr11"][phase]} for phase in attest.PHASES}}
                                  for label, built in images]}
-        loop, self.disk = self.partition(2)
+        loop, self.disk = self.partition(6)          # regalia-root: install-host.sh's sixth partition (#61 K61V-4)
         for peer in ("b", "c"):
             enrolment = unlock.Enrolment("a")
             wrapped = unlock.contribute(self.contributions[peer], self.m1, peer, "a", enrolment.public, enrolment.fingerprint)
@@ -635,14 +954,39 @@ class OnQemu(tub.OnSwtpm):
 
         expected = espcreds.record({name + ".cred": content for name, content in credentials.items()})
 
+        self.enrol_membership()
+
+        # Present invalid site data must reach render validation and block both
+        # consumers. The independent console agent can still open the volume.
+        bad_site = dict(credentials, **{"regalia.site": b"{"})
+        self.reference = reference(espcreds.pcr12({n + ".cred": c for n, c in bad_site.items()}))
+        said = self.boot("1a-bad-site", bad_site, recovery=True)
+        self.assertRegex(said, PROMPT.pattern.decode())
+        self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        self.assertNotIn("regalia-unlock: gave the key", said)
+        journal = initrd_unit(self, said, "boot-render")
+        self.assertIn("regalia.site", journal)
+        self.assertIn("Failed with result 'exit-code'", journal)
+        self.assertNotIn("expected pre-genesis skip", journal)
+        for unit in ("wg-boot", "unlock"):
+            journal = initrd_unit(self, said, unit)
+            self.assertNotRegex(journal, r"(?m)^(Starting|Started|Finished) |expected pre-genesis skip|243/CREDENTIALS")
+
         # boot 1b, A SEALED CREDENTIAL THAT DOES NOT DECRYPT (another machine's, or damaged): the client cannot
         # start, and the console asks, promptly: it asks from the start whatever the client does (#66, #70)
         broken = dict(credentials, **{"regalia.unlock-local": b"bm90IGEgY3JlZGVudGlhbA==\n"})
         self.reference = reference(espcreds.pcr12({n + ".cred": c for n, c in broken.items()}))
-        said = self.boot("1b-undecryptable", broken, recovery=True)
+        # The password agent holds the console while it waits for input. Give
+        # the ordered mesh and credential setup time to finish, then read the
+        # refusal from the retained initrd journal once recovery opens the disk.
+        said = self.boot("1b-undecryptable", broken, recovery=True, recovery_delay=15)
         self.assertRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        journal = initrd_unit(self, said, "unlock")
+        self.assertIn("Failed with result 'exit-code'", journal)
+        self.assertRegex(journal, r"243/CREDENTIALS|Failed to set up credentials")
+        self.assertNotIn("expected pre-genesis skip", journal)
         print("boot 1b: the console asked %.0f s after the guest started" % self.prompted_after, file=sys.stderr)
         self.assertLess(self.prompted_after, 120)
 
@@ -875,7 +1219,7 @@ class OnQemu(tub.OnSwtpm):
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after
-        # 150 s: neither systemd-cryptsetup (timeout=0) nor the root's device wait (rootflags=x-systemd.device-timeout=0;
+        # 150 s: neither systemd-cryptsetup (timeout=0) nor /var's device wait (systemd.mount-extra=...x-systemd.device-timeout=0, #61;
         # 90 s by default) gave up meanwhile. A WRONG key typed first only brings the prompt back (tries=0): no
         # emergency, no reboot. Nothing ends in a shell. Under TCG the long boots 8 and 9 would outlast the job, so they
         # need KVM; with REGALIA_EXPECT_KVM=1 (CI) its absence FAILS. The skip RETURNS: boots 8 and 9 stay the last ones,
@@ -972,7 +1316,13 @@ class OnQemu(tub.OnSwtpm):
         no_shell(self, said)
         self.assertEqual([e for e in self.events[since:] if e.get("event") == "unlock"], [])
 
-    def anchor_guest(self, envelopes):
+    def enrol_membership(self):
+        """Initialise the guest's anchor after the recovery boot; the next boot writes the matching ESP chain."""
+        chain = [self.signed(self.m1)]
+        self.anchor_guest(chain, initial=True)
+        self.chain = chain
+
+    def anchor_guest(self, envelopes, initial=False):
         """The guest's TPM anchor moved to the tip of `envelopes` while the guest is off (what regalia-esp-advance
         does on a running host, after the ESP holds the chain: node.esp_advance)."""
         sock = self.d + "/a-off.sock"
@@ -990,6 +1340,8 @@ class OnQemu(tub.OnSwtpm):
             membership.accept_chain(None, envelopes, self.signed({})["signature"]["key"])
             manifests = [e["manifest"] for e in envelopes]
             anchor = membership.HighWater("0x1500016", tcti=tcti, lock_path=self.d + "/a-hw.lock")
+            if initial:
+                anchor.define()
             anchor.anchor(len(manifests), membership.Store._digests(manifests))
             anchor.check(len(manifests))
             run(["tpm2_shutdown", "-c", "-T", tcti], capture_output=True, check=True)
@@ -998,6 +1350,685 @@ class OnQemu(tub.OnSwtpm):
             tpm.wait(30)
             if os.path.exists(tpm_log):
                 shutil.copyfile(tpm_log, BOOT + "/swtpm-anchor.log")   # self.d is removed after the test; the script keeps BOOT's
+
+
+@unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh (REGALIA_BOOT_CASES=verity)")
+class OnQemuVerity(OnQemu):
+    """THE VERITY /usr BOOTS (#61 K61V-4): the REAL image's /usr (build-rootfs.sh's rootfs.tar, with the test's two units
+    only), as an erofs image under dm-verity, on a disk install-host.sh laid out (its test mode).
+    Every boot proves what it booted: /usr is /dev/mapper/usr (verified, the root hash its UKI names), / a tmpfs, /var
+    the LUKS2 volume mounted by the initrd, the firmware entry the installer's. Then: a wrong usrhash, a tampered block,
+    the A/B slots and the fallback, and a broken factory /etc, each beside a boot that passes."""
+    test_a_host_boots_through_a_peer_and_with_no_peer_it_asks_for_the_recovery_key = None
+    LABEL = "regalia e2e"            # the entry e2e-enrol makes through bootnext, as install-host.sh's step 7 would
+    # node_exporter's EnvironmentFile, a link to /var that enrolment writes (00-regalia-etc.conf). The test's is
+    # the production rendering (metrics.node_exporter_args): its host's address in the guest, the web configuration
+    # (mutual TLS, regalia-kms-r1s.17) and the writers' textfile directories
+    NODE_EXPORTER = b"# the test's (MONITORING.md: metrics node-exporter-args renders a host's)\nARGS=\"--web.listen-address=127.0.0.1:9100\"\n"
+    # the test's monitoring CA, server certificate and client fixtures, made per boot of the test (ephemeral, this
+    # machine only): the production web.yml's RequireAndVerifyClientCert, as the test's scraper would meet it
+    NODE_EXPORTER_TLS = None
+    CHRONY = b"# the test's: two NTS servers no guest reaches (chronyd runs, and synchronises with nothing)\nserver 198.18.3.2 iburst nts\nserver 198.18.3.3 iburst nts\n"
+    # THE PER-HOST FILES (regalia-kms-r1s.8), each at its /var name (e2e-enrol writes them as an operator does): what the
+    # image's gates read. The node units' gate, node.json, is NOT written: the guest is no member of a membership, so
+    # those units must stay skipped, which is their gate's other half shown
+    RULESET_VAR = "lib/regalia-etc/nftables.d/regalia-kms.nft"           # under /var
+    AUDIT_ENV_VAR = "lib/regalia-etc/regalia/audit-ship.env"
+    # the exporter's per-host EnvironmentFile, on /var (00-regalia-etc.tmpfiles.conf's L+): its absence skips the unit
+    EXPORTER_VAR = "lib/regalia-etc/default/prometheus-node-exporter"
+    NODE_UNITS = ("regalia-authtime.service", "regalia-site-check.service", "regalia-wg-apply.service", "regalia-wg-apply.path",
+                  "regalia-boot-session.service", "regalia-admission.service", "regalia-sync.service", "regalia-etcd.service",
+                  "regalia-esp-advance.service", "regalia-esp-advance.path")
+    KMS_DROPINS = ("/usr/lib/systemd/system/regalia-kms.service.d/10-restore-pending.conf",
+                   "/usr/lib/systemd/system/regalia-kms.service.d/apparmor.conf", "/usr/lib/systemd/system/regalia-kms.service.d/firewall.conf",
+                   "/usr/lib/systemd/system/regalia-kms.service.d/hardening.conf", "/usr/lib/systemd/system/regalia-kms.service.d/memlock.conf",
+                   "/run/systemd/generator/regalia-kms.service.d/50-regalia-credentials.conf")
+
+    def per_host_files(self):
+        """The enrolment disk's per-host files (regalia-kms-r1s.8): this guest's firewall, rendered by firewall.py from its
+        site configuration; an audit collector configuration the shippers' own check accepts (a TEST CA and client
+        certificate made here, valid from a day ago, a receipt key), for a collector no guest reaches; a TEST PIN, which
+        the guest seals as seal-hsm-pin.sh does."""
+        import datetime
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        now = datetime.datetime.now(datetime.timezone.utc)
+        def certificate(subject, key, issuer, signer, ca):
+            builder = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+                       .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer)])).public_key(key.public_key())
+                       .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+                       .not_valid_after(now + datetime.timedelta(days=30))
+                       .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+            return builder.sign(signer, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+        ca_key, client_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+        receipt = Ed25519PrivateKey.generate().public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        return {"regalia-kms.nft": firewall.render(self.site("a")).encode(),
+                "audit-ship.env": b"COLLECTOR=https://198.18.3.1:6514\nSITE=site-a\n",
+                "audit-ship-client.crt": certificate("node a (e2e)", client_key, "e2e collector CA", ca_key, False),
+                "audit-ship-client.key": client_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                                  serialization.NoEncryption()),
+                "audit-ship-collector-ca.pem": certificate("e2e collector CA", ca_key, "e2e collector CA", ca_key, True),
+                "audit-ship-collector-receipt.pub": receipt.hex().encode() + b"\n",
+                "kms-e2e.pin": b"e2e-test-pin-not-a-secret"}
+
+    def var_rename(self, pairs):
+        """Renames files on the guest's /var (the LUKS2 volume, partition 6) while it is off: [(old, new)], each under
+        /var. Opened with the recovery key (keyslot 0, as the console takes it), closed again."""
+        loop, part = self.partition(6)
+        name, mnt = "regalia-e2e-var", self.d + "/var"
+        os.makedirs(mnt, exist_ok=True)
+        opened = run(["cryptsetup", "open", "--key-slot", "0", "--key-file", "-", part, name], input=tub.RECOVERY, capture_output=True)
+        try:
+            self.assertEqual(opened.returncode, 0, opened.stderr)
+            mounted = run(["mount", "/dev/mapper/" + name, mnt], capture_output=True)
+            self.assertEqual(mounted.returncode, 0, mounted.stderr)
+            try:
+                for old, new in pairs:
+                    os.rename(os.path.join(mnt, old), os.path.join(mnt, new))
+            finally:
+                self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
+        finally:
+            run(["cryptsetup", "close", name], capture_output=True)
+            run(["losetup", "-d", loop], capture_output=True)
+
+    def var_write(self, name, content, mode=None, group=None):
+        """Writes `content` to `name` on the guest's /var (the LUKS2 volume, partition 6) while it is off, the
+        var_rename's write half (same key, same mount). `mode` and `group` (a name, resolved to the guest's
+        gid from the image's factory /etc/group) are applied to the file when given: the server key's
+        0640 root:prometheus, as e2e-enrol and MONITORING.md give it to the node."""
+        loop, part = self.partition(6)
+        mnt = self.d + "/var"
+        os.makedirs(mnt, exist_ok=True)
+        opened = run(["cryptsetup", "open", "--key-slot", "0", "--key-file", "-", part, "regalia-e2e-var"], input=tub.RECOVERY, capture_output=True)
+        try:
+            self.assertEqual(opened.returncode, 0, opened.stderr)
+            mounted = run(["mount", "/dev/mapper/regalia-e2e-var", mnt], capture_output=True)
+            self.assertEqual(mounted.returncode, 0, mounted.stderr)
+            try:
+                path = os.path.join(mnt, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(content)
+                if mode is not None:
+                    os.chmod(path, mode)
+                if group is not None:
+                    gid = self._guest_gid(group)
+                    os.chown(path, 0, gid)
+            finally:
+                self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
+        finally:
+            run(["cryptsetup", "close", "regalia-e2e-var"], capture_output=True)
+            run(["losetup", "-d", loop], capture_output=True)
+
+    def _guest_gid(self, name):
+        """The gid of `name` in the image's factory /etc/group (the guest's, not the runner's): the image's
+        accounts are in the factory copy, and the guest's /etc/group is a copy of it at every boot. The group
+        file is REGALIA_BOOT_DIR's guest-factory-group, which unlock-boot-qemu.sh keeps from the guest's tree
+        before its deletions (the guest's tree and the build root are gone before the test runs). The gid is
+        resolved from the guest's own file ONLY: if it is missing the write fails (the gid is the image's; the
+        runner's group table is a different set of numbers and would silently give the key a wrong group).
+        e2e-enrol's install -g prometheus resolves it from the guest's own /etc/group at enrolment, so the two
+        match; a guest whose /etc/group lacks the group cannot stage the key either, and a failure here says so
+        instead of chowning to a runner number."""
+        factory = "%s/guest-factory-group" % BOOT
+        with open(factory) as f:
+            for line in f:
+                if line.startswith(name + ":"):
+                    return int(line.split(":")[2])
+        self.fail("no group %r in the image's factory /etc/group (%s): the guest's gid is its own, not the "
+                  "runner's, so the key's group is unresolvable here" % (name, factory))
+
+    def per_host_started(self, said):
+        """The per-host units (regalia-kms-r1s.8), with this host's files on /var: enabled by the image under /usr, gated on
+        them, started at this boot with nothing under /etc/systemd/system (proven(): etc-links=0). The firewall loaded
+        (firewall.py's table, input on drop) and the KMS behind it, its PIN credential named by the image's generator;
+        every trail's shipper started and its prune timer armed. The node units stay skipped: no node.json."""
+        units = unit_states(said)
+        nft = units.get("nftables.service")
+        self.assertIsNotNone(nft, "no line for nftables.service")
+        self.assertEqual((nft["condition"], nft["active"], nft["result"]), ("yes", "active", "success"), nft)
+        self.assertEqual(firewall_state(said), {"table": "loaded", "input-policy": "drop", "ruleset-file": "present"})
+        self.assertEqual(units["regalia-kms.service"]["assert"], "yes", units["regalia-kms.service"])
+        merged = kms_unit(said)
+        self.assertIsNotNone(merged, "no REGALIA-E2E-KMSUNIT line")
+        for path in self.KMS_DROPINS:
+            self.assertIn(path, merged["dropins"], "regalia-kms.service runs without %s" % path)
+        self.assertFalse([p for p in merged["dropins"] if p.startswith("/etc/")], merged["dropins"])
+        for trail in trails.TRAILS:
+            ship, prune = units.get("regalia-audit-ship@%s.service" % trail), units.get("regalia-audit-prune@%s.timer" % trail)
+            self.assertIsNotNone(ship, "no line for regalia-audit-ship@%s: the image does not enable it" % trail)
+            self.assertEqual(ship["condition"], "yes", (trail, ship))
+            self.assertGreater(ship["started"], 0, "regalia-audit-ship@%s never started (its check refused the configuration?) %r" % (trail, ship))
+            self.assertIsNotNone(prune, "no line for regalia-audit-prune@%s.timer: the image does not enable it" % trail)
+            self.assertEqual((prune["condition"], prune["active"]), ("yes", "active"), (trail, prune))
+        for unit in self.NODE_UNITS:
+            self.assertIn(unit, units, "no line for %s: the image does not enable it" % unit)
+            self.assertEqual((units[unit]["condition"], units[unit]["started"]), ("no", 0), (unit, units[unit]))
+        print("boot proof: per host: nftables %s, table %s, %d shippers started, KMS drop-ins %s" % (
+            nft["active"], firewall_state(said)["table"], sum(units["regalia-audit-ship@%s.service" % t]["started"] > 0 for t in trails.TRAILS),
+            ",".join(p.rsplit("/", 1)[1] for p in merged["dropins"])), file=sys.stderr)
+
+    def setUp(self):
+        for name in ("e2e-b.efi", "e2e-c.efi", "e2e-badhash.efi", "usr-a.json", "usr-b.json", "usr-c.json"):
+            self.assertTrue(os.path.exists("%s/%s" % (BOOT, name)), "REGALIA_BOOT_DIR has no %s: built without REGALIA_BOOT_CASES=verity" % name)
+        super().setUp()
+        self.usr = {}
+        for slot in "abc":
+            with open("%s/usr-%s.json" % (BOOT, slot)) as f:
+                self.usr[slot] = json.load(f)["usr"]
+        installs = [n for n in os.listdir(BOOT + "/install") if n.startswith("install-") and n.endswith(".json")]
+        self.assertEqual(len(installs), 1, installs)
+        with open(BOOT + "/install/" + installs[0]) as f:
+            self.installed = json.load(f)
+        self.assertEqual((self.installed["layout"], self.installed["usr"]["roothash"]), ("verity-ab", self.usr["a"]["roothash"]))
+        self.machine_id = None
+        self.exporter_materials = None
+
+    def exporter_materials_ready(self, configured=True):
+        """regalia-kms-r1s.17: the exporter's per-host inputs on the enrolment disk. `configured`: the production
+        rendering (metrics.node_exporter_args, this guest's site: the host's underlay address, the web
+        configuration, the writers' directories) and the repository's own web.yml (mutual TLS 1.3,
+        RequireAndVerifyClientCert), the server and client material the test's: a monitoring CA, this node's server
+        certificate (the name its SAN carries, the host's underlay IP), a trusted client certificate, and a client
+        certificate of ANOTHER CA (the wrong-CA case). Without it (the enrolment boot, which must show the unit
+        SKIPPED, its journal the condition line) the disk carries only the package's own plain ARGS (main's fixture:
+        --web.listen-address=127.0.0.1:9100, no web configuration): the file is the package's, and the guard's job
+        is to keep it from starting. All of it ephemeral, this machine only: the production image and its artifacts
+        never carry it (the enrolment disk is the test's, and is the guest's only channel)."""
+        if not configured:
+            return {"node-exporter.default": self.NODE_EXPORTER}
+        if self.exporter_materials is not None:
+            return self.exporter_materials
+        import datetime
+        import ipaddress
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        from deploy.baremetal import metrics
+        now = datetime.datetime.now(datetime.timezone.utc)
+        def certificate(cn, key, issuer, signer, ca, san=None):
+            builder = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
+                       .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer)]))
+                       .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                       .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
+                       .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+            if san:
+                builder = builder.add_extension(x509.SubjectAlternativeName([x509.IPAddress(san)]), critical=False)
+            return builder.sign(signer, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+        def key(key_):
+            return key_.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        host_ip = ipaddress.IPv4Address(UNDERLAY["a"])
+        monitoring_ca_key, server_key, client_key, foreign_key = (ec.generate_private_key(ec.SECP256R1()) for _ in range(4))
+        monitoring_ca = certificate("e2e monitoring CA", monitoring_ca_key, "e2e monitoring CA", monitoring_ca_key, True)
+        server = certificate(UNDERLAY["a"], server_key, "e2e monitoring CA", monitoring_ca_key, False, san=host_ip)
+        trusted_client = certificate("e2e scraper", client_key, "e2e monitoring CA", monitoring_ca_key, False)
+        # the wrong-CA case: a CA of its own, whose certificate the production web.yml's client_ca_file does not hold
+        foreign_ca_key = ec.generate_private_key(ec.SECP256R1())
+        foreign_ca = certificate("e2e foreign CA", foreign_ca_key, "e2e foreign CA", foreign_ca_key, True)
+        wrong_client = certificate("e2e foreign scraper", foreign_key, "e2e foreign CA", foreign_ca_key, False)
+        cfg = self.site("a")   # node_exporter_args reads only host_ipv4, and this host's is the guest's own
+        args = b"ARGS=\"" + metrics.node_exporter_args(cfg).encode() + b"\"\n"
+        with open("%s/deploy/baremetal/node-exporter/web.yml" % os.getcwd(), "rb") as f:
+            web_yml = f.read()
+        # the file names on the enrolment disk are what e2e-enrol and e2e-report expect (node-exporter.* for the
+        # /var staging, monitoring-ca.pem and client.* for the probes' inputs, read from /mnt/enrol directly)
+        self.exporter_materials = {"node-exporter.default": args, "node-exporter.web.yml": web_yml,
+                                   "node-exporter.server.pem": server, "node-exporter.server.key": key(server_key),
+                                   "monitoring-ca.pem": monitoring_ca,
+                                   "node-exporter.client.crt": trusted_client, "node-exporter.client.key": key(client_key),
+                                   "node-exporter.client-wrong.crt": wrong_client, "node-exporter.client-wrong.key": key(foreign_key)}
+        return self.exporter_materials
+
+    def proven(self, said, slot, entry=True):
+        """What every boot that reached the system shows (the proof): /usr from dm-verity, verified, under the root hash
+        of `slot`'s image; / a tmpfs; /var the LUKS2 mapping, mounted in the initrd; the firmware entry the installer's
+        (`entry`); nothing enabled under /etc; one machine ID, kept on /var, boot after boot."""
+        self.esp_proof(said)
+        self.assertIn("REGALIA-E2E-BINFMT mount=ok", said, "BINFMT_MOUNT_AFTER_SWITCH_ROOT (r1s.18)")
+        proof = verity_proof(said)
+        self.assertIsNotNone(proof, "no REGALIA-E2E-VERITY line: the report did not run")
+        # / is the tmpfs root=tmpfs makes (findmnt names its source "rootfs")
+        self.assertTrue(proof["root"].endswith(":tmpfs"), proof)
+        self.assertEqual(dict(proof, root=None), {"usr": "/dev/mapper/usr:erofs", "root": None, "var": "/dev/mapper/root:ext4",
+                                                  "status": "verified", "roothash": self.usr[slot]["roothash"]})
+        self.assertIn("usrhash=" + self.usr[slot]["roothash"], re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1).split())
+        self.assertRegex(said, r"REGALIA-E2E-VARMOUNT initrd=Mounted sysroot-var\.mount")
+        current, label = boot_entry(said)
+        if entry:
+            self.assertEqual(label, self.LABEL, "BootCurrent %s is not the installer's entry" % current)
+        seen = machine(said)
+        self.assertIsNotNone(seen)
+        self.assertEqual(seen["etc-links"], "0", "something was enabled under /etc (a first boot's preset pass?)")
+        self.assertRegex(seen["id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(seen["id"], seen["kept"], "the machine ID is not the one kept on /var")
+        if self.machine_id:
+            self.assertEqual(seen["id"], self.machine_id, "the machine ID changed between boots")
+        self.machine_id = seen["id"]
+        print("boot proof: usrhash=%s /usr %s, / %s, /var %s, BootCurrent %s (%s), first-boot=%s" % (
+            proof["roothash"][:16], proof["usr"], proof["root"], proof["var"], current, label, seen["first-boot"]), file=sys.stderr)
+        # every boot is a first boot (/etc starts empty): systemd-firstboot runs, and asks nothing (the factory /etc
+        # has the locale, the time zone and the accounts), nor does the preset pass enable anything (etc-links above)
+        self.assertNotRegex(said, r"Please enter (?:system locale|timezone|a new root password|system keymap|hostname)|Please choose your|Please configure your system")
+        firstboot = unit_states(said).get("systemd-firstboot.service")
+        print("boot proof: systemd-firstboot.service %s" % (firstboot,), file=sys.stderr)
+        no_shell(self, said)
+        return proof
+
+    def started(self, said, exporter="none"):
+        """The image's own units, enabled under /usr, ran: the factory /etc, the system users, AppArmor with the KMS's
+        profile, chronyd, node_exporter, and the KMS's main process (started is what is shown, not serving: the test
+        gives it no configuration). Not `systemctl is-enabled`: it counts links under /etc and /run only, and says
+        "disabled" for a unit the image wants from /usr (measured on the first local run); started is the proof.
+        `exporter` (regalia-kms-r1s.17): the per-host EnvironmentFile is on /var, so the exporter is configured
+        (active, its main process started) or skipped (its ConditionPathExists says no)."""
+        units = unit_states(said)
+        self.assertIn("REGALIA-E2E-FACTORY assert=yes", said)
+        for unit in ("regalia-etc-factory.service", "systemd-sysusers.service", "apparmor.service"):
+            self.assertEqual((units[unit]["active"], units[unit]["result"]), ("active", "success"), (unit, units[unit]))
+        self.assertEqual(units["chrony.service"]["active"], "active", units["chrony.service"])
+        self.assertGreater(units["chrony.service"]["started"], 0, units["chrony.service"])
+        if exporter == "configured":
+            self.assertEqual(units["prometheus-node-exporter.service"]["active"], "active", units["prometheus-node-exporter.service"])
+            self.assertGreater(units["prometheus-node-exporter.service"]["started"], 0, units["prometheus-node-exporter.service"])
+        elif exporter == "skipped":
+            self.exporter_skipped(said, units)
+        self.assertGreater(units["regalia-kms.service"]["started"], 0, "regalia-kms.service's main process never started")
+        self.per_host_started(said)
+        self.assertRegex(said, r"REGALIA-E2E-APPARMOR enabled=Y regalia-kms=regalia-kms \(enforce\) etc-passwd=present")
+        # chronyd confined by its profile in enforce mode while it reads /etc/chrony/regalia.conf through the link to /var
+        self.assertRegex(said, r"REGALIA-E2E-CHRONYD confined=\S*chronyd\S* \(enforce\)")
+
+    def exporter_skipped(self, said, units=None):
+        """regalia-kms-r1s.17, AC1: the enabled exporter, with its per-host EnvironmentFile absent (the L+ link to
+        /var dangling), is SKIPPED, not failed: its ConditionPathExists says no, its main process never started, it
+        has retried nothing (no restarts, no start limit, its Result is not resources) and it holds no listener.
+        A mutant that removes the guard makes the unit start, and a mutant that starts it on the package default
+        makes it listen: both fail these lines by name. (The journal is the boot-scoped exporter's own words: a unit
+        that has retried or failed names its cause there.)"""
+        units = units or unit_states(said)
+        state = exporter_state(said)
+        self.assertIsNotNone(state, "no REGALIA-E2E-EXPORTER line: the report did not run")
+        self.assertEqual(state["state"], "inactive/dead/no", "the exporter is not condition-skipped: %r" % state)
+        self.assertEqual(state["result"], "success", state)
+        self.assertEqual(state["restarts"], "0", "the exporter retried (a start limit would follow): %r" % state)
+        self.assertNotRegex(state["journal"], r"Failed to load environment|Failed with result|Start request|limit",
+                            "the exporter's journal says it failed or retried: %r" % state)
+        # MEASURED: no exporter socket on any address (a package-default start would show :9100 on the wildcard)
+        self.assertEqual(state["listen"], "none",
+                         "the exporter holds a listener with no per-host configuration: %r" % state)
+        # the /etc link is present (the factory copy). Its target on /var: the guard is on /var (the persistent
+        # name), not /etc (always present). On AC1's boot (v2-unconfigured) the target is absent (the dangling
+        # link that made build 8 fail); on the enrolment boot (v1) e2e-enrol writes it AFTER the condition was
+        # already evaluated, so the target is present even though the unit is still skipped. The etctarget
+        # assertion lives at the v2-unconfigured call site, not here.
+        self.assertNotEqual(state["etclink"], "none", "no /etc link: the factory copy is missing: %r" % state)
+        self.assertEqual(units["prometheus-node-exporter.service"]["started"], 0, units["prometheus-node-exporter.service"])
+        self.assertNotEqual(units["prometheus-node-exporter.service"]["active"], "active", units["prometheus-node-exporter.service"])
+        self.assertEqual(units["prometheus-node-exporter.service"]["result"], "success",
+                         "the exporter is failed (the package's environment file is gone): %r" % units["prometheus-node-exporter.service"])
+        # an unconfigured host has no failed units: the skipped exporter does not degrade it. A failed unit
+        # (the build-8 shape: start limit, result resources) would show up here
+        self.assertEqual(state["failed_units"], "0",
+                         "the unconfigured host has failed units (the exporter's skip should not degrade it): %r" % state)
+        print("boot proof: the skipped exporter: no listener, etctarget=%s, failed-units=%s, settled=%s" % (
+            state["etctarget"], state["failed_units"], state["settled"]), file=sys.stderr)
+
+    def exporter_configured(self, said):
+        """regalia-kms-r1s.17, AC2: with the per-host ARGS and the mutual-TLS web.yml staged, the exporter is active,
+        holds exactly the listener its ARGS configure (127.0.0.1:9100 in the test), and serves the metrics only to
+        the client the monitoring CA authenticated: the report's probe cases, by name (a regression to the package
+        default, every address with no TLS, fails the listen line and the probes alike)."""
+        state = exporter_state(said)
+        self.assertIsNotNone(state, "no REGALIA-E2E-EXPORTER line: the report did not run")
+        self.assertEqual(state["state"], "active/running/yes", "the exporter did not start on its own configuration: %r" % state)
+        self.assertEqual(state["restarts"], "0", state)
+        self.assertNotRegex(state["journal"], r"Failed to load environment|Failed with result|limit", state)
+        # the bind address is kept: the host's underlay IP (192.0.2.10 in the test) on 9100 only, not the wildcard
+        # (a package-default regression would show *:9100 or 0.0.0.0:9100, and no TLS)
+        listen_address = "%s:9100" % UNDERLAY["a"]
+        self.assertEqual(state["listen"], listen_address,
+                         "the exporter does not listen on exactly %s (the package default, every address, "
+                         "would show more): %r" % (listen_address, state))
+        # the server key's mode and owner: 0640 root:prometheus (the image's gid), as e2e-enrol and
+        # MONITORING.md give it to the node. A world-readable key (0644 root:root, the runner's default
+        # umask) would pass the test even if the exporter's group access to its key were broken
+        self.assertEqual(state["key"], "root:prometheus:640",
+                         "the server key is not 0640 root:prometheus (a looser mode would hide a broken "
+                         "group access): %r" % state)
+        probes = exporter_probes(said)
+        self.assertIn("trusted", probes, "no trusted probe: the web material was not staged")
+        # the trusted client (signed by the monitoring CA) gets 200 with positive node_ metrics
+        self.assertRegex(probes["trusted"], r"^ok 200 \d+$",
+                         "the trusted client's metrics (must be 200 with at least one node_ line): %r" % probes)
+        self.assertGreater(int(probes["trusted"].split()[-1]), 0,
+                           "the trusted client got no metrics: %r" % probes)
+        # the no-cert case: the server's RequireAndVerifyClientCert rejects it at the TLS layer. The probe must
+        # report an explicit TLS refusal (a client-certificate error), not a server-verification failure
+        self.assertIn("missing", probes, "no missing-cert probe")
+        self.assertTrue(probes["missing"].startswith("refused"),
+                        "the missing-cert probe did not fail with an explicit TLS refusal: %r" % probes)
+        self.assertIn("wrong", probes, "no wrong-CA probe")
+        # the wrong-CA case: the client cert is from a CA the server's client_ca_file does not hold. The server
+        # rejects it at the TLS layer (unknown CA), not at the HTTP layer
+        self.assertTrue(probes["wrong"].startswith("refused"),
+                        "the wrong-CA probe did not fail with an explicit TLS refusal: %r" % probes)
+        # plaintext: the server is TLS 1.3 only; a non-TLS connection is refused (a regression to the package
+        # default, which serves plaintext, would show "ok" here)
+        self.assertIn("plaintext", probes, "no plaintext probe")
+        self.assertTrue(probes["plaintext"].startswith("refused"),
+                        "plaintext was accepted (the server is not TLS-only): %r" % probes)
+        print("boot proof: the configured exporter on %s:9100, mTLS only: %r" % (UNDERLAY["a"], probes), file=sys.stderr)
+
+    def write_slot_b(self, slot):
+        """The updater's step, by hand: `slot`'s image into usr-b and usr-b-verity (partitions 4 and 5), their PARTUUIDs
+        set to its root hash's halves, as the updater must (systemd-veritysetup-generator finds them by those)."""
+        for number, name in ((4, "usr.erofs"), (5, "usr.verity")):
+            loop, part = self.partition(number)
+            try:
+                done = run(["dd", "if=%s/usr-%s/%s" % (BOOT, slot, name), "of=" + part, "bs=4M", "conv=fsync", "status=none"], capture_output=True)
+            finally:
+                run(["losetup", "-d", loop], capture_output=True)
+            self.assertEqual(done.returncode, 0, "HOST SLOT B WRITE FAILED: slot %s partition %d (%s): %r" % (slot, number, name, done.stderr))
+        for number, key in ((4, "usr_partuuid"), (5, "usr_verity_partuuid")):
+            done = run(["sfdisk", "--part-uuid", self.image, str(number), self.usr[slot][key]], capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        # Reattach after the GPT writes so blkid reads the new partition table. Diagnose the fixture's on-disk pair
+        # before QEMU starts, without activating dm-verity, formatting a tree, or repairing anything.
+        record = self.usr[slot]
+        loop, data = self.partition(4)
+        try:
+            hashes, appeared = wait_for_partition(loop, 5)
+            self.assertIsNotNone(appeared, "HOST SLOT B HASH PARTITION NOT READY: %s after %.1f s" % (hashes, PARTITION_WAIT))
+            for number, part, key in ((4, data, "usr_partuuid"), (5, hashes, "usr_verity_partuuid")):
+                probe = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", part], capture_output=True, text=True)
+                self.assertEqual(probe.returncode, 0, "HOST SLOT B PARTUUID READ FAILED: slot %s partition %d (%s), rc=%d: %s" % (
+                    slot, number, part, probe.returncode, probe.stderr))
+                observed = probe.stdout.strip().lower()
+                self.assertEqual(observed, record[key], "HOST SLOT B PARTUUID MISMATCH: slot %s partition %d (%s), expected %s, got %s" % (
+                    slot, number, part, record[key], observed))
+            verified = run(["veritysetup", "verify", data, hashes, record["roothash"]], capture_output=True, text=True)
+            self.assertEqual(verified.returncode, 0, "HOST SLOT B VERITY VERIFY FAILED: slot %s data=%s hashes=%s roothash=%s rc=%d: %s" % (
+                slot, data, hashes, record["roothash"], verified.returncode, verified.stderr))
+            print("HOST SLOT B VERIFIED: slot %s data=%s hashes=%s roothash=%s PARTUUIDs=%s/%s" % (
+                slot, data, hashes, record["roothash"], record["usr_partuuid"], record["usr_verity_partuuid"]), file=sys.stderr)
+        finally:
+            run(["losetup", "-d", loop], capture_output=True)
+
+    def flip(self, number, offset):
+        """One byte of partition `number` at `offset` inverted (run twice: put back)."""
+        loop, part = self.partition(number)
+        try:
+            fd = os.open(part, os.O_RDWR)
+            try:
+                byte = os.pread(fd, 1, offset)
+                os.pwrite(fd, bytes([byte[0] ^ 0xFF]), offset)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            run(["losetup", "-d", loop], capture_output=True)
+        return byte[0]
+
+    def test_the_verity_usr_boots(self):
+        # boot v1, ENROLMENT, as OnQemu's boot 1, on a host's NVRAM kept from here on: the recovery key typed, the
+        # credentials sealed, and the installer's firmware entry made on the running guest (install-host.sh's step 7,
+        # through bootnext; its test mode makes none). First an entry carrying LOAD OPTIONS: refused, and deleted again
+        local = os.urandom(32)
+        image, mnt = self.enrolment_disk(local, self.keys["a", "boot"][0],
+                                         extra={"esp-partuuid": self.installed["partuuids"]["esp"].encode(), "chrony.conf": self.CHRONY,
+                                                **self.exporter_materials_ready(configured=False), **self.per_host_files()})
+        said = self.boot("v1-enrolment", enrol_disk=image, recovery=True, nvram="host")
+        self.assertIn("REGALIA-E2E-ENROLLED", said)
+        self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        self.proven(said, "a", entry=False)          # (the firmware's own removable-media entry: none was installed yet)
+        # main's v1 (c617e2402) asserts no unit states on the enrolment boot: the per-host files (chrony.conf,
+        # node-exporter.default, the firewall ruleset, the audit config) are written by e2e-enrol AFTER
+        # multi-user.target is reached, so every ConditionPathExists-gated unit (chrony, the exporter, the
+        # shippers, nftables) has already been evaluated and skipped by the time e2e-enrol runs. started() is
+        # main's later boots' (v2-control, v5, v6, v9). The one addition of this bead (regalia-kms-r1s.17):
+        # the exporter is SKIPPED, by name — its per-host file is the package's own plain ARGS (main's fixture,
+        # --web.listen-address=127.0.0.1:9100, no --web.config.file), and the guard's ConditionPathExists
+        # keeps the unit held (inactive/dead/no, no restarts, no listener, failed-units=0, the journal the
+        # condition line, UNFILTERED). The order is declared, not luck: regalia-e2e-enrol.service is
+        # After=prometheus-node-exporter.service, so the guard is evaluated before e2e-enrol writes the
+        # per-host file. (AC1's own boot is v2-unconfigured: the same disk with the file moved aside, so the
+        # guard holds for its absence too.)
+        self.exporter_skipped(said, unit_states(said))
+        self.assertEqual(run(["mount", "-o", "loop,ro", image, mnt], capture_output=True).returncode, 0)
+        def text(name):
+            with open("%s/%s" % (mnt, name)) as f:
+                return f.read()
+        try:
+            sealed = {name: "".join(text(name).split()) for name in ("unlock-local.cred", "wg-boot.cred")}
+            pcrs = {str(i): "".join(text("pcr%d" % i).split()).lower() for i in (7, 11, 12)}
+            options = (text("entry-options.rc").strip(), text("entry-options.log"))
+            made = (text("entry.rc").strip(), text("entry.log"), text("entries.txt"))
+        finally:
+            self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
+        print("boot v1: the entry with options: rc %s: %s" % (options[0], options[1].strip()[:400]), file=sys.stderr)
+        print("boot v1: the installer's entry: rc %s: %s\n%s" % (made[0], made[1].strip()[:300], made[2].strip()[:600]), file=sys.stderr)
+        self.assertEqual(options[0], "3", options[1])
+        self.assertRegex(options[1], r"REFUSED Refused: Boot[0-9A-F]{4} carries load options \(optional data\): an installed entry passes none; "
+                                     r"Boot[0-9A-F]{4}, just created, was deleted again")
+        self.assertNotIn("e2e-options", made[2])
+        self.assertEqual(made[0], "0", made[1])
+        self.assertIn(self.LABEL, made[2])
+        with open(BOOT + "/e2e.record.json") as f:
+            record = json.load(f)
+        self.assertEqual(record["usr_roothash"], self.usr["a"]["roothash"])
+        self.assertEqual(pcrs["11"], record["pcr11"]["system"])
+        records = {}
+        for name in ("e2e-b", "e2e-c", "e2e-badhash"):
+            with open("%s/%s.record.json" % (BOOT, name)) as f:
+                records[name] = json.load(f)
+        firmware = self.reference["tpm_firmware_version"]
+
+        def reference(pcr12, images=(("e2e", record),)):
+            return {"accepted": [{"label": label, "tpm_firmware_version": firmware,
+                                  "pcrs": {"7": pcrs["7"], "12": pcr12}, "phases": {phase: {"11": built["pcr11"][phase]} for phase in attest.PHASES}}
+                                 for label, built in images]}
+        loop, self.disk = self.partition(6)
+        for peer in ("b", "c"):
+            enrolment = unlock.Enrolment("a")
+            wrapped = unlock.contribute(self.contributions[peer], self.m1, peer, "a", enrolment.public, enrolment.fingerprint)
+            epoch, secret = enrolment.open(wrapped, peer)
+            unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
+        del local, secret
+        run(["losetup", "-d", loop], capture_output=True)
+        device = "/dev/disk/by-partlabel/regalia-root"
+        credentials = {"regalia.unlock-local": sealed["unlock-local.cred"].encode() + b"\n",
+                       "regalia.wg-boot-key": sealed["wg-boot.cred"].encode() + b"\n",
+                       "regalia.site": bootcreds.site_document(self.site("a"), device)}
+        expected = espcreds.record({name + ".cred": content for name, content in credentials.items()})
+
+        self.enrol_membership()
+
+        # boot v2, THE UNCONFIGURED BOOT (regalia-kms-r1s.17, AC1): the same disk, but the exporter's per-host
+        # EnvironmentFile moved aside on /var (its L+ link now dangles: the factory /etc's copy is the package's
+        # own). The enabled exporter must be SKIPPED, not failed: no start, no restart, no start limit, no
+        # listener, and the host's units settle the same way as the control's (the KMS's AssertPathExists holds:
+        # its file is the ruleset's, not the exporter's)
+        self.reference = reference(expected["pcr12"])
+        self.var_rename([(self.EXPORTER_VAR, self.EXPORTER_VAR + ".aside")])
+        since = len(self.events)
+        said = self.boot("v2-unconfigured", credentials, nvram="host")
+        unattended(self, said)
+        self.proven(said, "a")
+        self.started(said, exporter="skipped")
+        # AC1's own: the per-host file is genuinely absent (moved aside on /var), so the /etc link dangles.
+        # A mutant that removes the guard would start the unit here, and the etctarget line would still say
+        # "present" (the file is on /var from v1's enrolment) — the state line catches it, not this one.
+        self.assertEqual(exporter_state(said)["etctarget"], "absent",
+                         "the /etc link resolves: the per-host file is on /var (the unit should have started): %r"
+                         % exporter_state(said))
+        # AC1 as written: on an otherwise healthy unconfigured image, systemctl is-system-running reports
+        # running. The report is a oneshot of multi-user.target, so its own is-system-running reads "starting";
+        # the settled state comes from the test's probe that runs after the target's last job (the report's
+        # systemd-run --on-active=5s, outside the boot transaction)
+        self.assertEqual(exporter_state(said)["settled"], "running",
+                         "the unconfigured host did not settle to running (a failed unit would hold it degraded): %r"
+                         % exporter_state(said))
+        self.assertIn(("unlock", "a", "ALLOW"), [(e["event"], e["subject"], e["outcome"]) for e in self.events[since:]])
+
+        # boot v2c, THE CONTROL (AC2): the per-host file back — the CONFIGURED one (v2-unconfigured moved the
+        # package's plain ARGS aside as .aside; this writes the production rendering to the real name and keeps
+        # the package's file as .enrol), unattended through a peer, from the installer's firmware entry; the
+        # proof, and the image's units started from their enablement under /usr. The exporter is now ACTIVE:
+        # its ConditionPathExists holds, it listens on the host's underlay address on 9100 only, and serves
+        # metrics only to the client the monitoring CA authenticated (the report's probe cases, by name). The
+        # disk has no chrony.conf (the test's guest's chronyd never starts: main's boot 1 shows it), so its
+        # units run as main's v2 showed them
+        self.var_rename([(self.EXPORTER_VAR + ".aside", self.EXPORTER_VAR + ".enrol")])
+        materials = self.exporter_materials_ready()
+        self.var_write(self.EXPORTER_VAR, materials["node-exporter.default"])
+        # the web configuration and server material (the v2c exporter's --web.config.file and its TLS
+        # certificates) must be on /var, under the image's /var name (/var/lib/regalia-etc/regalia/
+        # node-exporter/, linked by /etc/regalia): the enrolment disk is only attached on v1, and
+        # e2e-enrol writes them to /var only if they are on the disk. The v1 disk carries the plain
+        # ARGS (configured=False), so the web material was never written. Without it the exporter
+        # crashes on v2c (web.yml missing). The web.yml's /etc/regalia/node-exporter/ paths resolve
+        # through the image's /etc/regalia link to these /var paths
+        for name in ("web.yml", "server.pem"):
+            self.var_write("lib/regalia-etc/regalia/node-exporter/" + name,
+                           materials["node-exporter." + name])
+        # the server key, 0640 root:prometheus (the image's gid), as e2e-enrol and MONITORING.md
+        self.var_write("lib/regalia-etc/regalia/node-exporter/server.key",
+                       materials["node-exporter.server.key"], mode=0o640, group="prometheus")
+        # the probe inputs (the monitoring CA and the client certificates) must also be on /var: the
+        # probes read from /var/lib/regalia-etc/regalia/node-exporter/ on v2c, where the disk is gone
+        for name in ("monitoring-ca.pem", "node-exporter.client.crt", "node-exporter.client.key",
+                     "node-exporter.client-wrong.crt", "node-exporter.client-wrong.key"):
+            self.var_write("lib/regalia-etc/regalia/node-exporter/" + name, materials[name])
+        since = len(self.events)
+        said = self.boot("v2c-control", credentials, nvram="host")
+        unattended(self, said)
+        self.proven(said, "a")
+        self.started(said, exporter="configured")
+        self.exporter_configured(said)
+        self.assertIn(("unlock", "a", "ALLOW"), [(e["event"], e["subject"], e["outcome"]) for e in self.events[since:]])
+
+        # boot v2m, THE PER-HOST FILES GONE (regalia-kms-r1s.8): this host's ruleset and its collector configuration moved
+        # aside on /var. Each gate holds by name: nftables.service and every shipper and prune timer are SKIPPED (their
+        # ConditionPathExists=), and the KMS, which a skipped nftables would not stop (Requires= counts a skip as
+        # success), REFUSES: its AssertPathExists= on the ruleset fails, its main process never starts, and no firewall
+        # table is in the kernel. Then the files go back, and v5's control starts all of it again
+        aside = [(self.RULESET_VAR, self.RULESET_VAR + ".aside"), (self.AUDIT_ENV_VAR, self.AUDIT_ENV_VAR + ".aside")]
+        self.var_rename(aside)
+        said = self.boot("v2m-per-host-missing", credentials, nvram="host")
+        unattended(self, said)
+        self.proven(said, "a")
+        units = unit_states(said)
+        print("boot v2m: %s" % {u: (s["active"], s["condition"], s["assert"], s["started"]) for u, s in units.items()
+                                if u.startswith(("nftables", "regalia-kms", "regalia-audit-ship@sync"))}, file=sys.stderr)
+        self.assertEqual((units["apparmor.service"]["active"], units["apparmor.service"]["result"]), ("active", "success"))
+        nft = units["nftables.service"]
+        self.assertEqual(nft["condition"], "no", nft)
+        self.assertEqual(nft["started"], 0, nft)
+        self.assertNotEqual(nft["active"], "active", nft)
+        self.assertEqual(firewall_state(said), {"table": "absent", "input-policy": "none", "ruleset-file": "absent"})
+        kms = units["regalia-kms.service"]
+        self.assertEqual(kms["assert"], "no", "regalia-kms.service did not refuse on the missing ruleset: %r" % kms)
+        self.assertEqual(kms["started"], 0, "regalia-kms.service started with no firewall: %r" % kms)
+        self.assertNotEqual(kms["active"], "active", kms)
+        for trail in trails.TRAILS:
+            ship, prune = units["regalia-audit-ship@%s.service" % trail], units["regalia-audit-prune@%s.timer" % trail]
+            self.assertEqual((ship["condition"], ship["started"]), ("no", 0), (trail, ship))
+            self.assertEqual(prune["condition"], "no", (trail, prune))
+            self.assertNotEqual(prune["active"], "active", (trail, prune))
+        self.var_rename([(new, old) for old, new in aside])
+
+        # boot v3, A WRONG USRHASH: a UKI signed by the same keys whose command line names a root hash one digit off A's
+        # (its PARTUUIDs derived from it). No partition carries them: the initrd waits for its /usr, gives up, and reboots
+        # (rd.emergency=reboot; -no-reboot ends the guest). No /usr, no system. Its PCR 11 is its own, never approved: no
+        # peer gives a key (the client still asks in the initrd, and is refused by PCR 11: no ALLOW)
+        self.assertNotEqual(records["e2e-badhash"]["usr_roothash"], self.usr["a"]["roothash"])
+        self.assertEqual(sum(x != y for x, y in zip(records["e2e-badhash"]["usr_roothash"], self.usr["a"]["roothash"])), 1)
+        since = len(self.events)
+        said = self.boot("v3-wrong-usrhash", credentials, image="e2e-badhash", nvram="host")
+        print("boot v3: the peers' decisions: %s" % [(e.get("event"), e.get("peer"), e.get("outcome"), (e.get("reason") or "")[:120])
+                                                     for e in self.events[since:]], file=sys.stderr)
+        self.assertNotIn("REGALIA-E2E-ROOT-UP", said)
+        self.assertNotIn("REGALIA-E2E-VERITY", said)
+        self.assertNotIn("regalia-unlock: gave the key", said)
+        self.assertNotIn("time limit", said, "the guest did not end by itself: it waited rather than failing closed")
+        self.assertNotIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
+        # ... and positive evidence that THIS UKI booted to its initrd (#722 review): a guest that never started would pass
+        # every absence above. Its client asked, and a peer refused it on PCR 11, the badhash image's own and unapproved
+        refused = [e for e in self.events[since:] if e.get("event") == "unlock" and e.get("outcome") == "DENY"]
+        self.assertTrue(any("PCR" in (e.get("reason") or "") for e in refused),
+                        "no peer refused the wrong-usrhash image's unlock on its PCRs: did its initrd run? %r" % self.events[since:])
+        # ... and it failed BECAUSE of its /usr (#722 review): the partition its usrhash= names is not there, so the verity
+        # device, then /usr, never came. An unrelated failure after the denial lacks these. MEASURED on the review's local
+        # run: "Timed out waiting for device dev-disk-by\x2dpartuuid-<the changed half>.device", "Dependency failed for
+        # systemd-veritysetup@usr.service", "Timed out waiting for device dev-mapper-usr.device", "Dependency failed for
+        # sysroot-usr.mount"; then emergency.target, which rd.shell=0 and rd.emergency=reboot turn into a reboot
+        self.assertEqual(usr_device_missing(said, records["e2e-badhash"]["usr_roothash"], self.usr["a"]["roothash"]), [],
+                         "the wrong-usrhash boot did not fail on its missing /usr")
+        no_shell(self, JOURNAL_LINE.sub("", said))
+        self.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
+
+        # boot v4, A TAMPERED BLOCK: one byte of usr-a inverted at offset 1024 (the erofs superblock, read at mount). The
+        # kernel's dm-verity finds the block corrupted and panics (panic-on-corruption): no /usr, no system
+        before = self.flip(2, 1024)
+        said = self.boot("v4-tampered", credentials, nvram="host")
+        self.assertIn("device-mapper: verity", said)
+        self.assertIn("is corrupted", said)
+        self.assertIn("Kernel panic", said)
+        self.assertNotIn("REGALIA-E2E-ROOT-UP", said)
+        self.assertNotIn("time limit", said)
+        self.assertEqual(self.flip(2, 1024), before ^ 0xFF)          # put back
+
+        # boot v5, THE CONTROL after both: the same disk, put back, boots unattended
+        said = self.boot("v5-control", credentials, nvram="host")
+        unattended(self, said)
+        self.proven(said, "a")
+        self.started(said)
+
+        # boot v6, A/B: image B (another root hash) written to usr-b, and its UKI (approved beside A's) to the ESP, as the
+        # updater leaves a host. B's /usr boots; then A's UKI back on the ESP (the fallback): A's /usr, untouched in its
+        # slot, boots again. Each time the root hash dm-verity holds is the one its UKI names
+        self.write_slot_b("b")
+        self.reference = reference(expected["pcr12"], (("e2e", record), ("e2e-b", records["e2e-b"])))
+        said = self.boot("v6-slot-b", credentials, image="e2e-b", nvram="host")
+        unattended(self, said)
+        self.proven(said, "b")
+        self.started(said)
+        said = self.boot("v7-fallback-a", credentials, nvram="host")
+        unattended(self, said)
+        self.proven(said, "a")
+
+        # boot v8, A BROKEN FACTORY /etc (#723's runtime case): image C, the image with /usr/share/factory/etc taken out,
+        # in slot B. regalia-etc-factory.service's assert fails; systemd-sysusers and apparmor.service require it and do
+        # not run; regalia-kms.service requires apparmor.service and never starts: the KMS fails closed
+        self.write_slot_b("c")
+        self.reference = reference(expected["pcr12"], (("e2e", record), ("e2e-c", records["e2e-c"])))
+        said = self.boot("v8-broken-factory", credentials, image="e2e-c", nvram="host")
+        unattended(self, said)
+        proof = verity_proof(said)
+        self.assertEqual((proof["usr"], proof["status"], proof["roothash"]), ("/dev/mapper/usr:erofs", "verified", self.usr["c"]["roothash"]))
+        units = unit_states(said)
+        print("boot v8: %s" % {u: (s["active"], s["result"], s["started"]) for u, s in units.items()}, file=sys.stderr)
+        self.assertIn("REGALIA-E2E-FACTORY assert=no", said)
+        self.assertEqual(units["regalia-etc-factory.service"]["started"], 0, units["regalia-etc-factory.service"])
+        self.assertNotEqual(units["regalia-etc-factory.service"]["active"], "active", units["regalia-etc-factory.service"])
+        # systemd-firstboot too (systemd-firstboot.service.d/regalia-etc.conf): measured before it, it ran on the empty /etc
+        # and held the boot at "Please configure your system! -- Press any key to proceed --"
+        self.assertNotIn("Please configure your system", said)
+        for unit in ("systemd-firstboot.service", "systemd-sysusers.service", "apparmor.service", "regalia-kms.service"):
+            self.assertEqual(units[unit]["started"], 0, "%s ran with no factory /etc" % unit)
+            self.assertNotEqual(units[unit]["active"], "active", (unit, units[unit]))
+        self.assertRegex(said, r"REGALIA-E2E-APPARMOR enabled=\S+ regalia-kms=none etc-passwd=absent")
+        # ... and no firewall, which the KMS (not started, above) would have refused to run without anyway
+        self.assertNotEqual(units["nftables.service"]["active"], "active", units["nftables.service"])
+
+        # boot v9, THE CONTROL: A's UKI again, A's /usr, everything started
+        said = self.boot("v9-control", credentials, nvram="host")
+        unattended(self, said)
+        self.proven(said, "a")
+        self.started(said)
 
 
 if __name__ == "__main__":

@@ -2161,6 +2161,8 @@ class SignedEvidence(unittest.TestCase):
         full = self.doc()
         cases = {
             "an empty document": ({}, "fields mismatch"),
+            "legacy evidence even with a certification": (dict(full, schema="regalia-kms/baremetal-evidence/v1"),
+                                                         "schema must be regalia-kms/baremetal-evidence/v2"),
             "an unattested firmware setting": (self.doc(chassis_intrusion_armed=False), "chassis_intrusion_armed"),
             "a missing firmware setting": (dict(full, host={k: v for k, v in full["host"].items()
                                                            if k != "ilo_isolated_or_disabled"}), "missing"),

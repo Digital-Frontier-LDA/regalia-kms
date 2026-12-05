@@ -919,6 +919,36 @@ class Units(unittest.TestCase):
         depends = module[module.index("depends() {"):module.index("installkernel() {")]
         self.assertIn("systemd-pcrphase", re.search(r"^\s*echo (.*)$", depends, re.M).group(1).split())
 
+    def test_the_initrd_opens_usr_by_its_verity_root_hash(self):
+        """#61 K61V-3: the initrd carries systemd-veritysetup (named by the module, so a missing one fails the build,
+        never a silent boot without /usr), dm-verity and erofs (named to dracut), and the reviewed inventory lists them."""
+        here = os.path.join(REPO, "deploy/baremetal/initrd")
+        with open(os.path.join(here, "dracut/90regalia-unlock/module-setup.sh")) as f:
+            module = f.read()
+        depends = module[module.index("depends() {"):module.index("installkernel() {")]
+        named = re.search(r"^\s*echo (.*)$", depends, re.M).group(1).split()
+        self.assertIn("systemd-veritysetup", named)
+        self.assertIn("systemd-cryptsetup", named)          # the package that holds the generator, already a module here
+        with open(os.path.join(here, "build-initrd.sh")) as f:
+            builder = f.read()
+        dracut = re.search(r"^inroot dracut (.*?)/tmp/initrd\.img", builder, re.M | re.S).group(1)
+        self.assertIn('--add-drivers "dm-verity erofs"', dracut)
+        self.assertIn("--add regalia-unlock", dracut)
+        packages = re.search(r'^PACKAGES="([^"]*)"', builder, re.M).group(1).split(",")
+        self.assertIn("systemd-cryptsetup", packages)
+        with open(os.path.join(here, "initrd-inventory.txt")) as f:
+            inventory = [l.split() for l in f if l.strip() and not l.startswith("#")]
+        paths = {l[5]: l for l in inventory}
+        for path, package in (("usr/lib/systemd/system-generators/systemd-veritysetup-generator", "systemd-cryptsetup="),
+                              ("usr/lib/systemd/systemd-veritysetup", "systemd-cryptsetup="),
+                              ("usr/lib/systemd/system/veritysetup.target", "systemd-cryptsetup="),
+                              ("usr/lib/systemd/system/sysinit.target.wants/veritysetup.target", "systemd-cryptsetup=")):
+            with self.subTest(path):
+                self.assertIn(path, paths)
+                self.assertTrue(paths[path][1].startswith(package), paths[path])
+        modules = [p for p in paths if re.search(r"/kernel/(drivers/md/dm-verity|fs/erofs/erofs)\.ko(\.xz|\.zst)?$", p)]
+        self.assertEqual(sorted(os.path.basename(p).split(".")[0] for p in modules), ["dm-verity", "erofs"])
+
     def test_the_client_is_an_agent_beside_the_console_never_in_front_of_it(self):
         """#70 (24's condition): the console's prompt does not depend on the client. The client's unit is enabled
         under cryptsetup.target and nothing orders systemd-cryptsetup after it or makes it need the client: a
@@ -1029,7 +1059,9 @@ class Units(unittest.TestCase):
         for line in ("RuntimeDirectory=regalia", "RuntimeDirectoryPreserve=yes", "Conflicts=" + unit["Conflicts"]):
             self.assertIn("'%s'" % line, check)
             self.assertIn(line.split("=", 1)[1], (values | unit)[line.split("=", 1)[0]])
-        self.assertEqual([k for k, _ in service if k.startswith("Exec")], ["ExecStart"])      # one program, no shell around it
+        # The read-only condition and the unlock client use the same binary directly.
+        self.assertEqual([k for k, _ in service if k.startswith("Exec")], ["ExecCondition", "ExecStart"])
+        self.assertEqual(values["ExecCondition"], "/usr/bin/regalia-unlock -consumer-check unlock")
         self.assertEqual(values["LoadCredentialEncrypted"], "%s:/.extra/global_credentials/%s.cred" % ((unlock.LOCAL_NAME,) * 2))   # decrypted: never in plain
         # its configuration is rendered from the verified chain into /run/regalia-boot (#66 B3), not read from the ESP
         self.assertEqual([v for k, v in service if k == "LoadCredential"], [])
@@ -1459,9 +1491,10 @@ class OnSwtpm(unittest.TestCase):
         os.mkdir(installed[2])
         config, local = self.d + "/unlock.json", self.d + "/local"
         with open(installed[2] + "/e2e.conf", "w") as f:
-            f.write("[Service]\nExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/a.sock -request %s -volume /dev/mapper/%s\n"
+            f.write("[Service]\nExecCondition=\nExecCondition=%s -consumer-check unlock\n"
+                    "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/a.sock -request %s -volume /dev/mapper/%s\n"
                     "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\nBindReadOnlyPaths=%s:%s\n"
-                    % (binary, inside, inside, request, self.name, unlock.LOCAL_NAME, local, self.d, inside))
+                    % (binary, binary, inside, inside, request, self.name, unlock.LOCAL_NAME, local, self.d, inside))
         self.assertEqual(run(["systemctl", "daemon-reload"], capture_output=True).returncode, 0)
 
         def state(what):
@@ -1488,6 +1521,7 @@ class OnSwtpm(unittest.TestCase):
                 f.write(unlock.unseal_local(sealed, tpm2_device=self.tcti["a"], run=run))
             if start:
                 self.assertEqual(run(["systemctl", "start", "regalia-unlock.service"], capture_output=True).returncode, 0)
+                self.assertEqual(state("ActiveState"), "active", "the unlock unit must start before cryptsetup asks")
 
         results = {}
 

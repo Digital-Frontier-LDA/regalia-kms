@@ -17,8 +17,13 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   The first host's TPM 2.0 (Infineon, manufacturer `IFX`, firmware 5.62) carries both an RSA EK
   certificate (NV 0x1c00002) and an ECC one (NV 0x1c0000a). Each verifies against the issuing CA named
   in its AIA, Infineon OPTIGA(TM) RSA / ECC Manufacturing CA 029; the EK certificates are valid to 2032.
-  The verification is `openssl verify -partial_chain` against that issuing CA; the chain to Infineon's
-  root was not pinned. On the same TPM, the RSA EK's public key equals the RSA certificate's, and an AK
+  The drill verified them with `openssl verify -partial_chain` against that issuing CA. Since
+  regalia-kms-x6x, intake (`deploy/baremetal/ekchain.py`) verifies each server's EK certificates with
+  `openssl verify -x509_strict`, no partial chain, up to Infineon's OPTIGA RSA and ECC roots, which
+  `deploy/baremetal/ekroots/PINS` pins (three public sources agree: `ekroots/SOURCES.md`), with the CA 029
+  keys pinned too. The first host's certificates, re-checked from the drill's captures, pass:
+  `ekroots/servers/server-1.json`, with its ek_name. **The other two are open** (`server-2.json`,
+  `server-3.json`). On the same TPM, the RSA EK's public key equals the RSA certificate's, and an AK
   under the EK quoted sha256 PCRs 0-7 over a fresh nonce: `tpm2_checkquote` passed, and the same quote
   against a different nonce was refused. Evidence (both EK certificates, both issuing CAs as fetched,
   the verbatim command transcript with exit codes, SHA256SUMS): the private regalia repository,
@@ -529,6 +534,21 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   judgement assumes the host had finished booting (systemd-pcrphase "ready" extended) when `activate`
   ran, which a software TPM cannot show: a bench item (#297), and the refusal says to re-run once
   `systemctl is-system-running` reports running. Run only on software TPMs so far.
+- **K_A and the card record are pinned in the v4 manifest, and nothing uses K_A yet** (#361, #405).
+  `anchor_policy_key` is set at genesis and no signer, the root included, changes it: every node's
+  anchor, counters and signing key will be defined under it, so losing or replacing K_A means a new
+  genesis and re-enrolling every node (its Shamir backup, D28, guards the loss). No node defines or
+  uses an object under K_A until #361's PR C. `card_record` pins the card ceremony record's sequence
+  and digest, never the record itself: a node cannot read a card record (it has no laptop signing
+  record to judge it by), so it holds only that the root moved to a later one whenever owner_keys
+  changed, not what that record says.
+- **K_A is taken from the sealed set's generation record** (`--offline-keys-record`, regalia-kms-95 on
+  #438). It is verified under the pinned root, over the offline-keys record's own domain
+  (`regalia.offline-keys-record/v1`, regalia-avz: the retired shared domain is refused), and its published key must
+  equal the entry. Its private
+  half is shown only by the record's `operation_proof` ("verified": the generating tool's own check of a
+  challenge signature, vouched for by the root's signature on the record). It is not re-proven at
+  genesis: a sealed file damaged after generation is found only at the first approval K_A signs.
 - **Card attestation: not built** (#400). Nothing yet produces the YubiKeys' OpenPGP attestation
   certificates (`ykman openpgp keys attest`). The card record's `attestation_sha256` values are
   placeholders in the test vectors, so "attested" has no certificate behind it anywhere yet. When it is
@@ -596,6 +616,69 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
 - **Collector receipts carry no signed time** (#398), so a stale receipt still verifies. This matters
   for the one-peer recovery witness (#387).
 
+## Single-node deployments
+
+A one-node KMS is being added as a supported topology beside three nodes (regalia-kms-dx7,
+[`docs/design/single-node.md`](docs/design/single-node.md)). Some guarantees do not exist on one node, on purpose.
+
+**Status on `main`: a one-node deployment is not built.** Built: the membership format and the genesis. Schema
+`regalia.membership/v5` carries the root-signed `topology` and validates a one-node manifest, in Python and Go
+(dx7.1, #734). The genesis is built too (dx7.2): `manifest propose --genesis` takes a required `--topology
+single-node|multi-node`, writes a v5 manifest whose thresholds come from it, and for one node prints the limits text
+and records its digest after the operator types the acknowledgement. Not built: the boot unlock, update and recovery
+paths, which do not know the profile yet. The table is the design; each row's slice is named below.
+
+The table is copied from [`docs/single-node-limits.md`](docs/single-node-limits.md), the text the operator
+acknowledges at genesis; `tests/test_single_node_limits.py` holds this copy and the README's equal to it.
+
+| Feature or guarantee | 1 node | 3 nodes | Consequence with 1 node |
+|---|---|---|---|
+| Signing and decryption (stateless operations) | supported | supported | One HSM per node holds the keys either way |
+| Stateful operations (approval spend-once, Cosmos sequence, key state) | degraded | supported | Committed to a single-member etcd on one disk, with no replica: a lost disk loses the latest spends. A restore raises the state epoch, and the audit collector detects a re-spend; it does not prevent one. Refused while no audit collector is configured |
+| Activation (who may serve) | degraded | supported | The node activates itself (1 of 1): no second signer can refuse a root-compromised node |
+| Activation after a crash during a grant | degraded | supported | A crash between the activation counter's raise and the grant record's write stops every activation, the same site's included, until the owner restores the floor (regalia-kms-dx7.24). 3 nodes: a co-signer names the last grant |
+| Runtime lease (a revoked or cut-off node stops within 30 s) | degraded | supported | Self-issued: it still binds the measured boot and the current state, but nobody outside the node can withhold it |
+| Survives the loss of a node | not supported | supported | Any node failure, reboot or maintenance is a full outage of the KMS |
+| Survives a site, provider or network-path outage | not supported | supported | One site is a single failure domain |
+| Unattended reboot | not supported | supported | Every boot needs the owner's card, or the disk recovery key. A power cut means downtime until the owner acts |
+| Theft of a powered-off node | supported | supported | The disk opens only with the owner's contribution (3 nodes: a peer's), so a stolen box does not unlock |
+| Theft of a running node (hot theft) | degraded | supported | No peer stops leasing it: it serves until it loses power or the owner's revocation is imported on that node, so a revocation does not reach a stolen node that is no longer reachable |
+| Root compromise of the node | not supported | degraded | The node is its only signer (3 nodes: no lease without two co-signers) |
+| Retiring an old signed boot image | supported | supported | The owner's unlock tool refuses an image the manifest no longer lists (3 nodes: the peers) |
+| Revocation | degraded | supported | The owner alone revokes. Revoking or quarantining the only node stops the KMS |
+| Heartbeats | degraded | supported | Self-signed: they prove only the node's own freshness, with no peer bound to stop helping a revoked node |
+| Rolling measured-boot update | degraded | supported | Each reboot is a planned outage, with the owner present to judge the new image |
+| Site advance (PCR 12) | degraded | supported | The same: a planned outage, and the owner judges the new site configuration |
+| Rollback protection of the membership (TPM anchor) | supported | supported | The TPM counter and record work on one node |
+| Re-anchor after anchor damage | degraded | supported | From the owner's copy of the chain, cross-checked against the audit collector, instead of two independent nodes. A compromised owner laptop can roll the node back, but not below what the collector saw. A compromised laptop and a compromised collector together are not bounded |
+| Recovery after a total outage | degraded | supported | One owner-attended boot. There is no rest of the cluster to restore from, and anchor damage is the re-anchor row above |
+| Lone-survivor mode, fencing, take-over, rejoin | not supported | supported | Nothing to survive or fence: each is refused, naming the profile |
+| Cross-node detection (fleet alerts, a withheld chain) | not supported | supported | No fleet to compare with. Replaced by comparison with the audit collector |
+| Audit trail | supported | supported | The external audit collector is mandatory: it is the only witness besides the owner |
+| Operation approvals (m-of-n card holders) | supported | supported | Not bound to nodes. An approval names the one node, with no failover |
+| Key backup and restore (DKEK, Shamir) | supported | supported | Unchanged. With no peer, a restore onto a replacement node is the recovery path |
+| Latency of stateful operations | supported | supported | No majority round trip: faster than 3 nodes |
+
+Each row marked not supported or degraded is an accepted risk of the one-node profile:
+
+- **Stateful operations (approval spend-once, Cosmos sequence, key state)** (degraded): **accepted** (regalia-kms-dx7), because one disk holds the state, and a restore that raises the state epoch plus detection by the collector is the accepted bound (Q4). Built (dx7.6): single-member etcd on loopback (`etcdconf`, under the single-node profile only) and the epoch-raising restore (`restore.py`: the owner's signed statement names a state epoch above the collector's and its own ledger's, and the daemon starts only once the restored store holds it). Not built: the collector made mandatory (dx7.9).
+- **Activation after a crash during a grant** (degraded): **accepted** (regalia-kms-dx7), because a grant record that does not stand cannot prove the last activation epoch on one node (an activation is not bound to its genesis, and no co-signer can name the last grant), so the node fails closed rather than risk granting an epoch twice or overlapping a live lease (#736; the owner's decision of 2026-11-18). Built in dx7.3. Not built: the owner's floor restore (regalia-kms-dx7.24); until it is, a node in that state does not activate again on that TPM, and no tool (recount.py redefines the heartbeat counter, not the activation one) brings it back.
+- **Activation (who may serve)** (degraded): **accepted** (regalia-kms-dx7), because with one node there is no second signer to ask. 1-of-1 activation is built in dx7.3 (#736), and `activation.py` collects threshold - 1 co-signatures from the manifest's rule (none here) in dx7.4.
+- **Runtime lease (a revoked or cut-off node stops within 30 s)** (degraded): **accepted** (regalia-kms-dx7), because the self-issued lease keeps every binding but the outside vouch. Not built (dx7.3): a lease in `lease.py` is a peer vouching for the node, and admission's only lease-less mode (`recovery`) serves nothing.
+- **Survives the loss of a node** (not supported): **accepted** (regalia-kms-dx7), because inherent to one node: nothing to build.
+- **Survives a site, provider or network-path outage** (not supported): **accepted** (regalia-kms-dx7), because inherent to one site: nothing to build.
+- **Unattended reboot** (not supported): **accepted** (regalia-kms-dx7), because the price of keeping theft resistance and image retirement (Q1). The owner unlock is built (dx7.5): the owner's machine is the one unlock peer (`owner.py unlock`, the response signed by an owner key the single-node boot configuration holds), and enrolment makes one owner path beside the recovery keyslot. Not built: the boot mesh with the owner as its only WireGuard peer (dx7.6), and the run with a real owner card (dx7.13).
+- **Theft of a running node (hot theft)** (degraded): **accepted** (regalia-kms-dx7), because a server is normally powered off to be moved, and then the owner unlock holds (Q7). Owner-only revocation is built in dx7.4, and the owner unlock in dx7.5.
+- **Root compromise of the node** (not supported): **accepted** (regalia-kms-dx7), because inherent to one signer: nothing to build.
+- **Revocation** (degraded): **accepted** (regalia-kms-dx7), because the owner is the only other party. Built in dx7.4: the owner alone revokes (`revoke.py export`, then `import`), and a revocation of the only node is said to be a shutdown of the KMS, is committed only once the phrase `shut down the KMS on <node>` is typed at the console, and is recorded with that phrase in the sync trail.
+- **Heartbeats** (degraded): **accepted** (regalia-kms-dx7), because there is no peer for a heartbeat to bound (Q2). Built in dx7.4: `beat.py` collects threshold - 1 co-signatures from `heartbeat_signers`, so the node signs its own heartbeat on its NV sequence counter, and `owner.py beat` is refused (dx7.1).
+- **Rolling measured-boot update** (degraded): **accepted** (regalia-kms-dx7), because no peer can keep serving during the reboot. Not built (dx7.8): `--planned-outage` and retire evidence from the owner tool; today `rollout.may_reboot` refuses a node with no other authorizer.
+- **Site advance (PCR 12)** (degraded): **accepted** (regalia-kms-dx7), because as the rolling update. Not built (dx7.8).
+- **Re-anchor after anchor damage** (degraded): **accepted** (regalia-kms-dx7), because a new genesis for every damaged NV index would rotate K_A for a fault, not an attack (Q5). Not built (dx7.7): `reanchor` and `recover` still need another node's chain (two nodes, or one node plus the owner).
+- **Recovery after a total outage** (degraded): **accepted** (regalia-kms-dx7), because every boot of one node is attended anyway. The owner unlock is built (dx7.5). Not built: recovery from the owner chain (dx7.7).
+- **Lone-survivor mode, fencing, take-over, rejoin** (not supported): **accepted** (regalia-kms-dx7), because nothing to survive or fence. Built in part: `survivor.py` refuses a node that counts alone (regalia-4rt). Not built (dx7.3): refusals naming the profile in fence, take-over and rejoin.
+- **Cross-node detection (fleet alerts, a withheld chain)** (not supported): **accepted** (regalia-kms-dx7), because no fleet to compare with. Not built (dx7.9): the collector-relative alerts that replace it.
+
 ## Products on the roadmap
 
 - **No OpenBao plugin** ([`OPENBAO-COMPATIBILITY.md`](OPENBAO-COMPATIBILITY.md)).
@@ -604,17 +687,19 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
 
 ## The PIN import key's certification (#702)
 
-- Built and run on **swtpm only**: `seal-hsm-pin.sh --init-import-key` opens the verifier's credential to the
+- `seal-hsm-pin.sh --init-import-key` opens the verifier's credential to the
   EK and AK, makes the import key and has the AK certify it; `deploy/baremetal/importkey.py verify` checks the
   certification with no TPM; the evidence records it (`host.pin_import_key_certification`).
   `e2e/import-key-certify-swtpm.sh`, `e2e/import-key-certify-mutants.sh`. No physical TPM has run it.
 - Not enforced by the ceremony yet: regalia-ceremony step 0 still checks the hand-copied fingerprint only. Its
   refusal of a missing or failing certification is regalia-ceremony#182's next round.
 - The EK's manufacturer chain is not checked here: `--ek-name` is the intake record (#65 PoC 5.2), trusted.
-- `--init-import-key` now needs `enrol init` first (the EK and AK) and a credential from the verifier; a host
-  commissioned before #702 has an uncertified key and needs `--init-import-key --replace-import-key` with one.
-- A power cut between `--init-import-key` and an orderly shutdown counts one dictionary-attack try: the AK's
-  (not `noda`), as for any AK use. The import key adds none.
+- `--init-import-key` requires the EK, a noDA AK and a credential from the verifier. A legacy AK requires
+  fresh enrolment through the approved replacement process. An existing uncertified import key requires
+  `--init-import-key --replace-import-key` with the verifier's credential.
+- Commissioning requires evidence v2 with the certification and challenge. Staging must rerun commissioning
+  and capture and sign fresh v2 evidence. The software TPM lockout test requires zero dictionary-attack
+  increments through commissioning, power cuts and later imports.
 
 ## Tests
 

@@ -193,7 +193,7 @@ class Units(unittest.TestCase):
         self.assertEqual(unit("regalia-wg-apply.service")["Unit"]["StartLimitIntervalSec"], "0")
         sync = self.service("regalia-sync")
         self.assertEqual((sync["StateDirectory"], sync["SupplementaryGroups"]), ("regalia-sync", "tss regalia-audit-sync"))
-        self.assertEqual(sync["ReadWritePaths"], "-/run/regalia-metrics/sync")      # its metrics only (#305); the rest is StateDirectory
+        self.assertEqual(sync["ReadWritePaths"], "-/run/regalia-metrics/sync -/run/regalia-metrics/restore")   # its metrics only (#305), plus the restore-pending boot guard's gauge written at boot (regalia-kms-dx7.9); the rest is StateDirectory
         for name in SERVICES:
             service = self.service(name)
             with self.subTest(name):
@@ -359,7 +359,8 @@ class AuditShipUnit(unittest.TestCase):
         """#283 (regalia-kms-24): one drop-in per trail in trails.py's registry, naming its group: the
         writer's own for a service's trail, regalia-audit for the operator tools'. No other drop-in."""
         from deploy.baremetal import trails
-        dropins = sorted(p.name for p in UNITS.glob("regalia-audit-ship@*.service.d"))
+        # (the template's own drop-in directory, regalia-audit-ship@.service.d, is every instance's per-host gate: r1s.8)
+        dropins = sorted(p.name for p in UNITS.glob("regalia-audit-ship@?*.service.d"))
         self.assertEqual(dropins, sorted("regalia-audit-ship@%s.service.d" % name for name in trails.TRAILS))
         for name, (_, _, _, group) in trails.TRAILS.items():
             with self.subTest(name):
@@ -457,6 +458,9 @@ class NodeMetricsDirectories(unittest.TestCase):
               "admission": ("regalia-admission.service", "regalia-admission"),
               "esp-advance": ("regalia-esp-advance.service", "root"),
               "site-check": ("regalia-site-check.service", "root"),
+              # the restore-pending boot guard's (regalia-kms-dx7.9): written at boot by the node
+              # (regalia-sync) and at mark/clear by restore.py (root, in its own mode)
+              "restore": ("regalia-sync.service", "regalia-sync"),
               "audit-ship": ("regalia-audit-ship@.service", "regalia-audit-ship")}
 
     def test_each_writer_s_directory_is_its_own_and_its_unit_may_write_there(self):
@@ -478,3 +482,114 @@ class NodeMetricsDirectories(unittest.TestCase):
         from deploy.baremetal import trails
         self.assertFalse(set(names) & {name + ".prom" for name in trails.TRAILS})     # no basename shared with a shipper's file
         self.assertEqual(unit("regalia-audit-ship@.service")["Service"]["ExecStart"].count("-metrics /run/regalia-metrics/audit-ship/%i.prom"), 1)
+
+    def test_staging_networkd_waits_for_tmpfiles(self):
+        """regalia-kms-ib0: the staging .network link under /etc is made by systemd-tmpfiles (regalia-staging.tmpfiles.conf,
+        After=local-fs.target since 9tv's efi.automount), which can start AFTER systemd-networkd has already read its
+        configuration -- build 12 booted that way: networkd at 15.06s saw only lo, the link appeared at 15.54s, wait-online
+        timed out at 135s and the staging sshd failed to bind its address 94 times. The drop-in (installed verbatim by
+        build-rootfs.sh as systemd-networkd.service.d/regalia-staging.conf) must order networkd after the tmpfiles service
+        so the link exists before the config is read. Removing the line makes this test fail by name."""
+        dropin = unit("../image/staging/networkd.conf")
+        self.assertIn("Unit", dropin, "no [Unit] section: the staging networkd has no ordering")
+        self.assertIn("systemd-tmpfiles-setup.service", dropin["Unit"]["After"].split())
+        # the staging-boot and per-host-file conditions must still guard the unit: the ordering is the fix, not a replacement
+        self.assertEqual(dropin["Unit"]["ConditionKernelCommandLine"], "regalia.staging=1")
+        self.assertEqual(dropin["Unit"]["ConditionPathExists"], "/var/lib/regalia-staging/network/10-regalia-staging.network")
+        # and the tmpfiles rule the ordering points at still makes that link
+        self.assertIn("L /etc/systemd/network/10-regalia-staging.network - - - - /var/lib/regalia-staging/network/10-regalia-staging.network",
+                      (UNITS.parent / "image" / "staging" / "regalia-staging.tmpfiles.conf").read_text())
+
+    def test_the_exporter_starts_only_on_this_hosts_own_arguments(self):
+        """regalia-kms-r1s.17: the image replaces Debian's /etc/default/prometheus-node-exporter with the tmpfiles
+        link to /var/lib/regalia-etc (00-regalia-etc.tmpfiles.conf), the operator's per-host ARGS (MONITORING.md).
+        Without it, the enabled unit failed at every boot with "Failed to load environment files" and hit the start
+        limit (staging DL360 build 8). The unit now skips until the per-host file is written: its gate is the
+        PERSISTENT /var name, not /etc's link, so the package's own file (the factory copy's L+ source) can never
+        satisfy it. Removing the line, or gating on /etc's link, makes this test fail by name."""
+        dropin = unit("prometheus-node-exporter.service.d/regalia.conf")
+        self.assertIn("Unit", dropin, "no [Unit] section: the exporter has no start guard")
+        self.assertEqual(dropin["Unit"]["ConditionPathExists"], "/var/lib/regalia-etc/default/prometheus-node-exporter")
+        # the /var name, not /etc's link: the link is always present (the factory copy), and its target may not be
+        self.assertNotEqual(dropin["Unit"]["ConditionPathExists"], "/etc/default/prometheus-node-exporter")
+        # and the image does keep that link to the same name: the gate and the link cannot drift apart
+        self.assertIn("L+ /etc/default/prometheus-node-exporter - - - - /var/lib/regalia-etc/default/prometheus-node-exporter",
+                      (UNITS / "00-regalia-etc.tmpfiles.conf").read_text())
+        # the guard must not have dropped the group: the textfile directories stay readable (the test above)
+        self.assertEqual(dropin["Service"]["SupplementaryGroups"], "regalia-metrics")
+
+
+class RestorePendingGate(unittest.TestCase):
+    """regalia-kms-dx7.26: on a single-node host with no live store (a replacement disk, or a lost-disk restore under way),
+    etcd started on the empty data directory would form a new, empty one-member cluster at state epoch 0 and the daemon
+    would serve on it. /etc/regalia/restore-pending (persistent: /etc/regalia links to /var) holds BOTH units skipped at
+    every boot; restore.py's /run drop-in, 50-restore.conf, lifts it for etcd alone on its staging store. systemd reads the
+    unit, then its drop-ins from every directory sorted by FILE NAME, and an empty Condition...= resets every condition read
+    before it (systemd.unit(5)): so the marker's drop-in must sort BEFORE 50-restore.conf (check 25a6a1e8 on the plan)."""
+
+    MARKER = "/etc/regalia/restore-pending"
+    KMS = UNITS.parents[1] / "systemd" / "regalia-kms.service"
+
+    @staticmethod
+    def conditions(main, dropins):
+        """The unit's effective Condition*= list, as systemd builds it: `main` first, then `dropins` ({file name: text},
+        from any directory) in file-name order; an empty Condition...= drops every condition before it."""
+        held = []
+        for text in [main] + [dropins[name] for name in sorted(dropins)]:
+            section = None
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1]
+                elif section == "Unit" and line.startswith("Condition") and "=" in line:
+                    key, value = line.split("=", 1)
+                    held = [] if value == "" else held + [(key, value)]
+        return held
+
+    @staticmethod
+    def holds(conditions, present):
+        """Whether every condition holds with `present` the paths that exist (ConditionPathExists= and its ! form only)."""
+        for key, value in conditions:
+            assert key == "ConditionPathExists", key
+            negated = value.startswith("!")
+            if (value.lstrip("!") in present) == negated:
+                return False
+        return True
+
+    def shipped(self, unit_dir):
+        directory = UNITS / unit_dir
+        return {p.name: p.read_text() for p in sorted(directory.iterdir()) if p.name.endswith(".conf")}
+
+    def etcd(self, restoring=False):
+        from deploy.baremetal import restore
+        dropins = self.shipped("regalia-etcd.service.d")
+        if restoring:
+            dropins[os.path.basename(restore.DROPIN)] = restore.dropin()
+        return self.conditions((UNITS / "regalia-etcd.service").read_text(), dropins)
+
+    def kms(self):
+        return self.conditions(self.KMS.read_text(), self.shipped("regalia-kms.service.d"))
+
+    ENROLLED = {"/etc/regalia/etcd.conf.yml", "/etc/regalia/node.json"}
+
+    def test_the_marker_holds_etcd_and_the_daemon_skipped(self):
+        for name, conditions in (("regalia-etcd.service", self.etcd()), ("regalia-kms.service", self.kms())):
+            with self.subTest(name):
+                self.assertIn(("ConditionPathExists", "!" + self.MARKER), conditions)
+                self.assertFalse(self.holds(conditions, self.ENROLLED | {self.MARKER}), "%s starts with the marker present" % name)
+                self.assertTrue(self.holds(conditions, self.ENROLLED), "%s does not start without the marker" % name)
+
+    def test_restore_s_drop_in_lifts_the_marker_for_etcd_alone(self):
+        conditions = self.etcd(restoring=True)
+        self.assertNotIn(("ConditionPathExists", "!" + self.MARKER), conditions)
+        self.assertTrue(self.holds(conditions, self.ENROLLED | {self.MARKER}), "etcd does not start on staging with the marker present")
+        # the reset drops the unit's own gates too: they hold again after it, so an unenrolled host still skips etcd
+        self.assertFalse(self.holds(conditions, {"/etc/regalia/node.json", self.MARKER}))
+        self.assertFalse(self.holds(conditions, {"/etc/regalia/etcd.conf.yml", self.MARKER}))
+        self.assertFalse(self.holds(self.kms(), self.ENROLLED | {self.MARKER}), "the daemon has no restore drop-in: it stays skipped")
+
+    def test_the_marker_s_drop_in_sorts_before_restore_s_reset(self):
+        from deploy.baremetal import restore
+        names = sorted(list(self.shipped("regalia-etcd.service.d")) + [os.path.basename(restore.DROPIN)])
+        self.assertEqual(names, ["10-restore-pending.conf", "50-restore.conf", "per-host.conf"])
+        self.assertIn("10-restore-pending.conf", self.shipped("regalia-kms.service.d"))

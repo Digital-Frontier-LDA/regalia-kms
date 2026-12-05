@@ -27,6 +27,17 @@ Commissioning has two halves:
 4. Record them in the evidence: the server serial (`host_serial`), `system_rom_version`,
    `ilo_firmware_version`, `tpm_ek_certificate_present` (`tpm2_getekcertificate`), and
    `used_hardware_intake: true` once steps 1-3 are done.
+5. Verify the EK certificates against the pinned Infineon roots, for this server on its own:
+   `python3 -Es -m deploy.baremetal.ekchain verify --server server-<n> --rsa EK-RSA.der CA-RSA.der
+   --ecc EK-ECC.der CA-ECC.der --ek-public ek.pub --out deploy/baremetal/ekroots/servers/server-<n>.json`
+   (the CAs are the ones each certificate's AIA names; `ek.pub` is `tpm2_createek -G rsa -u`'s output).
+   Exit 0 writes the record into `server-<n>.json` under `"intake"`, in server-1.json's shape, sets the
+   file's `"status": "verified"`, and keeps its other fields (`host`); the record carries the ek_name
+   enrolment will meet. Exit 1 is a refusal: `server-<n>.json` is not touched, and the refused record (no
+   ek_name) goes to stdout with its findings on stderr. A `server-<n>.json` that is already verified is
+   never overwritten, by a refusal or a pass: a re-intake removes it in a reviewed commit first. A CA
+   whose key `ekroots/PINS` does not name is refused until it is pinned from public sources
+   (`ekroots/SOURCES.md`).
 
 ## 2. Firmware settings (RBSU / iLO)
 
@@ -151,13 +162,32 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   The binary itself is covered by IMA attestation (above) and by the package signature.
 - The regalia-kms host role (unprivileged service, no core dumps, no hibernation, swap off or
   encrypted): measured by `deploy/baremetal/os_probe.py`.
-- **The service's sandbox.** Install `deploy/baremetal/regalia-kms-hardening.conf.example` as
-  `/etc/systemd/system/regalia-kms.service.d/hardening.conf`. Measured, with the service running:
+- **The service's sandbox.** The image ships `deploy/baremetal/regalia-kms-hardening.conf.example` as
+  `/usr/lib/systemd/system/regalia-kms.service.d/hardening.conf` (build-rootfs.sh): nothing to install, and nothing
+  under `/etc/systemd/system`, which a verity host empties at every boot (regalia-kms-r1s.8). Measured, with the service running:
   `kms_service_sandboxed` (ProtectSystem=strict, ProtectHome, PrivateTmp, ProtectKernelTunables/
   Modules/Logs, ProtectControlGroups, RestrictSUIDSGID, LockPersonality), `kms_capabilities_minimal`
   (no capability in the unit's bounding or ambient set, nor in the running process's) and
   `kms_apparmor_enforced` (the running process is confined by a profile in enforce mode; the
   profile and how to load it are under **AppArmor** below). All three are required in the evidence.
+- **Kernel settings** (regalia-kms-r1s.5). The image ships `deploy/baremetal/regalia-kms.sysctl.conf` as
+  `/usr/lib/sysctl.d/90-regalia-kms.conf`, with the reason for each value: kernel pointers and the kernel log hidden,
+  no kexec, no unprivileged eBPF, perf or userfaultfd, ptrace for CAP_SYS_PTRACE only, no SysRq, the protected-file
+  settings, and a host that forwards nothing, filters by reverse path and ignores redirects and source routes. The
+  per-interface settings are written with `*`, so they reach every interface, including one that existed before the
+  file was applied, and are measured on each one the kernel lists.
+  Under `/usr`, so dm-verity covers it. Measured: `kernel_sysctl_baseline`, read from `/proc/sys` on the running
+  kernel, not from the file. A value that differs or cannot be read fails it, and the failure names every one.
+  `fs.suid_dumpable` is `core_dumps_disabled`'s, as before.
+- **The bootstrap and the KMS run as separate users** (#61, regalia-kms-r1s.5). The bootstrap process is
+  `regalia-sync`. It serves booting peers their half of the disk credential (`unlock.serve`), and runs heartbeats
+  and leases. It runs as `regalia-sync` (`units/regalia.sysusers.conf`). The daemon runs as `regalia-kms`
+  (`deploy/systemd/regalia-kms.sysusers.conf`). Each has its own group, and neither user is a member of the other's
+  group. Measured: `bootstrap_and_kms_users_separate`, from the units, from `getent` and from the kernel for each
+  running main process. It needs two users, neither root, with different uids and different primary groups. Each
+  process's uids must be its own user's, and neither process may hold the other's primary group.
+- **SSH.** The image has no sshd (`image/packages.txt`). Whether a KMS host ever runs one, and if so whether it is
+  bound to WireGuard only, is an open owner question (q-20, regalia-kms-r1s.5). Nothing measures sshd yet.
 - **Token clients root-only.** This host seals and re-seals its own PINs, so
   `seal-hsm-pin.sh` needs `opensc-tool` and `pkcs11-tool` here. They must be `root:root`, mode `0700`
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
@@ -183,7 +213,11 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   distribution update that changes one of those files fails the control until its digest is renewed
   in `os_probe.KNOWN_RULES_FILES`.
 - **AppArmor.** The unit asks for the profile by name (`AppArmorProfile=regalia-kms` in
-  `regalia-kms-hardening.conf.example`) and does not start without it. Deny by default: no
+  `regalia-kms-hardening.conf.example`) and does not start without it. The image binds it itself
+  (`units/regalia-kms.service.d/apparmor.conf`, under `/usr`): the profile with no `-`, `AssertSecurity=apparmor`
+  (with AppArmor off, systemd would skip the profile and run the daemon unconfined), and `Requires=apparmor.service`,
+  which itself requires a successful `/etc` copy, so a failed copy stops the KMS instead of running it unconfined
+  (#723 review). In the image `apparmor.service` loads the profile in enforce mode at every boot. Deny by default: no
   capability, no execution, no datagram socket, so `audit_sink_url` must be an IP address or a name
   in `/etc/hosts`. The profile is parser-checked only, so load it in complain mode first, correct it
   from the kernel log, and only then enforce (the full sequence is in the file's header):
@@ -273,8 +307,9 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   recorded; then it starts. A backward jump is refused where expiries are judged anyway
   (`heartbeat.authenticated_now`: the last reading plus the TPM time since, a floor kept across reboots);
   what no node can refuse is two declared servers agreeing on a wrong time at the first boot, which is why
-  they must belong to independent operators. Mask the package's other ways of running chronyd at install:
-  `systemctl mask chronyd-restricted.service chrony-dnssrv@.timer`. Leap seconds come from the
+  they must belong to independent operators. The package's other ways of running chronyd,
+  `chronyd-restricted.service` and `chrony-dnssrv@.timer`, are masked by the image (links to `/dev/null` under
+  `/usr`: `image/units-enabled.txt`, `[masked]`); there is nothing to mask at install. Leap seconds come from the
   `right/UTC` zone (`leapsectz`): **on Debian 13 install `tzdata-legacy`**, where `right/` now lives (a host
   without it is refused by `regalia-authtime`, which publishes "…/right/UTC is missing: chronyd has no
   leap-second data (install tzdata-legacy)" and records it in the time trail, so the node goes unready
@@ -283,12 +318,15 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   firewall
   opens NTS-KE (TCP 4460) and NTP (UDP 123) to those networks and nowhere else; an `outbound` entry for
   either port is refused, so there is no plain-NTP fallback. `units/chrony.service.d/regalia.conf`
-  (installed in `/etc/systemd/system/chrony.service.d/`) starts chronyd with `-f /etc/chrony/regalia.conf`
+  (the image's, in `/usr/lib/systemd/system/chrony.service.d/`) starts chronyd with `-f /etc/chrony/regalia.conf`
   (Debian's own `chrony.conf`, a package conffile, is never touched; `/etc/chrony` is where the
   distribution's AppArmor profile lets chronyd read) and conflicts with systemd-timesyncd: chronyd must be
   the only thing on the host that sets the clock. NTS cookies stay in chrony's own state directory
   (`/var/lib/chrony`, 0750, `_chrony`'s). DNS for the servers' names is an `outbound` entry of the
-  site's; an NTS-KE server that hands out an NTP address outside its declared networks is dropped by the
+  site's, and the resolver is this host's file: on the verity image `/etc/resolv.conf` is a link to
+  `/var/lib/regalia-etc/resolv.conf` (the image has none: regalia-kms-r1s.6), which the operator writes with one
+  `nameserver` line, that entry's address (declare the server for both `udp` and `tcp` port 53, two `outbound` entries: a
+  truncated reply is retried over TCP); until it is written no name resolves and time is not authenticated; an NTS-KE server that hands out an NTP address outside its declared networks is dropped by the
   firewall and refused by authtime, so declare every network an operator uses. A host whose RTC is far off never authenticates, because
   NTS checks certificates against the clock: set the RTC by hand; `nocerttimecheck` is not used. A small root
   service asks chrony every 15 s and publishes the answer in `/run/regalia/authtime.json`; the other
@@ -349,27 +387,37 @@ KMS and SSH ports, the zones allowed to reach each, and the only destinations th
 (the audit and NTP sinks at least). From it:
 
 ```sh
-install -d -m 0755 /etc/nftables.d
+# On the verity-/usr image /etc is a tmpfs: /etc/nftables.d/regalia-kms.nft is a link to this host's file on /var
+# (units/00-regalia-etc.tmpfiles.conf). Write the /var name: a mv onto the link would replace it with a file the next
+# boot does not have (#61, image/etc-inventory.txt).
+D=/var/lib/regalia-etc/nftables.d
+install -d -m 0755 "$D"
 # Render to a name the *.nft include never matches, validate, load, and only then replace the fragment:
 # a bad config or a failed render leaves the previous, working ruleset in place at the next boot.
-tmp="$(mktemp /etc/nftables.d/.regalia-kms.XXXXXX)"
+tmp="$(mktemp "$D/.regalia-kms.XXXXXX")"
 if python3 -Es deploy/baremetal/firewall.py site.json > "$tmp" && nft -c -f "$tmp" && nft -f "$tmp"; then
-  chmod 0644 "$tmp" && mv -f "$tmp" /etc/nftables.d/regalia-kms.nft
+  chmod 0644 "$tmp" && mv -f "$tmp" "$D/regalia-kms.nft"
 else
   rm -f "$tmp"; echo "firewall NOT installed: the previous ruleset stays" >&2
 fi
 ```
 
-It must also survive a reboot, and the KMS must never start without it:
-- **Load it at boot:** in `/etc/nftables.conf`, keep Debian's `flush ruleset` first, then add
-  `include "/etc/nftables.d/*.nft"`, and `systemctl enable nftables.service`.
-- **Order the KMS after it**, with a drop-in `/etc/systemd/system/regalia-kms.service.d/firewall.conf`:
-  ```ini
-  [Unit]
-  Requires=nftables.service
-  After=nftables.service
-  ```
-  If the ruleset fails to load, nftables.service fails and the KMS does not start.
+It must also survive a reboot, and the KMS must never start without it. **The image does both; the file above is the
+only thing the operator writes** (regalia-kms-r1s.8: on a verity host `/etc` is made from the image at every boot, so
+an edited `/etc/nftables.conf`, a `systemctl enable` or a drop-in under `/etc/systemd/system` would be gone at the
+next boot):
+- **Loaded at boot:** the image's `/etc/nftables.conf` is `flush ruleset` and `include "/etc/nftables.d/regalia-kms.nft"`
+  (build-rootfs.sh), and `nftables.service` is enabled under `/usr` (`image/units-enabled.txt`, `[per-host]`), gated
+  on this host's ruleset (`units/nftables.service.d/regalia.conf`: `ConditionPathExists=/etc/nftables.d/regalia-kms.nft`).
+  Before the ruleset is written (a host not enrolled yet) it is skipped.
+- **The KMS refuses to start without it** (`units/regalia-kms.service.d/firewall.conf`, the image's): `Requires=` and
+  `After=nftables.service`, so a ruleset that fails to load fails the KMS; `AssertPathExists=` on the ruleset, so a
+  host with none (nftables.service skipped, which `Requires=` alone counts as success) fails the start by name; and
+  `ExecStartPre=+nft list table inet regalia_kms`, so the table must be loaded in the kernel when it starts. The QEMU
+  boots show both ways (`tests/test_baremetal_unlock_boot.py`, OnQemuVerity: the ruleset there, nftables active and
+  the KMS started; the ruleset gone, nftables skipped and the KMS not started).
+- **Loaded now, without a reboot:** the render above loads it (`nft -f`); `systemctl start nftables.service
+  regalia-kms.service` then starts what the boot skipped.
 - **Check again after the reboot** (section 5): `firewall_default_deny` is measured on the running
   host, so a ruleset that loaded once but not at boot fails commissioning.
 
@@ -396,13 +444,15 @@ matrix in network namespaces in CI. Never load the ruleset on a workstation: it 
    authorization set, not in lockout; the tries counted are reported). Proven on software TPMs only
    (`e2e/tpm-lockout-swtpm.sh`); the DL360's own behaviour under real power cuts is a PoC still to
    run (#57).
-1. **PIN import key:** after `enrol init` (the EK and AK: #702), the verifier makes a credential to them
+1. **PIN import key:** after `enrol init` (the EK and noDA AK: #702), the verifier makes a credential to them
    with no TPM (`python3 -Es -m deploy.baremetal.importkey challenge --ek-public EK.pub --ak-public AK.pub
    --credential CRED.bin --keep KEEP.json`; `importkey host-publics` exports the two public areas), then
    `sudo deploy/seal-hsm-pin.sh --init-import-key --ak-credential CRED.bin`. It opens the credential first
    (a credential for another TPM makes nothing), makes the key, and has the AK certify it (TPM2_Certify);
    the verifier checks that with `importkey verify --certification … --keep KEEP.json --ek-name <intake>
-   --fingerprint <console copy>`, and the evidence records it as `host.pin_import_key_certification`.
+   --fingerprint <console copy>`. Record the certification and kept challenge together as
+   `host.pin_import_key_certification`. A legacy AK without `noDA` requires fresh enrolment
+   through the approved replacement process.
    Copy the printed fingerprint
    **by hand** at the console (the ceremony checks it) and record it in the evidence as
    `host.pin_import_key_sha256`. Measured: `pin_import_key_present`, which compares the key at the
@@ -506,8 +556,10 @@ An update is three documents:
 4. **If the new image fails**, the node boots CURRENT again and is unlocked as before: both sets are
    accepted until the retirement. That is the fallback, at every step up to step 5.
 5. **Retire.** When `rollout.retire_ready(...)` passes (given the state of every node that may
-   authorize: under manifest N+1, every peer that has seen a node last saw it on NEXT, for every node), and `transition` says `retire` (not `abandon`, which is
-   the document that gives NEXT up instead), the root signs manifest N+2 for the NEXT-only document.
+   authorize: under manifest N+1, every peer that has seen a node last saw it on NEXT, for every node;
+   under the single-node profile, the owner's state is the only witness — its `attest-booted` record is
+   the retire evidence, and a node's own state never is), and `transition` says `retire` (not `abandon`,
+   which is the document that gives NEXT up instead), the root signs manifest N+2 for the NEXT-only document.
    From then on a node booted
    into the old image gets no unlock and no lease. A lease issued just before the retirement runs out
    within one lease lifetime (30 s).
@@ -544,6 +596,10 @@ second set) and the timing of three reboots are for the DL360s (#65). And retire
 see PIN-CUSTODY.md, "Why the host key is in the seal", for the local seal and what is still open there.
 
 ## 5. Pass criteria
+
+Commissioning requires `regalia-kms/baremetal-evidence/v2`, including the import key
+certification and verifier challenge. The validator refuses v1 evidence. Staging must rerun
+commissioning and capture and sign fresh v2 evidence.
 
 Sign the evidence with the commissioning evidence key (`openssl dgst -sha256 -sign key.pem -out
 E.json.sig E.json`), then:
@@ -629,8 +685,8 @@ Proven on software TPMs and a real dm-crypt volume (`e2e/peer-unlock-swtpm.sh`):
   down waits at the prompt with its client still asking, and unlocks unattended when a peer comes
   back, however long that takes. Neither waits forever by accident: crypttab says `tries=0,timeout=0`
   (ask again after a wrong key, no time limit on the prompt) and `x-systemd.device-timeout=0`, and the
-  image's signed command line says `rootflags=x-systemd.device-timeout=0` (the root's mount waits for
-  the volume without limit; systemd's default is 90 s, after which the boot would fail into the
+  image's signed command line mounts `/var` from it with `x-systemd.device-timeout=0` (#61: `/` is a
+  tmpfs, and the volume is `/var`, `systemd.mount-extra=`; its mount waits for the volume without limit; systemd's default is 90 s, after which the boot would fail into the
   emergency path). `uki.py build` and `host_probe.py` refuse an image or a host without them.
 - **The client's unit** (`deploy/baremetal/initrd/regalia-unlock.service`, wanted by
   `cryptsetup.target`): sandboxed (no capability, no write anywhere but its own `/run/regalia` and the
@@ -681,6 +737,24 @@ the client are on the console with no kernel argument. It is not secret. When a 
   | `loader/credentials/regalia.wg-boot-key.cred` | the WG-BOOT private key | yes | to the TPM |
   | `loader/credentials/regalia.site.cred` | the site document (`bootcreds.site_document`): host_ipv4, the root device, the site's `boot_mesh` (the card by its MAC address, its prefix, gateway and tunnel address, the peers' addresses) | yes | no |
   | `EFI/regalia/membership.json` | the signed membership chain | **no** | no |
+
+  Missing `regalia.site.cred` is an expected pre-genesis state **only if** the stub credentials
+  directory has no entries, the ESP has no membership chain or loader credentials, and a successful
+  TPM inventory lists none of the membership reader's four NV anchor indices (counter, base, both
+  record slots). `regalia-unlock -render-check` runs as the render unit's `ExecCondition`: it returns 1
+  only after proving all those absences, with one line naming `no site credential: expected pre-genesis
+  skip`. Enrolment evidence returns 255 and logs `missing site credential on an enrolled node`;
+  filesystem/TPM errors also return 255 because pre-genesis is unproven. A broken link counts as
+  present, and an unreadable directory is an error. Nothing is repaired, written or unsealed by this check.
+
+  Systemd v257 runs `ExecCondition` without credential setup, while `ExecStart` sets up credentials:
+  see [`service_exec_flags`](https://github.com/systemd/systemd/blob/v257/src/core/service.c#L1517-L1550),
+  [`service_enter_condition`](https://github.com/systemd/systemd/blob/v257/src/core/service.c#L2358-L2377)
+  and the [`exec_setup_credentials` guard](https://github.com/systemd/systemd/blob/v257/src/core/exec-credential.c#L936-L951).
+  Its [documented exit semantics](https://www.freedesktop.org/software/systemd/man/257/systemd.service.html#ExecCondition=)
+  make 1 a non-failed skip and 255 a hard failure. The fixed-path `LoadCredential=` stays in place for
+  `ExecStart`; present bad credentials still fail during credential setup or render validation.
+  A credential removed between the helper and `ExecStart` also hard-fails rather than skipping.
 
   **The membership chain is verified in the initrd, not measured.** `regalia-boot-render.service` runs
   `regalia-unlock -render /run/regalia-boot`: it finds the ESP by the `LoaderDevicePartUUID` EFI variable,
@@ -759,7 +833,10 @@ the client are on the console with no kernel argument. It is not secret. When a 
   tunnels. `regalia-site-check.service`, a oneshot at boot that `regalia-wg-apply` `Requires=` and starts
   `After=`, compares every key the two hold (`node.site_compared()`: `host_ipv4` and `boot_mesh` today) and
   refuses on any difference, and when the document is missing or unreadable (bound with no `-`, so a missing
-  one fails the unit at setup). Either way the tunnels stay down.
+  one fails the unit at setup). Either way the tunnels stay down. Its result is kept for the boot, through the
+  ESP's idle unmount: the unit `Wants=` `efi.mount`, never `Requires=` it, so the automount's stop does not
+  clear it and wg-apply's later runs never re-run it against a document a site-advance wrote since
+  (regalia-kms-bcw); a failed or missing mount still fails it at setup, by the document's path.
   - Seen as `RegaliaSiteMismatch` (`regalia_site_check_ok == 0`: it ran and refused) or
     `RegaliaSiteCheckMetricsMissing` (no `site-check.prom` since boot: it never ran). Both are `warning` for now.
   - **Recovering a refused node**, at its console or over SSH (the tunnels are down, the host is not):
@@ -768,7 +845,9 @@ the client are on the console with no kernel argument. It is not secret. When a 
     sheet's), then `systemctl restart regalia-site-check regalia-wg-apply`. Never edit the ESP's document to
     match instead: it is measured, and the peers accept only a PCR 12 the root has approved.
   - Proven by unit tests (`tests/test_baremetal_site_check.py`) and under a real systemd
-    (`e2e/node-units-systemd.py` section 3b: accept, refuse, a missing document at setup, and the recovery).
+    (`e2e/node-units-systemd.py` section 3b: accept, refuse, a missing document at setup, and the recovery;
+    section 3c: the result kept through an idle unmount of an automounted `/efi`, a `Requires=efi.mount` mutant
+    failing that check, and a failed or missing mount failing at setup).
     No physical host has run it.
 
   **Nothing in the initrd acts on a credential by name.** The image's command line (signed, in PCR 11)
@@ -933,6 +1012,12 @@ the single-site baseline (initramfs-tools, TPM-only crypttab); they change when 
 Six systemd units in `deploy/baremetal/units/`, all run from one configuration, `/etc/regalia/node.json`
 (`deploy/baremetal/node.py`; schema `regalia.node/v1`, every field required):
 
+**On the verity-`/usr` image there is nothing to enable** (regalia-kms-r1s.8). The image enables these units, with
+`regalia-site-check`, `regalia-esp-advance` and `regalia-etcd`, under `/usr` (`image/units-enabled.txt`,
+`[per-host]`), each gated on `/etc/regalia/node.json` (`units/<unit>.d/per-host.conf`), which enrolment's commit
+writes on /var: before enrolment they are skipped, and from the next boot on they start, every boot. An operator's
+`systemctl enable` would be gone at the next boot (`/etc` is made from the image), and no step here uses one.
+
 | Unit | Runs as | Privilege | Does |
 |---|---|---|---|
 | `regalia-authtime` | root | none, no network | asks chrony every 15 s whether time is authenticated; writes `/run/regalia/authtime.json` |
@@ -980,7 +1065,8 @@ removing only what it can prove it made.
     from their public areas, the signing key certified by that AK (with the attributes and policy of the root's
     own system-phase key), and the identity quote over the bundle's own fields. Only then does it print the
     node's identity fields as a v4 manifest entry carries them, and the PCR 7 and 11 values quoted.
-  - `manifest propose --genesis` takes each node as `--node BUNDLE KEEP ACTIVATION` (no entry file in between)
+  - `manifest propose --genesis --topology single-node|multi-node` (required, never inferred from the node count;
+    regalia-kms-dx7.2) takes each node as `--node BUNDLE KEEP ACTIVATION` (no entry file in between)
     and runs the same checks, then JUDGES each node's quoted PCR 11 against the genesis measurements' system-phase
     value (PCR 7 too where they give it, else the nodes must agree). Enrolment on an image the measurements do not
     list, a bench image included, is therefore refused at the genesis: enrol on the reviewed production image.
@@ -1119,10 +1205,15 @@ removing only what it can prove it made.
 
 Every trail in `deploy/baremetal/trails.py`'s registry is hash-chained line by line and shipped to the
 audit collector by one instance of `units/regalia-audit-ship@.service` per trail
-(`cmd/regalia-audit-ship`, `internal/audit/trail.go`). Enable all of them, one per trail in the registry:
+(`cmd/regalia-audit-ship`, `internal/audit/trail.go`). **The image enables all of them**, one per trail in the registry,
+with each trail's daily `regalia-audit-prune@<trail>.timer` (`image/units-enabled.txt`, `[per-host]`), gated on this
+host's collector configuration, `/etc/regalia/audit-ship.env` (on /var; `units/regalia-audit-ship@.service.d/per-host.conf`):
+nothing to enable, and nothing under `/etc/systemd/system`, which a verity host empties at every boot
+(regalia-kms-r1s.8). Write the configuration (AUDIT-COLLECTOR.md, section 3, at its /var names under
+`/var/lib/regalia-etc/regalia/`); from the next boot on every instance starts. To start them now:
 
 ```sh
-systemctl enable --now \
+systemctl start \
     regalia-audit-ship@admission \
     regalia-audit-ship@enrol \
     regalia-audit-ship@esp-advances \
@@ -1136,13 +1227,16 @@ systemctl enable --now \
     regalia-audit-ship@update
 ```
 
-A node that ships only some of them raises `RegaliaAuditShipMetricsMissing` until the rest are enabled
+A node that ships only some of them raises `RegaliaAuditShipMetricsMissing` until the rest are running
 (`tests/test_scrape_job_contract.py` holds this list to the registry).
 Each line becomes one audit event on the stream `<site>.<trail>`.
 
 The collector is an **external service** the owner chooses (#351). `AUDIT-COLLECTOR.md` is the contract it must
 meet and what each node gives it. `regalia-audit-ship check` validates a node's endpoint configuration (and the
 unit runs it before each start); `regalia-audit-ship conformance` checks a candidate service against the contract.
+**Upgrading a site: the collector goes before the KMS** when an update brings the policy position (epic #40
+`.1.2`). The KMS also refuses to start while the collector cannot be reached at startup. `AUDIT-COLLECTOR.md`,
+section 3, has the order and the recovery.
 - **No local state.** Each pass rebuilds the events from the file and goes on only if the collector's
   committed head is one of them. A file cut short, rewritten or removed under what was shipped raises an
   alarm in the collector's `alarms.jsonl`, and the instance exits 3. The unit does not restart it, and

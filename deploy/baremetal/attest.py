@@ -55,7 +55,7 @@ cryptographic primitive.
       the hash of every boot session and ephemeral key it ever accepted.
 
 NOT covered here: the EK certificate chain to the TPM manufacturer (the swtpm EK has none; the DL360's
-is checked at intake, #65 PoC 5.2), and which PCRs to expect (PoC 5.2/5.3 on the real hardware).
+is checked at intake, #65 PoC 5.2, by ekchain.py against the pinned Infineon roots), and which PCRs to expect (PoC 5.2/5.3 on the real hardware).
 """
 import argparse
 import contextlib
@@ -77,6 +77,11 @@ SET_KEYS = ("label", "tpm_firmware_version", "pcrs")
 # a signed image's keys, by fingerprint (optional, and only with "phases"): the two PCR-signing keys' pkfp and the
 # Secure Boot certificate's SHA-256, as uki.py's signed record names them
 SIGNING_KEYS = ("initrd", "system", "secure_boot_cert")
+# a signed image's /usr (#61, the dm-verity design): the dm-verity root hash its UKI's command line carries as
+# usrhash= (uki.py's signed record, "usr_roothash"). REQUIRED beside "signing" and allowed nowhere else. The command
+# line is a measured section, so a /usr with another root hash is another PCR 11: the set's per-phase PCR 11 already
+# attests it, and this names it in the root-approved document, for the installer to check the /usr it writes
+USR_KEY = "usr_roothash"
 # The phases a node is judged in, and what it may ask for there: "initrd" an unlock (replacement.may_unlock),
 # "system" a runtime lease (lease.issue). Which systemd phase path each one is belongs to the image's build
 # record (#57): enter-initrd, and enter-initrd:leave-initrd:sysinit:ready.
@@ -98,9 +103,10 @@ TPM_GENERATED = 0xFF544347
 ST_ATTEST_QUOTE = 0x8018
 ALG_SHA256, ALG_NULL, ALG_ECDSA, ALG_ECC, CURVE_P256 = 0x000B, 0x0010, 0x0018, 0x0023, 0x0003
 RH_ENDORSEMENT = 0x4000000B
-# fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | restricted | sign, and nothing else:
-# no decrypt (a key that also decrypts is not an attestation key), not duplicable, made in the TPM
+# fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | restricted | sign.
+# Fresh enrolments additionally set noDA. Both templates are sign-only and TPM-bound.
 AK_ATTRIBUTES = 0x00050072
+AK_NODA_ATTRIBUTES = AK_ATTRIBUTES | 0x00000400
 P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 EK_HANDLE, AK_HANDLE = "0x81010001", "0x81010002"
 SIGNING_HANDLE = "0x81010003"           # the node's v4 signing key (signkey.py, #199)
@@ -153,7 +159,7 @@ def public_area(blob, label):
     return area
 
 
-def ak_identity(ak_public):
+def ak_identity(ak_public, *, require_noda=False):
     """An AK's Name and PEM public key, both computed from its public area and never taken on the node's
     word. Refuses anything that is not a restricted, TPM-made, sign-only ECDSA P-256/SHA-256 key."""
     area = public_area(ak_public, "the AK public area")
@@ -161,8 +167,10 @@ def ak_identity(ak_public):
     require(r.u("H") == ALG_ECC, "the AK must be an ECC key")
     require(r.u("H") == ALG_SHA256, "the AK's name algorithm must be SHA-256")
     attributes = r.u("I")
-    require(attributes == AK_ATTRIBUTES, "the AK must be a restricted, sign-only, fixedTPM key made in the TPM "
-            "(attributes 0x%08x, not 0x%08x)" % (attributes, AK_ATTRIBUTES))
+    require(attributes in (AK_ATTRIBUTES, AK_NODA_ATTRIBUTES),
+            "the AK must be a restricted, sign-only, fixedTPM key made in the TPM (attributes 0x%08x)" % attributes)
+    if require_noda:
+        require(attributes == AK_NODA_ATTRIBUTES, "the AK must have noDA for PIN import certification")
     require(r.sized() == b"", "the AK must not carry an auth policy")
     require(r.u("H") == ALG_NULL, "a restricted signing key has no symmetric algorithm")
     require((r.u("H"), r.u("H")) == (ALG_ECDSA, ALG_SHA256), "the AK's scheme must be ECDSA with SHA-256")
@@ -264,6 +272,8 @@ def validate_set(entry, label):
     them per boot phase (the module text)."""
     require(is_hex(entry["tpm_firmware_version"], 16), "%s.tpm_firmware_version must be 16 hex" % label)
     _validate_pcrs(entry["pcrs"], "%s.pcrs" % label)
+    require(USR_KEY not in entry or "signing" in entry, "%s.%s: only a signed image's set (one that names its signing keys) "
+            "names its /usr root hash" % (label, USR_KEY))
     if "phases" not in entry:
         require("signing" not in entry, "%s.signing: only a set with per-phase PCR 11 (a signed unified kernel image) names "
                 "signing keys" % label)
@@ -285,6 +295,10 @@ def validate_set(entry, label):
         for name in SIGNING_KEYS:
             require(is_hex(signing[name], 64), "%s.signing.%s must be 64 lowercase hex" % (label, name))
         require(len({signing["initrd"], signing["system"]}) == 2, "%s.signing: the two phases' PCR keys must be two keys" % label)
+        # an image is its UKI AND the /usr its command line names (#61): one root-approved set names both. The usrhash=
+        # is in PCR 11, so this is attested, not only approved; it is here for the installer, which has no quote
+        require(USR_KEY in entry, "%s: a signed image's set must name its /usr root hash (%s, the usrhash= of its UKI)" % (label, USR_KEY))
+        require(is_hex(entry[USR_KEY], 64), "%s.%s must be 64 lowercase hex" % (label, USR_KEY))
 
 
 def selection(entry):
@@ -308,7 +322,7 @@ def validate_sets(sets, label):
     for i, entry in enumerate(sets):
         here = "%s.accepted[%d]" % (label, i)
         require(isinstance(entry, dict), "%s must be an object" % here)
-        exact_keys(entry, SET_KEYS + tuple(k for k in ("phases", "signing") if k in entry), here)
+        exact_keys(entry, SET_KEYS + tuple(k for k in ("phases", "signing", USR_KEY) if k in entry), here)
         require(isinstance(entry["label"], str) and re.fullmatch(r"[A-Za-z0-9._-]{1,48}", entry["label"]), "%s.label must be a short plain name" % here)
         validate_set(entry, here)
     if len(sets) == 2:
@@ -514,6 +528,28 @@ class Verifier:
             record = state["nodes"].get(node_id, {})
             return ak_identity(bytes.fromhex(record["ak_public"]))[0].hex() if "ak_public" in record else None
 
+    def adopt(self, node_id, ak_public, ak_name):
+        """Enrol `ak_public` for `node_id` WITHOUT a credential challenge, only because its Name is `ak_name`, the one a
+        root-signed manifest names for that node (68 lowercase hex). For a verifier that is not a node and holds no TPM:
+        the owner's, of a single-node host (ownerunlock.py, regalia-kms-dx7.5). The binding of that AK to that EK is the
+        root's: its intake activated a credential for it before it signed the manifest, and every quote is still checked
+        against the qualified name under the manifest's EK. A DIFFERENT AK already enrolled is refused (a replacement,
+        #76). Returns the AK's Name."""
+        self.node(node_id)
+        require(is_hex(ak_name, 68), "the manifest's ak_name must be 68 lowercase hex")
+        require(isinstance(ak_public, bytes) and 0 < len(ak_public) <= 1024, "an AK public area is 1 to 1024 bytes")
+        offered, _ = ak_identity(ak_public)
+        require(hmac.compare_digest(offered.hex(), ak_name), "the AK offered is not the one the manifest names for this node")
+        with locked_state(self.state_path) as (state, save):
+            record = state["nodes"].setdefault(node_id, {})
+            held = record.get("ak_public")
+            require(held is None or ak_identity(bytes.fromhex(held))[0].hex() == ak_name,
+                    "the node already has another enrolled AK: that is a replacement, not an adoption")
+            if held is None:
+                record["ak_public"] = ak_public.hex()
+                save()
+        return offered
+
     def nonce(self, node_id):
         self.node(node_id)
         nonce = self.rand(32)
@@ -531,7 +567,7 @@ class Verifier:
             save()
         return nonce
 
-    def verify(self, node_id, epoch, session_id, ephemeral_public, nonce, quote, signature, phase=None, pcr_values=None, binding=None):
+    def verify(self, node_id, epoch, session_id, ephemeral_public, nonce, quote, signature, phase=None, pcr_values=None, binding=None, on_verified=None):
         """A quote for one boot session. `node_id`, `epoch` and `nonce` are what THIS verifier holds (the
         node it is talking to, its manifest epoch, the nonce it issued); the session ID and the ephemeral
         key are what the node sent. `phase` is the boot phase the request must come from (PHASES): what
@@ -539,8 +575,13 @@ class Verifier:
         protocol v2) are the values the node read beside its quote: unauthenticated, so used only once they
         hash to the quoted digest under THIS verifier's selection, and then only to say which PCR differs
         when the quote matches no accepted set. Such a reason carries the expected PCR values in hex: it goes to
-        the caller's audit trail (the operator's), never to the node, which is answered only DENIED. Returns the
-        verdict, or raises Refused with the reason."""
+        the caller's audit trail (the operator's), never to the node, which is answered only DENIED.
+        `on_verified` (a callable taking (state, record, old_measurement), or None) runs once the quote has
+        verified, in THIS locked_state, AFTER the record's measurement is written (the new measurement is in
+        `record["measurement"]`; `old_measurement` is the measurement it replaced) and BEFORE it is saved: what
+        the owner's attest-booted stamp (the retire evidence) is bound to this verification by, with no gap for
+        a concurrent writer to commit in (regalia-kms-dx7.8). Its Refused stands -- the verification is refused.
+        Returns the verdict, or raises Refused with the reason."""
         expected = self.node(node_id)
         require(phase is None or (isinstance(phase, str) and phase in PHASES), "the phase must be one of %s" % ", ".join(PHASES))
         phased = [s["label"] for s in expected["accepted"] if "phases" in s]
@@ -585,12 +626,20 @@ class Verifier:
                     + differences(reported, sets, phase))
             require(matched, "the TPM firmware version %s is not the recorded %s" % (
                 q["firmware_version"], " or ".join(s["tpm_firmware_version"] for s in on_pcrs)))
-            self.check_counters(record, q, session_id, ephemeral_public)
+            self.check_counters(record, q, session_id, ephemeral_public, nonce.hex())
             # Which set, under which manifest epoch, and in which phase: what a rollout asks before the next
             # node reboots and before it retires CURRENT. A node verified in its initrd has asked for its disk;
             # it is not yet a node that came up (rollout.py counts only "system" where the set is per phase).
+            # "nonce" is the consumed nonce hex, written beside the measurement: the identity of THIS
+            # verification. A boot session is verified any number of times, each with its own nonce
+            # (check_counters), and the manifest epoch is the tip's for every record under it -- neither
+            # names a verification -- but the nonce is consumed by this call (popped above, whatever its
+            # outcome), so only the verification that spent it can find it in the record (regalia-kms-dx7.8).
             seen_phase = phase if "phases" in matched[0] else None
-            record["measurement"] = {"label": matched[0]["label"], "epoch": epoch, "phase": seen_phase}
+            old_measurement = record.get("measurement")   # the record before this verification writes its own
+            record["measurement"] = {"label": matched[0]["label"], "epoch": epoch, "phase": seen_phase, "nonce": nonce.hex()}
+            if on_verified is not None:
+                on_verified(state, record, old_measurement)   # the caller's annotation, under THIS lock
             save()
         # ak_name: the AK this quote was verified under, read inside the same lock as the verification, so
         # a caller that requires a particular AK (a runtime lease, lease.py) compares what was actually used
@@ -599,7 +648,7 @@ class Verifier:
                 "measurement": matched[0]["label"], "phase": seen_phase}
 
     @staticmethod
-    def check_counters(record, q, session_id, ephemeral_public):
+    def check_counters(record, q, session_id, ephemeral_public, nonce_hex=None):
         """TPMS_CLOCK_INFO against the node's last accepted quote. One boot (resetCount, restartCount)
         carries one boot session; a session, or its ephemeral key, never appears in a later boot.
 
@@ -607,7 +656,12 @@ class Verifier:
         initramfs retries its peers with the one session it holds. The clock (and its `safe` flag, which
         is NO after a power loss, exactly when a node needs its peers) is reported and decides nothing:
         two quotes of one boot can arrive in either order, and each already needs its own unused nonce.
-        resetCount and restartCount are what the decision rests on."""
+        resetCount and restartCount are what the decision rests on.
+
+        `nonce_hex` (the nonce this verification consumed): written beside the boot record so a caller
+        that stamps a state record can bind the stamp to THIS verification -- a session is verified any
+        number of times in one boot, and a later same-session quote (an unlock in another phase) overwrites
+        the boot record, so only the nonce names the call (regalia-kms-dx7.8, the owner's retire evidence)."""
         boot = [q["reset_count"], q["restart_count"]]
         session = hashlib.sha256(session_id).hexdigest()
         key = hashlib.sha256(ephemeral_public).hexdigest()
@@ -624,7 +678,7 @@ class Verifier:
                         "a boot session or ephemeral key from an earlier boot was presented after a reboot")
         if last is None or boot != last["counters"]:
             history.extend((session, key))   # never evicted: see STATE_MAX_BYTES
-        record["boot"] = {"counters": boot, "session": session, "key": key}
+        record["boot"] = {"counters": boot, "session": session, "key": key, **({"nonce": nonce_hex} if nonce_hex is not None else {})}
 
 
 # ---- the node (tpm2-tools against the TPM named by TPM2TOOLS_TCTI) ----
@@ -634,13 +688,37 @@ def tpm2(*args, run=subprocess.run):
     require(done.returncode == 0, "tpm2_%s failed: %s" % (args[0], done.stderr.strip()[-300:]))
 
 
+@contextlib.contextmanager
+def _ek_policy(directory, run):
+    session = os.path.join(directory, "session.ctx")
+    tpm2("startauthsession", "--policy-session", "-S", session, run=run)
+    try:
+        tpm2("policysecret", "-S", session, "-c", "e", run=run)
+        yield "session:" + session
+    finally:
+        run(["tpm2_flushcontext", session], capture_output=True)
+
+
+def create_ak(context, public, run=subprocess.run):
+    """Create and load a restricted P-256 AK under the EK with noDA for zero lockout increments."""
+    # tpm2_createak in tpm2-tools 5.7 hard-codes the template without noDA.
+    # Create and Load each authorize the EK through its endorsement policy.
+    with tempfile.TemporaryDirectory(prefix="attest-ak-") as directory:
+        private = os.path.join(directory, "ak.priv")
+        with _ek_policy(directory, run) as policy:
+            tpm2("create", "-C", EK_HANDLE, "-P", policy, "-g", "sha256", "-G", "ecc256:ecdsa-sha256:null",
+                 "-a", hex(AK_NODA_ATTRIBUTES), "-u", public, "-r", private, run=run)
+        with _ek_policy(directory, run) as policy:
+            tpm2("load", "-C", EK_HANDLE, "-P", policy, "-u", public, "-r", private, "-c", context, run=run)
+
+
 def node_init(out_dir, run=subprocess.run):
-    """Create the EK and a restricted ECDSA P-256 AK under it, both persistent; export their public areas."""
+    """Create the EK and a restricted ECDSA P-256 noDA AK under it, both persistent; export their public areas."""
     ek, ak = os.path.join(out_dir, "ek.pub"), os.path.join(out_dir, "ak.pub")
     with tempfile.TemporaryDirectory(prefix="attest-") as d:
         ctx = os.path.join(d, "ak.ctx")
         tpm2("createek", "-c", EK_HANDLE, "-G", "rsa", "-u", ek, run=run)
-        tpm2("createak", "-C", EK_HANDLE, "-c", ctx, "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", ak, run=run)
+        create_ak(ctx, ak, run=run)
         tpm2("evictcontrol", "-C", "o", "-c", ctx, AK_HANDLE, run=run)
         # Production goes through the kernel resource manager (/dev/tpmrm0), which cleans up after each
         # connection; flushing every transient object (-t) there would break the TPM's other users. Only a
@@ -657,25 +735,19 @@ def node_activate(credential_path, secret_path, run=subprocess.run):
     session's context when it ends and loads it in the next. Behind the kernel's resource manager
     (/dev/tpmrm0, a host's TCTI) that holds: tests/test_baremetal_attest_kernel_rm.py activates through
     it (measured 2026-10-03, Linux 6.18, tpm2-tools 5.7). tpm2-abrmd would pass for another reason."""
-    with tempfile.TemporaryDirectory(prefix="attest-") as d:
-        session = os.path.join(d, "session.ctx")
-        tpm2("startauthsession", "--policy-session", "-S", session, run=run)
+    with tempfile.TemporaryDirectory(prefix="attest-") as d, _ek_policy(d, run) as policy:
+        fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        activated = False
         try:
-            tpm2("policysecret", "-S", session, "-c", "e", run=run)
-            fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.close(fd)
-            activated = False
-            try:
-                done = run(["tpm2_activatecredential", "-c", AK_HANDLE, "-C", EK_HANDLE, "-i", credential_path,
-                            "-o", secret_path, "-P", "session:" + session], capture_output=True, text=True)
-                activated = done.returncode == 0
-            finally:
-                if not activated:
-                    os.unlink(secret_path)   # the file this attempt made, so the same path can be retried
-            require(activated, "tpm2_activatecredential failed: this TPM does not hold the EK and AK "
-                    "the credential was made for")
+            done = run(["tpm2_activatecredential", "-c", AK_HANDLE, "-C", EK_HANDLE, "-i", credential_path,
+                        "-o", secret_path, "-P", policy], capture_output=True, text=True)
+            activated = done.returncode == 0
         finally:
-            run(["tpm2_flushcontext", session], capture_output=True)
+            if not activated:
+                os.unlink(secret_path)   # the file this attempt made, so the same path can be retried
+        require(activated, "tpm2_activatecredential failed: this TPM does not hold the EK and AK "
+                "the credential was made for")
 
 
 RECORD_LABEL = b"regalia-enrol/v1/record"

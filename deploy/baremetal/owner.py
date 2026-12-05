@@ -30,6 +30,19 @@ HARM BOUND, stated (regalia-kms-24): a compromised node with the owner at its co
 co-signature on a heartbeat that lives at most owner_heartbeat_lifetime_s, for the manifest it already has. The owner's
 key alone meets no rule that adds, restores or re-keys a node; that is the root's alone (membership's transitions).
 
+THE OWNER AS A SINGLE-NODE HOST'S UNLOCK PEER (regalia-kms-dx7.5; ownerunlock.py), off the nodes:
+
+    python3 -Es -m deploy.baremetal.owner contribute --chain CHAIN.json --root-key ROOT --measurements DOC.json --state DIR \\
+         --request owner-path-request.json --recipient FPR --recipient FPR --envelope-out ENV.asc --wrapped-out ANSWER.json
+    python3 -Es -m deploy.baremetal.owner unlock --contribution-fd 3 3< <(gpg --decrypt ENV.asc) --chain CHAIN.json --root-key ROOT \\
+         --measurements DOC.json --state DIR --listen ADDRESS:PORT --module ... --serial ... --key-id ...
+
+contribute answers the node's enrol paths (the enrolment key's fingerprint typed here, as the node's console shows it): the
+contribution is minted here, encrypted to both owner cards' decryption subkeys (gpg, the envelope written first) and
+wrapped to the node's one-time key. unlock answers every boot: the envelope decrypted with a card onto a pipe, the PIN of
+the signing key typed once before anything is served, and one touch for each response. It answers until the operator
+stops it (Ctrl-C) or for --serve-for seconds: the exchange has no acknowledgement, so a response sent ends nothing.
+
 --pin-env exists for tests only and is refused unless REGALIA_OWNER_TEST=1 is also set, as manifest.py's.
 """
 import argparse
@@ -55,7 +68,10 @@ def propose(node, signer, trail):
     """Step 1, as regalia-sync: {"heartbeat", "signatures": [this node's]} for the current manifest, living the owner's
     lifetime. `node` is a node.Node; `signer` its beat.Signer."""
     manifest = node.store().load()
-    require(manifest is not None and manifest["schema"] == membership.SCHEMA_V4, "the owner co-signs heartbeats only under a %s manifest" % membership.SCHEMA_V4)
+    require(manifest is not None and manifest["schema"] in membership.QUORUM_SCHEMAS, "the owner co-signs heartbeats only under a %s manifest" % membership.SCHEMA_V4)
+    require(membership.OWNER in manifest["heartbeat_signers"]["parties"],
+            "the owner co-signs heartbeats only when heartbeat_signers names the owner: under epoch %d the nodes sign alone (a "
+            "single-node manifest's node signs its own)" % manifest["epoch"])
     require(node.node_id in beat.counting_nodes(manifest), "%s does not count toward heartbeat_signers under epoch %d" % (node.node_id, manifest["epoch"]))
     freshness = node.freshness()
     now = beat._now(node.clock())
@@ -114,7 +130,8 @@ def sign_manifest(current, proposal, open_signer, confirm, say=print):
 # ---- the owner as the second source of a recovery (#387; recover.py): off the nodes ----
 
 def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session, open_signer, confirm, now,
-                  witnesses=None, counter_epoch=None, say=print, issued=None):
+                  witnesses=None, counter_epoch=None, say=print, issued=None,
+                  collector_sequence=None):
     """The owner's statement over ONE peer's chain, for recover.py --one-source (or reanchor's), after the owner has judged
     its tip (regalia-kms-d9's conditions, adopted on #387). The counter does not protect a re-anchor, so this does:
       * the tip is not below the highest epoch this machine's manifest signing record (`record_lines`, manifest.py's
@@ -126,12 +143,19 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
         witness the operator must type "no collector" as part of the line, and the statement says so to the record;
       * the operator types the line naming the purpose, node, epoch and digest (and "no collector"), after reading
         that the record is a lower bound and being asked for any later revocation they know of.
+
+    Under a single-node tip (the owner-chain path, docs/design/single-node.md 4.7): the collector is MANDATORY
+    (decision Q4): a witness is required (no "no collector" escape), the statement is v2 with
+    `collector_epoch` bound into it, and `collector_sequence` is also bound (for the recount floor).
+    The statement is v2 only under single-node; multi-node keeps v1 and its "no collector" escape.
+
     The statement expires SESSION_TTL - 60 s after the session was `issued` (the node's authenticated time, which
     `recover session` prints), not by this machine's clock, which an offline laptop may have wrong (d9's read).
     Returns {"statement", "key", "sig"} for the node."""
     from deploy.baremetal import manifest as manifest_tool, recover
     require(purpose in recover.PURPOSES, "the purpose is one of %s" % ", ".join(recover.PURPOSES))
     tip = recover.verify_chain(peer_chain, root_key)
+    is_single = membership.profile(tip) == membership.SINGLE_NODE
     signed = [line for line in record_lines if isinstance(line, dict) and line.get("verified") is True and isinstance(line.get("epoch"), int)]
     require(signed, "this machine's signing record holds no verified signature: there is no floor to judge the tip by")
     floor = max(signed, key=lambda line: line["epoch"])
@@ -146,7 +170,24 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     if witnesses:
         seen = max(recover.witness_epoch(*w) for w in witnesses)
         require(seen <= tip["epoch"], "the audit collector saw epoch %d, above the peer's tip (epoch %d): a revocation withheld" % (seen, tip["epoch"]))
-    lines = ["A %s of node %s from ONE peer, the owner the second source:" % (purpose.upper(), node_id),
+    if is_single and seen is None:
+        # under single-node the collector is MANDATORY (decision Q4): no "no collector" escape
+        require(False, "under single-node the audit collector is mandatory (docs/design/single-node.md 4.7, decision Q4): "
+                "give a --witness (the collector's export and receipt) for this node's sync stream")
+    if is_single and purpose == "recount":
+        # for recount, the collector's sequence (the highest beat-propose ALLOW) is ALSO witnessed, over ALL of
+        # the verified --witness exports the epoch came from -- never taken from the operator (review defcc750,
+        # finding 2). It is the MAX over every witness, as `seen` is: a higher sequence in a later witness
+        # must raise the floor (council 2026-11-24 on PR #778, M2). An explicit collector_sequence (its caller
+        # already derived it) must equal what the witnesses hold.
+        witnessed = max(recover.witness_sequence(*w) for w in witnesses)
+        if collector_sequence is not None:
+            require(collector_sequence == witnessed,
+                    "collector_sequence %d is not what the collector's witnessed exports hold (%d)" % (collector_sequence, witnessed))
+        else:
+            collector_sequence = witnessed
+    lines = ["A %s of node %s%s:" % (purpose.upper(), node_id,
+             ", the owner the second source" if not is_single else " from the owner's chain (single-node)"),
              "  the peer's tip       epoch %d, %s" % (tip["epoch"], membership.digest(tip)),
              "  this machine signed  up to epoch %d (%s), a LOWER BOUND: the nodes may have made restrictive changes since" % (floor["epoch"], floor["digest"]),
              "  the audit collector  %s" % ("saw at most epoch %d" % seen if seen is not None else "NOT CONSULTED: type 'no collector' below to go on"),
@@ -155,20 +196,131 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
         lines.append("    epoch %d: %s" % (i + 1, "; ".join(manifest_tool.diff(by_epoch[i], by_epoch[i + 1]))))
     if tip["epoch"] == floor["epoch"]:
         lines.append("    none")
-    if seen is None:
+    if seen is None and not is_single:
         lines.append("  WITHOUT THE COLLECTOR, a revocation two nodes signed after epoch %d is invisible here: the root never signs it,"
                      % floor["epoch"])
         lines.append("  so it is in no record this machine holds; the peer's tip may be from before it")
     lines.append("  Do you know of any later revocation? If so, stop here.")
-    want = "%s %s %d %s%s" % (purpose, node_id, tip["epoch"], membership.digest(tip)[:8], "" if seen is not None else " no collector")
+    want = "%s %s %d %s%s" % (purpose, node_id, tip["epoch"], membership.digest(tip)[:8],
+                              "" if (seen is not None or is_single) else " no collector")
     require((confirm("\n".join(lines) + "\nType exactly: %s\n> " % want) or "").strip() == want,
             "the line typed is not this %s's: nothing is signed" % purpose)
     owners = [e["key"] for e in tip.get("owner_keys", []) if e["alg"] == "ed25519"]
     signer = open_signer()
     require(signer.public() in owners, "the token's key is not one of the tip manifest's owner_keys: nothing is signed")
-    st = recover.statement(purpose, node_id, tip, session, (now if issued is None else issued) + recover.SESSION_TTL - 60)
+    st = recover.statement(purpose, node_id, tip, session, (now if issued is None else issued) + recover.SESSION_TTL - 60,
+                            collector_epoch=seen if is_single else None,
+                            collector_sequence=collector_sequence if (is_single and purpose == "recount") else None)
     say("Touch the key now (it signs when touched).")
     return {"statement": st, "key": signer.public(), "sig": signer.sign(recover.message(st)).hex()}
+
+
+# ---- the owner as a single-node host's unlock peer (regalia-kms-dx7.5; ownerunlock.py): off the nodes ----
+
+def contribute_path(tip, document, request, fingerprint, state_dir, fingerprints, envelope_out, wrapped_out, run=subprocess.run,
+                    rand=os.urandom, say=print):
+    """`owner.py contribute`: the owner path of the single-node host that wrote `request` (enrol paths), under `tip`, the
+    chain this machine verified. The envelope for the two owner cards is written FIRST (gpg, `envelope_out`), then the
+    wrap for the node (`wrapped_out`): a node never holds a path whose contribution the owner could not decrypt again.
+    Neither output may exist. Returns the path epoch."""
+    from deploy.baremetal import ownerunlock
+    for path in (envelope_out, wrapped_out):
+        require(not os.path.lexists(path), "%s exists already: nothing was made" % path)
+    attester = ownerunlock.verifier(tip, document, os.path.join(state_dir, "attest.json"))
+    issued = ownerunlock.IssuedPaths(os.path.join(state_dir, ownerunlock.ISSUED_FILE))
+    wrapped, plain = ownerunlock.contribute(tip, request, fingerprint, attester, rand, issued)
+    ownerunlock.gpg_encrypt(plain, fingerprints, envelope_out, run)
+    del plain
+    require(os.path.isfile(envelope_out), "gpg wrote no envelope at %s: nothing was given to the node" % envelope_out)
+    fd = os.open(wrapped_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, "w") as f:
+        json.dump(wrapped, f, sort_keys=True)
+    say("WRITTEN: %s (keep it: both owner cards decrypt it, at every boot of %s) and %s (carry it to %s's console)"
+        % (envelope_out, wrapped["target"], wrapped_out, wrapped["target"]))
+    return wrapped["path_epoch"]
+
+
+def listen_address(text):
+    """(family, host, port) of `--listen`: `ADDRESS:PORT`, an IPv6 address in brackets."""
+    import re
+    import socket
+    found = re.fullmatch(r"\[([0-9A-Fa-f:.]{2,45})\]:([0-9]{1,5})|([0-9.]{7,15}):([0-9]{1,5})", text or "")
+    require(found is not None, "--listen is ADDRESS:PORT, an IPv6 address in brackets")
+    six = found.group(1) is not None
+    port = int(found.group(2) if six else found.group(4))
+    require(0 <= port <= 65535, "--listen is ADDRESS:PORT, the port 0-65535")
+    return (socket.AF_INET6 if six else socket.AF_INET), (found.group(1) if six else found.group(3)), port
+
+
+SERVE_FOR = 1800                       # owner.py unlock answers for at most this long (s), unless --serve-for says otherwise
+
+
+def serve_unlock(tip, document, state_dir, decrypted, signer, listener, say=print, serve_for=SERVE_FOR, stop=None, clock=None):
+    """`owner.py unlock`: answer the single-node host's unlock requests on `listener` (a bound, listening socket on the
+    boot mesh), one connection at a time, as its peer (ownerunlock.OwnerPeer).
+
+    The exchange has no acknowledgement: a reply written in full may still never reach the node (its client may have
+    given up, its connection may break), and the node then asks again. So a response SENT does not end the serving: the
+    owner answers until stopped (Ctrl-C, or `stop()` true) or for `serve_for` seconds, whichever comes first, and
+    stops it once the node's console shows the volume open. Each signed response is a card touch. A response whose
+    sending fails is recorded (unlock-send, ERROR). `decrypted` is the envelope as gpg printed it; `signer` an owner
+    key. Returns the number of signed responses written in full; refused if none was."""
+    import socket
+    import time
+    from deploy.baremetal import ownerunlock, unlock
+    clock = clock or time.monotonic
+    stop = stop or (lambda: False)
+    contribution = ownerunlock.read_plaintext(decrypted)
+    attester = ownerunlock.verifier(tip, document, os.path.join(state_dir, "attest.json"))
+    audit = lambda event: say(ownerunlock.printed_event(event))      # noqa: E731
+    peer = ownerunlock.OwnerPeer(tip, attester, contribution, signer, audit)
+    host, port = listener.getsockname()[:2]
+    say("LISTENING for %s (path epoch %d, manifest epoch %d) on %s:%d for at most %d s; touch the key when it blinks, and stop "
+        "this (Ctrl-C) once the node's console shows its volume open" % (contribution[0], contribution[1], tip["epoch"], host, port, serve_for))
+    until, sent = clock() + serve_for, 0
+
+    def halt_if_latched():
+        if peer.halted:
+            # the token latched its PIN: it signs nothing more, so serving on would only answer DENIED for ever. The node
+            # was told DENIED and nothing else; the owner reads the token's own way out here
+            say("HALTED: the owner key signs nothing more: %s" % peer.halted)
+            raise Refused("the owner key signs nothing more (its PIN is latched), after %d signed response(s) sent: %s" % (sent, peer.halted))
+    # No exchange starts after the window: accept waits at most what is left of it, a connection accepted after it is
+    # closed unanswered, and a connection's I/O is bounded by what is left. A token operation already started (the
+    # card's touch) is not interrupted: it can outlast the window by its own duration, and no more.
+    while not stop() and clock() < until:
+        listener.settimeout(max(min(1.0, until - clock()), 0.001))
+        try:
+            conn, _ = listener.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break                                        # the listener was closed
+        with conn:
+            left = until - clock()
+            if left <= 0:
+                break                                    # arrived after the window: closed unanswered
+            reply, failed = None, False
+            try:
+                deadline = time.monotonic() + min(unlock.IO_TIMEOUT, left)
+                conn.settimeout(max(deadline - time.monotonic(), 0.001))
+                reply = peer.handle(unlock._read_all(conn, deadline))
+                conn.settimeout(max(deadline - time.monotonic(), 0.001))
+                conn.sendall(membership.canonical(reply))
+            except OSError as error:
+                if reply is not None and "response" in reply:
+                    audit({"event": "unlock-send", "epoch": tip["epoch"], "manifest_digest": membership.digest(tip), "subject": contribution[0],
+                           "peer": unlock.OWNER, "outcome": "ERROR", "reason": "the signed response was not sent (%s): it does not count, "
+                           "and the node's next request is answered" % type(error).__name__})
+                failed = True
+        halt_if_latched()                                # after every connection, sent or not, before the window is looked at
+        if not failed and "response" in reply:
+            sent += 1
+            say("SENT: signed response %d to %s, under manifest epoch %d. The node opens its disk with the first valid one it "
+                "receives; if its console does not show the volume open, it asks again and is answered" % (sent, contribution[0], tip["epoch"]))
+    require(sent > 0, "no signed response was sent to %s while this ran" % contribution[0])
+    say("STOPPED: %d signed response(s) sent to %s" % (sent, contribution[0]))
+    return sent
 
 
 # The marks of a KMS node: its configuration and its installed services. The owner's revocation signature is made off
@@ -261,11 +413,12 @@ def main(argv=None):
     for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                      ("--opensc-conf", {}), ("--pin-env", {})):
         k.add_argument(flag, **kw)                  # the same token options as `beat`
-    v = sub.add_parser("sign-recovery", help="(off the nodes) the owner as the second source of a one-peer recovery or re-anchor (#387)")
-    v.add_argument("--chain", required=True, help="the ONE peer's signed chain, as the node exported it")
+    v = sub.add_parser("sign-recovery", help="(off the nodes) the owner as the second source of a one-peer recovery, re-anchor, "
+                                             "or the single-node recount floor (docs/design/single-node.md 4.7; #387)")
+    v.add_argument("--chain", required=True, help="the ONE peer's signed chain, as the node exported it (for recount: this node's own chain)")
     v.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
     v.add_argument("--record", required=True, help="this machine's manifest signing record (manifest.py's signing-record.jsonl)")
-    v.add_argument("--purpose", required=True, choices=("recover", "reanchor"))
+    v.add_argument("--purpose", required=True, choices=("recover", "reanchor", "recount"))
     v.add_argument("--node-id", required=True, help="the node being recovered")
     v.add_argument("--session", required=True, help="the session the node printed (`recover session`)")
     v.add_argument("--session-issued", type=int, required=True, help="the ISSUED time `recover session` printed (the node's authenticated time)")
@@ -290,6 +443,8 @@ def main(argv=None):
     w.add_argument("--fence-evidence", help="the fence step's power readback (JSON, owner.py fence); without it the fence is the typed fallback")
     w.add_argument("--inventory", help="the fence inventory the evidence is checked against (with --fence-evidence)")
     f = sub.add_parser("fence", help="(off the nodes, on the management network) power the fenced servers off through their iLOs (G1, fence.py)")
+    f.add_argument("--chain", required=True, help="the survivor's signed chain: a fence is refused under the single-node profile (dx7.3)")
+    f.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
     f.add_argument("--inventory", required=True, help="the fence inventory: each node's iLO, pinned certificate, serial and UUID")
     f.add_argument("--node", action="append", required=True, help="a node to fence (repeat)")
     f.add_argument("--credentials-fd", type=int, required=True, help="the decrypted fence-only credentials, on a pipe (gpg --decrypt)")
@@ -305,6 +460,46 @@ def main(argv=None):
         for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                          ("--opensc-conf", {}), ("--pin-env", {})):
             parser_.add_argument(flag, **kw)
+    c = sub.add_parser("contribute", help="(off the nodes) a single-node host's owner path: its contribution, for the node and for both owner cards (dx7.5)")
+    c.add_argument("--chain", required=True, help="the signed chain this machine holds (a JSON list of envelopes)")
+    c.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
+    c.add_argument("--measurements", required=True, help="the measurement document the chain's tip commits to (policy_version)")
+    c.add_argument("--state", required=True, help="this machine's directory for the node's verifier state (its AK, nonces, sessions)")
+    c.add_argument("--request", required=True, help="owner-path-request.json, as the node's enrol paths wrote it")
+    c.add_argument("--recipient", action="append", default=[], required=True,
+                   help="an owner card's decryption subkey fingerprint (the card record's ownerauth_recipients); twice")
+    c.add_argument("--envelope-out", required=True, help="the OpenPGP envelope to keep, for both owner cards")
+    c.add_argument("--wrapped-out", required=True, help="the answer to carry to the node's console")
+    ab = sub.add_parser("attest-booted", help="(off the nodes) judge a single-node host's boot on the new image: --nonce "
+                    "prints a nonce for its system-phase quote; --evidence verifies that quote under the tip's measurements "
+                    "and records it as the retire evidence (dx7.8)")
+    ab.add_argument("--chain", required=True, help="the signed chain this machine holds (a JSON list of envelopes)")
+    ab.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
+    ab.add_argument("--measurements", required=True, help="the measurement document the chain's tip commits to (policy_version)")
+    ab.add_argument("--state", required=True, help="this machine's directory for the node's verifier state (its AK, nonces, "
+                   "sessions): the same attest.json unlock uses, so the nonce it issues is the one the node's quote answers")
+    ab.add_argument("--node", required=True, help="the single-node host's node ID")
+    ab.add_argument("--nonce", action="store_true", help="issue a nonce from the verifier and print it (64 hex) for the node to "
+                   "quote against; do this AFTER the host is up on the new image (the owner has already unlocked it): the "
+                   "nonce lives 120 s, so the node's quote-for-owner and the owner's --evidence run follow it within that "
+                   "window, and it is evicted by eight other nonces the same verifier issues in the meantime")
+    ab.add_argument("--session", help="the boot session ID (64 hex), as the node's console shows it (needed only with --evidence)")
+    ab.add_argument("--evidence", help="the node's system-phase quote for the owner's nonce (JSON: ephemeral_public, nonce, "
+                   "quote, signature, and phase -- stamped by the node's quote-for-owner, and refused if it says initrd); "
+                   "with this flag, --session is required")
+    u = sub.add_parser("unlock", help="(off the nodes, on the boot mesh) answer a single-node host's boot unlock as its peer (dx7.5)")
+    u.add_argument("--contribution-fd", type=int, required=True,
+                   help="the decrypted envelope, on a pipe: --contribution-fd 3 3< <(gpg --decrypt ENVELOPE)")
+    u.add_argument("--chain", required=True, help="the signed chain this machine holds (a JSON list of envelopes)")
+    u.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
+    u.add_argument("--measurements", required=True, help="the measurement document the chain's tip commits to (policy_version)")
+    u.add_argument("--state", required=True, help="the directory contribute used for this node's verifier state")
+    u.add_argument("--listen", required=True, help="ADDRESS:PORT or [IPv6]:PORT on the boot mesh (the boot configuration's owner endpoint)")
+    u.add_argument("--serve-for", type=int, default=SERVE_FOR, help="answer for at most this many seconds (default %d); Ctrl-C ends it "
+                   "sooner, once the node's console shows its volume open" % SERVE_FOR)
+    for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
+                     ("--opensc-conf", {}), ("--pin-env", {})):
+        u.add_argument(flag, **kw)
     for name in ("_propose", "_accept"):
         s = sub.add_parser(name)
         s.add_argument("--config", required=True)
@@ -322,6 +517,9 @@ def main(argv=None):
         if args.op == "fence":
             off_the_nodes()
             from deploy.baremetal import fence as fence_tool, manifest as manifest_tool
+            # dx7.3: before anything is read or powered off, the profile: one node has no other server to fence
+            tip = manifest_tool.verify_chain(manifest_tool.read_json(args.chain, 4 * 1024 * 1024), manifest_tool.root_key(args.root_key))
+            membership.not_single_node(tip, "a fence")
             boxes = fence_tool.inventory(manifest_tool.read_json(args.inventory, 65536), args.node)
             raw = keyfd.read(args.credentials_fd, "the fence credentials")
             try:
@@ -344,6 +542,44 @@ def main(argv=None):
             print("WRITTEN: %s; carry it to the offline laptop: sign-survivor --fence-evidence %s --inventory <the same inventory>"
                   % (args.out, args.out))
             return 0
+        if args.op == "contribute":
+            off_the_nodes()
+            from deploy.baremetal import manifest as manifest_tool, measurements
+            tip = manifest_tool.verify_chain(manifest_tool.read_json(args.chain, 4 * 1024 * 1024), manifest_tool.root_key(args.root_key))
+            with open(args.measurements, "rb") as f:
+                document = measurements.load(f.read(measurements.MAX_BYTES + 1))
+            request = manifest_tool.read_json(args.request, 65536)
+            typed = keyfd.tty_line("The enrolment key's SHA-256, as the node's console shows it: ")   # never standard input
+            contribute_path(tip, document, request, typed, args.state, args.recipient, args.envelope_out, args.wrapped_out)
+            return 0
+        if args.op == "attest-booted":
+            off_the_nodes()
+            from deploy.baremetal import manifest as manifest_tool, measurements, ownerunlock
+            tip = manifest_tool.verify_chain(manifest_tool.read_json(args.chain, 4 * 1024 * 1024), manifest_tool.root_key(args.root_key))
+            with open(args.measurements, "rb") as f:
+                document = measurements.load(f.read(measurements.MAX_BYTES + 1))
+            # the owner's ONE verifier for this host: the attest.json contribute and unlock use, where the node's AK is
+            # enrolled. --nonce issues from it (so the node's quote answers it); --evidence verifies under it. A separate
+            # state would hold no AK and no nonce: the quote would refuse with "the nonce is not outstanding".
+            attester = ownerunlock.verifier(tip, document, os.path.join(args.state, "attest.json"))
+            if args.nonce:
+                require(args.evidence is None, "--nonce and --evidence are two steps: issue the nonce first, then verify "
+                        "the quote it answers")
+                node = ownerunlock.single_node(tip, args.node)
+                nonce = attester.nonce(args.node)
+                print(nonce.hex())
+                print("NONCE: %s for %s -- carry it to the node, whose console quotes it (update quote-for-owner "
+                      "--nonce <hex>), and verify the resulting evidence with --evidence" % (nonce.hex(), node["node_id"]))
+                return 0
+            require(args.evidence is not None, "give --nonce to issue a nonce, or --evidence FILE (with --session) to verify "
+                    "the quote it answers")
+            require(args.session is not None, "--evidence needs --session: the boot session ID the node's console shows")
+            evidence = manifest_tool.read_json(args.evidence, 65536)
+            record = ownerunlock.attest_booted(tip, document, os.path.join(args.state, "attest.json"),
+                                               args.node, args.session, evidence, attester)
+            print("BOOTED: %s on %s (epoch %d, phase %s) -- recorded as the retire evidence"
+                  % (args.node, record["label"], record["epoch"], record["phase"]))
+            return 0
         if args.op == "beat" and os.geteuid() != 0:
             print("REFUSED: run as root, at the node's console", file=sys.stderr)
             return 2
@@ -362,6 +598,29 @@ def main(argv=None):
         def open_signer():
             return p11sign.Pkcs11Signer(args.module, args.serial, args.key_id, None, opensc_conf=args.opensc_conf, key_label=args.key_label,
                                           only_token=True, pin=pin, alg="ed25519")
+        if args.op == "unlock":
+            off_the_nodes()
+            import socket
+            from deploy.baremetal import manifest as manifest_tool, measurements
+            # the decrypted envelope on a pipe, never a file or standard input (keyfd.read, as fence's credentials)
+            raw = keyfd.read(args.contribution_fd, "the decrypted contribution")
+            decrypted = bytes(raw)
+            keyfd.zero(raw)
+            tip = manifest_tool.verify_chain(manifest_tool.read_json(args.chain, 4 * 1024 * 1024), manifest_tool.root_key(args.root_key))
+            with open(args.measurements, "rb") as f:
+                document = measurements.load(f.read(measurements.MAX_BYTES + 1))
+            family, host, port = listen_address(args.listen)
+            # the PIN once, before anything is served: a node's request waits seconds, not for a PIN to be typed
+            once = pin()
+            signer = p11sign.Pkcs11Signer(args.module, args.serial, args.key_id, None, opensc_conf=args.opensc_conf, key_label=args.key_label,
+                                          only_token=True, pin=lambda: once, alg="ed25519")
+            require(args.serve_for > 0, "--serve-for is a number of seconds above 0")
+            with socket.create_server((host, port), family=family) as listener:
+                try:
+                    serve_unlock(tip, document, args.state, decrypted, signer, listener, serve_for=args.serve_for)
+                except KeyboardInterrupt:
+                    print("STOPPED by the operator")
+            return 0
 
         def confirm(text):
             print(text)
@@ -401,8 +660,15 @@ def main(argv=None):
             fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             with os.fdopen(fd, "w") as f:
                 json.dump(signed, f, sort_keys=True)
-            print("WRITTEN: %s, valid until %d; give it to the node (recover apply --one-source --owner-statement)"
-                  % (args.out, signed["statement"]["expires"]))
+            if args.purpose == "recount":
+                print("WRITTEN: %s, valid until %d; give it to the node (recount --owner-statement, single-node: "
+                      "docs/design/single-node.md 4.7)" % (args.out, signed["statement"]["expires"]))
+            elif signed["statement"].get("collector_epoch") is not None:
+                print("WRITTEN: %s, valid until %d; give it to the node (recover apply --owner-chain --owner-statement, "
+                      "single-node: docs/design/single-node.md 4.7)" % (args.out, signed["statement"]["expires"]))
+            else:
+                print("WRITTEN: %s, valid until %d; give it to the node (recover apply --one-source --owner-statement)"
+                      % (args.out, signed["statement"]["expires"]))
             return 0
         if args.op in ("sign-survivor", "sign-directive"):
             off_the_nodes()

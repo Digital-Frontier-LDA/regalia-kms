@@ -41,7 +41,7 @@ def import_area(x, y):
 
 def ak_area(x, y):
     # attest.ak_identity's AK: restricted ECDSA P-256 signing key
-    return (struct.pack(">HHI", attest.ALG_ECC, attest.ALG_SHA256, attest.AK_ATTRIBUTES) + tpm2b(b"")
+    return (struct.pack(">HHI", attest.ALG_ECC, attest.ALG_SHA256, attest.AK_NODA_ATTRIBUTES) + tpm2b(b"")
             + struct.pack(">HHHHH", attest.ALG_NULL, attest.ALG_ECDSA, attest.ALG_SHA256, attest.CURVE_P256, attest.ALG_NULL)
             + tpm2b(x) + tpm2b(y))
 

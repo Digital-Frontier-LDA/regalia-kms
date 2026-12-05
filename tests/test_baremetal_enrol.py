@@ -446,9 +446,9 @@ class InitOnSwtpm(unittest.TestCase):
                     raise Crash()
                 return subprocess.run(argv, *a, **kw)
             return run
-        # (A) killed at tpm2_createak, then a foreign AK at 0x81010002
+        # (A) killed while creating the AK, then a foreign AK at 0x81010002
         with self.assertRaises(Crash):
-            self.init(run=crash_at("tpm2_createak"))
+            self.init(run=crash_at("tpm2_create"))
         subprocess.run(["tpm2_flushcontext", "-t"], capture_output=True)
         os.mkdir(self.d + "/foreign")
         subprocess.run(["tpm2_createak", "-C", attest.EK_HANDLE, "-c", self.d + "/foreign/ak.ctx", "-G", "ecc", "-g", "sha256",
@@ -626,7 +626,8 @@ class InitOnSwtpm(unittest.TestCase):
         sb.boot(image)
         signed = {"label": "image-1", "tpm_firmware_version": "0" * 16, "pcrs": {"7": "00" * 32},
                   "phases": {"initrd": {"11": "a1" * 32}, "system": {"11": "b1" * 32}},
-                  "signing": {"initrd": "11" * 32, "system": signkey.pcr_key_fingerprint(pem), "secure_boot_cert": "22" * 32}}
+                  "signing": {"initrd": "11" * 32, "system": signkey.pcr_key_fingerprint(pem), "secure_boot_cert": "22" * 32},
+                  "usr_roothash": "6e" * 32}
         document = {"schema": measurements.SCHEMA, "name": "signed-images", "nodes": {n: {"accepted": [signed]} for n in "abc"}}
         man = v4.manifest4(1, "", nodes, policy_version=measurements.version(document))
         envelope, root = tm.sign(man, tm.ROOT), tm.ROOT_PUB

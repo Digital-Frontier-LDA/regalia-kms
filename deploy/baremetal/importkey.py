@@ -175,7 +175,7 @@ def verify(document, keep, ek_name, expected_fingerprint, run=subprocess.run):
     require(hmac.compare_digest(hashlib.sha256(spki).hexdigest(), expected_fingerprint),
             "fingerprint: the certified key's fingerprint is %s, not the one copied by hand (%s)" % (hashlib.sha256(spki).hexdigest(), expected_fingerprint))
     ek_doc = attest.name_of(attest.public_area(parts["ek_public"], "the EK public area"))
-    ak_name, ak_spki = attest.ak_identity(parts["ak_public"])
+    ak_name, ak_spki = attest.ak_identity(parts["ak_public"], require_noda=True)
     require(hmac.compare_digest(ek_doc.hex(), ek_name),
             "ek: the certification names EK %s, not this host's EK recorded at intake (%s): it was made in another TPM" % (ek_doc.hex(), ek_name))
     keep = check_challenge(keep)
@@ -195,7 +195,7 @@ def challenge(ek_public, ak_public, run=subprocess.run, rand=os.urandom):
     invariant): what it proves is only that the AK is in the TPM that holds the EK."""
     require(len(ek_public) <= MAX_PUBLIC and len(ak_public) <= MAX_PUBLIC, "a public area exceeds 1 KiB")
     ek_name = attest.name_of(attest.public_area(ek_public, "the EK public area"))
-    ak_name, _ = attest.ak_identity(ak_public)
+    ak_name, _ = attest.ak_identity(ak_public, require_noda=True)
     secret = bytearray(rand(32))
     try:
         credential = attest.make_credential(ek_public, ak_name, bytes(secret), run)
@@ -235,6 +235,8 @@ def host_activate(credential_path, run=subprocess.run):
     TPM holds the EK and the AK the credential was made for. Run BEFORE the import key is made, so a credential for
     another TPM makes nothing. Not a lasting secret: it opens this one challenge, whose keep holds only its hash."""
     with tempfile.TemporaryDirectory(prefix="importkey-") as d:
+        ak_public = _readpublic(attest.AK_HANDLE, os.path.join(d, "ak.pub"), run)
+        attest.ak_identity(ak_public, require_noda=True)
         out = os.path.join(d, "secret")
         attest.node_activate(credential_path, out, run=run)
         with open(out, "rb") as f:
@@ -251,6 +253,8 @@ def host_certify(answer, handle=HANDLE, run=subprocess.run):
     with tempfile.TemporaryDirectory(prefix="importkey-") as d:
         blobs = {n: _readpublic(h, os.path.join(d, n), run) for n, h in
                  (("import", handle), ("ek", attest.EK_HANDLE), ("ak", attest.AK_HANDLE))}
+        name, _ = identity(blobs["import"])
+        ak_name, ak_spki = attest.ak_identity(blobs["ak"], require_noda=True)
         info, sig = os.path.join(d, "certify"), os.path.join(d, "sig")
         try:
             attest.tpm2("certify", "-c", handle, "-C", attest.AK_HANDLE, "-g", "sha256", "-o", info, "-s", sig, "-f", "plain", run=run)
@@ -263,8 +267,6 @@ def host_certify(answer, handle=HANDLE, run=subprocess.run):
     document = {"schema": SCHEMA, "import_public": blobs["import"].hex(), "ek_public": blobs["ek"].hex(),
                 "ak_public": blobs["ak"].hex(), "certify": certify.hex(), "signature": signature.hex(), "answer": answer}
     parts = check_document(document)
-    name, _ = identity(parts["import_public"])
-    ak_name, ak_spki = attest.ak_identity(parts["ak_public"])
     ek_name = attest.name_of(attest.public_area(parts["ek_public"], "the EK public area"))
     _certified(parts, ek_name, ak_name, ak_spki, name, run)
     return document

@@ -106,7 +106,7 @@ is checked as `signkey.verify_certification` checks the #199 signing key's. Modu
 
 1. The verifier, on a machine with no TPM: `importkey challenge --ek-public --ak-public` makes a
    credential to the host's EK and AK Name and keeps only the secret's SHA-256.
-2. The host: `seal-hsm-pin.sh --init-import-key --ak-credential CRED.bin` needs the EK and AK
+2. The host: `seal-hsm-pin.sh --init-import-key --ak-credential CRED.bin` needs the EK and noDA AK
    already in the TPM (`enrol init`, 0x81010001 and 0x81010002) and opens the credential **before**
    anything is made, so a credential for another TPM changes nothing. It then makes the key, has the
    AK certify it, and writes the certification document: the key's public area, the EK's and AK's,
@@ -117,9 +117,11 @@ is checked as `signkey.verify_certification` checks the #199 signing key's. Modu
    (the answer opens the challenge made for this EK and this AK), `signature`, `signer` (the AK under
    that EK), `name` (the certified Name is the key's) and `parent` (a child of a storage key, not an
    object at a hierarchy, which is what TPM2_LoadExternal would make of a software key).
-4. The commissioning evidence records the certification and the verifier's challenge
-   (`host.pin_import_key_certification`); `evidence.py` holds them to their shapes and to the
-   recorded fingerprint. The cryptography is the verifier's, against the intake EK.
+4. Commissioning evidence schema `regalia-kms/baremetal-evidence/v2` requires the certification and
+   the verifier's challenge in `host.pin_import_key_certification`. `evidence.py` checks both
+   records' shapes and the certification's import-key fingerprint. The verifier checks the
+   cryptographic proof against the intake EK. Commissioning rejects v1 evidence. Staging must rerun
+   commissioning and capture and sign fresh v2 evidence.
 
 `e2e/import-key-certify-swtpm.sh` runs this on two software TPMs: a certified key passes, and a
 software key with a matching fingerprint (`binding`), another TPM's certification (`ek`), a
@@ -130,10 +132,12 @@ TPM2_LoadExternal (null and owner hierarchies) and asks A's AK to certify it: sw
 and then refuses TPM2_Certify in both. The `parent` check is defence in depth for a TPM that would
 certify it; that is measured on swtpm only.
 
-**One dictionary-attack try at commissioning.** The AK is not `noda` (tpm2_createak's template, as
-for every quote it signs), so a power cut after `--init-import-key` and before an orderly shutdown
-counts one try at the next start: the AK's, as any AK use costs. The import key itself still counts
-none (`e2e/tpm-lockout-swtpm.sh` section 4 measures both).
+**Zero dictionary-attack increments.** Fresh enrolment creates and loads the restricted ECDSA
+P-256 AK under the EK with `noDA`. Commissioning checks the attribute before opening the
+credential and before certifying the import key. An older AK without `noDA` requires fresh
+enrolment through the approved replacement process. Section 4 of `e2e/tpm-lockout-swtpm.sh`
+requires the counter to stay at zero through commissioning, certification, power cuts and
+subsequent imports.
 
 ## The sealed object (made at the ceremony)
 
@@ -235,15 +239,21 @@ Until Option B has passed on the SLB9665 itself (`e2e/slb9665-pin-import-poc.sh`
 run**), commissioning on that module types the PIN from the sealed PIN card (seal-hsm-pin.sh without
 `--from-blob`; PIN-CUSTODY.md). That path is unchanged.
 
+**What a real module has shown so far (2026-11-18).** On a DL360 Gen9's Infineon TPM (firmware
+5.62), with transient objects only and test keys, under an ECC P-256 owner primary: RSA-3072 and
+ECC P-384 are refused (`tpm2_create`: `TPM_RC_VALUE`, 0x2C4), RSA-2048 and ECC P-256 are accepted,
+and a P-256 key with the attributes `fixedtpm|fixedparent|sensitivedataorigin|userwithauth|decrypt|noda`
+creates, loads and does ECDH. That key was **not** `restricted`: the import key's own template and
+TPM2_Import / Load / Unseal of a v2 blob are what `e2e/slb9665-pin-import-poc.sh` tests, and it has
+not run on that module yet. The owner kept ECC P-256 on that evidence (ADR-0002 D21 point 2).
+
 ## Not covered here
 
-- **TPM2_Certify of the import key by the EK-bound AK** (ADR-0002 D21 point 2) is built here
-  (regalia-kms#702, above), **measured on swtpm only**. Still open:
-  - the ceremony's step 0 does not yet refuse an uncertified key: that is regalia-ceremony#182's next
-    round. Until it does, the certification is checked only where `importkey verify` is run;
-  - the EK's chain to the TPM manufacturer is intake's (#65 PoC 5.2): `--ek-name` is that record, and
-    the verifier trusts it. The swtpm EK has no certificate;
-  - no physical TPM has run it: the SLB9665 run waits, like the PoC, for the owner's authorisation;
-  - `host_probe.py` checks the key at the handle against the fingerprint and the template, not
-    against the certification.
+- The verifier runs `importkey verify` before commissioning. Adding this check to ceremony step 0
+  is tracked in regalia-ceremony#182.
+- The verifier trusts the EK Name from intake (#65 PoC 5.2). Intake is responsible for checking the EK's
+  manufacturer chain.
+- Physical TPM coverage for import-key certification and the zero-increment check is pending.
+- `host_probe.py` checks the fingerprint and template of the live TPM key. The verifier checks the
+  certification separately.
 - The SLB9665's TPM2_PT_MAX_AUTH_FAIL of 31 (not 32) from #671 is not addressed here.

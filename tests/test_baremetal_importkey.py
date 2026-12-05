@@ -8,6 +8,7 @@ import hashlib
 import os
 import struct
 import unittest
+from unittest import mock
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -31,9 +32,9 @@ def import_public(x, y, attributes=importkey.ATTRIBUTES, sym=(importkey.ALG_AES,
     return tpm2b(area)
 
 
-def ak_public(key):
+def ak_public(key, attributes=attest.AK_NODA_ATTRIBUTES):
     x, y = point(key)
-    return tpm2b(struct.pack(">HHI", attest.ALG_ECC, attest.ALG_SHA256, attest.AK_ATTRIBUTES) + tpm2b(b"")
+    return tpm2b(struct.pack(">HHI", attest.ALG_ECC, attest.ALG_SHA256, attributes) + tpm2b(b"")
                  + struct.pack(">HHHHH", attest.ALG_NULL, attest.ALG_ECDSA, attest.ALG_SHA256, attest.CURVE_P256, attest.ALG_NULL)
                  + tpm2b(x) + tpm2b(y))
 
@@ -95,6 +96,18 @@ class Verify(unittest.TestCase):
 
     def test_missing(self):
         self.refused("missing", None)
+
+    def test_a_legacy_ak_is_refused_for_import_certification(self):
+        legacy = ak_public(self.t.ak, attributes=attest.AK_ATTRIBUTES)
+        with self.assertRaisesRegex(attest.Refused, "AK must have noDA"):
+            self.verify(self.t.document(ak_public=legacy.hex()))
+
+    def test_a_legacy_ak_is_refused_before_credential_activation(self):
+        legacy = ak_public(self.t.ak, attributes=attest.AK_ATTRIBUTES)
+        with mock.patch.object(importkey, "_readpublic", return_value=legacy), mock.patch.object(attest, "node_activate") as activate:
+            with self.assertRaisesRegex(attest.Refused, "AK must have noDA"):
+                importkey.host_activate("challenge")
+            activate.assert_not_called()
 
     def test_template(self):
         x, y = point(self.t.key)

@@ -8,7 +8,7 @@ recorded at commissioning and supplied by the operator, never by whatever key fi
 evidence.
 
     {
-      "schema": "regalia-kms/baremetal-evidence/v1",
+      "schema": "regalia-kms/baremetal-evidence/v2",
       "site": "site-a", "host_serial": "<server serial>", "captured_at": "2026-09-30T10:00:00Z",
       "host": {
         "<every control host_probe measures>": true,
@@ -48,7 +48,7 @@ import re
 import subprocess
 import tempfile
 
-SCHEMA = "regalia-kms/baremetal-evidence/v1"
+SCHEMA = "regalia-kms/baremetal-evidence/v2"
 ATTESTED = ("ilo_isolated_or_disabled", "ac_power_recovery", "redundant_power_supplies", "chassis_intrusion_armed",
             "used_hardware_intake", "runtime_credentials_excluded_from_backup")
 RECORDS = ("pin_import_key_sha256", "pin_import_key_certification", "secure_boot_cert_sha256", "hsm_usb_path", "credential_tpm2_pcrs", "credential_tpm2_signed_pcrs",

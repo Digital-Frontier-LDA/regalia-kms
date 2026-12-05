@@ -38,6 +38,10 @@ same sections.
   and the head does not move. It SHOULD also keep each refusal as an alarm for its operator; conformance cannot
   verify that, since the contract has no endpoint that reads alarms back.
 - It never deletes or rewrites what it committed. There is no endpoint that returns events, only positions.
+- **It accepts every field of an event, including optional ones it has not seen before.** The KMS daemon's
+  `authorized` record carries two optional fields, `policy_sequence` and `policy_hash`: the policy spend journal's
+  head, which the KMS checks against this service's committed head at startup ([POLICY-ANCHOR.md](../../POLICY-ANCHOR.md)).
+  A service that refuses an event because of a field it does not know refuses every allowed KMS operation.
 
 **Signed receipts.** Each receipt is Ed25519 over the bytes `ReceiptPreimage`, one field a line:
 
@@ -83,6 +87,13 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
   name.
 - **On an update that brings this check, install `collector-receipt.pub` first, then the new unit.** Without the
   pin, every shipper refuses to start, by name, until it is there.
+- **On an update that brings the policy position (epic #40 `.1.2`), upgrade the collector before the KMS.**
+  `regalia-audit-collector` decodes events strictly, so one older than this change refuses the KMS's
+  `authorized` record with the new fields, and no allowed operation is served. For an external service, confirm
+  it accepts them first (section 1). Then upgrade the KMS daemon. From then on, the KMS refuses to start while
+  the collector cannot be reached at startup (`audit collector unreachable at open`), and there is no flag that
+  skips this. Restore the collector's reachability and restart the KMS ([POLICY-ANCHOR.md](../../POLICY-ANCHOR.md),
+  "Operator recovery").
 - `regalia-audit-ship check … -probe -trail sync` also reaches the collector, read-only (readiness and each named
   stream's head), and says which step failed: unreachable, a certificate not from the CA given, or this client
   refused.
@@ -102,6 +113,23 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
   verified against the pinned key(s), for this node's identity and stream, and with the line chain recomputed
   over the archive (`trails.py prune`). A collector that is down or does not sign means trails grow; nothing is
   lost.
+- **Single-node: the collector is the floor.** Under a single-node admission with no audit collector
+  configured, the daemon refuses every stateful operation (wrap, key-agreement, release-secret,
+  seal-envelope) with `collector-not-configured` (503, retryable): stateful operations spend a nonce, a
+  quota, or a data key that the trail would record as done, and without an off-host witness there is no
+  durable copy of that spend — a replayed or rolled-back node could un-spend it. A sign carrying a Cosmos
+  transaction is refused like them: its allowed policy evaluation reserves the account sequence
+  (content type `application/vnd.cosmos.tx+protobuf`, the one content type a Cosmos policy may allow), so the
+  judgment is the policy engine's own, not a name. Plain sign, unwrap and certificate-sign keep serving: they
+  reserve no policy or opstate state beyond the nonce and quota the single-node decision accepts. A collector that is
+  configured but unreachable does NOT refuse: the trail's shipper retries, and the outage is an alert
+  (`RegaliaAuditTrailBehind`), not a refusal. The collector's own `/metrics` endpoint (scraped by the
+  monitoring service, job `regalia-collector`) is the reference the single-node behind rules compare against
+  (MONITORING.md, section 4.1): a configured collector that is not scraping is the blind state
+  `RegaliaCollectorEpochMissing` / `RegaliaCollectorAnchorEpochMissing`, not a refusal. A witness stream the collector
+  cannot read through its committed size withholds that trail's epoch and is named by
+  `RegaliaCollectorWitnessUnreadable`; the collector's log line ("witness stream <path> is unreadable through its
+  committed size") names the file and the error. Restore the stream from the collector's backup.
 
 ## 5. How to check a candidate service
 

@@ -36,7 +36,7 @@
 #       TPM2_Import needs), persists it at the handle, and writes its public key (PEM) and SHA-256
 #       fingerprint. Copy the fingerprint BY HAND at the console: the ceremony checks the public key
 #       against it before wrapping a PIN to it. About 128-bit security (P-256, AES-128, SHA-256).
-#       CERTIFIED (#702): the node's EK and AK must already be in the TPM (enrol init, 0x81010001 and
+#       CERTIFIED (#702): the node's EK and noDA AK must already be in the TPM (enrol init, 0x81010001 and
 #       0x81010002). The verifier's credential (deploy/baremetal/importkey.py challenge, on a machine with no
 #       TPM) is opened FIRST, so a credential for another TPM makes nothing; then the AK certifies the new key
 #       (TPM2_Certify) and the certification is written (default /root/regalia-pin-import.certification.json):
@@ -103,7 +103,9 @@ PUBKEY=""; PUBKEY_PCRS=""; SIGNATURE=""; PKFP=""; TPMDEV=(); DECARGS=(); LOOKUP_
 HOSTKEY="${SYSTEMD_CREDENTIAL_SECRET:-/var/lib/systemd/credential.secret}"
 ID=""; SERIAL=""; YUBIKEY=""; PCRS=""; REPLACE=0; BENCH=0; RETRIES=""
 MODULE="${HSM_PKCS11_MODULE:-/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so}"
-CREDSTORE="${REGALIA_CREDSTORE:-/etc/credstore.encrypted}"
+# /etc/credstore.encrypted is a link to this, on /var: / is a tmpfs on a verity-/usr host, and a credential sealed into
+# /etc would be gone at the next boot (#61, deploy/baremetal/hostpaths.py). Written by its /var name, never the link.
+CREDSTORE="${REGALIA_CREDSTORE:-/var/lib/regalia-etc/credstore.encrypted}"
 fail(){ printf 'seal-hsm-pin: FAIL: %s\n' "$*" >&2; exit 1; }
 say(){ printf 'seal-hsm-pin: %s\n' "$*" >&2; }
 INIT_IMPORT=0; FROM_BLOB=""; IMPORT_HANDLE="0x81000101"; IMPORT_PUB="/root/regalia-pin-import.pub.pem"; REPLACE_IMPORT=0
@@ -185,7 +187,7 @@ if [ "$INIT_IMPORT" = 1 ]; then
   # another TPM (or another AK) stops here with nothing made or removed. The answer is not a lasting secret: it
   # opens this one challenge, whose keep holds only its hash.
   (umask 077; importkey host-activate --credential "$AK_CREDENTIAL" > "$work/answer") \
-    || fail "this TPM could not open --ak-credential: it was made for another TPM's EK or AK. Nothing was done"
+    || fail "this TPM could not open --ak-credential with its EK and noDA AK. Nothing was done"
   flush_own
   if tpm2_readpublic -Q -c "$IMPORT_HANDLE" >/dev/null 2>&1; then
     [ "$REPLACE_IMPORT" = 1 ] || fail "the TPM already holds a key at $IMPORT_HANDLE; pass --replace-import-key to make a new one (PIN blobs made for the old key stop working)"
@@ -342,6 +344,10 @@ if [ -n "$PUBKEY" ]; then
   say "signed policy: the TPM accepts this boot's PCR 11 signature by $PKFP, and refuses none"
 fi
 NAME="$ID.pin"; DEST="$CREDSTORE/regalia-kms-$ID.pin"
+# the name a unit READS it by: the /etc one, a link to the default credstore on /var (#61), and the only source the
+# deployment check accepts (PIN-CUSTODY.md: under /etc/credstore.encrypted/regalia-kms-); an overridden credstore
+# (REGALIA_CREDSTORE: a bench, a drill) is read where it is
+READ_AS="$DEST"; [ -n "${REGALIA_CREDSTORE:-}" ] || READ_AS="/etc/credstore.encrypted/regalia-kms-$ID.pin"
 if [ -e "$DEST" ] && [ "$REPLACE" = 0 ]; then fail "$DEST exists; pass --replace to rotate it (the old one is kept)"; fi
 
 # ---- a blob is opened FIRST, before any card is touched --------------------------------------------
@@ -513,6 +519,7 @@ SEALED
   device        : $KIND $SERIAL
   key           : $([ "$BENCH" = 1 ] && echo "host (BENCH, not production)" || echo "host key + tpm2, PCRs $PCRS")$([ "${#TPMDEV[@]}" -gt 0 ] && echo " (TEST TPM $REGALIA_TPM2_DEVICE, not production)")$([ "$BENCH" = 0 ] && [ -n "${SYSTEMD_CREDENTIAL_SECRET:-}" ] && echo " (TEST host key $HOSTKEY, not production)")$SIGNED_REC
   sealed at    : $(date -u +%FT%TZ)
-Service drop-in line (/etc/systemd/system/regalia-kms.service.d/credentials.conf):
-  LoadCredentialEncrypted=$NAME:$DEST
+Service line (on the KMS host image its generator names this credential to regalia-kms.service at the next boot,
+or now: systemctl daemon-reload; elsewhere, a drop-in of the unit's, deploy/systemd/regalia-kms-credentials.conf.example):
+  LoadCredentialEncrypted=$NAME:$READ_AS
 REC

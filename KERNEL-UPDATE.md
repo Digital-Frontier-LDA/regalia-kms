@@ -1,9 +1,11 @@
-# Updating the kernel on the three KMS hosts
+# Updating the kernel on the KMS hosts
 
-The whole procedure for a Debian kernel (or boot image) update on the three-site KMS, start to finish,
-with what each step needs and **whether it can be run today**. It cannot, end to end: the decisions and
-the checks exist, are tested on software TPMs and have an operator command; signing with the root key,
-and several pieces of the boot path, do not. Each step says which. The gaps are tracked in #156.
+The whole procedure for a Debian kernel (or boot image) update on the KMS, start to finish,
+with what each step needs and **whether it can be run today**. The three-site procedure (sections 0 to 5)
+cannot be run end to end yet: the decisions and the checks exist, are tested on software TPMs and have an
+operator command; signing with the root key, and several pieces of the boot path, do not. Each step says
+which. The gaps are tracked in #156. The single-node profile's update (the "planned outage" section) is
+built and tested on software TPMs (dx7.8); its hardware run is dx7.13.
 
 Read this before the first update is attempted on real hosts, and update it when a gap closes.
 
@@ -72,7 +74,7 @@ with the named tools; **NOT BUILT** = no way to do it yet.
 | # | Step | Status |
 |---|---|---|
 | 1.0 | **Each builder builds the initrd itself**: `sudo deploy/baremetal/initrd/build-initrd.sh --snapshot TIME --root-key ROOT-KEY.json --out DIR`. ROOT-KEY.json is the membership root the hosts trust, the ceremony record's canonical bytes (#156: one key; a list only during a root rotation's overlap); the builder refuses it if it is not already canonical, and the initrd carries it as `/usr/lib/regalia/root-key.json`. TIME is one snapshot.debian.org time, Debian 13 main + updates + security, chosen for this update and written in its record. The builder compiles the unlock client itself with the exact Go release go.mod names (Go fetches and checksum-verifies it), and refuses a checkout with changes or untracked files. The same inputs give the same bytes (measured, #248), and `DIR/initrd-build.json` names every input: the commit, the Go release, the snapshot, the epoch, the package set, and the sha256 of the client, of this repository's files and of the builder script itself. **Each builder takes nothing from the other**: (a) it fetches the repository itself and checks out the agreed commit by its full hash, (b) it builds the client itself (the script does), (c) it runs its own copy of `build-initrd.sh`, and (d) it never copies the other's initrd. The two records are compared in 1.3, and that comparison checks only what each builder made itself. **Independent builders** means two different machines, each installed from its own media, and ideally operated by two different people; two directories on one machine, or one person driving both, prove only that the build is deterministic, not that it was not tampered with | the builder **exists** (`build-initrd.sh`); reproducibility is checked in CI on three builders, two runners and a Debian 13 container (`initrd-reproducible`, which fails on any difference). `uki.py build` and `sign` take its `initrd-build.json` as an input (`--initrd-build`, required): pinned by its sha256 like every input, and refused unless it names that initrd and the client `--unlock-client` gives (the builder's `DIR/regalia-unlock`); the QEMU boot test boots this builder's initrd (`unlock-boot-qemu`) |
-| 1.1 | Build the new kernel as a Unified Kernel Image (UKI): `python3 -Es -m deploy.baremetal.uki build … --initrd DIR/initrd.img --initrd-build DIR/initrd-build.json --root-key ROOT-KEY.json --unlock-client DIR/regalia-unlock` (DIR and ROOT-KEY.json from step 1.0; `sign` takes the same inputs, and shows the root the image trusts before any key is touched) writes the unsigned image and its **build record** (the SHA-256 of every input, every measured section and the image, and the PCR 11 it will measure in each phase). The same inputs give the same bytes: build it twice, on two machines, and compare the records | the tool **exists** (`deploy/baremetal/uki.py`; in CI with Debian 13's own tools, `e2e/uki-build.sh`). **NOT BUILT**: the inputs. The initrd with the unlock client is #66 and must hold nothing per host; pinning the kernel, microcode and stub packages is not done |
+| 1.1 | Build the new kernel as a Unified Kernel Image (UKI): `python3 -Es -m deploy.baremetal.uki build … --initrd DIR/initrd.img --initrd-build DIR/initrd-build.json --root-key ROOT-KEY.json --usr-record rootfs-build.json --unlock-client DIR/regalia-unlock` (DIR and ROOT-KEY.json from step 1.0; rootfs-build.json is build-rootfs.sh's record of the verity /usr; `sign` takes the same inputs, and shows the root the image trusts before any key is touched) writes the unsigned image and its **build record** (the SHA-256 of every input, every measured section and the image, the PCR 11 it will measure in each phase, and the /usr root hash its command line names). The tool adds `root=tmpfs usrhash=<the /usr record's root hash> systemd.verity_usr_options=panic-on-corruption` to `--cmdline`'s words, which may give none of them (#61): the measured command line names the /usr, so another /usr is another PCR 11, and `uki set` puts the root hash in the measurement set (`usr_roothash`), which `install-host.sh` holds the /usr it writes to. The same inputs give the same bytes: build it twice, on two machines, and compare the records | the tool **exists** (`deploy/baremetal/uki.py`; in CI with Debian 13's own tools, `e2e/uki-build.sh`). **NOT BUILT**: the inputs. The initrd with the unlock client is #66 and must hold nothing per host; pinning the kernel, microcode and stub packages is not done |
 | 1.2 | Predict its PCR 11 **in the two phases a host is judged in**: the build record's `pcr11.initrd` (what the host measures when it asks for its disk) and `pcr11.system` (when it asks for a lease). The tool computes them from the built image and refuses to write a record if this machine's `systemd-measure` disagrees | **exists**; a software TPM that measures the image's sections reaches both values (`e2e/uki-build.sh`). Not shown by a boot |
 | 1.3 | Sign, on the offline signing machine: `python3 -Es -m deploy.baremetal.uki sign … --record A/NAME.record.json --second-record B/NAME.record.json`. The two records come from two machines and must be identical (the record names the ukify and systemd-measure versions, so the two builders must run the same versions: a difference there is a setup mistake, not tampering); the signer shows what it is about to sign before any key is touched, copies every input once and builds only from the copies (a third build, which must give the record's hash, and nothing in the image, the stub's code included, may change while the signatures are added), signs PCR 11 with **two keys, one per phase** (the initrd-phase key for the local unlock share, the system-phase key for the HSM PIN, so neither secret opens in the other's phase), and signs the file for Secure Boot with a third. The keys are in a PKCS#11 token (`--key-source engine:pkcs11`); no option takes a PIN | the command **exists**, shown with test keys in a software token. **NOT BUILT**: the three keys and their token. Proposed on #57, following ADR-0002 D19: generated on an offline Nitrokey HSM 2, never imported, the DKEK-wrapped blob as backup (an earlier proposal to import them into YubiKeys was withdrawn: it contradicts ADR-0002 D5). Nothing has run with a hardware token. Not shown either: with a real token the PIN is asked three times by three processes (two `systemd-measure`, one `sbsign`), and `systemd-measure` asks through systemd's own password prompt, not OpenSSL's |
 | 1.3a | Before installing an image on a host: `python3 -Es -m deploy.baremetal.uki verify --image … --record … --initrd-pub … --system-pub … --secure-boot-cert …` (the image and its stub are the record's, both PCR signatures verify, the Secure Boot signature verifies; the certificate is required, because only that signature covers the stub) | **exists** |
@@ -134,6 +136,66 @@ For each host, in order:
 
 **After step 5 there is no automatic fallback.** If the new image then breaks, the root signs again:
 either the next update, or a document that re-approves the old image.
+
+## Single-node host: the update is a planned outage (dx7.8)
+
+The single-node profile (v5 `topology`) has no other node to unlock or lease the host: the owner's machine is
+its only peer, and every reboot is a **planned outage** attended by the owner. The procedure above still
+applies, with these differences:
+
+### What changes
+
+| Step | Three-site | Single-node |
+|---|---|---|
+| 3.2 `update apply` | asks a fresh lease from each peer; `may_reboot` needs both peers' state | `--planned-outage` (the operator's word that the host is down until the owner unlocks it); no peer lease is asked for or owed; the trail records `planned_outage: true` and `topology: "single-node"` on every event |
+| 3.4 unlock | a peer unlocks the host from its initrd | the owner's tool (`owner.py unlock`) answers on the boot mesh, as the host's only peer |
+| 3.8 `update promote` | needs at least one peer's lease for the boot | needs the host's **own** lease for the boot (the self-issued one, which the single-node profile alone allows); the self-lease is the record that the host booted in this session under this epoch, and the trail records `planned_outage: true` as it did for the apply |
+| 4.1 `retire-ready` | reads every peer's state file | reads the **owner's** state file only (`--state owner=OWNER.json`): the owner's `attest-booted` record is the retire evidence |
+| 5.1 `propose` (retire) | needs every peer's state | needs the owner's state only |
+
+### The owner's role (what the owner does, and when)
+
+1. **Before the update:** the owner is present, with the decrypted contribution envelope (the two owner
+   cards' touch) and the boot mesh endpoint ready. The host's boot configuration already names the owner
+   as its only peer, with the owner's Ed25519 keys (dx7.5).
+
+2. **At the trial boot (after `update apply --planned-outage` reboots the host):** the owner runs
+   `owner.py unlock` on the boot mesh. The host's initrd asks for its disk; the owner's tool verifies the
+   quote (initrd phase, under the tip's measurements) and gives the contribution. Each response is a card
+   touch. The host opens its volume and comes up.
+
+3. **After the host is up and serving (system phase):** the owner issues a nonce and takes the host's
+   quote for it, in this order. First the owner issues the nonce:
+   `python3 -Es -m deploy.baremetal.owner attest-booted --chain … --root-key … --measurements … --state …
+   --node … --nonce` prints it (64 hex). Then, on the host (its serving path is up -- a self-issued lease for
+   this boot is the proof), the operator runs `python3 -Es -m deploy.baremetal.update quote-for-owner
+   --config … --nonce <the hex>`, which prints the host's system-phase quote as one JSON line. The owner
+   carries that line back and, **within 120 s of issuing the nonce** (it lives `NONCE_TTL`, is good once, and
+   is evicted by eight other nonces the same verifier issues in the meantime -- do not run other unlocks or
+   attestations in between), runs `owner.py attest-booted … --session … --evidence <the JSON>`. The tool
+   verifies the quote under the tip's measurements (an unlisted image, PCR 11, and an unlisted site, PCR 12,
+   are refused exactly as an unlock is) and writes the record `{"label", "epoch", "phase": "system"}` into the
+   owner's attest state. **That record is the retire evidence.** An unlock (initrd) record is not: a boot
+   that asked for its disk and never came up is not a boot.
+
+4. **At the retire (step 5):** `rollout propose --state owner=OWNER.json` reads the owner's record. It
+   refuses (NOT YET) while the owner has not seen the host up on the new image. The node's own state never
+   counts: it "says nothing about itself."
+
+### Expected downtime
+
+The host is down from the trial boot's reset until the owner's `owner.py unlock` gives it its disk and it
+boots. That is the planned outage: the owner is present, the boot mesh is up, and the downtime is the owner's
+walking time plus the boot. There is no unattended fallback: if the new image does not come up, the owner
+resets through the iLO, and the host boots the old image (still approved under BOTH) and is unlocked again.
+
+### Site advance (PCR 12)
+
+A site advance (moving the host, or changing the credential files that PCR 12 measures) changes PCR 12. The
+owner's unlock tool judges it the same way as an image: the quote is verified against the document the tip
+commits to, and a PCR 12 the document no longer lists is refused, naming the PCR. No separate step: the owner
+updates the document (a new measurement set with the new PCR 12), signs the new manifest, and the host is
+unlocked (or attest-booted) under the new document as usual.
 
 ## A membership format change: schema v3 and typed keys (#199, #156)
 

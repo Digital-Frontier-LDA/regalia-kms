@@ -72,6 +72,7 @@ import glob
 import hashlib
 import json
 import os
+import pwd
 import re
 import socket
 import stat
@@ -81,8 +82,8 @@ import tempfile
 import threading
 import time
 
-from deploy.baremetal import (admission, trails, attest, authtime, beat, bootnet, convergence, enrolpeer, heartbeat, heartbeat_watch, lease,
-                              measurements, membership, metrics, signkey, sitecfg, sync, unlock, wgsvc)
+from deploy.baremetal import (admission, hostpaths, trails, attest, authtime, beat, bootnet, convergence, enrolpeer, heartbeat, heartbeat_watch,
+                              lease, measurements, membership, metrics, signkey, sitecfg, sync, unlock, wgsvc)
 
 Refused, require = membership.Refused, membership.require
 
@@ -537,6 +538,22 @@ def site_check_metrics(ok, publish=None):
         pass
 
 
+def restore_pending_metrics(publish=None):
+    """The restore-pending boot guard's metric (regalia-kms-dx7.26, watched by regalia-kms-dx7.9's
+    RegaliaRestorePending), written at every boot by the node and at mark/clear by restore.py.
+    1 while the marker exists: etcd and the daemon hold SKIPPED and the node serves nothing,
+    silently (skipped, not failed). Never raises: a metric does not change the run's outcome."""
+    publish = publish or (lambda samples: metrics.publish("restore", samples))
+    # The marker's /var name: computed here from hostpaths (a host module), not imported from
+    # etcdconf ([not-on-host]: it renders the etcd configuration, a host tool). etcdconf.STORED_RESTORE_PENDING
+    # is the same value; the test that checks the path holds them together.
+    try:
+        pending = os.path.lexists(hostpaths.persistent("/etc/regalia/restore-pending"))
+        publish([("regalia_restore_pending", {}, 1 if pending else 0)])
+    except Exception:                                   # noqa: BLE001 - see above
+        pass
+
+
 def _read_regular(path, limit):
     """The bytes of the regular file `path` (up to `limit`), never through a link; None if it is not there."""
     try:
@@ -662,7 +679,7 @@ def define_policy(cfg, manifest=None, pem_path=None):
     if not measurements.system_keys(manifest, document, cfg["node_id"]):
         # Owner-written is for unsigned LAB images only. Production is a v4 manifest (#199): there a definer never lays
         # down the weaker layout; measurements that name no system key for the node fail loudly here (24, #242)
-        require(manifest["schema"] != membership.SCHEMA_V4, "the measurements epoch %d commits to name no system-phase PCR key "
+        require(manifest["schema"] not in membership.QUORUM_SCHEMAS, "the measurements epoch %d commits to name no system-phase PCR key "
                 "for %s: under %s the anchor is defined only in the policy-written layout, and the owner-written one is "
                 "refused (a lab image under v1-v3 may have it)" % (manifest["epoch"], cfg["node_id"], membership.SCHEMA_V4))
         return None
@@ -733,8 +750,11 @@ class Node:
     def __init__(self, cfg, run=subprocess.run):
         self.cfg, self.run, self.node_id = validate(cfg), run, cfg["node_id"]
         self.site = sitecfg.load(cfg["site"])
-        require(self.site["boot_mesh"] is not None and self.site["service_mesh"] is not None,
-                "the site configuration has no boot_mesh or no service_mesh: this is not a node of a three-site cluster")
+        # dx7.6: a single-node host has a boot mesh (to the owner) and no service mesh (no wg-svc, no peer to sync with)
+        require(self.site["boot_mesh"] is not None and (self.site["service_mesh"] is not None
+                                                        or sitecfg.profile(self.site) == sitecfg.SINGLE_NODE),
+                "the site configuration has no boot_mesh or no service_mesh: this is not a node of a three-site cluster, nor a "
+                "single-node host")
         require(self.site["boot_mesh"]["node_id"] == self.node_id, "the site configuration is %s's, not %s's" % (self.site["boot_mesh"]["node_id"], self.node_id))
         self.state, self.runtime, self.tcti = cfg["state_dir"], cfg["run_dir"], cfg["tcti"]
 
@@ -813,6 +833,21 @@ class Node:
         counter = heartbeat_counter(self.cfg, self.run, owner_auth)
         return heartbeat.Freshness(counter, self.clock(), self.tpm_clock(), self.path("freshness.json"))
 
+    def self_attester(self, manifest):
+        """dx7.3: this node's verifier of its OWN quotes, under the single-node profile only (lease.issue_self): the policy
+        names this node (measurements.self_attest_policy, from the document the manifest commits to), and its AK is
+        enrolled by the same credential activation a peer runs (enrolpeer.challenge, then this TPM's activation), so only
+        the manifest's AK in the manifest's EK's TPM is taken. Its state is its own file, apart from a peer's verifier, in
+        sync's state directory: regalia-sync builds it, for its local lease listener (regalia-kms-41n, sync.LocalServer)."""
+        document = measurements.held(self.documents(), manifest)
+        attester = attest.Verifier(measurements.self_attest_policy(manifest, document, self.node_id), self.path("attest-self.json"),
+                                   run=self.run)
+        credential = enrolpeer.challenge(attester, manifest, self.node_id, *enrolpeer.tpm_identity(self.tcti, self.run)())
+        if credential is not None:
+            attester.enroll(self.node_id, enrolpeer.tpm_activate(self.tcti, self.run)(credential),
+                            ak_name=membership.validate(manifest)[self.node_id]["ak_name"])
+        return attester
+
     def attester_for(self, manifest):
         # the document THIS manifest commits to, by digest, and no other (#332): refused when it is not held
         document = measurements.held(self.documents(), manifest)
@@ -825,9 +860,17 @@ class Node:
                 if n["node_id"] != self.node_id and n["state"] not in membership.TERMINAL}
 
     def sources(self, manifest, timeout=sync.DEADLINE):
-        """sync.Client transports: the peers (the nodes of the manifest; #199 retired the revocation authority)."""
+        """sync.Client transports: the peers (the nodes of the manifest; #199 retired the revocation authority). None on a
+        single-node host (dx7.6): it has no peer, and no service tunnel to reach one."""
+        if self.site["service_mesh"] is None:
+            return {}
         mine, port = self.own_address(manifest), self.site["service_mesh"]["sync_port"]
         return {node: sync.tcp_transport(where, port, mine, timeout) for node, where in self.peers(manifest).items()}
+
+    def self_source(self, timeout=sync.DEADLINE):
+        """sync.Client transports under single-node (regalia-kms-41n): this node's own regalia-sync, at its local lease
+        listener (sync.LEASE_SOCKET in sync's state directory). The only lease source a single-node host has."""
+        return {self.node_id: sync.unix_transport(self.path(sync.LEASE_SOCKET), timeout)}
 
     def own_address(self, manifest):
         entries = {n["node_id"]: n for n in manifest["nodes"]}
@@ -866,6 +909,15 @@ def wg_apply(node):
     interfaces down: a peer list that is not the current manifest's is not one to answer on. An interrupt
     stays an interrupt, with an interface that could not be taken down noted on it."""
     mesh, svc = node.site["boot_mesh"], node.site["service_mesh"]
+    if sitecfg.profile(node.site) == sitecfg.SINGLE_NODE:
+        # dx7.6: no wg-svc and no wg-unlock on a single-node host (its boot mesh is its initrd's, to the owner); the site's
+        # shape only under a single-node manifest
+        manifest = node.manifest()
+        try:
+            sitecfg.require_profile(node.site, membership.profile(manifest))
+        except sitecfg.InvalidSite as invalid:
+            raise Refused(str(invalid)) from None
+        return manifest["epoch"]
     names = (svc["interface"], mesh["interface"])
     try:
         manifest = node.manifest()
@@ -908,8 +960,8 @@ def admission_file(run_dir):
 
 
 class QuietRefusals:
-    """The admission trail's renewal refusals, bounded (48 on #347): the FIRST refusal of each kind (a peer, and its
-    reason with the numbers and long hex taken out) is recorded whole; later ones of a kind already recorded are
+    """The admission trail's renewal refusals, bounded (48 on #347): the FIRST refusal of each kind (an epoch, a peer,
+    and its reason with the numbers and long hex taken out) is recorded whole; later ones of a kind already recorded are
     counted, and the counts written as one line at most once a PERIOD; a success first writes what is still counted,
     then itself, and makes the next failure news again. A node cut off from its peers then writes tens of lines a
     day, not thousands, and the trail still says what happened and how often. `trail(event)` raises if it cannot
@@ -924,7 +976,7 @@ class QuietRefusals:
         return re.sub(r"[0-9]+", "N", re.sub(r"[0-9a-fA-F]{8,}", "H", reason))[:160]
 
     def deny(self, event):
-        key = (event["peer"], self.kind(event["reason"]))
+        key = (event["epoch"], event["peer"], self.kind(event["reason"]))
         if key not in self.seen:
             self.trail(event)
             self.seen.add(key)
@@ -937,7 +989,8 @@ class QuietRefusals:
         if not self.pending or (not now and self.clock() - self.since < self.PERIOD):
             return
         total = sum(self.pending.values())
-        parts = "; ".join("%s x%d: %s" % (peer or "no peer gave a lease", n, kind) for (peer, kind), n in sorted(self.pending.items()))
+        parts = "; ".join("epoch %d %s x%d: %s" % (epoch, peer or "no peer gave a lease", n, kind)
+                          for (epoch, peer, kind), n in sorted(self.pending.items()))
         self.trail(dict(template, peer="", outcome="DENY", repeated=total,
                         reason=convergence._printable("%d more refused renewal attempts, each of a kind already recorded: %s" % (total, parts),
                                                       membership.REASON_LIMIT)))
@@ -962,7 +1015,13 @@ def admission_service(node, daemon_started=None, rand=os.urandom):
 
     def renew(request):
         manifest = node.manifest()
-        sources = node.sources(manifest, timeout=admission.RENEW_TIMEOUT)    # a silent peer costs seconds, not a lease
+        # regalia-kms-41n: under single-node this node's own regalia-sync issues its lease (lease.issue_self, sync's own
+        # heartbeat state, TPM signer and RevisionFloor), asked for over its local lease listener as a peer is over the
+        # tunnel. Admission makes no issuer part of its own: it cannot write sync's state (its sandbox is unchanged).
+        if membership.profile(manifest) == membership.SINGLE_NODE:
+            sources = node.self_source(timeout=admission.RENEW_TIMEOUT)
+        else:
+            sources = node.sources(manifest, timeout=admission.RENEW_TIMEOUT)    # a silent peer costs seconds, not a lease
         peers = sorted(sources)
         require(peers, "no peer to ask for a lease")
         order[:] = order[1:] + order[:1] if order and set(order) == set(peers) else peers
@@ -1054,11 +1113,13 @@ class Sync:
         self.refusals = metrics.Counter("sync", "regalia_unlock_refused_total", "unlock.prom", metrics.UNLOCK_CAUSES)
 
     def membership_metrics(self):
-        """The held epoch and the TPM anchor's (#66 B3: sync never anchors; regalia-esp-advance does, after the ESP): a gap
+        """The verified topology's designed size, held epoch and TPM anchor (#66 B3: sync never anchors): a gap
         that lasts is an ESP advance that keeps failing, and rollback protection frozen at the anchor (regalia-kms-48's
         read; RegaliaMembershipAnchorBehind). Never raises: metrics do not stop sync; a file that stops moving alerts."""
         try:
-            metrics.publish("sync", [("regalia_membership_epoch", {}, self.manifest()["epoch"]),
+            manifest = self.manifest()
+            metrics.publish("sync", [("regalia_membership_epoch", {}, manifest["epoch"]),
+                                     ("regalia_topology_nodes", {}, membership.designed_nodes(manifest)),
                                      ("regalia_membership_anchor_epoch", {}, self.node.anchor().value())],
                             metrics.path("sync", "membership.prom"))
         except Exception:                       # noqa: BLE001 - see above
@@ -1066,6 +1127,12 @@ class Sync:
 
     def manifest(self):
         return self.store.load()
+
+    def local_server(self):
+        """regalia-kms-41n: this node's own lease, on its local lease listener (sync.LocalServer), with the same heartbeat
+        state, TPM signer and RevisionFloor a peer's lease is issued with under multi-node, and the self-attest verifier."""
+        return sync.LocalServer(self.node.node_id, self.store, self.freshness, self.node.self_attester, self.signer, self.trail,
+                                admission_uid=pwd.getpwnam(sync.ADMISSION_USER).pw_uid, floor=self.floor, applied=lease.read_applied)
 
     def server(self):
         # the enrolment operations (#190): the same contribution store the unlock peer serves paths from
@@ -1176,6 +1243,10 @@ class Sync:
                 applies = [e["epoch"] for e in seen if e.get("event") == "sync-apply"]
                 self.rounds.pulled(name, applies[0] if applies and applies[0] else None, now_at["epoch"])
             changed = self.publish() or changed
+        if not sources:
+            # dx7.6: a single-node host pulls from no peer; its chain is still published each round, so an epoch committed
+            # by hand (revoke import, deliver) whose publication failed is published again here, not only at a restart
+            changed = self.publish() or changed
         return changed
 
     def watch(self):
@@ -1183,22 +1254,37 @@ class Sync:
                                      self.node.path("heartbeat-watch.json"))
 
     def run(self, stop):
-        """Until `stop()`: the listeners in threads, then the pull loop and the watch in this one."""
+        """Until `stop()`: the listeners in threads, then the pull loop and the watch in this one. Refused, before anything is
+        published or bound, when the site's shape is not for the verified manifest's profile (dx7.6: a single-node boot mesh
+        only under single-node, node peers only under multi-node)."""
+        try:
+            sitecfg.require_profile(self.node.site, membership.profile(self.manifest()))
+        except sitecfg.InvalidSite as invalid:
+            raise Refused(str(invalid)) from None
         self.publish()
         mesh, svc = self.node.site["boot_mesh"], self.node.site["service_mesh"]
-        listeners = []
-        service = bind_when_up((self.node.own_address(self.manifest()), svc["sync_port"]), stop, family=socket.AF_INET6)
-        service.settimeout(1)
-        listeners.append(service)
-        unlocking = bind_when_up((mesh["address"], mesh["unlock_port"]), stop)
-        listeners.append(unlocking)
-        threads = [threading.Thread(target=sync.serve, args=(self.server(), service, stop), daemon=True),
-                   threading.Thread(target=unlock.serve, args=(self.unlock_peer(), unlocking), kwargs={"caller": self.caller}, daemon=True)]
+        listeners, threads = [], []
+        if svc is not None:
+            # dx7.6: a single-node host (no service_mesh) serves no peer and is nobody's unlock peer: no tunnel listener
+            service = bind_when_up((self.node.own_address(self.manifest()), svc["sync_port"]), stop, family=socket.AF_INET6)
+            service.settimeout(1)
+            listeners.append(service)
+            unlocking = bind_when_up((mesh["address"], mesh["unlock_port"]), stop)
+            listeners.append(unlocking)
+            threads = [threading.Thread(target=sync.serve, args=(self.server(), service, stop), daemon=True),
+                       threading.Thread(target=unlock.serve, args=(self.unlock_peer(), unlocking), kwargs={"caller": self.caller}, daemon=True)]
+        else:
+            # regalia-kms-41n: its one listener is local, this node's own lease to its own admission service (sync.LocalServer)
+            local = sync.bind_local(self.node.path(sync.LEASE_SOCKET), pwd.getpwnam(sync.SYNC_USER).pw_uid)
+            listeners.append(local)
+            threads = [threading.Thread(target=sync.serve, args=(self.local_server(), local, stop), kwargs={"source_of": sync.peer_source},
+                                        daemon=True)]
         for thread in threads:
             thread.start()
         watch, proposer = self.watch(), self.proposer()
         unable = None                           # the last refusal the proposer could not even start under
         self.refusals.flush()                   # its zeros from the start, then every round (refusals only count)
+        restore_pending_metrics()               # the boot guard's state, from the start (regalia-kms-dx7.9)
         try:
             while not stop():
                 self.observe_state()
@@ -1207,7 +1293,7 @@ class Sync:
                 # A refusal before any proposal (no authenticated time, not a UKI boot: no PCR key to sign under) is
                 # written once per cause, so a node that can never sign is not silent (regalia-kms-1e's read)
                 try:
-                    if self.manifest()["schema"] == membership.SCHEMA_V4:
+                    if self.manifest()["schema"] in membership.QUORUM_SCHEMAS:
                         proposer.step()
                 except (Refused, OSError) as refused:
                     if str(refused) != unable:
@@ -1284,7 +1370,10 @@ def main(argv=None):
             # the anchor beside it (#66 B3): below the epoch while regalia-esp-advance has not yet run, or keeps failing
             print(json.dumps({"node_id": node.node_id, "epoch": node.manifest()["epoch"], "anchor": node.anchor().value()}))
         elif args.service == "wg-apply":
-            print("wg-svc and %s applied under epoch %d" % (node.site["boot_mesh"]["interface"], wg_apply(node)))
+            if node.site["service_mesh"] is None:
+                print("single-node host: no wg-svc and no %s to apply under epoch %d" % (node.site["boot_mesh"]["interface"], wg_apply(node)))
+            else:
+                print("wg-svc and %s applied under epoch %d" % (node.site["boot_mesh"]["interface"], wg_apply(node)))
         elif args.service == "esp-advance":
             trail = Trail(args.esp_trail or trails.where(ESP_TRAIL), ESP_TRAIL)
             try:

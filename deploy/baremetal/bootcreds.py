@@ -96,7 +96,9 @@ def boot_env(site):
 
 def render(manifest, site, device):
     """The credentials a host's initrd reads under `manifest`, for the host `site` (a sitecfg-validated site
-    configuration with a boot_mesh) whose root volume is `device`: {name: bytes}."""
+    configuration with a boot_mesh) whose root volume is `device`: {name: bytes}. A single-node host gets the
+    owner-peer unlock configuration (regalia.unlock-boot/v2); both profiles are held byte for byte to the initrd's
+    cmd/regalia-unlock/bootcfg renderer by the shared vectors."""
     endpoints = bootnet.unlock_endpoints(site, manifest)
     config = unlock.boot_config(manifest, site["boot_mesh"]["node_id"], device, UNLOCK_PCRS, endpoints)
     return {"regalia.unlock-config": membership.canonical(config),

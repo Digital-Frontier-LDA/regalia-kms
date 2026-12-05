@@ -199,7 +199,7 @@ def join(host, chain, me, line, member_id):
     _parse_initial(line, current, me)
     require(isinstance(member_id, str) and MEMBER_ID.fullmatch(member_id) is not None, "the member ID is the hex admit said")
     # the configuration is judged BEFORE anything is stopped or moved: a wrong one refuses with the node as it was
-    config = etcdconf.check(host.read(etcdconf.CONFIG_PATH))
+    config = etcdconf.check(host.read(etcdconf.STORED_CONFIG))
     require(config["name"] == me, "etcd's configuration is %s's, not %s's" % (config["name"], me))
     config["initial-cluster"], config["initial-cluster-state"] = line, "existing"
     text = json.dumps(config, indent=1, sort_keys=True) + "\n"
@@ -207,7 +207,7 @@ def join(host, chain, me, line, member_id):
     for unit in (tk.DAEMON, tk.UNIT):
         say("%s stopped (%s)" % (unit, tk._stop(host, unit)))
     export = _prepare(host, me, current["epoch"], member_id)
-    host.write(etcdconf.CONFIG_PATH, text)          # root's, 0644, as rendered: no secret in it, and etcd may not rewrite it
+    host.write(etcdconf.STORED_CONFIG, text)        # root's, 0644, as rendered: no secret in it, and etcd may not rewrite it
     tk._start(host, tk.UNIT)
     for attempt in range(JOIN_TRIES):
         try:
@@ -297,6 +297,7 @@ def audited_command(host, chain, me, command, node=None, line=None, member_id=No
     fields = {"node_id": me, "subject": node or me, "epoch": chain[-1]["epoch"]}
 
     def act():
+        membership.not_single_node(chain[-1], "a rejoin")    # dx7.3: one node has no survivor to rejoin, and no returner
         if command == "admit":
             got_line, got_id = admit(host, chain, me, node)
             return {"initial_cluster": got_line, "member_id": got_id}

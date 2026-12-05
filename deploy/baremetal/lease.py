@@ -62,6 +62,15 @@ than the verifier's (then: fetch the chain, and refuse meanwhile) and at the sam
 agree, the signature is the issuer's, and the lease is unexpired on the verifier's authenticated clock.
 A manifest that revokes the subject or the issuer kills the lease wherever that manifest has arrived.
 
+SELF-ISSUED, UNDER THE SINGLE-NODE PROFILE ONLY (regalia-kms-dx7.3, docs/design/single-node.md 4.3). A v5 manifest of
+topology single-node names one node and no peer. That node issues its own lease (issue_self): issuer equals subject,
+signed by its own AK over a quote of its own TPM. Every other binding is kept: it re-attests in that very call to its
+own verifier (the measured boot against the manifest's measurements), the 30 s life, the heartbeat's bound (its own,
+self-signed: decision Q2), cluster_id, state_epoch, the state_revision floor (its own RevisionFloor: what it had applied
+a lease ago) and the daemon's session_key. It is a local liveness and binding check, not a vouch: nobody outside the node
+can stop renewing it. verify() takes issuer == subject under single-node and refuses it under every other manifest ("a
+node does not vouch for itself"), so a multi-node node can never serve on its own word.
+
 THE NODE HOLDS (Holder) one lease in a file under /run, gone at reboot. It installs only a lease for
 itself, for its current boot session, carrying a nonce it issued for that request (once), and keeps the
 later-expiring of two. check() is what a cooperative daemon asks before work: refused means stop serving
@@ -343,7 +352,10 @@ def verify(envelope, manifest, now, run=subprocess.run):
     require(lease["ak_name"] == subject["ak_name"], "the lease names another AK than the manifest's for %s" % lease["node_id"])
     require(membership.may(manifest, lease["node_id"], "serve"), "%s may not serve under epoch %d (%s)"
             % (lease["node_id"], manifest["epoch"], subject["state"]))
-    require(lease["issuer"] != lease["node_id"], "a node does not vouch for itself")
+    if lease["issuer"] == lease["node_id"]:
+        # dx7.3: the single-node profile's self-issued lease, and nowhere else
+        require(membership.profile(manifest) == membership.SINGLE_NODE, "a node does not vouch for itself: a self-issued lease "
+                "is the %s profile's alone, and epoch %d is %s" % (membership.SINGLE_NODE, manifest["epoch"], membership.profile(manifest)))
     require(issuer is not None and membership.may(manifest, lease["issuer"], "authorize"),
             "%s may not authorize under epoch %d" % (lease["issuer"], manifest["epoch"]))
     require(lease["epoch"] <= manifest["epoch"], "the lease is from epoch %d, newer than this verifier's %d: fetch the chain"
@@ -387,7 +399,7 @@ EVIDENCE_KEYS = ("ephemeral_public", "nonce", "quote", "signature")
 PCR_VALUES = "pcr_values"
 
 
-def reattest(attester, evidence, node_id, session_id, manifest, subject, phase, binding=None):
+def reattest(attester, evidence, node_id, session_id, manifest, subject, phase, binding=None, on_verified=None):
     """`node_id` re-attests NOW, in boot session `session_id`, as the node the manifest names (`subject`, its
     entry). Freshness comes only from the nonce inside `evidence`, which the peer's attestation verifier
     issued and accepts once; nothing the requester chose is trusted for it. The peer's attestation verifier
@@ -398,7 +410,12 @@ def reattest(attester, evidence, node_id, session_id, manifest, subject, phase, 
     `phase` is the boot phase the caller accepts the request from (attest.PHASES): "system" for a lease,
     "initrd" for an unlock. It has no default: where the node's measurements are per phase, the two
     requests are told apart by it and by nothing else. `binding` (bytes): the quote must also bind that value
-    (attest.transcript's sixth field, under its own label): a path enrolment key (#190)."""
+    (attest.transcript's sixth field, under its own label): a path enrolment key (#190). `on_verified` (a callable
+    taking (state, record, old_measurement), or None): runs once the quote has verified, INSIDE the verifier's
+    verify under its own state lock, AFTER the record's measurement is written (the new measurement is in
+    `record["measurement"]`) and BEFORE the record is saved: the owner's attest-booted stamp (ownerunlock's
+    attest_booted_stamp) is the one caller -- verification and the annotation it is bound to, atomic. Its Refused
+    stands: the verification is refused as if the quote itself had failed, the nonce having been consumed."""
     require(isinstance(phase, str) and phase in attest.PHASES, "the phase must be one of %s" % ", ".join(attest.PHASES))
     require(isinstance(evidence, dict), "the subject has not re-attested: no lease")
     membership.exact(evidence, EVIDENCE_KEYS + ((PCR_VALUES,) if PCR_VALUES in evidence else ()), "attestation evidence")
@@ -419,7 +436,8 @@ def reattest(attester, evidence, node_id, session_id, manifest, subject, phase, 
         verdict = attester.verify(node_id, manifest["epoch"], bytes.fromhex(session_id),
                                   *(bytes.fromhex(evidence[k]) for k in EVIDENCE_KEYS), phase=phase,
                                   **({"pcr_values": values} if values is not None else {}),   # absent: the call of before
-                                  **({"binding": binding} if binding is not None else {}))    # a path enrolment key (#190)
+                                  **({"binding": binding} if binding is not None else {}),    # a path enrolment key (#190)
+                                  **({"on_verified": on_verified} if on_verified is not None else {}))
     except attest.Refused as refusal:
         raise Refused("the subject's attestation is refused: %s" % refusal)
     # The AK the quote was actually verified under, reported from inside the verifier's own lock: an AK
@@ -432,11 +450,28 @@ def issue(manifest, issuer_id, request, attester, evidence, freshness, signer, f
     ({ephemeral_public, nonce, quote, signature}, hex) answering a nonce from `attester`, the peer's
     attest.Verifier, and binding the request's state and session key (request_binding); `freshness` is the peer's
     heartbeat.Freshness; `signer(digest)` its TpmSigner; `floor` its RevisionFloor (D32)."""
+    return _issue(manifest, issuer_id, request, attester, evidence, freshness, signer, floor, self_issued=False)
+
+
+def issue_self(manifest, node_id, request, attester, evidence, freshness, signer, floor):
+    """The single-node profile's lease (regalia-kms-dx7.3; module docstring): `node_id` issues its own, or Refused.
+    Every argument is issue()'s, the node's own: `attester` its verifier of its own quotes (its own AK enrolled, its
+    measurements the manifest's), `evidence` its fresh quote over a nonce that verifier issued, `freshness` its own
+    heartbeat, `signer` its own TpmSigner and `floor` its own RevisionFloor. Refused under any other profile."""
+    return _issue(manifest, node_id, request, attester, evidence, freshness, signer, floor, self_issued=True)
+
+
+def _issue(manifest, issuer_id, request, attester, evidence, freshness, signer, floor, self_issued):
     validate_request(request)
     nodes = membership.validate(manifest)
     subject_id = request["node_id"]
     require(membership.may(manifest, issuer_id, "authorize"), "%s may not authorize under epoch %d" % (issuer_id, manifest["epoch"]))
-    require(issuer_id != subject_id, "a node does not vouch for itself")
+    if self_issued:
+        require(membership.profile(manifest) == membership.SINGLE_NODE, "a node issues its own lease only under the %s profile; "
+                "epoch %d is %s: a peer issues it" % (membership.SINGLE_NODE, manifest["epoch"], membership.profile(manifest)))
+        require(subject_id == issuer_id, "a self-issued lease is for the node that issues it (%s), not %s" % (issuer_id, subject_id))
+    else:
+        require(issuer_id != subject_id, "a node does not vouch for itself")
     require(membership.may(manifest, subject_id, "serve"), "%s may not serve under epoch %d: no lease" % (subject_id, manifest["epoch"]))
     # One reading of the peer's authenticated clock (with its floor) dates the lease, and the heartbeat's
     # absolute expiry bounds it: however long the attestation below takes, the lease cannot outlive the
