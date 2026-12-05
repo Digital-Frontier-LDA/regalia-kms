@@ -6,7 +6,8 @@ The daemon serves Ed25519 signing via the `yubikey-openpgp` backend in
 [`cmd/regalia-kms/main.go`](cmd/regalia-kms/main.go). It registers the shared OpenSC PKCS#11
 provider for the applet when the evidence contains a `local-usb` attestation
 ([#130](https://github.com/Digital-Frontier-LDA/regalia-kms/pull/130)). The [Decision](#decision)
-section and those that follow describe the separate legacy adapter in `internal/backend/openpgp`.
+section and those that follow describe the separate legacy adapter in `internal/backend/openpgp`,
+which remains unwired in the daemon.
 
 **Superseded as the default, 2026-10-02.** Ed25519 keys now live in the YubiKey's PIV slots
 ([`CONFIGURATIONS.md`](CONFIGURATIONS.md)): one card, twenty-four slots, the middleware the KMS
@@ -50,9 +51,10 @@ systemd credential loader and TPM plus host-key sealing are documented in
 [`deploy/seal-hsm-pin.sh`](deploy/seal-hsm-pin.sh) validates HSM and PIV PINs. Applet-specific PIN
 bootstrap and qualification under the service unit remain open.
 
-**Evidence.** [`e2e/YUBIKEY-OPENPGP-PKCS11.md`](e2e/YUBIKEY-OPENPGP-PKCS11.md): the driver, the
-daemon's construction path and `regalia-sign` end to end, on a YubiKey 5 NFC, firmware 5.7.4. It is
-not a qualification: removal and recovery are not recorded.
+**Evidence.** [The recorded run](e2e/YUBIKEY-OPENPGP-PKCS11.md) covers the driver, the daemon's
+construction path and end-to-end signing with `regalia-sign`. Qualification still needs results
+for removal, recovery onto a replacement, a blocked PIN, a touch-required key, a ceremony-imported
+key, and the T34 test of PIV and OpenPGP on the same card with both middleware stacks active.
 
 **Not checked through PKCS#11.** The adapter below reads the card's PW1 status byte and its
 User Interaction Flags, and refuses a binding the card contradicts. PKCS#11 exposes neither. A key

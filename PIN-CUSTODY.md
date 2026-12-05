@@ -60,8 +60,10 @@ provides, and CI sets a variable that turns a skip there into a failure.
 `mlock` fail; it runs in the ordinary test step. `TestACredentialOwnedByAThirdUserIsRefused` also needs
 root, to create a file owned by a third user, and runs in a separate step under `sudo`.
 
-The encrypted credential is created interactively on the target host with
-`deploy/seal-hsm-pin.sh`, which **names the PCR set explicitly** and **names the credential**:
+**Example without a signed PCR policy.** Production commissioning requires the
+[signed PCR 11 policy](#binding-the-kernel-as-well-a-signed-pcr-11-policy) below. This example shows how
+`deploy/seal-hsm-pin.sh` creates the credential interactively with an explicit direct PCR set and
+credential name.
 
 ```sh
 sudo deploy/seal-hsm-pin.sh --id hsm-site-a --serial DENK0404144 --pcrs "$KMS_CREDENTIAL_PCRS"   # --retries 10 is the default
@@ -163,7 +165,8 @@ values or to a signed policy opens alone, and it cannot be skipped.
 signed UKI, a dracut initrd). An older image signed by the same keys boots while the peers' document
 lists it. Once retired, its TPM still releases the local half, both peers refuse it naming PCR 11, and
 the disk stays locked; the current image then boots (boot 2b). Also `e2e/peer-unlock-swtpm.sh` section 4.
-**Not verified on a DL360** (the #65 checklist, section D): that run is still owed.
+The [production hardware drill](https://github.com/Digital-Frontier-LDA/regalia-kms/issues/65#issuecomment-5952688896)
+remains open (sections B and C).
 
 ### Migrating a credential sealed before this change
 
@@ -185,20 +188,22 @@ The recorded binding (`host.credential_tpm2_pcrs` and the signed policy's two fi
 *Verified by:* `e2e/pcr-signed-policy-swtpm.sh` in CI (a software TPM, real `systemd-creds` and
 `systemd-measure`, a stub card).
 
-**Implemented (#57).** `seal-hsm-pin.sh --tpm2-public-key` seals the PIN to the systemd host key
-and TPM, with PCR 7 bound directly and PCR 11 through the signed policy (#84). Commissioning
-evidence records the signed PCRs and the signing key's `pkfp` alongside the directly bound PCRs
-(#92). `host_probe.py` checks that each PIN credential matches the record and opens on the running
-boot. It requires the signed PCR 11 policy. `deploy/baremetal/uki.py sign` embeds separate PCR 11
-signatures for the initrd and system phases. `e2e/uki-build.sh` verifies with a software TPM that
-each phase's signature opens a credential sealed to that phase's key. Peer-assisted root unlock
-supports the signed policy for its local TPM share, as exercised by `e2e/unlock-boot-qemu.sh`.
+**Implemented (#57).** With `--pcrs 7 --tpm2-public-key FILE --tpm2-public-key-pcrs 11`,
+`seal-hsm-pin.sh` seals the PIN to the systemd host key and TPM, with PCR 7 bound directly and PCR 11
+through the signed policy (#84). Commissioning evidence records the signed PCRs and the signing
+key's `pkfp` alongside the directly bound PCRs (#92). `host_probe.py` requires the signed PCR 11
+policy and checks that each PIN credential matches the record and opens on the running boot.
+`deploy/baremetal/uki.py sign` embeds separate PCR 11 signatures for the initrd and system phases.
+`e2e/uki-build.sh` verifies with a software TPM that each phase's signature opens a credential
+sealed to that phase's key. Peer-assisted root unlock supports the signed policy for its local
+TPM share, as exercised by `e2e/unlock-boot-qemu.sh`.
 
-**Still required for production.** Establish custody of the production signing keys under the
-ceremony roots (ADR-0002 D19), with private keys held offline or in the HSM, and sign the release
-UKIs. On production hardware, verify PIN unsealing and peer-assisted root unlock with an approved
-UKI, then verify that retiring an older signed UKI keeps the disk locked and the PIN inaccessible
-(#65, section D).
+**Still required for production.** Establish the dedicated offline Shamir set and its break-glass
+backup (ADR-0002 D28). Reconstruct the signing keys in RAM for the signing session and sign the
+release UKIs. On production hardware, verify that the sealed PIN opens across an approved update
+without resealing and that a peer unlocks the root disk unattended. Boot the retired signed UKI
+and confirm the peers refuse unattended unlock, the disk stays locked, and the PIN remains
+inaccessible. Boot the current UKI again to confirm service resumes (#65, sections B and C).
 
 ## Delivering the PIN to the host's TPM without typing it (TPM import)
 
@@ -451,7 +456,7 @@ results are not physical evidence.
 | PCR set chosen and recorded | evidence (`host.credential_tpm2_pcrs` and the signed policy's two fields) |
 | blob actually sealed to the recorded PCR set, signed policy and key; to the host key AND the TPM, never either alone; the host key root's, 0400, on dm-crypt | host (`host_probe.py`, `pin_credentials_sealed_as_recorded`, read from each blob's header) |
 | the PIN does not open without the host key (another disk, or none), on the sealed image or an updated one | CI, software TPM (`e2e/pcr-signed-policy-swtpm.sh`, section 8); **no real host yet** |
-| a retired image cannot unlock the root disk, so cannot reach the host key | host (`host_probe.py`, `root_disk_unlock_revocable`: **fails on every host enrolled with `--tpm2-pcrs=7`**, by design, #135). The mechanism is not built; an NV-backed policy retires an image on a software TPM (`e2e/pcrlock-luks-swtpm.sh`) |
+| a retired image is refused unattended root unlock and cannot reach the host key | `host_probe.py` checks enrolment (`root_disk_unlock_revocable`). QEMU with test keys and a software TPM shows peers permit the older image while approved and refuse it after retirement (`e2e/unlock-boot-qemu.sh`, boots 2c and 2d). The physical drill remains open (#65, sections B and C). |
 | signed PCR 11 policy: opens across a signed kernel update, refused otherwise | CI, software TPM (`e2e/pcr-signed-policy-swtpm.sh`); **no real host yet** |
 | whole-disk rollback refused at next start | unit — **only with an audit sink configured** |
 | rollback counters in the TPM (fencing epoch, audit checkpoints; ADR-0002 D21) | **none** (not built) |

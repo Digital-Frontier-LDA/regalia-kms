@@ -147,20 +147,23 @@ rule and works in every configuration once a `signtool` adapter exists.
 
 ## Status
 
-**PKCS#11 bench qualification is complete** for the shared HSM contract and scripted USB removal
-and reinsertion (#62). The staging runs used [`e2e/pkcs11-contract.sh`](e2e/pkcs11-contract.sh)
-and [`e2e/pkcs11-removal.sh`](e2e/pkcs11-removal.sh). The suites cover the common contract and
-removal drill (#86), selection of the USB device behind the token under test (#116), OpenSC reader
-isolation (#152), and bounded token calls (#684).
+**Recorded PKCS#11 bench passes** ([#62](https://github.com/Digital-Frontier-LDA/regalia-kms/issues/62)).
+The staging runs passed the [shared HSM contract](e2e/pkcs11-contract.sh) and the [scripted USB
+disconnect and reconnect](e2e/pkcs11-removal.sh) cases for idle, signing, decryption, and startup
+with the token absent (#86, #116). Removal during shutdown remains open. The suites isolate the
+reader when they supply the OpenSC configuration (#152). The current suites bound token calls
+(#684), a change made after the recorded runs.
 
-**Production PKCS#11 token qualification remains open.** The production hardware still needs
-the [device-certificate and on-token key checks](e2e/NITROKEY-QUALIFICATION.md) and a witnessed
-physical removal and reinsertion drill (#62).
+**Production PKCS#11 token qualification remains open.** During commissioning, verify each
+token's authenticity using its device certificate over APDU and obtain card attestation for
+on-token key generation. Record the token serial and bound public-key fingerprint for the
+[daemon's identity check](internal/backend/nitrokey/provider.go#L736-L747). A witnessed physical
+removal and reinsertion drill remains open (#62).
 
 | Configuration | Qualified stack record | What is open |
 |---|---|---|
 | 3 | The HSM and PIV stacks are listed in [`config/qualified-stack.json`](config/qualified-stack.json). | Production HSM qualification and OpenPGP applet qualification (#73) |
-| 1 | The HSM stack is absent from `config/qualified-stack.json` and unrecognised by `tools/qualified_stack.py`. | Authentication and DKEK portability (#63, #64), and firmware disclosure GHSA-wq3w-g2fj-q2jq |
+| 1 | The HSM stack is absent from `config/qualified-stack.json` and unrecognised by `tools/qualified_stack.py`. | Removal during shutdown (#62), authentication and DKEK portability (#63, #64), and firmware disclosure GHSA-wq3w-g2fj-q2jq |
 | 2 | HSM as in 1. PIV as in 3. | As in 1, plus OpenPGP applet qualification (#73) |
 
 ## Gaps this decision opens
