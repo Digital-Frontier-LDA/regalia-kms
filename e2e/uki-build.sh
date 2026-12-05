@@ -42,7 +42,8 @@ for t in ukify sbsign sbverify openssl softhsm2-util swtpm tpm2_pcrextend tpm2_p
 done
 [ -f "$STUB" ] && [ -f "$ENGINE" ] && [ -f "$SOFTHSM" ] || { echo "uki-build: needs systemd-boot-efi (the stub), libengine-pkcs11-openssl and softhsm2"; exit 2; }
 SUDO=""; [ "$(id -u)" = 0 ] || { sudo -n true 2>/dev/null || { echo "uki-build: needs root or sudo (systemd-creds with a TPM)"; exit 2; }; SUDO="sudo"; }
-LINUX="${LINUX:-$(ls /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1)}"
+UNAME="$(cd "$HERE" && python3 -BEs -m deploy.baremetal.bootpins kernel-release)" || exit 2
+LINUX="${LINUX:-/boot/vmlinuz-$UNAME}"
 [ -r "$LINUX" ] || { echo "uki-build: no kernel image (set LINUX)"; exit 2; }
 echo "uki-build: $(ukify --version), $("$MEASURE" --version | head -1), sbsign $(sbsign --version 2>&1 | grep -oE '[0-9]+\.[0-9.]+' | head -1), kernel $LINUX"
 W="$(mktemp -d)"; cd "$HERE" || exit 2
@@ -59,7 +60,6 @@ for k in sys.argv[2].split("."): v=v[k]
 print(v)' "$1" "$2"; }
 
 # ---- inputs and TEST keys ------------------------------------------------------------------------------
-UNAME="$(basename "$LINUX" | sed 's/^vmlinuz-//')"
 # the membership root the initrd trusts (#156): the TEST root of tests/vectors/highwater-v1.json, canonical
 python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["root_public"]; open(sys.argv[2],"wb").write(json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode())' \
   tests/vectors/highwater-v1.json "$W/root-key.json"
@@ -95,12 +95,14 @@ PINNED_KEYRING="$(sed -n 's/^KEYRING_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' deploy
 # the client is built with go.mod's Go release (its toolchain line, else its go line), and uki.py refuses
 # a record that names another: ask uki.py, so the two cannot read go.mod differently
 GO_RELEASE="$(python3 -IB -c 'import sys; sys.path.append(sys.argv.pop(1)); from deploy.baremetal.uki import Checkout; print(Checkout().go_release())' "$PWD")"
-python3 -I - "$W/initrd" "${UNLOCK_CLIENT:-$W/ird/usr/bin/regalia-unlock}" "$W/initrd-build.json" "$W/initrd-inventory.txt" "$PINNED_KEYRING" "$W/provenance.json" "$W/root-key.json" "$GO_RELEASE" <<'PY'
+python3 -BEs -m deploy.baremetal.bootpins verify linux "$LINUX" > "$W/kernel-pin.json" || exit 2
+python3 -I - "$W/initrd" "${UNLOCK_CLIENT:-$W/ird/usr/bin/regalia-unlock}" "$W/initrd-build.json" "$W/initrd-inventory.txt" "$PINNED_KEYRING" "$W/provenance.json" "$W/root-key.json" "$GO_RELEASE" "$UNAME" "$W/kernel-pin.json" <<'PY'
 import hashlib, json, sys
 digest = lambda path: hashlib.sha256(open(path, "rb").read()).hexdigest()
 provenance = json.load(open(sys.argv[6]))
 json.dump({"schema": "regalia.initrd-build/v1", "commit": provenance["commit"], "go": sys.argv[8], "snapshot": "20261023T210712Z",
-           "source_date_epoch": 1791029700, "suite": "trixie", "kernel": "stand-in", "dracut": "stand-in", "packages_requested": [],
+           "source_date_epoch": 1791029700, "suite": "trixie", "kernel": sys.argv[9],
+           "kernel_input": json.load(open(sys.argv[10])), "dracut": "stand-in", "packages_requested": [],
            "client_sha256": digest(sys.argv[2]), "root_key_sha256": digest(sys.argv[7]), "repository_files": provenance["repository_files"], "packages_sha256": "0" * 64, "packages": [],
            "initrd_sha256": digest(sys.argv[1]), "initrd_size": 0, "initrd_entries": 0,
            # the stand-in's inventory names no package: the builder verified none of it, with the pinned keyring (#246)
@@ -138,6 +140,11 @@ uki build "${IN[@]}" --name test-image --out "$W/b" >/dev/null 2>&1
 cmp -s "$W/a/test-image.unsigned.efi" "$W/b/test-image.unsigned.efi" && cmp -s "$W/a/test-image.record.json" "$W/b/test-image.record.json" \
   && P "a second build gives the same image and the same record, byte for byte" || F "two builds differ"
 REC="$W/a/test-image.record.json"
+if [ -n "${MICROCODE:-}" ]; then
+  out="$(uki build "${IN[@]}" --microcode "$MICROCODE" --name test-ucode --out "$W/ucode" 2>&1)"; rc=$?
+  [ "$rc" = 0 ] && [ -s "$W/ucode/test-ucode.unsigned.efi" ] \
+    && P "the pinned microcode builds into an unsigned UKI" || F "pinned microcode build (exit $rc): $out"
+fi
 [ "$(sha256sum "$W/a/test-image.unsigned.efi" | cut -d' ' -f1)" = "$(field "$REC" unsigned_sha256)" ] && P "the record names the image by its SHA-256" || F "the record's hash is not the image's"
 i11="$(field "$REC" pcr11.initrd)"; s11="$(field "$REC" pcr11.system)"
 [ "${#i11}" = 64 ] && [ "${#s11}" = 64 ] && [ "$i11" != "$s11" ] && P "one image, two PCR 11 values: initrd ${i11:0:16}…, system ${s11:0:16}…" || F "the record's PCR 11 values: '$i11' '$s11'"

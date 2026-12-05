@@ -17,9 +17,10 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from deploy.baremetal import attest, debverify, espcreds, measurements, uki
+from deploy.baremetal import attest, bootpins, debverify, espcreds, measurements, uki
 from deploy.baremetal import membership as m
 
 # `systemd-measure calculate` (257.13-1~deb13u1) over sections whose content is their own name
@@ -279,6 +280,8 @@ class FakeCheckout:
 
 
 class Case(unittest.TestCase):
+    UNAME = "6.12.41+deb13-amd64"
+
     @staticmethod
     def key(name, kind):
         return os.path.join(KEYS, "%s.%s" % (name, kind))
@@ -294,6 +297,14 @@ class Case(unittest.TestCase):
         for name, content in (("linux", b"a kernel"), ("initrd", unlock_initrd()), ("cmdline", (BASE + "\n").encode()), ("usr_record", usr_record()),
                               ("os_release", b"ID=debian\n"), ("stub", b"a stub")):
             self.inputs[name] = self.write(name, content)
+        self.boot_pins = {
+            "linux": {"uname": self.UNAME, "version": "6.12.41-1", "package_sha256": "11" * 32, "sha256": uki.sha256(b"a kernel")},
+            "stub": {"version": "257.13-1", "package_sha256": "22" * 32, "sha256": uki.sha256(b"a stub")},
+            "microcode": {"version": "20260925-1", "package_sha256": "33" * 32, "sha256": uki.sha256(b"microcode")},
+        }
+        pins = mock.patch.object(bootpins, "load", return_value=self.boot_pins)
+        pins.start()
+        self.addCleanup(pins.stop)
         self.inputs["pcrpkey"] = self.key("system", "pub")
         self.inputs["initrd_build"] = self.initrd_build()      # #248: an image is signed only from a builder's initrd
         self.inputs["root_key"] = self.write("root-key.json", ROOT_KEY)
@@ -310,7 +321,8 @@ class Case(unittest.TestCase):
         with open(initrd or self.inputs["initrd"], "rb") as f:
             initrd_sha256 = uki.sha256(f.read())
         record = {"schema": uki.INITRD_BUILD_SCHEMA, "commit": "ab" * 20, "go": "go1.26.6", "snapshot": "20261003T121500Z",
-                  "source_date_epoch": 1791029700, "suite": "trixie", "kernel": "6.12.111+deb13-amd64", "dracut": "106-6",
+                  "source_date_epoch": 1791029700, "suite": "trixie", "kernel": self.UNAME, "dracut": "106-6",
+                  "kernel_input": {field: self.boot_pins["linux"][field] for field in bootpins.METADATA},
                   "packages_requested": ["dracut"], "client_sha256": uki.sha256(client), "root_key_sha256": uki.sha256(ROOT_KEY), "repository_files": dict(FakeCheckout.FILES),
                   "packages_sha256": "cd" * 32, "packages": ["dracut=106-6"], "initrd_sha256": initrd_sha256,
                   "initrd_size": 1, "initrd_entries": 1,
@@ -336,7 +348,7 @@ class Case(unittest.TestCase):
         inputs = dict(self.inputs, **given)
         if "initrd_build" not in given:     # the build record for the initrd and the client this build is given
             inputs["initrd_build"] = self.initrd_build("initrd-build-of-build.json", initrd=inputs["initrd"], client=uki.read(kw["unlock_client"]))
-        return uki.build(inputs, kw.pop("uname", "6.12.41+deb13-amd64"), kw.pop("name", "image-7"), self.out, run=self.tools, **kw)
+        return uki.build(inputs, kw.pop("uname", self.UNAME), kw.pop("name", "image-7"), self.out, run=self.tools, **kw)
 
     def signing_keys(self, **change):
         keys = {role: (self.key(role, "key"), self.key(role, "crt")) for role in ("initrd", "system", "secure_boot")}
@@ -612,7 +624,8 @@ class Build(Case):
         self.assertEqual(parts["cmdline"], ("%s %s" % (BASE, VERITY)).encode())
         self.assertEqual(record["cmdline"], "%s %s" % (BASE, VERITY))
         self.assertEqual(record["usr_roothash"], USRHASH)
-        self.assertEqual(record["inputs"]["linux"], {"sha256": hashlib.sha256(b"a kernel").hexdigest(), "size": 8})
+        self.assertEqual(record["inputs"]["linux"], {"sha256": hashlib.sha256(b"a kernel").hexdigest(), "size": 8,
+                                                     "version": "6.12.41-1", "package_sha256": "11" * 32})
         self.assertEqual(record["inputs"]["usr_record"], {"sha256": hashlib.sha256(usr_record()).hexdigest(), "size": len(usr_record())})
         self.assertEqual(sorted(record["inputs"]), ["cmdline", "initrd", "initrd_build", "linux", "os_release", "pcrpkey", "root_key", "stub", "usr_record"])
         self.assertEqual(record["pcrpkey_pkfp"], uki.public_key(self.public()["system"], "k")[0])
@@ -634,7 +647,28 @@ class Build(Case):
         record = self.build(inputs={"microcode": self.write("microcode.bin", b"microcode")})
         self.assertIn(".ucode", record["sections"])
         self.assertIn("microcode", record["inputs"])
+        self.assertEqual(record["inputs"]["microcode"]["version"], "20260925-1")
         self.assertNotEqual(record["pcr11"], plain["pcr11"])
+
+    def test_substituted_boot_inputs_are_refused_before_tools_or_output(self):
+        for role in bootpins.ROLES:
+            with self.subTest(role=role):
+                path = self.write("substituted-" + role, b"wrong bytes")
+                self.refused("boot input %s SHA-256 mismatch" % role, self.build, inputs={role: path})
+                self.assertFalse(os.path.exists(self.out))
+                self.assertEqual(self.tools.calls, [])
+
+    def test_an_unpinned_kernel_release_is_refused(self):
+        self.refused("--uname differs from the pinned kernel release", self.build, uname="6.12")
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_an_initrd_for_another_kernel_package_is_refused(self):
+        kernel = dict(self.boot_pins["linux"])
+        del kernel["uname"]
+        kernel["package_sha256"] = "ee" * 32
+        self.refused("the initrd was built against a different pinned kernel package", self.build,
+                     inputs={"initrd_build": self.initrd_build(kernel_input=kernel)})
+        self.assertEqual(os.listdir(self.out), [])
 
     def test_nothing_is_written_when_this_machine_measures_differently(self):
         self.tools.tamper["calculate"] = "00" * 32
@@ -1112,7 +1146,7 @@ class Records(Case):
 
     def test_the_command_refuses_with_a_reason_and_no_traceback(self):
         argv = ["build", "--linux", self.inputs["linux"], "--initrd", self.inputs["initrd"], "--cmdline", self.write("bad", b"init=/bin/sh systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot rootflags=x-systemd.device-timeout=0\n"),
-                "--os-release", self.inputs["os_release"], "--uname", "6.12", "--stub", self.inputs["stub"], "--pcrpkey", self.inputs["pcrpkey"],
+                "--os-release", self.inputs["os_release"], "--uname", self.UNAME, "--stub", self.inputs["stub"], "--pcrpkey", self.inputs["pcrpkey"],
                 "--initrd-build", self.initrd_build(), "--root-key", self.inputs["root_key"], "--usr-record", self.inputs["usr_record"],
                 "--name", "x", "--out", self.out, "--unlock-client", self.write("client", CLIENT)]
         with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
@@ -1122,6 +1156,30 @@ class Records(Case):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(uki.main(["verify", "--image", "/nonexistent", "--record", "/nonexistent", "--initrd-pub", "x", "--system-pub", "y", "--secure-boot-cert", "z"]), 1)
         self.assertIn("REFUSED: ", err.getvalue())
+
+
+class BootPinFile(unittest.TestCase):
+    def test_missing_pin_file_or_role_refuses_without_fetching(self):
+        with tempfile.TemporaryDirectory() as work:
+            pin_file = Path(work) / "pins.json"
+            out = Path(work) / "linux.deb"
+            with mock.patch.object(bootpins, "PIN_FILE", pin_file), mock.patch.object(debverify, "fetch") as fetch:
+                for missing in ("pins.json", "microcode"):
+                    if missing == "microcode":
+                        pin_file.write_text('{"linux": {}, "stub": {}}')
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(bootpins.main(["fetch", "linux", str(out)]), 1)
+                    self.assertIn(missing, err.getvalue())
+                    self.assertFalse(out.exists())
+                fetch.assert_not_called()
+
+    def test_a_fetched_package_with_wrong_bytes_is_not_written(self):
+        with tempfile.TemporaryDirectory() as work:
+            out = Path(work) / "linux.deb"
+            pin = bootpins.load()["linux"]
+            with mock.patch.object(debverify, "fetch", return_value=b"wrong package"), self.assertRaisesRegex(m.Refused, "boot package linux SHA-256 mismatch"):
+                bootpins.fetch("linux", pin, out)
+            self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

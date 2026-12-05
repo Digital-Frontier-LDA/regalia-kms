@@ -82,7 +82,8 @@ records whether it opens the root disk only through the unlock client (the rules
 review_initrd); `sign` refuses a record whose review did not pass, and runs the review again on its own
 copy; `verify` runs it again on the image's .initrd section.
 
-WHAT THIS DOES NOT DO. It does not fetch or pin the inputs, build the initrd, or install anything. The command-line check is a short refusal list
+The build checks the kernel, optional microcode and EFI stub against boot-inputs.json.
+It takes these files as inputs and does not fetch them, build the initrd, or install anything. The command-line check is a short refusal list
 (disk-unlock words, debug shells), not a review. Whether a real machine measures what the record says is
 shown on a software TPM by e2e/uki-build.sh (the same sections replayed) and has not been shown by a
 boot. Nothing here has run with a hardware token.
@@ -99,7 +100,7 @@ import subprocess
 import sys
 import tempfile
 
-from deploy.baremetal import attest, debverify, espcreds, keyfd, membership, p11uri
+from deploy.baremetal import attest, bootpins, debverify, espcreds, keyfd, membership, p11uri
 
 Refused, require = membership.Refused, membership.require
 
@@ -923,13 +924,20 @@ def _as_installed(root, path, entry):
     return False
 
 
-def initrd_inventory_lines(data, run=subprocess.run, tools=TOOLS, root=None):
+def _reject_embedded_microcode(files):
+    require(not any(path.startswith("kernel/x86/microcode/") for path in files),
+            "the initrd contains embedded microcode; use the pinned --microcode UKI input")
+
+
+def initrd_inventory_lines(data, run=subprocess.run, tools=TOOLS, root=None, reject_embedded_microcode=False):
     """The inventory of an initrd (`uki initrd-inventory`): every entry, classed "ours", "generated" (no package
     owns it on the build machine, or dracut put something else at a package's path: origin "dracut-over:PKG=VER")
     or "package" (with its owner, and what the build machine has installed there), sorted so the generated lines
     read together. Only "package" entries are checked against the archive (deploy/baremetal/debverify.py).
     Without `root` (the build machine's root, for its dpkg database) nothing is classed but ours."""
     files = _Files(initrd_files(data, run, tools))
+    if reject_embedded_microcode:
+        _reject_embedded_microcode(files)
     owners = _owners(root) if root else None
     rows = []
     for path, state in entries(files).items():
@@ -977,12 +985,14 @@ def _instructions(files, findings):
                     findings.append("%s: %r acts at the unlock client's paths" % (path, line))
 
 
-def review_initrd(path, run=subprocess.run, tools=TOOLS, inventory=None, client_sha256=None, root_key_sha256=None):
+def review_initrd(path, run=subprocess.run, tools=TOOLS, inventory=None, client_sha256=None, root_key_sha256=None,
+                  reject_embedded_microcode=False):
     """The review of the initrd at `path` (see above)."""
-    return review_initrd_data(read(path), run, tools, inventory, client_sha256, root_key_sha256)
+    return review_initrd_data(read(path), run, tools, inventory, client_sha256, root_key_sha256, reject_embedded_microcode)
 
 
-def review_initrd_data(data, run=subprocess.run, tools=TOOLS, inventory=None, client_sha256=None, root_key_sha256=None):
+def review_initrd_data(data, run=subprocess.run, tools=TOOLS, inventory=None, client_sha256=None, root_key_sha256=None,
+                       reject_embedded_microcode=False):
     """The same review, of an initrd's bytes (an image's .initrd section). `client_sha256`: the unlock client
     the build compiled, when it is given."""
     empty = {"schema": INITRD_REVIEW, "passed": False, "findings": [], "crypttab": None, "units": {}, "clients": {}, "root_key": None, "inventory_sha256": None}
@@ -990,6 +1000,8 @@ def review_initrd_data(data, run=subprocess.run, tools=TOOLS, inventory=None, cl
         files = _Files(initrd_files(data, run, tools))
     except Refused as refused:
         return dict(empty, findings=["the initrd cannot be read: %s" % refused])
+    if reject_embedded_microcode:
+        _reject_embedded_microcode(files)
     findings = []
 
     def lines(text):
@@ -1290,8 +1302,12 @@ def check_initrd_build(inputs, client_sha256, inventory=None, checkout=None):
     if not inputs.get("initrd_build"):
         return None
     built = membership.load(read(inputs["initrd_build"], 16 * 1024 * 1024), 16 * 1024 * 1024)
-    membership.exact(built, INITRD_BUILD_KEYS, "the initrd's build record")
+    pinned = ("kernel_input",) if isinstance(built, dict) and "kernel_input" in built else ()
+    membership.exact(built, INITRD_BUILD_KEYS + pinned, "the initrd's build record")
     require(built["schema"] == INITRD_BUILD_SCHEMA, "the initrd's build record is not a %s" % INITRD_BUILD_SCHEMA)
+    if pinned:
+        membership.exact(built["kernel_input"], bootpins.METADATA, "initrd kernel_input")
+        bootpins.validate_metadata(built["kernel_input"], "initrd kernel_input")
     require(isinstance(built["commit"], str) and re.fullmatch(r"[0-9a-f]{40}", built["commit"]) is not None,
             "the initrd's build record names no commit (40 hex)")
     require(isinstance(built["go"], str) and re.fullmatch(r"go1\.[0-9]+\.[0-9]+", built["go"]) is not None,
@@ -1430,12 +1446,18 @@ def _uname(uname):
 def build(inputs, uname, name, out_dir, run=subprocess.run, tools=TOOLS, inventory=None, unlock_client=None):
     """Builds NAME.unsigned.efi and NAME.record.json in `out_dir`; returns the record."""
     _name(name), _uname(uname)
-    fingerprint, _ = public_key(read(inputs["pcrpkey"], 65536), "--pcrpkey", run, tools)
-    os.makedirs(out_dir, exist_ok=True)
-    for path in (os.path.join(out_dir, name + ".unsigned.efi"), os.path.join(out_dir, name + ".record.json")):
-        require(not os.path.lexists(path), "%s already exists: nothing is overwritten" % path)
-    with tempfile.TemporaryDirectory(dir=out_dir) as work:
-        inputs = _stage(inputs, work)
+    pins = bootpins.load()
+    require(uname == pins["linux"]["uname"], "--uname differs from the pinned kernel release %s" % pins["linux"]["uname"])
+    with contextlib.ExitStack() as cleanup:
+        inputs = _stage(inputs, cleanup.enter_context(tempfile.TemporaryDirectory()))
+        # Verify the private copies ukify actually reads, before touching the output directory.
+        require(all(inputs.get(role) for role in ("linux", "stub")), "both pinned inputs --linux and --stub are required")
+        pinned = {role: bootpins.verify(role, pins[role], inputs[role]) for role in bootpins.ROLES if inputs.get(role)}
+        fingerprint, _ = public_key(read(inputs["pcrpkey"], 65536), "--pcrpkey", run, tools)
+        os.makedirs(out_dir, exist_ok=True)
+        for path in (os.path.join(out_dir, name + ".unsigned.efi"), os.path.join(out_dir, name + ".record.json")):
+            require(not os.path.lexists(path), "%s already exists: nothing is overwritten" % path)
+        work = cleanup.enter_context(tempfile.TemporaryDirectory(dir=out_dir))
         image = os.path.join(work, "image.efi")
         data = _ukify(inputs, uname, image, run, tools)
         parts = measured(data)
@@ -1445,11 +1467,17 @@ def build(inputs, uname, name, out_dir, run=subprocess.run, tools=TOOLS, invento
         # the staged copy: the bytes just measured
         check_root_key(inputs)
         review = review_initrd(inputs["initrd"], run, tools, inventory, sha256(read(unlock_client)) if unlock_client else None,
-                               sha256(read(inputs["root_key"], 65536)) if inputs.get("root_key") else None)
-        check_initrd_build(inputs, sha256(read(unlock_client)) if unlock_client else None, inventory)
+                               sha256(read(inputs["root_key"], 65536)) if inputs.get("root_key") else None,
+                               reject_embedded_microcode=True)
+        initrd_build = check_initrd_build(inputs, sha256(read(unlock_client)) if unlock_client else None, inventory)
+        if initrd_build:
+            require(initrd_build["kernel"] == uname and
+                    initrd_build.get("kernel_input") == {field: pins["linux"][field] for field in bootpins.METADATA},
+                    "the initrd was built against a different pinned kernel package")
         record = {
             "schema": SCHEMA, "name": name, "uname": uname,
-            "inputs": {k: {"sha256": sha256(read(inputs[k])), "size": os.path.getsize(inputs[k])} for k in INPUTS if inputs.get(k)},
+            "inputs": {k: dict(pinned[k] if k in pinned else {"sha256": sha256(read(inputs[k]))},
+                               size=os.path.getsize(inputs[k])) for k in INPUTS if inputs.get(k)},
             "sections": {"." + n: sha256(c) for n, c in parts.items()},
             "unsigned_sha256": sha256(data), "stub_sections": stub_sections(data), "cmdline": parts["cmdline"].decode("ascii"),
             "usr_roothash": usrhash(parts["cmdline"].decode("ascii")), "phase_paths": dict(PHASE_PATHS), "pcr11": values, "pcrpkey_pkfp": fingerprint,
@@ -1507,7 +1535,11 @@ def load_record(raw, signed=None):
             and all(attest.is_hex(v, 64) for v in record["stub_sections"].values()), "record.stub_sections is not a map of the stub's sections")
     require(isinstance(record["inputs"], dict) and set(record["inputs"]) <= set(INPUTS), "record.inputs names an input this tool does not take")
     for key, entry in record["inputs"].items():
-        membership.exact(entry, ("sha256", "size"), "record.inputs.%s" % key)
+        label = "record.inputs.%s" % key
+        pinned = key in bootpins.ROLES and isinstance(entry, dict) and ("version" in entry or "package_sha256" in entry)
+        membership.exact(entry, bootpins.METADATA + ("size",) if pinned else ("sha256", "size"), label)
+        if pinned:
+            bootpins.validate_metadata(entry, label)
         require(attest.is_hex(entry["sha256"], 64) and type(entry["size"]) is int, "record.inputs.%s is malformed" % key)
     if has:
         membership.exact(record["signed"], ("image_sha256", "pcr_signatures", "secure_boot_cert_sha256")
@@ -1904,6 +1936,7 @@ def main(argv=None):
     c = sub.add_parser("initrd-inventory", help="print an initrd's inventory (every entry, classed), to read in a pull request")
     c.add_argument("--initrd", required=True)
     c.add_argument("--root", help="the root of the machine that built it, whose dpkg database names each file's package")
+    c.add_argument("--reject-embedded-microcode", action="store_true", help="require microcode to be a separate pinned UKI input")
     sub.add_parser("provenance", help="this checkout's commit and the files build-initrd.sh records, with their SHA-256 (#266): "
                    "what a build record made here must name")
     args = parser.parse_args(argv)
@@ -1915,7 +1948,8 @@ def main(argv=None):
             print(json.dumps(review, indent=2, sort_keys=True))
             return 0 if review["passed"] else 1
         if args.command == "initrd-inventory":
-            print("\n".join(initrd_inventory_lines(read(args.initrd), root=args.root)))
+            print("\n".join(initrd_inventory_lines(read(args.initrd), root=args.root,
+                                                  reject_embedded_microcode=args.reject_embedded_microcode)))
             return 0
         if args.command == "provenance":
             checkout = Checkout()

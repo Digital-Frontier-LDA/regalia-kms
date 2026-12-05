@@ -24,7 +24,8 @@
 #                     JSON (membership.canonical), one key, or a list for a root rotation's overlap
 #                     (membership.root_entries). Refused when it is not already canonical: nothing rewrites it,
 #                     so the image's /usr/lib/regalia/root-key.json is the record's bytes
-#   PACKAGES below    the root tree dracut runs in: nothing else, so nothing else can reach the initrd
+#   boot-inputs.json  the exact kernel package and image that dracut uses, held to their SHA-256
+#   PACKAGES below    the other packages in the root tree dracut runs in
 #
 # THE ENVIRONMENT is not an input: the caller's locale, time zone, umask and variables never reach the
 # build (umask 022; mmdebstrap, go and everything in the root tree run under `env -i` with a fixed PATH,
@@ -79,8 +80,9 @@ cd "$REPO"
 SCRIPT="deploy/baremetal/initrd/build-initrd.sh"
 SCHEMA="regalia.initrd-build/v1"
 SUITE=trixie
-PACKAGES="systemd-sysv,udev,kmod,linux-image-amd64,dracut,systemd-cryptsetup,cryptsetup-bin,wireguard-tools,nftables,iproute2,e2fsprogs,tpm2-tools,libtss2-tcti-device0t64"
+PACKAGES="systemd-sysv,udev,kmod,dracut,systemd-cryptsetup,cryptsetup-bin,wireguard-tools,nftables,iproute2,e2fsprogs,tpm2-tools,libtss2-tcti-device0t64"
 REPO_FILES=("$SCRIPT" deploy/baremetal/initrd/repo-git.sh deploy/baremetal/initrd/tree-retry.sh deploy/baremetal/initrd/inventory-check.sh deploy/baremetal/elfclosure.py deploy/baremetal/debverify.py e2e/lib/debian-keyring.sh deploy/baremetal/uki.py go.mod go.sum deploy/baremetal/initrd/wg-boot deploy/baremetal/initrd/regalia-unlock.service
+            deploy/baremetal/boot-inputs.json deploy/baremetal/bootpins.py
             deploy/baremetal/initrd/regalia-boot-render.service
             deploy/baremetal/initrd/regalia-wg-boot.service deploy/baremetal/initrd/dracut/90regalia-unlock/module-setup.sh
             deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab)
@@ -125,6 +127,7 @@ repo_git_check || die "the checkout is refused (above)"
 echo "build-initrd: the checkout is read as uid $(repo_git_uid) (top $(stat -c %u "$REPO"), .git $(stat -c %u "$REPO/.git"))"
 COMMIT="$(repo_git rev-parse --verify HEAD)" || die "$REPO is not a git checkout"
 repo_git_clean || die "the checkout is not exactly commit $COMMIT (above)"
+KVER="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
 # the root, as the client will read it (membership.LoadRoot): well-formed, and canonical as given. Checked only
 # NOW, with the checkout's own Python: as root, nothing of the working tree runs before it is the clean commit
 env -i PATH="$PATH" LC_ALL=C TZ=UTC PYTHONPATH="$HERE" python3 -BPs - "$ROOT_KEY" <<'PY' || die "--root-key $ROOT_KEY is not a membership root in canonical form"
@@ -140,8 +143,9 @@ PY
 GO_VERSION="$(sed -n 's/^toolchain \(go[0-9][0-9.]*\)$/\1/p' go.mod)"
 [ -n "$GO_VERSION" ] || GO_VERSION="$(sed -n 's/^go \([0-9][0-9.]*\)$/go\1/p' go.mod)"
 [[ "$GO_VERSION" =~ ^go1\.[0-9]+\.[0-9]+$ ]] || die "go.mod must name an exact Go release (go 1.X.Y or toolchain go1.X.Y), not '$GO_VERSION'"
-mkdir -p "$OUT"
-[ -z "$(ls -A "$OUT")" ] || die "--out $OUT must be empty"
+if [ -e "$OUT" ] || [ -L "$OUT" ]; then
+  [ -d "$OUT" ] && [ -z "$(ls -A "$OUT")" ] || die "--out $OUT must be empty"
+fi
 
 W="$(mktemp -d /var/tmp/regalia-initrd.XXXXXX)"
 TREE_RETRY_BASE="$W"                     # every tree retry_tree removes lies inside it (tree-retry.sh)
@@ -152,6 +156,9 @@ cleanup(){
   else rm -rf --one-file-system -- "$W"; fi
 }
 trap cleanup EXIT
+
+# Give apt the checked package itself. The hook makes local .debs visible to dpkg inside the tree.
+python3 -BEs -m deploy.baremetal.bootpins fetch linux "$W/kernel.deb"
 
 # the keyring the archive is trusted by: the pinned one, by hash, before anything is fetched with it (#246)
 [ -n "$KEYRING" ] || KEYRING="$(e2e/lib/debian-keyring.sh "$W/keyring")" || die "the pinned Debian archive keyring could not be fetched"
@@ -181,7 +188,10 @@ echo "### the root tree: Debian $SUITE (main, updates, security) as of $SNAPSHOT
 # a fetch that fails (a TLS reset apt does not retry, #503) is tried again into a new tree: tree-retry.sh
 retry_tree "$W/mmdebstrap.log" "$ROOT" env -i PATH="$PATH" LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH="$EPOCH" mmdebstrap --variant=minbase \
   --aptopt='Acquire::Check-Valid-Until "false"' --aptopt='Acquire::Retries "5"' --aptopt='Acquire::Retries::Delay "true"' \
-  --include="$PACKAGES" "$SUITE" "$ROOT" "${SOURCES[@]}" || { tail -40 "$W/mmdebstrap.log"; die "mmdebstrap failed"; }
+  --hook-dir=/usr/share/mmdebstrap/hooks/file-mirror-automount --include="$PACKAGES" --include="$W/kernel.deb" \
+  "$SUITE" "$ROOT" "${SOURCES[@]}" || { tail -40 "$W/mmdebstrap.log"; die "mmdebstrap failed"; }
+python3 -BEs -m deploy.baremetal.bootpins verify linux "$ROOT/boot/vmlinuz-$KVER" > "$W/kernel-pin.json"
+[ -d "$ROOT/lib/modules/$KVER" ] || die "the root tree holds no modules for the pinned kernel $KVER"
 
 install -D -m 0755 "$W/regalia-unlock" "$ROOT/usr/bin/regalia-unlock"
 install -D -m 0755 deploy/baremetal/initrd/wg-boot "$ROOT/usr/lib/regalia/wg-boot"
@@ -195,8 +205,6 @@ find "$ROOT/usr/bin/regalia-unlock" "$ROOT/usr/lib/regalia" "$ROOT/usr/lib/dracu
   "$ROOT"/usr/lib/systemd/system/regalia-* -exec touch -h -d "@$EPOCH" {} +
 
 for fs in proc sys dev; do mount --bind "/$fs" "$ROOT/$fs"; MOUNTED+=("$ROOT/$fs"); done
-KVER="$(find "$ROOT/lib/modules" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -V | tail -1)"
-[ -n "$KVER" ] || die "the root tree holds no kernel modules"
 # DRACUT_NO_MKNOD=1 on every builder: dracut sets it by itself inside a container (systemd-detect-virt -c) and
 # then leaves out /dev/null, kmsg, console, random and urandom, so the archive depended on the build host
 # (measured, #248). Without them the image boots the same: the kernel's built-in initramfs holds /dev/console,
@@ -213,6 +221,10 @@ echo "### dracut --reproducible, kernel $KVER, SOURCE_DATE_EPOCH=$EPOCH"
 inroot dracut --force --reproducible --nohardlink --no-hostonly --no-hostonly-cmdline --add regalia-unlock --add-drivers "dm-verity erofs" --kver "$KVER" /tmp/initrd.img \
   >"$W/dracut.log" 2>&1 || { tail -40 "$W/dracut.log"; die "dracut failed"; }
 cp "$ROOT/tmp/initrd.img" "$W/stage/initrd.img"
+INVENTORY=deploy/baremetal/initrd/initrd-inventory.txt
+python3 -BEs -m deploy.baremetal.uki initrd-inventory --initrd "$W/stage/initrd.img" --root "$ROOT" --reject-embedded-microcode > "$W/inventory.txt" \
+  || die "the initrd's inventory could not be written"
+mkdir -p "$OUT"
 
 mkdir "$ROOT/tmp/unpacked"
 inroot sh -c 'cd /tmp/unpacked && lsinitrd --unpack /tmp/initrd.img' >/dev/null 2>&1 || die "cannot unpack the initrd"
@@ -240,9 +252,6 @@ inroot dpkg-query -W -f '${Package}=${Version}\n' | sort > "$W/packages.txt"
 # this root tree, must first equal it line for line, CLASS and ORIGIN included, so no line is verified under one
 # class and reviewed under another.
 echo "### every package file of the initrd, against its .deb (#246)"
-INVENTORY=deploy/baremetal/initrd/initrd-inventory.txt
-python3 -BEs -m deploy.baremetal.uki initrd-inventory --initrd "$W/stage/initrd.img" --root "$ROOT" > "$W/inventory.txt" \
-  || die "the initrd's inventory could not be written"
 # on a mismatch, both inventories and their whole difference are kept in --out, and the difference's size is said
 # first (inventory-check.sh): only this text leaves a failed build, never the initrd
 inventory_check "$INVENTORY" "$W/inventory.txt" "$W" "$OUT" \
@@ -267,7 +276,7 @@ for fs in dev sys proc; do umount -R "$ROOT/$fs"; done; MOUNTED=()
   echo "initrd_size=$(stat -c %s "$W/stage/initrd.img")"
   echo "initrd_entries=$(wc -l < "$W/stage/initrd-listing.txt")"
 } > "$W/record.txt"
-python3 -I - "$W/record.txt" "$W/packages.txt" "$W/stage/initrd-build.json" "$W/verified.json" <<'PY'
+python3 -I - "$W/record.txt" "$W/packages.txt" "$W/stage/initrd-build.json" "$W/verified.json" "$W/kernel-pin.json" <<'PY'
 import json, sys
 record, files = {}, {}
 for line in open(sys.argv[1]):
@@ -278,6 +287,9 @@ for line in open(sys.argv[1]):
     else:
         record[key] = int(value) if key in ("source_date_epoch", "initrd_size", "initrd_entries") else value
 record["packages_requested"] = record["packages_requested"].split(",")
+with open(sys.argv[5]) as f:
+    record["kernel_input"] = json.load(f)
+record["packages_requested"].append("linux-image-%s=%s" % (record["kernel"], record["kernel_input"]["version"]))
 record["repository_files"] = files
 record["packages"] = [l.strip() for l in open(sys.argv[2]) if l.strip()]
 record["verified_packages"] = json.load(open(sys.argv[4]))

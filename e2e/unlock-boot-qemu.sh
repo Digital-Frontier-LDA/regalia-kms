@@ -180,9 +180,10 @@ install -D -m 0755 deploy/baremetal/initrd/dracut/90regalia-unlock/module-setup.
 install -m 0644 deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab "$ROOT/usr/lib/dracut/modules.d/90regalia-unlock/crypttab"
 
 echo "### the initrd the builder made, beside the guest's kernel of the same snapshot"
-KVER="$(ls "$ROOT/lib/modules" | sort -V | tail -1)"
-BUILT_KVER="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["kernel"])' "$W/initrd-build/initrd-build.json")"
-[ "$BUILT_KVER" = "$KVER" ] || { echo "unlock-boot-qemu: the initrd was built for kernel $BUILT_KVER, the guest has $KVER"; exit 2; }
+KVER="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
+python3 -BEs -m deploy.baremetal.bootpins verify linux "$ROOT/boot/vmlinuz-$KVER"
+python3 -BEs -m deploy.baremetal.bootpins verify stub "$ROOT/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+[ -d "$ROOT/lib/modules/$KVER" ] || { echo "unlock-boot-qemu: the guest lacks the pinned kernel's modules"; exit 2; }
 echo "### Debian kernel $KVER config at snapshot $SNAPSHOT (the UKI kernel)"
 grep -E '^CONFIG_(FAT_FS|VFAT_FS|NLS_CODEPAGE_437|NLS_ASCII|NLS_ISO8859_1|NLS_UTF8|BINFMT_MISC)=' "$ROOT/boot/config-$KVER"
 cp "$W/initrd-build/initrd.img" "$ROOT/boot/initrd.e2e"
@@ -362,12 +363,13 @@ echo "the initrd passes uki.py's review (#198): inventory $(python3 -I -c 'impor
 # uki_image NAME CMDLINE LINUX USR-RECORD (paths in the chroot): built twice (the signer requires a second builder's
 # identical record), then signed; to $W/NAME.efi and its signed record $W/NAME.record.json
 uki_image(){
-  local name="$1" ukargs
+  local name="$1" ukargs builder="python3 -BEs -m deploy.baremetal.uki build"
+  if [ "$name" = e2e-k2 ]; then builder="python3 -BEs -m tests.uki_qemu_kernel"; fi
   ukargs="--linux $3 --initrd /boot/initrd.e2e --cmdline $2 --os-release /usr/lib/os-release --uname $KVER --usr-record $4"
   ukargs="$ukargs --stub /usr/lib/systemd/boot/efi/linuxx64.efi.stub --pcrpkey /tmp/uki/keys/TEST-system.pub --initrd-build /tmp/uki/initrd-build.json --root-key /tmp/uki/root-key.json"
   # shellcheck disable=SC2086  # the lists are words on purpose
-  chroot "$ROOT" sh -c "cd /tmp/uki/src && python3 -Es -m deploy.baremetal.uki build $ukargs --name $name --out /tmp/uki/out --unlock-client /tmp/uki/regalia-unlock.compiled \
-    && python3 -Es -m deploy.baremetal.uki build $ukargs --name $name --out /tmp/uki/second --unlock-client /tmp/uki/regalia-unlock.compiled \
+  chroot "$ROOT" sh -c "cd /tmp/uki/src && $builder $ukargs --name $name --out /tmp/uki/out --unlock-client /tmp/uki/regalia-unlock.compiled \
+    && $builder $ukargs --name $name --out /tmp/uki/second --unlock-client /tmp/uki/regalia-unlock.compiled \
     && python3 -Es -m deploy.baremetal.uki sign $ukargs --record /tmp/uki/out/$name.record.json --second-record /tmp/uki/second/$name.record.json --out /tmp/uki/out $KEYS" \
     > "$W/uki-$name.log" 2>&1 || { cat "$W/uki-$name.log"; echo "unlock-boot-qemu: the image $name did not build or sign"; exit 2; }
   cp "$ROOT/tmp/uki/out/$name.efi" "$W/$name.efi"; cp "$ROOT/tmp/uki/out/$name.signed.json" "$W/$name.record.json"

@@ -1223,23 +1223,26 @@ jobs:
       - name: Install the image tools, the software token and the software TPM
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends systemd systemd-ukify systemd-boot-efi sbsigntool openssl softhsm2 \
-            libengine-pkcs11-openssl swtpm swtpm-tools tpm2-tools python3 python3-cryptography cpio dracut-core kmod
-      - name: Fetch Debian's kernel package, unpacked and not installed (the image's .linux)
+          apt-get install -y -qq --no-install-recommends systemd systemd-ukify sbsigntool openssl softhsm2 \
+            libengine-pkcs11-openssl swtpm swtpm-tools tpm2-tools python3 python3-cryptography cpio dracut-core kmod zstd
+      - name: Fetch and verify the pinned boot packages
+        shell: bash
         run: |
-          mkdir -p /tmp/kernel && cd /tmp/kernel
-          pkg="$(apt-cache depends linux-image-amd64 | awk '/Depends: linux-image-/{print $2; exit}')"
-          apt-get download "$pkg"
-          sha256sum ./*.deb
-          dpkg -x ./*.deb root
-          ls root/boot/
+          mkdir -p /tmp/boot-inputs
+          python3 -BEs -m deploy.baremetal.bootpins fetch linux /tmp/boot-inputs/linux.deb
+          python3 -BEs -m deploy.baremetal.bootpins fetch stub /tmp/boot-inputs/stub.deb
+          python3 -BEs -m deploy.baremetal.bootpins fetch microcode /tmp/boot-inputs/microcode.pkg.tar.zst
+          dpkg -x /tmp/boot-inputs/linux.deb /tmp/kernel/root
+          dpkg -x /tmp/boot-inputs/stub.deb /tmp/boot-inputs/stub
+          tar --zstd -xOf /tmp/boot-inputs/microcode.pkg.tar.zst boot/intel-ucode.img > /tmp/boot-inputs/microcode.img
       - name: Build, sign and replay the image on a software TPM
         shell: bash
         run: |
           set -o pipefail
-          set -- /tmp/kernel/root/boot/vmlinuz-*
-          LINUX="$1" bash e2e/uki-build.sh | tee "$RUNNER_TEMP/uki.log"
-          grep -q '^uki-build: 42 passed, 0 failed$' "$RUNNER_TEMP/uki.log"
+          kver="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
+          LINUX="/tmp/kernel/root/boot/vmlinuz-$kver" MICROCODE=/tmp/boot-inputs/microcode.img \
+            STUB=/tmp/boot-inputs/stub/usr/lib/systemd/boot/efi/linuxx64.efi.stub bash e2e/uki-build.sh | tee "$RUNNER_TEMP/uki.log"
+          grep -q '^uki-build: 43 passed, 0 failed$' "$RUNNER_TEMP/uki.log"
           grep '^uki-build: image ' "$RUNNER_TEMP/uki.log" >> "$GITHUB_STEP_SUMMARY"
       # A MEASUREMENT, NOT A GATE: two runs gave identical bytes and one did not (regalia-kms#57, run
       # 37080073972), so the answer so far is "not reliably". The step reports, and on a difference names
@@ -1248,8 +1251,7 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          set -- /tmp/kernel/root/boot/vmlinuz-*
-          kver="${1##*/vmlinuz-}"
+          kver="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
           kmod="/tmp/kernel/root/usr/lib/modules/$kver"
           [ -d "$kmod" ] || kmod="/tmp/kernel/root/lib/modules/$kver"
           [ -d "$kmod" ] || { echo "no modules directory for $kver in the kernel package"; exit 1; }
