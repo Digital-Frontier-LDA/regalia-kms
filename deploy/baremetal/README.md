@@ -145,7 +145,8 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
     encrypted root disk): key type `host+tpm2-with-public-key` with the signed PCR 11 policy.
     The signed PCR policy alone cannot retire an image. Opening the PIN also requires the unlocked
     root disk (PIN-CUSTODY.md, "Why the host key is in the seal"). If the disk is lost, reseal from
-    the PIN card or from a retained TPM import blob for the same TPM.
+    the PIN card. You can also use a retained TPM import blob if the original import key is still
+    present in the same TPM at the configured handle.
   - **Not PCR 10 (IMA).** systemd decrypts `LoadCredentialEncrypted` before it executes regalia-kms, so
     a policy expecting that binary's measurement could never unseal at an unattended start; PCR 10
     also depends on the order everything else ran in.

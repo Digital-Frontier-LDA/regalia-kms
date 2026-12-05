@@ -66,7 +66,7 @@ root, to create a file owned by a third user, and runs in a separate step under 
 credential name.
 
 ```sh
-sudo deploy/seal-hsm-pin.sh --id hsm-site-a --serial DENK0404144 --pcrs "$KMS_CREDENTIAL_PCRS"   # --retries 10 is the default
+sudo deploy/seal-hsm-pin.sh --id '<credential-id>' --serial '<serial>' --pcrs "$KMS_CREDENTIAL_PCRS"   # --retries 10 is the default
 ```
 
 It checks the card (attached, that serial, its FULL counter: `--retries`, default 10, the production
@@ -75,15 +75,15 @@ card, tests it on the card before sealing, reports the counter the card actually
 decrypts the blob back before installing it, and keeps a replaced credential. Underneath it runs:
 
 ```sh
-systemd-creds encrypt --with-key=host+tpm2 --tpm2-pcrs="$KMS_CREDENTIAL_PCRS" --name=hsm-site-a.pin \
-  - /etc/credstore.encrypted/regalia-kms-hsm-site-a.pin
+systemd-creds encrypt --with-key=host+tpm2 --tpm2-pcrs="$KMS_CREDENTIAL_PCRS" --name='<credential-id>.pin' \
+  - '/etc/credstore.encrypted/regalia-kms-<credential-id>.pin'
 ```
 
 **`--name` is not optional.** systemd embeds a name in the blob and checks it against the
 `LoadCredentialEncrypted=` ID. The command this document used to show named nothing, so the name
-defaulted to the file name (`regalia-kms-hsm-site-a.pin`), which does not match the ID
-`hsm-site-a.pin` in `deploy/systemd/regalia-kms-credentials.conf.example`, and the service died with
-`243/CREDENTIALS` (measured, systemd 257, 2026-09-29). *Verified by:* the bench run of
+defaulted to the file name (`regalia-kms-<credential-id>.pin`), which does not match the ID
+`<credential-id>.pin` in `deploy/systemd/regalia-kms-credentials.conf.example`. The service died
+with `243/CREDENTIALS` (measured, systemd 257, 2026-09-29). *Verified by:* the bench run of
 `deploy/seal-hsm-pin.sh` recorded on regalia#20 (host key; a real TPM is #46's).
 
 `$KMS_CREDENTIAL_PCRS` is the set chosen at commissioning and recorded, signed, as

@@ -151,8 +151,9 @@ rule and works in every configuration once a `signtool` adapter exists.
 The staging runs passed the [shared HSM contract](e2e/pkcs11-contract.sh) and the [scripted USB
 disconnect and reconnect](e2e/pkcs11-removal.sh) cases for idle, signing, decryption, and startup
 with the token absent (#86, #116). Removal during shutdown remains open. The suites isolate the
-reader when they supply the OpenSC configuration (#152). The current suites bound token calls
-(#684), a change made after the recorded runs.
+reader when they supply the OpenSC configuration (#152). The current timeouts apply to token
+operations and slot listings invoked through `bounded` (#684). The reader-isolation helper runs
+its own slot listing without a timeout. The recorded runs predate #684.
 
 **Production PKCS#11 token qualification remains open.** During commissioning, verify each
 token's authenticity using its device certificate over APDU and obtain card attestation for
