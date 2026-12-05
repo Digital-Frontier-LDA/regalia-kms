@@ -486,9 +486,9 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
 - **The physical pull-and-reinsert drill has not been run** (G3). The script is merged
   (`e2e/hsm-gate-drill.py`) and needs a person at the bench. Reader names and slot flags were checked
   on the Nitrokeys and a YubiKey. **The Pico has not been tested** for any part of G3.
-- **The production daemon must be the `-tags piv` build.** No image builder ships the daemon yet
-  (#61). A daemon built without it refuses to start when admission is required and a removable token
-  is configured.
+- **The production daemon must be the `-tags piv` build.** The bare-metal image builder builds it
+  with that tag and installs it at `/usr/sbin/regalia-kms`. A daemon built without the tag refuses
+  to start when admission is required and a removable token is configured.
 
 ## The owner's and the release cards (ADR D30)
 
