@@ -79,8 +79,9 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
 - **Full-disk encryption** (LUKS2), opened in the initrd by the host's TPM **and** one peer (#67): one
   keyslot per peer path, each opened by a half sealed to this TPM (PCR 7 and the image's signed PCR 11
   policy) and a half the peer gives only to an image its current, root-signed manifest still lists. A
-  retired image gets the TPM's half and nothing else, so the disk stays locked (#135: shown on a real
-  boot by `e2e/unlock-boot-qemu.sh`, boots 2c and 2d; not yet on a DL360, the #65 checklist section D).
+  retired image gets only the TPM's half, so the disk stays locked (#135). QEMU proves this with
+  test keys and a software TPM (`e2e/unlock-boot-qemu.sh`, boots 2c and 2d). The physical drill
+  remains open (#65, sections B and C).
   The pieces: the enrolment in `deploy/baremetal/unlock.py` (run by `regalia-node enrol commit`, #190,
   not built yet), the initrd module `deploy/baremetal/initrd/dracut/90regalia-unlock` and the boot-time
   client `cmd/regalia-unlock`. Measured: `root_disk_unlock_revocable`, `root_disk_tpm_unlocked`.
@@ -106,9 +107,9 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
     boot images apart, with measured values: `systemd-pcrlock` leaves out a PCR it cannot predict, and a
     PCR nothing was measured into is all zeros for every image. PCR 11 qualifies on a UKI boot
     (systemd-stub measures the image into it); PCR 4 qualifies when the kernel is started as an EFI
-    image, as a UKI is, and not when GRUB loads the kernel itself. It
-    does not measure that the NV index holds that policy, nor that a retired image is refused on the
-    host; that is the #65 checklist, section D.
+    image, as a UKI is, and not when GRUB loads the kernel itself. The probe reads the policy file.
+    Verifying the policy in the NV index and testing refusal of a retired image require separate
+    checks on production hardware.
 - **The recovery key**: a second keyslot, independent of the TPM and of every peer, that opens this
   host's disk by itself after a total outage (#77; PIN-CUSTODY.md, "The disk recovery key"). It is a
   ceremony secret, one per host, written on the KMS host recovery card and carried in every escrow;
@@ -141,20 +142,28 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   it trusts). A kernel or KMS update does not change PCR 7, so nothing is stranded; turning Secure Boot
   off, or enrolling other keys, does change it. Retiring an image is the peers' decision, not the TPM's.
   - **The PIN is sealed to the host key as well** (`/var/lib/systemd/credential.secret`, on the
-    encrypted root disk): key type `host+tpm2`. A TPM policy alone cannot retire an image, so the PIN
-    must also need the unlocked root disk (PIN-CUSTODY.md, "Why the host key is in the seal"). Losing
-    the root disk therefore means resealing the PIN from the PIN card.
+    encrypted root disk): key type `host+tpm2-with-public-key` with the signed PCR 11 policy.
+    The signed PCR policy alone cannot retire an image. Opening the PIN also requires the unlocked
+    root disk (PIN-CUSTODY.md, "Why the host key is in the seal"). If the disk is lost, reseal from
+    the PIN card. You can also use a retained TPM import blob if the original import key is still
+    present in the same TPM at the configured handle.
   - **Not PCR 10 (IMA).** systemd decrypts `LoadCredentialEncrypted` before it executes regalia-kms, so
     a policy expecting that binary's measurement could never unseal at an unattended start; PCR 10
     also depends on the order everything else ran in.
   - **Not PCR 11 directly.** It measures the kernel image, which changes at every update, so
     `seal-hsm-pin.sh` refuses `--pcrs` with 10 or 11. PCR 11 is bound only through a *signed* PCR
     policy: `seal-hsm-pin.sh --pcrs 7 --tpm2-public-key FILE --tpm2-public-key-pcrs 11`
-    (PIN-CUSTODY.md, "Binding the kernel as well"). That is proven on a software TPM only; the
-    PCR-signing key's custody, signed UKIs and the root disk are not provisioned yet (#57), so
-    production binds PCR 7 alone until they are. The evidence records the two separately:
+    (PIN-CUSTODY.md, "Binding the kernel as well"). The sealing path (#84) and PCR 11 signatures
+    embedded by `uki.py sign` are proven with a software TPM. Production commissioning requires
+    the signed policy. Verify on production hardware that the PIN opens across an approved update
+    without resealing and a peer unlocks the disk unattended. Then boot the retired signed UKI and
+    confirm the peers refuse unattended unlock, the disk stays locked, and the PIN remains
+    inaccessible. Boot the current UKI again to confirm service resumes
+    ([#65, sections B and C](https://github.com/Digital-Frontier-LDA/regalia-kms/issues/65#issuecomment-5952688896)).
+    The evidence records the two bindings separately (#92):
     `credential_tpm2_pcrs` (bound directly) and `credential_tpm2_signed_pcrs` with
-    `credential_tpm2_pcr_key_pkfp` (the signed policy and its key; both `""` without one).
+    `credential_tpm2_pcr_key_pkfp` (the signed policy and its key). The schema can represent a
+    credential without a signed policy, but `pin_credentials_sealed_as_recorded` requires one.
     It also records `node_id` and `unlock_peers` (#67): which node of the membership manifest this
     host is and which peers hold an unlock path for its root disk (`[]` when none). The probe judges a
     peer-enrolled root disk against that signed record; `--node-id`/`--unlock-peer` given beside the
@@ -547,8 +556,10 @@ An update is three documents:
 4. **If the new image fails**, the node boots CURRENT again and is unlocked as before: both sets are
    accepted until the retirement. That is the fallback, at every step up to step 5.
 5. **Retire.** When `rollout.retire_ready(...)` passes (given the state of every node that may
-   authorize: under manifest N+1, every peer that has seen a node last saw it on NEXT, for every node), and `transition` says `retire` (not `abandon`, which is
-   the document that gives NEXT up instead), the root signs manifest N+2 for the NEXT-only document.
+   authorize: under manifest N+1, every peer that has seen a node last saw it on NEXT, for every node;
+   under the single-node profile, the owner's state is the only witness — its `attest-booted` record is
+   the retire evidence, and a node's own state never is), and `transition` says `retire` (not `abandon`,
+   which is the document that gives NEXT up instead), the root signs manifest N+2 for the NEXT-only document.
    From then on a node booted
    into the old image gets no unlock and no lease. A lease issued just before the retirement runs out
    within one lease lifetime (30 s).
@@ -556,15 +567,21 @@ An update is three documents:
 Both manifests can be signed in one root-key session and the second released later; if a revocation
 is published in between, the second no longer chains and is signed again.
 
-**The image itself** (#57) is built and signed by `deploy/baremetal/uki.py`: `build` gives the same bytes
-on any machine and a record of what the image will measure in each phase; `sign` rebuilds it on the
-signing machine, signs PCR 11 with one key per phase and the file for Secure Boot with a third, keys in
-a PKCS#11 token; `verify` is the check before an image is installed; `set` prints the image's
-measurement set for one host. `e2e/uki-build.sh` runs it with Debian 13's ukify, systemd-measure and
-sbsign and test keys, and replays the image on a software TPM: PCR 11 reaches the record's two values,
-and a secret sealed to each phase's key opens with the image's own signature in that phase only.
-**Not done:** no image has booted; the real initrd, the pinned inputs, the keys and their ceremony do
-not exist yet.
+**The image itself** (#57) is built and signed by `deploy/baremetal/uki.py`. The `build` command
+reproducibly builds the image and records its predicted measurements in each phase. The `sign`
+command rebuilds the image, signs PCR 11 with one key per phase, and signs the image for Secure Boot
+with a third key. The `verify` command checks the image before installation and `set` prints its
+measurement set for commissioning.
+
+Under [ADR-0002 D28](https://github.com/Digital-Frontier-LDA/regalia-kms/issues/156#issuecomment-5980986999),
+the production signing keys use a dedicated offline Shamir set with a break-glass backup. During a
+signing session the keys are reconstructed in RAM. The signing command accepts all three on file
+descriptors (`--initrd-key-fd`, `--system-key-fd`, `--secure-boot-key-fd`) with `--offline-session`.
+
+`e2e/uki-build.sh` uses test keys to replay the image on a software TPM and verify each phase's
+PCR 11 signature. `e2e/unlock-boot-qemu.sh` boots a test-key UKI with a reproducibly built initrd
+and a software TPM. Establishing production signing-key custody, signing the release UKIs, and
+commissioning on production hardware remain open.
 
 **Replacing a node during all this** (#76) changes the document too, since the new node needs an entry:
 `measurements.check_replacement(...)` requires the manifest to replace the node and the document to
@@ -818,7 +835,10 @@ the client are on the console with no kernel argument. It is not secret. When a 
   tunnels. `regalia-site-check.service`, a oneshot at boot that `regalia-wg-apply` `Requires=` and starts
   `After=`, compares every key the two hold (`node.site_compared()`: `host_ipv4` and `boot_mesh` today) and
   refuses on any difference, and when the document is missing or unreadable (bound with no `-`, so a missing
-  one fails the unit at setup). Either way the tunnels stay down.
+  one fails the unit at setup). Either way the tunnels stay down. Its result is kept for the boot, through the
+  ESP's idle unmount: the unit `Wants=` `efi.mount`, never `Requires=` it, so the automount's stop does not
+  clear it and wg-apply's later runs never re-run it against a document a site-advance wrote since
+  (regalia-kms-bcw); a failed or missing mount still fails it at setup, by the document's path.
   - Seen as `RegaliaSiteMismatch` (`regalia_site_check_ok == 0`: it ran and refused) or
     `RegaliaSiteCheckMetricsMissing` (no `site-check.prom` since boot: it never ran). Both are `warning` for now.
   - **Recovering a refused node**, at its console or over SSH (the tunnels are down, the host is not):
@@ -827,7 +847,9 @@ the client are on the console with no kernel argument. It is not secret. When a 
     sheet's), then `systemctl restart regalia-site-check regalia-wg-apply`. Never edit the ESP's document to
     match instead: it is measured, and the peers accept only a PCR 12 the root has approved.
   - Proven by unit tests (`tests/test_baremetal_site_check.py`) and under a real systemd
-    (`e2e/node-units-systemd.py` section 3b: accept, refuse, a missing document at setup, and the recovery).
+    (`e2e/node-units-systemd.py` section 3b: accept, refuse, a missing document at setup, and the recovery;
+    section 3c: the result kept through an idle unmount of an automounted `/efi`, a `Requires=efi.mount` mutant
+    failing that check, and a failed or missing mount failing at setup).
     No physical host has run it.
 
   **Nothing in the initrd acts on a credential by name.** The image's command line (signed, in PCR 11)

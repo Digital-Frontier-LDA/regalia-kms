@@ -133,6 +133,7 @@ The ones that decide the design:
   - It keeps one meaning: the node's own view of its manifest is fresh, which `heartbeat.authorize` and the watch read.
   - It loses its main one: bounding how long a **peer** keeps helping a revoked node. There is no peer.
   - The owner co-signed path (`owner.py beat`) is not needed and is refused under `single-node` (decision Q2).
+  - Its counter starts at enrolment: at 0 at genesis (`--bootstrap`), and at 0 for the replacement the root enrols in the epoch right after the owner's REVOKED_STOLEN of the only node (`enrol commit --replace <revoked node>`, regalia-kms-dx7.19). That node is its epoch's only signer, so no source holds a heartbeat under it; its own first one is sequence 1. Any other single-node enrolment after epoch 1 is refused before anything is written.
 - **Revocation:** the owner alone (`revocation_signers = [{1, [owner]}]`), through the existing `revoke.py export` / `import` and `deliver`.
   - Revoking or quarantining the only node is a **shutdown of the KMS**. The tool says so, and asks for a typed phrase.
   - A stolen node is defended by 4.5, not by a revocation reaching peers: there are none.
@@ -172,6 +173,7 @@ The ones that decide the design:
     - It never comes from the node's own state, which "says nothing about itself".
 - **Site advance.** It changes PCR 12, and the owner's unlock tool judges it the same way.
 - **Docs.** `KERNEL-UPDATE.md` gets a single-node runbook: a maintenance window, the owner present, the expected downtime.
+- **Built (dx7.8).** `rollout.may_reboot` takes `--planned-outage` (recorded on the trail) and, under the single-node profile, asks no peer state and no lease: the verdict is `{"authorizers": [], "seconds": None, "planned_outage": True}`. The flag under any other profile is a refusal ("a single-node decision"). `retire_ready` and `stranded` read the owner's state as the only witness under the single-node profile (the CLI refuses any node state: "the owner's state is the only witness"). A record's phase is what counts: an initrd record (an unlock) is never a boot, even under an unphased set. `update.apply` and `update.promote` take `--planned-outage`; under the single-node profile they ask no body for a lease (apply) and take a lease of the node's own for the boot it promotes (promote, the self-issued one). Every trail event carries `planned_outage` and `topology`. `ownerunlock.attest_booted` verifies the node's system-phase quote under the tip's measurements (the same `lease.reattest` an unlock uses, only from the system phase) and writes the record `{"label", "epoch", "phase": "system"}` into the owner's attest state: that record is the retire evidence. A quote given in the initrd is refused, naming the phase; a quote for a manifest the tip no longer holds is refused by the transcript; a quote for an image or a site the tip no longer lists is refused by the PCR that moved. `owner.py attest-booted` is the CLI step (off the nodes, reads the chain, measurements, state, and the evidence file). `KERNEL-UPDATE.md` has the single-node runbook.
 
 ### 4.7 Re-anchor and recovery (decision Q5)
 
@@ -203,6 +205,10 @@ The ones that decide the design:
     - The floor is the higher of the collector's highest recorded state epoch for the cluster and the owner tool's ledger of the restore epochs it has issued. The owner signs the restore statement that names the new epoch.
     - The owner's tool issues each restore epoch once, so restoring one snapshot twice gives two different epochs. Only one of the two nodes can be the cluster's live node (4.1).
   - The collector's spend audit (`spendaudit.py`) then detects a re-spent approval. It does not prevent one.
+  - **Boot guard** (regalia-kms-dx7.26): a host with no live etcd history (a replacement disk, or a lost-disk restore under way) holds both `regalia-etcd` and `regalia-kms` skipped at every boot while `/etc/regalia/restore-pending` exists. Otherwise etcd (`initial-cluster-state: new`) would form an empty cluster and the daemon would serve it at state epoch 0.
+    - `enrol commit` writes the marker under `single-node` unless `--bootstrap` (genesis) is given. `restore.py run` writes it with no live store, and `restore.py mark-pending` writes it by hand.
+    - The restore's `/run` drop-in lifts it for etcd on staging. Only the restore's exchange removes it (`deploy/baremetal/ETCD.md`).
+    - Recovery (dx7.7) never removes it. Monitoring (dx7.9) should alert while it exists.
 
 ### 4.9 Network
 

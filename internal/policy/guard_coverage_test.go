@@ -82,6 +82,7 @@ func TestMaxFutureSecondsBounds(t *testing.T) {
 	})
 }
 
+// spec: cosmos-authinfo-parser/length-exceeding-input-is-refused
 func TestAnOverflowingLengthFieldIsRefusedNotPanicked(t *testing.T) {
 	// The only fixture shape where end < offset is the SOLE objecting operand: a varint
 	// length of 2^63. int(length) is then negative, end wraps below offset, the upper
@@ -111,6 +112,7 @@ func TestANegativeAmountGetsTheRightDiagnosis(t *testing.T) {
 	}
 }
 
+// spec: cosmos-authinfo-parser/unknown-field-at-any-level-is-refused
 func TestAnUnknownSignDocFieldIsRefused(t *testing.T) {
 	// C97 from the broad pass: an unexpected top-level field was silently accepted —
 	// `return nil` for the refusal. Consequence: two SignDocs that hash differently parse
