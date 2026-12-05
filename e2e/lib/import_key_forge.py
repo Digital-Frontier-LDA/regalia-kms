@@ -6,14 +6,16 @@
         template signs a TPMS_ATTEST whose qualifiedSigner names that AK under the REAL EK (taken from REAL). Every
         check passes but the AK's binding to the EK, which needs the TPM. Prints the software key's fingerprint (what
         a compromised host would show at the console).
-    python3 -I import_key_forge.py ROOT swap REAL.cert.json CERTIFY SIG OUT.cert.json [IMPORT.pub]
-        REAL with its certify and signature replaced by CERTIFY and SIG (a real certification of another object), and
-        with IMPORT.pub as its import key's public area when given.
+    python3 -I import_key_forge.py ROOT certify REAL.cert.json HANDLE OUT.cert.json [IMPORT.pub]
+        REAL with a TPM certification for HANDLE and the same challenge, and with IMPORT.pub when given.
+    python3 -I import_key_forge.py ROOT replay CURRENT.cert.json OLD.cert.json OUT.cert.json
+        CURRENT with the old attestation and signature, and its own current activation answer.
 """
 import hashlib
 import json
 import os
 import struct
+import subprocess
 import sys
 
 sys.path.append(sys.argv[1])
@@ -53,6 +55,7 @@ def write(path, data):
 
 def main():
     mode, real = sys.argv[2], json.load(open(sys.argv[3]))
+    nonce = importkey.qualifying_data(hashlib.sha256(bytes.fromhex(real["answer"])).hexdigest())
     if mode == "software":
         out, out_pub = sys.argv[4], sys.argv[5]
         key = ec.generate_private_key(ec.SECP256R1())
@@ -66,22 +69,31 @@ def main():
         # a child's qualifiedName (under some storage key): the parent check passes
         qualified = struct.pack(">H", attest.ALG_SHA256) + hashlib.sha256(os.urandom(34) + name).digest()
         certify = (struct.pack(">IH", attest.TPM_GENERATED, signkey.ST_ATTEST_CERTIFY)
-                   + tpm2b(attest.qualified_name(ek_name, fake_name)) + tpm2b(signkey.TOOLS_QUALIFYING)
+                   + tpm2b(attest.qualified_name(ek_name, fake_name)) + tpm2b(nonce)
                    + struct.pack(">QIIBQ", 1000, 1, 0, 1, 0) + tpm2b(name) + tpm2b(qualified))
         signature = fake.sign(certify, ec.ECDSA(hashes.SHA256()))
         doc = dict(real, import_public=public.hex(), ak_public=fake_public.hex(), certify=certify.hex(),
-                   signature=signature.hex(), answer=os.urandom(32).hex())
+                   signature=signature.hex())
         write(out_pub, public)
         write(out, json.dumps(doc, sort_keys=True).encode())
         print(importkey.fingerprint(public))
-    elif mode == "swap":
-        certify, signature, out = open(sys.argv[4], "rb").read(), open(sys.argv[5], "rb").read(), sys.argv[6]
+    elif mode == "certify":
+        handle, out = sys.argv[4:6]
+        certify, signature = importkey._tpm_certify(handle, nonce, subprocess.run)
         doc = dict(real, certify=certify.hex(), signature=signature.hex())
-        if len(sys.argv) > 7:
-            doc["import_public"] = open(sys.argv[7], "rb").read().hex()
+        if len(sys.argv) > 6:
+            doc["import_public"] = open(sys.argv[6], "rb").read().hex()
         write(out, json.dumps(doc, sort_keys=True).encode())
+    elif mode == "replay":
+        with open(sys.argv[4]) as previous:
+            old = json.load(previous)
+        doc = dict(real, certify=old["certify"], signature=old["signature"])
+        write(sys.argv[5], json.dumps(doc, sort_keys=True).encode())
     else:
         sys.exit("import_key_forge: unknown mode %s" % mode)
 
 
-main()
+try:
+    main()
+except attest.Refused as refusal:
+    sys.exit(str(refusal))

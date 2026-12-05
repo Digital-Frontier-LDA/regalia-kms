@@ -145,7 +145,7 @@ flush_in(){ local c; for c in "$1"/*.ctx; do [ -f "$c" ] && tpm2_flushcontext "$
 # ---- commissioning: the TPM-resident import key ---------------------------------------------------
 if [ "$INIT_IMPORT" = 1 ]; then
   [ "$(id -u)" = 0 ] || fail "run as root (sudo)"
-  for t in tpm2_createprimary tpm2_create tpm2_load tpm2_evictcontrol tpm2_readpublic tpm2_flushcontext tpm2_certify \
+  for t in tpm2_createprimary tpm2_create tpm2_load tpm2_evictcontrol tpm2_readpublic tpm2_flushcontext tpm2_send \
            tpm2_activatecredential tpm2_startauthsession tpm2_policysecret openssl python3; do
     command -v "$t" >/dev/null || fail "$t is required (tpm2-tools, openssl, python3)"; done
   refuse_raw_tpm

@@ -153,8 +153,7 @@ def validate(doc, measured_names, now=None):
 def import_key_certification(record, fingerprint, label="host."):
     """#702: the import key's certification as the evidence records it: the document seal-hsm-pin.sh --init-import-key
     wrote and the challenge the verifier kept, in their shapes, for exactly the key whose fingerprint was copied by hand.
-    Their cryptography (the signature, the AK's binding to the EK, the certified Name) is importkey.verify's, against
-    the EK Name recorded at intake, which this document does not hold: the evidence records, the verifier decides."""
+    host_probe calls verify_import_key to verify the proof against the independent commissioning records."""
     from deploy.baremetal import attest, importkey
     require(isinstance(record, dict) and set(record) == {"certification", "challenge"},
             "%spin_import_key_certification must hold the certification and the challenge (#702)" % label)
@@ -166,6 +165,18 @@ def import_key_certification(record, fingerprint, label="host."):
         raise InvalidEvidence("%spin_import_key_certification: %s" % (label, refusal)) from None
     require(certified == fingerprint, "%spin_import_key_certification certifies the key %s, not the recorded %s"
             % (label, certified, fingerprint))
+
+
+def verify_import_key(host, challenge_path, intake_ek_name, run=subprocess.run):
+    """Verify the exact signed evidence proof using the verifier's own keep and the intake EK Name."""
+    from deploy.baremetal import attest, importkey
+    pair = host["pin_import_key_certification"]
+    try:
+        keep = importkey.check_challenge(load(attest.read(challenge_path, MAX_BYTES)))
+        require(pair["challenge"] == keep, "the archived import key challenge differs from the verifier's keep")
+        importkey.verify(pair["certification"], keep, intake_ek_name, host["pin_import_key_sha256"], run=run)
+    except attest.Refused as refusal:
+        raise InvalidEvidence("host.pin_import_key_certification: %s" % refusal) from None
 
 
 def unlock_record(node_id, peers, label="host."):

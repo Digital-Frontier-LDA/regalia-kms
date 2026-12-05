@@ -25,7 +25,7 @@ pass=0; fail=0
 P(){ printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 F(){ printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 hdr(){ printf '\n\033[1m### %s\033[0m\n' "$1"; }
-for t in swtpm tpm2_createek tpm2_create tpm2_load tpm2_makecredential tpm2_certify tpm2_loadexternal tpm2_createprimary openssl python3; do
+for t in swtpm tpm2_createek tpm2_create tpm2_load tpm2_makecredential tpm2_send tpm2_getcap tpm2_loadexternal tpm2_createprimary openssl python3; do
   command -v "$t" >/dev/null || { echo "import-key-certify-swtpm: $t is required (swtpm, tpm2-tools, openssl, python3)"; exit 2; }
 done
 sudo -n true 2>/dev/null || { echo "import-key-certify-swtpm: needs sudo (seal-hsm-pin.sh runs as root)"; exit 2; }
@@ -85,9 +85,9 @@ hdr "c  a valid certification of a different Name"
   && tpm2_flushcontext -t && tpm2_create -Q -C "$d/p.ctx" -G ecc256:aes128cfb -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|restricted|decrypt|noda' \
        -u "$d/k.pub" -r "$d/k.priv" && tpm2_flushcontext -t \
   && tpm2_load -Q -C "$d/p.ctx" -u "$d/k.pub" -r "$d/k.priv" -c "$d/k.ctx" && tpm2_flushcontext -t \
-  && tpm2_certify -Q -c "$d/k.ctx" -C 0x81010002 -g sha256 -o "$d/certify" -s "$d/sig" -f plain; rc=$?; tpm2_flushcontext -t; exit $rc ) \
+  && tpm2_evictcontrol -Q -C o -c "$d/k.ctx" 0x81000102 && tpm2_flushcontext -t \
+  && forge certify "$W/A.cert.json" 0x81000102 "$W/c.cert.json" ) \
   || F "(c) cannot certify another key in TPM A"
-forge swap "$W/A.cert.json" "$W/c/certify" "$W/c/sig" "$W/c.cert.json" || F "cannot build (c)"
 out="$(ver --certification "$W/c.cert.json" --keep "$W/idA/keep.json" --ek-name "$EKA" --fingerprint "$FPA")"
 refused name "$out" && P "refused by name: this AK's valid certification of another key is not the import key's" || F "(c) different Name: $out"
 
@@ -100,16 +100,31 @@ for h in n o; do
   d="$W/e$h"; mkdir -p "$d"
   if ! TPM2TOOLS_TCTI="$TA" tpm2_loadexternal -Q -C "$h" -u "$W/a.import.pub" -c "$d/ext.ctx" 2>"$d/err"; then
     P "hierarchy $h: the TPM refuses to load the software key's public area with the import template ($(tr '\n' ' ' < "$d/err" | cut -c1-120))"
-  elif ! TPM2TOOLS_TCTI="$TA" tpm2_certify -Q -c "$d/ext.ctx" -C 0x81010002 -g sha256 -o "$d/certify" -s "$d/sig" -f plain 2>"$d/err"; then
+  elif ! handle="$(TPM2TOOLS_TCTI="$TA" tpm2_getcap handles-transient | awk '$1 == "-" && $2 ~ /^0x80/ {print $2}')" || [[ ! "$handle" =~ ^0x80[[:xdigit:]]{6}$ ]]; then
+    F "hierarchy $h: could not identify the loaded object"
+  elif ! TPM2TOOLS_TCTI="$TA" forge certify "$W/A.cert.json" "$handle" "$d/e.cert.json" "$W/a.import.pub" 2>"$d/err"; then
     P "hierarchy $h: loaded, but the TPM refuses to certify it ($(tr '\n' ' ' < "$d/err" | cut -c1-120))"
   else
-    forge swap "$W/A.cert.json" "$d/certify" "$d/sig" "$d/e.cert.json" "$W/a.import.pub" || F "cannot build (e)"
     out="$(ver --certification "$d/e.cert.json" --keep "$W/idA/keep.json" --ek-name "$EKA" --fingerprint "$FPS")"
     refused parent "$out" && P "hierarchy $h: the TPM CERTIFIED the loaded software key; the verifier refuses it by parent" \
       || F "hierarchy $h: a software key loaded with TPM2_LoadExternal and certified by the AK: $out"
   fi
   TPM2TOOLS_TCTI="$TA" tpm2_flushcontext -t >/dev/null 2>&1
 done
+
+hdr "f  an old Certify for this key with a fresh activation answer"
+fresh="$W/fresh"; mkdir -p "$fresh"
+(cd "$HERE" && python3 -Es -m deploy.baremetal.importkey challenge --ek-public "$W/idA/ek.pub" --ak-public "$W/idA/ak.pub" \
+  --credential "$fresh/cred.bin" --keep "$fresh/keep.json" &&
+  umask 077 &&
+  TPM2TOOLS_TCTI="$TA" python3 -Es -m deploy.baremetal.importkey host-activate --credential "$fresh/cred.bin" > "$fresh/answer" &&
+  TPM2TOOLS_TCTI="$TA" python3 -Es -m deploy.baremetal.importkey host-certify --answer-file "$fresh/answer" --out "$fresh/cert.json") \
+  || F "(f) could not activate and certify for the fresh challenge"
+out="$(ver --certification "$fresh/cert.json" --keep "$fresh/keep.json" --ek-name "$EKA" --fingerprint "$FPA")"
+grep -q '^VERIFIED ' <<< "$out" && P "(f) the current certification and activation answer verify" || F "(f) fresh proof: $out"
+forge replay "$fresh/cert.json" "$W/A.cert.json" "$fresh/replay.cert.json" || F "(f) could not assemble the replay"
+out="$(ver --certification "$fresh/replay.cert.json" --keep "$fresh/keep.json" --ek-name "$EKA" --fingerprint "$FPA")"
+refused nonce "$out" && P "(f) the old certification is refused despite the fresh activation answer" || F "(f) replay: $out"
 
 echo; echo "import-key-certify-swtpm: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

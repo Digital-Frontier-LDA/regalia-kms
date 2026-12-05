@@ -32,11 +32,13 @@ WHAT verify CHECKS, each refusal naming its check:
                and only the TPM holding both can open it (keep holds the secret's SHA-256, never the secret)
   signature    the certification verifies under that AK's public key
   signer       its qualifiedSigner is that AK under that EK
+  nonce        the signed qualifyingData is derived from the verifier's current challenge
   name         the certified Name is the import key's Name (the hash of the public area checked above)
   parent       the certified object is a child of a storage key, not an object at a hierarchy: what
                TPM2_LoadExternal would make of a software key's public area
-tpm2_certify (tpm2-tools 5) takes no qualifying data and always passes 00ff55aa: none is needed, the
-certification states a fact of this TPM that a replay cannot change (signkey.verify_certification's reasoning).
+The AK signs SHA-256 of a protocol label followed by the activation secret's SHA-256. The verifier
+uses the digest it kept when making the current challenge. An old signature cannot be paired with
+a fresh activation answer. The verifier must issue a fresh challenge for each commissioning attempt.
 
 NOT COVERED: the EK's chain to the TPM manufacturer (the swtpm EK has none; the DL360's is checked at intake,
 #65 PoC 5.2): `--ek-name` is the intake record, and this module trusts it. Measured on swtpm only.
@@ -56,12 +58,15 @@ from deploy.baremetal import attest
 
 Refused, require = attest.Refused, attest.require
 
-SCHEMA = "regalia-kms/import-key-certification/v1"
+SCHEMA = "regalia-kms/import-key-certification/v2"
 CHALLENGE_SCHEMA = "regalia-kms/import-key-challenge/v1"
 DOCUMENT_KEYS = ("schema", "import_public", "ek_public", "ak_public", "certify", "signature", "answer")
 CHALLENGE_KEYS = ("schema", "ek_name", "ak_name", "secret_sha256")
 HANDLE = "0x81000101"               # seal-hsm-pin.sh's default import handle
 MAX_PUBLIC, MAX_CERTIFY, MAX_SIGNATURE = 1024, 1024, 256
+QUALIFYING_LABEL = b"regalia-kms/import-key-certify/v2\x00"
+TPM_ST_SESSIONS, TPM_CC_CERTIFY, TPM_RS_PW = 0x8002, 0x00000148, 0x40000009
+TPM_RETRY_CODES = (0x908, 0x90A, 0x922)   # YIELDED, TESTING, RETRY
 
 # seal-hsm-pin.sh --init-import-key's template (#671), field by field
 ATTRIBUTES = 0x00030472             # fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|noDA|restricted|decrypt
@@ -141,8 +146,13 @@ def qualified_parent_is_hierarchy(qualified_name, name):
                for h in HIERARCHIES)
 
 
-def _certified(parts, ek_name, ak_name, spki, name, run):
-    """The checks on the certification itself (signature, signer, name, parent), shared by verify and host_certify."""
+def qualifying_data(secret_sha256):
+    """Derive the signed nonce from the digest in the independently held challenge."""
+    return hashlib.sha256(QUALIFYING_LABEL + bytes.fromhex(secret_sha256)).digest()
+
+
+def _certified(parts, ek_name, ak_name, spki, name, nonce, run):
+    """Check the signature, signer, current challenge, Name and parent."""
     from deploy.baremetal import signkey                          # its TPMS_ATTEST parser; imports cryptography
     try:
         attest.verify_signature(spki, parts["certify"], parts["signature"], run)
@@ -153,7 +163,7 @@ def _certified(parts, ek_name, ak_name, spki, name, run):
     except signkey.Refused as refusal:                            # membership's Refused, not attest's: name it here
         raise Refused("certify: %s" % refusal) from None
     require(c["qualified_signer"] == attest.qualified_name(ek_name, ak_name), "signer: the certification's signer is not this AK under this EK")
-    require(c["extra_data"] == signkey.TOOLS_QUALIFYING, "signer: the certification carries qualifying data tpm2_certify does not")
+    require(hmac.compare_digest(c["extra_data"], nonce), "nonce: the certification is not for the current challenge")
     require(c["name"] == name, "name: the certification is for another object than this import key (certified Name %s, the key's %s)"
             % (c["name"].hex(), name.hex()))
     require(not qualified_parent_is_hierarchy(c["qualified_name"], name),
@@ -183,7 +193,7 @@ def verify(document, keep, ek_name, expected_fingerprint, run=subprocess.run):
             and hmac.compare_digest(hashlib.sha256(parts["answer"]).hexdigest(), keep["secret_sha256"]),
             "binding: the AK is not proven to be in the TPM with this EK: the answer does not open the challenge made for "
             "this EK and this AK (credential activation)")
-    _certified(parts, ek_doc, ak_name, ak_spki, name, run)
+    _certified(parts, ek_doc, ak_name, ak_spki, name, qualifying_data(keep["secret_sha256"]), run)
     return {"fingerprint": expected_fingerprint, "name": name.hex(), "ek_name": ek_doc.hex(), "ak_name": ak_name.hex()}
 
 
@@ -245,30 +255,60 @@ def host_activate(credential_path, run=subprocess.run):
     return secret.hex()
 
 
+def _tpm_certify(handle, nonce, run):
+    """Send TPM2_Certify through the configured TCTI, including on tpm2-tools 5.7."""
+    # tpm2_certify 5.7 hard-codes qualifyingData. Both objects use empty authValues,
+    # so the command carries one password session for each handle (object, signer).
+    auth = struct.pack(">IHBH", TPM_RS_PW, 0, 0, 0) * 2
+    body = (struct.pack(">III", int(handle, 16), int(attest.AK_HANDLE, 16), len(auth)) + auth
+            + struct.pack(">H", len(nonce)) + nonce + struct.pack(">HH", attest.ALG_ECDSA, attest.ALG_SHA256))
+    command = struct.pack(">HII", TPM_ST_SESSIONS, 10 + len(body), TPM_CC_CERTIFY) + body
+    for _ in range(5):
+        done = run(["tpm2_send", "-Q"], input=command, capture_output=True)
+        require(done.returncode == 0, "tpm2_send failed to transport TPM2_Certify")
+        response = attest.Reader(done.stdout, "the TPM2_Certify response")
+        tag, size, code = response.u("H"), response.u("I"), response.u("I")
+        require(size == len(done.stdout), "wrong TPM2_Certify response size")
+        if code not in TPM_RETRY_CODES:
+            break
+    require(code == 0, "TPM2_Certify failed (0x%08x)" % code)
+    require(tag == TPM_ST_SESSIONS, "the TPM2_Certify response is missing its sessions")
+    parameters = attest.Reader(response.take(response.u("I")), "the TPM2_Certify parameters")
+    certified = parameters.sized()
+    require(len(certified) <= MAX_CERTIFY, "the TPM2_Certify attestation is oversized")
+    require((parameters.u("H"), parameters.u("H")) == (attest.ALG_ECDSA, attest.ALG_SHA256),
+            "the TPM2_Certify signature is not ECDSA with SHA-256")
+    r, s = parameters.sized(), parameters.sized()
+    parameters.end()
+    for _ in range(2):
+        auth_nonce, attributes, hmac_value = response.sized(), response.u("B"), response.sized()
+        require(not auth_nonce and attributes in (0, 1) and not hmac_value, "invalid TPM2_Certify password session")
+    response.end()
+    require(0 < len(r) <= 32 and 0 < len(s) <= 32, "invalid TPM2_Certify signature scalars")
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+    return certified, encode_dss_signature(int.from_bytes(r, "big"), int.from_bytes(s, "big"))
+
+
 def host_certify(answer, handle=HANDLE, run=subprocess.run):
     """The certification document: this TPM's AK certifies the key at `handle`; with the EK's and AK's public areas and
     `answer` (host_activate's). Checked here as verify will check it, but for the intake record and the keep, which only
     the verifier has."""
     require(isinstance(answer, str) and attest.is_hex(answer, 64), "the activation answer must be 64 lowercase hex")
+    nonce = qualifying_data(hashlib.sha256(bytes.fromhex(answer)).hexdigest())
     with tempfile.TemporaryDirectory(prefix="importkey-") as d:
         blobs = {n: _readpublic(h, os.path.join(d, n), run) for n, h in
                  (("import", handle), ("ek", attest.EK_HANDLE), ("ak", attest.AK_HANDLE))}
         name, _ = identity(blobs["import"])
         ak_name, ak_spki = attest.ak_identity(blobs["ak"], require_noda=True)
-        info, sig = os.path.join(d, "certify"), os.path.join(d, "sig")
         try:
-            attest.tpm2("certify", "-c", handle, "-C", attest.AK_HANDLE, "-g", "sha256", "-o", info, "-s", sig, "-f", "plain", run=run)
+            certify, signature = _tpm_certify(handle, nonce, run)
         finally:
             _flush(run)
-        with open(info, "rb") as f:
-            certify = f.read(MAX_CERTIFY + 1)
-        with open(sig, "rb") as f:
-            signature = f.read(MAX_SIGNATURE + 1)
     document = {"schema": SCHEMA, "import_public": blobs["import"].hex(), "ek_public": blobs["ek"].hex(),
                 "ak_public": blobs["ak"].hex(), "certify": certify.hex(), "signature": signature.hex(), "answer": answer}
     parts = check_document(document)
     ek_name = attest.name_of(attest.public_area(parts["ek_public"], "the EK public area"))
-    _certified(parts, ek_name, ak_name, ak_spki, name, run)
+    _certified(parts, ek_name, ak_name, ak_spki, name, nonce, run)
     return document
 
 

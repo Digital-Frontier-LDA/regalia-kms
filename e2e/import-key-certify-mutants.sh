@@ -37,7 +37,7 @@ open(p, "w").write(s.replace(old, new))' "$t/deploy/baremetal/importkey.py" "$2"
 line_of(){ awk -v h="### $2 " 'index($0,h){on=1; next} /^.*### /{on=0} on && /(PASS|FAIL)/' "$W/$1.out"; }
 killed(){ local label="$1" c="$2" others x
   line_of "$label" "$c" | grep -q FAIL || { F "$label: case $c still passes: the mutant survives"; sed 's/^/      /' "$W/$label.out" | tail -30; return; }
-  others=""; for x in 0 a b c d; do [ "$x" = "$c" ] && continue; line_of "$label" "$x" | grep -q FAIL && others="$others $x"; done
+  others=""; for x in 0 a b c d e f; do [ "$x" = "$c" ] && continue; line_of "$label" "$x" | grep -q FAIL && others="$others $x"; done
   [ -z "$others" ] && P "$label: killed (case $c fails: $(line_of "$label" "$c" | grep FAIL | sed 's/.*FAIL //' | cut -c1-110)...)" \
     || F "$label: case $c fails, but so do cases$others: the mutant is not isolated"
 }
@@ -59,6 +59,9 @@ run missing '    if document is None:
     if False:
         raise Refused('
 killed missing d
+
+run nonce 'require(hmac.compare_digest(c["extra_data"], nonce),' 'require(True or hmac.compare_digest(c["extra_data"], nonce),'
+killed nonce f
 
 echo; echo "import-key-certify-mutants: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

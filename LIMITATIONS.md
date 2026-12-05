@@ -689,7 +689,8 @@ Each row marked not supported or degraded is an accepted risk of the one-node pr
 
 - `seal-hsm-pin.sh --init-import-key` opens the verifier's credential to the
   EK and AK, makes the import key and has the AK certify it; `deploy/baremetal/importkey.py verify` checks the
-  certification with no TPM; the evidence records it (`host.pin_import_key_certification`).
+  certification with no TPM. Commissioning verifies the proof in
+  `host.pin_import_key_certification` against the independently kept current challenge and the intake EK Name.
   `e2e/import-key-certify-swtpm.sh`, `e2e/import-key-certify-mutants.sh`. No physical TPM has run it.
 - Not enforced by the ceremony yet: regalia-ceremony step 0 still checks the hand-copied fingerprint only. Its
   refusal of a missing or failing certification is regalia-ceremony#182's next round.

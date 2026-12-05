@@ -110,23 +110,30 @@ is checked as `signkey.verify_certification` checks the #199 signing key's. Modu
    already in the TPM (`enrol init`, 0x81010001 and 0x81010002) and opens the credential **before**
    anything is made, so a credential for another TPM changes nothing. It then makes the key, has the
    AK certify it, and writes the certification document: the key's public area, the EK's and AK's,
-   the TPMS_ATTEST and its signature, and the answer to the challenge.
+   the TPMS_ATTEST and its signature, and the answer to the challenge. TPM2_Certify signs the
+   qualifying data derived as SHA-256 of a protocol label followed by the activation secret's
+   SHA-256. The verifier derives the same value independently from its retained digest.
 3. The verifier: `importkey verify --certification --keep --ek-name --fingerprint`, with no TPM.
    Each refusal names its check: `missing`, `template`, `attributes` (fixedTPM, fixedParent,
    sensitiveDataOrigin), `fingerprint` (the console copy), `ek` (the EK recorded at intake), `binding`
    (the answer opens the challenge made for this EK and this AK), `signature`, `signer` (the AK under
-   that EK), `name` (the certified Name is the key's) and `parent` (a child of a storage key, not an
+   that EK), `nonce` (the AK signed the current challenge's qualifying data), `name` (the certified
+   Name is the key's) and `parent` (a child of a storage key, not an
    object at a hierarchy, which is what TPM2_LoadExternal would make of a software key).
 4. Commissioning evidence schema `regalia-kms/baremetal-evidence/v2` requires the certification and
    the verifier's challenge in `host.pin_import_key_certification`. `evidence.py` checks both
-   records' shapes and the certification's import-key fingerprint. The verifier checks the
-   cryptographic proof against the intake EK. Commissioning rejects v1 evidence. Staging must rerun
-   commissioning and capture and sign fresh v2 evidence.
+   records' shapes and the certification's import-key fingerprint. The commissioning pass check
+   `host_probe.py --evidence` verifies that exact proof against the verifier's own keep
+   (`--import-key-challenge`) and the independently recorded `--intake-ek-name`. It requires the
+   archived challenge to match. Use a fresh verifier challenge for every commissioning attempt.
+   A historical Certify paired with the latest activation answer is refused. Commissioning rejects
+   v1 evidence. Staging must rerun commissioning and capture and sign fresh v2 evidence.
 
 `e2e/import-key-certify-swtpm.sh` runs this on two software TPMs: a certified key passes, and a
 software key with a matching fingerprint (`binding`), another TPM's certification (`ek`), a
-certification of another object (`name`) and no certification (`missing`) are each refused by
-name. `e2e/import-key-certify-mutants.sh` disables each of those four checks in turn in a copy of
+certification of another object (`name`), no certification (`missing`) and an old Certify presented
+with a fresh activation answer (`nonce`) are each refused by name.
+`e2e/import-key-certify-mutants.sh` disables each of those five checks in turn in a copy of
 the tree and shows its case then fails. Its probe (e) loads the software key's public area with
 TPM2_LoadExternal (null and owner hierarchies) and asks A's AK to certify it: swtpm 0.10.1 loads it
 and then refuses TPM2_Certify in both. The `parent` check is defence in depth for a TPM that would
@@ -229,7 +236,8 @@ before: the card test then refuses a wrong PIN.
 
 ## Migration
 
-A host commissioned with the RSA-3072 key must run `--init-import-key --replace-import-key` (a new
+A host commissioned with the RSA-3072 key must run
+`--init-import-key --replace-import-key --ak-credential CRED.bin` with a fresh verifier credential (a new
 fingerprint by hand, new evidence), and its PINs need new v2 blobs, or typing. Old blobs are
 refused with the message above.
 
@@ -249,11 +257,9 @@ not run on that module yet. The owner kept ECC P-256 on that evidence (ADR-0002 
 
 ## Not covered here
 
-- The verifier runs `importkey verify` before commissioning. Adding this check to ceremony step 0
-  is tracked in regalia-ceremony#182.
+- The commissioning pass check verifies the signed evidence proof. Adding verification to ceremony
+  step 0 is tracked in regalia-ceremony#182.
 - The verifier trusts the EK Name from intake (#65 PoC 5.2). Intake is responsible for checking the EK's
   manufacturer chain.
 - Physical TPM coverage for import-key certification and the zero-increment check is pending.
-- `host_probe.py` checks the fingerprint and template of the live TPM key. The verifier checks the
-  certification separately.
 - The SLB9665's TPM2_PT_MAX_AUTH_FAIL of 31 (not 32) from #671 is not addressed here.

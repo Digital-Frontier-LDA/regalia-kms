@@ -27,8 +27,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install PC/SC dev headers (the -tags piv / OpenPGP cgo build needs libpcsclite)
-        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev
+      - name: Install PC/SC headers and Python cryptography
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev python3-cryptography
 
       - name: gofmt (formatting is not optional)
         run: |
@@ -83,8 +83,8 @@ jobs:
       - name: the PIN import key certified by the EK-bound AK, against software TPMs (swtpm; #702)
         # --init-import-key opens the verifier's credential, makes the key and has the AK certify it; importkey.py
         # verify accepts that with no TPM, and refuses by name a software key with a matching fingerprint, another
-        # TPM's certification, a certification of another object and a missing one. The mutants then disable each of
-        # those four checks in a copy of the tree and require its case to fail. swtpm is installed above.
+        # TPM's certification, a certification of another object, a missing one and a replay with a fresh answer.
+        # The mutants disable each check in a copy of the tree and require its case to fail. swtpm is installed above.
         run: |
           bash e2e/import-key-certify-swtpm.sh
           bash e2e/import-key-certify-mutants.sh

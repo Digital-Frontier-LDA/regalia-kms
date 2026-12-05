@@ -46,22 +46,27 @@ def qn(parent_qn, name):
 class Stand_in:
     """One software 'TPM': its EK, its AK, its import key, and a certification of it."""
 
-    def __init__(self):
+    def __init__(self, import_public_blob=None):
         self.ak = ec.generate_private_key(ec.SECP256R1())
         self.ak_public = ak_public(self.ak)
         self.ak_name, _ = attest.ak_identity(self.ak_public)
         self.ek_public = tpm2b(b"\x00\x01\x00\x0b" + os.urandom(56))      # any area: the verifier hashes it to a Name
         self.ek_name = attest.name_of(attest.public_area(self.ek_public, "ek"))
         self.key = ec.generate_private_key(ec.SECP256R1())
-        self.import_public = import_public(*point(self.key))
+        self.import_public = import_public_blob or import_public(*point(self.key))
+        self.new_challenge()
+
+    def new_challenge(self):
         self.answer = os.urandom(32)
         self.keep = {"schema": importkey.CHALLENGE_SCHEMA, "ek_name": self.ek_name.hex(), "ak_name": self.ak_name.hex(),
                      "secret_sha256": hashlib.sha256(self.answer).hexdigest()}
 
-    def certify(self, name=None, qualified=None, signer=None, extra=signkey.TOOLS_QUALIFYING, magic=attest.TPM_GENERATED):
+    def certify(self, name=None, qualified=None, signer=None, extra=None, magic=attest.TPM_GENERATED):
         name = name or importkey.identity(self.import_public)[0]
         qualified = qualified or qn(os.urandom(34), name)             # a child of some storage key
         signer = signer or attest.qualified_name(self.ek_name, self.ak_name)
+        if extra is None:
+            extra = importkey.qualifying_data(self.keep["secret_sha256"])
         return (struct.pack(">IH", magic, signkey.ST_ATTEST_CERTIFY) + tpm2b(signer) + tpm2b(extra)
                 + struct.pack(">QIIBQ", 5, 1, 0, 1, 0) + tpm2b(name) + tpm2b(qualified))
 
@@ -157,7 +162,16 @@ class Verify(unittest.TestCase):
 
     def test_signer(self):
         self.refused("signer", self.t.document(certify=self.t.certify(signer=attest.qualified_name(b"\x00\x0b" + b"\x01" * 32, self.t.ak_name))))
-        self.refused("signer", self.t.document(certify=self.t.certify(extra=b"\x01\x02")))
+
+    def test_refuses_a_replayed_certification_with_a_fresh_activation_answer(self):
+        old = self.t.document()
+        self.verify(old)
+        self.t.new_challenge()
+        self.verify(self.t.document())
+        self.refused("nonce", dict(old, answer=self.t.answer.hex()))
+
+    def test_refuses_the_legacy_fixed_qualifying_data(self):
+        self.refused("nonce", self.t.document(certify=self.t.certify(extra=signkey.TOOLS_QUALIFYING)))
 
     def test_name(self):
         other = Stand_in()
