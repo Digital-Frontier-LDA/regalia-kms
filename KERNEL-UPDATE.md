@@ -86,11 +86,13 @@ Fetch the pinned packages with `python3 -BEs -m deploy.baremetal.bootpins fetch 
 where ROLE is `linux`, `stub`, or `microcode`. This checks the package digest before
 writing OUTPUT. Run `python3 -BEs -m deploy.baremetal.bootpins unpack ROLE PACKAGE PAYLOAD`
 to extract and check the pinned member. Supply both `--linux PAYLOAD --linux-package PACKAGE`
-and `--stub PAYLOAD --stub-package PACKAGE` to `uki build`. When including microcode,
-give `--microcode PAYLOAD --microcode-package PACKAGE`. The builder derives the files
+and `--stub PAYLOAD --stub-package PACKAGE` to `uki build`. For a release, pass `--release`
+and supply `--microcode PAYLOAD --microcode-package PACKAGE`. Test and development builds
+may omit the microcode arguments and print a warning when they do. The builder derives the files
 it uses from verified copies of those archives. The signer takes the extracted payloads.
 The initrd builder uses the pinned kernel package directly and records it as `kernel_input`.
-The UKI v2 record carries the versions and digests in `boot_pins`. Use the same reviewed
+The UKI v2 record carries the versions and digests in `boot_pins` and identifies a release
+build with `release: true`. Use the same reviewed
 checkout when building, signing and verifying so each step reads the same manifest.
 Keep early microcode in the separate UKI input.
 

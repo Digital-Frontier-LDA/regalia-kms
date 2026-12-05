@@ -150,9 +150,9 @@ cmp -s "$W/a/test-image.unsigned.efi" "$W/b/test-image.unsigned.efi" && cmp -s "
 REC="$W/a/test-image.record.json"
 if [ -n "${MICROCODE:-}" ]; then
   rc=0
-  out="$(uki build "${IN[@]}" --microcode "$MICROCODE" --microcode-package "${MICROCODE_PACKAGE:?set MICROCODE_PACKAGE}" --name test-ucode --out "$W/ucode" 2>&1)" || rc=$?
+  out="$(uki build "${IN[@]}" --release --microcode "$MICROCODE" --microcode-package "${MICROCODE_PACKAGE:?set MICROCODE_PACKAGE}" --name test-ucode --out "$W/ucode" 2>&1)" || rc=$?
   [ "$rc" = 0 ] && [ -s "$W/ucode/test-ucode.unsigned.efi" ] \
-    && P "the pinned microcode builds into an unsigned UKI" || F "pinned microcode build (exit $rc): $out"
+    && P "the pinned microcode builds into an unsigned release UKI" || F "pinned microcode build (exit $rc): $out"
 fi
 [ "$(sha256sum "$W/a/test-image.unsigned.efi" | cut -d' ' -f1)" = "$(field "$REC" unsigned_sha256)" ] && P "the record names the image by its SHA-256" || F "the record's hash is not the image's"
 i11="$(field "$REC" pcr11.initrd)"; s11="$(field "$REC" pcr11.system)"

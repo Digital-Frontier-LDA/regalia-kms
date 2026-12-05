@@ -12,11 +12,11 @@ from deploy.baremetal import bootpins, uki
 QEMU_KERNEL_SHA256 = "92d4e1faf0f88cf6a958c22539dd41a7f7c4294e4d71ab30c46bbca847e724b1"
 
 
-def build_fixture(inputs, uname, name, out_dir, *, inventory, unlock_client, packages):
+def build_fixture(inputs, uname, name, out_dir, *, inventory, unlock_client, packages, release=False):
     # This synthetic kernel is not a package payload. Emit a strict legacy
     # record, and check its derivation from the pinned input before building.
     pins = bootpins.load()
-    uki.require(name == "e2e-k2" and uname == pins["linux"]["uname"] and "microcode" not in inputs
+    uki.require(not release and name == "e2e-k2" and uname == pins["linux"]["uname"] and "microcode" not in inputs
                 and set(packages) == {"linux", "stub"}, "wrong QEMU changed-kernel fixture inputs")
     with tempfile.TemporaryDirectory() as work:
         kernel = Path(work) / "kernel"

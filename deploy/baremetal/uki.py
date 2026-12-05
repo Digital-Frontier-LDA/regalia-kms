@@ -1444,13 +1444,17 @@ def _uname(uname):
     return uname
 
 
-def build(inputs, uname, name, out_dir, run=subprocess.run, tools=TOOLS, inventory=None, unlock_client=None, *, packages=None):
+def build(inputs, uname, name, out_dir, run=subprocess.run, tools=TOOLS, inventory=None, unlock_client=None, *, packages=None,
+          release=False):
     """Builds NAME.unsigned.efi and NAME.record.json in `out_dir`; returns the record."""
-    return _build(inputs, uname, name, out_dir, run, tools, inventory, unlock_client, packages or {})
+    return _build(inputs, uname, name, out_dir, run, tools, inventory, unlock_client, packages or {}, release=release)
 
 
-def _build(inputs, uname, name, out_dir, run, tools, inventory, unlock_client, packages):
+def _build(inputs, uname, name, out_dir, run, tools, inventory, unlock_client, packages, *, release=False):
     _name(name), _uname(uname)
+    if not inputs.get("microcode"):
+        require(not release, "--release requires the pinned --microcode payload and --microcode-package")
+        print("WARNING: building a development UKI without microcode", file=sys.stderr)
     with contextlib.ExitStack() as cleanup:
         staging = cleanup.enter_context(tempfile.TemporaryDirectory())
         inputs = _stage(inputs, staging)
@@ -1498,6 +1502,7 @@ def _build(inputs, uname, name, out_dir, run, tools, inventory, unlock_client, p
                       "systemd_measure": _tool_version(run, [tools["measure"], "--version"])}}
         if pinned is not None:
             record["boot_pins"] = pinned
+            record["release"] = release
         _place(image, os.path.join(out_dir, name + ".unsigned.efi"))
     _write(os.path.join(out_dir, name + ".record.json"), record)
     return record
@@ -1531,7 +1536,8 @@ def load_record(raw, signed=None):
     require(signed is None or has == signed, "the record %s" % ("is already signed" if has else "is of an unsigned image"))
     schema = record.get("schema")
     require(schema in (SCHEMA, PINNED_SCHEMA), "record schema must be %s or %s" % (SCHEMA, PINNED_SCHEMA))
-    membership.exact(record, RECORD_KEYS + (("boot_pins",) if schema == PINNED_SCHEMA else ()) + (("signed",) if has else ()), "record")
+    membership.exact(record, RECORD_KEYS + (("boot_pins", "release") if schema == PINNED_SCHEMA else ())
+                     + (("signed",) if has else ()), "record")
     _name(record["name"]), _uname(record["uname"])
     require(record["phase_paths"] == PHASE_PATHS, "the record's phase paths are not this tool's")
     require(isinstance(record["cmdline"], str), "record.cmdline is not text")
@@ -1557,6 +1563,8 @@ def load_record(raw, signed=None):
         pins = bootpins.load()
         roles = set(bootpins.ROLES) & set(record["inputs"])
         require({"linux", "stub"} <= roles, "pinned record requires kernel and stub inputs")
+        require(type(record["release"]) is bool, "record.release must be a boolean")
+        require(not record["release"] or "microcode" in roles, "a release record requires pinned microcode")
         membership.exact(record["boot_pins"], roles, "record.boot_pins")
         require(record["uname"] == pins["linux"]["uname"], "record.uname differs from the pinned kernel release")
         for role in roles:
@@ -1922,6 +1930,7 @@ def main(argv=None):
 
     c = sub.add_parser("build", help="build the unsigned image and its record")
     input_args(c)
+    c.add_argument("--release", action="store_true", help="require the pinned microcode input for a release UKI")
     for role in bootpins.ROLES:
         c.add_argument("--%s-package" % role, help="verified source archive for the selected --%s payload" % role)
     c.add_argument("--name", required=True)
@@ -1986,7 +1995,7 @@ def main(argv=None):
         if args.command == "build":
             packages = {role: path for role in bootpins.ROLES if (path := getattr(args, role + "_package"))}
             record = build(_inputs(args), args.uname, args.name, args.out, inventory=args.initrd_inventory,
-                           unlock_client=args.unlock_client, packages=packages)
+                           unlock_client=args.unlock_client, packages=packages, release=args.release)
             print("built %s: unsigned image %s" % (record["name"], record["unsigned_sha256"]))
         elif args.command == "sign":
             roles = (("initrd", "initrd"), ("system", "system"), ("secure_boot", "secure_boot"))

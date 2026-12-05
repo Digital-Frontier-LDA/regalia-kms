@@ -653,11 +653,27 @@ class Build(Case):
     def test_microcode_is_its_own_measured_section(self):
         plain = self.build()
         self.out = os.path.join(self.d, "ucode")
-        record = self.build(inputs={"microcode": self.write("microcode.bin", b"microcode")})
+        record = self.build(release=True, inputs={"microcode": self.write("microcode.bin", b"microcode")})
+        self.assertTrue(record["release"])
         self.assertIn(".ucode", record["sections"])
         self.assertIn("microcode", record["inputs"])
         self.assertEqual(record["boot_pins"]["microcode"]["version"], "20260925-1")
         self.assertNotEqual(record["pcr11"], plain["pcr11"])
+
+    def test_release_refuses_without_microcode(self):
+        self.refused("--release requires the pinned --microcode", self.build, release=True)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_release_refuses_microcode_with_the_wrong_hash(self):
+        microcode = self.write("wrong-microcode", b"wrong bytes")
+        self.refused("boot input microcode SHA-256 mismatch", self.build, release=True, inputs={"microcode": microcode})
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_development_build_warns_when_microcode_is_omitted(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            record = self.build()
+        self.assertIn("WARNING: building a development UKI without microcode", err.getvalue())
+        self.assertFalse(record["release"])
 
     def test_substituted_boot_inputs_are_refused_before_tools_or_output(self):
         for role in bootpins.ROLES:
@@ -1173,6 +1189,7 @@ class Records(Case):
         record = self.build()
         legacy = dict(record, schema=uki.SCHEMA)
         del legacy["boot_pins"]
+        del legacy["release"]
         self.assertEqual(uki.load_record(m.canonical(legacy)), legacy)
         legacy["inputs"] = dict(legacy["inputs"], linux=dict(legacy["inputs"]["linux"], package_sha256="aa" * 32))
         self.refused("record.inputs.linux fields mismatch", uki.load_record, m.canonical(legacy))
