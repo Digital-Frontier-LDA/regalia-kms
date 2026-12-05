@@ -38,7 +38,7 @@
 #
 # OUT, written last and all together: DIR/initrd.img, DIR/regalia-unlock (the client it compiled, which
 # `uki.py build --unlock-client` takes), DIR/initrd-listing.txt (one line per entry: path,
-# type, mode, uid, gid, size, links, sha256, link target) and DIR/initrd-build.json (regalia.initrd-build/v1: the inputs
+# type, mode, uid, gid, size, links, sha256, link target) and DIR/initrd-build.json (regalia.initrd-build/v2: the inputs
 # and the result, and verified_packages: every package file of the initrd checked against its .deb along
 # Debian's signed chain by deploy/baremetal/debverify.py, #246), the record moved in last; a refusal leaves DIR empty.
 # Measured on two runners and a Debian 13 container, in two directories and in a hostile environment
@@ -78,7 +78,7 @@ REPO="$(cd "$(dirname "$0")/../../.." && pwd -P)"     # the real path: what is c
 HERE="$REPO"          # the repository root: the module path deploy.baremetal is imported from
 cd "$REPO"
 SCRIPT="deploy/baremetal/initrd/build-initrd.sh"
-SCHEMA="regalia.initrd-build/v1"
+SCHEMA="regalia.initrd-build/v2"
 SUITE=trixie
 PACKAGES="systemd-sysv,udev,kmod,dracut,systemd-cryptsetup,cryptsetup-bin,wireguard-tools,nftables,iproute2,e2fsprogs,tpm2-tools,libtss2-tcti-device0t64"
 REPO_FILES=("$SCRIPT" deploy/baremetal/initrd/repo-git.sh deploy/baremetal/initrd/tree-retry.sh deploy/baremetal/initrd/inventory-check.sh deploy/baremetal/elfclosure.py deploy/baremetal/debverify.py e2e/lib/debian-keyring.sh deploy/baremetal/uki.py go.mod go.sum deploy/baremetal/initrd/wg-boot deploy/baremetal/initrd/regalia-unlock.service

@@ -90,7 +90,8 @@ and `--stub PAYLOAD --stub-package PACKAGE` to `uki build`. For a release, pass 
 and supply `--microcode PAYLOAD --microcode-package PACKAGE`. Test and development builds
 may omit the microcode arguments and print a warning when they do. The builder derives the files
 it uses from verified copies of those archives. The signer takes the extracted payloads.
-The initrd builder uses the pinned kernel package directly and records it as `kernel_input`.
+The initrd builder records the pinned kernel as `kernel_input` in its v2 build record.
+The UKI builder and signer require that record to match the verified UKI kernel and the manifest.
 The UKI v2 record carries the versions and digests in `boot_pins` and identifies a release
 build with `release: true`. Use the same reviewed
 checkout when building, signing and verifying so each step reads the same manifest.

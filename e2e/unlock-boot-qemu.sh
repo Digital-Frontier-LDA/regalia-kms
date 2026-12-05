@@ -369,10 +369,25 @@ echo "the initrd passes uki.py's review (#198): inventory $(python3 -I -c 'impor
 # identical record), then signed; to $W/NAME.efi and its signed record $W/NAME.record.json
 images_built=0
 uki_image(){
-  local name="$1" ukargs builder="python3 -BEs -m deploy.baremetal.uki build"
-  if [ "$name" = e2e-k2 ]; then builder="python3 -BEs -m tests.uki_qemu_kernel"; fi
+  local name="$1" ukargs initrd_record=/tmp/uki/initrd-build.json builder="python3 -BEs -m deploy.baremetal.uki build"
+  if [ "$name" = e2e-k2 ]; then
+    builder="python3 -BEs -m tests.uki_qemu_kernel"
+    initrd_record=/tmp/uki/initrd-build-k2.json
+    # The synthetic kernel uses strict legacy records for both the UKI and initrd.
+    python3 -I - "$ROOT/tmp/uki/initrd-build.json" "$ROOT$initrd_record" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as source:
+    record = json.load(source)
+del record["kernel_input"]
+record["schema"] = "regalia.initrd-build/v1"
+with open(sys.argv[2], "x") as output:
+    json.dump(record, output, sort_keys=True)
+PY
+  fi
   ukargs="--linux $3 --initrd /boot/initrd.e2e --cmdline $2 --os-release /usr/lib/os-release --uname $KVER --usr-record $4"
-  ukargs="$ukargs --stub /tmp/uki/stub --pcrpkey /tmp/uki/keys/TEST-system.pub --initrd-build /tmp/uki/initrd-build.json --root-key /tmp/uki/root-key.json"
+  ukargs="$ukargs --stub /tmp/uki/stub --pcrpkey /tmp/uki/keys/TEST-system.pub --initrd-build $initrd_record --root-key /tmp/uki/root-key.json"
   local packages="--linux-package /tmp/uki/linux.deb --stub-package /tmp/uki/stub.deb"
   # shellcheck disable=SC2086  # the lists are words on purpose
   chroot "$ROOT" sh -c "cd /tmp/uki/src && $builder $ukargs $packages --name $name --out /tmp/uki/out --unlock-client /tmp/uki/regalia-unlock.compiled \

@@ -326,7 +326,7 @@ class Case(unittest.TestCase):
         """An initrd build record (build-initrd.sh, #248) for `initrd` (default: the input's) and `client`."""
         with open(initrd or self.inputs["initrd"], "rb") as f:
             initrd_sha256 = uki.sha256(f.read())
-        record = {"schema": uki.INITRD_BUILD_SCHEMA, "commit": "ab" * 20, "go": "go1.26.6", "snapshot": "20261003T121500Z",
+        record = {"schema": uki.PINNED_INITRD_BUILD_SCHEMA, "commit": "ab" * 20, "go": "go1.26.6", "snapshot": "20261003T121500Z",
                   "source_date_epoch": 1791029700, "suite": "trixie", "kernel": self.UNAME, "dracut": "106-6",
                   "kernel_input": {field: self.boot_pins["linux"][field] for field in bootpins.METADATA},
                   "packages_requested": ["dracut"], "client_sha256": uki.sha256(client), "root_key_sha256": uki.sha256(ROOT_KEY), "repository_files": dict(FakeCheckout.FILES),
@@ -1313,12 +1313,40 @@ class InitrdBuildRecord(Case):
         with open(self.initrd_build(name="again.json"), "rb") as f:
             self.assertEqual(record["inputs"]["initrd_build"]["sha256"], uki.sha256(f.read()))
 
+    def test_v1_refuses_kernel_input_and_v2_requires_it(self):
+        extra = self.initrd_build("legacy-extra.json", schema=uki.INITRD_BUILD_SCHEMA)
+        self.refused("unknown=['kernel_input']", uki.check_initrd_build, dict(self.inputs, initrd_build=extra), uki.sha256(CLIENT))
+        missing = self.initrd_build("pinned-missing.json", kernel_input=None)
+        self.refused("missing=['kernel_input']", uki.check_initrd_build, dict(self.inputs, initrd_build=missing), uki.sha256(CLIENT))
+        legacy = self.initrd_build("legacy.json", schema=uki.INITRD_BUILD_SCHEMA, kernel_input=None)
+        self.assertIsNotNone(uki.check_initrd_build(dict(self.inputs, initrd_build=legacy), uki.sha256(CLIENT)))
+        self.refused("a pinned UKI and a v2 initrd build record must be used together", self.build, inputs={"initrd_build": legacy})
+
+    def test_sign_refuses_a_wrong_v2_initrd_pin_even_when_the_uki_records_agree(self):
+        record = self.build()
+        kernel = record["boot_pins"]["linux"]
+        for field, change in (
+                ("release", {"kernel": "6.12.42+deb13-amd64"}),
+                ("version", {"kernel_input": dict(kernel, version="6.12.41-2")}),
+                ("package_sha256", {"kernel_input": dict(kernel, package_sha256="ee" * 32)}),
+                ("sha256", {"kernel_input": dict(kernel, sha256="ff" * 32)})):
+            with self.subTest(field=field):
+                path = self.initrd_build("wrong-" + field + ".json", **change)
+                raw = uki.read(path)
+                record["inputs"]["initrd_build"] = {"sha256": uki.sha256(raw), "size": len(raw)}
+                second = json.loads(json.dumps(record))
+                self.tools.calls.clear()
+                self.refused("the initrd was built against a different pinned kernel package", self.sign,
+                             record=record, second=second, inputs=dict(self.inputs, initrd_build=path))
+                self.assertFalse(any(c[:2] == ["ukify", "build"] for c in self.tools.calls))
+                self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")))
+
     def test_a_record_for_another_initrd_or_client_or_of_another_shape_is_refused(self):
         other = self.write("other-initrd", b"another initrd")
         cases = {
             "the initrd's build record is for another initrd": self.initrd_build("a.json", initrd=other),
             "the initrd's build record names another unlock client": self.initrd_build("b.json", client=b"another client"),
-            "the initrd's build record is not a regalia.initrd-build/v1": self.initrd_build("c.json", schema="regalia.initrd-build/v0"),
+            "the initrd's build record is not a regalia.initrd-build/v1": self.initrd_build("c.json", schema="regalia.initrd-build/v0", kernel_input=None),
             "the initrd's build record names no commit": self.initrd_build("d.json", commit="HEAD"),
             "the initrd's build record names no exact Go release": self.initrd_build("e.json", go="go1.26"),
             "the initrd's build record names no archive snapshot": self.initrd_build("f.json", snapshot="latest"),

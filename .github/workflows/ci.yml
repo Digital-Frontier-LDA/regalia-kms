@@ -1230,6 +1230,7 @@ jobs:
         run: |
           python3 -BEs -m unittest -v \
             tests.test_baremetal_uki.Build \
+            tests.test_baremetal_uki.InitrdBuildRecord \
             tests.test_baremetal_uki.Records.test_legacy_rejects_pin_claims_and_v2_requires_matching_claims_for_every_role \
             tests.test_baremetal_uki.BootPinFile.test_malformed_https_authority_is_rejected_when_loading_the_pin \
             tests.test_baremetal_rootfs_packages.TheHostsPackages \

@@ -1140,6 +1140,7 @@ OPTIONAL_INPUTS = ("microcode",)
 # records also agree on the commit, the Go release, the snapshot and the package set; and it must name THIS
 # initrd and THIS client, or the image is not built and not signed.
 INITRD_BUILD_SCHEMA = "regalia.initrd-build/v1"
+PINNED_INITRD_BUILD_SCHEMA = "regalia.initrd-build/v2"
 INITRD_BUILD_KEYS = ("schema", "commit", "go", "snapshot", "source_date_epoch", "suite", "kernel", "dracut", "packages_requested",
                      "client_sha256", "root_key_sha256", "repository_files", "packages_sha256", "packages", "initrd_sha256", "initrd_size", "initrd_entries",
                      "verified_packages")
@@ -1297,18 +1298,25 @@ def check_provenance(built, checkout):
     require(built["go"] == release, "the initrd's client was built with %s; this checkout's go.mod names %s" % (built["go"], release))
 
 
-def check_initrd_build(inputs, client_sha256, inventory=None, checkout=None):
+def check_initrd_build(inputs, client_sha256, inventory=None, checkout=None, *, uname=None, kernel_pin=None):
     """The initrd's build record, read and held to the initrd and the client given; None when there is none
     (a library caller's test fixture: the build and sign commands require one)."""
     if not inputs.get("initrd_build"):
         return None
     built = membership.load(read(inputs["initrd_build"], 16 * 1024 * 1024), 16 * 1024 * 1024)
-    pinned = ("kernel_input",) if isinstance(built, dict) and "kernel_input" in built else ()
-    membership.exact(built, INITRD_BUILD_KEYS + pinned, "the initrd's build record")
-    require(built["schema"] == INITRD_BUILD_SCHEMA, "the initrd's build record is not a %s" % INITRD_BUILD_SCHEMA)
+    schema = built.get("schema") if isinstance(built, dict) else None
+    pinned = schema == PINNED_INITRD_BUILD_SCHEMA
+    membership.exact(built, INITRD_BUILD_KEYS + (("kernel_input",) if pinned else ()), "the initrd's build record")
+    require(pinned or schema == INITRD_BUILD_SCHEMA, "the initrd's build record is not a %s or %s"
+            % (INITRD_BUILD_SCHEMA, PINNED_INITRD_BUILD_SCHEMA))
+    require(uname is None or pinned == (kernel_pin is not None), "a pinned UKI and a v2 initrd build record must be used together")
     if pinned:
-        membership.exact(built["kernel_input"], bootpins.METADATA, "initrd kernel_input")
-        bootpins.validate_metadata(built["kernel_input"], "initrd kernel_input")
+        claim = built["kernel_input"]
+        membership.exact(claim, bootpins.METADATA, "initrd kernel_input")
+        manifest = bootpins.load()["linux"]
+        require(built["kernel"] == manifest["uname"] and claim == {field: manifest[field] for field in bootpins.METADATA}
+                and (uname is None or (built["kernel"] == uname and claim == kernel_pin)),
+                "the initrd was built against a different pinned kernel package")
     require(isinstance(built["commit"], str) and re.fullmatch(r"[0-9a-f]{40}", built["commit"]) is not None,
             "the initrd's build record names no commit (40 hex)")
     require(isinstance(built["go"], str) and re.fullmatch(r"go1\.[0-9]+\.[0-9]+", built["go"]) is not None,
@@ -1476,10 +1484,7 @@ def _build(inputs, uname, name, out_dir, run, tools, inventory, unlock_client, p
         review = review_initrd(inputs["initrd"], run, tools, inventory, client_digest,
                                sha256(read(inputs["root_key"], 65536)) if inputs.get("root_key") else None,
                                reject_embedded_microcode=True)
-        initrd_build = check_initrd_build(inputs, client_digest, inventory)
-        if pinned and initrd_build:
-            require(initrd_build["kernel"] == uname and initrd_build.get("kernel_input") == pinned["linux"],
-                    "the initrd was built against a different pinned kernel package")
+        check_initrd_build(inputs, client_digest, inventory, uname=uname, kernel_pin=pinned["linux"] if pinned else None)
         fingerprint, _ = public_key(read(inputs["pcrpkey"], 65536), "--pcrpkey", run, tools)
         os.makedirs(out_dir, exist_ok=True)
         for path in (os.path.join(out_dir, name + ".unsigned.efi"), os.path.join(out_dir, name + ".record.json")):
@@ -1752,7 +1757,10 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
                              record["initrd_review"]["root_key"])
         require(mine == record["initrd_review"],
                 "this machine's review of the initrd is not the record's: nothing is signed")
-        check_initrd_build(inputs, record["initrd_review"]["clients"].get(UNLOCK_BINARIES[0]), inventory)
+        # load_record checked the UKI pin against the manifest and the staged
+        # input check above bound its payload digest to this copy of --linux.
+        check_initrd_build(inputs, record["initrd_review"]["clients"].get(UNLOCK_BINARIES[0]), inventory,
+                           uname=uname, kernel_pin=record.get("boot_pins", {}).get("linux"))
         # the third build: this machine must get the bytes the record names before it signs anything
         data = _ukify(inputs, uname, os.path.join(work, "unsigned.efi"), run, tools)
         require(sha256(data) == record["unsigned_sha256"], "this machine built another image than the record's (%s, not %s): "
