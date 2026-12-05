@@ -18,6 +18,8 @@ func collectorScratchRoot(t *testing.T) (string, *collectorFileReader) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// CI's umask 002 leaves t.TempDir group-writable. Model a private anchor.
+	collectorMust(t, os.Chmod(root, 0o700))
 	fd, err := unix.Open(root, collectorOpenFlags|unix.O_DIRECTORY, 0)
 	if err != nil {
 		t.Fatal(err)
