@@ -1225,6 +1225,19 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends systemd systemd-ukify sbsigntool openssl softhsm2 \
             libengine-pkcs11-openssl swtpm swtpm-tools tpm2-tools python3 python3-cryptography cpio dracut-core kmod zstd
+      - name: Check boot pin refusals and boot wiring
+        id: boot-guards
+        run: |
+          python3 -BEs -m unittest -v \
+            tests.test_baremetal_uki.Build.test_another_package_cannot_supply_the_right_payload \
+            tests.test_baremetal_uki.Build.test_embedded_microcode_refuses_before_output_or_ukify \
+            tests.test_baremetal_uki.Build.test_an_initrd_for_another_kernel_package_is_refused \
+            tests.test_baremetal_uki.Build.test_release_refuses_without_microcode \
+            tests.test_baremetal_uki.Build.test_release_refuses_microcode_with_the_wrong_hash \
+            tests.test_baremetal_uki.Records.test_legacy_rejects_pin_claims_and_v2_requires_matching_claims_for_every_role \
+            tests.test_baremetal_uki.BootPinFile.test_malformed_https_authority_is_rejected_when_loading_the_pin \
+            tests.test_baremetal_rootfs_packages.TheHostsPackages \
+            tests.test_verity_slot_diagnostics.SlotBJournalCommandLine
       - name: Fetch and verify the pinned boot packages
         id: boot-packages
         shell: bash
@@ -1280,12 +1293,14 @@ jobs:
       - name: Require extraction, replay and dracut comparison to have run
         if: ${{ always() }}
         env:
+          GUARDS_OUTCOME: ${{ steps.boot-guards.outcome }}
           PACKAGES_OUTCOME: ${{ steps.boot-packages.outcome }}
           REPLAY_OUTCOME: ${{ steps.replay.outcome }}
           DRACUT_OUTCOME: ${{ steps.dracut.outcome }}
         run: |
           printf 'extraction=%s replay=%s dracut=%s\n' "$PACKAGES_OUTCOME" "$REPLAY_OUTCOME" "$DRACUT_OUTCOME"
           test "$PACKAGES_OUTCOME/$REPLAY_OUTCOME/$DRACUT_OUTCOME" = success/success/success
+          test "$GUARDS_OUTCOME" = success
 
   # The one check that stands for the whole run: it passes only when every job above succeeded, on a push or on a
   # pull request that is NOT a draft. On a draft it always fails (the heavy jobs did not run), so a draft can never

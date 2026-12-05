@@ -141,7 +141,7 @@ class SlotBJournalCommandLine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "tmp/uki").mkdir(parents=True)
-            env = dict(os.environ, ROOT=str(root), KVER="test-kernel")
+            env = dict(os.environ, ROOT=str(root))
             env.pop("REGALIA_BOOT_CMDLINE", None)
             if override is not None:
                 env["REGALIA_BOOT_CMDLINE"] = override
@@ -156,7 +156,8 @@ class SlotBJournalCommandLine(unittest.TestCase):
         diagnostics = ["systemd.journald.forward_to_console=1", "systemd.journald.max_level_console=info"]
         self.assertEqual(lines["e2e-b"], base + diagnostics)
         self.assertEqual(lines["e2e-c"], base)
-        self.assertEqual(args["e2e-b"], ["e2e-b", "/tmp/uki/cmdline-b", "/boot/vmlinuz-test-kernel", "/tmp/uki/usr-b.json"])
+        self.assertEqual(args["e2e-b"], ["e2e-b", "/tmp/uki/cmdline-b", "/tmp/uki/linux", "/tmp/uki/usr-b.json"])
+        self.assertEqual(args["e2e-c"], ["e2e-c", "/tmp/uki/cmdline", "/tmp/uki/linux", "/tmp/uki/usr-c.json"])
         for restriction in ("rd.shell=0", "rd.emergency=reboot", "systemd.import_credentials=no"):
             self.assertIn(restriction, lines["e2e-b"])
 
