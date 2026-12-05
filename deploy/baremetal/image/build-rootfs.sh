@@ -2,7 +2,7 @@
 # build-rootfs.sh — build the KMS host's ROOT FILESYSTEM reproducibly, from pinned inputs (#61, first slice).
 #
 #   sudo deploy/baremetal/image/build-rootfs.sh --snapshot 20261003T121500Z --out DIR [--go GO] [--epoch N] [--keyring FILE]
-#                                               [--variant production|staging]
+#                                               [--variant production|staging] [--version VERSION]
 #
 # --variant staging (regalia-kms-dx7.14, for the staging DL360 ONLY): adds deploy/baremetal/image/staging/ (a key-only
 # operator sshd refused without regalia.staging=1 on the kernel command line, systemd-networkd enabled for the staging
@@ -16,6 +16,7 @@
 # THE INPUTS, all pinned, all named in the build record:
 #   the commit        this repository's HEAD, exactly (repo-git.sh: no change, no untracked file, no bytecode;
 #                     its git configuration held to what a clone writes; read as its owner)
+#   --version VERSION the version embedded in regalia-kms and recorded in rootfs-build.json (default git-<full commit>)
 #   --snapshot TIME   one snapshot.debian.org time: Debian 13's main, updates and security suites as they were
 #   the keyring       the pinned Debian archive keyring (debverify.py KEYRING_SHA256), fetched by hash if not given
 #   the Go toolchain  the exact release go.mod names, fetched and checksum-verified by Go (GOTOOLCHAIN)
@@ -96,7 +97,7 @@ PRESET="deploy/baremetal/image/regalia-kms.preset"
 STAGING_DIR="deploy/baremetal/image/staging"
 REPO_FILES=("$SCRIPT" "$LIST" "$PIN" "$ENABLED" "$PRESET" deploy/baremetal/imagevariant.py deploy/baremetal/image/usr-verity.sh deploy/baremetal/initrd/repo-git.sh deploy/baremetal/initrd/tree-retry.sh deploy/baremetal/debverify.py e2e/lib/debian-keyring.sh go.mod go.sum)
 die(){ echo "build-rootfs: $*" >&2; exit 2; }
-SNAPSHOT="" EPOCH="" OUT="" GO="$CALLER_GO" KEYRING="" VARIANT=production
+SNAPSHOT="" EPOCH="" OUT="" GO="$CALLER_GO" KEYRING="" VARIANT=production VERSION=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --snapshot) SNAPSHOT="${2:-}"; shift 2 ;;
@@ -105,7 +106,8 @@ while [ $# -gt 0 ]; do
     --go) GO="${2:-}"; shift 2 ;;
     --keyring) KEYRING="${2:-}"; shift 2 ;;
     --variant) VARIANT="${2:-}"; shift 2 ;;
-    *) die "unknown argument $1 (--snapshot TIME --out DIR [--go GO] [--epoch N] [--keyring FILE] [--variant production|staging])" ;;
+    --version) VERSION="${2:?--version requires a value}"; shift 2 ;;
+    *) die "unknown argument $1 (--snapshot TIME --out DIR [--go GO] [--epoch N] [--keyring FILE] [--variant production|staging] [--version VERSION])" ;;
   esac
 done
 [ "$(id -u)" = 0 ] || die "run as root (the trees are built and chrooted into)"
@@ -132,6 +134,8 @@ repo_git_check || die "the checkout is refused (above)"
 echo "build-rootfs: the checkout is read as uid $(repo_git_uid) (top $(stat -c %u "$REPO"), .git $(stat -c %u "$REPO/.git"))"
 COMMIT="$(repo_git rev-parse --verify HEAD)" || die "$REPO is not a git checkout"
 repo_git_clean || die "the checkout is not exactly commit $COMMIT (above)"
+VERSION="${VERSION:-git-$COMMIT}"
+[[ "$VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || die "--version must start with an alphanumeric character and use only alphanumerics, dots, underscores, plus signs and hyphens"
 GO_VERSION="$(sed -n 's/^toolchain \(go[0-9][0-9.]*\)$/\1/p' go.mod)"
 [ -n "$GO_VERSION" ] || GO_VERSION="$(sed -n 's/^go \([0-9][0-9.]*\)$/go\1/p' go.mod)"
 [[ "$GO_VERSION" =~ ^go1\.[0-9]+\.[0-9]+$ ]] || die "go.mod must name an exact Go release, not '$GO_VERSION'"
@@ -278,11 +282,14 @@ inbuild(){ chroot "$BUILD" env -i PATH="/build/goroot/bin:/usr/bin:/bin" GOROOT=
 for entry in "${BUILT[@]}"; do
   read -r source path <<< "$entry"
   name="$(basename "$source")"
-  tags="" cgo=0
-  [ "$name" = regalia-kms ] && { tags="-tags piv"; cgo=1; }        # the production daemon is the piv build (#72 G2)
-  echo "### $name (${tags:-no tags}, CGO_ENABLED=$cgo), by $GO_VERSION"
-  # shellcheck disable=SC2086  # tags is one flag and its value, or nothing
-  inbuild sh -c "cd /build/src && CGO_ENABLED=$cgo go build $tags -trimpath -buildvcs=false -o /build/out/$name ./$source" \
+  cgo=0
+  build_flags=(-trimpath -buildvcs=false)
+  if [ "$name" = regalia-kms ]; then
+    cgo=1
+    build_flags+=(-tags piv -ldflags "-X=main.version=$VERSION")  # the production daemon is the piv build (#72 G2)
+  fi
+  echo "### $name (CGO_ENABLED=$cgo), by $GO_VERSION"
+  inbuild env "CGO_ENABLED=$cgo" go build -C /build/src "${build_flags[@]}" -o "/build/out/$name" "./$source" \
     >"$W/go-$name.log" 2>&1 || { tail -20 "$W/go-$name.log"; die "$name did not build"; }
   built_by="$(inbuild go version "/build/out/$name" | sed 's/^.*: //')"
   [ "$built_by" = "$GO_VERSION" ] || die "$name was built by $built_by, not $GO_VERSION (go.mod's)"
@@ -343,6 +350,8 @@ for entry in "${BUILT[@]}"; do
   read -r source path <<< "$entry"
   install -D -m 0755 "$BUILD/build/out/$(basename "$source")" "$ROOT$path"
 done
+reported_version="$(chroot "$ROOT" env -i /usr/sbin/regalia-kms --version)" || die "could not read the installed regalia-kms version"
+[ "$reported_version" = "$VERSION" ] || die "installed regalia-kms reports '$reported_version', expected '$VERSION'"
 for p in "${ETCD_PROGRAMS[@]}"; do install -D -m 0755 "$BUILD/build/out/${p#*:}" "$ROOT/usr/bin/${p#*:}"; done
 # the system users the units run as, in the image (systemd-sysusers allocates in a fixed order: reproducible)
 # (SOURCE_DATE_EPOCH: /etc/shadow's last-change day is the epoch's, not the build's)
@@ -567,6 +576,7 @@ grep -qx "seed=$COMMIT" "$W/stage/usr-verity.txt" && grep -qx "source_date_epoch
 # the build record
 {
   echo "schema=$SCHEMA"; echo "commit=$COMMIT"; echo "go=$GO_VERSION"; echo "snapshot=$SNAPSHOT"; echo "source_date_epoch=$EPOCH"
+  echo "version=$VERSION"
   echo "variant=$VARIANT"; echo "suite=$SUITE"; echo "packages_requested=$PACKAGES"; echo "build_packages=$BUILD_PACKAGES"
   # the tree builder is the BUILDER's, not pinned: its version is named, so a later rebuild elsewhere can be compared
   echo "mmdebstrap=$(mmdebstrap --version 2>/dev/null | head -1)"

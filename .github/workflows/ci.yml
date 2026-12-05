@@ -49,6 +49,14 @@ jobs:
           go build ./...
           go build -tags piv ./...
 
+      - name: Check sidecar build version stamps
+        run: |
+          sidecar="$RUNNER_TEMP/regalia-sops-kms"
+          env -u REGALIA_VERSION tools/build-regalia-sops-kms.sh "$sidecar"
+          test "$("$sidecar" --version)" = "git-$(git rev-parse --verify HEAD)"
+          REGALIA_VERSION=v0.1.0-rc.1+ci tools/build-regalia-sops-kms.sh "$sidecar"
+          test "$("$sidecar" --version)" = "v0.1.0-rc.1+ci"
+
       # umask 002, not the runner's 022: t.TempDir() and checked-out files take their mode from
       # the umask, and every loader here refuses group-writable input. Fixtures that only pass
       # because the umask happened to trim the group bit would otherwise stay green until a
