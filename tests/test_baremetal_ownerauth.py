@@ -251,8 +251,33 @@ class TheChannel(unittest.TestCase):
     def test_the_ek_policy_exception_still_refuses_a_literal_owner_value(self):
         source = (ROOT / ATTEST_PATH).read_text()
         marker = '"-P", policy, "-g"'
-        number = next(n for n, line in enumerate(source.splitlines(), 1) if marker in line)
-        self.assertIn(number, ek_policy_argument_lines(ATTEST_PATH, source))
+        lines = source.splitlines()
+        number = next(n for n, line in enumerate(lines, 1) if marker in line)
+        allowed = ek_policy_argument_lines(ATTEST_PATH, source)
+        self.assertEqual(len(allowed), 3)
+        self.assertIn(number, allowed)
+        literal_args = (
+            '"-P", "literal-owner-value"',
+            "'-P', 'literal-owner-value'",
+            '"-P", "policy"',
+            "'-P', 'policy]'",
+            '"-P", ("literal-owner-value")',
+            "'-P', ['literal-owner-value']",
+            '"-P", "hex:6162"',
+            "'-P', 'str:literal-owner-value'",
+        )
+        for n in sorted(allowed):
+            line = lines[n - 1]
+            with self.subTest(line=line):
+                self.assertEqual(forbidden(ATTEST_PATH, line, ek_policy_argument=True), [])
+            for literal in literal_args:
+                # Exercise the token check even when the caller identifies this as an EK call.
+                # The activation call puts the argument immediately before the argv list's closing bracket.
+                bad_line = line.replace('"-P", policy', literal, 1)
+                with self.subTest(line=bad_line):
+                    self.assertNotEqual(bad_line, line)
+                    self.assertIn("an authorization not through the channel",
+                                  forbidden(ATTEST_PATH, bad_line, ek_policy_argument=True))
         for bad in (
                 source.replace(marker, '"-P", "literal-owner-value", "-g"', 1),
                 source.replace('yield "session:" + session', 'yield session', 1),
@@ -347,8 +372,11 @@ def forbidden(rel, line, *, ek_policy_argument=False):
             reasons.append("an authorization literal")
         flags = "Pp" if "changeauth" in code else "P"       # -p is changeauth's old value (and systemctl's property)
         args = [arg.strip() for arg in re.findall(PY_AUTH_ARG % flags, code)]
-        if ek_policy_argument and "policy" in args:
-            args.remove("policy")
+        if ek_policy_argument:
+            # The line matcher includes the closing bracket when policy is the last list item.
+            policy_arg = next((arg for arg in args if arg in ("policy", "policy]")), None)
+            if policy_arg is not None:
+                args.remove(policy_arg)
         if any(not a.startswith(("\"session:", "'session:")) for a in args):
             reasons.append("an authorization not through the channel")
     elif rel.endswith(".sh") and SH_AUTH_ARG.search(code):
