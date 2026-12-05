@@ -36,8 +36,31 @@ REPOSITORY_PACKAGES = ("deploy", "tools", "tests")
 INVOCATION = re.compile(r"(?:^|[\s`$(])(?:sudo\s+(?:-\S+\s+)*)?python3\s+(?:-(?:Es|I)\s+)?(-m\s+)?([A-Za-z0-9_./-]+)")
 EXECUTED_AT_LEAST = {"deploy/baremetal/firewall.py", "deploy/baremetal/host_probe.py",
                      "deploy/baremetal/network_probe.py"}
-IMPORTS_REPOSITORY_PACKAGE = re.compile(
-    r"^(?:from|import)\s+(?:" + "|".join(REPOSITORY_PACKAGES) + r")\b", re.M)
+HERE_ASSIGNMENT = "HERE = os.path.dirname(os.path.abspath(__file__))"
+REPOSITORY_ROOT_INSERTION = "sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))"
+
+
+def unbootstrapped_repository_import(source: str, script: str) -> int | None:
+    """Return the line of the first top-level repo import lacking the exact root bootstrap."""
+    at_expected_depth = (ROOT / script).resolve().parent.parent.parent == ROOT
+    bootstrapped = False
+    unaliased_imports = set()
+    statements = ast.parse(source).body
+    for i, statement in enumerate(statements):
+        if (at_expected_depth and i and {"os", "sys"} <= unaliased_imports
+                and ast.unparse(statement) == REPOSITORY_ROOT_INSERTION
+                and ast.unparse(statements[i - 1]) == HERE_ASSIGNMENT):
+            bootstrapped = True
+        if isinstance(statement, ast.Import):
+            unaliased_imports.update(alias.name for alias in statement.names if not alias.asname)
+            modules = [alias.name for alias in statement.names]
+        elif isinstance(statement, ast.ImportFrom) and statement.level == 0:
+            modules = [statement.module]
+        else:
+            continue
+        if not bootstrapped and any(module.split(".")[0] in REPOSITORY_PACKAGES for module in modules):
+            return statement.lineno
+    return None
 
 
 def documented_invocations() -> dict[tuple[str, str, str], list[str]]:
@@ -93,18 +116,32 @@ class DocumentedPythonInvocationTests(unittest.TestCase):
                 f"deploy tooling documents that many): the pattern or the corpus "
             f"changed, and every check below would pass by inspecting almost nothing")
 
-    def test_a_script_that_imports_a_repository_package_is_not_documented_by_path(self):
+    def test_documented_filename_imports_have_the_repository_root(self):
         for (form, target, script), sites in sorted(self.invocations.items()):
             if form != "path":
                 continue
             source = (ROOT / script).read_text(encoding="utf-8")
             with self.subTest(script=script):
                 self.assertIsNone(
-                    IMPORTS_REPOSITORY_PACKAGE.search(source),
+                    unbootstrapped_repository_import(source, script),
                     f"{', '.join(sites)} documents `python3 {target}`, but {script} imports a repository "
                     f"package, so run by path it fails with ModuleNotFoundError: Python puts the script's "
                     f"own directory on sys.path, not the repository root. Document "
                     f"`python3 -m {script[:-3].replace('/', '.')}` instead.")
+
+    def test_a_filename_import_still_needs_the_exact_root_bootstrap_first(self):
+        script = "deploy/baremetal/example.py"
+        repo_import = "from deploy.baremetal import evidence\n"
+        stdlib = "import os\nimport sys\n"
+        bootstrap = f"{stdlib}{HERE_ASSIGNMENT}\n{REPOSITORY_ROOT_INSERTION}\n"
+        self.assertIsNone(unbootstrapped_repository_import(bootstrap + repo_import, script))
+        for source, path, line in (
+                (repo_import, script, 1),
+                (repo_import + bootstrap, script, 1),
+                (f"{stdlib}{HERE_ASSIGNMENT}\nsys.path.insert(0, HERE)\n{repo_import}", script, 5),
+                (bootstrap + repo_import, "deploy/example.py", 5)):
+            with self.subTest(source=source, path=path):
+                self.assertEqual(unbootstrapped_repository_import(source, path), line)
 
     def test_every_documented_invocation_runs_as_written(self):
         """Executed, not inferred: run each documented form with --help from the repository root."""

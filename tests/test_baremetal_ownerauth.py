@@ -8,6 +8,7 @@
   * every owner call site of the anchor, the counters and enrolment gives the authorization (a FakeTpm whose owner
     authorization is set refuses any owner call without it), and set/check (enrol ownerauth);
   * on swtpm: set from empty, refused when set, proven by one call, and the anchor defined only with it."""
+import ast
 import copy
 import hashlib
 import io
@@ -213,8 +214,10 @@ class TheChannel(unittest.TestCase):
         found, used = [], set()
         for path in tree_files():
             rel = str(path.relative_to(ROOT))
-            for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-                for reason in forbidden(rel, line):
+            source = path.read_text(errors="replace")
+            ek_policy_lines = ek_policy_argument_lines(rel, source)
+            for n, line in enumerate(source.splitlines(), 1):
+                for reason in forbidden(rel, line, ek_policy_argument=n in ek_policy_lines):
                     known = next((k for k in KNOWN if rel == k[0] and k[1] in line), None)
                     if known:
                         used.add(known)
@@ -245,6 +248,22 @@ class TheChannel(unittest.TestCase):
             with self.subTest(allowed=line):
                 self.assertEqual(forbidden(rel, line), [], line)
 
+    def test_the_ek_policy_exception_still_refuses_a_literal_owner_value(self):
+        source = (ROOT / ATTEST_PATH).read_text()
+        marker = '"-P", policy, "-g"'
+        number = next(n for n, line in enumerate(source.splitlines(), 1) if marker in line)
+        self.assertIn(number, ek_policy_argument_lines(ATTEST_PATH, source))
+        for bad in (
+                source.replace(marker, '"-P", "literal-owner-value", "-g"', 1),
+                source.replace('yield "session:" + session', 'yield session', 1),
+                source.replace("with _ek_policy(directory, run) as policy:",
+                               "with another_policy(directory, run) as policy:", 1)):
+            with self.subTest(line=bad.splitlines()[number - 1]):
+                allowed = ek_policy_argument_lines(ATTEST_PATH, bad)
+                self.assertNotIn(number, allowed)
+                self.assertIn("an authorization not through the channel",
+                              forbidden(ATTEST_PATH, bad.splitlines()[number - 1], ek_policy_argument=number in allowed))
+
 
 # What may still name the owner hierarchy, each with its reason (regalia-kms-d9: an explicit list, so none is forgotten)
 KNOWN = (
@@ -260,6 +279,52 @@ CHANGEAUTH_OWNER = re.compile(r"changeauth.*-c[\"']?\s*,?\s*[\"']?(?:o|owner)\b"
 PY_AUTH_LITERAL = re.compile(r"[\"'](?:hex|str):")
 PY_AUTH_ARG = r"[\"']-[%s][\"']\s*,\s*([^,)]+)"
 SH_AUTH_ARG = re.compile(r"tpm2_\w+\b.*\s-P\s+(?![\"']?(?:session|file):)")
+ATTEST_PATH = "deploy/baremetal/attest.py"
+# Match the producer as well as the consumer. A name such as policy alone says nothing about its source.
+EK_POLICY_PROVIDER = ast.dump(ast.parse('''
+@contextlib.contextmanager
+def _ek_policy(directory, run):
+    session = os.path.join(directory, "session.ctx")
+    tpm2("startauthsession", "--policy-session", "-S", session, run=run)
+    try:
+        tpm2("policysecret", "-S", session, "-c", "e", run=run)
+        yield "session:" + session
+    finally:
+        run(["tpm2_flushcontext", session], capture_output=True)
+''').body[0])
+
+
+def ek_policy_argument_lines(rel, source):
+    """Locate only the EK's own -P arguments inside the verified endorsement policy context."""
+    if rel != ATTEST_PATH:
+        return set()
+    tree = ast.parse(source)
+    providers = [ast.dump(node) for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_ek_policy"]
+    if providers != [EK_POLICY_PROVIDER]:
+        return set()
+    lines = set()
+    for block in ast.walk(tree):
+        if not isinstance(block, ast.With) or not any(
+                ast.unparse(item) in ("_ek_policy(directory, run) as policy", "_ek_policy(d, run) as policy")
+                for item in block.items):
+            continue
+        inside = [node for statement in block.body for node in ast.walk(statement)]
+        if any(isinstance(node, ast.Name) and node.id == "policy" and isinstance(node.ctx, (ast.Store, ast.Del))
+               for node in inside):
+            continue
+        for node in inside:
+            match node:
+                case ast.Call(func=ast.Name(id="tpm2"), args=[
+                        ast.Constant(value="create" | "load"), ast.Constant(value="-C"), ast.Name(id="EK_HANDLE"),
+                        ast.Constant(value="-P") as flag, ast.Name(id="policy"), *_]):
+                    lines.add(flag.lineno)
+                case ast.Call(func=ast.Name(id="run"), args=[ast.List(elts=[
+                        ast.Constant(value="tpm2_activatecredential"), ast.Constant(value="-c"), ast.Name(id="AK_HANDLE"),
+                        ast.Constant(value="-C"), ast.Name(id="EK_HANDLE"), ast.Constant(value="-i"),
+                        ast.Name(id="credential_path"), ast.Constant(value="-o"), ast.Name(id="secret_path"),
+                        ast.Constant(value="-P") as flag, ast.Name(id="policy")])]):
+                    lines.add(flag.lineno)
+    return lines
 
 
 def tree_files():
@@ -270,7 +335,7 @@ def tree_files():
             yield path
 
 
-def forbidden(rel, line):
+def forbidden(rel, line, *, ek_policy_argument=False):
     """Why `line` of file `rel` names the owner hierarchy or an authorization other than through ownerauth's channel."""
     code = line.split("//", 1)[0] if rel.endswith(".go") else line.split("#", 1)[0]
     code = re.sub(r"`[^`]*`", "", code)
@@ -281,8 +346,10 @@ def forbidden(rel, line):
         if PY_AUTH_LITERAL.search(code):
             reasons.append("an authorization literal")
         flags = "Pp" if "changeauth" in code else "P"       # -p is changeauth's old value (and systemctl's property)
-        args = re.findall(PY_AUTH_ARG % flags, code)
-        if any(not a.strip().startswith(("\"session:", "'session:")) for a in args):
+        args = [arg.strip() for arg in re.findall(PY_AUTH_ARG % flags, code)]
+        if ek_policy_argument and "policy" in args:
+            args.remove("policy")
+        if any(not a.startswith(("\"session:", "'session:")) for a in args):
             reasons.append("an authorization not through the channel")
     elif rel.endswith(".sh") and SH_AUTH_ARG.search(code):
         reasons.append("an authorization on the command line")
