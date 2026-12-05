@@ -181,13 +181,18 @@ install -m 0644 deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab "$ROOT/
 
 echo "### the initrd the builder made, beside the guest's kernel of the same snapshot"
 KVER="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
-python3 -BEs -m deploy.baremetal.bootpins verify linux "$ROOT/boot/vmlinuz-$KVER"
-python3 -BEs -m deploy.baremetal.bootpins verify stub "$ROOT/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+mkdir -p "$ROOT/tmp/uki"
+for role in linux stub; do
+  python3 -BEs -m deploy.baremetal.bootpins fetch "$role" "$ROOT/tmp/uki/$role.deb"
+  python3 -BEs -m deploy.baremetal.bootpins unpack "$role" "$ROOT/tmp/uki/$role.deb" "$ROOT/tmp/uki/$role"
+done
+cmp "$ROOT/tmp/uki/linux" "$ROOT/boot/vmlinuz-$KVER"
+cmp "$ROOT/tmp/uki/stub" "$ROOT/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
 [ -d "$ROOT/lib/modules/$KVER" ] || { echo "unlock-boot-qemu: the guest lacks the pinned kernel's modules"; exit 2; }
 echo "### Debian kernel $KVER config at snapshot $SNAPSHOT (the UKI kernel)"
 grep -E '^CONFIG_(FAT_FS|VFAT_FS|NLS_CODEPAGE_437|NLS_ASCII|NLS_ISO8859_1|NLS_UTF8|BINFMT_MISC)=' "$ROOT/boot/config-$KVER"
 cp "$W/initrd-build/initrd.img" "$ROOT/boot/initrd.e2e"
-chroot "$ROOT" lsinitrd /boot/initrd.e2e > "$W/lsinitrd.txt" 2>/dev/null || true
+chroot "$ROOT" lsinitrd /boot/initrd.e2e > "$W/lsinitrd.txt"
 for f in 'etc/crypttab$' 'usr/bin/regalia-unlock$' 'usr/lib/regalia/wg-boot$' 'regalia-unlock\.service$' 'cryptsetup\.target\.wants/regalia-unlock\.service' 'regalia-wg-boot\.service$' \
          'systemd-pcrphase-initrd\.service$' 'initrd\.target\.wants/systemd-pcrphase-initrd\.service' 'systemd-pcrextend$' \
          'bin/wg$' 'bin/nft$' 'bin/ip$' 'wireguard\.ko' 'nf_tables\.ko' 'nft_ct\.ko' 'virtio_net\.ko'; do
@@ -362,33 +367,38 @@ echo "the initrd passes uki.py's review (#198): inventory $(python3 -I -c 'impor
 # shellcheck disable=SC2086  # the two lists are words on purpose
 # uki_image NAME CMDLINE LINUX USR-RECORD (paths in the chroot): built twice (the signer requires a second builder's
 # identical record), then signed; to $W/NAME.efi and its signed record $W/NAME.record.json
+images_built=0
 uki_image(){
   local name="$1" ukargs builder="python3 -BEs -m deploy.baremetal.uki build"
   if [ "$name" = e2e-k2 ]; then builder="python3 -BEs -m tests.uki_qemu_kernel"; fi
   ukargs="--linux $3 --initrd /boot/initrd.e2e --cmdline $2 --os-release /usr/lib/os-release --uname $KVER --usr-record $4"
-  ukargs="$ukargs --stub /usr/lib/systemd/boot/efi/linuxx64.efi.stub --pcrpkey /tmp/uki/keys/TEST-system.pub --initrd-build /tmp/uki/initrd-build.json --root-key /tmp/uki/root-key.json"
+  ukargs="$ukargs --stub /tmp/uki/stub --pcrpkey /tmp/uki/keys/TEST-system.pub --initrd-build /tmp/uki/initrd-build.json --root-key /tmp/uki/root-key.json"
+  local packages="--linux-package /tmp/uki/linux.deb --stub-package /tmp/uki/stub.deb"
   # shellcheck disable=SC2086  # the lists are words on purpose
-  chroot "$ROOT" sh -c "cd /tmp/uki/src && $builder $ukargs --name $name --out /tmp/uki/out --unlock-client /tmp/uki/regalia-unlock.compiled \
-    && $builder $ukargs --name $name --out /tmp/uki/second --unlock-client /tmp/uki/regalia-unlock.compiled \
+  chroot "$ROOT" sh -c "cd /tmp/uki/src && $builder $ukargs $packages --name $name --out /tmp/uki/out --unlock-client /tmp/uki/regalia-unlock.compiled \
+    && $builder $ukargs $packages --name $name --out /tmp/uki/second --unlock-client /tmp/uki/regalia-unlock.compiled \
     && python3 -Es -m deploy.baremetal.uki sign $ukargs --record /tmp/uki/out/$name.record.json --second-record /tmp/uki/second/$name.record.json --out /tmp/uki/out $KEYS" \
     > "$W/uki-$name.log" 2>&1 || { cat "$W/uki-$name.log"; echo "unlock-boot-qemu: the image $name did not build or sign"; exit 2; }
   cp "$ROOT/tmp/uki/out/$name.efi" "$W/$name.efi"; cp "$ROOT/tmp/uki/out/$name.signed.json" "$W/$name.record.json"
+  test -s "$W/$name.efi"
+  test -s "$W/$name.record.json"
+  images_built=$((images_built + 1))
 }
-uki_image e2e /tmp/uki/cmdline "/boot/vmlinuz-$KVER" /tmp/uki/usr-a.json
-grep 'PCR 11' "$W/uki-e2e.log" || true
+uki_image e2e /tmp/uki/cmdline /tmp/uki/linux /tmp/uki/usr-a.json
+grep 'PCR 11' "$W/uki-e2e.log"
 if [ "$CASES" = unlock ]; then
   # A SECOND SIGNED IMAGE of the same build (#135): the same initrd and kernel, one inert word more on its command
   # line, so another PCR 11, signed by the same keys. The TPM's signed PCR 11 policy accepts both; only the peers'
   # measurement document tells them apart. Boots 2c and 2d approve it and then retire it.
   printf '%s regalia.e2e-image=old\n' "$(cat "$ROOT/tmp/uki/cmdline")" > "$ROOT/tmp/uki/cmdline-old"
-  uki_image e2e-old /tmp/uki/cmdline-old "/boot/vmlinuz-$KVER" /tmp/uki/usr-a.json
+  uki_image e2e-old /tmp/uki/cmdline-old /tmp/uki/linux /tmp/uki/usr-a.json
   # #75 TIER Q, Q1: AN IMAGE WHOSE KERNEL DIFFERS. The same kernel with bytes appended after its PE image, which the
   # loader ignores (it boots identically) and systemd-stub measures with the whole .linux section into PCR 11: only the
   # measurement differs, the property under test (regalia-kms-d9). A real second kernel would not do: the initrd's
   # modules are built for this one. Its command line has no systemd.journald.forward_to_console=1, as the default
   # REGALIA_BOOT_CMDLINE has none since #413 (nor a production image's); the sed below strips it from this image's
   # command line even when an override of REGALIA_BOOT_CMDLINE adds it back. The other boots take an override as given.
-  { cat "$ROOT/boot/vmlinuz-$KVER"; head -c 4096 /dev/zero | tr '\0' 'R'; } > "$ROOT/tmp/uki/vmlinuz-k2"
+  { cat "$ROOT/tmp/uki/linux"; head -c 4096 /dev/zero | tr '\0' 'R'; } > "$ROOT/tmp/uki/vmlinuz-k2"
   sed 's/ systemd\.journald\.forward_to_console=1//' "$ROOT/tmp/uki/cmdline" > "$ROOT/tmp/uki/cmdline-k2"
   uki_image e2e-k2 /tmp/uki/cmdline-k2 /tmp/uki/vmlinuz-k2 /tmp/uki/usr-a.json
   cmp -s "$W/e2e.efi" "$W/e2e-old.efi" && { echo "unlock-boot-qemu: the two images are the same file"; exit 2; }
@@ -399,15 +409,18 @@ else
   # Slot B's TEST UKI forwards journal diagnostics before switch-root. Keep INFO: this console cap also filters
   # regalia-unlock's explicit journal+console stream, including the required "gave the key" positive boot proof.
   printf '%s systemd.journald.forward_to_console=1 systemd.journald.max_level_console=info\n' "$(cat "$ROOT/tmp/uki/cmdline")" > "$ROOT/tmp/uki/cmdline-b"
-  uki_image e2e-b /tmp/uki/cmdline-b "/boot/vmlinuz-$KVER" /tmp/uki/usr-b.json
-  uki_image e2e-c /tmp/uki/cmdline "/boot/vmlinuz-$KVER" /tmp/uki/usr-c.json
+  uki_image e2e-b /tmp/uki/cmdline-b /tmp/uki/linux /tmp/uki/usr-b.json
+  uki_image e2e-c /tmp/uki/cmdline /tmp/uki/linux /tmp/uki/usr-c.json
   # WRONG USRHASH's console also carries the journal (systemd.journald.forward_to_console=1, this test image only): its
   # initrd fails behind the passphrase prompt, which holds systemd's status lines back, so its console said only "Boot has
   # failed", not why (measured on the #722 review's local run). The test asserts the cause, the /usr device's own failure
   printf '%s systemd.journald.forward_to_console=1\n' "$(cat "$ROOT/tmp/uki/cmdline")" > "$ROOT/tmp/uki/cmdline-badhash"
-  uki_image e2e-badhash /tmp/uki/cmdline-badhash "/boot/vmlinuz-$KVER" /tmp/uki/usr-wrong.json
+  uki_image e2e-badhash /tmp/uki/cmdline-badhash /tmp/uki/linux /tmp/uki/usr-wrong.json
   for x in a b c; do cp "$W/usr-$x/rootfs-build.json" "$W/usr-$x.json"; done
 fi
+expected_images=3
+if [ "$CASES" = verity ]; then expected_images=4; fi
+test "$images_built" = "$expected_images"
 cp "$W/keys/TEST-initrd.pub" "$W/initrd.pub"
 rm -rf "$ROOT/tmp/uki" "$W/keys"
 for fs in dev sys proc; do umount -R "$ROOT/$fs"; done; MOUNTED=()
@@ -463,7 +476,7 @@ if [ "$rc" != 0 ]; then
   echo "unlock-boot-qemu: FAILED"; exit 1
 fi
 # (the test prints each boot's console digest between its name and its "ok", so the two are not on one line)
-if ! grep -q "^$TEST" <<< "$out" || ! grep -q '^Ran 1 test' <<< "$out" || ! grep -qx 'OK' <<< "$out"; then
+if ! grep -q "^$TEST" <<< "$out" || ! grep -q '^Ran 1 test in ' <<< "$out" || ! grep -qx 'OK' <<< "$out"; then
   echo "unlock-boot-qemu: the boot test did not run"; exit 1
 fi
 # The initrd's actual module payload and preload entry must belong to the UKI kernel just booted.

@@ -26,7 +26,7 @@
 # is the unlock test's (#66) and then a DL360 (#65). No hardware token is used: SoftHSM stands for it.
 # The initrd is whatever INITRD names (with UNLOCK_CLIENT, the client it holds), or a stand-in: the real one is
 # built by #66's dracut module.
-set -uo pipefail
+set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 pass=0; fail=0
 P(){ printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
@@ -36,7 +36,10 @@ MEASURE="$(command -v systemd-measure || echo /usr/lib/systemd/systemd-measure)"
 STUB="${STUB:-/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 ENGINE="${ENGINE:-$(ls /usr/lib/x86_64-linux-gnu/engines-3/pkcs11.so 2>/dev/null)}"
 # SoftHSM only, from its fixed install paths: no variable may point this script at another module (#225)
-SOFTHSM="$(ls /usr/lib/softhsm/libsofthsm2.so /usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so 2>/dev/null | head -1)"
+SOFTHSM=""
+for module in /usr/lib/softhsm/libsofthsm2.so /usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so; do
+  if [ -f "$module" ]; then SOFTHSM="$module"; break; fi
+done
 for t in ukify sbsign sbverify openssl softhsm2-util swtpm tpm2_pcrextend tpm2_pcrread systemd-creds "$MEASURE" python3; do
   command -v "$t" >/dev/null || { echo "uki-build: $t is required (systemd-ukify, sbsigntool, softhsm2, swtpm, tpm2-tools, systemd)"; exit 2; }
 done
@@ -45,14 +48,18 @@ SUDO=""; [ "$(id -u)" = 0 ] || { sudo -n true 2>/dev/null || { echo "uki-build: 
 UNAME="$(cd "$HERE" && python3 -BEs -m deploy.baremetal.bootpins kernel-release)" || exit 2
 LINUX="${LINUX:-/boot/vmlinuz-$UNAME}"
 [ -r "$LINUX" ] || { echo "uki-build: no kernel image (set LINUX)"; exit 2; }
+LINUX_PACKAGE="${LINUX_PACKAGE:?set LINUX_PACKAGE to the pinned kernel package}"
+STUB_PACKAGE="${STUB_PACKAGE:?set STUB_PACKAGE to the pinned stub package}"
 echo "uki-build: $(ukify --version), $("$MEASURE" --version | head -1), sbsign $(sbsign --version 2>&1 | grep -oE '[0-9]+\.[0-9.]+' | head -1), kernel $LINUX"
 W="$(mktemp -d)"; cd "$HERE" || exit 2
 stop(){ [ -f "$W/tpm.pid" ] || return 0; TPM2TOOLS_TCTI="$D" tpm2_shutdown -c >/dev/null 2>&1; kill "$(cat "$W/tpm.pid")" 2>/dev/null; rm -f "$W/tpm.pid"; }
-trap 'stop; $SUDO rm -rf "$W"' EXIT
+cleanup(){ local status=$?; set +e; stop; $SUDO rm -rf "$W"; exit "$status"; }
+trap cleanup EXIT
 D="swtpm:path=$W/tpm.sock"
 # build, sign and verify review the initrd against an inventory (#198): here, the stand-in's own (written
 # below), since the reviewed image's inventory is e2e/unlock-boot-qemu.sh's to check
-uki(){ case "$1" in build) python3 -Es -m deploy.baremetal.uki "$@" --initrd-inventory "$W/initrd-inventory.txt" --unlock-client "${UNLOCK_CLIENT:-$W/ird/usr/bin/regalia-unlock}" ;;
+uki(){ case "$1" in build) python3 -Es -m deploy.baremetal.uki "$@" --initrd-inventory "$W/initrd-inventory.txt" --unlock-client "${UNLOCK_CLIENT:-$W/ird/usr/bin/regalia-unlock}" \
+                      --linux-package "$LINUX_PACKAGE" --stub-package "$STUB_PACKAGE" ;;
                     sign|verify) python3 -Es -m deploy.baremetal.uki "$@" --initrd-inventory "$W/initrd-inventory.txt" ;;
                     *) python3 -Es -m deploy.baremetal.uki "$@" ;; esac; }
 field(){ python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))
@@ -95,7 +102,7 @@ PINNED_KEYRING="$(sed -n 's/^KEYRING_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' deploy
 # the client is built with go.mod's Go release (its toolchain line, else its go line), and uki.py refuses
 # a record that names another: ask uki.py, so the two cannot read go.mod differently
 GO_RELEASE="$(python3 -IB -c 'import sys; sys.path.append(sys.argv.pop(1)); from deploy.baremetal.uki import Checkout; print(Checkout().go_release())' "$PWD")"
-python3 -BEs -m deploy.baremetal.bootpins verify linux "$LINUX" > "$W/kernel-pin.json" || exit 2
+python3 -BEs -m deploy.baremetal.bootpins unpack linux "$LINUX_PACKAGE" "$W/vmlinuz" > "$W/kernel-pin.json" || exit 2
 python3 -I - "$W/initrd" "${UNLOCK_CLIENT:-$W/ird/usr/bin/regalia-unlock}" "$W/initrd-build.json" "$W/initrd-inventory.txt" "$PINNED_KEYRING" "$W/provenance.json" "$W/root-key.json" "$GO_RELEASE" "$UNAME" "$W/kernel-pin.json" <<'PY'
 import hashlib, json, sys
 digest = lambda path: hashlib.sha256(open(path, "rb").read()).hexdigest()
@@ -134,14 +141,16 @@ FILEKEYS=(--initrd-key "$W/TEST-initrd.key" --initrd-cert "$W/TEST-initrd.crt" -
           --secure-boot-key "$W/TEST-secure-boot.key" --secure-boot-cert "$W/TEST-secure-boot.crt")
 
 hdr "1  the build is reproducible, and its PCR 11 is systemd-measure's"
-out="$(uki build "${IN[@]}" --name test-image --out "$W/a" 2>&1)"; rc=$?
+rc=0
+out="$(uki build "${IN[@]}" --name test-image --out "$W/a" 2>&1)" || rc=$?
 [ "$rc" = 0 ] && [ -s "$W/a/test-image.unsigned.efi" ] && P "built: $(sed -n 1p <<< "$out")" || F "build failed (exit $rc): $out"
 uki build "${IN[@]}" --name test-image --out "$W/b" >/dev/null 2>&1
 cmp -s "$W/a/test-image.unsigned.efi" "$W/b/test-image.unsigned.efi" && cmp -s "$W/a/test-image.record.json" "$W/b/test-image.record.json" \
   && P "a second build gives the same image and the same record, byte for byte" || F "two builds differ"
 REC="$W/a/test-image.record.json"
 if [ -n "${MICROCODE:-}" ]; then
-  out="$(uki build "${IN[@]}" --microcode "$MICROCODE" --name test-ucode --out "$W/ucode" 2>&1)"; rc=$?
+  rc=0
+  out="$(uki build "${IN[@]}" --microcode "$MICROCODE" --microcode-package "${MICROCODE_PACKAGE:?set MICROCODE_PACKAGE}" --name test-ucode --out "$W/ucode" 2>&1)" || rc=$?
   [ "$rc" = 0 ] && [ -s "$W/ucode/test-ucode.unsigned.efi" ] \
     && P "the pinned microcode builds into an unsigned UKI" || F "pinned microcode build (exit $rc): $out"
 fi
@@ -154,23 +163,28 @@ theirs="$(ukify build --config /dev/null --linux "$LINUX" --initrd "$W/initrd" -
 grep -qx "$i11" <<< "$theirs" && grep -qx "$s11" <<< "$theirs" && P "ukify --measure predicts both values for the image it builds from the same inputs" \
   || F "ukify --measure says '$(tr '\n' ' ' <<< "$theirs")', the record $i11 and $s11"
 printf '%s rd.luks.uuid=0\n' "$BASE" > "$W/cmdline-bad"
-out="$(uki build "${IN[@]:0:4}" --cmdline "$W/cmdline-bad" "${IN[@]:6}" --name x --out "$W/x" 2>&1)"; rc=$?
+rc=0
+out="$(uki build "${IN[@]:0:4}" --cmdline "$W/cmdline-bad" "${IN[@]:6}" --name x --out "$W/x" 2>&1)" || rc=$?
 [ "$rc" = 1 ] && grep -q "holds 'rd.luks.uuid=0'" <<< "$out" && [ ! -e "$W/x/x.unsigned.efi" ] && P "a command line that unlocks a disk by itself is refused, nothing built" || F "bad command line: exit $rc: $out"
 [ "$(field "$REC" cmdline)" = "$FULL" ] && [ "$(field "$REC" usr_roothash)" = "$USRHASH" ] \
   && P "the image's command line is --cmdline's, then root=tmpfs usrhash=<the /usr record's root hash> systemd.verity_usr_options=panic-on-corruption and the initrd's /var mount; the record names the root hash" \
   || F "the record's command line is '$(field "$REC" cmdline)', its usr_roothash '$(field "$REC" usr_roothash)'"
 printf '%s usrhash=%s\n' "$BASE" "$OTHER_USRHASH" > "$W/cmdline-own"
-out="$(uki build "${IN[@]:0:4}" --cmdline "$W/cmdline-own" "${IN[@]:6}" --name x --out "$W/x2" 2>&1)"; rc=$?
+rc=0
+out="$(uki build "${IN[@]:0:4}" --cmdline "$W/cmdline-own" "${IN[@]:6}" --name x --out "$W/x2" 2>&1)" || rc=$?
 [ "$rc" = 1 ] && grep -q "come from the /usr record" <<< "$out" && [ ! -e "$W/x2/x.unsigned.efi" ] && P "a --cmdline that names a /usr itself is refused, nothing built" || F "own usrhash=: exit $rc: $out"
 printf '%s systemd.verity=no\n' "$BASE" > "$W/cmdline-noverity"
-out="$(uki build "${IN[@]:0:4}" --cmdline "$W/cmdline-noverity" "${IN[@]:6}" --name x --out "$W/x3" 2>&1)"; rc=$?
+rc=0
+out="$(uki build "${IN[@]:0:4}" --cmdline "$W/cmdline-noverity" "${IN[@]:6}" --name x --out "$W/x3" 2>&1)" || rc=$?
 [ "$rc" = 1 ] && grep -q "holds 'systemd.verity=no'" <<< "$out" && [ ! -e "$W/x3/x.unsigned.efi" ] && P "a command line that turns the verity generator off is refused, nothing built" || F "systemd.verity=no: exit $rc: $out"
 
 hdr "2  two PCR signatures and a Secure Boot signature; keys in files, then in a PKCS#11 token"
-out="$(uki sign "${IN[@]}" --record "$REC" --second-record "$W/b/test-image.record.json" --out "$W/a" "${FILEKEYS[@]}" 2>&1)"; rc=$?
+rc=0
+out="$(uki sign "${IN[@]}" --record "$REC" --second-record "$W/b/test-image.record.json" --out "$W/a" "${FILEKEYS[@]}" 2>&1)" || rc=$?
 [ "$rc" = 0 ] && [ -s "$W/a/test-image.efi" ] && P "signed with file keys" || F "sign failed (exit $rc): $out"
 SIGNED="$W/a/test-image.signed.json"
-out="$(uki verify --image "$W/a/test-image.efi" --record "$SIGNED" --initrd-pub "$W/TEST-initrd.crt" --system-pub "$W/TEST-system.pub" --secure-boot-cert "$W/TEST-secure-boot.crt" 2>&1)"; rc=$?
+rc=0
+out="$(uki verify --image "$W/a/test-image.efi" --record "$SIGNED" --initrd-pub "$W/TEST-initrd.crt" --system-pub "$W/TEST-system.pub" --secure-boot-cert "$W/TEST-secure-boot.crt" 2>&1)" || rc=$?
 [ "$rc" = 0 ] && grep -q '^VERIFIED test-image' <<< "$out" && P "the signed image verifies against its record (sections, both PCR signatures, Secure Boot)" || F "verify (exit $rc): $out"
 sbverify --cert "$W/TEST-secure-boot.crt" "$W/a/test-image.efi" >/dev/null 2>&1 && P "sbverify accepts the Secure Boot signature" || F "sbverify refuses the image"
 [ "$(field "$SIGNED" signed.pcr_signatures.initrd.pkfp)" != "$(field "$SIGNED" signed.pcr_signatures.system.pkfp)" ] && P "the two PCR signatures are by two keys" || F "one key signed both phases"
@@ -200,7 +214,8 @@ TOKSERIAL="$(softhsm2-util --show-slots | awk '/Serial number:/{s=$3} /Label:[[:
 uri(){ printf 'pkcs11:serial=%s;token=TEST-IMAGE;object=%s;type=private' "$TOKSERIAL" "$1"; }
 TOKENKEYS=(--key-source engine:pkcs11 --initrd-key "$(uri initrd)" --initrd-cert "$W/TEST-initrd.crt" --system-key "$(uri system)" --system-cert "$W/TEST-system.crt"
            --secure-boot-key "$(uri secure-boot)" --secure-boot-cert "$W/TEST-secure-boot.crt")
-out="$(OPENSSL_CONF="$W/engine.cnf" uki sign "${IN[@]}" --record "$REC" --second-record "$W/b/test-image.record.json" --out "$W/t" "${TOKENKEYS[@]}" 2>&1)"; rc=$?
+rc=0
+out="$(OPENSSL_CONF="$W/engine.cnf" uki sign "${IN[@]}" --record "$REC" --second-record "$W/b/test-image.record.json" --out "$W/t" "${TOKENKEYS[@]}" 2>&1)" || rc=$?
 [ "$rc" = 0 ] && [ -s "$W/t/test-image.efi" ] && P "signed with the keys inside a PKCS#11 token (pkcs11 engine)" || F "token sign failed (exit $rc): $out"
 if [ -s "$W/t/test-image.signed.json" ]; then
   [ "$(field "$SIGNED" signed.pcr_signatures)" = "$(field "$W/t/test-image.signed.json" signed.pcr_signatures)" ] && P "the token's PCR signatures are for the same keys and policies as the files'" || F "token and file signatures differ"
@@ -209,7 +224,7 @@ if [ -s "$W/t/test-image.signed.json" ]; then
 else F "no token-signed record"; F "no token-signed image to verify"; fi
 
 hdr "3  refusals"
-no(){ local what="$1" msg="$2" out rc; shift 2; out="$("$@" 2>&1)"; rc=$?
+no(){ local what="$1" msg="$2" out rc=0; shift 2; out="$("$@" 2>&1)" || rc=$?
   [ "$rc" = 1 ] && grep -q -- "$msg" <<< "$out" && P "$what" || F "$what: exit $rc: $out"; }
 cp "$W/initrd" "$W/initrd-2"; printf 'x' >> "$W/initrd-2"
 no "an input that is not the record's is refused" "the input --initrd is not the one the record was built from" \
@@ -246,6 +261,8 @@ import sys
 from deploy.baremetal import uki
 sys.stdout.write(dict(uki.sections(uki.read(sys.argv[1])))[".pcrsig"].rstrip(b"\0").decode())
 EOF
+test -s "$W/extends"
+test -s "$W/pcrsig.json"
 ext(){ tpm2_pcrextend "$1:sha256=$2" >/dev/null; }
 pcr11(){ tpm2_pcrread sha256:11 | awk '/11 *:/{print tolower(substr($NF,3))}'; }
 # boot [mangle]: a fresh TPM, PCR 7 a Secure Boot stand-in, PCR 11 the image's sections, then enter-initrd
@@ -302,7 +319,8 @@ rm -r "$W/esp/loader/addons"
 
 hdr "6  the /usr it runs: one hex digit of usrhash= is another PCR 11, in both phases"
 # the same inputs, with the /usr record of a root hash one hex digit away
-out="$(uki build "${IN[@]:0:$((${#IN[@]} - 2))}" --usr-record "$W/rootfs-build-other.json" --name test-image --out "$W/o" 2>&1)"; rc=$?
+rc=0
+out="$(uki build "${IN[@]:0:$((${#IN[@]} - 2))}" --usr-record "$W/rootfs-build-other.json" --name test-image --out "$W/o" 2>&1)" || rc=$?
 OREC="$W/o/test-image.record.json"
 if [ "$rc" = 0 ] && [ -s "$OREC" ]; then
   oi11="$(field "$OREC" pcr11.initrd)"; os11="$(field "$OREC" pcr11.system)"
@@ -331,4 +349,6 @@ fi
 echo
 echo "uki-build: image $(field "$SIGNED" signed.image_sha256) (unsigned $(field "$REC" unsigned_sha256)), kernel $UNAME"
 echo "uki-build: $pass passed, $fail failed"
-[ "$fail" = 0 ]
+expected=42
+if [ -n "${MICROCODE:-}" ]; then expected=43; fi
+test "$pass" = "${EXPECTED_ASSERTIONS:-$expected}" && test "$fail" = 0

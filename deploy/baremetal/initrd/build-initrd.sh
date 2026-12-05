@@ -159,6 +159,7 @@ trap cleanup EXIT
 
 # Give apt the checked package itself. The hook makes local .debs visible to dpkg inside the tree.
 python3 -BEs -m deploy.baremetal.bootpins fetch linux "$W/kernel.deb"
+python3 -BEs -m deploy.baremetal.bootpins unpack linux "$W/kernel.deb" "$W/vmlinuz" > "$W/kernel-pin.json"
 
 # the keyring the archive is trusted by: the pinned one, by hash, before anything is fetched with it (#246)
 [ -n "$KEYRING" ] || KEYRING="$(e2e/lib/debian-keyring.sh "$W/keyring")" || die "the pinned Debian archive keyring could not be fetched"
@@ -190,7 +191,7 @@ retry_tree "$W/mmdebstrap.log" "$ROOT" env -i PATH="$PATH" LC_ALL=C TZ=UTC SOURC
   --aptopt='Acquire::Check-Valid-Until "false"' --aptopt='Acquire::Retries "5"' --aptopt='Acquire::Retries::Delay "true"' \
   --hook-dir=/usr/share/mmdebstrap/hooks/file-mirror-automount --include="$PACKAGES" --include="$W/kernel.deb" \
   "$SUITE" "$ROOT" "${SOURCES[@]}" || { tail -40 "$W/mmdebstrap.log"; die "mmdebstrap failed"; }
-python3 -BEs -m deploy.baremetal.bootpins verify linux "$ROOT/boot/vmlinuz-$KVER" > "$W/kernel-pin.json"
+cmp -s "$W/vmlinuz" "$ROOT/boot/vmlinuz-$KVER" || die "the installed kernel differs from the verified package payload"
 [ -d "$ROOT/lib/modules/$KVER" ] || die "the root tree holds no modules for the pinned kernel $KVER"
 
 install -D -m 0755 "$W/regalia-unlock" "$ROOT/usr/bin/regalia-unlock"

@@ -84,14 +84,15 @@ with the named tools; **NOT BUILT** = no way to do it yet.
 
 Fetch the pinned packages with `python3 -BEs -m deploy.baremetal.bootpins fetch ROLE OUTPUT`,
 where ROLE is `linux`, `stub`, or `microcode`. This checks the package digest before
-writing OUTPUT. Extract `boot/vmlinuz-<release>` and `usr/lib/systemd/boot/efi/linuxx64.efi.stub`
-from the Debian packages with `dpkg-deb -x`. If including microcode, extract
-`boot/intel-ucode.img` from its package with `tar --zstd -xOf` and pass it as `--microcode`.
+writing OUTPUT. Run `python3 -BEs -m deploy.baremetal.bootpins unpack ROLE PACKAGE PAYLOAD`
+to extract and check the pinned member. Supply both `--linux PAYLOAD --linux-package PACKAGE`
+and `--stub PAYLOAD --stub-package PACKAGE` to `uki build`. When including microcode,
+give `--microcode PAYLOAD --microcode-package PACKAGE`. The builder derives the files
+it uses from verified copies of those archives. The signer takes the extracted payloads.
 The initrd builder uses the pinned kernel package directly and records it as `kernel_input`.
-The UKI builder checks the extracted files and records the versions and digests under `inputs`.
-Keep early microcode in the separate UKI input. When updating a pin, review the package and
-payload digests together with the initrd inventory. A kernel update also changes the derived
-kernel digest in `tests/uki_qemu_kernel.py`.
+The UKI v2 record carries the versions and digests in `boot_pins`. Use the same reviewed
+checkout when building, signing and verifying so each step reads the same manifest.
+Keep early microcode in the separate UKI input.
 
 ### 2. Approve: the root signs "both are accepted"
 
@@ -277,8 +278,8 @@ ceremony (a ceremony prerequisite).
    from for `may-reboot`, and collecting the three hosts' answers in one place.
 3. Installing a measurement document on a running host and reloading its attestation policy.
 4. For the image (#57): the build, its record, the signing command and the verification exist
-   (`deploy/baremetal/uki.py`). Still missing: the initrd without per-host files (#66); pinned kernel,
-   microcode and stub packages; the three signing keys and the offline HSM that holds them; Secure Boot enrolment
+   (`deploy/baremetal/uki.py`). Still missing: the initrd without per-host files (#66);
+   the three signing keys and the offline HSM that holds them; Secure Boot enrolment
    of our certificate on each host; a first boot of such an image; and a stated way to list what an
    image's initrd uses to open the root disk (step 2.2a).
 5. The boot-time unlock client, so that a peer is actually needed to open the disk (#66, #67, #135).
@@ -325,6 +326,24 @@ with the dracut line that writes it. A link must point where the list says; a fi
 the list names. A dracut update that writes over another package path fails the build until that list grows in
 a reviewed change; it is never reclassed by itself. Moving the snapshot to a new Debian release, or to a
 new archive key, moves `KEYRING_SHA256`, `SIGNERS` and `e2e/lib/debian-keyring.sh` in the same pull request.
+
+### Updating boot pins
+
+1. Authenticate each candidate archive before computing a replacement pin. For Debian, use the
+   trusted snapshot keyring to verify the suite's `InRelease`, check the package index against its
+   signed SHA-256, and match the candidate archive to the exact package, version, architecture and
+   SHA-256 in that index. For Arch microcode, obtain the archived package and its detached signature
+   and run `pacman-key --verify PACKAGE.sig PACKAGE` with the trusted Arch Linux keyring. Refuse an
+   unauthenticated candidate.
+2. Run `sha256sum PACKAGE` for `package_sha256`. Extract only the expected payload from that same
+   archive. Use `dpkg-deb --fsys-tarfile PACKAGE | tar -xOf - ./boot/vmlinuz-RELEASE` for the kernel,
+   or the same command with `./usr/lib/systemd/boot/efi/linuxx64.efi.stub` for the stub. For microcode,
+   use `tar --zstd -xOf PACKAGE boot/intel-ucode.img`. Enable pipefail, save the extracted bytes,
+   and run `sha256sum PAYLOAD` for `sha256`. Record the exact archive URL and version, plus the
+   kernel's release for `uname`.
+3. If the kernel pin moves, run `{ cat VMLINUZ; head -c 4096 /dev/zero | tr '\0' R; } | sha256sum`
+   on the extracted pinned kernel and update `QEMU_KERNEL_SHA256` in `tests/uki_qemu_kernel.py`.
+   Review the new pins and derived digest alongside the inventory and snapshot updates.
 
 A pinned snapshot also freezes security fixes, so how stale it may get has a limit. **The date must be moved
 whenever a Debian security advisory (DSA, or a point release's security update) touches a package that the
