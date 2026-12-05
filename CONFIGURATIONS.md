@@ -147,11 +147,21 @@ rule and works in every configuration once a `signtool` adapter exists.
 
 ## Status
 
-| Configuration | Token stack qualified | What is open |
+**PKCS#11 bench qualification is complete** for the shared HSM contract and scripted USB removal
+and reinsertion (#62). The staging runs used [`e2e/pkcs11-contract.sh`](e2e/pkcs11-contract.sh)
+and [`e2e/pkcs11-removal.sh`](e2e/pkcs11-removal.sh). The suites cover the common contract and
+removal drill (#86), selection of the USB device behind the token under test (#116), OpenSC reader
+isolation (#152), and bounded token calls (#684).
+
+**Production PKCS#11 token qualification remains open.** The production hardware still needs
+the [device-certificate and on-token key checks](e2e/NITROKEY-QUALIFICATION.md) and a witnessed
+physical removal and reinsertion drill (#62).
+
+| Configuration | Qualified stack record | What is open |
 |---|---|---|
-| 3: Nitrokey HSM 2 + YubiKey | Nitrokey HSM 2 applet 4.1 and YubiKey 5 NFC firmware 5.7.4 on PIV are in `config/qualified-stack.json` | Nitrokey production qualification ([`e2e/NITROKEY-QUALIFICATION.md`](e2e/NITROKEY-QUALIFICATION.md)); the OpenPGP applet (#73) |
-| 1: Pico HSM alone | **No.** The Pico is not in `config/qualified-stack.json` and `tools/qualified_stack.py` does not recognise it. | PKCS#11 parity, authentication and DKEK portability (#62, #63, #64); the firmware disclosure GHSA-wq3w-g2fj-q2jq is open |
-| 2: Pico HSM + YubiKey | **No**, for the same reason; the YubiKey half is as in 3 | as 1, and the OpenPGP applet (#73) |
+| 3 | The HSM and PIV stacks are listed in [`config/qualified-stack.json`](config/qualified-stack.json). | Production HSM qualification and OpenPGP applet qualification (#73) |
+| 1 | The HSM stack is absent from `config/qualified-stack.json` and unrecognised by `tools/qualified_stack.py`. | Authentication and DKEK portability (#63, #64), and firmware disclosure GHSA-wq3w-g2fj-q2jq |
+| 2 | HSM as in 1. PIV as in 3. | As in 1, plus OpenPGP applet qualification (#73) |
 
 ## Gaps this decision opens
 

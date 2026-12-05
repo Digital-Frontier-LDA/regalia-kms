@@ -183,13 +183,22 @@ Every credential made by an earlier `seal-hsm-pin.sh` is sealed to the TPM alone
 The recorded binding (`host.credential_tpm2_pcrs` and the signed policy's two fields) does not change.
 
 *Verified by:* `e2e/pcr-signed-policy-swtpm.sh` in CI (a software TPM, real `systemd-creds` and
-`systemd-measure`, a stub card). **Not done yet (#57):** the PCR-signing key's custody (its private
-half offline or in the HSM under the ceremony roots, ADR-0002 D19), signing the real UKIs, the same
-policy for the root disk (`systemd-cryptenroll --tpm2-public-key=… --tpm2-public-key-pcrs=11`), and
-measuring that policy on the disk. Until those land, production binds PCR 7 alone. The evidence
-schema records the signed PCRs and the key's `pkfp` beside the directly bound PCRs, and
-`host_probe.py` checks every installed PIN blob against that record
-(`pin_credentials_sealed_as_recorded`).
+`systemd-measure`, a stub card).
+
+**Implemented (#57).** `seal-hsm-pin.sh --tpm2-public-key` seals the PIN to the systemd host key
+and TPM, with PCR 7 bound directly and PCR 11 through the signed policy (#84). Commissioning
+evidence records the signed PCRs and the signing key's `pkfp` alongside the directly bound PCRs
+(#92). `host_probe.py` checks that each PIN credential matches the record and opens on the running
+boot. It requires the signed PCR 11 policy. `deploy/baremetal/uki.py sign` embeds separate PCR 11
+signatures for the initrd and system phases. `e2e/uki-build.sh` verifies with a software TPM that
+each phase's signature opens a credential sealed to that phase's key. Peer-assisted root unlock
+supports the signed policy for its local TPM share, as exercised by `e2e/unlock-boot-qemu.sh`.
+
+**Still required for production.** Establish custody of the production signing keys under the
+ceremony roots (ADR-0002 D19), with private keys held offline or in the HSM, and sign the release
+UKIs. On production hardware, verify PIN unsealing and peer-assisted root unlock with an approved
+UKI, then verify that retiring an older signed UKI keeps the disk locked and the PIN inaccessible
+(#65, section D).
 
 ## Delivering the PIN to the host's TPM without typing it (TPM import)
 

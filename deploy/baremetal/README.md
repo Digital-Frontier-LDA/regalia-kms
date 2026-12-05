@@ -141,20 +141,25 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   it trusts). A kernel or KMS update does not change PCR 7, so nothing is stranded; turning Secure Boot
   off, or enrolling other keys, does change it. Retiring an image is the peers' decision, not the TPM's.
   - **The PIN is sealed to the host key as well** (`/var/lib/systemd/credential.secret`, on the
-    encrypted root disk): key type `host+tpm2`. A TPM policy alone cannot retire an image, so the PIN
-    must also need the unlocked root disk (PIN-CUSTODY.md, "Why the host key is in the seal"). Losing
-    the root disk therefore means resealing the PIN from the PIN card.
+    encrypted root disk): key type `host+tpm2-with-public-key` with the signed PCR 11 policy.
+    A TPM policy alone cannot retire an image, so opening the PIN also requires the unlocked root
+    disk (PIN-CUSTODY.md, "Why the host key is in the seal"). Losing the root disk means resealing
+    the PIN from the PIN card.
   - **Not PCR 10 (IMA).** systemd decrypts `LoadCredentialEncrypted` before it executes regalia-kms, so
     a policy expecting that binary's measurement could never unseal at an unattended start; PCR 10
     also depends on the order everything else ran in.
   - **Not PCR 11 directly.** It measures the kernel image, which changes at every update, so
     `seal-hsm-pin.sh` refuses `--pcrs` with 10 or 11. PCR 11 is bound only through a *signed* PCR
     policy: `seal-hsm-pin.sh --pcrs 7 --tpm2-public-key FILE --tpm2-public-key-pcrs 11`
-    (PIN-CUSTODY.md, "Binding the kernel as well"). That is proven on a software TPM only; the
-    PCR-signing key's custody, signed UKIs and the root disk are not provisioned yet (#57), so
-    production binds PCR 7 alone until they are. The evidence records the two separately:
+    (PIN-CUSTODY.md, "Binding the kernel as well"). The sealing path (#84) and PCR 11 signatures
+    embedded by `uki.py sign` are proven with a software TPM. Production commissioning requires
+    the signed policy, so the ceremony still needs to establish custody of the production signing
+    keys and use them to sign the release UKIs (#57). PIN unsealing, peer-assisted root unlock and
+    image retirement still need to be verified on production hardware (#65, section D).
+    The evidence records the two bindings separately (#92):
     `credential_tpm2_pcrs` (bound directly) and `credential_tpm2_signed_pcrs` with
-    `credential_tpm2_pcr_key_pkfp` (the signed policy and its key; both `""` without one).
+    `credential_tpm2_pcr_key_pkfp` (the signed policy and its key). The schema can represent a
+    credential without a signed policy, but `pin_credentials_sealed_as_recorded` requires one.
     It also records `node_id` and `unlock_peers` (#67): which node of the membership manifest this
     host is and which peers hold an unlock path for its root disk (`[]` when none). The probe judges a
     peer-enrolled root disk against that signed record; `--node-id`/`--unlock-peer` given beside the

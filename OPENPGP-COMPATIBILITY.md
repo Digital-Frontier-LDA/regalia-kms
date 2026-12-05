@@ -2,9 +2,11 @@
 
 ## Served for signing, through OpenSC and PKCS#11 (owner, 2026-10-02)
 
-Everything below this section describes the hand-written adapter in `internal/backend/openpgp`,
-which the daemon still does not serve. This section is the one use of the applet the daemon does
-serve, and it does not go through that adapter.
+The daemon serves Ed25519 signing via the `yubikey-openpgp` backend in
+[`cmd/regalia-kms/main.go`](cmd/regalia-kms/main.go). It registers the shared OpenSC PKCS#11
+provider for the applet when the evidence contains a `local-usb` attestation
+([#130](https://github.com/Digital-Frontier-LDA/regalia-kms/pull/130)). The [Decision](#decision)
+section and those that follow describe the separate legacy adapter in `internal/backend/openpgp`.
 
 **Superseded as the default, 2026-10-02.** Ed25519 keys now live in the YubiKey's PIV slots
 ([`CONFIGURATIONS.md`](CONFIGURATIONS.md)): one card, twenty-four slots, the middleware the KMS
@@ -41,6 +43,12 @@ daemon starts. RSA keys belong on an HSM.
   what is true instead, under the same rules: one serial, who verified it, when, on which firmware,
   and an expiry. The two claims never stand in for each other, and the backend is not served at all
   on a host whose evidence names no such token.
+
+**PIN custody.** The daemon reads the applet PIN through its configured `pin_paths`. The
+systemd credential loader and TPM plus host-key sealing are documented in
+[`PIN-CUSTODY.md`](PIN-CUSTODY.md) ([#131](https://github.com/Digital-Frontier-LDA/regalia-kms/pull/131)).
+[`deploy/seal-hsm-pin.sh`](deploy/seal-hsm-pin.sh) validates HSM and PIV PINs. Applet-specific PIN
+bootstrap and qualification under the service unit remain open.
 
 **Evidence.** [`e2e/YUBIKEY-OPENPGP-PKCS11.md`](e2e/YUBIKEY-OPENPGP-PKCS11.md): the driver, the
 daemon's construction path and `regalia-sign` end to end, on a YubiKey 5 NFC, firmware 5.7.4. It is
