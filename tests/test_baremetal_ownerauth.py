@@ -289,6 +289,27 @@ class TheChannel(unittest.TestCase):
                 self.assertIn("an authorization not through the channel",
                               forbidden(ATTEST_PATH, bad.splitlines()[number - 1], ek_policy_argument=number in allowed))
 
+    def test_only_the_effective_ek_policy_binding_is_allowed(self):
+        source = (ROOT / ATTEST_PATH).read_text()
+        header = "_ek_policy(d, run) as policy:"
+        self.assertIn(header, source)
+        cases = (
+            ("a later item binds another name", ", other_context() as other:", "", True),
+            ("a later item rebinds policy", ", other_context() as policy:", "", False),
+            ("a later target unpacks policy", ", other_context() as (other, policy):", "", False),
+            ("a later context expression rebinds policy", ", other_context(policy := None):", "", False),
+            ("the body rebinds policy", ":", "        policy = None\n", False),
+            ("the body imports over policy", ":", "        import sys as policy\n", False),
+        )
+        for label, ending, body, expected in cases:
+            with self.subTest(case=label):
+                variant = source.replace(header + "\n", header[:-1] + ending + "\n" + body, 1)
+                n, line = next((n, line) for n, line in enumerate(variant.splitlines(), 1) if '"-P", policy]' in line)
+                allowed = n in ek_policy_argument_lines(ATTEST_PATH, variant)
+                self.assertEqual(allowed, expected)
+                self.assertEqual(forbidden(ATTEST_PATH, line, ek_policy_argument=allowed),
+                                 [] if expected else ["an authorization not through the channel"])
+
 
 # What may still name the owner hierarchy, each with its reason (regalia-kms-d9: an explicit list, so none is forgotten)
 KNOWN = (
@@ -319,6 +340,19 @@ def _ek_policy(directory, run):
 ''').body[0])
 
 
+def rebinds_policy(node):
+    match node:
+        case (ast.Name(id="policy", ctx=ast.Store() | ast.Del()) | ast.arg(arg="policy")
+              | ast.FunctionDef(name="policy") | ast.AsyncFunctionDef(name="policy") | ast.ClassDef(name="policy")
+              | ast.ExceptHandler(name="policy") | ast.MatchAs(name="policy") | ast.MatchStar(name="policy")
+              | ast.MatchMapping(rest="policy")):
+            return True
+        case ast.alias(name=name, asname=alias):
+            return name == "*" or (alias or name.split(".", 1)[0]) == "policy"
+        case _:
+            return False
+
+
 def ek_policy_argument_lines(rel, source):
     """Locate only the EK's own -P arguments inside the verified endorsement policy context."""
     if rel != ATTEST_PATH:
@@ -329,13 +363,15 @@ def ek_policy_argument_lines(rel, source):
         return set()
     lines = set()
     for block in ast.walk(tree):
-        if not isinstance(block, ast.With) or not any(
-                ast.unparse(item) in ("_ek_policy(directory, run) as policy", "_ek_policy(d, run) as policy")
-                for item in block.items):
+        if not isinstance(block, ast.With):
+            continue
+        # Header items execute left to right. Only the last item that binds policy can supply it.
+        binding = next((item for item in reversed(block.items) if any(rebinds_policy(node) for node in ast.walk(item))), None)
+        if binding is None or ast.unparse(binding) not in (
+                "_ek_policy(directory, run) as policy", "_ek_policy(d, run) as policy"):
             continue
         inside = [node for statement in block.body for node in ast.walk(statement)]
-        if any(isinstance(node, ast.Name) and node.id == "policy" and isinstance(node.ctx, (ast.Store, ast.Del))
-               for node in inside):
+        if any(rebinds_policy(node) for node in inside):
             continue
         for node in inside:
             match node:
