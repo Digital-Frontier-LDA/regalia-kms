@@ -21,8 +21,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from deploy.baremetal import (attest, cardrecord, enrol, espcreds, manifest, measurements, membership, ownerauth, sitecfg,
-                              testgenesis, uki, wgsvc)
+from deploy.baremetal import (attest, cardrecord, enrol, espcreds, manifest, measurements, membership, ownerauth, ownerunlock,
+                              sitecfg, testgenesis, uki, wgsvc)
 
 from tests import test_baremetal_attest as attestation
 from tests import test_baremetal_membership_v5 as single
@@ -588,6 +588,13 @@ class CommandLine(Case):
         self.assertFalse(os.path.lexists(self.out))
 
 
+class StagingRunbook(unittest.TestCase):
+    def test_testgenesis_command_uses_the_enrolment_device(self):
+        readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
+        example = readme.split("### Generate the TEST bundle\n\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(re.findall(r"\s--device\s+(\S+)", example), [enrol.ROOT_DEVICE])
+
+
 class EnrolledMeasurements(Case):
     def setUp(self):
         super().setUp()
@@ -597,11 +604,6 @@ class EnrolledMeasurements(Case):
         self.generate()
         self.bootstrap = self.load("TEST-measurements.json")
         self.site_cred = pathlib.Path(self.out, "TEST-regalia.site.cred").read_bytes()
-        self.credentials = {
-            "regalia.site.cred": self.site_cred,
-            "regalia.unlock-local.cred": b"TEST sealed local contribution",
-            "regalia.wg-boot-key.cred": b"TEST sealed boot key",
-        }
         self.ak = ec.generate_private_key(ec.SECP256R1())
         point = self.ak.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
         self.ak_public = attestation.ak_public(point[1:33], point[33:])
@@ -609,17 +611,30 @@ class EnrolledMeasurements(Case):
         self.signer = attest.qualified_name(bytes.fromhex(attestation.EK_NAME), self.ak_name)
         self.node = dict(single.one(), node_id=NODE, ek_name=attestation.EK_NAME, ak_name=self.ak_name.hex())
         self.tip = single.single5(1, "", nodes=[self.node], nid=NODE, policy_version=measurements.version(self.bootstrap))
-        root_key = serialization.load_pem_private_key(pathlib.Path(self.pk8).read_bytes(), password=None)
-        sig = root_key.sign(membership.DOMAIN + membership.canonical(self.tip))
-        self.chain = [{"manifest": self.tip, "signature": {"signer": "root", "key": self.root, "sig": sig.hex()}}]
+        self.root_key = serialization.load_pem_private_key(pathlib.Path(self.pk8).read_bytes(), password=None)
+        self.chain = [self.sign_manifest(self.tip)]
+        self.esp = pathlib.Path(self.d, "esp")
+        self.credential_dir = self.esp / espcreds.DIRECTORY
+        self.credential_dir.mkdir(parents=True)
+        (self.credential_dir / "regalia.unlock-local.cred").write_bytes(b"TEST sealed local contribution")
+        (self.credential_dir / "regalia.wg-boot-key.cred").write_bytes(b"TEST sealed boot key")
+        anchor = mock.Mock(MAX_JUMP=1)
+        anchor.value.return_value = anchor.verify.return_value = 1
+        esp_record = enrol.render_credentials(mock.Mock(), self.esp, sitecfg.validate(site()), self.chain, self.root, anchor)
+        self.credentials = uki.credential_files(self.esp)
+        self.assertEqual(self.credentials["regalia.site.cred"], self.site_cred)
         self.entry = dict(
             schema=enrol.RECORD_SCHEMA, node_id=NODE, epoch=1, manifest_digest=membership.digest(self.tip),
             root_fingerprint=enrol.fingerprint(self.root), ek_name=self.node["ek_name"], ak_name=self.node["ak_name"],
             ak_public=self.ak_public.hex(), wg_service_pub=self.public_b64("wg_service_pub"),
-            wg_boot_pub=self.public_b64("wg_boot_pub"), nv={}, espcreds=espcreds.record(self.credentials),
+            wg_boot_pub=self.public_b64("wg_boot_pub"), nv={}, espcreds=esp_record,
             peers=[], paths=[{"peer": membership.OWNER, "path_epoch": 1, "keyslot": 1}],
             tool="TEST", at="2026-01-01T00:00:00Z",
         )
+
+    def sign_manifest(self, tip):
+        signature = self.root_key.sign(membership.DOMAIN + membership.canonical(tip))
+        return {"manifest": tip, "signature": {"signer": "root", "key": self.root, "sig": signature.hex()}}
 
     def public_b64(self, name):
         return base64.b64encode(bytes.fromhex(self.node[name])).decode()
@@ -639,45 +654,88 @@ class EnrolledMeasurements(Case):
         return {"record": entry, "quote": data.hex(), "signature": signature.hex()}
 
     def finalize(self, record):
-        return testgenesis.enrolled_measurements(self.root, self.bootstrap, self.site_cred, self.chain, record, allow={self.root})
+        return testgenesis.enrolled_measurements(self.root, self.bootstrap, self.site_cred, self.chain, record,
+                                                 live_esp=self.esp, allow={self.root})
 
-    def test_post_enrolment_set_measures_all_three_credentials(self):
-        record = self.signed_record()
+    def finalize_args(self, record):
         pathlib.Path(self.d, "chain.json").write_bytes(membership.canonical(self.chain))
         pathlib.Path(self.d, "enrolment.json").write_bytes(membership.canonical(record))
         out = pathlib.Path(self.d, "TEST-enrolled-measurements.json")
         argv = ["finalize", "--root-key", self.root, "--bundle", self.out,
                 "--chain", os.path.join(self.d, "chain.json"), "--enrolment-record", os.path.join(self.d, "enrolment.json"),
-                "--out", str(out)]
+                "--out", str(out), "--esp", str(self.esp)]
+        return argv, out
+
+    def test_post_enrolment_set_measures_all_three_credentials(self):
+        argv, out = self.finalize_args(self.signed_record())
         with mock.patch.object(testgenesis, "TEST_ROOTS", frozenset({self.root})), redirect_stdout(io.StringIO()):
             self.assertEqual(testgenesis.main(argv), 0)
         updated = measurements.load(out.read_bytes())
-        current, enrolled = updated["nodes"][NODE]["accepted"]
-        self.assertEqual(current, self.bootstrap["nodes"][NODE]["accepted"][0])
+        current = self.bootstrap["nodes"][NODE]["accepted"][0]
+        enrolled, = updated["nodes"][NODE]["accepted"]
         self.assertEqual(enrolled["pcrs"]["12"], espcreds.pcr12(self.credentials))
         self.assertEqual(enrolled["pcrs"], dict(current["pcrs"], **{"12": espcreds.pcr12(self.credentials)}))
         self.assertEqual(attest.selection(enrolled), attest.selection(current))
-        self.assertEqual(measurements.transition(self.bootstrap, updated), "approve")
+        self.assertEqual(measurements.transition(self.bootstrap, updated, emergency=True), "replace-without-overlap")
         self.assertEqual(self.load("TEST-measurements.json"), self.bootstrap)
+
+    def verify_boot_quote(self, verifier, epoch, entry):
+        nonce = verifier.nonce(NODE)
+        values = attest.values(entry, "initrd")
+        session, key = b"S" * 32, b"TEST ephemeral key"
+        data, signature = self.sign_quote(attest.qualifying_data(NODE, epoch, session, key, nonce), values)
+        verifier.verify(NODE, epoch, session, key, nonce, data, signature, phase="initrd", pcr_values=values)
 
     def test_site_only_set_refuses_the_enrolled_nodes_quote(self):
         updated = self.finalize(self.signed_record())
-        values = attest.values(updated["nodes"][NODE]["accepted"][-1], "initrd")
-        for document, epoch in ((self.bootstrap, 1), (updated, 2)):
-            with self.subTest(epoch=epoch):
-                policy = {"schema": attest.POLICY_SCHEMA, "nodes": {NODE: {"ek_name": self.node["ek_name"],
-                          "accepted": document["nodes"][NODE]["accepted"]}}}
-                verifier = attest.Verifier(policy, os.path.join(self.d, f"attest-{epoch}.json"))
-                verifier.adopt(NODE, self.ak_public, self.node["ak_name"])
-                nonce = verifier.nonce(NODE)
-                session, key = b"S" * 32, b"TEST ephemeral key"
-                data, signature = self.sign_quote(attest.qualifying_data(NODE, epoch, session, key, nonce), values)
-                args = (NODE, epoch, session, key, nonce, data, signature)
-                if epoch == 1:
-                    with self.assertRaisesRegex(attest.Refused, "quoted PCR digest is not the expected PCR values.*PCR 12"):
-                        verifier.verify(*args, phase="initrd", pcr_values=values)
-                else:
-                    verifier.verify(*args, phase="initrd", pcr_values=values)
+        verifier = ownerunlock.verifier(self.tip, self.bootstrap, os.path.join(self.d, "attest.json"))
+        verifier.adopt(NODE, self.ak_public, self.node["ak_name"])
+        with self.assertRaisesRegex(attest.Refused, "quoted PCR digest is not the expected PCR values.*PCR 12"):
+            self.verify_boot_quote(verifier, 1, measurements.target(updated, NODE))
+
+    def test_epoch_two_owner_verifier_refuses_bootstrap_quote(self):
+        updated = self.finalize(self.signed_record())
+        state_path = pathlib.Path(self.d, "attest.json")
+        ownerunlock.verifier(self.tip, self.bootstrap, str(state_path)).adopt(NODE, self.ak_public, self.node["ak_name"])
+        candidate = dict(self.tip, epoch=2, prev_digest=membership.digest(self.tip), policy_version=measurements.version(updated))
+        step = {"old": self.bootstrap, "new": updated, "states": {membership.OWNER: membership.load(state_path.read_bytes())},
+                "emergency": True, "locked_out": [NODE]}
+        self.assertEqual(manifest.measurement_step(self.tip, candidate, step),
+                         {"transition": "replace-without-overlap", "locked_out": [NODE]})
+        tip = manifest.verify_chain(self.chain + [self.sign_manifest(candidate)], self.root)
+        verifier = ownerunlock.verifier(tip, updated, str(state_path))
+        with self.assertRaisesRegex(attest.Refused, "quoted PCR digest is not the expected PCR values.*PCR 12"):
+            self.verify_boot_quote(verifier, 2, measurements.target(self.bootstrap, NODE))
+        self.verify_boot_quote(verifier, 2, measurements.target(updated, NODE))
+
+    def test_resigned_record_with_extra_credential_is_refused(self):
+        (self.credential_dir / "extra.cred").write_bytes(b"extra TEST credential")
+        record = dict(self.entry, espcreds=espcreds.record(uki.credential_files(self.esp)))
+        self.refused("exactly the three enrolled ESP credentials", self.finalize, self.signed_record(record))
+
+    def test_resigned_record_missing_one_credential_is_refused(self):
+        (self.credential_dir / "regalia.wg-boot-key.cred").unlink()
+        record = dict(self.entry, espcreds=espcreds.record(uki.credential_files(self.esp)))
+        self.refused("exactly the three enrolled ESP credentials", self.finalize, self.signed_record(record))
+
+    def test_finalize_refuses_a_live_esp_changed_since_enrolment(self):
+        argv, out = self.finalize_args(self.signed_record())
+        path = self.credential_dir / "regalia.wg-boot-key.cred"
+        path.write_bytes(b"x" * len(path.read_bytes()))  # same names and sizes, different measured bytes
+        err = io.StringIO()
+        with mock.patch.object(testgenesis, "TEST_ROOTS", frozenset({self.root})), redirect_stderr(err):
+            self.assertEqual(testgenesis.main(argv), 1)
+        self.assertIn("live ESP credentials differ from the signed enrolment record", err.getvalue())
+        self.assertFalse(out.exists())
+
+    def test_finalize_requires_a_live_esp_path(self):
+        argv, out = self.finalize_args(self.signed_record())
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            testgenesis.main(argv[:-2])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("required: --esp", err.getvalue())
+        self.assertFalse(out.exists())
 
     def test_a_site_only_or_changed_enrolment_record_is_refused(self):
         site_only = dict(self.entry, espcreds=espcreds.record({"regalia.site.cred": self.site_cred}))
