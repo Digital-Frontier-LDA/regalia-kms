@@ -4,7 +4,9 @@ import ast
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,6 +88,42 @@ class HeavyShipTree(unittest.TestCase):
                 self.assertIn(expected, [word for word in fixture_operands(Path(path), source) if FIXTURE_PATH.search(word)])
         self.assertEqual(list(fixture_operands(Path("main.go"), "// See testdata/example.")), [])
         self.assertEqual(list(fixture_operands(Path("deploy/app.py"), '"""See tests/vectors/example."""')), [])
+
+    def test_runtime_fixture_guard_catches_standard_source_forms(self):
+        fixtures = {
+            "cmd/embed.go": "//go:embed all:testdata/*",
+            "cmd/quoted_embed.go": '//go:embed "all:testdata/with a space"',
+            "cmd/hex.go": r'os.ReadFile("\x74estdata/example")',
+            "cmd/octal.go": r'os.ReadFile("tests/fi\170tures/example")',
+            "cmd/unicode.go": r'os.ReadFile("tests/\u0076ectors/example")',
+            "cmd/long_unicode.go": r'os.ReadFile("tests\U0000002ffixtures/example")',
+            "deploy/default.sh": 'cp "${ROOT:-tests/fixtures}/file" "$dest"',
+            "deploy/relative_default.sh": 'cp "${ROOT:-testdata}/file" "$dest"',
+            "deploy/setup.bash": 'cp "tests/fixtures/file" "$dest"',
+            "deploy/source-fragment": 'cp "tests/fixtures/file" "$dest"',
+        }
+        controls = {
+            "cmd/read_test.go": 'os.ReadFile("testdata/example")',
+            "cmd/raw.go": r'os.ReadFile(`\x74estdata/example`)',
+            "scripts/helper.bash": 'cp "tests/fixtures/file" "$dest"',
+            "deploy/README.md": "See tests/fixtures/example.",
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True, capture_output=True)
+            for name, source in (fixtures | controls).items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source + "\n", encoding="utf-8")
+            subprocess.run(["git", "add", "--", *fixtures, *controls], cwd=root, check=True, capture_output=True)
+            with mock.patch(f"{__name__}.ROOT", root), self.assertRaises(AssertionError) as refused:
+                self.test_production_code_has_no_fixture_paths()
+        for name in fixtures:
+            with self.subTest(path=name):
+                self.assertIn(f"{name}: ", str(refused.exception))
+        for name in controls:
+            with self.subTest(path=name):
+                self.assertNotIn(f"{name}: ", str(refused.exception))
 
     def test_production_code_has_no_fixture_paths(self):
         offenders = []
