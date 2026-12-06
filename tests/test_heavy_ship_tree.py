@@ -30,8 +30,16 @@ def refused_path(p):
 
 
 FIXTURE_PATH = re.compile(r"(?:^|/)(?:fixtures|testdata|vectors)(?:/|$)")
-GO_TOKENS = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])*\'')
-SHELL_WORDS = re.compile(r"""[^\s"'`=;|&<>()]+""")
+GO_STRINGS = r'"(?:\\.|[^"\\\n])*"|`[^`]*`'
+GO_TOKENS = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|" + GO_STRINGS + r"|'(?:\\.|[^'\\\n])*'")
+GO_EMBED_PATTERNS = re.compile(GO_STRINGS + r"|\S+")
+GO_ESCAPE = re.compile(rb"\\([0-7]{3}|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
+GO_SIMPLE_ESCAPES = {
+    b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"v": b"\v",
+    b'"': b'"', b"\\": b"\\",
+}
+SHELL_WORDS = re.compile(r"""[^\s"'`=;|&<>()}]+""")
+SHELL_PARAMETER_VALUE = re.compile(r"\$\{(?:[a-zA-Z_][a-zA-Z0-9_]*|[0-9]+|[@*#?$!-]):?[-=+?]")
 
 
 def tracked_paths():
@@ -39,14 +47,40 @@ def tracked_paths():
     return listed.stdout.rstrip("\0").split("\0")
 
 
+def go_escape(match):
+    escape = match[1]
+    if escape in GO_SIMPLE_ESCAPES:
+        return GO_SIMPLE_ESCAPES[escape]
+    if len(escape) == 1:
+        raise ValueError(f"invalid Go string escape {escape!r}")
+    if escape.startswith((b"u", b"U")):
+        return chr(int(escape[1:], 16)).encode("utf-8")
+    if escape.startswith(b"x"):
+        return bytes((int(escape[1:], 16),))
+    return bytes((int(escape, 8),))
+
+
+def go_unquote(token):
+    """Interpret Go strings like strconv.Unquote, keeping hex and octal escapes as bytes."""
+    if token.startswith("`"):
+        return token[1:-1].replace("\r", "")
+    value = GO_ESCAPE.sub(go_escape, token[1:-1].encode("utf-8"))
+    return value.decode("utf-8", errors="surrogateescape")
+
+
 def fixture_operands(path, source):
     """Find literal fixture paths and directory operands, including paths built from separate components."""
     if path.suffix == ".go":
         for token in GO_TOKENS.findall(source):
-            if token.startswith(("//go:embed ", "//go:embed\t", "//go:generate ", "//go:generate\t")):
+            if token.startswith(("//go:embed ", "//go:embed\t")):
+                for pattern in GO_EMBED_PATTERNS.findall(token[len("//go:embed"):]):
+                    if pattern.startswith(('"', "`")):
+                        pattern = go_unquote(pattern)
+                    yield pattern.removeprefix("all:")
+            elif token.startswith(("//go:generate ", "//go:generate\t")):
                 yield from SHELL_WORDS.findall(token)
             elif token.startswith(('"', "`")):
-                yield token[1:-1]
+                yield go_unquote(token)
     elif path.suffix == ".py":
         nodes = list(ast.walk(ast.parse(source, filename=str(path))))
         prose = {id(node.value) for node in nodes if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
@@ -56,7 +90,8 @@ def fixture_operands(path, source):
     else:
         for line in source.splitlines():
             if not line.lstrip().startswith("#"):
-                yield from SHELL_WORDS.findall(line)
+                # The default or alternate is its own word for path matching, up to the closing brace.
+                yield from SHELL_WORDS.findall(SHELL_PARAMETER_VALUE.sub(" ", line))
 
 
 class HeavyShipTree(unittest.TestCase):
@@ -129,14 +164,11 @@ class HeavyShipTree(unittest.TestCase):
         offenders = []
         for name in tracked_paths():
             path = Path(name)
-            if path.suffix == ".go" and not name.endswith("_test.go"):
-                source = (ROOT / path).read_text(encoding="utf-8")
-            elif path.parts[0] == "deploy" and path.suffix in ("", ".py", ".sh"):
-                source = (ROOT / path).read_text(encoding="utf-8")
-                if not path.suffix and not source.startswith("#!"):
-                    continue
-            else:
+            go_source = path.suffix == ".go" and not name.endswith("_test.go")
+            deploy_script = path.parts[0] == "deploy" and path.suffix in ("", ".py", ".sh", ".bash")
+            if not (go_source or deploy_script):
                 continue
+            source = (ROOT / path).read_bytes().decode("utf-8")
             offenders.extend(f"{name}: {word!r}" for word in fixture_operands(path, source) if FIXTURE_PATH.search(word))
         self.assertEqual(offenders, [], "Production code refers to fixture paths:\n" + "\n".join(offenders))
 
