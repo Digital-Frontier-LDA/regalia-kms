@@ -624,7 +624,9 @@ def idle_esp(work, agreed):
         return until(lambda: show("efi.mount", "ActiveState")["ActiveState"] == "active", 10, 0.5) is True
 
     def stop_for_ac2():
-        sh("systemctl", "stop", "regalia-site-check.service", "efi.mount", check=False)
+        """regalia-kms-p8ny: the automount too, and with check on. Left armed, it keeps its autofs at /efi and mounts the old
+        What= on the next access, so the case would not start from a failed mount."""
+        sh("systemctl", "stop", "regalia-site-check.service", "efi.automount", "efi.mount")
 
     # the mutant, in the test: AC2's old stop (site-check and efi.mount, efi.automount left armed), then an access to
     # /efi. The precondition must refuse it: the old bind is back, or the autofs is still there.
