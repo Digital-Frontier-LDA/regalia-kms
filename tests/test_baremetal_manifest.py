@@ -644,6 +644,23 @@ class OfflineRoot(unittest.TestCase):
         self.assertEqual(line["pin_source"], "none (offline key)")
         self.assertNotIn("PRIVATE", json.dumps(line))
 
+    def test_signing_appends_to_the_directory_whose_marker_was_verified(self):
+        moved = self.state + "-checked"
+        signer = tool.OfflineSigner
+
+        def replace_state(*args):
+            os.rename(self.state, moved)
+            os.mkdir(self.state, 0o700)
+            return signer(*args)
+
+        with unittest.mock.patch.object(tool, "OfflineSigner", side_effect=replace_state):
+            code, err = self.run_sign()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(os.listdir(self.state), [])
+        with open(os.path.join(moved, tool.RECORD)) as stream:
+            line = json.loads(stream.read())
+        self.assertEqual((line["epoch"], line["key"], line["verified"]), (2, self.root, True))
+
     def test_a_later_epoch_is_signed_only_on_the_root_s_signing_state(self):
         """#403: a later epoch too: a directory without the root's marker signs nothing."""
         from deploy.baremetal import cardrecord
