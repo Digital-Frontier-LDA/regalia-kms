@@ -11,18 +11,21 @@ their software TPMs), here each in a network namespace of its own with the host 
 mesh of e2e/wg-boot-netns.sh. The guest's TPM is the software TPM `a`, handed to QEMU."""
 import base64
 import hashlib
+import io
 import json
 import os
 import re
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -57,38 +60,60 @@ def host_tpm_fault(console):
     return found.group(0) if found else None
 
 
-# regalia-kms-a0g: main's run 41741497644 attempt 1 (5ff5fa23) failed with "the ESP did not mount" while passing on the
-# same tree before (job 126164147549) and after (job 126285443219). The mount is the HOST's, before QEMU starts, and the
-# old helper waited a fixed 5 s for <loop>p1, then returned in silence and dropped mount's stderr, so nothing said why.
-# The wait is NOT lengthened and nothing retries: the setup fails as soon as it fails, by name, with what it measured.
+# regalia-kms-a0g: both the ESP and /var have failed when the runner could not open a loop partition.
 PARTITION_WAIT = 5.0
 
 
-def wait_for_partition(loop, number, timeout=PARTITION_WAIT, exists=None, clock=None, sleep=None):
-    """Polls for <loop>p<number> after `losetup --partscan`. Returns (path, seconds it took to appear, or None if
-    it never did within `timeout`)."""
-    exists, clock, sleep = exists or os.path.exists, clock or time.monotonic, sleep or time.sleep
+def is_block_device(path):
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def wait_for_partition(loop, number, timeout=PARTITION_WAIT, is_block=None, clock=None, sleep=None):
+    """Wait for the partition's block device and return its path and appearance time."""
+    is_block, clock, sleep = is_block or is_block_device, clock or time.monotonic, sleep or time.sleep
     path, start = "%sp%d" % (loop, number), clock()
     while True:
-        if exists(path):
+        if is_block(path):
             return path, clock() - start
         if clock() - start >= timeout:
             return path, None
         sleep(0.1)
 
 
-def esp_mount_failure(part, appeared_after, mount_rc, mount_stderr, losetup_list, lsblk):
-    """Why the host could not mount the guest's ESP, by name and with what was measured, or None if it mounted.
-    A partition seen late (after the bound) that still mounted is no failure: it passed before, and must still."""
-    if mount_rc == 0:
-        return None
-    if appeared_after is None:
-        head = "HOST LOOP PARTITION NOT READY: %s did not appear within %.1f s of losetup --partscan" % (part, PARTITION_WAIT)
-    else:
-        head = "HOST ESP MOUNT FAILED: %s appeared after %.2f s, then mount -t vfat exited %d" % (part, appeared_after, mount_rc)
-    return "%s\n mount rc=%s stderr: %s\n losetup -l:\n%s\n lsblk:\n%s" % (
-        head, mount_rc, (mount_stderr or "").strip() or "(empty)", losetup_list.rstrip(), lsblk.rstrip())
 run = tub.run
+
+
+def cleanup_device(argv, device):
+    """Report a cleanup command's failure without replacing the test result."""
+    result = run(argv, capture_output=True, text=True)
+    if result.returncode:
+        print(f"{' '.join(argv[:2])} {device} failed (rc={result.returncode}): "
+              f"{result.stderr.strip() or '(empty)'}", file=sys.stderr)
+
+
+def loop_probe(argv):
+    """Keep the command result without letting an unavailable diagnostic mask the failure."""
+    command = " ".join(argv)
+    try:
+        result = run(argv, capture_output=True, text=True, timeout=PARTITION_WAIT + 1)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return f"{command}: {err}"
+    return f"{command} (rc={result.returncode}):\n{result.stdout.rstrip()}\nstderr: {result.stderr.strip() or '(empty)'}"
+
+
+def loop_diagnostics(loop, parts):
+    device = Path(loop)
+    nodes = sorted(str(path) for path in device.parent.glob(device.name + "p*"))
+    probes = [
+        ["losetup", "-l"],
+        ["lsblk", "-o", "NAME,MAJ:MIN,SIZE,TYPE,FSTYPE", loop],
+        ["ls", "-l", "--", loop, *nodes],
+        *(["udevadm", "info", "--query=all", "--name", path] for path in (loop, *parts)),
+    ]
+    return "\n".join(loop_probe(argv) for argv in probes)
 
 
 def booted_pcrs(said):
@@ -397,7 +422,7 @@ class HostTpmFault(unittest.TestCase):
 
 
 class EspMountFailure(unittest.TestCase):
-    """regalia-kms-a0g, judged without a guest: the host-side ESP setup fails by name, with its measurements."""
+    """Host loop setup and its failure evidence, with the host's commands stubbed."""
 
     class Clock:
         def __init__(self):
@@ -411,7 +436,7 @@ class EspMountFailure(unittest.TestCase):
 
     def test_a_partition_that_never_appears_is_measured_as_none_after_the_bound(self):
         clock = self.Clock()
-        part, after = wait_for_partition("/dev/loop7", 1, exists=lambda path: False, clock=clock, sleep=clock.sleep)
+        part, after = wait_for_partition("/dev/loop7", 1, is_block=lambda path: False, clock=clock, sleep=clock.sleep)
         self.assertEqual(part, "/dev/loop7p1")
         self.assertIsNone(after)
         self.assertGreaterEqual(clock.now, PARTITION_WAIT)
@@ -419,105 +444,144 @@ class EspMountFailure(unittest.TestCase):
 
     def test_a_partition_that_appears_late_reports_how_long_it_took(self):
         clock = self.Clock()
-        part, after = wait_for_partition("/dev/loop7", 1, exists=lambda path: clock.now >= 0.3, clock=clock, sleep=clock.sleep)
+        part, after = wait_for_partition("/dev/loop7", 1, is_block=lambda path: clock.now >= 0.3, clock=clock, sleep=clock.sleep)
         self.assertAlmostEqual(after, 0.3, places=6)
 
-    def test_a_missing_partition_is_named_with_mount_s_answer_and_the_loop_state(self):
-        why = esp_mount_failure("/dev/loop7p1", None, 32, "mount: /x: special device /dev/loop7p1 does not exist.\n",
-                                "NAME       SIZELIMIT OFFSET BACK-FILE\n/dev/loop7 0 0 /w/disk.img\n", "loop7 7:7 2G loop\n")
-        self.assertTrue(why.startswith("HOST LOOP PARTITION NOT READY: /dev/loop7p1 did not appear within 5.0 s"), why)
-        for measured in ("mount rc=32", "special device /dev/loop7p1 does not exist", "/dev/loop7 0 0 /w/disk.img", "loop7 7:7 2G loop"):
-            self.assertIn(measured, why)
+    def test_a_stray_regular_file_is_not_a_ready_partition(self):
+        clock = self.Clock()
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / "loop7"
+            stray = loop.with_name("loop7p6")
+            stray.touch()
+            part, after = wait_for_partition(str(loop), 6, timeout=0.1, clock=clock, sleep=clock.sleep)
+        self.assertEqual(part, str(stray))
+        self.assertIsNone(after)
 
-    def test_a_partition_that_appeared_but_did_not_mount_is_named_apart(self):
-        why = esp_mount_failure("/dev/loop7p1", 0.42, 32, "mount: wrong fs type\n", "", "")
-        self.assertTrue(why.startswith("HOST ESP MOUNT FAILED: /dev/loop7p1 appeared after 0.42 s, then mount -t vfat exited 32"), why)
-        self.assertIn("wrong fs type", why)
-        self.assertIn("stderr: mount: wrong fs type", why)
+    def test_partition_refuses_to_return_a_missing_var_device(self):
+        host = OnQemu()
+        host.image = "/w/disk.img"
+        host.addCleanup = Mock()
+        module = sys.modules[__name__]
+        with (patch.object(module, "run", return_value=subprocess.CompletedProcess([], 0, "/dev/loop7\n", "")),
+              patch.object(module, "wait_for_partition", return_value=("/dev/loop7p6", None))):
+            with self.assertRaisesRegex(AssertionError, r"HOST LOOP PARTITION NOT READY: /dev/loop7p6"):
+                host.partition(6)
 
-    def test_esp_itself_fails_by_name_when_the_partition_never_appears_and_still_detaches(self):
-        """The wiring, not only the helpers: OnQemu's own partition() and esp(), with the host's commands faked."""
-        from unittest import mock
-        calls = []
+    @staticmethod
+    def host_command(argv, **kwargs):
+        output = {
+            ("losetup", "--find"): "/dev/loop7\n",
+            ("losetup", "-n"): "/w/disk.img\n",
+            ("losetup", "-l"): "attached image /w/disk.img\n",
+            ("lsblk", "-o"): "loop7 7:7 2G loop\n",
+            ("ls", "-l"): "block device listing\n",
+            ("udevadm", "info"): "udev database entry\n",
+        }
+        return subprocess.CompletedProcess(argv, 0, output.get(tuple(argv[:2]), ""), "")
+
+    def test_a_failed_loop_detach_is_reported_without_raising(self):
+        host = OnQemu()
+        host.image = "/w/disk.img"
+        said = io.StringIO()
 
         def fake_run(argv, **kwargs):
-            calls.append(argv)
-            out = {"--find": "/dev/loop7\n", "-l": "/dev/loop7 0 0 /w/disk.img\n", "-O": "/w/disk.img\n"}
-            if argv[0] == "mount":
-                return subprocess.CompletedProcess(argv, 32, "", "mount: special device /dev/loop7p1 does not exist.\n")
-            if argv[0] == "lsblk":
-                return subprocess.CompletedProcess(argv, 0, "loop7 7:7 2G loop\n", "")
-            key = next((a for a in argv if a in out), None)
-            return subprocess.CompletedProcess(argv, 0, out.get(key, ""), "")
+            if argv[:2] == ["losetup", "-d"]:
+                return subprocess.CompletedProcess(argv, 5, "", "device busy\n")
+            return self.host_command(argv, **kwargs)
 
-        class Host(unittest.TestCase):
-            partition, esp = OnQemu.partition, OnQemu.esp
+        with patch.object(sys.modules[__name__], "run", side_effect=fake_run), redirect_stderr(said):
+            host.detach_loop("/dev/loop7")
+        self.assertIn("losetup -d /dev/loop7 failed (rc=5)", said.getvalue())
 
-            def runTest(self):
-                pass
-
-        import tempfile
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        host = Host()
-        host.image, host.d = "/w/disk.img", d
+    def test_var_cleanup_reports_a_failed_close_without_raising(self):
         module = sys.modules[__name__]
-        with mock.patch.object(module, "run", fake_run), \
-                mock.patch.object(module, "wait_for_partition", lambda loop, number: (loop + "p%d" % number, None)), \
-                mock.patch.object(module.os.path, "realpath", lambda path: path):
-            with self.assertRaises(host.failureException) as raised:
+
+        def fake_run(argv, **kwargs):
+            if argv[:2] == ["cryptsetup", "close"]:
+                return subprocess.CompletedProcess(argv, 7, "", "mapping busy\n")
+            return self.host_command(argv, **kwargs)
+
+        for method, args in (("var_rename", ([],)), ("var_write", ("fixture", b"fixture"))):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
+                host = OnQemuVerity()
+                host.d, host.image = directory, "/w/disk.img"
+                said = io.StringIO()
+                with (patch.object(module, "run", side_effect=fake_run),
+                      patch.object(module, "wait_for_partition", return_value=("/dev/loop7p6", 0)),
+                      redirect_stderr(said)):
+                    getattr(host, method)(*args)
+                    host.doCleanups()
+                self.assertIn("cryptsetup close /dev/mapper/regalia-e2e-var failed (rc=7)", said.getvalue())
+
+    def test_a_missing_esp_never_mounts_and_reports_host_diagnostics(self):
+        host = OnQemu()
+        host.image = "/w/disk.img"
+        module = sys.modules[__name__]
+        with (patch.object(module, "run", side_effect=self.host_command) as commands,
+              patch.object(module, "wait_for_partition", return_value=("/dev/loop7p1", None)) as wait):
+            with self.assertRaisesRegex(AssertionError, r"HOST LOOP PARTITION NOT READY: /dev/loop7p1 on /dev/loop7 after .* s") as raised:
                 host.esp({})
             host.doCleanups()
-        self.assertTrue(str(raised.exception).startswith("HOST LOOP PARTITION NOT READY: /dev/loop7p1"), raised.exception)
-        for measured in ("mount rc=32", "special device /dev/loop7p1", "/dev/loop7 0 0 /w/disk.img", "loop7 7:7 2G loop"):
-            self.assertIn(measured, str(raised.exception))
-        self.assertIn(["losetup", "-d", "/dev/loop7"], calls)
-        self.assertNotIn(["umount", d + "/esp"], calls)   # it never mounted
+        error = str(raised.exception)
+        for evidence in ("attached image /w/disk.img", "loop7 7:7 2G loop", "block device listing",
+                         "udevadm info --query=all --name /dev/loop7p1", "udev database entry"):
+            self.assertIn(evidence, error)
+        called = [c.args[0] for c in commands.call_args_list]
+        self.assertEqual(called[:4], [
+            ["losetup", "--find", "--show", "--partscan", "/w/disk.img"],
+            ["udevadm", "settle", "--timeout=5"],
+            ["partx", "-u", "/dev/loop7"],
+            ["udevadm", "settle", "--timeout=5"],
+        ])
+        self.assertEqual(called.count(["partx", "-u", "/dev/loop7"]), 1)
+        self.assertEqual(wait.call_count, 2)
+        self.assertFalse(any(argv[0] in ("mount", "umount") for argv in called))
+        self.assertIn(["losetup", "-d", "/dev/loop7"], called)
 
-    def test_esp_itself_passes_a_late_partition_that_mounts_and_says_it_was_late(self):
-        """regalia-01 F1, on the wiring: p1 not seen within the bound, then mounted; that passed on main, and does."""
-        import contextlib
-        import io
-        import tempfile
-        from unittest import mock
-        calls, d, boot = [], tempfile.mkdtemp(), tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        self.addCleanup(shutil.rmtree, boot, True)
-        for sub in ("esp/loader/credentials", "esp/EFI/BOOT"):
-            os.makedirs(os.path.join(d, sub))
-        with open(os.path.join(boot, "e2e.efi"), "wb") as f:
-            f.write(b"stub")
-
-        def fake_run(argv, **kwargs):
-            calls.append(argv)
-            out = {"--find": "/dev/loop7\n", "-O": "/w/disk.img\n"}
-            key = next((a for a in argv if a in out), None)
-            return subprocess.CompletedProcess(argv, 0, out.get(key, ""), "")
-
-        class Host(unittest.TestCase):
-            partition, esp = OnQemu.partition, OnQemu.esp
-
-            def runTest(self):
-                pass
-
-        host = Host()
-        host.image, host.d, host.chain = "/w/disk.img", d, {}
-        module, said = sys.modules[__name__], io.StringIO()
-        with mock.patch.object(module, "run", fake_run), mock.patch.object(module, "BOOT", boot), \
-                mock.patch.object(module, "wait_for_partition", lambda loop, number: (loop + "p%d" % number, None)), \
-                mock.patch.object(module.os.path, "realpath", lambda path: path), contextlib.redirect_stderr(said):
-            files = host.esp({"x": b"1"})
+    def test_one_reread_can_publish_both_partitions_on_the_same_loop(self):
+        host = OnQemu()
+        host.image = "/w/disk.img"
+        module = sys.modules[__name__]
+        observed = [("/dev/loop7p4", 0), ("/dev/loop7p5", None),
+                    ("/dev/loop7p4", 0), ("/dev/loop7p5", 0.1)]
+        with (patch.object(module, "run", side_effect=self.host_command) as commands,
+              patch.object(module, "wait_for_partition", side_effect=observed) as wait):
+            self.assertEqual(host.partition(4, 5), ("/dev/loop7", "/dev/loop7p4", "/dev/loop7p5"))
             host.doCleanups()
-        self.assertEqual(files, {"x.cred": b"1"})
-        self.assertIn("was not seen within 5.0 s; mount succeeded anyway", said.getvalue())
-        self.assertIn(["umount", d + "/esp"], calls)
+        self.assertEqual([c.args for c in wait.call_args_list],
+                         [("/dev/loop7", number) for number in (4, 5, 4, 5)])
+        called = [c.args[0] for c in commands.call_args_list]
+        self.assertEqual(called.count(["partx", "-u", "/dev/loop7"]), 1)
 
-    def test_a_mounted_esp_is_no_failure_even_when_its_partition_was_seen_late(self):
-        self.assertIsNone(esp_mount_failure("/dev/loop7p1", 0.1, 0, "", "", ""))
-        self.assertIsNone(esp_mount_failure("/dev/loop7p1", None, 0, "", "", ""))   # regalia-01 F1: passed on main, still passes
+    def test_esp_and_var_failures_after_publication_add_diagnostics_without_retry(self):
+        module = sys.modules[__name__]
+        for number, action, method, args, status in (
+            (1, ["mount", "-t"], "esp", ({},), 32),
+            (6, ["cryptsetup", "open"], "var_write", ("fixture", b"fixture"), 4),
+        ):
+            with self.subTest(partition=number), tempfile.TemporaryDirectory() as directory:
+                host = OnQemuVerity()
+                host.d, host.image = directory, "/w/disk.img"
+                path = f"/dev/loop7p{number}"
 
-    def test_an_empty_stderr_still_says_so(self):
-        self.assertIn("stderr: (empty)", esp_mount_failure("/dev/loop7p1", None, 32, "", "", ""))
+                def fake_run(argv, **kwargs):
+                    if argv[:2] == action:
+                        return subprocess.CompletedProcess(argv, status, "", "device unavailable\n")
+                    return self.host_command(argv, **kwargs)
+
+                with (patch.object(module, "run", side_effect=fake_run) as commands,
+                      patch.object(module, "wait_for_partition", return_value=(path, 0))):
+                    with self.assertRaisesRegex(AssertionError, "device unavailable") as raised:
+                        getattr(host, method)(*args)
+                    host.doCleanups()
+                notes = "\n".join(raised.exception.__notes__)
+                self.assertIn(f"Host loop /dev/loop7, partitions {path}", notes)
+                self.assertIn(f"udevadm info --query=all --name {path}", notes)
+                self.assertIn("block device listing", notes)
+                called = [c.args[0] for c in commands.call_args_list]
+                self.assertEqual(sum(argv[:2] == action for argv in called), 1)
+                self.assertFalse(any(argv[0] in ("partx", "umount") for argv in called))
+                self.assertIn(["losetup", "-d", "/dev/loop7"], called)
 
 
 class PreGenesisFixture(unittest.TestCase):
@@ -532,7 +596,6 @@ class PreGenesisFixture(unittest.TestCase):
             fixture = OnQemu()
             fixture.d, fixture.m1 = directory, {}
             fixture.tcti, fixture.pids = {"a": "synthetic"}, {"a": 123}
-            fixture.partition_appeared_after = 0
             fixture.partition = Mock(return_value=("/dev/loop-test", "/dev/loop-testp1"))
             fixture.network = Mock()
             fixture.on = Mock()
@@ -683,58 +746,83 @@ class OnQemu(tub.OnSwtpm):
             run(["ip", "netns", "del", ns], capture_output=True)
 
     # -- the guest --
-    def partition(self, number):
-        """A partition of the guest's disk as a block device on this machine, while the guest is off. The caller
-        detaches it; a cleanup does too, only if it is still this image's (a freed loop name may be another's)."""
+    def detach_loop(self, loop):
+        # A freed loop name may now be in use for another image.
+        attached = run(["losetup", "-n", "-O", "BACK-FILE", loop], capture_output=True, text=True).stdout.strip()
+        if attached and os.path.realpath(attached) == os.path.realpath(self.image):
+            cleanup_device(["losetup", "-d", loop], loop)
+
+    def partition(self, *numbers):
+        """Attach the powered-off guest's disk and return only partitions the host published."""
         loop = run(["losetup", "--find", "--show", "--partscan", self.image], capture_output=True, text=True, check=True).stdout.strip()
-        def detach():
-            if os.path.realpath(run(["losetup", "-n", "-O", "BACK-FILE", loop], capture_output=True, text=True).stdout.strip() or "/") == os.path.realpath(self.image):
-                run(["losetup", "-d", loop], capture_output=True)
-        self.addCleanup(detach)
-        part, self.partition_appeared_after = wait_for_partition(loop, number)
-        return loop, part
+        self.addCleanup(self.detach_loop, loop)
+        started = time.monotonic()
+        settle = ["udevadm", "settle", f"--timeout={int(PARTITION_WAIT)}"]
+        setup = [loop_probe(settle)]
+        ready = [wait_for_partition(loop, number) for number in numbers]
+        if any(appeared is None for _, appeared in ready):
+            # One partition-table re-read per attachment, before any consumer opens a partition.
+            setup.extend((loop_probe(["partx", "-u", loop]), loop_probe(settle)))
+            ready = [wait_for_partition(loop, number) for number in numbers]
+        elapsed = time.monotonic() - started
+        paths = tuple(path for path, _ in ready)
+        missing = [path for path, appeared in ready if appeared is None]
+        if missing:
+            self.fail(f"HOST LOOP PARTITION NOT READY: {', '.join(missing)} on {loop} "
+                      f"after {elapsed:.2f} s (two waits of up to {PARTITION_WAIT:.1f} s per partition)\n"
+                      + "\n".join(setup) + "\n" + loop_diagnostics(loop, paths))
+        if len(setup) > 1 or elapsed >= 1.0:
+            print(f"Host loop partitions {', '.join(paths)} appeared after {elapsed:.2f} s\n"
+                  + "\n".join(setup), file=sys.stderr)
+        return (loop, *paths)
+
+    @contextmanager
+    def attached_partitions(self, *numbers):
+        started = time.monotonic()
+        loop, *parts = self.partition(*numbers)
+        waited = time.monotonic() - started
+        try:
+            yield (loop, *parts)
+        except Exception as err:
+            err.add_note(f"Host loop {loop}, partitions {', '.join(parts)} (setup took {waited:.2f} s):\n"
+                         + loop_diagnostics(loop, parts))
+            raise
+        finally:
+            self.detach_loop(loop)
 
     def esp(self, named, image="e2e"):
         """Puts exactly these credentials ({name: bytes}) in the ESP's loader/credentials, as <name>.cred, and
         `image` (<image>.efi of REGALIA_BOOT_DIR, signed by e2e/unlock-boot-qemu.sh) as the one boot image, and
         the membership chain (self.chain, #66 B3) at EFI/regalia/membership.json once enrolled.
         Returns the credential files as systemd-stub will read them."""
-        loop, part = self.partition(1)
-        mnt = self.d + "/esp"
-        os.makedirs(mnt, exist_ok=True)
-        mount = run(["mount", "-t", "vfat", part, mnt], capture_output=True, text=True)
-        mounted = mount.returncode == 0
-        try:
-            if not mounted:
-                self.fail(esp_mount_failure(part, self.partition_appeared_after, mount.returncode, mount.stderr,
-                                            run(["losetup", "-l"], capture_output=True, text=True).stdout,
-                                            run(["lsblk", "-o", "NAME,MAJ:MIN,SIZE,TYPE,FSTYPE", loop], capture_output=True, text=True).stdout))
-            if self.partition_appeared_after is None:
-                print("the ESP's partition %s was not seen within %.1f s; mount succeeded anyway" % (part, PARTITION_WAIT), file=sys.stderr)
-            elif self.partition_appeared_after >= 1.0:
-                print("the ESP's partition %s appeared after %.2f s" % (part, self.partition_appeared_after), file=sys.stderr)
-            where = mnt + "/loader/credentials"
-            for name in os.listdir(where):
-                os.unlink(os.path.join(where, name))
-            files = {name + ".cred": content for name, content in named.items()}
-            for name, content in files.items():
-                with open(os.path.join(where, name), "wb") as f:
-                    f.write(content)
-            shutil.copyfile("%s/%s.efi" % (BOOT, image), mnt + "/EFI/BOOT/BOOTX64.EFI")
-            # and at the installer's own path (install-host.sh: \EFI\Linux\e2e.efi, its firmware entry's loader), when the
-            # disk has one: what an update leaves, the image to boot at the path the entry names (#61 K61V-4)
-            if os.path.isdir(mnt + "/EFI/Linux"):
-                shutil.copyfile("%s/%s.efi" % (BOOT, image), mnt + "/EFI/Linux/e2e.efi")
-            chain_path = Path(mnt) / bootcreds.CHAIN_ON_ESP
-            if self.chain is None:
-                chain_path.unlink(missing_ok=True)
-            else:
-                chain_path.parent.mkdir(parents=True, exist_ok=True)
-                chain_path.write_bytes(membership.canonical(self.chain))
-        finally:
-            unmounted = not mounted or run(["umount", mnt], capture_output=True).returncode == 0
-            run(["losetup", "-d", loop], capture_output=True)
-        self.assertTrue(unmounted, "the ESP did not unmount")
+        with self.attached_partitions(1) as (_, part):
+            mnt = self.d + "/esp"
+            os.makedirs(mnt, exist_ok=True)
+            mount = run(["mount", "-t", "vfat", part, mnt], capture_output=True, text=True)
+            if mount.returncode:
+                self.fail(f"HOST ESP MOUNT FAILED: {part}, mount rc={mount.returncode} "
+                          f"stderr: {mount.stderr.strip() or '(empty)'}")
+            try:
+                where = mnt + "/loader/credentials"
+                for name in os.listdir(where):
+                    os.unlink(os.path.join(where, name))
+                files = {name + ".cred": content for name, content in named.items()}
+                for name, content in files.items():
+                    with open(os.path.join(where, name), "wb") as f:
+                        f.write(content)
+                shutil.copyfile("%s/%s.efi" % (BOOT, image), mnt + "/EFI/BOOT/BOOTX64.EFI")
+                # Update the installer's path too, when the disk has one (the entry's loader, #61 K61V-4).
+                if os.path.isdir(mnt + "/EFI/Linux"):
+                    shutil.copyfile("%s/%s.efi" % (BOOT, image), mnt + "/EFI/Linux/e2e.efi")
+                chain_path = Path(mnt) / bootcreds.CHAIN_ON_ESP
+                if self.chain is None:
+                    chain_path.unlink(missing_ok=True)
+                else:
+                    chain_path.parent.mkdir(parents=True, exist_ok=True)
+                    chain_path.write_bytes(membership.canonical(self.chain))
+            finally:
+                unmounted = run(["umount", mnt], capture_output=True).returncode == 0
+            self.assertTrue(unmounted, "the ESP did not unmount")
         return files
 
     def boot(self, label, credentials=None, enrol_disk=None, recovery=False, timeout=None, smbios=None, smbios_strings=(), image="e2e",
@@ -933,15 +1021,14 @@ class OnQemu(tub.OnSwtpm):
             return {"accepted": [{"label": label, "tpm_firmware_version": firmware,
                                   "pcrs": {"7": pcrs["7"], "12": pcr12}, "phases": {phase: {"11": built["pcr11"][phase]} for phase in attest.PHASES}}
                                  for label, built in images]}
-        loop, self.disk = self.partition(6)          # regalia-root: install-host.sh's sixth partition (#61 K61V-4)
-        for peer in ("b", "c"):
-            enrolment = unlock.Enrolment("a")
-            wrapped = unlock.contribute(self.contributions[peer], self.m1, peer, "a", enrolment.public, enrolment.fingerprint)
-            epoch, secret = enrolment.open(wrapped, peer)
-            unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
-        del local, secret
-        self.assertTrue(unlock.judge_tokens(unlock.luks_meta(self.disk, run), "a", ["b", "c"])[0])
-        run(["losetup", "-d", loop], capture_output=True)
+        with self.attached_partitions(6) as (_, self.disk):          # regalia-root: install-host.sh's sixth partition
+            for peer in ("b", "c"):
+                enrolment = unlock.Enrolment("a")
+                wrapped = unlock.contribute(self.contributions[peer], self.m1, peer, "a", enrolment.public, enrolment.fingerprint)
+                epoch, secret = enrolment.open(wrapped, peer)
+                unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
+            del local, secret
+            self.assertTrue(unlock.judge_tokens(unlock.luks_meta(self.disk, run), "a", ["b", "c"])[0])
 
         # what the host gives its initrd from now on, as system credentials (on a host: on the ESP, written
         # after each accepted manifest; the image itself is unchanged)
@@ -1416,51 +1503,49 @@ class OnQemuVerity(OnQemu):
     def var_rename(self, pairs):
         """Renames files on the guest's /var (the LUKS2 volume, partition 6) while it is off: [(old, new)], each under
         /var. Opened with the recovery key (keyslot 0, as the console takes it), closed again."""
-        loop, part = self.partition(6)
-        name, mnt = "regalia-e2e-var", self.d + "/var"
-        os.makedirs(mnt, exist_ok=True)
-        opened = run(["cryptsetup", "open", "--key-slot", "0", "--key-file", "-", part, name], input=tub.RECOVERY, capture_output=True)
-        try:
-            self.assertEqual(opened.returncode, 0, opened.stderr)
-            mounted = run(["mount", "/dev/mapper/" + name, mnt], capture_output=True)
-            self.assertEqual(mounted.returncode, 0, mounted.stderr)
+        with self.attached_partitions(6) as (_, part):
+            name, mnt = "regalia-e2e-var", self.d + "/var"
+            os.makedirs(mnt, exist_ok=True)
+            opened = run(["cryptsetup", "open", "--key-slot", "0", "--key-file", "-", part, name], input=tub.RECOVERY, capture_output=True)
             try:
-                for old, new in pairs:
-                    os.rename(os.path.join(mnt, old), os.path.join(mnt, new))
+                self.assertEqual(opened.returncode, 0, opened.stderr)
+                mounted = run(["mount", "/dev/mapper/" + name, mnt], capture_output=True)
+                self.assertEqual(mounted.returncode, 0, mounted.stderr)
+                try:
+                    for old, new in pairs:
+                        os.rename(os.path.join(mnt, old), os.path.join(mnt, new))
+                finally:
+                    self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
             finally:
-                self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
-        finally:
-            run(["cryptsetup", "close", name], capture_output=True)
-            run(["losetup", "-d", loop], capture_output=True)
+                cleanup_device(["cryptsetup", "close", name], "/dev/mapper/" + name)
 
     def var_write(self, name, content, mode=None, group=None):
         """Writes `content` to `name` on the guest's /var (the LUKS2 volume, partition 6) while it is off, the
         var_rename's write half (same key, same mount). `mode` and `group` (a name, resolved to the guest's
         gid from the image's factory /etc/group) are applied to the file when given: the server key's
         0640 root:prometheus, as e2e-enrol and MONITORING.md give it to the node."""
-        loop, part = self.partition(6)
-        mnt = self.d + "/var"
-        os.makedirs(mnt, exist_ok=True)
-        opened = run(["cryptsetup", "open", "--key-slot", "0", "--key-file", "-", part, "regalia-e2e-var"], input=tub.RECOVERY, capture_output=True)
-        try:
-            self.assertEqual(opened.returncode, 0, opened.stderr)
-            mounted = run(["mount", "/dev/mapper/regalia-e2e-var", mnt], capture_output=True)
-            self.assertEqual(mounted.returncode, 0, mounted.stderr)
+        with self.attached_partitions(6) as (_, part):
+            mnt = self.d + "/var"
+            os.makedirs(mnt, exist_ok=True)
+            opened = run(["cryptsetup", "open", "--key-slot", "0", "--key-file", "-", part, "regalia-e2e-var"], input=tub.RECOVERY, capture_output=True)
             try:
-                path = os.path.join(mnt, name)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "wb") as f:
-                    f.write(content)
-                if mode is not None:
-                    os.chmod(path, mode)
-                if group is not None:
-                    gid = self._guest_gid(group)
-                    os.chown(path, 0, gid)
+                self.assertEqual(opened.returncode, 0, opened.stderr)
+                mounted = run(["mount", "/dev/mapper/regalia-e2e-var", mnt], capture_output=True)
+                self.assertEqual(mounted.returncode, 0, mounted.stderr)
+                try:
+                    path = os.path.join(mnt, name)
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "wb") as f:
+                        f.write(content)
+                    if mode is not None:
+                        os.chmod(path, mode)
+                    if group is not None:
+                        gid = self._guest_gid(group)
+                        os.chown(path, 0, gid)
+                finally:
+                    self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
             finally:
-                self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
-        finally:
-            run(["cryptsetup", "close", "regalia-e2e-var"], capture_output=True)
-            run(["losetup", "-d", loop], capture_output=True)
+                cleanup_device(["cryptsetup", "close", "regalia-e2e-var"], "/dev/mapper/regalia-e2e-var")
 
     def _guest_gid(self, name):
         """The gid of `name` in the image's factory /etc/group (the guest's, not the runner's): the image's
@@ -1726,22 +1811,16 @@ class OnQemuVerity(OnQemu):
         """The updater's step, by hand: `slot`'s image into usr-b and usr-b-verity (partitions 4 and 5), their PARTUUIDs
         set to its root hash's halves, as the updater must (systemd-veritysetup-generator finds them by those)."""
         for number, name in ((4, "usr.erofs"), (5, "usr.verity")):
-            loop, part = self.partition(number)
-            try:
+            with self.attached_partitions(number) as (_, part):
                 done = run(["dd", "if=%s/usr-%s/%s" % (BOOT, slot, name), "of=" + part, "bs=4M", "conv=fsync", "status=none"], capture_output=True)
-            finally:
-                run(["losetup", "-d", loop], capture_output=True)
-            self.assertEqual(done.returncode, 0, "HOST SLOT B WRITE FAILED: slot %s partition %d (%s): %r" % (slot, number, name, done.stderr))
+                self.assertEqual(done.returncode, 0, "HOST SLOT B WRITE FAILED: slot %s partition %d (%s): %r" % (slot, number, part, done.stderr))
         for number, key in ((4, "usr_partuuid"), (5, "usr_verity_partuuid")):
             done = run(["sfdisk", "--part-uuid", self.image, str(number), self.usr[slot][key]], capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
         # Reattach after the GPT writes so blkid reads the new partition table. Diagnose the fixture's on-disk pair
         # before QEMU starts, without activating dm-verity, formatting a tree, or repairing anything.
         record = self.usr[slot]
-        loop, data = self.partition(4)
-        try:
-            hashes, appeared = wait_for_partition(loop, 5)
-            self.assertIsNotNone(appeared, "HOST SLOT B HASH PARTITION NOT READY: %s after %.1f s" % (hashes, PARTITION_WAIT))
+        with self.attached_partitions(4, 5) as (_, data, hashes):
             for number, part, key in ((4, data, "usr_partuuid"), (5, hashes, "usr_verity_partuuid")):
                 probe = run(["blkid", "-p", "-s", "PART_ENTRY_UUID", "-o", "value", part], capture_output=True, text=True)
                 self.assertEqual(probe.returncode, 0, "HOST SLOT B PARTUUID READ FAILED: slot %s partition %d (%s), rc=%d: %s" % (
@@ -1754,13 +1833,10 @@ class OnQemuVerity(OnQemu):
                 slot, data, hashes, record["roothash"], verified.returncode, verified.stderr))
             print("HOST SLOT B VERIFIED: slot %s data=%s hashes=%s roothash=%s PARTUUIDs=%s/%s" % (
                 slot, data, hashes, record["roothash"], record["usr_partuuid"], record["usr_verity_partuuid"]), file=sys.stderr)
-        finally:
-            run(["losetup", "-d", loop], capture_output=True)
 
     def flip(self, number, offset):
         """One byte of partition `number` at `offset` inverted (run twice: put back)."""
-        loop, part = self.partition(number)
-        try:
+        with self.attached_partitions(number) as (_, part):
             fd = os.open(part, os.O_RDWR)
             try:
                 byte = os.pread(fd, 1, offset)
@@ -1768,8 +1844,6 @@ class OnQemuVerity(OnQemu):
                 os.fsync(fd)
             finally:
                 os.close(fd)
-        finally:
-            run(["losetup", "-d", loop], capture_output=True)
         return byte[0]
 
     def test_the_verity_usr_boots(self):
@@ -1830,14 +1904,13 @@ class OnQemuVerity(OnQemu):
             return {"accepted": [{"label": label, "tpm_firmware_version": firmware,
                                   "pcrs": {"7": pcrs["7"], "12": pcr12}, "phases": {phase: {"11": built["pcr11"][phase]} for phase in attest.PHASES}}
                                  for label, built in images]}
-        loop, self.disk = self.partition(6)
-        for peer in ("b", "c"):
-            enrolment = unlock.Enrolment("a")
-            wrapped = unlock.contribute(self.contributions[peer], self.m1, peer, "a", enrolment.public, enrolment.fingerprint)
-            epoch, secret = enrolment.open(wrapped, peer)
-            unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
-        del local, secret
-        run(["losetup", "-d", loop], capture_output=True)
+        with self.attached_partitions(6) as (_, self.disk):
+            for peer in ("b", "c"):
+                enrolment = unlock.Enrolment("a")
+                wrapped = unlock.contribute(self.contributions[peer], self.m1, peer, "a", enrolment.public, enrolment.fingerprint)
+                epoch, secret = enrolment.open(wrapped, peer)
+                unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
+            del local, secret
         device = "/dev/disk/by-partlabel/regalia-root"
         credentials = {"regalia.unlock-local": sealed["unlock-local.cred"].encode() + b"\n",
                        "regalia.wg-boot-key": sealed["wg-boot.cred"].encode() + b"\n",
