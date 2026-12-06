@@ -26,9 +26,9 @@ var ErrCosmosSignDoc = errors.New("malformed canonical Cosmos SignDoc")
 //	  uint64 account_number  = 4;
 //	}
 //
-// TxBody.messages are length-delimited google.protobuf.Any; only
-// /cosmos.bank.v1beta1.MsgSend is decoded today, and only enough of the Any
-// envelope is read to confirm the type_url and lift the inner message bytes.
+// TxBody.messages are length-delimited google.protobuf.Any. Each is decoded by its type_url
+// (decodeCosmosMessage, cosmos_msgs.go): MsgSend, MsgDelegate and the console funding-wallet set
+// (regalia-kms-bze.1). Any other type is refused.
 // A REPEATED SIGNDOC FIELD IS REFUSED, AND FIELD 1 IS WHY.
 //
 // Every field here was last-wins in silence. body_bytes twice means the signature covers bytes
@@ -399,8 +399,8 @@ func parseFee(input []byte) ([]Coin, uint64, error) {
 }
 
 // parseTxBodyMessages decodes the TxBody envelope and lifts the inner message
-// payloads out of each google.protobuf.Any. Only the message types that policy
-// can meaningfully check (currently /cosmos.bank.v1beta1.MsgSend) are decoded.
+// payloads out of each google.protobuf.Any. Only the message types policy can
+// check are decoded (decodeCosmosMessage); any other type is refused.
 func parseTxBodyMessages(input []byte) ([]CosmosMessage, error) {
 	var messages []CosmosMessage
 	err := walkFields(input, func(tag, wire uint64, value []byte) error {
@@ -411,22 +411,11 @@ func parseTxBodyMessages(input []byte) ([]CosmosMessage, error) {
 		if err != nil {
 			return err
 		}
-		switch typeURL {
-		case "/cosmos.bank.v1beta1.MsgSend":
-			source, destination, amounts, err := decodeMsgSend(inner)
-			if err != nil {
-				return err
-			}
-			messages = append(messages, CosmosMessage{Type: typeURL, Source: source, Destination: destination, Amounts: amounts})
-		case "/cosmos.staking.v1beta1.MsgDelegate":
-			source, destination, amounts, err := decodeMsgDelegate(inner)
-			if err != nil {
-				return err
-			}
-			messages = append(messages, CosmosMessage{Type: typeURL, Source: source, Destination: destination, Amounts: amounts})
-		default:
-			return fmt.Errorf("%w: unsupported message type %q", ErrCosmosSignDoc, typeURL)
+		message, err := decodeCosmosMessage(typeURL, inner, false)
+		if err != nil {
+			return err
 		}
+		messages = append(messages, message)
 		return nil
 	})
 	if err != nil {
@@ -498,11 +487,20 @@ func decodeAny(input []byte) (string, []byte, error) {
 		seenVal bool
 	)
 	err := walkLengthDelimited(input, func(tag uint64, field []byte) error {
+		// A REPEATED type_url OR value IS REFUSED (regalia-kms-bze.1), not resolved last-wins: two
+		// type_urls are two claims about what the bytes are, and the one this parser dispatched on
+		// need not be the one another reader acts on.
 		switch tag {
 		case 1:
+			if seenURL {
+				return fmt.Errorf("%w: Any.type_url appears twice", ErrCosmosSignDoc)
+			}
 			typeURL = string(field)
 			seenURL = true
 		case 2:
+			if seenVal {
+				return fmt.Errorf("%w: Any.value appears twice", ErrCosmosSignDoc)
+			}
 			value = append([]byte(nil), field...)
 			seenVal = true
 		default:

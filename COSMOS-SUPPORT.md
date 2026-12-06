@@ -25,14 +25,44 @@ proves the wire shape outside the repository's hand-written test encoder.
 
 ## Message support
 
-| message type | decoded fields | status |
-|---|---|---|
-| `/cosmos.bank.v1beta1.MsgSend` | source, destination, denomination, decimal amount | implemented and tested |
-| `/cosmos.staking.v1beta1.MsgDelegate` | delegator, validator, denomination, decimal amount | implemented and tested |
-| every other message type | none | refused until a dedicated parser and policy tests exist |
+Every message type below is decoded by a strict per-type schema (`internal/policy/cosmos_msgs.go`):
+an unknown field, a non-repeated field given twice, a wrong wire type, an out-of-range `uint32`, and an
+enum value the schema does not name are refused at every depth, before policy and before the token.
+A repeated enum is accepted packed (the chain's gogoproto encoder) and unpacked (the console's
+TypeScript encoder writes `Deposit.sources` one tagged varint per element); both are the same list.
 
-The parser currently rejects unknown `Any` type URLs rather than passing opaque messages to a
-signer. This is intentional: a policy cannot constrain a message it cannot inspect.
+| message type | decoded and judged | counterparty (`message_rules`) | coins counted | status |
+|---|---|---|---|---|
+| `/cosmos.bank.v1beta1.MsgSend` | source, destination, coins | top-level `destinations` | amount | implemented and tested |
+| `/cosmos.staking.v1beta1.MsgDelegate` | delegator, validator, coin | top-level `destinations` | amount | implemented and tested |
+| `/cosmos.authz.v1beta1.MsgGrant` | granter, grantee, authorization type (only `/akash.escrow.v1.DepositAuthorization`), scopes, spend limits, expiration (decoded, not judged) | grantee | `spend_limits`, plus a positive deprecated `spend_limit` | implemented and tested |
+| `/cosmos.feegrant.v1beta1.MsgGrantAllowance` | granter, grantee, allowance type (only `BasicAllowance`), spend limit | grantee | `spend_limit`; an empty one (unlimited) is refused by policy | implemented and tested |
+| `/cosmos.authz.v1beta1.MsgRevoke` | granter, grantee, revoked `msg_type_url` | grantee | none (zero-value) | implemented and tested |
+| `/cosmos.feegrant.v1beta1.MsgRevokeAllowance` | granter, grantee | grantee | none (zero-value) | implemented and tested |
+| `/cosmos.authz.v1beta1.MsgExec` | grantee (the signer), one level of executed messages, each decoded and judged by its own rule | executed messages' granters | the executed messages' coins | implemented and tested |
+| `/akash.bme.v1.MsgMintACT` | owner, recipient, coins burned | recipient | coins burned | implemented and tested |
+| `/akash.escrow.v1.MsgAccountDeposit` | signer, escrow scope, account owner (from `xid`), amount, sources of funds | account owner | deposit amount | implemented and tested |
+| `/akash.deployment.v1beta4.MsgCreateDeployment` | owner, groups (full resource schema), hash, deposit, sources of funds | none | deposit amount | implemented and tested |
+| `/akash.deployment.v1beta4.MsgUpdateDeployment` | owner, hash | none | none (zero-value) | implemented and tested |
+| `/akash.deployment.v1beta4.MsgCloseDeployment` | owner | none | none (zero-value) | implemented and tested |
+| `/akash.market.v1beta5.MsgCreateLease` | owner, bid (dseq, gseq, oseq, provider, bseq) | provider | none (zero-value) | implemented and tested |
+| `/akash.cert.v1.MsgCreateCertificate` | owner, certificate, public key (both required) | none | none (zero-value) | implemented and tested |
+| every other message type | none | | | refused until a dedicated parser and policy tests exist |
+
+The parser rejects unknown `Any` type URLs rather than passing opaque messages to a signer, and an
+`Any` carrying `type_url` or `value` twice. This is intentional: a policy cannot constrain a
+message it cannot inspect. For the same reason a `MsgGrant` of any other authorization (a bank
+`SendAuthorization`, a `GenericAuthorization`) and a fee allowance other than `BasicAllowance` are
+refused at parse, not measured as granting nothing, and a `MsgExec` executing a `MsgExec` is refused.
+
+Known limits, recorded rather than implied: a grant's and an allowance's expiration and a
+deployment's group prices are decoded and schema-checked but not judged by policy (the deposit bounds
+what a deployment can spend); `TxBody` memo and `timeout_height` are still refused.
+
+Each type has an upstream-generated fixture in
+[`internal/policy/testdata/cosmos-msgs`](internal/policy/testdata/cosmos-msgs); CI regenerates them with
+the upstream Go bindings ([`tools/cosmosmsgfixtures`](tools/cosmosmsgfixtures)) and fails on any byte
+difference.
 
 ## Policy semantics currently enforced
 
@@ -46,11 +76,44 @@ signer. This is intentional: a policy cannot constrain a message it cannot inspe
 - durable UTC-day denomination caps;
 - replay nonce reservation;
 - verified approver signatures;
-- canonical SignDoc parsing before policy and hardware.
+- canonical SignDoc parsing before policy and hardware;
+- per-type message rules (`cosmos.message_rules`, below);
+- a policy that lists `application/vnd.cosmos.tx+protobuf` with no `cosmos` section is refused at
+  load: it would sign SignDocs with none of these limits applied.
 - SHA-256 hashing of the canonical SignDoc before the hardware signing operation. The token signs
   that digest with pre-hashed ECDSA (`CKM_ECDSA`), so the signature is over exactly the digest a
   Cosmos verifier computes;
 - in-daemon verification of every signature before success (below).
+
+### Message rules
+
+Every listed message type other than `MsgSend` and `MsgDelegate` needs an entry in
+`cosmos.message_rules`, keyed by type URL, and every dimension that type has must be named
+explicitly. There are no wildcards: an empty list, `*`, an empty string, or a duplicate refuses the
+policy at load, as does a dimension the type does not have, a value the parser can never produce, a
+rule for a type nothing lists, and a misspelt key.
+
+| dimension | types that have it | judged under |
+|---|---|---|
+| `counterparties` | MsgGrant, MsgGrantAllowance, MsgRevoke, MsgRevokeAllowance, MsgMintACT, MsgAccountDeposit, MsgCreateLease; on MsgExec, the granters it may act for | `cosmos-destination` (`cosmos-source` for MsgExec) |
+| `authorizations` | MsgGrant, MsgGrantAllowance (authorization type), MsgRevoke (revoked type URL) | `cosmos-message` |
+| `scopes` | MsgGrant (`deployment`, `bid`), MsgAccountDeposit (`deployment`, `bid`) | `cosmos-message` |
+| `deposit_sources` | MsgAccountDeposit, MsgCreateDeployment (`balance`, `grant`) | `cosmos-message` |
+| `inner_types` | MsgExec | `cosmos-message` |
+| `zero_value` | required `true` on every type that moves no coins (revokes, update, close, lease, certificate); refused on any other | `cosmos-message` |
+
+A value-bearing message carrying no coins is refused (an unlimited fee allowance is the case that
+matters). A zero-value message carrying coins is refused. Granted authority (grant spend limits, fee
+allowance limits) counts toward `max_per_transaction` and the durable daily cap exactly as moved coins
+do, so authority cannot be granted past the day's cap across many transactions.
+
+`MsgExec` is evaluated one level deep: each executed message must be a type listed in the exec
+rule's `inner_types`, is judged by its own rule for counterparties, scopes and sources of funds, adds
+its coins to the totals, and may not itself execute anything. A type may be listed in `inner_types`
+without being in `message_types`, which admits it only when executed. The top-level `destinations`
+list governs only `MsgSend` and `MsgDelegate`, and a policy that sets it without listing either is
+refused. A worked policy is
+[`internal/policy/testdata/cosmos-msgs/console-policy.json`](internal/policy/testdata/cosmos-msgs/console-policy.json).
 
 ## Signature verification before success
 
