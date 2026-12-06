@@ -210,7 +210,8 @@ inaccessible. Boot the current UKI again to confirm service resumes (#65, sectio
 The ceremony runs on an air-gapped laptop; the PIN must reach each KMS host's TPM. Instead of typing
 it at the site, it travels **encrypted to a key that lives only in that host's TPM**:
 
-1. **Commissioning, on the host:** `sudo deploy/seal-hsm-pin.sh --init-import-key` creates an
+1. **Commissioning, on the host:** `sudo deploy/seal-hsm-pin.sh --init-import-key --ak-credential CRED.bin`
+   opens a fresh verifier credential, creates and certifies an
    ECC P-256 storage key inside the TPM (`fixedTPM`, `fixedParent`, `sensitiveDataOrigin`: made
    there, never leaves; `restricted|decrypt`, AES-128-CFB: a parent for TPM2_Import), persists it
    (default handle `0x81000101`) and writes its public key and SHA-256 fingerprint. Copy the

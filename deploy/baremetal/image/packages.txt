@@ -72,6 +72,8 @@ git | uki.Checkout: the build's provenance, read at signing on the laptop (uki.p
 keyctl | uki.py purges systemd-measure's cached PIN on the laptop
 gpgv | debverify: the initrd builder's archive check
 zstd | debverify: the initrd builder's package check
+dpkg-deb | bootpins: the builder extracts the kernel and EFI stub from verified packages
+tar | bootpins: the builder extracts the pinned boot payloads
 pkcheck | os_probe only looks for polkit, which the image does not ship (absence is the expected answer)
 
 [not-on-host]

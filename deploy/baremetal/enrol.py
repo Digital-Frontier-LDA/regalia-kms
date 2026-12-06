@@ -248,11 +248,11 @@ def identity(journal, directory, run, owner_auth=None):
         if ek_h not in persistent_handles(run):
             _run(["tpm2_createek", "-c", attest.EK_HANDLE, "-G", "rsa", "-u", os.path.join(d, "ek.pub")], run, text=True)
         ctx, ak_pub = os.path.join(d, "ak.ctx"), os.path.join(d, "ak.pub")
-        _run(["tpm2_createak", "-C", attest.EK_HANDLE, "-c", ctx, "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", ak_pub],
-             run, text=True)
+        attest.create_ak(ctx, ak_pub, run=run)
         with open(ak_pub, "rb") as f:
             ak_blob = f.read()
-        ak_name = attest.name_of(attest.public_area(ak_blob, "the AK")).hex()
+        name, _ = attest.ak_identity(ak_blob, require_noda=True)
+        ak_name = name.hex()
         journal.doc["steps"]["identity"]["ak_name"] = ak_name       # recorded BEFORE it is made persistent
         _atomic_json(journal.path, journal.doc)
         with ownerauth.owner_call(owner_auth) as (owner, kw):

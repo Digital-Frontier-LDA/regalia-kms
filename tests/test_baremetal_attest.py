@@ -875,7 +875,12 @@ class Node(unittest.TestCase):
                     os.environ["TPM2TOOLS_TCTI"] = tcti
                 self.calls = []
                 attest.node_init(self.d, run=self.run_tool)
-                self.assertEqual([c[0] for c in self.calls][:3], ["tpm2_createek", "tpm2_createak", "tpm2_evictcontrol"])
+                expected = ("createek", "startauthsession", "policysecret", "create",
+                            "startauthsession", "policysecret", "load", "evictcontrol")
+                self.assertEqual([c[0] for c in self.calls if c[0] != "tpm2_flushcontext"],
+                                 ["tpm2_" + command for command in expected])
+                create = next(c for c in self.calls if c[0] == "tpm2_create")
+                self.assertEqual(int(create[create.index("-a") + 1], 0), 0x00050472)
                 self.assertEqual(["tpm2_flushcontext", "-t"] in self.calls, flushed)
 
     def test_a_bad_pcr_list_or_a_tpm_failure_is_a_refusal(self):
