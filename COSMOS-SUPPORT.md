@@ -79,7 +79,8 @@ difference.
 - canonical SignDoc parsing before policy and hardware;
 - per-type message rules (`cosmos.message_rules`, below);
 - a policy that lists `application/vnd.cosmos.tx+protobuf` with no `cosmos` section is refused at
-  load: it would sign SignDocs with none of these limits applied.
+  load, whatever its key type (secp256k1, p256, ed25519): it would sign SignDocs with none of these
+  limits applied.
 - SHA-256 hashing of the canonical SignDoc before the hardware signing operation. The token signs
   that digest with pre-hashed ECDSA (`CKM_ECDSA`), so the signature is over exactly the digest a
   Cosmos verifier computes;
