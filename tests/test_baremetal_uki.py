@@ -1011,6 +1011,18 @@ class Verify(Case):
         self.assertIn("is larger than %d bytes" % m.MAX_BYTES, err.getvalue())
         verify.assert_not_called()
 
+    def test_staging_verification_receipt_refuses_an_inventory_override(self):
+        record = self.write("record.json", json.dumps(self.record).encode())
+        inventory = self.write("other-inventory.txt", b"TEST alternate inventory\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(uki, "verify") as verify, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(uki.main(["verify", "--image", self.image, "--record", record, "--initrd-pub", self.key("initrd", "pub"),
+                                       "--system-pub", self.key("system", "pub"), "--secure-boot-cert", self.key("secure_boot", "crt"),
+                                       "--initrd-inventory", inventory, "--print-record-sha256"]), 1)
+        verify.assert_not_called()
+        self.assertIn("default initrd inventory", err.getvalue())
+        self.assertNotIn("Verified build record SHA-256", out.getvalue())
+
     def test_secure_boot_verifier_uses_the_measured_image_and_certificate_bytes(self):
         cert = self.write("secure-boot-copy.crt", uki.read(self.key("secure_boot", "crt")))
         image_bytes, cert_bytes = uki.read(self.image), uki.read(cert)

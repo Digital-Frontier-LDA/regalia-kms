@@ -210,6 +210,54 @@ class Signing(Case):
                                         self.root)["epoch"], 3)
         self.assertEqual([r["epoch"] for r in self.record()], [2, 3])
 
+    def test_chain_output_failure_reports_the_envelope_already_written_and_recorded(self):
+        write_new = tool._write_new
+        out = os.path.join(self.d, "e2.json")
+        chain_out = os.path.join(self.d, "chain2.json")
+        calls = []
+
+        def fail_on_second_write(*args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == 2:
+                raise OSError(28, "TEST chain write failed")
+            return write_new(*args, **kwargs)
+
+        with unittest.mock.patch.object(tool, "_write_new", side_effect=fail_on_second_write), self.assertRaises(m.Refused) as refused:
+            self.sign(chain_out="chain2.json")
+        message = str(refused.exception)
+        for expected in (out, chain_out, "signature recorded", "append", "by hand", "do not sign this epoch again"):
+            self.assertIn(expected, message)
+        self.assertEqual(self.record()[0]["epoch"], 2)
+        envelope = tool.read_json(out, m.MAX_BYTES)
+        self.assertEqual(m.accept(self.current, envelope, self.root)["epoch"], 2)
+        self.assertFalse(os.path.exists(chain_out))
+
+    def test_signing_outputs_use_and_flush_the_held_parent_after_a_path_swap(self):
+        publish = os.path.join(self.d, "publish")
+        moved = os.path.join(self.d, "moved")
+        os.mkdir(publish, 0o700)
+        original = os.stat(publish)
+        real_sync = os.fsync
+        synced = []
+
+        def replace_before_opening_signer():
+            os.rename(publish, moved)
+            os.mkdir(publish, 0o700)
+            return self.signer()
+
+        def record_sync(fd):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (original.st_dev, original.st_ino):
+                synced.append(set(os.listdir(fd)))
+            real_sync(fd)
+
+        with unittest.mock.patch.object(tool.os, "fsync", side_effect=record_sync):
+            envelope = self.sign(out="publish/e2.json", chain_out="publish/chain2.json", open_signer=replace_before_opening_signer)
+        self.assertEqual(os.listdir(publish), [])
+        self.assertEqual(synced, [{"e2.json"}, {"e2.json", "chain2.json"}])
+        self.assertEqual(tool.read_json(os.path.join(moved, "e2.json"), m.MAX_BYTES), envelope)
+        self.assertEqual(tool.read_json(os.path.join(moved, "chain2.json"), m.MAX_CHAIN_BYTES), self.chain + [envelope])
+
     def test_a_revocation_key_on_a_token_signs_a_restrictive_change(self):
         revocation = {"alg": "ecdsa-p256", "key": self.root["key"]}
         other, other_root = tk.p256()
