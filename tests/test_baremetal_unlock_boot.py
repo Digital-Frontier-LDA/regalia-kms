@@ -11,6 +11,7 @@ their software TPMs), here each in a network namespace of its own with the host 
 mesh of e2e/wg-boot-netns.sh. The guest's TPM is the software TPM `a`, handed to QEMU."""
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -431,6 +432,16 @@ class EspMountFailure(unittest.TestCase):
         part, after = wait_for_partition("/dev/loop7", 1, exists=lambda path: clock.now >= 0.3, clock=clock, sleep=clock.sleep)
         self.assertAlmostEqual(after, 0.3, places=6)
 
+    def test_a_stray_regular_file_is_not_a_ready_partition(self):
+        clock = self.Clock()
+        with tempfile.TemporaryDirectory() as directory:
+            loop = Path(directory) / "loop7"
+            stray = loop.with_name("loop7p6")
+            stray.touch()
+            part, after = wait_for_partition(str(loop), 6, timeout=0.1, clock=clock, sleep=clock.sleep)
+        self.assertEqual(part, str(stray))
+        self.assertIsNone(after)
+
     def test_partition_refuses_to_return_a_missing_var_device(self):
         host = OnQemu()
         host.image = "/w/disk.img"
@@ -452,6 +463,40 @@ class EspMountFailure(unittest.TestCase):
             ("udevadm", "info"): "udev database entry\n",
         }
         return subprocess.CompletedProcess(argv, 0, output.get(tuple(argv[:2]), ""), "")
+
+    def test_a_failed_loop_detach_is_reported_without_raising(self):
+        host = OnQemu()
+        host.image = "/w/disk.img"
+        said = io.StringIO()
+
+        def fake_run(argv, **kwargs):
+            if argv[:2] == ["losetup", "-d"]:
+                return subprocess.CompletedProcess(argv, 5, "", "device busy\n")
+            return self.host_command(argv, **kwargs)
+
+        with patch.object(sys.modules[__name__], "run", side_effect=fake_run), redirect_stderr(said):
+            host.detach_loop("/dev/loop7")
+        self.assertIn("losetup -d /dev/loop7 failed (rc=5)", said.getvalue())
+
+    def test_var_cleanup_reports_a_failed_close_without_raising(self):
+        module = sys.modules[__name__]
+
+        def fake_run(argv, **kwargs):
+            if argv[:2] == ["cryptsetup", "close"]:
+                return subprocess.CompletedProcess(argv, 7, "", "mapping busy\n")
+            return self.host_command(argv, **kwargs)
+
+        for method, args in (("var_rename", ([],)), ("var_write", ("fixture", b"fixture"))):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
+                host = OnQemuVerity()
+                host.d, host.image = directory, "/w/disk.img"
+                said = io.StringIO()
+                with (patch.object(module, "run", side_effect=fake_run),
+                      patch.object(module, "wait_for_partition", return_value=("/dev/loop7p6", 0)),
+                      redirect_stderr(said)):
+                    getattr(host, method)(*args)
+                    host.doCleanups()
+                self.assertIn("cryptsetup close /dev/mapper/regalia-e2e-var failed (rc=7)", said.getvalue())
 
     def test_a_missing_esp_never_mounts_and_reports_host_diagnostics(self):
         host = OnQemu()
