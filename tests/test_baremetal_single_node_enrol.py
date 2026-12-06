@@ -460,7 +460,7 @@ class BootstrapRefusal(unittest.TestCase):
                 patch.object(enrol, "first_epoch", lambda envelopes, root_key, node_id: counter), \
                 patch.object(enrol, "commit_owner_auth", lambda *a, **k: None), \
                 patch.object(enrol, "signing_note", lambda directory, manifest_: None), \
-                patch.object(enrol, "hold_restore_pending", lambda *a, **k: False), \
+                patch.object(enrol, "hold_restore_pending", lambda *a, **k: self.fail("restore-pending reached before the refusal")), \
                 patch.object(enrol, "install_config", lambda *a, **k: self.fail("install_config wrote before the refusal")):
             result = {"error": None, "writes": None}
             try:
@@ -480,6 +480,14 @@ class BootstrapRefusal(unittest.TestCase):
                                   "topology": {"profile": membership.SINGLE_NODE}}, counter=1)
         self.assertIn("--bootstrap is the network's genesis", result["error"])
         self.assertEqual(result["writes"], [])
+
+    def test_single_node_epoch_one_without_bootstrap_refuses_before_any_write(self):
+        manifest = {"schema": membership.SCHEMA_V5, "epoch": 1, "topology": {"profile": membership.SINGLE_NODE}}
+        before = os.stat(self.d + "/journal.json").st_mtime_ns
+        result = self.run_commit(manifest, bootstrap=False, counter=1)
+        self.assertIn("requires --bootstrap", result["error"])
+        self.assertEqual(result["writes"], [])
+        self.assertEqual(os.stat(self.d + "/journal.json").st_mtime_ns, before)
 
     def test_a_replacement_refuses_before_any_write(self):
         """The manifest is a replacement (--replace typed): its old node held the history, so it is not a first bring-up.

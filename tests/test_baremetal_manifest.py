@@ -169,6 +169,38 @@ class Signing(Case):
         with open(record) as stream:
             self.assertEqual(stream.read(), "TEST replacement\n")
 
+    def test_an_audit_record_unlinked_during_signing_prevents_publication(self):
+        record = os.path.join(self.state, tool.RECORD)
+        other = record + "-replacement"
+        for path, contents in ((record, ""), (other, "TEST replacement\n")):
+            with open(path, "w") as stream:
+                stream.write(contents)
+            os.chmod(path, 0o600)
+
+        def replace_after_signing(signature):
+            os.replace(other, record)
+            return signature
+
+        self.refused("signing record was unlinked", self.sign,
+                     open_signer=self.bad_signer(replace_after_signing), chain_out="chain2.json")
+        self.assertIn("sign", self.fake.calls)
+        for name in ("e2.json", "chain2.json"):
+            self.assertFalse(os.path.exists(os.path.join(self.d, name)))
+        with open(record) as stream:
+            self.assertEqual(stream.read(), "TEST replacement\n")
+
+    def test_failed_manifest_output_cleanup_reports_the_file_and_keeps_the_write_error(self):
+        out = os.path.join(self.d, "partial.json")
+        failure = OSError(28, "TEST write failed")
+        err = io.StringIO()
+        with unittest.mock.patch.object(tool.os, "unlink", side_effect=PermissionError(13, "TEST cleanup denied")), \
+                unittest.mock.patch.object(tool, "_write_all", side_effect=failure), \
+                unittest.mock.patch("sys.stderr", err), self.assertRaises(OSError) as caught:
+            tool._write_new(out, b"TEST")
+        self.assertIs(caught.exception, failure)
+        self.assertIn(out, err.getvalue())
+        self.assertIn("TEST cleanup denied", err.getvalue())
+
     def test_two_manifests_in_one_session_approve_then_retire(self):
         self.sign(chain_out="chain2.json")
         chain2 = tool.read_json(os.path.join(self.d, "chain2.json"), m.MAX_CHAIN_BYTES)

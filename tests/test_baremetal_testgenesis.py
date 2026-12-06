@@ -229,6 +229,8 @@ class Outputs(Case):
         self.assertRegex(summary["session"], r"^[0-9a-f]{32}$")
         self.assertIn("--offline-session " + summary["session"] + " --state-dir TEST-signing-state", readme)
         self.assertIn("--key-fd 3", readme)
+        self.assertLess(readme.index("sha256sum -c TEST-SHA256SUMS"), readme.index("manifest sign --genesis"))
+        self.assertIn("manifest sign appends to TEST-signing-state/signing-record.jsonl", readme)
         with open(os.path.join(self.out, "TEST-SHA256SUMS")) as f:
             sums = dict(reversed(line.rstrip("\n").split("  ", 1)) for line in f)
         self.assertEqual(sorted(sums), [n for n in names if n != "TEST-SHA256SUMS"])
@@ -388,6 +390,20 @@ class Guard(Case):
         self.assertIn("is not on the TEST allow-list", err.getvalue())
         self.assertFalse(os.path.lexists(self.out))
 
+    def test_digit_first_node_id_is_refused_before_reading_the_root_key(self):
+        cfg = site()
+        cfg["boot_mesh"]["node_id"] = "1alder"
+        with mock.patch.object(testgenesis, "read_root_private", wraps=testgenesis.read_root_private) as read_key:
+            self.refused("node ID", self.generate, node_id="1alder", site=cfg)
+            read_key.assert_not_called()
+        self.assertFalse(os.path.lexists(self.out))
+
+    def test_generate_refuses_the_device_alias_too(self):
+        with mock.patch.object(testgenesis, "read_root_private", wraps=testgenesis.read_root_private) as read_key:
+            self.refused("--device", self.generate, device="/dev/mapper/root")
+            read_key.assert_not_called()
+        self.assertFalse(os.path.lexists(self.out))
+
     def test_the_private_key_must_be_the_named_roots_and_private(self):
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -444,7 +460,11 @@ class Guard(Case):
 
 class Directory(Case):
     def test_output_validates_the_open_directory_before_changing_it(self):
-        os.mkdir(self.out, 0o755)
+        old_umask = os.umask(0o077)
+        try:
+            os.mkdir(self.out, 0o755)
+        finally:
+            os.umask(old_umask)
         held = os.stat(self.out)
         real_fstat = os.fstat
 
@@ -514,6 +534,26 @@ class Directory(Case):
         with mock.patch.object(testgenesis, "verify_outputs", interrupted), self.assertRaises(KeyboardInterrupt):
             self.generate()
         self.assertFalse(os.path.lexists(self.out))
+
+    def test_interrupted_cleanup_reports_leftovers_and_preserves_the_interrupt(self):
+        real_unlink = os.unlink
+        err = io.StringIO()
+        interrupted = KeyboardInterrupt()
+
+        def stuck(name, *args, **kwargs):
+            if name == "TEST-lockout.value":
+                raise PermissionError(13, "TEST cleanup denied")
+            return real_unlink(name, *args, **kwargs)
+
+        with mock.patch.object(testgenesis, "verify_outputs", side_effect=interrupted), \
+                mock.patch.object(testgenesis.os, "unlink", side_effect=stuck), \
+                redirect_stderr(err), self.assertRaises(KeyboardInterrupt) as caught:
+            self.generate()
+        self.assertIs(caught.exception, interrupted)
+        self.assertIn("INCOMPLETE", err.getvalue())
+        self.assertIn(self.out, err.getvalue())
+        self.assertIn("TEST-lockout.value", err.getvalue())
+        self.assertEqual(os.listdir(self.out), ["TEST-lockout.value"])
 
     def test_what_cannot_be_removed_is_named(self):
         def failing(*_):
@@ -674,6 +714,18 @@ class CommandLine(Case):
 
 
 class StagingRunbook(unittest.TestCase):
+    def test_staging_uki_verification_uses_the_default_initrd_inventory(self):
+        readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
+        verify = readme.split("### Verify the staging UKI before generation", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("default initrd inventory", verify)
+        self.assertNotIn("--initrd-inventory", verify.split("```bash", 1)[1].split("```", 1)[0])
+
+    def test_first_staging_enrolment_uses_bootstrap_and_recovers_an_old_marker(self):
+        readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
+        staging = readme.split("### Approve the enrolled ESP measurements", 1)[1]
+        self.assertIn("enrol commit --bootstrap", staging)
+        self.assertIn("restore-pending", staging)
+
     def test_testgenesis_command_uses_the_enrolment_device(self):
         readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
         example = readme.split("### Generate the TEST bundle\n\n", 1)[1].split("\n\n", 1)[0]
