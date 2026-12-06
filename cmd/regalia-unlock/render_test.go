@@ -241,7 +241,7 @@ func (f *renderFixture) env() renderEnv {
 func TestAPolicyWrittenAnchorIsReadWithTheImagesOwnKey(t *testing.T) {
 	keys := map[string][]byte{}
 	for _, n := range []string{"1", "2"} {
-		raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "pcr-keys", "system-"+n+".pub.pem"))
+		raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "pcr-keys", "system-"+n+".pub"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -342,7 +342,7 @@ func singleRenderFixture(t *testing.T) (*renderFixture, map[string]any) {
 	f.files["/root-key.json"] = membership.Canonical(v["single_root_public"])
 	f.files["/creds/regalia.site"] = []byte(v["sites"].(map[string]any)["a, single-node"].(string))
 	f.files["ESP/"+chainOnESP] = membership.Canonical(chain)
-	key, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "pcr-keys", "system-1.pub.pem"))
+	key, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", "pcr-keys", "system-1.pub"))
 	if err != nil {
 		t.Fatal(err)
 	}
