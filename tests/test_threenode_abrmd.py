@@ -665,6 +665,101 @@ class AbrmdSupervision(unittest.TestCase):
         self.assertIn("e2e3: b powered off before a fresh admission counted its recovery", self.out.getvalue())
         self.said(self.c.abrmd_report)                                            # one death, no pending: no failure
 
+    def test_a_gated_read_is_refused_after_tpm_of_waits_out_a_restart(self):
+        """CodeRabbit on #800 (threenode.py:2507, Major): fresh() checked the gate, then tpm_of waited out the restart
+        that created the pending entry, and the read went through the new daemon as a real answer. The gate is checked
+        again after the read, so a restart waited out inside tpm_of is gated as well."""
+        self.c.services["b"] = ("sync", "wg-apply", "admission")
+        self.c._abrmd_supervised = True
+        self.c.manifest = {"epoch": 1, "schema": threenode.membership.QUORUM_SCHEMAS[0]}
+        held = types.SimpleNamespace(held=lambda: {"signatures": [{"party": "b"}]})
+        self.c.node = lambda name: types.SimpleNamespace(freshness=lambda: held)
+        restart = threading.Timer(0.3, lambda: self.c.supervise_abrmd("b"))      # while fresh() waits inside tpm_of
+        with unittest.mock.patch("deploy.baremetal.heartbeat.verify"), contextlib.redirect_stdout(self.out):
+            restart.start()
+            got = self.c.fresh(["b"], 1, 0.1)
+            restart.join(5)
+        self.assertEqual(got, {"b": False}, "a read through the restarted daemon was taken while its recovery was pending")
+        self.assertIn("e2e3: FAIL fresh() answered for b while its recovery from a tpm2-abrmd restart was pending", self.out.getvalue())
+        with self.assertRaisesRegex(RuntimeError, r"b: fresh\(\) answered while its recovery was pending"):
+            self.said(self.c.abrmd_report)
+
+    def test_the_pending_entry_exists_before_the_replacement_is_in_place(self):
+        """Whoever sees the replacement (tpm_of's wait) sees its recovery gated: the entry is made first."""
+        self.c.services["b"] = ("admission",)
+        seen = []
+        real = self.c.recovery_pending
+
+        class Watched(dict):
+            def __setitem__(inner, key, value):
+                seen.append(("pending", self.b.abrmd is self.spawned[-1][2]))
+                dict.__setitem__(inner, key, value)
+        self.c._abrmd_pending = Watched()
+        self.said(self.c.supervise_abrmd, "b")
+        self.assertEqual(seen, [("pending", False)], "the replacement was in place before its recovery was gated")
+        self.assertTrue(self.said(real, "b"))
+
+    def test_a_call_that_finds_the_replacement_already_in_place_does_not_wait_for_another(self):
+        """CodeRabbit on #800 (threenode.py:848): tpm_of saw the dead daemon, the supervisor put the replacement in place,
+        and the wait then waited for a change of the replacement (25 s) and failed the call. It waits on the daemon it
+        saw dead."""
+        self.c._abrmd_supervised = True
+        real, restarted = self.c.abrmd_death, []
+
+        def death_then_restart(name, *seen):
+            said = real(name, *seen)
+            if said and not restarted:
+                restarted.append(name)
+                self.said(self.c.supervise_abrmd, name)                          # the replacement, just after the look
+            return said
+        self.c.abrmd_death = death_then_restart
+        with unittest.mock.patch.object(threenode, "ABRMD_AWAIT_S", 1), self.c.tpm_of("b") as n:
+            self.assertIs(n.abrmd, self.spawned[0][2])
+
+    def test_a_rejected_replacement_that_ignores_sigterm_is_killed_and_kept_for_close(self):
+        """CodeRabbit on #800 (threenode.py:1013): terminate() and wait(10) under suppress(Exception) lost the handle of a
+        replacement that outlived SIGTERM. It is killed, and one whose exit is not confirmed even then is kept for close."""
+        self.answers = False
+        stubborn = []
+
+        class Stubborn(Replacement):
+            def terminate(inner):
+                stubborn.append("term")
+
+            def kill(inner):
+                stubborn.append("kill")
+
+            def wait(inner, timeout=None):
+                raise subprocess.TimeoutExpired("tpm2-abrmd", timeout)
+        self.c._abrmd_spawn = lambda n, flush=False: self.spawned.append((n.name, flush, Stubborn())) or self.spawned[-1][2]
+        self.said(self.c.supervise_abrmd, "b")
+        self.assertEqual(stubborn, ["term", "kill"])
+        self.assertEqual(self.c._abrmd_unreaped, [self.spawned[0][2]])
+        self.assertIn("e2e3: FAIL b's tpm2-abrmd: restart 1 of at most 2 did not answer", self.out.getvalue())
+
+    def test_a_restart_while_admission_starts_is_gated(self):
+        """CodeRabbit on #800 (threenode.py:1020): start() launched admission and recorded its services only after
+        _esp_advance, so a restart between them was not gated. It marks the services it starts first, under the guard."""
+        self.c.services["b"] = ()
+        self.c._abrmd_starting = {"b": ("sync", "wg-apply", "admission")}
+        self.said(self.c.supervise_abrmd, "b")
+        self.assertIn("b", self.c._abrmd_pending)
+
+    def test_a_second_restart_during_the_check_is_not_counted_by_the_first(self):
+        """CodeRabbit on #800 (threenode.py:1069): recovery_pending compared the files with one restart's time and then
+        deleted whatever entry was there, a second restart's included. It removes only the entry it judged."""
+        self.pending()
+        since = self.c._abrmd_pending["b"]
+        document = self.admission(since + 5)
+        later = since + 100
+
+        def read(name):
+            self.c._abrmd_pending["b"] = later                                   # a second restart, during the read
+            return document
+        self.c._lease_document = read
+        self.assertTrue(self.said(self.c.recovery_pending, "b"))
+        self.assertEqual(self.c._abrmd_pending, {"b": later})
+
     def close_cluster(self):
         c = self.c
         c.members, c.audit, c.single, c.loops, c.work, c.stop_threads = (lambda: []), False, False, {}, self.work, False

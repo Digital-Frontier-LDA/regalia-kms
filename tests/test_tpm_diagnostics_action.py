@@ -104,8 +104,9 @@ class RecordedDeath(unittest.TestCase):
         self.assertEqual(path, os.path.join(self.root, "three-node-x", tpmdiag.DEATHS))
         import json
         self.assertEqual(json.load(open(path)), evidence)
-        done = subprocess.run(["find", self.root, "-maxdepth", "2", "-name", tpmdiag.DEATHS, "-print"], capture_output=True, text=True, check=True)
-        self.assertEqual(done.stdout.split(), [path])
+        # -print0, as found() above: a TMPDIR with a space in it is still one path (CodeRabbit on #800)
+        done = subprocess.run(["find", self.root, "-maxdepth", "2", "-name", tpmdiag.DEATHS, "-print0"], capture_output=True, check=True)
+        self.assertEqual([os.fsdecode(p) for p in done.stdout.split(b"\0") if p], [path])
 
     def test_every_fixture_job_runs_its_diagnostics_on_a_recorded_death(self):
         workflows = [os.path.join(ROOT_PATH, ".github", "workflows", w) for w in ("node-units.yml", "e2e-repro.yml")]
@@ -121,6 +122,19 @@ class RecordedDeath(unittest.TestCase):
                     for words in ("sudo find %s -maxdepth 2 -name %s" % (tpmdiag.KEEP_DIR, tpmdiag.DEATHS), 'echo "recorded=true" >> "$GITHUB_OUTPUT"'):
                         self.assertIn(words, detect["run"])
         self.assertGreaterEqual(len(seen), 11 + 2, seen)              # node-units' 11 fixture jobs and e2e-repro's two
+
+    def test_every_fixture_job_gives_its_scenario_the_job_summary(self):
+        """CodeRabbit on #800: sudo's env_reset drops GITHUB_STEP_SUMMARY, so the fixture's summary lines (a tpm2-abrmd
+        death, #592's absorbed flake) never reached the job's summary. Every fixture job's sudo keeps it."""
+        seen = 0
+        for workflow in ("node-units.yml", "e2e-repro.yml"):
+            for job, steps in fixture_jobs(os.path.join(ROOT_PATH, ".github", "workflows", workflow)).items():
+                for step in steps:
+                    for keep in re.findall(r"sudo --preserve-env=(\S+)", step.get("run", "")):
+                        seen += 1
+                        with self.subTest(workflow=workflow, job=job):
+                            self.assertIn("GITHUB_STEP_SUMMARY", keep.split(","))
+        self.assertGreaterEqual(seen, 11 + 2)
 
     def test_jobs_without_the_fixture_keep_their_diagnostics_on_failure_only(self):
         import yaml
