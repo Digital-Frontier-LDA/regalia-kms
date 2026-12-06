@@ -18,6 +18,7 @@ import re
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,13 +64,19 @@ def host_tpm_fault(console):
 PARTITION_WAIT = 5.0
 
 
-def wait_for_partition(loop, number, timeout=PARTITION_WAIT, exists=None, clock=None, sleep=None):
-    """Polls for <loop>p<number> after `losetup --partscan`. Returns (path, seconds it took to appear, or None if
-    it never did within `timeout`)."""
-    exists, clock, sleep = exists or os.path.exists, clock or time.monotonic, sleep or time.sleep
+def is_block_device(path):
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def wait_for_partition(loop, number, timeout=PARTITION_WAIT, is_block=None, clock=None, sleep=None):
+    """Wait for the partition's block device and return its path and appearance time."""
+    is_block, clock, sleep = is_block or is_block_device, clock or time.monotonic, sleep or time.sleep
     path, start = "%sp%d" % (loop, number), clock()
     while True:
-        if exists(path):
+        if is_block(path):
             return path, clock() - start
         if clock() - start >= timeout:
             return path, None
@@ -77,6 +84,14 @@ def wait_for_partition(loop, number, timeout=PARTITION_WAIT, exists=None, clock=
 
 
 run = tub.run
+
+
+def cleanup_device(argv, device):
+    """Report a cleanup command's failure without replacing the test result."""
+    result = run(argv, capture_output=True, text=True)
+    if result.returncode:
+        print(f"{' '.join(argv[:2])} {device} failed (rc={result.returncode}): "
+              f"{result.stderr.strip() or '(empty)'}", file=sys.stderr)
 
 
 def loop_probe(argv):
@@ -421,7 +436,7 @@ class EspMountFailure(unittest.TestCase):
 
     def test_a_partition_that_never_appears_is_measured_as_none_after_the_bound(self):
         clock = self.Clock()
-        part, after = wait_for_partition("/dev/loop7", 1, exists=lambda path: False, clock=clock, sleep=clock.sleep)
+        part, after = wait_for_partition("/dev/loop7", 1, is_block=lambda path: False, clock=clock, sleep=clock.sleep)
         self.assertEqual(part, "/dev/loop7p1")
         self.assertIsNone(after)
         self.assertGreaterEqual(clock.now, PARTITION_WAIT)
@@ -429,7 +444,7 @@ class EspMountFailure(unittest.TestCase):
 
     def test_a_partition_that_appears_late_reports_how_long_it_took(self):
         clock = self.Clock()
-        part, after = wait_for_partition("/dev/loop7", 1, exists=lambda path: clock.now >= 0.3, clock=clock, sleep=clock.sleep)
+        part, after = wait_for_partition("/dev/loop7", 1, is_block=lambda path: clock.now >= 0.3, clock=clock, sleep=clock.sleep)
         self.assertAlmostEqual(after, 0.3, places=6)
 
     def test_a_stray_regular_file_is_not_a_ready_partition(self):
@@ -735,7 +750,7 @@ class OnQemu(tub.OnSwtpm):
         # A freed loop name may now be in use for another image.
         attached = run(["losetup", "-n", "-O", "BACK-FILE", loop], capture_output=True, text=True).stdout.strip()
         if attached and os.path.realpath(attached) == os.path.realpath(self.image):
-            run(["losetup", "-d", loop], capture_output=True)
+            cleanup_device(["losetup", "-d", loop], loop)
 
     def partition(self, *numbers):
         """Attach the powered-off guest's disk and return only partitions the host published."""
@@ -1502,7 +1517,7 @@ class OnQemuVerity(OnQemu):
                 finally:
                     self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
             finally:
-                run(["cryptsetup", "close", name], capture_output=True)
+                cleanup_device(["cryptsetup", "close", name], "/dev/mapper/" + name)
 
     def var_write(self, name, content, mode=None, group=None):
         """Writes `content` to `name` on the guest's /var (the LUKS2 volume, partition 6) while it is off, the
@@ -1530,7 +1545,7 @@ class OnQemuVerity(OnQemu):
                 finally:
                     self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
             finally:
-                run(["cryptsetup", "close", "regalia-e2e-var"], capture_output=True)
+                cleanup_device(["cryptsetup", "close", "regalia-e2e-var"], "/dev/mapper/regalia-e2e-var")
 
     def _guest_gid(self, name):
         """The gid of `name` in the image's factory /etc/group (the guest's, not the runner's): the image's
