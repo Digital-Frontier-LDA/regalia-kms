@@ -1518,6 +1518,14 @@ Descriptor 3 is a pipe carrying the TEST root PEM. The signing prompts read the 
 (`/dev/tty`). Type the full `root_fingerprint` from the checked TEST bundle and then the displayed epoch and
 eight-character digest prefix. Verify the signed chain before enrollment.
 
+If `manifest sign` reports a recorded signature and a failed `--out` write, stop the ceremony.
+Keep `TEST-signing-state/signing-record.jsonl`, the proposal and any input chain for the ceremony owner.
+The audit line contains the manifest digest and verification status. Recovery requires a surviving copy of
+the original signed envelope. Verify it as the tip of the recovered chain with `manifest verify` and compare
+the reported digest to the audit line. At genesis that chain is a list containing the original epoch-1 envelope.
+The chain requires consecutive epochs. If only the audit line survives, keep the ceremony stopped for review.
+Do not sign the epoch again or skip to the next one. This also applies to the epoch-2 signing step below.
+
 ### Check the PKCS#11 owner signer before enrollment
 
 Import the generated Ed25519 key for the role that will unlock into a dedicated staging TEST token. The generator
