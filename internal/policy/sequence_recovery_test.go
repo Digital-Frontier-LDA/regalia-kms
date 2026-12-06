@@ -1,0 +1,498 @@
+package policy
+
+// THE NAMED RECOVERY FOR A CONSUMED-BUT-UNCOMPLETED COSMOS SEQUENCE (regalia-kms-47g).
+//
+// A reservation spends its account sequence before the token is used, so a signature that never
+// lands on chain (CheckTx refused it, the broadcast was lost, the token result was indeterminate)
+// leaves the journal one or more sequences AHEAD of the chain. The journal refuses the sequence the
+// chain still expects as a repeat, and accepts the next one, which the chain refuses: the account is
+// wedged. RecoverSequence is the one supported way out. These tests pin its rules:
+//
+//   - it moves the next expected sequence BACK to what a trusted chain observation reports, and never
+//     forward, never below the first sequence this journal reserved for the account, and never to the
+//     value the journal already expects;
+//   - only an account query is a chain observation: a broadcast or CheckTx answer is refused;
+//   - each recovery of an account needs a newer observation than the last one, and the observed
+//     sequence may not go backwards between them;
+//   - it frees no nonce and no quota;
+//   - it is a hash-chained journal event, replayed and re-checked at every open and verification.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const recoveryChain = "akashnet-2"
+
+func recoveryKey(account uint64) string {
+	return fmt.Sprintf("%s\x00%d", recoveryChain, account)
+}
+
+// recoveryReservation is a Cosmos reservation for one account sequence, the shape Evaluate builds.
+func recoveryReservation(nonce string, account, sequence uint64) Reservation {
+	value := sequence
+	return Reservation{
+		PolicyID: "wallet", ObjectID: "wallet", Principal: "spiffe://regalia/workload/test",
+		Nonce: nonce, UTCDate: "2026-12-06",
+		Amounts: map[string]uint64{"uakt": 10}, DailyCaps: map[string]uint64{"uakt": 1_000_000},
+		Sequence: &value, SequenceKey: recoveryKey(account),
+	}
+}
+
+// trustedObservation is a recovery as the operator states it: an account query at a height.
+func trustedObservation(account, next, height uint64) SequenceRecovery {
+	return SequenceRecovery{
+		ChainID: recoveryChain, AccountNumber: account, ObservedNextSequence: next, ObservedHeight: height,
+		Source: SequenceObservationAccountQuery, Operator: "oncall-operator",
+		FailedRequestID: "0f1e2d3c-4b5a-4968-8776-655443322110", RecordedAt: "2026-12-06T20:00:00Z",
+	}
+}
+
+// wedgedState opens a journal whose account 42 reserved 7 and 8, neither of which landed: the
+// journal expects 9 and the chain still expects 7.
+func wedgedState(t *testing.T) (*FileState, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	for _, reservation := range []Reservation{
+		recoveryReservation("nonce_recovery_0007", 42, 7),
+		recoveryReservation("nonce_recovery_0008", 42, 8),
+	} {
+		if err := state.Reserve(context.Background(), reservation); err != nil {
+			t.Fatalf("reserving sequence %d: %v", *reservation.Sequence, err)
+		}
+	}
+	return state, path
+}
+
+func TestARecoveryReanchorsTheNextSequenceToTheChainsObservation(t *testing.T) {
+	state, _ := wedgedState(t)
+	ctx := context.Background()
+	// The wedge, as COSMOS-SUPPORT.md describes it: the chain's sequence is refused as a repeat.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_0007_retry", 42, 7)); !errors.Is(err, ErrSequence) {
+		t.Fatalf("before recovery the sequence the chain expects was not refused as a repeat: %v", err)
+	}
+	recorded, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000))
+	if err != nil {
+		t.Fatalf("a recovery from a trusted observation of a wedged account was refused: %v", err)
+	}
+	if recorded.ExpectedBefore != 9 {
+		t.Fatalf("the recovery recorded expected_before=%d, want the 9 the journal expected", recorded.ExpectedBefore)
+	}
+	for _, refused := range []uint64{6, 8, 9} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_refused_%d", refused), 42, refused)); !errors.Is(err, ErrSequence) {
+			t.Fatalf("after recovery to 7, sequence %d was not refused: %v", refused, err)
+		}
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_0007_again", 42, 7)); err != nil {
+		t.Fatalf("after recovery the chain's sequence 7 did not sign: %v", err)
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_0008_again", 42, 8)); err != nil {
+		t.Fatalf("after recovery the next sequence 8 did not follow 7: %v", err)
+	}
+}
+
+func TestARecoveryToSequenceZeroAcceptsOnlyZero(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// A new account's first transaction, refused at CheckTx: the chain still expects 0.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_first_0", 42, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 0, 10)); err != nil {
+		t.Fatalf("recovering a first transaction back to sequence 0 was refused: %v", err)
+	}
+	for _, refused := range []uint64{1, 5} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_zero_refused_%d", refused), 42, refused)); !errors.Is(err, ErrSequence) {
+			t.Fatalf("after recovery to 0, sequence %d was accepted: a recovery to zero must not leave the account with no expected sequence (%v)", refused, err)
+		}
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_zero_again", 42, 0)); err != nil {
+		t.Fatalf("after recovery to 0, sequence 0 did not sign: %v", err)
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_zero_then_1", 42, 1)); err != nil {
+		t.Fatalf("sequence 1 did not follow 0: %v", err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The same holds after a restart: the anchor at zero is replayed, not held only in memory.
+	path2 := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	again, err := OpenFileState(path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := again.Reserve(ctx, recoveryReservation("nonce_recovery_first_0", 42, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := again.RecoverSequence(ctx, trustedObservation(42, 0, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenFileState(path2)
+	if err != nil {
+		t.Fatalf("a journal holding a recovery to zero did not reopen: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.Reserve(ctx, recoveryReservation("nonce_recovery_zero_after_restart", 42, 3)); !errors.Is(err, ErrSequence) {
+		t.Fatalf("after a restart the zero anchor was lost and sequence 3 was accepted: %v", err)
+	}
+	if err := reopened.Reserve(ctx, recoveryReservation("nonce_recovery_zero_after_restart_0", 42, 0)); err != nil {
+		t.Fatalf("after a restart sequence 0 did not sign: %v", err)
+	}
+}
+
+func TestARecoverySurvivesReopenAndVerification(t *testing.T) {
+	state, path := wedgedState(t)
+	ctx := context.Background()
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	headSequence, headHash := state.Head()
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := VerifyState(path)
+	if err != nil {
+		t.Fatalf("a journal holding a recovery did not verify: %v", err)
+	}
+	if summary.Reservations != 2 || summary.SequenceRecoveries != 1 || summary.HeadSequence != 3 || summary.HeadSequence != headSequence || summary.HeadHash != headHash {
+		t.Fatalf("verification summary %+v, want 2 reservations, 1 sequence recovery, head 3 (%s)", summary, headHash)
+	}
+	reopened, err := OpenFileState(path)
+	if err != nil {
+		t.Fatalf("a journal holding a recovery did not reopen: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.Reserve(ctx, recoveryReservation("nonce_recovery_after_reopen_9", 42, 9)); !errors.Is(err, ErrSequence) {
+		t.Fatalf("after a reopen the recovery was lost: the pre-recovery sequence 9 was accepted (%v)", err)
+	}
+	if err := reopened.Reserve(ctx, recoveryReservation("nonce_recovery_after_reopen_7", 42, 7)); err != nil {
+		t.Fatalf("after a reopen the recovered sequence 7 did not sign: %v", err)
+	}
+}
+
+func TestARecoveryIsRefusedWhenThereIsNothingToRecover(t *testing.T) {
+	state, _ := wedgedState(t)
+	ctx := context.Background()
+	if _, err := state.RecoverSequence(ctx, trustedObservation(43, 0, 1000)); !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "nothing to recover") {
+		t.Fatalf("a recovery for an account the journal never reserved was not refused as nothing to recover: %v", err)
+	}
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 9, 1000)); !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "not wedged") {
+		t.Fatalf("a recovery to the sequence the journal already expects was not refused: %v", err)
+	}
+}
+
+func TestARecoveryNeverMovesTheSequenceForward(t *testing.T) {
+	state, _ := wedgedState(t)
+	_, err := state.RecoverSequence(context.Background(), trustedObservation(42, 12, 1000))
+	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "ahead") {
+		t.Fatalf("a recovery that would skip sequences 9..11 was not refused as the chain being ahead: %v", err)
+	}
+	if err := state.Reserve(context.Background(), recoveryReservation("nonce_recovery_forward_9", 42, 9)); err != nil {
+		t.Fatalf("a refused recovery changed the expected sequence: %v", err)
+	}
+}
+
+func TestARecoveryBelowTheFirstReservedSequenceIsRefused(t *testing.T) {
+	state, _ := wedgedState(t)
+	_, err := state.RecoverSequence(context.Background(), trustedObservation(42, 3, 1000))
+	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "first sequence") {
+		t.Fatalf("a recovery below the first sequence this journal reserved (7) was not refused: %v", err)
+	}
+}
+
+func TestARecoveryRefusesAnUntrustedObservationSource(t *testing.T) {
+	state, _ := wedgedState(t)
+	for _, source := range []string{"", "broadcast-result", "checktx", "CheckTx", "Account-Query", "account-query "} {
+		observation := trustedObservation(42, 7, 1000)
+		observation.Source = source
+		_, err := state.RecoverSequence(context.Background(), observation)
+		if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "not a chain observation") {
+			t.Fatalf("source %q was not refused as an untrusted observation: %v", source, err)
+		}
+	}
+	if err := state.Reserve(context.Background(), recoveryReservation("nonce_recovery_untrusted_9", 42, 9)); err != nil {
+		t.Fatalf("a refused recovery changed the expected sequence: %v", err)
+	}
+}
+
+func TestARecoveryRefusesIncompleteStatements(t *testing.T) {
+	state, _ := wedgedState(t)
+	for name, mutate := range map[string]func(*SequenceRecovery){
+		"no chain id":           func(r *SequenceRecovery) { r.ChainID = "" },
+		"chain id with NUL":     func(r *SequenceRecovery) { r.ChainID = "akash\x00net" },
+		"height zero":           func(r *SequenceRecovery) { r.ObservedHeight = 0 },
+		"no operator":           func(r *SequenceRecovery) { r.Operator = "" },
+		"operator with newline": func(r *SequenceRecovery) { r.Operator = "on\ncall" },
+		"failed request not id": func(r *SequenceRecovery) { r.FailedRequestID = "yesterday" },
+		"no recorded time":      func(r *SequenceRecovery) { r.RecordedAt = "" },
+		"recorded time not UTC": func(r *SequenceRecovery) { r.RecordedAt = "2026-12-06T20:00:00+01:00" },
+		"observed max sequence": func(r *SequenceRecovery) { r.ObservedNextSequence = ^uint64(0) },
+	} {
+		observation := trustedObservation(42, 7, 1000)
+		mutate(&observation)
+		if _, err := state.RecoverSequence(context.Background(), observation); !errors.Is(err, ErrSequenceRecovery) {
+			t.Errorf("%s: the recovery was not refused: %v", name, err)
+		}
+	}
+}
+
+func TestARecoveryRefusesAStaleObservation(t *testing.T) {
+	state, _ := wedgedState(t)
+	ctx := context.Background()
+	// 7 landed after all, 8 did not: the chain expects 8, the journal 9.
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 8, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	// Signs 8 and 9 again; neither lands. The journal expects 10, the chain 9 (8 landed this time).
+	for _, sequence := range []uint64{8, 9} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_second_%d", sequence), 42, sequence)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 9, 1000)); !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "not newer") {
+		t.Fatalf("a second recovery reusing the first one's height was not refused: %v", err)
+	}
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 9, 900)); !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "not newer") {
+		t.Fatalf("an older observation than the last recovery's was not refused: %v", err)
+	}
+	// A newer observation cannot report a LOWER sequence than an older one did: an account's
+	// sequence never decreases on chain, so this observation is of another chain or is wrong.
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 2000)); !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "never decreases") {
+		t.Fatalf("a newer observation reporting a lower sequence than the last recovery's was not refused: %v", err)
+	}
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 9, 2000)); err != nil {
+		t.Fatalf("a second recovery from a newer observation was refused: %v", err)
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_second_9b", 42, 9)); err != nil {
+		t.Fatalf("after the second recovery sequence 9 did not sign: %v", err)
+	}
+}
+
+func TestARecoveryFreesNoNonceAndNoQuota(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	ctx := context.Background()
+	spend := recoveryReservation("nonce_recovery_quota_7", 42, 7)
+	spend.Amounts = map[string]uint64{"uakt": 600}
+	spend.DailyCaps = map[string]uint64{"uakt": 1000}
+	if err := state.Reserve(ctx, spend); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	// The failed request's nonce stays spent: the same signed request cannot be replayed.
+	replay := spend
+	if err := state.Reserve(ctx, replay); !errors.Is(err, ErrReplay) {
+		t.Fatalf("after recovery the failed request's nonce was spendable again: %v", err)
+	}
+	// Its quota stays spent: 600 + 600 is over the 1000 cap even though the first never landed.
+	again := recoveryReservation("nonce_recovery_quota_7b", 42, 7)
+	again.Amounts = map[string]uint64{"uakt": 600}
+	again.DailyCaps = map[string]uint64{"uakt": 1000}
+	if err := state.Reserve(ctx, again); !errors.Is(err, ErrLimit) {
+		t.Fatalf("after recovery the failed request's quota was restored: %v", err)
+	}
+}
+
+func TestARecoveryLeavesOtherAccountsAlone(t *testing.T) {
+	state, _ := wedgedState(t)
+	ctx := context.Background()
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_other_20", 77, 20)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_other_20b", 77, 20)); !errors.Is(err, ErrSequence) {
+		t.Fatalf("recovering account 42 changed account 77: %v", err)
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_other_21", 77, 21)); err != nil {
+		t.Fatalf("account 77 lost its sequence: %v", err)
+	}
+}
+
+func TestARecoveryOnAClosedStateIsRefused(t *testing.T) {
+	state, _ := wedgedState(t)
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.RecoverSequence(context.Background(), trustedObservation(42, 7, 1000)); err == nil {
+		t.Fatal("a closed policy state accepted a recovery")
+	}
+}
+
+// writeRecoveryJournal writes events as a writer would, hashes and high-water mark included, so a
+// test can present a journal whose only defect is the one it names.
+func writeRecoveryJournal(t *testing.T, events []stateEvent) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	previous := stateGenesisHash
+	var lines []byte
+	for index := range events {
+		events[index].Sequence = uint64(index + 1)
+		events[index].PreviousHash = previous
+		events[index].Hash = ""
+		events[index].Hash = stateEventHash(events[index])
+		previous = events[index].Hash
+		encoded, err := json.Marshal(events[index])
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(append(lines, encoded...), '\n')
+	}
+	if err := os.WriteFile(path, lines, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1]
+	if err := writeHighWater(path, highWaterMark{Sequence: last.Sequence, Hash: last.Hash}); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A FORGED RECOVERY IS RE-CHECKED AT OPEN. The hash chain and the high-water mark prove nobody
+// edited the journal after the fact; they say nothing about an event that was well-formed and
+// re-hashed. The recovery rules are therefore applied again at replay, so a journal carrying a
+// forward recovery (one that would skip sequences) opens nowhere and verifies as nothing.
+func TestAForgedForwardRecoveryIsRefusedAtOpenAndVerification(t *testing.T) {
+	forward := trustedObservation(42, 12, 1000)
+	forward.ExpectedBefore = 9
+	path := writeRecoveryJournal(t, []stateEvent{
+		{Reservation: recoveryReservation("nonce_recovery_0007", 42, 7)},
+		{Reservation: recoveryReservation("nonce_recovery_0008", 42, 8)},
+		{Recovery: &forward},
+	})
+	if _, err := VerifyState(path); err == nil {
+		t.Fatal("a journal carrying a forward recovery verified clean")
+	}
+	if state, err := OpenFileState(path); err == nil {
+		state.Close()
+		t.Fatal("a journal carrying a forward recovery opened for writing")
+	}
+	// The same journal with an honest recovery opens: the refusal above is the rule, not the shape.
+	honest := trustedObservation(42, 7, 1000)
+	honest.ExpectedBefore = 9
+	good := writeRecoveryJournal(t, []stateEvent{
+		{Reservation: recoveryReservation("nonce_recovery_0007", 42, 7)},
+		{Reservation: recoveryReservation("nonce_recovery_0008", 42, 8)},
+		{Recovery: &honest},
+	})
+	state, err := OpenFileState(good)
+	if err != nil {
+		t.Fatalf("an honest written recovery did not open: %v", err)
+	}
+	state.Close()
+}
+
+func TestARecoveryWhoseRecordedExpectationDisagreesWithReplayIsRefused(t *testing.T) {
+	lying := trustedObservation(42, 7, 1000)
+	lying.ExpectedBefore = 8 // the journal expected 9 at that point
+	path := writeRecoveryJournal(t, []stateEvent{
+		{Reservation: recoveryReservation("nonce_recovery_0007", 42, 7)},
+		{Reservation: recoveryReservation("nonce_recovery_0008", 42, 8)},
+		{Recovery: &lying},
+	})
+	if _, err := VerifyState(path); err == nil {
+		t.Fatal("a recovery recorded against a sequence the journal did not expect verified clean")
+	}
+}
+
+func TestAnEventCarryingBothAReservationAndARecoveryIsRefused(t *testing.T) {
+	both := trustedObservation(42, 7, 1000)
+	both.ExpectedBefore = 9
+	path := writeRecoveryJournal(t, []stateEvent{
+		{Reservation: recoveryReservation("nonce_recovery_0007", 42, 7)},
+		{Reservation: recoveryReservation("nonce_recovery_0008", 42, 8)},
+		{Reservation: recoveryReservation("nonce_recovery_0009", 42, 9), Recovery: &both},
+	})
+	if _, err := readState(path); err == nil || !strings.Contains(err.Error(), "sequence recovery is invalid") {
+		t.Fatalf("an event that is both a reservation and a recovery was read: %v", err)
+	}
+}
+
+// RESERVATION EVENTS HASH AS THEY ALWAYS DID. The hash covers the marshalled event, so adding the
+// recovery field could have changed every existing event's bytes and refused every journal written
+// before it (the RBACDigest lesson). This marshals a reservation event through the pre-recovery
+// shape and the current one and requires the same bytes.
+func TestAReservationEventHashesAsItDidBeforeRecoveriesExisted(t *testing.T) {
+	type legacyStateEvent struct {
+		Sequence     uint64      `json:"sequence"`
+		Reservation  Reservation `json:"reservation"`
+		PreviousHash string      `json:"previous_hash"`
+		Hash         string      `json:"hash"`
+	}
+	reservation := recoveryReservation("nonce_recovery_legacy", 42, 7)
+	reservation.ExpiresAt = time.Date(2026, 12, 6, 20, 0, 30, 0, time.UTC)
+	legacy, err := json.Marshal(legacyStateEvent{Sequence: 1, Reservation: reservation, PreviousHash: stateGenesisHash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := json.Marshal(stateEvent{Sequence: 1, Reservation: reservation, PreviousHash: stateGenesisHash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(legacy) != string(current) {
+		t.Fatalf("a reservation event no longer marshals as before:\n legacy %s\ncurrent %s", legacy, current)
+	}
+}
+
+func TestCosmosAccountPolicyNamesOnlyAListedChainAndAccount(t *testing.T) {
+	engine, err := New([]Policy{{
+		ID: "wallet-policy", ObjectID: "wallet", Purpose: "cosmos-transaction", Environment: "staging",
+		Operation: "sign", Algorithm: "secp256k1", ContentTypes: []string{CosmosSignDocContentType},
+		MaxPayloadBytes: 10000, MaxFuture: time.Minute, Cosmos: &CosmosPolicy{
+			ChainIDs: []string{recoveryChain}, AccountNumbers: []uint64{42},
+			MessageTypes: []string{"/cosmos.bank.v1beta1.MsgSend"}, Sources: []string{"source"},
+			Destinations: []string{"destination"}, MaxGasLimit: 300000,
+			MaxFee: map[string]uint64{"uakt": 10000}, MaxPerTransaction: map[string]uint64{"uakt": 1000000},
+			MaxPerDay: map[string]uint64{"uakt": 5000000},
+		},
+	}}, &memoryRecoveryState{}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := engine.CosmosAccountPolicy("wallet", recoveryChain, 42); !ok || id != "wallet-policy" {
+		t.Fatalf("the listed chain and account were not found: %q %v", id, ok)
+	}
+	for name, probe := range map[string]func() (string, bool){
+		"another object":  func() (string, bool) { return engine.CosmosAccountPolicy("other", recoveryChain, 42) },
+		"another chain":   func() (string, bool) { return engine.CosmosAccountPolicy("wallet", "cosmoshub-4", 42) },
+		"another account": func() (string, bool) { return engine.CosmosAccountPolicy("wallet", recoveryChain, 43) },
+	} {
+		if id, ok := probe(); ok {
+			t.Errorf("%s was accepted as governed by %q", name, id)
+		}
+	}
+	var none *Engine
+	if _, ok := none.CosmosAccountPolicy("wallet", recoveryChain, 42); ok {
+		t.Error("a nil engine named a policy")
+	}
+}
+
+type memoryRecoveryState struct{}
+
+func (memoryRecoveryState) Reserve(context.Context, Reservation) error { return nil }
