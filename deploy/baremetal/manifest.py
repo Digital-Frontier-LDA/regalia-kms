@@ -724,14 +724,18 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
             chain_dir, chain_name = opened.enter_context(_new_output_parent(chain_out))
         record = opened.enter_context(_open_record(state))
         envelope = _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis)
+        payload = membership.canonical(envelope) + b"\n"
         try:
-            _write_new(out_name, membership.canonical(envelope) + b"\n", dir_fd=out_dir)
+            _write_new(out_name, payload, dir_fd=out_dir)
         except (OSError, Refused, KeyboardInterrupt) as error:
+            # Only the verified public manifest, signer public key and signature are in the envelope.
+            print("-----BEGIN REGALIA MANIFEST ENVELOPE-----\n" + payload.decode("ascii")
+                  + "-----END REGALIA MANIFEST ENVELOPE-----", file=sys.stderr, flush=True)
             raise Refused("the signature for epoch %d was recorded in the audit (manifest digest %s). The signed envelope %s "
                           "could not be written (%s). Preserve the audit record, proposal and any input chain for the ceremony owner. "
-                          "Recover and verify the original signed envelope before continuing. Stop the ceremony and do not sign this "
-                          "epoch again" % (candidate["epoch"], membership.digest(candidate), out,
-                                           str(error) or type(error).__name__)) from None
+                          "Save the signed envelope printed to stderr and verify it against the audit digest. Stop the ceremony and "
+                          "do not sign this epoch again" % (candidate["epoch"], membership.digest(candidate), out,
+                                                           str(error) or type(error).__name__)) from None
         if chain_out:
             try:
                 _write_new(chain_name, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n", dir_fd=chain_dir)
