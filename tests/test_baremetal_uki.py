@@ -999,6 +999,18 @@ class Verify(Case):
                                        "--print-record-sha256"]), 0)
         self.assertIn("Verified build record SHA-256: " + uki.sha256(raw), printed.getvalue())
 
+    def test_staging_verification_receipt_uses_the_enrolment_record_size_limit(self):
+        raw = json.dumps(self.record).encode()
+        raw += b" " * (m.MAX_BYTES + 1 - len(raw))
+        path = self.write("padded-record.json", raw)
+        err = io.StringIO()
+        with mock.patch.object(uki, "verify") as verify, contextlib.redirect_stderr(err):
+            self.assertEqual(uki.main(["verify", "--image", self.image, "--record", path, "--initrd-pub", self.key("initrd", "pub"),
+                                       "--system-pub", self.key("system", "pub"), "--secure-boot-cert", self.key("secure_boot", "crt"),
+                                       "--print-record-sha256"]), 1)
+        self.assertIn("is larger than %d bytes" % m.MAX_BYTES, err.getvalue())
+        verify.assert_not_called()
+
     def test_secure_boot_verifier_uses_the_measured_image_and_certificate_bytes(self):
         cert = self.write("secure-boot-copy.crt", uki.read(self.key("secure_boot", "crt")))
         image_bytes, cert_bytes = uki.read(self.image), uki.read(cert)
