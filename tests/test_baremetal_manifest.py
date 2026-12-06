@@ -135,6 +135,40 @@ class Signing(Case):
                 self.sign()
         self.assertFalse(os.path.exists(os.path.join(self.d, "e2.json")))
 
+    def test_bad_record_mode_is_refused_before_the_signer_is_opened(self):
+        record = os.path.join(self.state, tool.RECORD)
+        with open(record, "w"):
+            pass
+        os.chmod(record, 0o644)
+        signer = unittest.mock.Mock(side_effect=self.signer)
+        self.refused("mode 0600", self.sign, open_signer=signer)
+        signer.assert_not_called()
+        self.assertEqual(self.fake.logins, [])
+        self.assertNotIn("sign", self.fake.calls)
+        self.assertEqual(self.record(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.d, "e2.json")))
+
+    def test_signing_appends_to_the_checked_record_after_its_name_is_replaced(self):
+        record = os.path.join(self.state, tool.RECORD)
+        checked = record + "-checked"
+        with open(record, "w"):
+            pass
+        os.chmod(record, 0o600)
+
+        def replace_before_opening_signer():
+            os.rename(record, checked)
+            with open(record, "w") as stream:
+                stream.write("TEST replacement\n")
+            os.chmod(record, 0o600)
+            return self.signer()
+
+        self.sign(open_signer=replace_before_opening_signer)
+        with open(checked) as stream:
+            line = json.loads(stream.read())
+        self.assertEqual((line["epoch"], line["verified"]), (2, True))
+        with open(record) as stream:
+            self.assertEqual(stream.read(), "TEST replacement\n")
+
     def test_two_manifests_in_one_session_approve_then_retire(self):
         self.sign(chain_out="chain2.json")
         chain2 = tool.read_json(os.path.join(self.d, "chain2.json"), m.MAX_CHAIN_BYTES)
@@ -263,6 +297,80 @@ class Pin(Case):
             self.assertEqual(tool.main(["clear-pin-latch", "--state-dir", self.state]), 0)
         self.sign()
         self.assertEqual(len(self.fake.logins), 2)
+
+    def run_with_replaced_state(self, latch_in_checked_directory):
+        chain = os.path.join(self.d, "chain.json")
+        proposal = os.path.join(self.d, "proposal.json")
+        candidate = self.proposal()
+        for path, obj in ((chain, self.chain), (proposal, candidate)):
+            with open(path, "w") as stream:
+                json.dump(obj, stream)
+        moved = self.state + "-checked"
+        replaced = {"reason": "TEST replacement"}
+        existing = {"reason": "TEST already latched"}
+        if latch_in_checked_directory:
+            with open(os.path.join(self.state, tool.LATCH), "w") as stream:
+                json.dump(existing, stream)
+        signer = tool.token_signer
+
+        def replace_state(*args, **kwargs):
+            os.rename(self.state, moved)
+            os.mkdir(self.state, 0o700)
+            if not latch_in_checked_directory:
+                with open(os.path.join(self.state, tool.LATCH), "w") as stream:
+                    json.dump(replaced, stream)
+            return signer(*args, pkcs11=self.fake, **kwargs)
+
+        self.fake.login_error = FakeToken.CKR_PIN_INCORRECT
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(tool, "token_signer", side_effect=replace_state), \
+                unittest.mock.patch("builtins.input", return_value="2 " + m.digest(candidate)[:8]), \
+                unittest.mock.patch.dict(os.environ, {"ROOT_PIN": self.pin, tool.TEST_SWITCH: "1"}), \
+                unittest.mock.patch("sys.stdout", out), unittest.mock.patch("sys.stderr", err):
+            code = tool.main(["sign", "--chain", chain, "--root-key", json.dumps(self.root), "--expected-epoch", "1",
+                              "--proposal", proposal, "--signer", "root", "--key", URI, "--module", "/usr/lib/opensc-pkcs11.so",
+                              "--pin-env", "ROOT_PIN", "--state-dir", self.state, "--out", os.path.join(self.d, "e2.json")])
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("latched", err.getvalue())
+        return os.path.join(moved, tool.LATCH), os.path.join(self.state, tool.LATCH)
+
+    def test_the_manifest_token_reads_the_latch_in_the_checked_directory(self):
+        held, replacement = self.run_with_replaced_state(latch_in_checked_directory=True)
+        self.assertEqual(self.fake.logins, [])
+        self.assertFalse(os.path.exists(replacement))
+        with open(held) as stream:
+            self.assertEqual(json.load(stream), {"reason": "TEST already latched"})
+
+    def test_the_manifest_token_writes_a_new_latch_in_the_checked_directory(self):
+        held, replacement = self.run_with_replaced_state(latch_in_checked_directory=False)
+        self.assertEqual(self.fake.logins, [(0, self.pin)])
+        with open(held) as stream:
+            self.assertEqual(json.load(stream)["reason"], "CKR_PIN_INCORRECT")
+        self.assertEqual(os.stat(held).st_mode & 0o777, 0o600)
+        with open(replacement) as stream:
+            self.assertEqual(json.load(stream), {"reason": "TEST replacement"})
+
+    def test_clear_pin_latch_unlinks_in_the_checked_directory(self):
+        held = self.state + "-checked"
+        latch = os.path.join(self.state, tool.LATCH)
+        with open(latch, "w") as stream:
+            stream.write("TEST original")
+        unlink = os.unlink
+
+        def replace_before_unlink(path, *args, **kwargs):
+            self.assertEqual(os.path.basename(path), tool.LATCH)
+            os.rename(self.state, held)
+            os.mkdir(self.state, 0o700)
+            with open(latch, "w") as stream:
+                stream.write("TEST replacement")
+            return unlink(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(tool.os, "unlink", side_effect=replace_before_unlink), \
+                unittest.mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(tool.main(["clear-pin-latch", "--state-dir", self.state]), 0)
+        self.assertFalse(os.path.exists(os.path.join(held, tool.LATCH)))
+        with open(latch) as stream:
+            self.assertEqual(stream.read(), "TEST replacement")
 
     def test_a_token_with_its_last_tries_is_refused_before_any_login(self):
         self.fake.flags |= FakeToken.CKF_USER_PIN_FINAL_TRY
