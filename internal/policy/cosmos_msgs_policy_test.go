@@ -310,39 +310,79 @@ func TestAMisspeltMessageRuleKeyRefusesToLoad(t *testing.T) {
 // NO BLIND COSMOS SIGNING (regalia-kms-bze.2; found by the bze.8 writer, extended to every key type
 // in the #803 review). A policy that admits the SignDoc content type with no Cosmos section loaded
 // before this change, with no chain, account, message, destination, amount or fee limit applied to
-// what it admits. It must not load, WHATEVER THE KEY TYPE: the guard reads the content type, never
-// the algorithm, and this table holds it to that for each key type the KMS signs with. The control
-// per key type is the same policy admitting a digest instead, which still loads, so the refusal is
-// about the content type and not about a missing section in general.
+// what it admits. It must not load, WHATEVER THE KEY TYPE: this guard reads the content type, never
+// the algorithm, and this table holds it to that for each key type the KMS signs with.
 //
 // The payload bound is 64 bytes and no row lists opaque content so that #803's ed25519 guard
 // (checkChainContent: no opaque content, at most 64 bytes, with no chain section) passes every row
 // and the refusal asserted here is this guard's own, on either merge order.
 func TestASignDocPolicyWithNoCosmosSectionRefusesToLoadForEveryKeyType(t *testing.T) {
-	const digest = "application/x-sha256-digest"
-	sectionless := func(algorithm string, contentTypes ...string) Policy {
-		p := basePolicy()
-		p.Cosmos, p.Algorithm, p.ContentTypes, p.MaxPayloadBytes = nil, algorithm, contentTypes, 64
-		return p
-	}
-	load := func(p Policy) error {
-		_, err := New([]Policy{p}, &reservationState{}, func() time.Time { return consoleNow })
-		return err
-	}
 	for _, algorithm := range []string{"secp256k1", "p256", "ed25519"} {
 		t.Run(algorithm, func(t *testing.T) {
 			for name, contentTypes := range map[string][]string{
 				"the SignDoc type alone":         {CosmosSignDocContentType},
-				"the SignDoc type beside digest": {digest, CosmosSignDocContentType},
+				"the SignDoc type beside digest": {sectionlessDigest, CosmosSignDocContentType},
 			} {
-				err := load(sectionless(algorithm, contentTypes...))
-				if err == nil || !strings.Contains(err.Error(), "with no Cosmos section") {
+				err := loadSectionless(sectionlessSign(algorithm, contentTypes...))
+				if err == nil || !strings.Contains(err.Error(), "with no Cosmos section: a SignDoc would be signed unread") {
 					t.Errorf("DEFECT: a %s policy admitting %s with no Cosmos section loaded or was refused by another rule (err=%v): every transaction its caller builds would be signed unread", algorithm, name, err)
 				}
 			}
-			if err := load(sectionless(algorithm, digest)); err != nil {
-				t.Fatalf("a %s policy with no Cosmos section that does not admit SignDocs was refused (%v): the rows above would pass against a loader that refuses every section-less policy", algorithm, err)
+		})
+	}
+}
+
+// A SECP256K1 KEY SIGNS ONLY UNDER A COSMOS SECTION, WHATEVER IT ADMITS (regalia-kms-bze.2, the #806
+// review, S1). The token signs secp256k1 with pre-hashed ECDSA, so a section-less policy admitting a
+// digest or opaque bytes is a blind signer: a caller hands over SHA-256(SignDoc) and gets a valid
+// Cosmos signature over a transaction no policy read. These policies loaded before the fix. The
+// control is the same key under a Cosmos section, which loads.
+func TestASecp256k1SignPolicyWithNoCosmosSectionRefusesToLoad(t *testing.T) {
+	for name, contentType := range map[string]string{
+		"a digest":     sectionlessDigest,
+		"opaque bytes": "application/octet-stream",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := loadSectionless(sectionlessSign("secp256k1", contentType))
+			if err == nil || !strings.Contains(err.Error(), "signs with secp256k1, a chain key, with no Cosmos section") {
+				t.Fatalf("DEFECT: a secp256k1 sign policy admitting %s with no Cosmos section loaded or was refused by another rule (err=%v): SHA-256 of any SignDoc would be signed unread", name, err)
 			}
 		})
 	}
+	if err := loadSectionless(basePolicy()); err != nil {
+		t.Fatalf("the secp256k1 policy WITH its Cosmos section was refused (%v): the rows above would pass against a loader that refuses every secp256k1 key", err)
+	}
+	wrap := sectionlessSign("secp256k1", "application/octet-stream")
+	wrap.Operation = "wrap"
+	if err := loadSectionless(wrap); err != nil {
+		t.Fatalf("a secp256k1 policy for an operation other than sign was refused (%v): the guard is about signing, and must say so", err)
+	}
+}
+
+// THE p256 RESIDUAL, PINNED SO IT STAYS VISIBLE. p256 signs release and artifact digests, so a
+// section-less p256 sign policy loads; ed25519's section-less rules are #803's (checkChainContent).
+// A Cosmos chain can accept secp256r1 account keys, so a p256 key that is a chain account is protected
+// only if its policy names a Cosmos section (COSMOS-SUPPORT.md, "Blind-signing residual"). When a
+// chain-key marker lands, this control becomes a refusal row.
+func TestASectionlessDigestPolicyStillLoadsForNonChainKeyTypes(t *testing.T) {
+	for _, algorithm := range []string{"p256", "ed25519"} {
+		if err := loadSectionless(sectionlessSign(algorithm, sectionlessDigest)); err != nil {
+			t.Errorf("a %s digest-signing policy with no Cosmos section was refused (%v): release signing would stop loading", algorithm, err)
+		}
+	}
+}
+
+const sectionlessDigest = "application/x-sha256-digest"
+
+// sectionlessSign is basePolicy with no Cosmos section, the given key type and content types, and a
+// 64-byte payload bound (see the SignDoc test above for why 64).
+func sectionlessSign(algorithm string, contentTypes ...string) Policy {
+	p := basePolicy()
+	p.Cosmos, p.Algorithm, p.ContentTypes, p.MaxPayloadBytes = nil, algorithm, contentTypes, 64
+	return p
+}
+
+func loadSectionless(p Policy) error {
+	_, err := New([]Policy{p}, &reservationState{}, func() time.Time { return consoleNow })
+	return err
 }

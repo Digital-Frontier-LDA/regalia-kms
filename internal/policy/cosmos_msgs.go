@@ -230,6 +230,11 @@ func decodeMsgAccountDeposit(inner []byte) (CosmosMessage, error) {
 	}
 	// THE DESTINATION IS THE ESCROW ACCOUNT'S OWNER, the first segment of id.xid ("owner/dseq" for a
 	// deployment). An xid with no owner segment names no account a policy could list.
+	//
+	// FOR SCOPE bid THIS IS THE DEPLOYMENT OWNER, NOT THE PROVIDER whose bid escrow receives the
+	// deposit: a bid xid also begins with the deployment owner, and the provider is a later segment
+	// this parser does not judge. A policy whose rule lists the bid scope is therefore judging who owns
+	// the deployment, not who is paid; the console policy lists only deployment. (#806 review, N1.)
 	owner, rest, found := strings.Cut(account.text(2), "/")
 	if !found || owner == "" || rest == "" {
 		return CosmosMessage{}, fmt.Errorf("%w: MsgAccountDeposit id.xid %q is not owner/sequence", ErrCosmosSignDoc, account.text(2))

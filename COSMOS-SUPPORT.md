@@ -80,7 +80,19 @@ difference.
 - per-type message rules (`cosmos.message_rules`, below);
 - a policy that lists `application/vnd.cosmos.tx+protobuf` with no `cosmos` section is refused at
   load, whatever its key type (secp256k1, p256, ed25519): it would sign SignDocs with none of these
-  limits applied.
+  limits applied;
+- a secp256k1 `sign` policy with no `cosmos` section is refused at load, whatever content it admits:
+  the token signs secp256k1 with pre-hashed ECDSA, so a digest or opaque policy would sign
+  SHA-256(SignDoc) handed over as a digest. secp256k1 has no non-chain use in this KMS.
+
+### Blind-signing residual: p256
+
+A **p256** `sign` policy with no `cosmos` section still loads, because p256 also signs release and
+artifact digests. A Cosmos chain can accept `secp256r1` account keys, so **a p256 key that is a chain
+account is protected only if its policy names a `cosmos` section**: given a section-less digest policy,
+it would sign SHA-256 of any SignDoc unread. Nothing at load can yet tell such a key from a release key;
+a chain-key marker in the custody manifest is the tracked follow-up. Ed25519's section-less rules are
+the chain-dispatch load guard's (no opaque content, at most 64 bytes).
 - SHA-256 hashing of the canonical SignDoc before the hardware signing operation. The token signs
   that digest with pre-hashed ECDSA (`CKM_ECDSA`), so the signature is over exactly the digest a
   Cosmos verifier computes;
@@ -98,7 +110,7 @@ rule for a type nothing lists, and a misspelt key.
 |---|---|---|
 | `counterparties` | MsgGrant, MsgGrantAllowance, MsgRevoke, MsgRevokeAllowance, MsgMintACT, MsgAccountDeposit, MsgCreateLease; on MsgExec, the granters it may act for | `cosmos-destination` (`cosmos-source` for MsgExec) |
 | `authorizations` | MsgGrant, MsgGrantAllowance (authorization type), MsgRevoke (revoked type URL) | `cosmos-message` |
-| `scopes` | MsgGrant (`deployment`, `bid`), MsgAccountDeposit (`deployment`, `bid`) | `cosmos-message` |
+| `scopes` | MsgGrant (`deployment`, `bid`), MsgAccountDeposit (`deployment`, `bid`); for a `bid` deposit the counterparty judged is the deployment owner, not the provider whose bid escrow is paid | `cosmos-message` |
 | `deposit_sources` | MsgAccountDeposit, MsgCreateDeployment (`balance`, `grant`) | `cosmos-message` |
 | `inner_types` | MsgExec | `cosmos-message` |
 | `zero_value` | required `true` on every type that moves no coins (revokes, update, close, lease, certificate); refused on any other | `cosmos-message` |

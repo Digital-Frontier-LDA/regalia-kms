@@ -1,5 +1,11 @@
 // Package policy evaluates server-owned, purpose-bound rules before any
 // hardware operation is invoked.
+//
+// No blind chain signing: a policy that admits Cosmos SignDocs must carry a Cosmos section, and a
+// secp256k1 sign policy must carry one whatever it admits. One residual is known and documented
+// (COSMOS-SUPPORT.md): a p256 sign policy with no Cosmos section still loads, because p256 also
+// signs release digests, so a p256 key that is a Cosmos secp256r1 account is protected only if its
+// policy names the section.
 package policy
 
 import (
@@ -339,9 +345,21 @@ func New(policies []Policy, state State, now func() time.Time) (*Engine, error) 
 			// NO BLIND COSMOS SIGNING (regalia-kms-bze.2). A policy that admits SignDocs with no Cosmos
 			// section would load with no chain, account, message, destination, amount or fee limit applied:
 			// every transaction the key's caller builds. Such a policy is refused here, not merely denied
-			// request by request, so it cannot be deployed. (chain.go's checkChainContent, regalia-kms-bze.8,
-			// leaves Cosmos content to this block.)
+			// request by request, so it cannot be deployed. This holds for every key type. (chain.go's
+			// checkChainContent, regalia-kms-bze.8, leaves Cosmos content to this block.)
 			return nil, fmt.Errorf("policy %q lists %s with no Cosmos section: a SignDoc would be signed unread", policy.ID, CosmosSignDocContentType)
+		} else if policy.Operation == "sign" && policy.Algorithm == "secp256k1" {
+			// A secp256k1 KEY IS A CHAIN KEY, AND SIGNS ONLY WHAT A CHAIN SECTION HAS READ (regalia-kms-bze.2,
+			// the #806 review). The token signs secp256k1 with pre-hashed ECDSA, so a section-less policy
+			// admitting a digest or opaque bytes would sign SHA-256(SignDoc) handed over as a digest: a valid
+			// Cosmos signature over a transaction no policy read. This KMS has no non-chain secp256k1 use
+			// (CONFIGURATIONS.md: "secp256k1 sign (Cosmos)"), so the key type alone decides it.
+			//
+			// p256 IS NOT REFUSED HERE, AND THAT IS A RESIDUAL. p256 signs release and artifact digests, so
+			// a section-less p256 sign policy still loads -- and a Cosmos chain can accept secp256r1 account
+			// keys. A p256 key that is a chain account must carry a Cosmos section; nothing here can tell
+			// such a key from a release key (COSMOS-SUPPORT.md, "Blind-signing residual").
+			return nil, fmt.Errorf("policy %q signs with secp256k1, a chain key, with no Cosmos section: a transaction digest would be signed unread", policy.ID)
 		}
 		engine.policies[key] = compiled
 	}
