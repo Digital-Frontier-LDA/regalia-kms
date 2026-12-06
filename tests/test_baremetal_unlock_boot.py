@@ -422,6 +422,16 @@ class EspMountFailure(unittest.TestCase):
         part, after = wait_for_partition("/dev/loop7", 1, exists=lambda path: clock.now >= 0.3, clock=clock, sleep=clock.sleep)
         self.assertAlmostEqual(after, 0.3, places=6)
 
+    def test_partition_refuses_to_return_a_missing_var_device(self):
+        host = OnQemu()
+        host.image = "/w/disk.img"
+        host.addCleanup = Mock()
+        module = sys.modules[__name__]
+        with (patch.object(module, "run", return_value=subprocess.CompletedProcess([], 0, "/dev/loop7\n", "")),
+              patch.object(module, "wait_for_partition", return_value=("/dev/loop7p6", None))):
+            with self.assertRaisesRegex(AssertionError, r"HOST LOOP PARTITION NOT READY: /dev/loop7p6"):
+                host.partition(6)
+
     def test_a_missing_partition_is_named_with_mount_s_answer_and_the_loop_state(self):
         why = esp_mount_failure("/dev/loop7p1", None, 32, "mount: /x: special device /dev/loop7p1 does not exist.\n",
                                 "NAME       SIZELIMIT OFFSET BACK-FILE\n/dev/loop7 0 0 /w/disk.img\n", "loop7 7:7 2G loop\n")
