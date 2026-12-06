@@ -92,6 +92,18 @@ RETIRED_SWITCH = "REGALIA_E2E_TPM"
 # tests/test_tpm_diagnostics_action.py holds the two together (a name the action does not find is not uploaded)
 KEPT_LOGS = ("tpm.log", "abrmd.log", "dbus.log")
 ABRMD_NAME = "com.intel.tss2.Tabrmd"
+# regalia-q84: the FIXTURE's tpm2-abrmd (3.0.0 with GLib 2.88 on ubuntu-26.04) has aborted twice mid-scenario on a GLib
+# assertion (g_hash_table_remove_node: nnodes > 0), and the node then had no TPM until its next power cycle. A supervisor
+# thread (Cluster._abrmd_watch) keeps the evidence of each death (its signal, its log, the swtpm log's length then),
+# says it, and restarts the daemon at most ABRMD_RESTARTS times per node per scenario (one Cluster), each restart counted
+# only once a probe through it answers within ABRMD_READY_S. A death past the bound is not restarted and fails the run
+# (Cluster.abrmd_report, from close). A node's recovery counts only after a fresh admission (recovery_pending): until then
+# lease() and fresh() say it has none. Never a raw-socket retry: the daemon is replaced, and the services' own clients
+# reconnect to it as they would on a host. Fixture only: production units reach /dev/tpmrm0 and refuse tabrmd.
+ABRMD_RESTARTS = 2
+ABRMD_READY_S = 15                                # a restarted daemon answers TPM2_GetRandom within this, or the run fails
+ABRMD_WATCH_S = 0.5                               # how often the supervisor looks at each node's daemon
+ABRMD_AWAIT_S = ABRMD_READY_S + 10                # how long a call (tpm_of) waits for the supervisor's replacement
 
 
 def abrmd_name(node_id):
@@ -821,6 +833,8 @@ class Cluster:
                 os.environ["DBUS_SESSION_BUS_ADDRESS"] = n.bus_address
             try:
                 dead = self.abrmd_death(name)
+                if dead:                              # regalia-q84: the supervisor's replacement, when it has one coming
+                    dead = self._abrmd_await(name, dead)
                 if dead:
                     raise RuntimeError(dead)
                 try:
@@ -855,33 +869,243 @@ class Cluster:
             if until(lambda: n.bus.exists(), 10, 0.2) is not True:      # until() returns an exception it ended on: truthy
                 raise RuntimeError("%s's dbus-daemon made no socket: %s" % (n.name, self._tail(n.dir / "dbus.log")))
             os.chmod(n.bus, 0o666)                    # every service user of THIS node: the others' have its directory hidden
-        with open(n.dir / "abrmd.log", "ab") as log:
-            n.abrmd = subprocess.Popen(["tpm2-abrmd", "--session", "--dbus-name=" + abrmd_name(n.name), "--tcti=" + n.raw_tcti], user="tss", group="tss", extra_groups=[],
-                                       env=dict(os.environ, DBUS_SESSION_BUS_ADDRESS=n.bus_address),
-                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        with self._abrmd_guard():
+            n.abrmd = self._abrmd_spawn(n)
         if until(lambda: self.abrmd_answers(n.name, check=False), 15, 0.5) is not True:
             raise RuntimeError("%s's tpm2-abrmd does not answer (%s) | its log: %s | its bus: %s"
                                % (n.name, "running" if n.abrmd.poll() is None else "exited %s" % n.abrmd.returncode,
                                   self._tail(n.dir / "abrmd.log"), self._tail(n.dir / "dbus.log")))
+        self._abrmd_watch_start()                     # regalia-q84: supervised from its first start on
+
+    def _abrmd_spawn(self, n, flush=False):
+        """Node `n`'s tpm2-abrmd started (not waited for), as tss on its own bus, appending to its abrmd.log. `flush`
+        (a supervised restart, regalia-q84): --flush-all, so the sessions and objects the dead daemon held for its clients
+        are flushed from the TPM at its start, as a host's resource manager loses them with its process."""
+        argv = ["tpm2-abrmd", "--session", "--dbus-name=" + abrmd_name(n.name), "--tcti=" + n.raw_tcti] + (["--flush-all"] if flush else [])
+        with open(n.dir / "abrmd.log", "ab") as log:
+            return subprocess.Popen(argv, user="tss", group="tss", extra_groups=[],
+                                    env=dict(os.environ, DBUS_SESSION_BUS_ADDRESS=n.bus_address),
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+    def _abrmd_probe(self, n):
+        """Whether node `n`'s tpm2-abrmd answers TPM2_GetRandom within 5 s, asked with the node's bus given to the client
+        alone: the supervisor thread never touches this process's environment (tpm_of's) nor takes tpm_of's lock."""
+        try:
+            done = sh("tpm2_getrandom", "-T", abrmd_tcti(n.name), "--hex", "8", check=False, timeout=5,
+                      env=dict(os.environ, DBUS_SESSION_BUS_ADDRESS=n.bus_address))
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        return done.returncode == 0 and re.fullmatch(r"[0-9a-f]{16}", done.stdout.strip()) is not None
+
+    # ---- regalia-q84: the fixture's tpm2-abrmd supervised (bounded restarts, evidence kept, never masked) ----
+
+    def _abrmd_guard(self):
+        """The lock every change of a node's n.abrmd is made under (start, stop, the supervisor's restart). Taken before
+        tpm_of's lock where both are held, never after it."""
+        return self.__dict__.setdefault("_abrmd_lock", threading.RLock())
+
+    def _abrmd_watch_start(self):
+        """The supervisor thread, started once (stopped by close: stop_threads)."""
+        with self._abrmd_guard():
+            if self.__dict__.get("_abrmd_watcher") is not None:
+                return
+            self._abrmd_supervised = True
+            self._abrmd_watcher = threading.Thread(target=self._abrmd_watch, daemon=True)
+            self._abrmd_watcher.start()
+            self.__dict__.setdefault("threads", []).append(self._abrmd_watcher)
+
+    def _abrmd_watch(self):
+        """Every ABRMD_WATCH_S, each node's daemon looked at (supervise_abrmd). A supervisor that fails is itself a
+        failure of the run, said at once and again at close, never swallowed."""
+        while not self.stop_threads:
+            for name in list(self.nodes):
+                try:
+                    self.supervise_abrmd(name)
+                except Exception as failure:          # noqa: BLE001 - kept, said, and failing the run at close
+                    self._abrmd_give_up(name, self.nodes[name].abrmd, "the supervisor failed on %s: %r" % (name, failure))
+            time.sleep(ABRMD_WATCH_S)
+
+    def _abrmd_deaths_of(self, name):
+        return sum(1 for e in self.__dict__.get("abrmd_evidence", []) if e["node"] == name)
+
+    def _abrmd_record(self, n, proc, dead, found_by):
+        """One death, kept BEFORE anything else is done about it: said by name (as before), its evidence (signal, pid, when
+        it was seen, the swtpm log's and its own log's length then, so a reader finds the TPM commands it had sent; its
+        bus), a marker line in its abrmd.log, and a line in the job's summary. Returns the evidence (a dict). A process
+        already recorded is not recorded twice."""
+        recorded = self.__dict__.setdefault("_abrmd_recorded", [])
+        for proc_seen, evidence in recorded:
+            if proc_seen is proc:
+                return evidence
+
+        def size(path):
+            try:
+                return path.stat().st_size
+            except OSError:
+                return None
+        bus = n.dbus
+        evidence = {"node": n.name, "death": dead, "pid": getattr(proc, "pid", None), "returncode": getattr(proc, "returncode", None),
+                    "seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "found_by": found_by,
+                    "tpm_log_bytes": size(n.dir / "tpm.log"), "abrmd_log_bytes": size(n.dir / "abrmd.log"),
+                    "bus": "none" if bus is None else ("running" if bus.poll() is None else "exited %s" % bus.returncode),
+                    "death_on_node": self._abrmd_deaths_of(n.name) + 1, "restart": None, "outcome": None}
+        recorded.append((proc, evidence))
+        self.__dict__.setdefault("abrmd_evidence", []).append(evidence)
+        self.__dict__.setdefault("abrmd_deaths", []).append(dead)
+        print("e2e3: " + dead, flush=True)
+        with contextlib.suppress(OSError):
+            with open(n.dir / "abrmd.log", "a") as log:
+                log.write("\ne2e3-supervisor %s: pid %s gone (%s), death %d on %s; tpm.log was %s bytes\n"
+                          % (evidence["seen_utc"], evidence["pid"], evidence["returncode"], evidence["death_on_node"], n.name,
+                             evidence["tpm_log_bytes"]))
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with contextlib.suppress(OSError):
+                with open(summary, "a") as f:
+                    f.write("abrmd-death (regalia-q84): %s, death %d (bound: %d restarts per node) at %s: %s\n"
+                            % (n.name, evidence["death_on_node"], ABRMD_RESTARTS, evidence["seen_utc"], dead[:300]))
+        return evidence
+
+    def _abrmd_give_up(self, name, proc, why):
+        """The node's daemon is not (or no longer) restarted: said as a FAILURE now, kept for close (abrmd_report, which
+        raises), and tpm_of refuses the node at once from here until a power cycle starts a new daemon."""
+        self.__dict__.setdefault("abrmd_given_up", []).append((name, proc, why))
+        print("e2e3: FAIL %s's tpm2-abrmd: %s" % (name, why), flush=True)
+
+    def supervise_abrmd(self, name):
+        """One look at node `name`'s daemon (the supervisor's step; called by tests directly). Running, stopped (None) or
+        already given up: nothing. Dead: its evidence kept first (_abrmd_record), then, within ABRMD_RESTARTS for the node,
+        a new daemon started with --flush-all and put in place only once a probe through it answers (the old, dead one
+        stays in place until then, so tpm_of keeps waiting or refusing, never reaching a daemon that is not ready). Past
+        the bound, or a restart that does not answer: given up (a failure). Returns the evidence, or None."""
+        n = self.nodes[name]
+        with self._abrmd_guard():
+            proc = n.abrmd
+            if any(p is proc for _, p, _ in self.__dict__.get("abrmd_given_up", [])):
+                return None
+            dead = self.abrmd_death(name)
+            if dead is None:
+                return None
+            evidence = self._abrmd_record(n, proc, dead, "supervisor")
+            if evidence["outcome"] is not None:       # recorded before (a stop found it): handled then
+                return evidence
+            if evidence["death_on_node"] > ABRMD_RESTARTS:
+                evidence["outcome"] = "death %d is past the bound of %d restarts per node per scenario: not restarted" % (evidence["death_on_node"], ABRMD_RESTARTS)
+                self._abrmd_give_up(name, proc, evidence["outcome"])
+                return evidence
+            restart = evidence["death_on_node"]
+            evidence["restart"] = restart
+            replacement = self._abrmd_spawn(n, flush=True)
+            if until(lambda: self._abrmd_probe(n), ABRMD_READY_S, 0.5) is not True:
+                with contextlib.suppress(Exception):
+                    replacement.terminate()
+                    replacement.wait(10)
+                evidence["outcome"] = "restart %d of at most %d did not answer within %d s | its log: %s" % (
+                    restart, ABRMD_RESTARTS, ABRMD_READY_S, self._tail(n.dir / "abrmd.log", 400))
+                self._abrmd_give_up(name, proc, evidence["outcome"])
+                return evidence
+            n.abrmd = replacement
+            since = time.time()
+            if "admission" in self.services.get(name, ()):
+                self.__dict__.setdefault("_abrmd_pending", {})[name] = since
+                counts = "its recovery counts only after a fresh admission"
+            else:                                     # no admission runs there: nothing could ever count it, so nothing is gated
+                counts = "no admission runs on %s, so no fresh admission can count its recovery: reported only" % name
+            evidence["outcome"] = "restarted (restart %d of at most %d, --flush-all) and answers; %s" % (restart, ABRMD_RESTARTS, counts)
+            evidence["restarted_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
+            print("e2e3: %s's tpm2-abrmd %s" % (name, evidence["outcome"]), flush=True)
+            return evidence
+
+    def _abrmd_await(self, name, dead):
+        """tpm_of's entry finding node `name`'s daemon dead: under supervision, and not given up, wait up to ABRMD_AWAIT_S
+        for the supervisor to put a daemon that answered in its place, and return None once it has. Otherwise (no
+        supervision: the unit tests' Cluster; given up; no replacement in time) the death, said as it is, for the call to
+        refuse. Only the call's ENTRY waits: a call that failed inside is never made again here."""
+        n = self.nodes[name]
+        proc = n.abrmd
+        given_up = [why for _, p, why in self.__dict__.get("abrmd_given_up", []) if p is proc]
+        if given_up:
+            return "%s | not restarted: %s" % (dead, given_up[-1])
+        if not self.__dict__.get("_abrmd_supervised"):
+            return dead
+        deadline = time.monotonic() + ABRMD_AWAIT_S
+        while time.monotonic() < deadline and n.abrmd is proc:
+            if any(p is proc for _, p, _ in self.__dict__.get("abrmd_given_up", [])):
+                break
+            time.sleep(0.2)
+        if n.abrmd is not proc and self.abrmd_death(name) is None:
+            if n.abrmd is not None:
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = n.bus_address
+            return None
+        given_up = [why for _, p, why in self.__dict__.get("abrmd_given_up", []) if p is proc]
+        return "%s | %s" % (dead, ("not restarted: " + given_up[-1]) if given_up else "no supervised restart within %d s" % ABRMD_AWAIT_S)
+
+    def recovery_pending(self, name):
+        """regalia-q84: whether node `name`'s recovery from a supervised tpm2-abrmd restart still waits for a FRESH
+        admission: its admission file serving, and both it and the lease it holds (lease.json) written after the restart
+        answered. Once there is one, the recovery counts (said once) and this is False from then on."""
+        pending = self.__dict__.get("_abrmd_pending", {})
+        since = pending.get(name)
+        if since is None:
+            return False
+        n = self.nodes[name]
+        try:
+            written = min((n.run / "admission" / "admission.json").stat().st_mtime, (n.admission / "lease.json").stat().st_mtime)
+        except OSError:
+            return True
+        if written <= since or self._lease_document(name) is None:
+            return True
+        del pending[name]
+        print("e2e3: %s's recovery from its tpm2-abrmd restart counted: a fresh admission at %s (restart at %s)"
+              % (name, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))), flush=True)
+        return False
+
+    def abrmd_report(self, say=print):
+        """At close: every fixture tpm2-abrmd death of the scenario said again, with its evidence. Raises, so the run fails
+        whatever its checks said, when any daemon was given up (past the bound, a restart that did not answer, a supervisor
+        that failed) or a node running admission never had its recovery counted (no fresh admission since its restart,
+        nor a power cycle: lease() and fresh() said None for it meanwhile, which no check may take for the real answer)."""
+        evidence = self.__dict__.get("abrmd_evidence", [])
+        given_up = self.__dict__.get("abrmd_given_up", [])
+        if not evidence and not given_up:
+            say("e2e3: no fixture tpm2-abrmd died in this scenario")
+            return
+        per_node = {name: self._abrmd_deaths_of(name) for name in self.nodes}
+        say("e2e3: fixture tpm2-abrmd deaths in this scenario (regalia-q84; bound: %d restarts per node): %s"
+            % (ABRMD_RESTARTS, ", ".join("%s %d" % kv for kv in per_node.items())))
+        for e in evidence:
+            say("e2e3:   %s" % json.dumps({k: v for k, v in e.items() if k != "death"}, sort_keys=True))
+        never = sorted(self.__dict__.get("_abrmd_pending", {}))
+        for name in never:                            # it ran admission, and none came after the restart: a check that read
+            say("e2e3: FAIL %s's recovery from its tpm2-abrmd restart was never counted: no fresh admission since" % name)
+        failures = ["%s: %s" % (name, why) for name, _, why in given_up] + ["%s: recovery never counted (no fresh admission)" % name for name in never]
+        if failures:
+            raise RuntimeError("fixture tpm2-abrmd supervision failed (regalia-q84): %s" % " || ".join(failures))
 
     def _abrmd_down(self, n, bus=False):
         """The node's tpm2-abrmd stopped (before its TPM is), and with `bus` its dbus-daemon too (close). A daemon that had
         already died is said and kept in abrmd_deaths first (regalia-q84; the list is for the tests and a later reader): every path that clears n.abrmd comes here, a
         power cycle included, so none can erase a death before it is reported."""
-        dead = self.abrmd_death(n.name)
-        if dead:
-            self.__dict__.setdefault("abrmd_deaths", []).append(dead)
-            print("e2e3: " + dead, flush=True)
-        for attr in ("abrmd", "dbus") if bus else ("abrmd",):
-            proc = getattr(n, attr)
-            setattr(n, attr, None)                    # n.tcti is the raw socket from here
-            if proc is not None and proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+        with self._abrmd_guard():                     # not while the supervisor restarts it
+            dead = self.abrmd_death(n.name)
+            if dead:
+                proc = n.abrmd
+                evidence = self._abrmd_record(n, proc, dead, "stop")
+                if evidence["outcome"] is None:       # regalia-q84: a death found at a stop counts toward the bound too
+                    evidence["outcome"] = "found at a stop: cleared, a power cycle starts a new daemon"
+                    if evidence["death_on_node"] > ABRMD_RESTARTS:
+                        self._abrmd_give_up(n.name, proc, "death %d is past the bound of %d per node per scenario (found at a stop)"
+                                            % (evidence["death_on_node"], ABRMD_RESTARTS))
+            for attr in ("abrmd", "dbus") if bus else ("abrmd",):
+                proc = getattr(n, attr)
+                setattr(n, attr, None)                # n.tcti is the raw socket from here
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
 
     def abrmd_death(self, name):
         """How node `name`'s tpm2-abrmd died, or None while it runs (or none was started). regalia-q84: b's tpm2-abrmd once
@@ -1072,6 +1296,8 @@ class Cluster:
         their reset values, every transient object and session gone, as on a host. Without `orderly`, a cut: no
         Shutdown, which a TPM counts against its dictionary-attack limit (#57)."""
         n = self.member(name)
+        if self.__dict__.get("_abrmd_pending", {}).pop(name, None) is not None:     # regalia-q84: a new boot, a new daemon
+            print("e2e3: %s powered off before a fresh admission counted its recovery from a tpm2-abrmd restart" % name, flush=True)
         self._abrmd_down(n)                           # before its TPM: the Shutdown below is then the last command it sees
         with self.tpm_of(name):
             shutdown = sh("tpm2_shutdown", "-c", "-T", n.tcti, check=False) if orderly else None
@@ -2141,7 +2367,13 @@ class Cluster:
         return result
 
     def lease(self, name):
-        """The node's admission file, if it holds a lease that has not run out: {epoch, ...}; else None."""
+        """The node's admission file, if it holds a lease that has not run out: {epoch, ...}; else None. regalia-q84: None
+        too while its recovery from a tpm2-abrmd restart waits for a fresh admission (recovery_pending)."""
+        if self.recovery_pending(name):
+            return None
+        return self._lease_document(name)
+
+    def _lease_document(self, name):
         from deploy.baremetal import admission
         path = self.nodes[name].run / "admission" / "admission.json"
         try:
@@ -2241,6 +2473,8 @@ class Cluster:
 
         def verified(name):
             if manifest is None or manifest["schema"] not in membership.QUORUM_SCHEMAS:
+                return False
+            if self.recovery_pending(name):           # regalia-q84: not after a tpm2-abrmd restart, before a fresh admission
                 return False
             with self.tpm_of(name):
                 held = self.node(name).freshness().held()
@@ -2720,6 +2954,11 @@ class Cluster:
 
     def close(self):
         self.stop_threads = True
+        watcher = self.__dict__.get("_abrmd_watcher")
+        if watcher is not None:                       # regalia-q84: no restart while the nodes are stopped below
+            watcher.join(ABRMD_READY_S + 15)
+        for name in list(self.__dict__.get("_abrmd_pending", {})):
+            self.recovery_pending(name)               # a last look, while its admission files are as its services left them
         held, by = getattr(self, "tpm_longest_hold", (0.0, None))
         # MEASURED: how long this process ever held tpm_of's lock at once (its TPM calls are serialised by it, the services'
         # are not): a long one would serialise what a scenario means to run at once (TEAMLEAD-grafana)
@@ -2747,3 +2986,4 @@ class Cluster:
         sh("ip", "netns", "del", SWITCH, check=False)
         for loop in self.loops.values():
             sh("losetup", "-d", loop, check=False)
+        self.abrmd_report()                           # regalia-q84: last, once everything is cleaned up; raises when given up
