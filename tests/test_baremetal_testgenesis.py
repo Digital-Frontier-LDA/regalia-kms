@@ -21,8 +21,11 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from deploy.baremetal import (attest, cardrecord, espcreds, manifest, measurements, membership, ownerauth, sitecfg,
+from deploy.baremetal import (attest, cardrecord, enrol, espcreds, manifest, measurements, membership, ownerauth, sitecfg,
                               testgenesis, uki, wgsvc)
+
+from tests import test_baremetal_attest as attestation
+from tests import test_baremetal_membership_v5 as single
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGING_ROOT = "6df81ed70ee55731c409a4c8c676203f69c55bb8c2d0b394f76919d77bb88c30"
@@ -583,6 +586,106 @@ class CommandLine(Case):
         self.assertIn(message, err.getvalue())
         read_key.assert_not_called()
         self.assertFalse(os.path.lexists(self.out))
+
+
+class EnrolledMeasurements(Case):
+    def setUp(self):
+        super().setUp()
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        self.generate()
+        self.bootstrap = self.load("TEST-measurements.json")
+        self.site_cred = pathlib.Path(self.out, "TEST-regalia.site.cred").read_bytes()
+        self.credentials = {
+            "regalia.site.cred": self.site_cred,
+            "regalia.unlock-local.cred": b"TEST sealed local contribution",
+            "regalia.wg-boot-key.cred": b"TEST sealed boot key",
+        }
+        self.ak = ec.generate_private_key(ec.SECP256R1())
+        point = self.ak.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        self.ak_public = attestation.ak_public(point[1:33], point[33:])
+        self.ak_name = attest.ak_identity(self.ak_public)[0]
+        self.signer = attest.qualified_name(bytes.fromhex(attestation.EK_NAME), self.ak_name)
+        self.node = dict(single.one(), node_id=NODE, ek_name=attestation.EK_NAME, ak_name=self.ak_name.hex())
+        self.tip = single.single5(1, "", nodes=[self.node], nid=NODE, policy_version=measurements.version(self.bootstrap))
+        root_key = serialization.load_pem_private_key(pathlib.Path(self.pk8).read_bytes(), password=None)
+        sig = root_key.sign(membership.DOMAIN + membership.canonical(self.tip))
+        self.chain = [{"manifest": self.tip, "signature": {"signer": "root", "key": self.root, "sig": sig.hex()}}]
+        self.entry = dict(
+            schema=enrol.RECORD_SCHEMA, node_id=NODE, epoch=1, manifest_digest=membership.digest(self.tip),
+            root_fingerprint=enrol.fingerprint(self.root), ek_name=self.node["ek_name"], ak_name=self.node["ak_name"],
+            ak_public=self.ak_public.hex(), wg_service_pub=self.public_b64("wg_service_pub"),
+            wg_boot_pub=self.public_b64("wg_boot_pub"), nv={}, espcreds=espcreds.record(self.credentials),
+            peers=[], paths=[{"peer": membership.OWNER, "path_epoch": 1, "keyslot": 1}],
+            tool="TEST", at="2026-01-01T00:00:00Z",
+        )
+
+    def public_b64(self, name):
+        return base64.b64encode(bytes.fromhex(self.node[name])).decode()
+
+    def sign_quote(self, qualifying_data, values):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        data = attestation.quote(qualifying_data, self.signer, pcrs=sorted(map(int, values)),
+                                 digest=attest.expected_pcr_digest(values))
+        return data, self.ak.sign(data, ec.ECDSA(hashes.SHA256()))
+
+    def signed_record(self, entry=None):
+        entry = self.entry if entry is None else entry
+        qualifying = attest.record_qualifying(membership.canonical(entry))
+        data, signature = self.sign_quote(qualifying, attest.values(self.bootstrap["nodes"][NODE]["accepted"][0], "system"))
+        return {"record": entry, "quote": data.hex(), "signature": signature.hex()}
+
+    def finalize(self, record):
+        return testgenesis.enrolled_measurements(self.root, self.bootstrap, self.site_cred, self.chain, record, allow={self.root})
+
+    def test_post_enrolment_set_measures_all_three_credentials(self):
+        record = self.signed_record()
+        pathlib.Path(self.d, "chain.json").write_bytes(membership.canonical(self.chain))
+        pathlib.Path(self.d, "enrolment.json").write_bytes(membership.canonical(record))
+        out = pathlib.Path(self.d, "TEST-enrolled-measurements.json")
+        argv = ["finalize", "--root-key", self.root, "--bundle", self.out,
+                "--chain", os.path.join(self.d, "chain.json"), "--enrolment-record", os.path.join(self.d, "enrolment.json"),
+                "--out", str(out)]
+        with mock.patch.object(testgenesis, "TEST_ROOTS", frozenset({self.root})), redirect_stdout(io.StringIO()):
+            self.assertEqual(testgenesis.main(argv), 0)
+        updated = measurements.load(out.read_bytes())
+        current, enrolled = updated["nodes"][NODE]["accepted"]
+        self.assertEqual(current, self.bootstrap["nodes"][NODE]["accepted"][0])
+        self.assertEqual(enrolled["pcrs"]["12"], espcreds.pcr12(self.credentials))
+        self.assertEqual(enrolled["pcrs"], dict(current["pcrs"], **{"12": espcreds.pcr12(self.credentials)}))
+        self.assertEqual(attest.selection(enrolled), attest.selection(current))
+        self.assertEqual(measurements.transition(self.bootstrap, updated), "approve")
+        self.assertEqual(self.load("TEST-measurements.json"), self.bootstrap)
+
+    def test_site_only_set_refuses_the_enrolled_nodes_quote(self):
+        updated = self.finalize(self.signed_record())
+        values = attest.values(updated["nodes"][NODE]["accepted"][-1], "initrd")
+        for document, epoch in ((self.bootstrap, 1), (updated, 2)):
+            with self.subTest(epoch=epoch):
+                policy = {"schema": attest.POLICY_SCHEMA, "nodes": {NODE: {"ek_name": self.node["ek_name"],
+                          "accepted": document["nodes"][NODE]["accepted"]}}}
+                verifier = attest.Verifier(policy, os.path.join(self.d, f"attest-{epoch}.json"))
+                verifier.adopt(NODE, self.ak_public, self.node["ak_name"])
+                nonce = verifier.nonce(NODE)
+                session, key = b"S" * 32, b"TEST ephemeral key"
+                data, signature = self.sign_quote(attest.qualifying_data(NODE, epoch, session, key, nonce), values)
+                args = (NODE, epoch, session, key, nonce, data, signature)
+                if epoch == 1:
+                    self.refused("quoted PCR digest is not the expected PCR values.*PCR 12", verifier.verify, *args,
+                                 phase="initrd", pcr_values=values)
+                else:
+                    verifier.verify(*args, phase="initrd", pcr_values=values)
+
+    def test_a_site_only_or_changed_enrolment_record_is_refused(self):
+        site_only = dict(self.entry, espcreds=espcreds.record({"regalia.site.cred": self.site_cred}))
+        self.refused("exactly the three enrolled ESP credentials", self.finalize, self.signed_record(site_only))
+        changed = self.signed_record()
+        changed["record"] = dict(self.entry, espcreds=dict(self.entry["espcreds"], pcr12="42" * 32))
+        with self.assertRaisesRegex(attest.Refused, "does not sign this document"):
+            self.finalize(changed)
 
 
 Guard.argv = CommandLine.argv
