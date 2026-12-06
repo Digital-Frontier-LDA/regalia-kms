@@ -883,6 +883,7 @@ class Cluster:
             os.chmod(n.bus, 0o666)                    # every service user of THIS node: the others' have its directory hidden
         with self._abrmd_guard():
             n.abrmd = self._abrmd_spawn(n)
+            self._abrmd_next_generation(n.name)
         if until(lambda: self.abrmd_answers(n.name, check=False), 15, 0.5) is not True:
             raise RuntimeError("%s's tpm2-abrmd does not answer (%s) | its log: %s | its bus: %s"
                                % (n.name, "running" if n.abrmd.poll() is None else "exited %s" % n.abrmd.returncode,
@@ -984,6 +985,30 @@ class Cluster:
         self.__dict__.setdefault("abrmd_given_up", []).append((name, proc, why))
         print("e2e3: FAIL %s's tpm2-abrmd: %s" % (name, why), flush=True)
 
+    def _abrmd_next_generation(self, name):
+        """Node `name`'s daemon generation: one more each time its n.abrmd changes (a start, a supervised replacement, a
+        stop). Called under the guard. A gated read is tied to the generation it began in (_abrmd_ticket)."""
+        generations = self.__dict__.setdefault("_abrmd_generation", {})
+        generations[name] = generations.get(name, 0) + 1
+
+    def _abrmd_ticket(self, name):
+        """Before a gated read of node `name` (lease(), fresh()): (its daemon generation, whether that generation's
+        recovery was already counted). recovery_pending runs first, so a fresh admission written before the read counts;
+        then both are taken together under the guard."""
+        counted = not self.recovery_pending(name)
+        with self._abrmd_guard():
+            return (self.__dict__.get("_abrmd_generation", {}).get(name, 0),
+                    counted and name not in self.__dict__.get("_abrmd_pending", {}))
+
+    def _abrmd_ticket_holds(self, name, ticket):
+        """After the read: the SAME generation, already admitted before the read began. A restart during the read (tpm_of
+        may wait one out), or an admission that counted only after the read began, discards it (CodeRabbit on #800: a read
+        taken before that generation's admission must not be accepted). Never counts a recovery itself."""
+        generation, admitted = ticket
+        with self._abrmd_guard():
+            return admitted and self.__dict__.get("_abrmd_generation", {}).get(name, 0) == generation \
+                and name not in self.__dict__.get("_abrmd_pending", {})
+
     def _abrmd_reap(self, proc):
         """A rejected replacement stopped as _abrmd_down stops a daemon: SIGTERM, 10 s, SIGKILL, 10 s. One whose exit is still
         not confirmed is kept (_abrmd_unreaped) for close, never dropped (CodeRabbit on #800)."""
@@ -1038,6 +1063,7 @@ class Cluster:
             else:                                     # no admission runs there: nothing could ever count it, so nothing is gated
                 counts = "no admission runs on %s, so no fresh admission can count its recovery: reported only" % name
             n.abrmd = replacement
+            self._abrmd_next_generation(name)
             evidence["outcome"] = "restarted (restart %d of at most %d, --flush-all) and answers; %s" % (restart, ABRMD_RESTARTS, counts)
             evidence["restarted_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
             print("e2e3: %s's tpm2-abrmd %s" % (name, evidence["outcome"]), flush=True)
@@ -1140,6 +1166,8 @@ class Cluster:
                     if evidence["death_on_node"] > ABRMD_RESTARTS:
                         self._abrmd_give_up(n.name, proc, "death %d is past the bound of %d per node per scenario (found at a stop)"
                                             % (evidence["death_on_node"], ABRMD_RESTARTS))
+            if n.abrmd is not None:
+                self._abrmd_next_generation(n.name)
             for attr in ("abrmd", "dbus") if bus else ("abrmd",):
                 proc = getattr(n, attr)
                 setattr(n, attr, None)                # n.tcti is the raw socket from here
@@ -2419,10 +2447,11 @@ class Cluster:
         """The node's admission file, if it holds a lease that has not run out: {epoch, ...}; else None. regalia-q84: while
         its recovery from a tpm2-abrmd restart waits for a fresh admission (recovery_pending), neither: RecoveryPending is
         raised, so no check, positive or negative, takes the gate for the node's real answer."""
-        if self.recovery_pending(name):
+        ticket = self._abrmd_ticket(name)
+        if not ticket[1]:
             raise self._abrmd_gated(name, "lease()")
         document = self._lease_document(name)
-        if self.recovery_pending(name):               # the sweep of fresh()'s check-then-read (CodeRabbit on #800): again after
+        if not self._abrmd_ticket_holds(name, ticket):   # the read tied to its daemon generation (CodeRabbit on #800)
             raise self._abrmd_gated(name, "lease()")
         return document
 
@@ -2533,12 +2562,13 @@ class Cluster:
         def verified(name):
             if manifest is None or manifest["schema"] not in membership.QUORUM_SCHEMAS:
                 return False
-            if self.recovery_pending(name):           # regalia-q84: not after a tpm2-abrmd restart, before a fresh admission
+            ticket = self._abrmd_ticket(name)         # regalia-q84: not after a tpm2-abrmd restart, before a fresh admission
+            if not ticket[1]:
                 raise self._abrmd_gated(name, "fresh()")
             with self.tpm_of(name):
                 held = self.node(name).freshness().held()
-            if self.recovery_pending(name):           # again AFTER the read: tpm_of may have waited out a restart, and the
-                raise self._abrmd_gated(name, "fresh()")   # read then went through the new daemon (CodeRabbit on #800, Major)
+            if not self._abrmd_ticket_holds(name, ticket):   # the read tied to the daemon generation it began in: a restart
+                raise self._abrmd_gated(name, "fresh()")     # waited out in tpm_of, or an admission counted only since, discards it (CodeRabbit on #800, Major)
             if held is None:
                 return False
             heartbeat.verify(held, manifest)

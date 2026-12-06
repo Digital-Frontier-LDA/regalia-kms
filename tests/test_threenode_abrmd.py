@@ -715,6 +715,51 @@ class AbrmdSupervision(unittest.TestCase):
         self.assertIn("b", self.c._abrmd_pending)
         self.assertEqual(self.c.abrmd_gated_reads["b"], 1)
 
+    def test_a_heartbeat_read_before_its_generations_admission_is_discarded(self):
+        """CodeRabbit's reply on #800 (2507): fresh() read the heartbeat while the recovery was pending, then the post-read
+        check counted a fresh admission that completed between the read and the check, and took the read. The read is tied
+        to the generation it began in: one taken before that generation's admission is discarded. Deterministic hooks: the
+        restart lands at the first sleep of tpm_of's wait, the admission completes inside the read."""
+        self.c.services["b"] = ("sync", "wg-apply", "admission")
+        self.c._abrmd_supervised = True
+        self.c.manifest = {"epoch": 1, "schema": threenode.membership.QUORUM_SCHEMAS[0]}
+        reads = []
+
+        def held():
+            reads.append(dict(self.c._abrmd_pending))
+            if len(reads) == 1:                                                  # the admission completes during this read
+                self.admission(time.time() + 5)
+                return {"signatures": [{"party": "b"}]}
+            return None                                                          # any later read: no heartbeat
+        self.c.node = lambda name: types.SimpleNamespace(freshness=lambda: types.SimpleNamespace(held=held))
+        real_sleep, landed = time.sleep, []
+
+        def sleep(seconds):
+            if not landed:
+                landed.append(True)
+                self.c.supervise_abrmd("b")
+            real_sleep(min(seconds, 0.05))
+        with unittest.mock.patch("deploy.baremetal.heartbeat.verify"), contextlib.redirect_stdout(self.out), \
+                unittest.mock.patch.object(threenode.time, "sleep", sleep):
+            got = self.c.fresh(["b"], 1, 0.5)
+        self.assertEqual(landed, [True])
+        self.assertIn("b", reads[0], "the first read was not taken while the recovery was pending")
+        self.assertEqual(got, {"b": False}, "a heartbeat read before its generation's admission was taken")
+
+    def test_a_lease_read_before_its_generations_admission_is_discarded(self):
+        """The same for lease(): a restart lands during the read, and its fresh admission completes before the check after
+        it. The document read belongs to the generation before; it is refused."""
+        self.c.services["b"] = ("sync", "wg-apply", "admission")
+        document = self.admission(time.time() - 60)
+
+        def read(name):
+            self.said(self.c.supervise_abrmd, name)                              # the restart lands during the read...
+            self.admission(time.time() + 5)                                      # ...and its admission completes before the check
+            return document
+        self.c._lease_document = read
+        with self.assertRaises(threenode.RecoveryPending):
+            self.said(self.c.lease, "b")
+
     def test_the_pending_entry_exists_before_the_replacement_is_in_place(self):
         """Whoever sees the replacement (tpm_of's wait) sees its recovery gated: the entry is made first."""
         self.c.services["b"] = ("admission",)
