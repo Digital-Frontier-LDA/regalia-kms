@@ -545,7 +545,8 @@ def _write_new(path, data, mode=0o644, *, dir_fd=None):
     os.close(fd)
 
 
-def _append_record(state_dir, line):
+@contextlib.contextmanager
+def _open_record(state_dir):
     if isinstance(state_dir, int):
         path, parent = RECORD, state_dir
     else:
@@ -556,32 +557,35 @@ def _append_record(state_dir, line):
         held = os.fstat(fd)
         require(stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and held.st_mode & 0o077 == 0,
                 "the signing record must be a regular file of this user's, mode 0600")
-        _write_all(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
-        os.fsync(fd)
+        yield fd
     finally:
         os.close(fd)
 
 
-def state_dir(path):
-    """The operator's directory for the signing record and the PIN latch: this user's, 0700."""
-    info = os.stat(path)
-    require(os.path.isdir(path) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
-            "--state-dir %s must be a directory of this user's, mode 0700" % path)
-    return path
+def _append_record(fd, line):
+    _write_all(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
+    os.fsync(fd)
 
 
 @contextlib.contextmanager
-def signing_state(path, root):
-    """Hold the directory whose marker names the pinned root (#403) through the signature and its audit append."""
+def state_dir(path):
+    """Open and hold the operator's private directory for the signing record and PIN latch."""
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         info = os.fstat(directory)
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
                 "--state-dir %s must be a directory of this user's, mode 0700" % path)
-        _check_state_marker(directory, path, root)
         yield directory
     finally:
         os.close(directory)
+
+
+@contextlib.contextmanager
+def signing_state(path, root):
+    """Hold the directory whose marker names the pinned root (#403) through the signature and its audit append."""
+    with state_dir(path) as directory:
+        _check_state_marker(directory, path, root)
+        yield directory
 
 
 def _check_state_marker(directory, path, root):
@@ -602,14 +606,14 @@ def _check_state_marker(directory, path, root):
     require(state["root"] == entries[0][1], "--state-dir %s is another root's signing state: nothing is signed" % path)
 
 
-def token_signer(uri, module, opensc_conf, pin, latch_path, pkcs11=None):
+def token_signer(uri, module, opensc_conf, pin, latch_path, pkcs11=None, *, latch_dir_fd=None):
     """The token the URI names, opened through p11sign.Pkcs11Signer (#262) with the operator's opt-ins."""
     from deploy.baremetal import p11sign
     attributes = p11uri.parse(uri, "--key")
     require(module.startswith("/"), "--module must be an absolute path")
     return p11sign.Pkcs11Signer(module, attributes["serial"], p11uri.key_id(attributes), None, opensc_conf=opensc_conf,
                                   pkcs11=pkcs11, latch_path=latch_path, label=attributes["token"], only_token=True,
-                                  key_label=attributes.get("object"), pin=pin)
+                                  key_label=attributes.get("object"), pin=pin, latch_dir_fd=latch_dir_fd)
 
 
 class OfflineSigner:
@@ -688,6 +692,17 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
     for path in (out,) + ((chain_out,) if chain_out else ()):
         require(not os.path.lexists(path), "%s exists: nothing is overwritten" % path)
     require(not offline or signer_role == "root", "--key-fd is the offline root's: a revocation key signs on its token")
+    with _open_record(state) as record:
+        envelope = _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis)
+    data = membership.canonical(envelope) + b"\n"
+    _write_new(out, data)
+    if chain_out:
+        _write_new(chain_out, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n")
+    say("signed epoch %d: %s" % (candidate["epoch"], out))
+    return envelope
+
+
+def _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis):
     signer = open_signer()                                                                     # 3, 4
     public = signer.public()
     check_signer_key(current, root, signer_role, public, getattr(signer, "alg", "ecdsa-p256"))
@@ -730,7 +745,7 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
             line["provenance"] = signer.provenance                 # "offline-keys session <ID>": the ceremony's record names it too
         if genesis:
             line["genesis"] = True
-        _append_record(state, line)
+        _append_record(record, line)
     except OSError as unrecorded:
         if failed is not None:            # both: say both (regalia-kms-95)
             raise Refused("the token's signature did not verify (%s) AND it could not be recorded (%s): nothing was written; "
@@ -738,11 +753,6 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
         raise
     if failed is not None:
         raise failed
-    data = membership.canonical(envelope) + b"\n"
-    _write_new(out, data)
-    if chain_out:
-        _write_new(chain_out, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n")
-    say("signed epoch %d: %s" % (candidate["epoch"], out))
     return envelope
 
 
@@ -941,9 +951,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "clear-pin-latch":
-            path = os.path.join(state_dir(args.state_dir), LATCH)
-            require(os.path.exists(path), "no PIN latch in %s" % args.state_dir)
-            os.unlink(path)
+            with state_dir(args.state_dir) as directory:
+                try:
+                    os.unlink(LATCH, dir_fd=directory)
+                except FileNotFoundError:
+                    raise Refused("no PIN latch in %s" % args.state_dir) from None
+                os.fsync(directory)
             print("PIN latch cleared; the token's counter may still be low: one correct login resets it")
             return 0
         root = root_key(args.root_key)
@@ -1003,7 +1016,7 @@ def main(argv=None):
                     "--offline-session (the offline root)")
             pin = _pin_reader(args.pin_env)              # before any token is opened
             sign(chain_doc, root, args.expected_epoch, candidate, args.signer,
-                 lambda: token_signer(args.key, args.module, args.opensc_conf, pin, os.path.join(args.state_dir, LATCH)),
+                 lambda: token_signer(args.key, args.module, args.opensc_conf, pin, LATCH, latch_dir_fd=state),
                  input, args.out, state, args.chain_out, pin_source="env (test)" if args.pin_env else "terminal", step=_step(args))
         return 0
     except (Refused, attest.Refused, OSError, ValueError) as error:
