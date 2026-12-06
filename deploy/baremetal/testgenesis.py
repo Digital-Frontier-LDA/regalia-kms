@@ -45,9 +45,10 @@ the names manifest.py and cardrecord.py read; their directory says TEST):
                                           also as 64 hex: propose --genesis --owner-wg-pub
   TM-8  TEST-site.json                    regalia.baremetal-site/v1 of a single-node host (boot_mesh.owner), loaded back
                                           by sitecfg.load
-        TEST-regalia.site.cred            the ESP credential PCR 12 is computed from (bootcreds.site_document)
-  TM-9  TEST-measurements.json            regalia.measurements/v1: one set, uki.measurement_set over the signed build
-                                          record, the operator's PCR 0-7 values and PCR 12 from TEST-regalia.site.cred
+        TEST-regalia.site.cred            the site credential used by enrollment (bootcreds.site_document)
+  TM-9  TEST-measurements.json            epoch-1 bootstrap set: signed build record, PCRs 0-7 and a site-only PCR 12.
+                                          After enrol paths, finalize reads the signed enrolment record and adds the
+                                          set for the full ESP. The TEST root approves it before owner-assisted boot.
   TM-10 TEST-lockout.value                a TPM lockout authorization: 32 printable characters and a newline
                                           (tpm-lockout.sh --set reads one line on stdin)
         TEST-genesis.json                 what was made (public values only), "TEST": true
@@ -103,8 +104,8 @@ import secrets
 import stat
 import types
 
-from deploy.baremetal import (bootcreds, cardrecord, espcreds, manifest, measurements, membership, ownerauth, sitecfg,
-                              uki)
+from deploy.baremetal import (attest, bootcreds, cardrecord, enrol, espcreds, manifest, measurements, membership,
+                              ownerauth, sitecfg, uki)
 
 Refused, require = membership.Refused, membership.require
 
@@ -481,6 +482,7 @@ def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmwar
             "root-key.json for %s alone): TEST material is made only for an image that trusts this TEST root" % (pinned, root))
     require(isinstance(pcrs, dict) and sorted(pcrs) == sorted(PCR_INDICES), "the PCR values are exactly PCRs 0-7")
     site_cred = bootcreds.site_document(cfg, device)
+    # Bootstrap keeps PCR 12 selected. The enrolled ESP digest is known only after the two seals are written.
     entry = uki.measurement_set(record, label or record["name"], tpm_firmware_version, pcrs, {"regalia.site.cred": site_cred})
     root_key = read_root_private(root_pk8, root)
 
@@ -646,7 +648,7 @@ def verify_outputs(directory, root, node_id):
         document = measurements.load(f.read(measurements.MAX_BYTES + 1))
     with open(os.path.join(directory, "TEST-regalia.site.cred"), "rb") as f:
         require(document["nodes"][node_id]["accepted"][0]["pcrs"]["12"] == espcreds.pcr12({"regalia.site.cred": f.read()}),
-                "the measurements' PCR 12 is not TEST-regalia.site.cred's")
+                "the bootstrap PCR 12 does not describe the TEST site credential")
     with open(os.path.join(directory, "TEST-lockout.value"), "rb") as f:
         require(re.fullmatch(rb"[!-~]{16,32}\n", f.read(64)) is not None, "TEST-lockout.value is not 16-32 printable characters and a newline")
     verify_keys(directory, root, load)
@@ -733,6 +735,9 @@ use one there, import it onto a TEST SoftHSM token OUTSIDE this tool, on the mac
 keys on the token with pkcs11-tool --keypairgen instead). The card serials in the record (%(serials)s) are TEST
 stand-ins: owner.py's --serial is the TEST token's own serial.
 
+TEST-measurements.json is for epoch-1 bootstrapping. After enrol paths, run testgenesis finalize on the signed
+enrolment record. Approve, sign and deliver the full ESP measurements before an owner-assisted reboot.
+
 The checked TEST OpenPGP subkeys for owner.py contribute are in TEST-owner-recipients.txt.
 Before owner unlock, prove that the imported key signs through the staging PKCS#11 module against the
 public key in TEST-genesis.json. See "Staging TEST genesis material" in deploy/baremetal/README.md.
@@ -745,10 +750,84 @@ TEST-SHA256SUMS: sha256sum -c TEST-SHA256SUMS
            stand_ins="".join("  * %s\n" % s for s in summary["stand_ins"]))
 
 
+def enrolled_measurements(root, document, site_cred, chain, signed_record, allow=None):
+    """Approve the full measured ESP beside the bootstrap set, from the node's signed enrolment record."""
+    check_root(root, allow)
+    tip = manifest.verify_chain(chain, root)
+    require(tip["schema"] == membership.SCHEMA_V5 and tip["epoch"] == 1
+            and membership.profile(tip) == membership.SINGLE_NODE,
+            "finalization needs the signed epoch-1 single-node TEST genesis")
+    accepted = measurements.bind(tip, document)
+    require(document["name"].startswith("TEST-"), "finalization needs the TEST bootstrap measurements")
+    enrol.verify_record(signed_record, chain, root)
+    record = signed_record["record"]
+    node_id = record["node_id"]
+    require(set(accepted) == {node_id} and len(accepted[node_id]["accepted"]) == 1,
+            "the TEST bootstrap measurements must name only this enrolled node, with one set")
+    current = accepted[node_id]["accepted"][0]
+    site_file = "regalia.site.cred"
+    site_only = espcreds.record({site_file: site_cred})
+    require(current["pcrs"].get("12") == site_only["pcr12"], "the bootstrap PCR 12 does not describe the TEST site credential")
+
+    esp = record["espcreds"]
+    membership.exact(esp, ("pcr12", "credentials"), "enrolled ESP")
+    pcr12 = esp["pcr12"]
+    membership.hex_field(pcr12, 64, "enrolled ESP PCR 12")
+    expected = {site_file, *(name + espcreds.SUFFIX for name, _ in enrol.SEALED)}
+    entries = esp["credentials"]
+    require(isinstance(entries, list) and len(entries) == len(expected), "expected exactly the three enrolled ESP credentials")
+    by_file = {}
+    for entry in entries:
+        membership.exact(entry, ("file", "name", "sha256", "size"), "enrolled ESP credential")
+        name = entry["file"]
+        require(isinstance(name, str) and name in expected and name not in by_file and entry["name"] == name[:-len(espcreds.SUFFIX)],
+                "expected exactly the three enrolled ESP credentials")
+        membership.hex_field(entry["sha256"], 64, "enrolled ESP credential digest")
+        require(type(entry["size"]) is int and 0 < entry["size"] <= uki.MAX_CREDENTIAL_BYTES,
+                "enrolled ESP credentials must be nonempty and within the size limit")
+        by_file[name] = entry
+    require(pcr12 not in (espcreds.ZERO, site_only["pcr12"]), "enrolled ESP PCR 12 must cover more than the TEST site credential")
+    require(by_file[site_file] == site_only["credentials"][0], "the enrolled site credential differs from the TEST bundle")
+
+    enrolled = dict(current, label="TEST-enrolled-" + pcr12[:16], pcrs=dict(current["pcrs"], **{"12": pcr12}))
+    updated = dict(document, name=document["name"][:55] + "-enrolled",
+                   nodes={node_id: {"accepted": [current, enrolled]}})
+    require(measurements.transition(document, updated) == "approve", "the enrolled measurements must be a rollout approval")
+    return updated
+
+
+def _finalize(argv):
+    parser = argparse.ArgumentParser(prog="testgenesis finalize", description="Prepare a TEST document for approving the enrolled ESP measurements")
+    parser.add_argument("--root-key", required=True, help="the pinned TEST membership root")
+    parser.add_argument("--bundle", required=True, help="the private TEST genesis bundle")
+    parser.add_argument("--chain", required=True, help="the signed epoch-1 TEST chain")
+    parser.add_argument("--enrolment-record", required=True, help="the signed enrolment.json from enrol paths")
+    parser.add_argument("--out", required=True, help="a new measurement document for the TEST root's approval")
+    args = parser.parse_args(argv)
+    try:
+        check_root(args.root_key)
+        require(not inside_git_checkout(args.out), "--out is inside a git checkout")
+        document = measurements.load(uki.read(os.path.join(args.bundle, "TEST-measurements.json"), measurements.MAX_BYTES))
+        site_cred = uki.read(os.path.join(args.bundle, "TEST-regalia.site.cred"), uki.MAX_CREDENTIAL_BYTES)
+        chain = _load_json(args.chain, membership.MAX_CHAIN_BYTES, "--chain")
+        record = _load_json(args.enrolment_record, membership.MAX_BYTES, "--enrolment-record")
+        updated = enrolled_measurements(args.root_key, document, site_cred, chain, record)
+        manifest._write_new(args.out, membership.canonical(updated) + b"\n", mode=0o600)
+        print("Wrote TEST enrolled measurements %s; approve, sign, and deliver before owner unlock" % measurements.version(updated))
+    except (Refused, enrol.Refused, attest.Refused, OSError, ValueError, TypeError, KeyError) as refusal:
+        print("REFUSED: %s" % refusal, file=sys.stderr)
+        return 1
+    return 0
+
+
 # ---- the command ----
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="python3 -I %s" % os.path.realpath(__file__), description=__doc__.split("\n\n")[0])
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["finalize"]:
+        return _finalize(argv[1:])
+    parser = argparse.ArgumentParser(prog="python3 -I %s" % os.path.realpath(__file__), description=__doc__.split("\n\n")[0],
+                                     epilog="After enrol paths, use finalize --help to approve the full ESP measurements.")
     parser.add_argument("--root-key", required=True, help="the TEST membership root: 64 hex, root-key.json's value")
     parser.add_argument("--root-pk8", required=True, help="its private key: unencrypted PKCS#8 PEM, a file of this user's, mode 0600")
     parser.add_argument("--out", required=True, help="the output directory: created 0700, or an existing empty one")

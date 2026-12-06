@@ -1466,8 +1466,8 @@ directory). It writes into DIR (made 0700, or an existing empty directory; every
 ceremony record and the root's signing-state directory (TM-3), the offline-keys record with K_A (TM-4), the
 ownerauth record and the node's value (TM-5), the owner, release and SSH keys as plain TEST key files (TM-6), the
 owner's WireGuard pair, its public key also in hex (TM-7), the single-node site file (TM-8), the measurements
-document built with `uki.measurement_set` from the signed build record, the operator's PCR 0-7 file and PCR 12 from
-the site credential (TM-9), a lockout value (TM-10), and `TEST-SHA256SUMS`. Before it reports success it reads every
+bootstrap document built with `uki.measurement_set` from the signed build record, the operator's PCR 0-7 file and
+the site credential alone (TM-9), a lockout value (TM-10), and `TEST-SHA256SUMS`. Before it reports success it reads every
 record back and checks it with the existing verifiers: `manifest.card_record_keys`, `cardrecord.verify`,
 `manifest.offline_keys_record`, `ownerauth.verify`, `sitecfg.load` and `measurements.load`. It makes no SoftHSM, HSM,
 TPM, gpg or network call. `TEST-README.txt` lists the remaining stand-ins, including the release fingerprint and the
@@ -1559,3 +1559,64 @@ PY
 
 Require the successful probe before proceeding. Use the two lines of `TEST-owner-recipients.txt` as the two
 `--recipient` arguments to `owner contribute`, with `GNUPGHOME` set to the checked encryption home.
+
+### Approve the enrolled ESP measurements before the first owner-assisted boot
+
+The epoch-1 document is a bootstrap policy. Its site-only PCR 12 holds the PCR selection
+and permits enrollment to check the signed image, but an ESP with both sealed credentials
+measures differently. Complete `enrol commit` with that document and the epoch-1 chain.
+Then finish `enrol paths` and `owner contribute` using the same chain and document. The
+contribution step adopts the AK and wraps the LUKS path key. It does not attest a boot.
+
+Copy the signed `enrolment.json` from the enrolled node's enrollment directory over the
+authenticated staging channel. Use the record from this run. Its ESP measurement must
+cover `regalia.site.cred`, `regalia.unlock-local.cred`, and `regalia.wg-boot-key.cred`.
+Keep the first boot pending until the next chain is delivered and anchored. If credentials
+change after recording, stop and obtain a fresh enrollment proof before approving a digest.
+
+On the owner machine, set `CHAIN` to the signed epoch-1 chain and `ROOT` to the pinned TEST
+root. Set `ENROLMENT_RECORD` to the signed enrollment record and `GENESIS` to the original
+bundle. Verify and build the approval document:
+
+```bash
+(
+    set -euo pipefail
+    umask 077
+    old="$GENESIS/TEST-measurements.json"
+    new="$GENESIS/TEST-enrolled-measurements.json"
+    session=$(jq -er '.session | select(test("^[0-9a-f]{32}$"))' "$GENESIS/TEST-genesis.json")
+    python3 -I "$REGALIA_CHECKOUT/deploy/baremetal/testgenesis.py" finalize \
+        --root-key "$ROOT" --bundle "$GENESIS" --chain "$CHAIN" \
+        --enrolment-record "$ENROLMENT_RECORD" --out "$new"
+    python3 -Es -m deploy.baremetal.rollout --json propose \
+        --membership "$CHAIN" --root-key "$ROOT" --old "$old" --new "$new" \
+        > "$GENESIS/TEST-epoch2-rollout.json"
+    python3 -Es -m deploy.baremetal.manifest propose --chain "$CHAIN" --root-key "$ROOT" \
+        --from-rollout "$GENESIS/TEST-epoch2-rollout.json" --old "$old" --new "$new" \
+        --out "$GENESIS/TEST-epoch2.json"
+    python3 -Es -m deploy.baremetal.manifest sign --chain "$CHAIN" --root-key "$ROOT" \
+        --expected-epoch 1 --proposal "$GENESIS/TEST-epoch2.json" --signer root \
+        --offline-session "$session" --state-dir "$GENESIS/TEST-signing-state" --key-fd 3 \
+        --old "$old" --new "$new" --out "$GENESIS/TEST-epoch2.signed.json" \
+        --chain-out "$GENESIS/TEST-chain-enrolled.json" 3< <(cat "$TEST_ROOT_PK8")
+)
+```
+
+`finalize` verifies the node's AK-signed enrollment record against the genesis chain and
+checks the recorded site credential against the original bundle. It adds the measured
+ESP as NEXT, preserving the PCR selection and image signing pins. At the controlling
+terminal, confirm epoch 2 and the proposal digest prefix.
+
+On the enrolled node, deliver `TEST-chain-enrolled.json` and
+`TEST-enrolled-measurements.json` together using the installed `deliver` command:
+
+```bash
+sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json \
+    --chain TEST-chain-enrolled.json --documents TEST-enrolled-measurements.json
+sudo systemctl start regalia-esp-advance
+```
+
+Check that the published chain, the chain on the ESP, and the TPM anchor all stand at
+epoch 2. Use that chain and the enrolled measurements for the first owner-assisted
+unlock. Once the owner has verified a system-phase quote for the enrolled set, retire
+the bootstrap set using the normal [single-node retirement procedure](../../KERNEL-UPDATE.md).
