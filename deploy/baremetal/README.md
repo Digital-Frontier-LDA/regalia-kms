@@ -453,7 +453,15 @@ matrix in network namespaces in CI. Never load the ruleset on a workstation: it 
    authorization set, not in lockout; the tries counted are reported). Proven on software TPMs only
    (`e2e/tpm-lockout-swtpm.sh`); the DL360's own behaviour under real power cuts is a PoC still to
    run (#57).
-1. **PIN import key:** `sudo deploy/seal-hsm-pin.sh --init-import-key`. Copy the printed fingerprint
+1. **PIN import key:** after `enrol init` (the EK and noDA AK: #702), the verifier makes a credential to them
+   with no TPM (`python3 -Es -m deploy.baremetal.importkey challenge --ek-public EK.pub --ak-public AK.pub
+   --credential CRED.bin --keep KEEP.json`; `importkey host-publics` exports the two public areas), then
+   `sudo deploy/seal-hsm-pin.sh --init-import-key --ak-credential CRED.bin`. It opens the credential first
+   (a credential for another TPM makes nothing), makes the key, and has the AK certify it (TPM2_Certify);
+   the signed certification binds the current challenge. Record the certification and kept challenge together as
+   `host.pin_import_key_certification`. A legacy AK without `noDA` requires fresh enrolment
+   through the approved replacement process.
+   Copy the printed fingerprint
    **by hand** at the console (the ceremony checks it) and record it in the evidence as
    `host.pin_import_key_sha256`. Measured: `pin_import_key_present`, which compares the key at the
    handle with that recorded value and checks its template: an ECC P-256 storage key (SHA-256,
@@ -603,12 +611,22 @@ see PIN-CUSTODY.md, "Why the host key is in the seal", for the local seal and wh
 
 ## 5. Pass criteria
 
+Commissioning requires `regalia-kms/baremetal-evidence/v2`, including the import key
+certification and verifier challenge. The validator refuses v1 evidence. Staging must rerun
+commissioning and capture and sign fresh v2 evidence.
+
+For each attempt, the verifier issues a fresh challenge and retains `KEEP.json` independently.
+The verifier supplies that file and the independently recorded intake EK Name to the commissioning
+pass check. The signed evidence must carry the matching archived challenge and a valid TPM
+certification bound to that challenge. Legacy certifications with fixed qualifying data fail verification.
+
 Sign the evidence with the commissioning evidence key (`openssl dgst -sha256 -sign key.pem -out
 E.json.sig E.json`), then:
 
 ```sh
 sudo python3 -Es deploy/baremetal/host_probe.py --evidence E.json --signature E.json.sig \
-  --evidence-key commissioning-p256.pem --evidence-key-sha256 <recorded fingerprint>
+  --evidence-key commissioning-p256.pem --evidence-key-sha256 <recorded fingerprint> \
+  --import-key-challenge KEEP.json --intake-ek-name <intake EK Name>
 ```
 
 The probe judges the signed UKI the firmware boots next: BootNext's entry, else BootOrder's first,
@@ -618,7 +636,7 @@ those same bytes. The probe checks only *who* signed the image: that the recorde
 certificate is the one a SignerInfo of its Authenticode signature names. It does not verify the
 signature itself; the firmware does that at boot.
 
-It must exit 0: every measured control true; the evidence at most 24 hours old (the firmware settings
+It must exit 0 with `import_key_certification_verified` true: every measured control true; the evidence at most 24 hours old (the firmware settings
 are not re-measured, so sign fresh evidence for each run), complete, signed by the recorded key,
 attesting every firmware setting, and agreeing with every measurement (including the import key's
 fingerprint, db holding the recorded Secure Boot certificate, and the image signed by it). Then an unattended

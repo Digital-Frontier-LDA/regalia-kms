@@ -17,7 +17,10 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from deploy.baremetal import evidence, host_probe
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from deploy.baremetal import attest, evidence, host_probe, importkey
+from tests.test_baremetal_importkey import Stand_in
 
 SB_ON = b"\x06\x00\x00\x00\x01"
 
@@ -36,7 +39,20 @@ EFI_CERT_SHA256 = bytes.fromhex("2616c4c14c509240aca941f936934328")
 DB_FACTORY = b"".join(siglist(host_probe.EFI_CERT_X509, [c]) for c in FACTORY_CERTS)
 DB_ATTRS = b"\x27\x00\x00\x00"    # NV, BS, RT, time-based authenticated write
 DB = DB_ATTRS + DB_FACTORY + siglist(host_probe.EFI_CERT_X509, [SB_CERT])
-DER = b"stand-in DER public key of the import key"
+# a REAL P-256 point (a fixed scalar): #702's evidence ties the certification's key to this fingerprint
+_IMPORT_POINT = ec.derive_private_key(0x7EC0DE, ec.SECP256R1()).public_key().public_numbers()
+_IMPORT_X, _IMPORT_Y = _IMPORT_POINT.x.to_bytes(32, "big"), _IMPORT_POINT.y.to_bytes(32, "big")
+DER = attest.P256_SPKI_PREFIX + b"\x04" + _IMPORT_X + _IMPORT_Y
+
+
+def import_key_public(x=_IMPORT_X, y=_IMPORT_Y, attributes=importkey.ATTRIBUTES):
+    """A TPM2B_PUBLIC with the import key's template (seal-hsm-pin.sh --init-import-key, #671) and this point."""
+    area = (struct.pack(">HHI", attest.ALG_ECC, attest.ALG_SHA256, attributes) + b"\x00\x00"
+            + struct.pack(">HHHHHH", importkey.ALG_AES, importkey.AES_BITS, importkey.ALG_CFB, attest.ALG_NULL, attest.CURVE_P256,
+                          attest.ALG_NULL) + b"\x00\x20" + x + b"\x00\x20" + y)
+    return struct.pack(">H", len(area)) + area
+
+
 FP = hashlib.sha256(DER).hexdigest()
 PEM = "-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n" % base64.b64encode(DER).decode()
 # tpm2_readpublic's YAML for the template seal-hsm-pin.sh --init-import-key creates (#671: an ECC P-256
@@ -2024,19 +2040,29 @@ class SignedEvidence(unittest.TestCase):
         der = subprocess.run(["openssl", "pkey", "-pubin", "-in", self.pub, "-outform", "DER"], check=True,
                              capture_output=True).stdout
         self.key_sha = hashlib.sha256(der).hexdigest()
+        self.proof = Stand_in(import_public_blob=import_key_public())
+        self.keep_path = os.path.join(self.d, "keep.json")
+        with open(self.keep_path, "w") as keep:
+            json.dump(self.proof.keep, keep)
         self.everything = {n: {"value": True, "why": ""} for n in host_probe.MEASURED}
         self.now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def doc(self, **host_overrides):
         host = {n: True for n in host_probe.MEASURED}
         host.update({n: True for n in evidence.ATTESTED})
-        host.update(pin_import_key_sha256=FP, secure_boot_cert_sha256=SB_SHA, hsm_usb_path="1-1.4", credential_tpm2_pcrs="7",
+        host.update(pin_import_key_sha256=FP, pin_import_key_certification=self.import_key_certification(), secure_boot_cert_sha256=SB_SHA, hsm_usb_path="1-1.4", credential_tpm2_pcrs="7",
                     credential_tpm2_signed_pcrs="", credential_tpm2_pcr_key_pkfp="",
                     system_rom_version="P89 v3.40 (2024-03-22)", ilo_firmware_version="2.82",
                     tpm_ek_certificate_present=True, node_id="a", unlock_peers=["b", "c"])
         host.update(host_overrides)
         return {"schema": evidence.SCHEMA, "site": "site-a", "host_serial": "CZJ1234567",
                 "captured_at": self.now, "host": host}
+
+    def import_key_certification(self, public=None):
+        certification = self.proof.document()
+        if public is not None:
+            certification["import_public"] = public.hex()
+        return {"certification": certification, "challenge": dict(self.proof.keep)}
 
     def write(self, doc):
         path = os.path.join(self.d, "e.json")
@@ -2045,9 +2071,13 @@ class SignedEvidence(unittest.TestCase):
         subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key, "-out", path + ".sig", path], check=True)
         return path, path + ".sig"
 
+    def probe_args(self, path, sig, key_sha=None):
+        return ["--evidence", path, "--signature", sig, "--evidence-key", self.pub,
+                "--evidence-key-sha256", key_sha or self.key_sha,
+                "--import-key-challenge", self.keep_path, "--intake-ek-name", self.proof.ek_name.hex()]
+
     def run_probe(self, path, sig, measured=None, key_sha=None, extra=(), image=None):
-        args = ["--evidence", path, "--signature", sig, "--evidence-key", self.pub,
-                "--evidence-key-sha256", key_sha or self.key_sha, *extra]
+        args = [*self.probe_args(path, sig, key_sha), *extra]
         image = image or {"value": True, "why": "held passing here: ImageCarriesRecordedCert judges the image"}
         with mock.patch.object(host_probe, "measure", return_value=measured or self.everything) as measure, \
                 mock.patch.object(host_probe, "image_cert", return_value=image) as image_cert, redirect_stdout(io.StringIO()) as out:
@@ -2103,6 +2133,39 @@ class SignedEvidence(unittest.TestCase):
     def test_complete_signed_agreeing_evidence_passes(self):
         rc, report = self.run_probe(*self.write(self.doc()))
         self.assertEqual(rc, 0, report.get("evidence_problems"))
+        self.assertTrue(report["import_key_certification_verified"])
+
+    def test_documented_filename_invocation_verifies_valid_v2_evidence(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        args = self.probe_args(*self.write(self.doc()))
+        result = subprocess.run([sys.executable, "-Es", "deploy/baremetal/host_probe.py", *args],
+                                cwd=root, capture_output=True, text=True, timeout=60)
+        # A CI runner can fail the hardware controls. The real command must verify the proof and print the report.
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        self.assertTrue(result.stdout, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["import_key_certification_verified"], report["evidence_problems"])
+
+    def test_signed_evidence_requires_a_valid_proof_under_independent_inputs(self):
+        pair = self.import_key_certification()
+        invalid = dict(pair, certification=dict(pair["certification"], signature="00" * 70))
+        rc, report = self.run_probe(*self.write(self.doc(pin_import_key_certification=invalid)))
+        self.assertEqual(rc, 1)
+        self.assertFalse(report["import_key_certification_verified"])
+        self.assertIn("signature: the certification does not verify", " ".join(report["evidence_problems"]))
+
+        with open(self.keep_path, "w") as keep:
+            json.dump(dict(pair["challenge"], secret_sha256="00" * 32), keep)
+        rc, report = self.run_probe(*self.write(self.doc(pin_import_key_certification=pair)))
+        self.assertEqual(rc, 1)
+        self.assertIn("differs from the verifier's keep", " ".join(report["evidence_problems"]))
+
+        with open(self.keep_path, "w") as keep:
+            json.dump(pair["challenge"], keep)
+        rc, report = self.run_probe(*self.write(self.doc(pin_import_key_certification=pair)),
+                                    extra=("--intake-ek-name", "000b" + "00" * 32))
+        self.assertEqual(rc, 1)
+        self.assertIn("recorded at intake", " ".join(report["evidence_problems"]))
 
     def test_evidence_alone_judges_the_image_the_firmware_boots_next(self):
         """regalia-t7g: no --image is needed; the ESP is /efi unless --esp says otherwise, against the record's certificate,
@@ -2139,10 +2202,24 @@ class SignedEvidence(unittest.TestCase):
         full = self.doc()
         cases = {
             "an empty document": ({}, "fields mismatch"),
+            "legacy evidence even with a certification": (dict(full, schema="regalia-kms/baremetal-evidence/v1"),
+                                                         "schema must be regalia-kms/baremetal-evidence/v2"),
             "an unattested firmware setting": (self.doc(chassis_intrusion_armed=False), "chassis_intrusion_armed"),
             "a missing firmware setting": (dict(full, host={k: v for k, v in full["host"].items()
                                                            if k != "ilo_isolated_or_disabled"}), "missing"),
             "a bad import key record": (self.doc(pin_import_key_sha256="abc"), "64 lowercase hex"),
+            # #702: the AK's certification of the import key is on record, for exactly the key copied by hand
+            "no import key certification (#702)": (dict(full, host={k: v for k, v in full["host"].items()
+                                                                  if k != "pin_import_key_certification"}), "missing"),
+            "a certification without the verifier's challenge": (self.doc(pin_import_key_certification={
+                "certification": self.import_key_certification()["certification"]}), "must hold the certification and the challenge"),
+            "a certification of another key": (self.doc(pin_import_key_certification=self.import_key_certification(
+                import_key_public(*[v.to_bytes(32, "big") for v in (lambda n: (n.x, n.y))(
+                    ec.derive_private_key(0xBAD, ec.SECP256R1()).public_key().public_numbers())]))), "not the recorded"),
+            "a certification of a key that is not fixedTPM": (self.doc(pin_import_key_certification=self.import_key_certification(
+                import_key_public(attributes=importkey.ATTRIBUTES & ~importkey.FIXED_TPM))), "is not fixedTPM"),
+            "a certification with a field missing": (self.doc(pin_import_key_certification=dict(self.import_key_certification(), certification={
+                k: v for k, v in self.import_key_certification()["certification"].items() if k != "certify"})), "fields mismatch"),
             "a Secure Boot certificate record cut to a prefix": (self.doc(secure_boot_cert_sha256=SB_SHA[:16]), "secure_boot_cert_sha256 must be 64"),
             "no Secure Boot certificate record": (dict(full, host={k: v for k, v in full["host"].items()
                                                                  if k != "secure_boot_cert_sha256"}), "missing"),
@@ -2183,7 +2260,7 @@ class SignedEvidence(unittest.TestCase):
         and an argument cannot replace the signed record."""
         def run(doc, extra=()):
             path, sig = self.write(doc)
-            args = ["--evidence", path, "--signature", sig, "--evidence-key", self.pub, "--evidence-key-sha256", self.key_sha, *extra]
+            args = [*self.probe_args(path, sig), *extra]
             with redirect_stdout(io.StringIO()) as out:
                 host_probe.main(args, host=FakeHost())
             return json.loads(out.getvalue())["measured"]["secure_boot_db_has_image_cert"]
@@ -2225,7 +2302,7 @@ class SignedEvidence(unittest.TestCase):
             path, sig = self.write(doc)
             host = FakeHost()
             host.files[PIN_FILE] = blob
-            args = ["--evidence", path, "--signature", sig, "--evidence-key", self.pub, "--evidence-key-sha256", self.key_sha]
+            args = self.probe_args(path, sig)
             with redirect_stdout(io.StringIO()) as out:
                 host_probe.main(args, host=host)
             return json.loads(out.getvalue())["measured"]["pin_credentials_sealed_as_recorded"]
