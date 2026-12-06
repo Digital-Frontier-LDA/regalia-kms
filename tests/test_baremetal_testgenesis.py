@@ -290,6 +290,42 @@ class Outputs(Case):
                     self.assertNotIn(needle, data, path)
 
 
+def ceremony_roots(vectors):
+    vectors = pathlib.Path(vectors)
+    roots = set()
+
+    def remember(value):
+        if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
+            roots.add(value)
+
+    def visit(value):
+        if isinstance(value, dict):
+            remember(value.get("root"))
+            entry = value.get("root_entry")
+            if isinstance(entry, dict) and entry.get("alg") == "ed25519":
+                remember(entry.get("key"))
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    paths = [*vectors.glob("card-ceremony-record/**/*"), *vectors.glob("offline-keys-record/*"),
+             *vectors.glob("ownerauth-v1.json")]
+    for path in paths:
+        if path.suffix == ".hex":
+            remember(path.read_text().strip())
+        elif path.suffix == ".json":
+            visit(json.loads(path.read_text()))
+        elif path.suffix == ".jsonl":
+            lines = path.read_text().splitlines()
+            if path.relative_to(vectors).as_posix() == "card-ceremony-record/freshness/torn-line/signing-record.jsonl":
+                lines = lines[:-1]  # The intentionally torn last line is a negative freshness vector.
+            for line in lines:
+                visit(json.loads(line))
+    return roots
+
+
 class Guard(Case):
     """The root guard: deny first, then allow; refused before the private key is read or a file is written."""
 

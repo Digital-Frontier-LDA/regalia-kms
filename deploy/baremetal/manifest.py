@@ -529,16 +529,16 @@ def _write_all(fd, data):
         view = view[os.write(fd, view):]
 
 
-def _write_new(path, data, mode=0o644):
+def _write_new(path, data, mode=0o644, *, dir_fd=None):
     """A new file, never an existing one replaced, flushed to disk. A write that fails part way (a full disk)
     removes the file, so no truncated envelope is left that a later run could not replace (regalia-kms-48)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, mode)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
     try:
         _write_all(fd, data)
         os.fsync(fd)
     except BaseException:
         os.close(fd)
-        os.unlink(path)
+        os.unlink(path, dir_fd=dir_fd)
         raise
     os.close(fd)
 

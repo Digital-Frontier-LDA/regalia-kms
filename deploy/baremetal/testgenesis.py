@@ -95,7 +95,9 @@ if __package__ in (None, ""):
 
 import argparse
 import base64
+import contextlib
 import datetime
+import errno
 import hashlib
 import hmac
 import json
@@ -189,7 +191,7 @@ def read_root_private(path, root):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as error:
         raise Refused("--root-pk8 %s cannot be opened (%s): it is never read through a link" % (path, error.strerror)) from None
     buffer = bytearray()
@@ -247,16 +249,52 @@ def _proven(key, sign_verify):
 
 # ---- the output directory ----
 
-def inside_git_checkout(path):
-    """The git checkout (a directory holding .git, a directory or a worktree's file) that `path` (resolved) is in, or None."""
-    here = os.path.realpath(path)
-    while True:
-        if os.path.lexists(os.path.join(here, ".git")):
-            return here
-        up = os.path.dirname(here)
-        if up == here:
-            return None
-        here = up
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _require_outside_checkout(fd, path):
+    """Search the ancestors of the held directory for a checkout marker, including a worktree's .git file."""
+    here = os.dup(fd)
+    try:
+        while True:
+            try:
+                os.stat(".git", dir_fd=here, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Refused("--out is inside the git checkout %s: use a directory outside any checkout" % path)
+            up = os.open("..", DIR_FLAGS, dir_fd=here)
+            previous, here = here, up
+            try:
+                if _identity(os.fstat(previous)) == _identity(os.fstat(here)):
+                    return
+            finally:
+                os.close(previous)
+            path = os.path.dirname(path)
+    finally:
+        os.close(here)
+
+
+def _destination(path):
+    """Return a held, trusted parent and a single destination name. The caller closes the parent."""
+    given = os.path.abspath(path)
+    name = os.path.basename(given)
+    require(name not in ("", ".", ".."), "--out %s does not name a file or directory of its own" % path)
+    parent = os.path.dirname(given)
+    try:
+        fd = enrol._open_trusted(parent)
+    except enrol.Refused as refusal:
+        raise Refused("--out %s: %s" % (path, refusal)) from None
+    try:
+        _require_outside_checkout(fd, parent)
+        return fd, name, os.path.join(parent, name)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 class Output:
@@ -265,32 +303,33 @@ class Output:
     removes exactly that (and the directory itself only if this run made it), never anything else."""
 
     def __init__(self, path):
-        given = os.path.abspath(path)
-        require(os.path.basename(given) not in ("", ".", ".."), "--out %s does not name a directory of its own" % path)
-        # the parent resolved (a link above --out is followed once, here, and named); --out itself is never a link
-        self.path = os.path.join(os.path.realpath(os.path.dirname(given)), os.path.basename(given))
-        require(self.path not in ("/", os.path.realpath(os.path.expanduser("~"))), "--out %s is / or the home directory itself: name a "
-                "directory of its own" % self.path)
-        checkout = inside_git_checkout(os.path.dirname(self.path))
-        require(checkout is None, "--out %s is inside the git checkout %s: TEST private keys are never written where they could be "
-                "committed; name a directory outside any checkout" % (self.path, checkout))
-        self.files, self.dirs, self.made = [], [], False
+        self.parent, self.name, self.path = _destination(path)
+        self.files, self.dirs, self.made = [], {}, False
+        self.fd = None
         try:
-            info = os.lstat(self.path)
-        except FileNotFoundError:
-            parent = os.path.dirname(self.path)
-            require(os.path.isdir(parent), "--out %s: its parent directory does not exist" % self.path)
-            os.mkdir(self.path, 0o700)
-            self.made = True
-            info = os.lstat(self.path)
-        require(stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_uid == os.geteuid(),
-                "--out %s is not a directory of this user's (a link is refused)" % self.path)
-        self.fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
+            require(self.path != os.path.realpath(os.path.expanduser("~")),
+                    "--out %s is the home directory itself: name a directory of its own" % self.path)
+            try:
+                try:
+                    self.fd = os.open(self.name, DIR_FLAGS, dir_fd=self.parent)
+                except FileNotFoundError:
+                    os.mkdir(self.name, 0o700, dir_fd=self.parent)
+                    self.made = True
+                    self.fd = os.open(self.name, DIR_FLAGS, dir_fd=self.parent)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise Refused("--out %s is not a directory of this user's (a link is refused)" % self.path) from None
+                raise
+            held = os.fstat(self.fd)
+            require(stat.S_ISDIR(held.st_mode) and held.st_uid == os.geteuid(),
+                    "--out %s is not a directory of this user's (a link is refused)" % self.path)
+            _require_outside_checkout(self.fd, self.path)
+            require(not (held.st_mode & (stat.S_IWGRP | stat.S_IWOTH)),
+                    "--out %s is writable by group or others" % self.path)
             require(not os.listdir(self.fd), "--out %s is not empty: TEST material is written only into an empty directory" % self.path)
             os.fchmod(self.fd, 0o700)
         except BaseException:
-            os.close(self.fd)
+            self.close()
             raise
 
     def _parts(self, name):
@@ -303,42 +342,45 @@ class Output:
     def mkdir(self, name):
         self._parts(name)
         os.mkdir(name, 0o700, dir_fd=self.fd)
-        self.dirs.append(name)
-        dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd)
-        try:
-            os.fchmod(dfd, 0o700)
-        finally:
-            os.close(dfd)
+        dfd = os.open(name, DIR_FLAGS, dir_fd=self.fd)
+        self.dirs[name] = dfd
+        held = os.fstat(dfd)
+        require(stat.S_ISDIR(held.st_mode) and held.st_uid == os.geteuid(), "%s is not this user's directory" % name)
+        os.fchmod(dfd, 0o700)
 
     def _dir(self, parts):
         if len(parts) == 1:
             return self.fd
-        return os.open(parts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.fd)
+        return self.dirs[parts[0]]
 
     def write(self, name, data):
         parts = self._parts(name)
         where = self._dir(parts)
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=where)
+        self.files.append(name)                    # made by this run: discard() removes it, whatever follows
         try:
-            fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=where)
-            self.files.append(name)                    # made by this run: discard() removes it, whatever follows
-            try:
-                os.fchmod(fd, 0o600)
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(fd, view):]
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
         finally:
-            if where != self.fd:
-                os.close(where)
+            os.close(fd)
         return os.path.join(self.path, *parts)
 
     def json(self, name, obj):
         return self.write(name, json.dumps(obj, indent=1, sort_keys=True).encode() + b"\n")
 
-    def join(self, name):
-        return os.path.join(self.path, *self._parts(name))
+    def read(self, name):
+        parts = self._parts(name)
+        return _read_at(self._dir(parts), parts[-1], membership.MAX_BYTES)
+
+    @staticmethod
+    def _attached(parent, name, fd):
+        return _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) == _identity(os.fstat(fd))
+
+    def require_attached(self):
+        require(self._attached(self.parent, self.name, self.fd), "--out changed after it was opened")
 
     def discard(self):
         """Removes what this run made, by name under the directory's descriptor: its files, then its sub-directories,
@@ -347,33 +389,38 @@ class Output:
         for name in reversed(self.files):
             parts = self._parts(name)
             try:
-                where = self._dir(parts)
-                try:
-                    os.unlink(parts[-1], dir_fd=where)
-                finally:
-                    if where != self.fd:
-                        os.close(where)
+                os.unlink(parts[-1], dir_fd=self._dir(parts))
             except FileNotFoundError:
                 pass
             except OSError:
                 left.append(name)
-        for name in reversed(self.dirs):
+        for name, fd in reversed(list(self.dirs.items())):
             try:
-                os.rmdir(name, dir_fd=self.fd)
+                if self._attached(self.fd, name, fd):
+                    os.rmdir(name, dir_fd=self.fd)
+                else:
+                    left.append(name + "/")
             except FileNotFoundError:
                 pass
             except OSError:
                 left.append(name + "/")
-        self.files, self.dirs = [], []
+        self.files = []
         if self.made and not left:
             try:
-                os.rmdir(self.path)
+                if self._attached(self.parent, self.name, self.fd):
+                    os.rmdir(self.name, dir_fd=self.parent)
+                else:
+                    left.append(".")
             except OSError:
                 left.append(".")
         return left
 
     def close(self):
-        os.close(self.fd)
+        for fd in self.dirs.values():
+            os.close(fd)
+        if self.fd is not None:
+            os.close(self.fd)
+        os.close(self.parent)
 
 
 # ---- the inputs ----
@@ -616,53 +663,72 @@ def _write_all(output, root, root_key, node_id, site, cfg, site_cred, entry, rec
     output.json("TEST-genesis.json", summary)
     output.write("TEST-README.txt", _readme(summary).encode())
 
-    verify_outputs(output.path, root, node_id)
-    sums = []
-    for name in sorted(output.files):
-        with open(output.join(name), "rb") as f:
-            sums.append("%s  %s\n" % (hashlib.sha256(f.read()).hexdigest(), name))
+    verify_outputs(output.fd, root, node_id)
+    sums = ["%s  %s\n" % (hashlib.sha256(output.read(name)).hexdigest(), name) for name in sorted(output.files)]
     output.write("TEST-SHA256SUMS", "".join(sums).encode())
+    output.require_attached()
     say("TEST genesis material for %s under the TEST root %s... written to %s and verified by the existing verifiers "
-        "(card_record_keys, cardrecord.verify, offline_keys_record, ownerauth.verify, sitecfg.load, measurements.load)"
+        "(card_record_keys, offline_keys_record, ownerauth.verify, sitecfg.validate, measurements.load)"
         % (node_id, root[:16], output.path))
     return summary
 
 
 def verify_outputs(directory, root, node_id):
-    """Every record in `directory`, read back from disk and verified by the existing verifiers. Raises Refused."""
+    """Verify the on-disk TEST bundle. Generation gives its open output descriptor; callers may also give a path."""
+    fd = os.dup(directory) if isinstance(directory, int) else os.open(directory, DIR_FLAGS)
+    try:
+        _verify_outputs(fd, root, node_id)
+    finally:
+        os.close(fd)
+
+
+def _verify_outputs(directory, root, node_id):
     def load(name):
-        return _load_json(os.path.join(directory, name), membership.MAX_BYTES, name)
-    state = os.path.join(directory, "TEST-signing-state")
-    cards = manifest.card_record_keys(load("TEST-cards.record.json"), root, state)
+        return membership.load(_read_at(directory, name, membership.MAX_BYTES))
+    card = load("TEST-cards.record.json")
+    state = os.open("TEST-signing-state", DIR_FLAGS, dir_fd=directory)
+    try:
+        cards = manifest.card_record_keys(card, root, state)
+    finally:
+        os.close(state)
     require(cards["sequence"] == 1 and cards["of"] == 1, "the card record is not the newest (1 of 1)")
-    cardrecord.verify(load("TEST-cards.record.json"), root, cardrecord.read_signing_state(state, root))
-    manifest.offline_keys_record(load("TEST-offline-keys.record.json"), root)
+    offline = load("TEST-offline-keys.record.json")
+    manifest.offline_keys_record(offline, root)
     envelope = load("TEST-ownerauth.record.json")
-    with open(os.path.join(directory, "TEST-ownerauth-%s.value" % node_id), "rb") as f:
+    with _regular_at(directory, "TEST-ownerauth-%s.value" % node_id) as f:
         ownerauth.from_envelope(f, envelope, root, node_id)
     try:
-        sitecfg.load(os.path.join(directory, "TEST-site.json"))
+        sitecfg.validate(load("TEST-site.json"))
     except sitecfg.InvalidSite as invalid:
         raise Refused("TEST-site.json: %s" % invalid) from None
-    with open(os.path.join(directory, "TEST-measurements.json"), "rb") as f:
-        document = measurements.load(f.read(measurements.MAX_BYTES + 1))
-    with open(os.path.join(directory, "TEST-regalia.site.cred"), "rb") as f:
-        require(document["nodes"][node_id]["accepted"][0]["pcrs"]["12"] == espcreds.pcr12({"regalia.site.cred": f.read()}),
-                "the bootstrap PCR 12 does not describe the TEST site credential")
-    with open(os.path.join(directory, "TEST-lockout.value"), "rb") as f:
-        require(re.fullmatch(rb"[!-~]{16,32}\n", f.read(64)) is not None, "TEST-lockout.value is not 16-32 printable characters and a newline")
-    verify_keys(directory, root, load)
+    document = measurements.load(_read_at(directory, "TEST-measurements.json", measurements.MAX_BYTES))
+    cred = _read_at(directory, "TEST-regalia.site.cred", uki.MAX_CREDENTIAL_BYTES)
+    require(document["nodes"][node_id]["accepted"][0]["pcrs"]["12"] == espcreds.pcr12({"regalia.site.cred": cred}),
+            "the bootstrap PCR 12 does not describe the TEST site credential")
+    require(re.fullmatch(rb"[!-~]{16,32}\n", _read_at(directory, "TEST-lockout.value", 64)) is not None,
+            "TEST-lockout.value is not 16-32 printable characters and a newline")
+    verify_keys(directory, root, card["record"], offline["record"], envelope["record"], load("TEST-genesis.json"))
 
 
-def _read(directory, name, limit=MAX_KEY_FILE):
-    fd = os.open(os.path.join(directory, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    with os.fdopen(fd, "rb") as f:
+@contextlib.contextmanager
+def _regular_at(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "%s is not a regular file" % name)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            yield f
+    finally:
+        os.close(fd)
+
+
+def _read_at(directory, name, limit=MAX_KEY_FILE):
+    with _regular_at(directory, name) as f:
         data = f.read(limit + 1)
     require(len(data) <= limit, "%s is larger than %d bytes" % (name, limit))
     return data
 
 
-def verify_keys(directory, root, load):
+def verify_keys(directory, root, card, offline, oa, summary):
     """Every TEST key file read back, its public key held to what the SIGNED records (and TEST-genesis.json) name: the
     owner and release keys to the card record, the SSH keys to its ssh_signers, K_A to the offline-keys record, the
     WireGuard pair to itself and its hex, the recipients file to both records. Raises Refused."""
@@ -671,13 +737,9 @@ def verify_keys(directory, root, load):
 
     def private(name):
         try:
-            return serialization.load_pem_private_key(_read(directory, name), None)
+            return serialization.load_pem_private_key(_read_at(directory, name), None)
         except (ValueError, TypeError):
             raise Refused("%s is not an unencrypted PKCS#8 PEM key" % name) from None
-    card = load("TEST-cards.record.json")["record"]
-    offline = load("TEST-offline-keys.record.json")["record"]
-    oa = load("TEST-ownerauth.record.json")["record"]
-    summary = load("TEST-genesis.json")
     require(summary.get(MARK) is True and summary.get("root") == root, "TEST-genesis.json is not this run's TEST summary")
     for entry in card["owner_keys"]:
         require(_raw_public(private("TEST-%s.ed25519.pk8.pem" % entry["role"])) == entry["key"] == summary["owner_keys"][entry["role"]]["key"],
@@ -686,11 +748,11 @@ def verify_keys(directory, root, load):
             "TEST-release.ed25519.pk8.pem is not the release key the card record names")
     for role, signer in zip(cardrecord.ROLES, card["ssh_signers"]):
         try:
-            key = serialization.load_ssh_private_key(_read(directory, "TEST-ssh-%s.key" % role), None)
+            key = serialization.load_ssh_private_key(_read_at(directory, "TEST-ssh-%s.key" % role), None)
         except (ValueError, TypeError):
             raise Refused("TEST-ssh-%s.key is not an OpenSSH private key" % role) from None
         public = key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
-        require(public == signer["key"] and _read(directory, "TEST-ssh-%s.pub" % role).decode("ascii", "replace") == public + "\n",
+        require(public == signer["key"] and _read_at(directory, "TEST-ssh-%s.pub" % role).decode("ascii", "replace") == public + "\n",
                 "TEST-ssh-%s.key/.pub is not the SSH signer the card record names" % role)
     anchor = private("TEST-anchor-policy.p256.pk8.pem").public_key()
     point = anchor.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint).hex()
@@ -698,15 +760,15 @@ def verify_keys(directory, root, load):
             "TEST-anchor-policy.p256.pk8.pem is not K_A as the offline-keys record names it")
     require(offline["publics"]["root"]["spki"] == base64.b64encode(
         bytes.fromhex("302a300506032b6570032100") + bytes.fromhex(root)).decode(), "the offline-keys record publishes another root")
-    raw = base64.b64decode(_read(directory, "TEST-owner-wg.key", 64).strip(), validate=True)
+    raw = base64.b64decode(_read_at(directory, "TEST-owner-wg.key", 64).strip(), validate=True)
     require(len(raw) == 32, "TEST-owner-wg.key is not a WireGuard private key")
     wg = X25519PrivateKey.from_private_bytes(raw).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    require(_read(directory, "TEST-owner-wg.pub", 64) == base64.b64encode(wg) + b"\n"
-            and _read(directory, "TEST-owner-wg.pub.hex", 80) == wg.hex().encode() + b"\n" and summary["owner_wg_pub"] == wg.hex(),
+    require(_read_at(directory, "TEST-owner-wg.pub", 64) == base64.b64encode(wg) + b"\n"
+            and _read_at(directory, "TEST-owner-wg.pub.hex", 80) == wg.hex().encode() + b"\n" and summary["owner_wg_pub"] == wg.hex(),
             "TEST-owner-wg.pub/.pub.hex is not TEST-owner-wg.key's public key")
     subkeys = [r["subkey"] for r in card["ownerauth_recipients"]]
     require([r["subkey"] for r in oa["yk_recipients"]] == subkeys and sorted(oa["verify_keys"]) == sorted(subkeys)
-            and _read(directory, "TEST-owner-recipients.txt").decode("ascii", "replace").split() == subkeys,
+            and _read_at(directory, "TEST-owner-recipients.txt").decode("ascii", "replace").split() == subkeys,
             "the ownerauth recipients are not the card record's, or TEST-owner-recipients.txt is not them")
 
 
@@ -811,13 +873,20 @@ def _finalize(argv):
     args = parser.parse_args(argv)
     try:
         check_root(args.root_key)
-        require(not inside_git_checkout(args.out), "--out is inside a git checkout")
-        document = measurements.load(uki.read(os.path.join(args.bundle, "TEST-measurements.json"), measurements.MAX_BYTES))
-        site_cred = uki.read(os.path.join(args.bundle, "TEST-regalia.site.cred"), uki.MAX_CREDENTIAL_BYTES)
+        bundle = os.open(args.bundle, DIR_FLAGS)
+        try:
+            document = measurements.load(_read_at(bundle, "TEST-measurements.json", measurements.MAX_BYTES))
+            site_cred = _read_at(bundle, "TEST-regalia.site.cred", uki.MAX_CREDENTIAL_BYTES)
+        finally:
+            os.close(bundle)
         chain = _load_json(args.chain, membership.MAX_CHAIN_BYTES, "--chain")
         record = _load_json(args.enrolment_record, membership.MAX_BYTES, "--enrolment-record")
         updated = enrolled_measurements(args.root_key, document, site_cred, chain, record, live_esp=args.esp)
-        manifest._write_new(args.out, membership.canonical(updated) + b"\n", mode=0o600)
+        parent, name, _ = _destination(args.out)
+        try:
+            manifest._write_new(name, membership.canonical(updated) + b"\n", mode=0o600, dir_fd=parent)
+        finally:
+            os.close(parent)
         print("Verified live TEST ESP and wrote measurements %s; replace the bootstrap set before owner unlock" % measurements.version(updated))
     except (Refused, enrol.Refused, attest.Refused, OSError, ValueError, TypeError, KeyError) as refusal:
         print("REFUSED: %s" % refusal, file=sys.stderr)
@@ -863,7 +932,8 @@ def main(argv=None):
     parser.add_argument("--verified-record-sha256", required=True, help="SHA-256 of the exact build record checked by uki verify")
     parser.add_argument("--pcrs", required=True, help="a JSON file of the host's own PCR 0-7 values, as the operator read them")
     parser.add_argument("--tpm-firmware-version", required=True, help="16 hex")
-    parser.add_argument("--device", required=True, help="the node's root volume (regalia.site's device): PCR 12 is computed with it")
+    parser.add_argument("--device", required=True, choices=(enrol.ROOT_DEVICE,),
+                        help="the staging root volume, spelled exactly as enrol commit renders it")
     parser.add_argument("--label", help="the measurement set's label (default: the build record's name)")
     parser.add_argument("--owner-recipient", action="append", required=True, metavar="PRIMARY:SUBKEY",
                         help="both usable TEST OpenPGP pairs (owner-main, then owner-backup)")

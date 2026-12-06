@@ -1414,19 +1414,14 @@ On the build verifier, use the exact signed TEST UKI selected for staging and it
 inputs. Use the same `--initrd-inventory` if the build specified one. From the approved checkout, run in Bash:
 
 ```bash
-(
-    set -euo pipefail
-    before=$(sha256sum < "$RECORD")
-    python3 -Es -m deploy.baremetal.uki verify --image "$UKI" --record "$RECORD" \
-        --initrd-pub "$TEST_INITRD_PUB" --system-pub "$TEST_SYSTEM_PUB" --secure-boot-cert "$TEST_SB_CERT"
-    [ "$before" = "$(sha256sum < "$RECORD")" ]
-    printf 'Verified build record SHA-256: %s\n' "${before%% *}"
-)
+python3 -Es -m deploy.baremetal.uki verify --image "$UKI" --record "$RECORD" \
+    --initrd-pub "$TEST_INITRD_PUB" --system-pub "$TEST_SYSTEM_PUB" \
+    --secure-boot-cert "$TEST_SB_CERT" --print-record-sha256
 ```
 
-Stop if verification fails or the record changes. Keep the printed digest with the verification evidence and pass
-it as `--verified-record-sha256`, along with the same UKI and record files. The generator checks both file bindings
-before reading the TEST root key. The digest is evidence from the successful verification step.
+Stop if verification fails. Keep the printed `Verified build record SHA-256` with the verification evidence.
+It covers the exact bytes that the verifier parsed. Pass it as `--verified-record-sha256`, along with the same
+UKI and record files. The generator checks both file bindings before reading the TEST root key.
 
 ### Prepare both TEST owner recipients
 
@@ -1472,11 +1467,11 @@ owner's WireGuard pair, its public key also in hex (TM-7), the single-node site 
 bootstrap document built with `uki.measurement_set` from the signed build record, the operator's PCR 0-7 file and
 the site credential alone (TM-9), a lockout value (TM-10), and `TEST-SHA256SUMS`. Before it reports success it reads every
 record back and checks it with the existing verifiers: `manifest.card_record_keys`, `cardrecord.verify`,
-`manifest.offline_keys_record`, `ownerauth.verify`, `sitecfg.load` and `measurements.load`. It makes no SoftHSM, HSM,
+`manifest.offline_keys_record`, `ownerauth.verify`, `sitecfg.validate` and `measurements.load`. It makes no SoftHSM, HSM,
 TPM, gpg or network call. `TEST-README.txt` lists the remaining stand-ins, including the release fingerprint and the
 ownerauth envelope digests.
 
-**What it refuses**, before the private key is read or anything is written:
+**What it refuses**:
 - a real or ceremony root (`testgenesis.REAL_ROOTS`: the roots regalia-ceremony's writers made for this
   repository's vectors). It is refused even if it is also on the allow-list, and a caller's own deny-list only adds
   to it. When a production root exists, its id
@@ -1486,8 +1481,9 @@ ownerauth envelope digests.
 - a `--root-pk8` that is not the named root's key, is not mode 0600, or is a link;
 - a signed build record whose initrd review did not pass, or whose image pins another root or none
   (`initrd_review.root_key`, the SHA-256 of the canonical root-key.json: `"<hex>"` or `["<hex>"]`);
-- a `--out` that is not empty, is a link, belongs to another user, or is inside a git checkout. Nothing is ever
-  written outside `--out`.
+- a `--out` that is not empty, reaches a link, belongs to another user, is writable by group or others, or is inside
+  a git checkout. Give the real path under trusted directories. The generator holds an open descriptor for the
+  validated output directory and writes relative to it.
 
 If a run fails once `--out` exists, it removes every file and directory it wrote there, and `--out` too if the run
 created it: a refusal leaves no TEST secret behind. Before reporting success it reads every TEST key file back and
@@ -1616,8 +1612,12 @@ enrolled set and preserves the PCR selection and image signing pins.
 (
     set -euo pipefail
     umask 077
-    old="$GENESIS/TEST-measurements.json"
-    new="$GENESIS/TEST-enrolled-measurements.json"
+    inputs=$(mktemp -d "$GENESIS/.epoch2-inputs.XXXXXXXX")
+    old="$inputs/bootstrap.json"
+    new="$inputs/enrolled.json"
+    trap 'rm -- "${old:?}" "${new:?}"; rmdir -- "${inputs:?}"' EXIT
+    cp -- "$GENESIS/TEST-measurements.json" "$old"
+    cp -- "$GENESIS/TEST-enrolled-measurements.json" "$new"
     measured=$(sha256sum < "$new")
     [ "${measured%% *}" = "$ENROLLED_MEASUREMENTS_SHA256" ]
     session=$(jq -er '.session | select(test("^[0-9a-f]{32}$"))' "$GENESIS/TEST-genesis.json")
@@ -1638,6 +1638,9 @@ enrolled set and preserves the PCR selection and image signing pins.
         --chain-out "$GENESIS/TEST-chain-enrolled.json" 3< <(cat "$TEST_ROOT_PK8")
 )
 ```
+
+The digest check and all three approval commands use the same private measurement
+copies. Delivery checks the transferred document against the signed chain.
 
 At the controlling terminal, require `replace-without-overlap`, the expected TEST node
 in the lockout acknowledgement, and epoch 2. Confirm the epoch and proposal digest prefix.
