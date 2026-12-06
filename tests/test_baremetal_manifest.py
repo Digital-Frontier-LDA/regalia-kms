@@ -232,6 +232,23 @@ class Signing(Case):
         self.assertEqual(m.accept(self.current, envelope, self.root)["epoch"], 2)
         self.assertFalse(os.path.exists(chain_out))
 
+    def test_envelope_output_failure_reports_the_signature_already_recorded(self):
+        candidate = self.proposal()
+        out = os.path.join(self.d, "e2.json")
+        chain_out = os.path.join(self.d, "chain2.json")
+        error = OSError(28, "TEST envelope write failed")
+        with unittest.mock.patch.object(tool, "_write_new", side_effect=error) as write, self.assertRaises(m.Refused) as refused:
+            self.sign(candidate, chain_out="chain2.json")
+        write.assert_called_once()
+        message = str(refused.exception)
+        digest = m.digest(candidate)
+        for expected in ("signature for epoch 2 was recorded in the audit", digest, out, "could not be written",
+                         "TEST envelope write failed", "ceremony owner", "do not sign this epoch again"):
+            self.assertIn(expected, message)
+        self.assertEqual([(line["epoch"], line["digest"], line["verified"]) for line in self.record()], [(2, digest, True)])
+        self.assertFalse(os.path.lexists(out))
+        self.assertFalse(os.path.lexists(chain_out))
+
     def test_signing_outputs_use_and_flush_the_held_parent_after_a_path_swap(self):
         publish = os.path.join(self.d, "publish")
         moved = os.path.join(self.d, "moved")
