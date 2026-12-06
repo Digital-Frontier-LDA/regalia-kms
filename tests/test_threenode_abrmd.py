@@ -760,6 +760,31 @@ class AbrmdSupervision(unittest.TestCase):
         self.assertTrue(self.said(self.c.recovery_pending, "b"))
         self.assertEqual(self.c._abrmd_pending, {"b": later})
 
+    def test_any_death_signal_is_supervised_alike(self):
+        """#804's run 47699700880 at 84d9ceef: c's tpm2-abrmd killed by SIGSEGV in three-node-recovery, and a's by SIGABRT
+        in three-node-reanchor. A death is a death, whatever signal: each is kept, restarted within the bound, gated, and
+        counted toward it alike; the third, whatever its signal, is not restarted."""
+        self.c.services["b"] = ("sync", "wg-apply", "admission")
+
+        def killed_by(sig):
+            proc = subprocess.Popen([sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.%s)" % sig.name])
+            proc.wait()
+            return proc
+        outcomes = []
+        for sig in (signal.SIGSEGV, signal.SIGKILL, signal.SIGABRT):
+            self.b.abrmd = killed_by(sig)
+            evidence = self.said(self.c.supervise_abrmd, "b")
+            self.assertEqual(evidence["returncode"], -int(sig))
+            self.assertIn("(killed by %s)" % sig.name, evidence["death"])
+            outcomes.append(evidence["outcome"])
+        self.assertTrue(outcomes[0].startswith("restarted (restart 1 of at most 2, --flush-all)"), outcomes[0])
+        self.assertTrue(outcomes[1].startswith("restarted (restart 2 of at most 2, --flush-all)"), outcomes[1])
+        self.assertIn("past the bound of 2 restarts", outcomes[2])
+        self.assertEqual([flush for _, flush, _ in self.spawned], [True, True])
+        self.assertIn("b", self.c._abrmd_pending)
+        with self.assertRaisesRegex(RuntimeError, "b: death 3 is past the bound"):
+            self.said(self.c.abrmd_report)
+
     def close_cluster(self):
         c = self.c
         c.members, c.audit, c.single, c.loops, c.work, c.stop_threads = (lambda: []), False, False, {}, self.work, False
