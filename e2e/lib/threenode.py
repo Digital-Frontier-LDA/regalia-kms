@@ -101,7 +101,7 @@ ABRMD_NAME = "com.intel.tss2.Tabrmd"
 # lease() and fresh() say it has none. Never a raw-socket retry: the daemon is replaced, and the services' own clients
 # reconnect to it as they would on a host. Fixture only: production units reach /dev/tpmrm0 and refuse tabrmd.
 ABRMD_RESTARTS = 2
-ABRMD_READY_S = 15                                # a restarted daemon answers TPM2_GetRandom within this, or the run fails
+ABRMD_READY_S = 15                                # a restarted daemon answers TPM2_GetRandom within this (plus one probe's 5 s), or the run fails
 ABRMD_WATCH_S = 0.5                               # how often the supervisor looks at each node's daemon
 ABRMD_AWAIT_S = ABRMD_READY_S + 10                # how long a call (tpm_of) waits for the supervisor's replacement
 
@@ -843,9 +843,10 @@ class Cluster:
             if n.abrmd is not None:
                 os.environ["DBUS_SESSION_BUS_ADDRESS"] = n.bus_address
             try:
-                dead = self.abrmd_death(name)
+                seen = n.abrmd                        # one look: the wait below is for THIS process's replacement (CodeRabbit on #800)
+                dead = self.abrmd_death(name, seen)
                 if dead:                              # regalia-q84: the supervisor's replacement, when it has one coming
-                    dead = self._abrmd_await(name, dead)
+                    dead = self._abrmd_await(name, dead, seen)
                 if dead:
                     raise RuntimeError(dead)
                 try:
@@ -983,6 +984,20 @@ class Cluster:
         self.__dict__.setdefault("abrmd_given_up", []).append((name, proc, why))
         print("e2e3: FAIL %s's tpm2-abrmd: %s" % (name, why), flush=True)
 
+    def _abrmd_reap(self, proc):
+        """A rejected replacement stopped as _abrmd_down stops a daemon: SIGTERM, 10 s, SIGKILL, 10 s. One whose exit is still
+        not confirmed is kept (_abrmd_unreaped) for close, never dropped (CodeRabbit on #800)."""
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(10)
+        except (subprocess.TimeoutExpired, OSError):
+            self.__dict__.setdefault("_abrmd_unreaped", []).append(proc)
+
     def supervise_abrmd(self, name):
         """One look at node `name`'s daemon (the supervisor's step; called by tests directly). Running, stopped (None) or
         already given up: nothing. Dead: its evidence kept first (_abrmd_record), then, within ABRMD_RESTARTS for the node,
@@ -1008,32 +1023,34 @@ class Cluster:
             evidence["restart"] = restart
             replacement = self._abrmd_spawn(n, flush=True)
             if until(lambda: self._abrmd_probe(n), ABRMD_READY_S, 0.5) is not True:
-                with contextlib.suppress(Exception):
-                    replacement.terminate()
-                    replacement.wait(10)
+                self._abrmd_reap(replacement)
                 evidence["outcome"] = "restart %d of at most %d did not answer within %d s | its log: %s" % (
                     restart, ABRMD_RESTARTS, ABRMD_READY_S, self._tail(n.dir / "abrmd.log", 400))
                 self._abrmd_give_up(name, proc, evidence["outcome"])
                 return evidence
-            n.abrmd = replacement
             since = time.time()
-            if "admission" in self.services.get(name, ()):
+            starting = self.__dict__.get("_abrmd_starting", {}).get(name, ())
+            if "admission" in self.services.get(name, ()) or "admission" in starting:   # starting: CodeRabbit on #800
+                # the gate BEFORE the replacement is in place: whoever sees the new daemon (tpm_of's wait) sees its
+                # recovery pending too (CodeRabbit on #800, fresh()'s read after tpm_of waited out this restart)
                 self.__dict__.setdefault("_abrmd_pending", {})[name] = since
                 counts = "its recovery counts only after a fresh admission"
             else:                                     # no admission runs there: nothing could ever count it, so nothing is gated
                 counts = "no admission runs on %s, so no fresh admission can count its recovery: reported only" % name
+            n.abrmd = replacement
             evidence["outcome"] = "restarted (restart %d of at most %d, --flush-all) and answers; %s" % (restart, ABRMD_RESTARTS, counts)
             evidence["restarted_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
             print("e2e3: %s's tpm2-abrmd %s" % (name, evidence["outcome"]), flush=True)
             return evidence
 
-    def _abrmd_await(self, name, dead):
+    def _abrmd_await(self, name, dead, proc=None):
         """tpm_of's entry finding node `name`'s daemon dead: under supervision, and not given up, wait up to ABRMD_AWAIT_S
         for the supervisor to put a daemon that answered in its place, and return None once it has. Otherwise (no
         supervision: the unit tests' Cluster; given up; no replacement in time) the death, said as it is, for the call to
-        refuse. Only the call's ENTRY waits: a call that failed inside is never made again here."""
+        refuse. Only the call's ENTRY waits: a call that failed inside is never made again here. `proc`: the process the
+        caller saw dead; a replacement already in place by now ends the wait at once (CodeRabbit on #800)."""
         n = self.nodes[name]
-        proc = n.abrmd
+        proc = n.abrmd if proc is None else proc
         given_up = [why for _, p, why in self.__dict__.get("abrmd_given_up", []) if p is proc]
         if given_up:
             return "%s | not restarted: %s" % (dead, given_up[-1])
@@ -1066,7 +1083,10 @@ class Cluster:
             return True
         if written <= since or self._lease_document(name) is None:
             return True
-        del pending[name]
+        with self._abrmd_guard():                     # only the entry judged here: a second restart since is still pending
+            if pending.get(name) != since:            # (CodeRabbit on #800: check-then-delete)
+                return True
+            del pending[name]
         print("e2e3: %s's recovery from its tpm2-abrmd restart counted: a fresh admission at %s (restart at %s)"
               % (name, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))), flush=True)
         return False
@@ -1131,12 +1151,13 @@ class Cluster:
                         proc.kill()
                         proc.wait()
 
-    def abrmd_death(self, name):
+    def abrmd_death(self, name, proc=None):
         """How node `name`'s tpm2-abrmd died, or None while it runs (or none was started). regalia-q84: b's tpm2-abrmd once
         aborted on a GLib assertion mid-scenario, and the run said only GDBus ServiceUnknown ':1.0' from the next client;
-        the death, its signal and its log tail are said by name instead."""
+        the death, its signal and its log tail are said by name instead. `proc`: the process a caller already looked at
+        (tpm_of), instead of reading n.abrmd again."""
         n = self.nodes[name]
-        proc = n.abrmd
+        proc = n.abrmd if proc is None else proc
         if not isinstance(proc, subprocess.Popen) or proc.poll() is None:
             return None                               # running; or a unit test's object() stand-in, which never dies
         rc = proc.returncode
@@ -1710,6 +1731,8 @@ class Cluster:
             self.time[name] = True
             self.authtimes[name].step()
         self._authtime_resume(name)                   # its writer runs again once it is booted (halted at power-off)
+        with self._abrmd_guard():                     # regalia-q84 (CodeRabbit on #800): a restart from here on is gated as if
+            self.__dict__.setdefault("_abrmd_starting", {})[name] = tuple(services)   # these ran (self.services is set below)
         if "sync" in services:                        # its path unit FIRST, as paths.target precedes the services on a host:
             self._esp_watch(n)                        # sync publishes at once, and a change before the watch is missed
         for service in services:
@@ -1723,7 +1746,9 @@ class Cluster:
                           extra=["--path-property=PathChanged=%s" % (n.state / node.PUBLISHED), "-p", "Type=oneshot"])
         if "sync" in services:                        # and regalia-esp-advance's run at start, as its unit's WantedBy= gives
             self._esp_advance(n)
-        self.services[name] = tuple(dict.fromkeys(self.services[name] + tuple(services)))   # stop() clears it
+        with self._abrmd_guard():
+            self.services[name] = tuple(dict.fromkeys(self.services[name] + tuple(services)))   # stop() clears it
+            self.__dict__.get("_abrmd_starting", {}).pop(name, None)
         if self.audit and name in self.nodes:         # the node's trail shippers run with it, as regalia-audit-ship@ does
             self._ship_start(name)
         if "sync" in services:
@@ -2082,7 +2107,9 @@ class Cluster:
                 [self.unit(name, "ship-" + trail) for trail in self._node_trails(name)]:
             sh("systemctl", "stop", unit, check=False)
             sh("systemctl", "reset-failed", unit, check=False)
-        self.services[name] = ()
+        with self._abrmd_guard():
+            self.services[name] = ()
+            self.__dict__.get("_abrmd_starting", {}).pop(name, None)   # a start() that raised leaves its mark: cleared here
         if os.path.exists("/dev/mapper/e2e3-" + name):
             sh("cryptsetup", "close", "e2e3-" + name, check=False)
         if power:
@@ -2394,7 +2421,10 @@ class Cluster:
         raised, so no check, positive or negative, takes the gate for the node's real answer."""
         if self.recovery_pending(name):
             raise self._abrmd_gated(name, "lease()")
-        return self._lease_document(name)
+        document = self._lease_document(name)
+        if self.recovery_pending(name):               # the sweep of fresh()'s check-then-read (CodeRabbit on #800): again after
+            raise self._abrmd_gated(name, "lease()")
+        return document
 
     def _abrmd_gated(self, name, what):
         """A read of node `name` refused by the recovery gate: counted (for the report) and returned as RecoveryPending."""
@@ -2507,6 +2537,8 @@ class Cluster:
                 raise self._abrmd_gated(name, "fresh()")
             with self.tpm_of(name):
                 held = self.node(name).freshness().held()
+            if self.recovery_pending(name):           # again AFTER the read: tpm_of may have waited out a restart, and the
+                raise self._abrmd_gated(name, "fresh()")   # read then went through the new daemon (CodeRabbit on #800, Major)
             if held is None:
                 return False
             heartbeat.verify(held, manifest)
@@ -3013,6 +3045,13 @@ class Cluster:
             except (OSError, ValueError):
                 pass
             sh("ip", "netns", "del", n.ns, check=False)
+        for proc in self.__dict__.get("_abrmd_unreaped", []):   # a rejected replacement whose exit was never confirmed
+            with contextlib.suppress(OSError):
+                proc.kill()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                print("e2e3: a rejected tpm2-abrmd replacement (pid %s) outlived SIGKILL at close" % getattr(proc, "pid", None), flush=True)
         # regalia-zga: the scripts remove the work directory after this; in CI each node's swtpm log is kept first
         tpmdiag.keep({"%s/%s" % (n.name, log): str(n.dir / log) for n in self.members() for log in KEPT_LOGS},
                      self.work.name)

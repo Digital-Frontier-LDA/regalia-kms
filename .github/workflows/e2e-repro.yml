@@ -135,7 +135,7 @@ jobs:
         run: |
           set -o pipefail
           REGALIA_UNLOCK_BIN="$RUNNER_TEMP/regalia-unlock" REGALIA_AUDIT_BIN="$RUNNER_TEMP/audit" \
-            sudo --preserve-env=RUNNER_ENVIRONMENT,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN \
+            sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_STEP_SUMMARY,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN \
             python3 -Es e2e/three-node-leases.py | tee "$RUNNER_TEMP/leases.log"
           grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/leases.log" || {
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
@@ -193,7 +193,7 @@ jobs:
         run: |
           set -o pipefail
           REGALIA_UNLOCK_BIN="$RUNNER_TEMP/regalia-unlock" REGALIA_AUDIT_BIN="$RUNNER_TEMP/audit" \
-            sudo --preserve-env=RUNNER_ENVIRONMENT,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN \
+            sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_STEP_SUMMARY,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN \
             python3 -Es e2e/three-node-outage.py | tee "$RUNNER_TEMP/outage.log"
           grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/outage.log" || {
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
