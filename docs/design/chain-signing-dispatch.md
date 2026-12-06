@@ -45,6 +45,14 @@ second chain that way would have meant a second set of special cases in the sign
    (a 3-byte header, one 32-byte account key, a 32-byte blockhash and the two length prefixes) is
    already 69 bytes. A key that can sign arbitrary bytes under a policy that cannot read them would
    sign any transaction its caller builds.
+   **A deliberate narrowing of the bead's acceptance criterion** (approved, regalia-kms-bze.8). The
+   criterion reads "an ed25519 object with no chain section is refused at load". Applied literally, it
+   would also refuse the Ed25519 release-artifact digest policy that `regalia-sign` already depends
+   on. The rule above keeps the criterion's intent, no blind chain signing, without that breakage.
+   Every Solana message is at least 69 bytes: a 3-byte header, a one-byte account-key count, one
+   32-byte account key (the fee payer), a 32-byte recent blockhash and a one-byte instruction count.
+   An ed25519 policy with no chain section admits at most 64 bytes, so no Solana message can be
+   signed under it. `TestSmallestSolanaMessageExceedsTheUnparsedEd25519Bound` pins that margin.
 4. **Cosmos is unchanged.** The Cosmos row reproduces the existing behaviour exactly: the same parser,
    the same refusal outcomes (`policy-cosmos-malformed`, `cosmos-signer-key-unbound`), the same
    SHA-256 digest handed to the token, the same verification before success. The Cosmos policy
