@@ -107,7 +107,13 @@ broadcasts with an account sequence mismatch. A request for the sequence the cha
 as a repeat. A request for the sequence after it is signed, and the chain then refuses it.
 
 **What it does:** `regalia-kms -recover-cosmos-sequence` moves the account's next expected sequence
-back to the sequence a trusted chain observation reports. The step is recorded as a hash-chained
+back to the sequence a trusted chain observation reports.
+
+**The observation is not authenticated.** The operator types it, and `account-query` is the
+operator's statement of where it came from. Nothing checks a node signature, a light-client proof
+or the height. What protects the account is the rules below, not authenticity. A wrong value that
+passes them can only move the sequence back, no lower than the account's first reserved sequence
+and the last recovery's observation. It has the same effect as a genuine lower observation. The step is recorded as a hash-chained
 event in the policy journal and in the audit journal. It never moves the sequence forward, and it
 frees no nonce and no quota.
 
@@ -123,6 +129,7 @@ frees no nonce and no quota.
 | `-observation-source` | `account-query`, the only accepted value |
 | `-operator` | your name, recorded in both journals |
 | `-failed-request-id` | the `request_id` of the failed request's audit records |
+| `-acknowledge-orphaned-signatures` | required only when the journal authorized signatures above the observed sequence (see "Orphaned signatures" below); give it only after reviewing the listed signatures |
 
 **Steps:**
 
@@ -151,14 +158,21 @@ frees no nonce and no quota.
    policy state journal head <n> sha256:<hash>; audit request id <uuid>
    ```
 
-   A refusal prints `sequence recovery REFUSED: <reason>` and changes nothing.
+   Before deciding, it lists every signature the journal authorized at or above `<sequence>`, one
+   `live signature: sequence=<s> nonce=<nonce> payload_sha256=<digest> journal_event=<n>` line each,
+   and audits each one. A refusal prints `sequence recovery REFUSED: <reason>` and changes nothing.
+   A write fault after the recovery event's append began prints `sequence recovery INDETERMINATE`,
+   and is audited as `sequence-recovery-indeterminate`. The event may be durable and, if so, is in
+   force at the next open. Run `-verify-policy-state` before anything else
+   (`TestAFaultAfterTheAppendIsAuditedAsIndeterminateNotRefused`).
 5. Run `regalia-kms -verify-policy-state <journal>`. It should report the recovery. Then start the
    daemon. At start it ships the recovery's audit records to the collector, like any other backlog.
-6. Before resuming, have the caller discard every transaction it holds signed for a sequence from
-   `<sequence>` up to `<previous>` minus one. Those signatures are still valid on chain (see
-   below). Then resume signing from `<sequence>`.
+6. Before resuming, give the caller the listed live signatures. Each one stays valid on chain, and
+   anyone holding a copy can land it (see "Orphaned signatures"). Never re-request a listed
+   transaction's intent at a different sequence. Resubmit it at its original sequence, or assume it
+   may execute. Then resume signing from `<sequence>`.
 
-**What the op refuses.** Each refusal changes neither journal's state. Once both journals are open,
+**What the op refuses.** A refusal changes neither the policy journal nor the account's state. Once both journals are open,
 the refusal is recorded in the audit journal as a denial (`TestTheSequenceRecoveryDrill`).
 
 | Refusal | Why |
@@ -171,26 +185,45 @@ the refusal is recorded in the audit journal as a denial (`TestTheSequenceRecove
 | no reservation for the account yet | nothing to recover: the first request's sequence is taken as it is |
 | below the first sequence the journal ever reserved for the account | an account's sequence never decreases, so the observation is of another chain, from a stale node, or a typo (`TestARecoveryBelowTheFirstReservedSequenceIsRefused`) |
 | a height not above the last recovery's height for the account, or a sequence below the one that recovery observed | a stale or reused observation (`TestARecoveryRefusesAStaleObservation`) |
+| signatures were authorized above the observed sequence, without `-acknowledge-orphaned-signatures` | they become executable once the observed slot is filled, so re-requesting their intents could execute them twice (`TestARecoveryOverOrphanedSignaturesNeedsAcknowledgementAndListsThem`) |
 
-**Why this opens no replay or double-spend window.** The chain executes at most one transaction per
-account sequence. The recovery makes no new sequence signable. It puts the KMS's next signature in
-competition with any signature issued before the recovery for the same sequence. Whichever lands
-first executes, and the chain refuses the other. Every transaction that can execute was authorized
-and charged to quota by the journal. The failed request's nonce stays spent, so the same request
-cannot be replayed (`TestARecoveryFreesNoNonceAndNoQuota`). The drill signs, has CheckTx refuse,
-recovers, and signs again. It then rebroadcasts the signatures issued before the recovery and checks
-that each sequence executed once (`TestTheSequenceRecoveryDrill`). An observation that is wrong but
-passes every rule can only be lower than the truth, because a forward recovery is refused. The chain
-refuses a signature for a sequence it has already used, so the worst case is another wedge, cleared
-by another recovery from a better observation.
+**Orphaned signatures, and replay argued per intent.** The chain executes at most one transaction per
+account sequence, so no sequence runs twice. That is not enough. An intent (a transfer the caller
+asked for) runs twice if it is signed at two sequences that both execute. Every signature the
+journal authorized at or above the observed sequence is still valid on chain. A broadcast has
+already put copies of it out of the KMS's reach, and SignDocs carry no expiry.
+
+- The signature at the observed sequence competes with the KMS's next signature for that slot, and
+  exactly one of them executes.
+- The signatures above it are **orphaned**. They could not execute while the observed slot was
+  unfilled, and they all become executable once it is filled. Suppose the journal signed transfer X
+  at 8, and the operator re-requests X at the recovered 7: X executes at 7, and the old signature
+  then executes X again at 8.
+
+So a transaction signed for an orphaned slot stays live. **Never re-request its intent at a
+different sequence: resubmit it at its original sequence, or assume it may execute.** The op refuses
+a recovery over orphaned signatures unless `-acknowledge-orphaned-signatures` is given. The
+acknowledgement is recorded in the journal event and the audit records. Either way, the op lists and
+audits every live signature with its sequence, nonce and payload digest
+(`TestARecoveryOverOrphanedSignaturesNeedsAcknowledgementAndListsThem`, which also shows the double
+execution the rule prevents). Signatures from before an earlier recovery are listed too, because they
+are still live (`TestOrphansFromBeforeAnEarlierRecoveryAreStillListed`).
+
+Beyond that, the recovery frees no nonce and no quota. The failed request cannot be replayed, and
+every transaction that can execute was authorized and charged by the journal
+(`TestARecoveryFreesNoNonceAndNoQuota`). The drill signs, has CheckTx refuse, recovers, and signs
+again. It then rebroadcasts the signature issued before the recovery and checks that the chain
+refuses it (`TestTheSequenceRecoveryDrill`).
 
 **What is audited.** The op writes these records to the audit journal, each with operation
 `cosmos-sequence-recovery`, principal `operator:<name>`, the object, and the observation and failed
 request id in its outcome:
 
 1. `sequence-recovery-requested`, before the policy journal is touched;
-2. `sequence-recovered expected_before=<previous>`, carrying the policy journal head of the recovery
-   event; or `sequence-recovery-refused`, as a denial.
+2. `sequence-recovery-orphan`, one for each live signature at or above the observed sequence;
+3. `sequence-recovered expected_before=<previous>`, carrying the policy journal head of the recovery
+   event; or `sequence-recovery-refused`, as a denial; or `sequence-recovery-indeterminate` after a
+   write fault once the append began.
 
 If the op crashes between the two records, the policy journal shows whether the recovery event was
 written. The recovery event itself records the observation, the operator, the failed request and the

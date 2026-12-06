@@ -13,12 +13,27 @@ package policy
 // high-water mark, written with the daemon stopped (the journal's exclusive lock), and replayed --
 // with every rule below applied again -- at each open and each verification.
 //
-// WHY THIS OPENS NO DOUBLE-SPEND. The chain executes at most one transaction per account sequence.
-// A recovery never makes a NEW sequence signable; it makes the next KMS signature compete for a
-// sequence the chain has not yet used, and a signature issued for that sequence before the recovery
-// competes for the same slot. Whichever lands first executes; the other is refused by the chain.
-// Every transaction that can execute was authorized and charged by this journal, and the recovery
-// frees no nonce and no quota, so nothing is authorized twice.
+// THE OBSERVATION IS NOT AUTHENTICATED. The operator types it: nothing checks a node signature, a
+// light-client proof or the height. What bounds it is the rules below. A wrong value that passes
+// them has the same effect as a genuine lower observation: it can only move the sequence BACK, to no
+// lower than the account's first reserved sequence and the last recovery's observation.
+//
+// REPLAY AND DOUBLE EXECUTION, ARGUED PER INTENT, NOT PER SLOT. The chain executes at most one
+// transaction per account sequence, so no SLOT runs twice. That is not enough: an INTENT (a transfer
+// the caller asked for) can run twice if it is signed at two sequences. Every signature this journal
+// issued for a sequence at or above the observed one is still valid on chain, and anyone holding a
+// copy can land it; a broadcast has already put copies out of the KMS's reach. The one at the
+// observed sequence competes with the next KMS signature for the same slot, and exactly one of them
+// executes. The ones ABOVE it (orphaned signatures) could not execute while that slot was unfilled,
+// and they all become executable once it is. So:
+//
+//   - a transaction signed for an orphaned slot stays live. Never re-request its intent at a
+//     different sequence: resubmit it at its original sequence, or assume it may execute;
+//   - a recovery over orphaned signatures is refused unless the operator acknowledges them
+//     (AcknowledgedOrphanedSignatures), and OrphanedReservations lists every live signature
+//     (sequence, nonce, payload digest) so the operator knows which intents are still in flight;
+//   - the recovery frees no nonce and no quota: the same signed request cannot be replayed, and every
+//     transaction that can execute was authorized and charged by this journal.
 //
 // WHAT A RECOVERY MAY NOT DO, and why each rule exists:
 //
@@ -32,11 +47,12 @@ package policy
 //   - reuse or go back on an earlier recovery's observation: a later recovery needs a greater height,
 //     and may not report a lower sequence than the earlier observation did;
 //   - come from anything but an account query: a broadcast or CheckTx answer is produced by whoever
-//     answered the broadcast, and the "expected sequence" in its error text is not a chain observation.
+//     answered the broadcast, and the "expected sequence" in its error text is not a chain observation;
+//   - leave signatures orphaned above the observed sequence unless the operator acknowledges them.
 //
-// A bad observation that passes all of these can only be LOWER than the truth (forward is refused),
-// and a signature for a sequence the chain already used is refused by the chain: the worst it costs
-// is another wedge, cleared by another recovery from a better observation.
+// A bad observation that passes all of these can only be LOWER than the truth (forward is refused).
+// A signature for a sequence the chain already used is refused by the chain, so a too-low value
+// costs another wedge, plus orphans, which the operator is shown and must acknowledge.
 
 import (
 	"context"
@@ -55,8 +71,14 @@ import (
 // operator trusts. Anything a broadcast answered is not an observation (see the package comment).
 const SequenceObservationAccountQuery = "account-query"
 
-// ErrSequenceRecovery is a refused recovery; the wrapped text names the rule.
+// ErrSequenceRecovery is a refused recovery; the wrapped text names the rule. A refusal changes
+// nothing.
 var ErrSequenceRecovery = errors.New("Cosmos sequence recovery refused")
+
+// ErrRecoveryIndeterminate is a write fault AFTER the recovery passed every rule and its append
+// began: the event may be durable, and if it is, it is in force at the next open. It is never a
+// refusal. The operator runs -verify-policy-state before anything else.
+var ErrRecoveryIndeterminate = errors.New("Cosmos sequence recovery outcome indeterminate: the recovery event may be durable and in force")
 
 // recoveryRequestIDPattern is the daemon's request id shape (the audit journal's), so the failed
 // request a recovery names can be found in the audit trail.
@@ -81,6 +103,19 @@ type SequenceRecovery struct {
 	// ExpectedBefore is the sequence the journal expected before the recovery. RecoverSequence fills
 	// it in, and replay requires it to match, so the record says what it replaced.
 	ExpectedBefore uint64 `json:"expected_before"`
+	// AcknowledgedOrphanedSignatures is the operator's statement that signatures were issued for
+	// sequences above the observed one, that they stay live, and that their intents will not be
+	// re-requested at another sequence. Required when any exist (see the package comment).
+	AcknowledgedOrphanedSignatures bool `json:"acknowledged_orphaned_signatures,omitempty"`
+}
+
+// OrphanedReservation is a signature this journal authorized for a sequence the chain has not used:
+// it stays valid on chain after a recovery.
+type OrphanedReservation struct {
+	JournalSequence uint64
+	Sequence        uint64
+	Nonce           string
+	PayloadSHA256   string
 }
 
 // recoveryMark is the last recovery of one account: its observation, which a later one must follow.
@@ -185,6 +220,12 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 				observed, recovery.ObservedHeight, last.next, last.height)
 		}
 	}
+	// Every sequence ever reserved at or above the observed one is unused on chain, so the highest
+	// reserved sequence says whether a signature is orphaned above the observed slot.
+	if ceiling := state.sequenceCeilings[key]; ceiling > observed && !recovery.AcknowledgedOrphanedSignatures {
+		return refuseRecovery("orphaned signatures: this journal authorized signatures for sequences %d to %d, above the observed %d. They stay valid on chain and become executable once %d is filled, so re-requesting any of their intents at another sequence can execute it twice. Review the listed orphans, then acknowledge them (-acknowledge-orphaned-signatures)",
+			observed+1, ceiling, observed, observed)
+	}
 	return nil
 }
 
@@ -209,14 +250,46 @@ func (state *FileState) applySequenceRecovery(recovery SequenceRecovery) {
 	state.sequenceRecoveries++
 }
 
-// noteSequenceFloor records the lowest sequence ever reserved for an account.
-func (state *FileState) noteSequenceFloor(key string, sequence uint64) {
+// noteSequenceBounds records the lowest and highest sequence ever reserved for an account.
+func (state *FileState) noteSequenceBounds(key string, sequence uint64) {
 	if state.sequenceFloors == nil {
 		state.sequenceFloors = make(map[string]uint64)
+	}
+	if state.sequenceCeilings == nil {
+		state.sequenceCeilings = make(map[string]uint64)
 	}
 	if floor, ok := state.sequenceFloors[key]; !ok || sequence < floor {
 		state.sequenceFloors[key] = sequence
 	}
+	if ceiling, ok := state.sequenceCeilings[key]; !ok || sequence > ceiling {
+		state.sequenceCeilings[key] = sequence
+	}
+}
+
+// OrphanedReservations lists every reservation this journal holds for the account at or above the
+// observed sequence: each is a signature the chain has not used and that stays valid on chain after
+// a recovery to that sequence. It reads the journal as written, and runs under the state's lock.
+func (state *FileState) OrphanedReservations(chainID string, accountNumber, observed uint64) ([]OrphanedReservation, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.file == nil {
+		return nil, errors.New("policy state unavailable")
+	}
+	events, err := readState(state.path)
+	if err != nil {
+		return nil, fmt.Errorf("policy state journal: %w", err)
+	}
+	key := cosmosSequenceKey(chainID, accountNumber)
+	var orphans []OrphanedReservation
+	for _, event := range events {
+		reservation := event.Reservation
+		if event.Recovery != nil || reservation.Sequence == nil || reservation.SequenceKey != key || *reservation.Sequence < observed {
+			continue
+		}
+		orphans = append(orphans, OrphanedReservation{JournalSequence: event.Sequence, Sequence: *reservation.Sequence,
+			Nonce: reservation.Nonce, PayloadSHA256: reservation.PayloadSHA256})
+	}
+	return orphans, nil
 }
 
 // requireAnchoredSequence is the one rule a recovery to zero adds to Reserve: an account anchored at
@@ -280,19 +353,24 @@ func (state *FileState) RecoverSequence(ctx context.Context, recovery SequenceRe
 	}
 	// The same durability order as Reserve: append, fsync, apply, then the high-water mark, and a
 	// write fault latches the state failed rather than leaving memory and disk to disagree.
+	//
+	// FROM HERE ON A FAULT IS NEVER A REFUSAL. A failed or partial write, an fsync error after a full
+	// write, or a high-water mark that cannot be recorded after a durable append can each leave the
+	// event on disk, where the next open replays it and it is in force. Each is
+	// ErrRecoveryIndeterminate, so nobody reports "refused, nothing changed" for a recovery in force.
 	if _, err := state.file.Write(append(encoded, '\n')); err != nil {
 		state.failed = true
-		return SequenceRecovery{}, fmt.Errorf("append policy state: %w", err)
+		return SequenceRecovery{}, fmt.Errorf("%w: append policy state: %w", ErrRecoveryIndeterminate, err)
 	}
 	if err := state.file.Sync(); err != nil {
 		state.failed = true
-		return SequenceRecovery{}, fmt.Errorf("sync policy state: %w", err)
+		return SequenceRecovery{}, fmt.Errorf("%w: sync policy state: %w", ErrRecoveryIndeterminate, err)
 	}
 	state.applySequenceRecovery(recovery)
 	state.sequence, state.lastHash = event.Sequence, event.Hash
 	if err := writeHighWater(state.path, highWaterMark{Sequence: event.Sequence, Hash: event.Hash}); err != nil {
 		state.failed = true
-		return SequenceRecovery{}, fmt.Errorf("record policy state high-water mark: %w", err)
+		return SequenceRecovery{}, fmt.Errorf("%w: the recovery event is durable (journal head %d) but the high-water mark was not recorded: %w", ErrRecoveryIndeterminate, event.Sequence, err)
 	}
 	return recovery, nil
 }

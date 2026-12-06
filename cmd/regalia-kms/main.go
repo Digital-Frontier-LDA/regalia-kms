@@ -113,6 +113,7 @@ func run() error {
 	flag.StringVar(&recoveryFlags.source, "observation-source", "", "-recover-cosmos-sequence: where the sequence came from; only account-query is accepted")
 	flag.StringVar(&recoveryFlags.operator, "operator", "", "-recover-cosmos-sequence: the name of the operator running the recovery")
 	flag.StringVar(&recoveryFlags.failedRequestID, "failed-request-id", "", "-recover-cosmos-sequence: the request id of the signature that did not land")
+	flag.BoolVar(&recoveryFlags.acknowledgeOrphans, "acknowledge-orphaned-signatures", false, "-recover-cosmos-sequence: proceed although signatures were issued above the observed sequence; they stay live, and their intents must never be re-requested at another sequence")
 	flag.Parse()
 
 	// AN AUDIT TRAIL NOBODY CAN CHECK IS TAMPER-EVIDENT ONLY IN PRINCIPLE.
@@ -209,6 +210,9 @@ func run() error {
 			return err
 		}
 		if err := runSequenceRecovery(settings, input, os.Stdout); err != nil {
+			if errors.Is(err, policy.ErrRecoveryIndeterminate) {
+				return reported("sequence recovery INDETERMINATE (run -verify-policy-state before anything else)", err)
+			}
 			return reported("sequence recovery REFUSED", err)
 		}
 		return nil

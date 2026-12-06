@@ -45,12 +45,16 @@ type sequenceRecoveryInput struct {
 	Source          string
 	Operator        string
 	FailedRequestID string
+	// AcknowledgeOrphans is -acknowledge-orphaned-signatures: required when the journal authorized
+	// signatures above the observed sequence (they stay live; see COSMOS-SUPPORT.md).
+	AcknowledgeOrphans bool
 }
 
 // sequenceRecoveryFlags are the raw flag values. The numbers are taken as strings so that an absent
 // flag is distinguishable from 0, which is a real account number and a real sequence.
 type sequenceRecoveryFlags struct {
 	objectID, chainID, accountNumber, observedNext, observedHeight, source, operator, failedRequestID string
+	acknowledgeOrphans                                                                                bool
 }
 
 func parseSequenceRecoveryFlags(raw sequenceRecoveryFlags) (sequenceRecoveryInput, error) {
@@ -67,7 +71,8 @@ func parseSequenceRecoveryFlags(raw sequenceRecoveryFlags) (sequenceRecoveryInpu
 	if len(missing) > 0 {
 		return sequenceRecoveryInput{}, fmt.Errorf("-recover-cosmos-sequence requires %s", strings.Join(missing, ", "))
 	}
-	input := sequenceRecoveryInput{ObjectID: raw.objectID, ChainID: raw.chainID, Source: raw.source, Operator: raw.operator, FailedRequestID: raw.failedRequestID}
+	input := sequenceRecoveryInput{ObjectID: raw.objectID, ChainID: raw.chainID, Source: raw.source, Operator: raw.operator,
+		FailedRequestID: raw.failedRequestID, AcknowledgeOrphans: raw.acknowledgeOrphans}
 	for _, number := range []struct {
 		name  string
 		value string
@@ -153,14 +158,21 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 	if err != nil {
 		return err
 	}
+	// THE ORPHANS, listed before anything is decided and whatever the outcome: every signature this
+	// journal authorized at or above the observed sequence stays valid on chain after the recovery.
+	orphans, err := state.OrphanedReservations(input.ChainID, input.AccountNumber, input.ObservedNext)
+	if err != nil {
+		return err
+	}
 	at := now().UTC().Truncate(time.Second)
 	recovery := policy.SequenceRecovery{
 		ChainID: input.ChainID, AccountNumber: input.AccountNumber, ObservedNextSequence: input.ObservedNext,
 		ObservedHeight: input.ObservedHeight, Source: input.Source, Operator: input.Operator,
 		FailedRequestID: input.FailedRequestID, RecordedAt: at.Format("2006-01-02T15:04:05Z"),
+		AcknowledgedOrphanedSignatures: input.AcknowledgeOrphans,
 	}
-	detail := fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s",
-		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID)
+	detail := fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t",
+		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans)
 	record := func(decision, outcome string) error {
 		draft := audit.Draft{
 			Timestamp: at, RequestID: recoveryID, Principal: "operator:" + input.Operator, Decision: decision,
@@ -175,8 +187,28 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 	if err := record("allow", "sequence-recovery-requested "+detail); err != nil {
 		return fmt.Errorf("audit the recovery before applying it (nothing was changed): %w", err)
 	}
+	for _, orphan := range orphans {
+		payload := orphan.PayloadSHA256
+		if payload == "" {
+			payload = "unrecorded"
+		}
+		line := fmt.Sprintf("sequence=%d nonce=%s payload_sha256=%s journal_event=%d", orphan.Sequence, orphan.Nonce, payload, orphan.JournalSequence)
+		if err := record("allow", "sequence-recovery-orphan "+line); err != nil {
+			return fmt.Errorf("audit the orphaned signatures before applying the recovery (nothing was changed): %w", err)
+		}
+		fmt.Fprintf(out, "live signature: %s (still valid on chain: resubmit its intent only at sequence %d, or assume it may execute)\n", line, orphan.Sequence)
+	}
 	recorded, recoverErr := state.RecoverSequence(context.Background(), recovery)
-	if recoverErr != nil {
+	switch {
+	case recoverErr == nil:
+	case errors.Is(recoverErr, policy.ErrRecoveryIndeterminate):
+		// NOT a refusal: the event may be durable and in force at the next open.
+		fmt.Fprintln(out, "sequence recovery INDETERMINATE: the recovery event may be durable and in force; run -verify-policy-state on the policy state journal before anything else")
+		if err := record("allow", "sequence-recovery-indeterminate "+detail); err != nil {
+			return fmt.Errorf("%w (and the indeterminate outcome could not be audited: %v)", recoverErr, err)
+		}
+		return recoverErr
+	default:
 		if err := record("deny", "sequence-recovery-refused "+detail); err != nil {
 			return fmt.Errorf("%w (and its refusal could not be audited: %v)", recoverErr, err)
 		}
@@ -190,7 +222,7 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 	fmt.Fprintf(out, "sequence recovered: chain %s account %d now expects sequence %d (the journal expected %d)\n",
 		input.ChainID, input.AccountNumber, input.ObservedNext, recorded.ExpectedBefore)
 	fmt.Fprintf(out, "policy state journal head %d %s; audit request id %s\n", headSequence, headHash, recoveryID)
-	fmt.Fprintln(out, "start the daemon: it ships these audit records to the collector; then discard every signed transaction for sequences the journal had reserved and the chain had not used")
+	fmt.Fprintln(out, "start the daemon: it ships these audit records to the collector. Every live signature listed above stays valid on chain: never re-request its intent at a different sequence")
 	return nil
 }
 

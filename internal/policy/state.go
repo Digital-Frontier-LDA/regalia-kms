@@ -44,9 +44,10 @@ type FileState struct {
 	// site that lost its fence without losing its journal.
 	maxEpoch uint64
 	// The sequence recovery state (sequence_recovery.go): accounts recovered to sequence zero, the
-	// lowest sequence ever reserved per account, and each account's last recovery.
+	// lowest and highest sequence ever reserved per account, and each account's last recovery.
 	zeroAnchored       map[string]struct{}
 	sequenceFloors     map[string]uint64
+	sequenceCeilings   map[string]uint64
 	recoveries         map[string]recoveryMark
 	sequenceRecoveries uint64
 	closed             bool
@@ -430,7 +431,7 @@ func (state *FileState) apply(reservation Reservation) error {
 	state.nonces[nonce] = struct{}{}
 	if reservation.Sequence != nil {
 		state.sequences[reservation.SequenceKey] = *reservation.Sequence
-		state.noteSequenceFloor(reservation.SequenceKey, *reservation.Sequence)
+		state.noteSequenceBounds(reservation.SequenceKey, *reservation.Sequence)
 	}
 	return nil
 }
