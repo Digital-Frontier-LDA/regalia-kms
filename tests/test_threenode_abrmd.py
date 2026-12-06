@@ -668,21 +668,52 @@ class AbrmdSupervision(unittest.TestCase):
     def test_a_gated_read_is_refused_after_tpm_of_waits_out_a_restart(self):
         """CodeRabbit on #800 (threenode.py:2507, Major): fresh() checked the gate, then tpm_of waited out the restart
         that created the pending entry, and the read went through the new daemon as a real answer. The gate is checked
-        again after the read, so a restart waited out inside tpm_of is gated as well."""
+        again after the read, so a restart waited out inside tpm_of is gated as well. Deterministic (review on b798a88b):
+        the restart lands at the first sleep of tpm_of's wait, after fresh()'s entry check and after the wait took the
+        dead daemon as the one it waits on, exactly the window, whatever the machine's speed."""
         self.c.services["b"] = ("sync", "wg-apply", "admission")
         self.c._abrmd_supervised = True
         self.c.manifest = {"epoch": 1, "schema": threenode.membership.QUORUM_SCHEMAS[0]}
         held = types.SimpleNamespace(held=lambda: {"signatures": [{"party": "b"}]})
         self.c.node = lambda name: types.SimpleNamespace(freshness=lambda: held)
-        restart = threading.Timer(0.3, lambda: self.c.supervise_abrmd("b"))      # while fresh() waits inside tpm_of
-        with unittest.mock.patch("deploy.baremetal.heartbeat.verify"), contextlib.redirect_stdout(self.out):
-            restart.start()
+        real_sleep, landed = time.sleep, []
+        entry_checks = []
+        real_pending = self.c.recovery_pending
+
+        def pending(name):
+            entry_checks.append(bool(landed))
+            return real_pending(name)
+        self.c.recovery_pending = pending
+
+        def sleep(seconds):
+            if not landed:                                                       # the first sleep: tpm_of's wait (_abrmd_await)
+                landed.append(True)
+                self.c.supervise_abrmd("b")
+            real_sleep(min(seconds, 0.05))
+        with unittest.mock.patch("deploy.baremetal.heartbeat.verify"), contextlib.redirect_stdout(self.out), \
+                unittest.mock.patch.object(threenode.time, "sleep", sleep):
             got = self.c.fresh(["b"], 1, 0.1)
-            restart.join(5)
+        self.assertEqual(landed, [True], "the restart did not land in tpm_of's wait")
+        self.assertEqual(entry_checks[0], False, "the entry check ran after the restart: not the window under test")
         self.assertEqual(got, {"b": False}, "a read through the restarted daemon was taken while its recovery was pending")
         self.assertIn("e2e3: FAIL fresh() answered for b while its recovery from a tpm2-abrmd restart was pending", self.out.getvalue())
         with self.assertRaisesRegex(RuntimeError, r"b: fresh\(\) answered while its recovery was pending"):
             self.said(self.c.abrmd_report)
+
+    def test_a_lease_read_while_a_restart_lands_is_refused(self):
+        """The sweep of 2507 (review on b798a88b): lease() checked the gate, then read the admission file; a restart that
+        lands during the read made that read the gate's, not the node's. lease() checks again after it."""
+        self.c.services["b"] = ("sync", "wg-apply", "admission")
+        document = self.admission(time.time() - 60)                              # the lease it held before the death
+
+        def read(name):
+            self.said(self.c.supervise_abrmd, name)                              # the restart lands during the read
+            return document
+        self.c._lease_document = read
+        with self.assertRaises(threenode.RecoveryPending):
+            self.said(self.c.lease, "b")
+        self.assertIn("b", self.c._abrmd_pending)
+        self.assertEqual(self.c.abrmd_gated_reads["b"], 1)
 
     def test_the_pending_entry_exists_before_the_replacement_is_in_place(self):
         """Whoever sees the replacement (tpm_of's wait) sees its recovery gated: the entry is made first."""
