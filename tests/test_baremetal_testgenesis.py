@@ -326,20 +326,21 @@ class Guard(Case):
 
     def test_every_ceremony_root_in_the_vectors_is_on_the_deny_list(self):
         """regalia-ceremony's writers made the roots of these vectors: a new one added there is denied here too."""
-        found = set()
         vectors = os.path.join(ROOT_DIR, "tests", "vectors")
-        for path in glob.glob(os.path.join(vectors, "card-ceremony-record", "**", "*"), recursive=True) + \
-                glob.glob(os.path.join(vectors, "offline-keys-record", "*")) + [os.path.join(vectors, "ownerauth-v1.json")]:
-            if not os.path.isfile(path):
-                continue
-            text = pathlib.Path(path).read_text()
-            if path.endswith(".hex"):
-                found.add(text.strip())
-            found.update(re.findall(r'"root_entry":\s*\{"alg":\s*"ed25519",\s*"key":\s*"([0-9a-f]{64})"', text))
-            found.update(re.findall(r'"root":\s*"([0-9a-f]{64})"', text))
+        found = ceremony_roots(vectors)
         self.assertGreaterEqual(len(found), 7)
         self.assertEqual(sorted(found - set(testgenesis.REAL_ROOTS)), [])
         self.assertFalse(set(testgenesis.REAL_ROOTS) & testgenesis.TEST_ROOTS)
+
+    def test_ceremony_root_discovery_reads_reordered_json_and_jsonl(self):
+        vectors = pathlib.Path(self.d, "vectors")
+        cards = vectors / "card-ceremony-record"
+        cards.mkdir(parents=True)
+        roots = ["ab" * 32, "cd" * 32, "ef" * 32]
+        (cards / "future.json").write_text(json.dumps({"record": {"root_entry": {"key": roots[0], "alg": "ed25519"}}}))
+        (cards / "future.jsonl").write_text(json.dumps({"root": roots[1]}) + "\n"
+                                           + json.dumps({"root_entry": {"key": roots[2], "alg": "ed25519"}}) + "\n")
+        self.assertEqual(ceremony_roots(vectors), set(roots))
 
     def test_an_unknown_root_is_refused(self):
         self.refused("is not on the TEST allow-list", testgenesis.check_root, self.root)
@@ -406,6 +407,42 @@ class Guard(Case):
 
 
 class Directory(Case):
+    def test_output_validates_the_open_directory_before_changing_it(self):
+        os.mkdir(self.out, 0o755)
+        held = os.stat(self.out)
+        real_fstat = os.fstat
+
+        def foreign(fd):
+            info = real_fstat(fd)
+            if (info.st_dev, info.st_ino) == (held.st_dev, held.st_ino):
+                return mock.Mock(st_mode=info.st_mode, st_uid=os.geteuid() + 1)
+            return info
+
+        with mock.patch.object(testgenesis.os, "fstat", side_effect=foreign):
+            self.refused("not a directory of this user's", self.generate)
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertEqual(stat.S_IMODE(os.stat(self.out).st_mode), 0o755)
+
+    def test_discard_leaves_a_replacement_directory_alone(self):
+        output = testgenesis.Output(self.out)
+        self.addCleanup(output.close)
+        output.write("TEST-probe", b"TEST")
+        moved = self.out + "-moved"
+        os.rename(self.out, moved)
+        os.mkdir(self.out)
+        self.assertEqual(output.discard(), ["."])
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertEqual(os.listdir(moved), [])
+
+    def test_readback_uses_the_open_output_after_a_path_swap(self):
+        self.generate()
+        fd = os.open(self.out, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        os.rename(self.out, self.out + "-moved")
+        os.mkdir(self.out)
+        testgenesis.verify_outputs(fd, self.root, NODE)
+        self.assertEqual(os.listdir(self.out), [])
+
     def test_an_existing_directory_must_be_empty_and_is_made_private(self):
         os.mkdir(self.out, 0o755)
         with open(os.path.join(self.out, "x"), "w") as f:
@@ -483,6 +520,18 @@ class Directory(Case):
 
 
 class CommandLine(Case):
+    def test_device_alias_is_refused_before_the_key_is_read(self):
+        argv = self.argv()
+        argv[argv.index("--device") + 1] = "/dev/mapper/root"
+        err = io.StringIO()
+        with mock.patch.object(testgenesis, "read_root_private") as read_key, redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            testgenesis.main(argv)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("invalid choice", err.getvalue())
+        self.assertIn(enrol.ROOT_DEVICE, err.getvalue())
+        read_key.assert_not_called()
+        self.assertFalse(os.path.exists(self.out))
+
     def argv(self, out=None):
         record = pathlib.Path(self.d, "record.json")
         record_bytes = membership.canonical(signed_record(self.root))

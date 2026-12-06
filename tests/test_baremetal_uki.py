@@ -984,6 +984,38 @@ class Verify(Case):
         edited_record = dict(self.record, initrd_review=edited_review)
         self.refused("the image's initrd does not pass the review its record states", self.check, record=edited_record)
 
+    def test_verify_reports_the_digest_of_the_record_bytes_it_verified(self):
+        raw = json.dumps(self.record, indent=2).encode() + b"\n"
+        path = self.write("record.json", raw)
+        printed = io.StringIO()
+
+        def verify_then_replace(image, record, keys, cert, **kwargs):
+            self.assertEqual(record, self.record)
+            self.write("record.json", b"different record now at that path")
+
+        with mock.patch.object(uki, "verify", side_effect=verify_then_replace), contextlib.redirect_stdout(printed):
+            self.assertEqual(uki.main(["verify", "--image", self.image, "--record", path, "--initrd-pub", self.key("initrd", "pub"),
+                                       "--system-pub", self.key("system", "pub"), "--secure-boot-cert", self.key("secure_boot", "crt"),
+                                       "--print-record-sha256"]), 0)
+        self.assertIn("Verified build record SHA-256: " + uki.sha256(raw), printed.getvalue())
+
+    def test_secure_boot_verifier_uses_the_measured_image_and_certificate_bytes(self):
+        cert = self.write("secure-boot-copy.crt", uki.read(self.key("secure_boot", "crt")))
+        image_bytes, cert_bytes = uki.read(self.image), uki.read(cert)
+        original_sbverify = self.tools.sbverify
+
+        def replace_before_signature_check(argv, ok):
+            with open(self.image, "wb") as stream:
+                stream.write(b"different image")
+            with open(cert, "wb") as stream:
+                stream.write(b"different certificate")
+            self.assertEqual(uki.read(argv[-1]), image_bytes)
+            self.assertEqual(uki.read(argv[argv.index("--cert") + 1]), cert_bytes)
+            return original_sbverify(argv, ok)
+
+        self.tools.sbverify = replace_before_signature_check
+        self.check(cert=cert)
+
     def test_a_record_cannot_vouch_for_an_image_with_other_content(self):
         data = uki.read(self.image)
         self.refused("the image's measured sections are not the record's", self.check, **self.repointed(data.replace(b"an initrd", b"AN INITRD")))
@@ -1050,6 +1082,23 @@ class Verify(Case):
 
 
 class Records(Case):
+    def test_an_unreadable_esp_subdirectory_refuses_the_whole_credential_scan(self):
+        esp = os.path.join(self.d, "esp")
+        os.makedirs(os.path.join(esp, "loader", "credentials"))
+        with open(os.path.join(esp, "loader", "credentials", "test.cred"), "wb") as stream:
+            stream.write(b"TEST")
+
+        def unreadable(walk):
+            def walk_with_error(*args, onerror=None, **kwargs):
+                if onerror:
+                    onerror(PermissionError(13, "TEST scan failure", "loader/addons"))
+                yield from walk(*args, onerror=onerror, **kwargs)
+            return walk_with_error
+
+        with mock.patch.object(uki.os, "walk", unreadable(os.walk)), mock.patch.object(uki.os, "fwalk", unreadable(os.fwalk)):
+            with self.assertRaisesRegex(PermissionError, "TEST scan failure.*loader/addons"):
+                uki.credential_files(esp)
+
     def test_the_measurement_set_of_an_image_on_one_host(self):
         unsigned = self.build()
         record = self.sign(record=unsigned)
