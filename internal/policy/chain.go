@@ -47,7 +47,10 @@ const MaxUnparsedEd25519PayloadBytes = 64
 type ChainContent struct {
 	ContentType string
 	Chain       Chain
-	// Algorithms are the key algorithms a signature over this content can be verified under.
+	// Algorithms are the key algorithms a signature over this content can be verified under. In this
+	// build the field is informational: nothing reads it at load. A key of another algorithm fails
+	// closed anyway, at verification for Cosmos (after the token has signed) and before policy for a
+	// chain with no parser. Enforcing it at load, before any signature, is a follow-up.
 	Algorithms []string
 	Input      SigningInput
 }

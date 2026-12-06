@@ -28,6 +28,11 @@ second chain that way would have meant a second set of special cases in the sign
    | `application/vnd.cosmos.tx+protobuf` | cosmos | secp256k1, p256 | SHA-256 of the payload |
    | `application/vnd.solana.message` | solana | ed25519 | the payload, unchanged |
 
+   The key-algorithm column is informational in this build: nothing enforces it at load. A key of
+   another algorithm still fails closed, at verification for Cosmos (after the token has signed)
+   and before policy for a chain with no parser. Refusing such a policy at load, before any
+   signature, is a follow-up.
+
    The caller never chooses the input: it sends the whole document, and the KMS parses it, applies
    policy to what it parsed, and only then derives the bytes the token signs.
 2. **`ChainTransaction` is the chain-neutral result of a trusted parser.** It names the chain and
