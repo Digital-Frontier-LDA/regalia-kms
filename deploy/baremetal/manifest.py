@@ -104,6 +104,7 @@ CURRENT LIMITATIONS (stated, not hidden; the cross-cutting list is LIMITATIONS.m
     production hardware yet (#297)."""
 import argparse
 import base64
+import contextlib
 import datetime
 import getpass
 import hashlib
@@ -111,6 +112,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import sys
 import time
 
@@ -544,8 +546,16 @@ def _write_new(path, data, mode=0o644, *, dir_fd=None):
 
 
 def _append_record(state_dir, line):
-    fd = os.open(os.path.join(state_dir, RECORD), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    if isinstance(state_dir, int):
+        path, parent = RECORD, state_dir
+    else:
+        path, parent = os.path.join(state_dir, RECORD), None
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags, 0o600, dir_fd=parent)
     try:
+        held = os.fstat(fd)
+        require(stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and held.st_mode & 0o077 == 0,
+                "the signing record must be a regular file of this user's, mode 0600")
         _write_all(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
         os.fsync(fd)
     finally:
@@ -560,18 +570,26 @@ def state_dir(path):
     return path
 
 
+@contextlib.contextmanager
 def signing_state(path, root):
-    """state_dir, and the marker saying whose root's signing record it holds (cardrecord.SIGNING_STATE, #403, agreed with
-    regalia-kms-51 and d9): checked before anything is signed, never written here. The card ceremony, which runs first,
-    writes it (regalia-ceremony offline-keys --first-card-record); `propose --genesis` already needs its card record
-    there. So a directory with NO marker is refused, and so is one naming another root: a second, separate log of the
-    root's uses would each look gapless (d9: there is no legitimate sequence that starts one here). The genesis root is
-    one key (D28): a pin naming several (a rollover) is refused, a stated limitation."""
-    state_dir(path)
+    """Hold the directory whose marker names the pinned root (#403) through the signature and its audit append."""
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(directory)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
+                "--state-dir %s must be a directory of this user's, mode 0700" % path)
+        _check_state_marker(directory, path, root)
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _check_state_marker(directory, path, root):
+    """The card ceremony creates the marker. Only one root's pinned signing history is accepted."""
     entries = membership.root_entries(root)
     require(len(entries) == 1, "a signing state directory is one root's: the pinned root names %d keys (a root rollover is not "
             "modelled)" % len(entries))
-    held = cardrecord._read_own(path, cardrecord.SIGNING_STATE, 4096, "the state directory's marker %s" % cardrecord.SIGNING_STATE)
+    held = cardrecord._read_own(directory, cardrecord.SIGNING_STATE, 4096, "the state directory's marker %s" % cardrecord.SIGNING_STATE)
     require(held is not None, "--state-dir %s has no %s: it is not the root's signing state (the card ceremony makes it; wrong "
             "--state-dir?), and nothing is signed" % (path, cardrecord.SIGNING_STATE))
     try:
@@ -582,7 +600,6 @@ def signing_state(path, root):
     membership.exact(state, ("schema", "root"), "the state directory's marker")
     require(state["schema"] == cardrecord.SIGNING_STATE_SCHEMA, "the state directory's marker is not a %s" % cardrecord.SIGNING_STATE_SCHEMA)
     require(state["root"] == entries[0][1], "--state-dir %s is another root's signing state: nothing is signed" % path)
-    return path
 
 
 def token_signer(uri, module, opensc_conf, pin, latch_path, pkcs11=None):
@@ -945,9 +962,9 @@ def main(argv=None):
                     and args.opensc_conf is None, "--genesis is signed by the offline root: --key-fd and --offline-session only")
             require(not (args.old or args.new or args.state or args.emergency or args.locked_out), "--genesis takes no measurements step")
             provenance = keyfd.session(args.offline_session)
-            sign([], root, None, read_json(args.proposal, membership.MAX_BYTES), args.signer, lambda: OfflineSigner(args.key_fd, provenance),
-                 keyfd.tty_line, args.out, signing_state(args.state_dir, root), args.chain_out, pin_source="none (offline key)", offline=True,
-                 genesis=True)
+            with signing_state(args.state_dir, root) as state:
+                sign([], root, None, read_json(args.proposal, membership.MAX_BYTES), args.signer, lambda: OfflineSigner(args.key_fd, provenance),
+                     keyfd.tty_line, args.out, state, args.chain_out, pin_source="none (offline key)", offline=True, genesis=True)
             return 0
         if args.command == "sign":
             require(args.chain is not None and args.expected_epoch is not None, "give --chain and --expected-epoch (or --genesis)")
@@ -974,20 +991,20 @@ def main(argv=None):
         if args.command == "diff":
             print("\n".join(diff(current, candidate)))
             return 0
-        state = signing_state(args.state_dir, root)
-        if args.key_fd is not None:                      # the offline root: no token, no PIN; the descriptor and the session
-            require(args.key is None and args.module is None and args.pin_env is None and args.opensc_conf is None,
-                    "--key-fd is not given with --key, --module, --pin-env or --opensc-conf")
-            provenance = keyfd.session(args.offline_session)
-            sign(chain_doc, root, args.expected_epoch, candidate, args.signer, lambda: OfflineSigner(args.key_fd, provenance),
-                 keyfd.tty_line, args.out, state, args.chain_out, pin_source="none (offline key)", step=_step(args), offline=True)
-            return 0
-        require(args.key and args.module and args.offline_session is None, "give --key and --module (a token), or --key-fd and "
-                "--offline-session (the offline root)")
-        pin = _pin_reader(args.pin_env)                  # before any token is opened
-        sign(chain_doc, root, args.expected_epoch, candidate, args.signer,
-             lambda: token_signer(args.key, args.module, args.opensc_conf, pin, os.path.join(state, LATCH)),
-             input, args.out, state, args.chain_out, pin_source="env (test)" if args.pin_env else "terminal", step=_step(args))
+        with signing_state(args.state_dir, root) as state:
+            if args.key_fd is not None:                  # the offline root: no token, no PIN; the descriptor and the session
+                require(args.key is None and args.module is None and args.pin_env is None and args.opensc_conf is None,
+                        "--key-fd is not given with --key, --module, --pin-env or --opensc-conf")
+                provenance = keyfd.session(args.offline_session)
+                sign(chain_doc, root, args.expected_epoch, candidate, args.signer, lambda: OfflineSigner(args.key_fd, provenance),
+                     keyfd.tty_line, args.out, state, args.chain_out, pin_source="none (offline key)", step=_step(args), offline=True)
+                return 0
+            require(args.key and args.module and args.offline_session is None, "give --key and --module (a token), or --key-fd and "
+                    "--offline-session (the offline root)")
+            pin = _pin_reader(args.pin_env)              # before any token is opened
+            sign(chain_doc, root, args.expected_epoch, candidate, args.signer,
+                 lambda: token_signer(args.key, args.module, args.opensc_conf, pin, os.path.join(args.state_dir, LATCH)),
+                 input, args.out, state, args.chain_out, pin_source="env (test)" if args.pin_env else "terminal", step=_step(args))
         return 0
     except (Refused, attest.Refused, OSError, ValueError) as error:
         print("regalia-manifest: refused: %s" % error, file=sys.stderr)
