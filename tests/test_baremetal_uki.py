@@ -903,6 +903,12 @@ class Verify(Case):
         self.refused("the image is not the file the record names", self.check, image=self.write("x.efi", data + b"x"))
         self.refused("the record is of an unsigned image", self.check, record={k: v for k, v in self.record.items() if k != "signed"})
 
+    def test_an_edited_root_pin_does_not_verify_against_the_uki(self):
+        self.check()
+        edited_review = dict(self.record["initrd_review"], root_key=uki.sha256(b"different TEST root"))
+        edited_record = dict(self.record, initrd_review=edited_review)
+        self.refused("the image's initrd does not pass the review its record states", self.check, record=edited_record)
+
     def test_a_record_cannot_vouch_for_an_image_with_other_content(self):
         data = uki.read(self.image)
         self.refused("the image's measured sections are not the record's", self.check, **self.repointed(data.replace(b"an initrd", b"AN INITRD")))

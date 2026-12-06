@@ -34,6 +34,8 @@ CMDLINE = ("quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 r
 PCRS = {str(i): ("%02x" % (0x10 + i)) * 32 for i in range(8)}
 NODE = "alder"
 DEVICE = "/dev/disk/by-partlabel/regalia-root"
+TEST_UKI = b"TEST UKI bytes"
+TEST_RECIPIENTS = ("A" * 40 + ":" + "B" * 40, "C" * 40 + ":" + "D" * 40)
 
 
 def h(text):
@@ -51,7 +53,7 @@ def signed_record(root):
             "initrd_review": {"schema": uki.INITRD_REVIEW, "passed": True, "findings": [], "crypttab": None, "units": {}, "clients": {},
                               "root_key": hashlib.sha256(membership.canonical(root)).hexdigest(), "inventory_sha256": None},
             "tools": {"ukify": "ukify 257 (stand-in)"},
-            "signed": {"image_sha256": h("image"), "secure_boot_cert_sha256": h("sb cert"),
+            "signed": {"image_sha256": uki.sha256(TEST_UKI), "secure_boot_cert_sha256": h("sb cert"),
                        "pcr_signatures": {"initrd": {"pkfp": h("initrd key"), "pol": h("initrd pol")},
                                           "system": {"pkfp": h("system key"), "pol": h("system pol")}}}}
 
@@ -84,7 +86,7 @@ class Case(unittest.TestCase):
     def generate(self, out=None, allow=None, **kw):
         args = dict(root=self.root, root_pk8=self.pk8, out=out or self.out, node_id=NODE, site=site(), build_record=signed_record(self.root),
                     pcrs=dict(PCRS), tpm_firmware_version="2019102300163636", device=DEVICE, allow={self.root} if allow is None else allow,
-                    say=lambda *_: None)
+                    recipients=TEST_RECIPIENTS, say=lambda *_: None)
         args.update(kw)
         return testgenesis.generate(**args)
 
@@ -219,14 +221,18 @@ class Outputs(Case):
             self.assertTrue(name.startswith("TEST-"), name)
         summary = self.load("TEST-genesis.json")
         self.assertIs(summary["TEST"], True)
-        self.assertIn("TEST ONLY", pathlib.Path(self.out, "TEST-README.txt").read_text())
+        readme = pathlib.Path(self.out, "TEST-README.txt").read_text()
+        self.assertIn("TEST ONLY", readme)
+        self.assertRegex(summary["session"], r"^[0-9a-f]{32}$")
+        self.assertIn("--offline-session " + summary["session"] + " --state-dir TEST-signing-state", readme)
+        self.assertIn("--key-fd 3", readme)
         with open(os.path.join(self.out, "TEST-SHA256SUMS")) as f:
             sums = dict(reversed(line.rstrip("\n").split("  ", 1)) for line in f)
         self.assertEqual(sorted(sums), [n for n in names if n != "TEST-SHA256SUMS"])
         for name, digest in sums.items():
             with open(os.path.join(self.out, name), "rb") as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest, name)
-        self.assertIn("ownerauth recipients", " ".join(summary["stand_ins"]))
+        self.assertNotIn("ownerauth recipients", " ".join(summary["stand_ins"]))
 
     def test_the_directory_is_0700_and_every_file_0600(self):
         for path in [self.out, os.path.join(self.out, "TEST-signing-state")]:
@@ -475,9 +481,11 @@ class Directory(Case):
 
 class CommandLine(Case):
     def argv(self, out=None):
-        record = os.path.join(self.d, "record.json")
-        with open(record, "w") as f:
-            json.dump(signed_record(self.root), f)
+        record = pathlib.Path(self.d, "record.json")
+        record_bytes = membership.canonical(signed_record(self.root))
+        record.write_bytes(record_bytes)
+        image = pathlib.Path(self.d, "image.efi")
+        image.write_bytes(TEST_UKI)
         pcrs = os.path.join(self.d, "pcrs.json")
         with open(pcrs, "w") as f:
             json.dump(PCRS, f)
@@ -486,7 +494,9 @@ class CommandLine(Case):
                 "--boot-address", "10.89.0.1", "--owner-underlay", "203.0.113.50", "--owner-address", "10.89.0.9",
                 "--client-cidr", "198.51.100.0/24", "--monitoring-cidr", "203.0.113.128/32", "--admin-cidr", "203.0.113.0/28",
                 "--audit", "203.0.113.192/32:tcp:6514", "--nts", "nts.netnod.se=194.58.200.0/24", "--nts", "ptbtime1.ptb.de=192.53.103.0/24",
-                "--build-record", record, "--pcrs", pcrs, "--tpm-firmware-version", "2019102300163636", "--device", DEVICE]
+                "--uki", str(image), "--build-record", str(record), "--verified-record-sha256", uki.sha256(record_bytes),
+                "--pcrs", pcrs, "--tpm-firmware-version", "2019102300163636", "--device", DEVICE,
+                "--owner-recipient", TEST_RECIPIENTS[0], "--owner-recipient", TEST_RECIPIENTS[1]]
 
     def test_the_command_writes_what_generate_writes(self):
         out = io.StringIO()
@@ -533,13 +543,46 @@ class CommandLine(Case):
             self.assertRegex(err.getvalue(), "PCRs 0-7|64 lowercase hex")
             self.assertFalse(os.path.lexists(self.out))
 
-    def test_real_recipients_replace_the_stand_ins(self):
-        argv = self.argv() + ["--owner-recipient", "A" * 40 + ":" + "B" * 40, "--owner-recipient", "C" * 40 + ":" + "D" * 40]
+    def test_both_recipient_pairs_are_written_into_the_records(self):
         with mock.patch.object(testgenesis, "TEST_ROOTS", frozenset({self.root})), redirect_stdout(io.StringIO()):
-            self.assertEqual(testgenesis.main(argv), 0)
+            self.assertEqual(testgenesis.main(self.argv()), 0)
         record = self.load("TEST-ownerauth.record.json")["record"]
         self.assertEqual(record["yk_recipients"], [{"primary": "A" * 40, "subkey": "B" * 40}, {"primary": "C" * 40, "subkey": "D" * 40}])
-        self.assertNotIn("ownerauth recipients", " ".join(self.load("TEST-genesis.json")["stand_ins"]))
+        self.assertEqual(pathlib.Path(self.out, "TEST-owner-recipients.txt").read_text().splitlines(), ["B" * 40, "D" * 40])
+
+    def test_missing_or_duplicate_recipient_pairs_are_refused(self):
+        argv = self.argv()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            testgenesis.main(argv[:-4])
+        self.assertEqual(caught.exception.code, 2)
+        for args, reason in ((argv[:-2], "give --owner-recipient twice"),
+                             (argv[:-1] + [TEST_RECIPIENTS[0]], "fingerprints must be distinct")):
+            with self.subTest(reason=reason):
+                self.assert_cli_refuses_before_key_read(args, reason)
+
+    def test_record_edited_after_uki_verification_is_refused(self):
+        argv = self.argv()
+        record_path = pathlib.Path(argv[argv.index("--build-record") + 1])
+        edited = signed_record(self.root)
+        edited["pcr11"]["system"] = h("PCR 11 from a different image")
+        # The edited record still names the same UKI digest and passes the record schema.
+        record_path.write_bytes(membership.canonical(edited))
+        self.assertEqual(uki.load_record(record_path.read_bytes(), signed=True), edited)
+        self.assert_cli_refuses_before_key_read(argv, "differs from the verified UKI build record")
+
+    def test_a_different_uki_is_refused_even_with_the_verified_record(self):
+        argv = self.argv()
+        pathlib.Path(argv[argv.index("--uki") + 1]).write_bytes(b"other image")
+        self.assert_cli_refuses_before_key_read(argv, "differs from the image named by the verified build record")
+
+    def assert_cli_refuses_before_key_read(self, argv, message):
+        err = io.StringIO()
+        with mock.patch.object(testgenesis, "TEST_ROOTS", frozenset({self.root})), \
+                mock.patch.object(testgenesis, "read_root_private") as read_key, redirect_stderr(err):
+            self.assertEqual(testgenesis.main(argv), 1)
+        self.assertIn(message, err.getvalue())
+        read_key.assert_not_called()
+        self.assertFalse(os.path.lexists(self.out))
 
 
 Guard.argv = CommandLine.argv

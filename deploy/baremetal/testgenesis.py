@@ -6,8 +6,9 @@
         --boot-address 10.89.0.1 --owner-underlay A.B.C.D --owner-address 10.89.0.9 \\
         --client-cidr CIDR --monitoring-cidr CIDR --admin-cidr CIDR --audit CIDR:tcp:PORT [--outbound NAME=CIDR:PROTO:PORT]... \\
         --nts NAME=CIDR[,CIDR...] --nts ... --site SITE \\
-        --build-record SIGNED-RECORD.json --pcrs PCRS.json --tpm-firmware-version HEX16 --device /dev/... \\
-        [--owner-recipient PRIMARY:SUBKEY --owner-recipient PRIMARY:SUBKEY]
+        --uki IMAGE.efi --build-record SIGNED-RECORD.json --verified-record-sha256 HEX \\
+        --pcrs PCRS.json --tpm-firmware-version HEX16 --device /dev/... \\
+        --owner-recipient PRIMARY:SUBKEY --owner-recipient PRIMARY:SUBKEY
 
 Run it by its absolute path under `python3 -I` (no working directory, no PYTHON* variable and no user site on the
 module path: a secrets.py beside the operator cannot replace the module every TEST key is drawn from). The module
@@ -63,7 +64,9 @@ THE GUARD. Refused, before the private key is read, unless the named root is TES
   (b) ALLOW: only a root on the explicit allow-list TEST_ROOTS is accepted (the staging TEST root of dx7.14). Anything
       else, an unknown root included, is refused. `generate(..., allow=...)` is the tests' hook for a throwaway root;
       the command line has no way to extend the list.
-  (c) the image: the signed build record's initrd review must have PASSED, and the root its image pins
+  (c) the image: run uki verify with the trusted TEST image signing keys before generation (see README.md). The CLI
+      checks that the build record bytes match the SHA-256 captured at verification and that the UKI matches the
+      record's signed image digest. The initrd review must have PASSED, and the root its image pins
       (initrd_review.root_key: the SHA-256 of the root-key.json bytes build-initrd.sh was given, which uki.check_root_key
       and build-initrd.sh require to be canonical JSON) must be THIS root alone, in one of the two forms
       membership.root_entries takes for one Ed25519 root: "<hex>" or ["<hex>"]. TEST material for an image that trusts
@@ -71,11 +74,10 @@ THE GUARD. Refused, before the private key is read, unless the named root is TES
 No production root exists yet (no ceremony has run, manifest.py's limitations): when one does, its id goes on
 REAL_ROOTS in the same change that records it.
 
-NOT DONE HERE: no SoftHSM, HSM, TPM or gpg call, no network, no `wg` binary. The PCR values are the operator's (read
-from a file, never from a TPM). The OpenPGP fingerprints (ownerauth recipients, the release key's) and the envelope
-digests of the ownerauth record are STAND-INS unless --owner-recipient gives real ones: no envelope is made, so the
-record's yk_sha256/bg_sha256 are digests of a named stand-in text (nothing in deploy.baremetal reads an envelope or
-checks those, ownerauth.py's limitations). TEST-README.txt says how the key files are loaded where a token is needed.
+Before generation, verify that both supplied TEST OpenPGP key pairs can encrypt and decrypt (see README.md).
+The tool makes no SoftHSM, HSM, TPM, gpg or network calls. It reads PCR values from the operator's file.
+The release key's OpenPGP fingerprint and the ownerauth envelope digests remain stand-ins. TEST-README.txt
+describes the output and points to the TEST token signing check.
 """
 import os
 import sys
@@ -395,6 +397,18 @@ def read_pcrs(path):
     return pcrs
 
 
+def read_verified_record(path, expected_sha256, image):
+    """Bind the input bytes to the operator's successful UKI verification."""
+    membership.hex_field(expected_sha256, 64, "--verified-record-sha256")
+    raw = uki.read(path, 1024 * 1024)
+    require(hmac.compare_digest(uki.sha256(raw), expected_sha256),
+            "--build-record differs from the verified UKI build record")
+    record = uki.load_record(raw, signed=True)
+    require(hmac.compare_digest(uki.sha256(uki.read(image)), record["signed"]["image_sha256"]),
+            "--uki differs from the image named by the verified build record")
+    return record
+
+
 def _endpoint(text, what):
     parts = text.split(":")
     require(len(parts) == 3 and parts[1] in ("tcp", "udp") and parts[2].isdigit(), "%s %r is not CIDR:PROTO:PORT" % (what, text))
@@ -422,30 +436,31 @@ def site_document(args):
 
 
 def _recipients(given):
-    """The two owner cards' ownerauth recipients, [(primary, subkey)] from --owner-recipient PRIMARY:SUBKEY, or None."""
-    if not given:
-        return None
-    require(len(given) == 2, "--owner-recipient is given for both owner cards (owner-main, then owner-backup), or not at all")
+    """Read both owner cards' TEST OpenPGP fingerprints in role order."""
+    require(len(given) == 2, "give --owner-recipient twice (owner-main, then owner-backup)")
     out = []
     for item in given:
         primary, _, subkey = item.partition(":")
         for fpr in (primary, subkey):
-            require(re.fullmatch(r"[0-9A-F]{40}", fpr) is not None, "--owner-recipient %r is not PRIMARY:SUBKEY, 40 upper-case hex each" % item)
+            require(cardrecord.OPENPGP_FPR.fullmatch(fpr) is not None,
+                    "--owner-recipient is PRIMARY:SUBKEY, 40 upper-case hex each")
         out.append((primary, subkey))
+    require(len({fpr for pair in out for fpr in pair}) == 4, "the owner recipient fingerprints must be distinct")
     return out
 
 
 # ---- the material ----
 
-def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmware_version, device, label=None,
-             recipients=None, allow=None, deny=None, say=print):
+def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmware_version, device, recipients, label=None,
+             allow=None, deny=None, say=print):
     """Everything the module text lists, written into `out` and verified from disk by the existing verifiers. `site` is
-    the site document (dict), `build_record` the signed record (dict), `pcrs` {"0".."7": hex}. `allow` is the tests'
-    hook (a throwaway root); `deny` is always checked first. Returns TEST-genesis.json's content."""
+    the site document, `build_record` the verified signed record, and `pcrs` the PCR 0–7 map. `recipients` holds
+    two preflighted PRIMARY:SUBKEY pairs. `allow` is the tests' hook for a throwaway root. Returns TEST-genesis.json."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
     from cryptography.hazmat.primitives import hashes
     check_root(root, allow, deny)
+    recipients = _recipients(recipients)
     require(isinstance(node_id, str) and re.fullmatch(sitecfg.NODE_ID, node_id) is not None, "--node-id %r is not a node ID" % (node_id,))
     # the inputs judged before any key is read or any file written
     try:
@@ -501,11 +516,6 @@ def _write_all(output, root, root_key, node_id, site, cfg, site_cred, entry, rec
     release = ed25519.Ed25519PrivateKey.generate()
     ssh = {role: ed25519.Ed25519PrivateKey.generate() for role in cardrecord.ROLES}
     serial = dict(zip(cardrecord.ROLES, OWNER_SERIALS))
-    if recipients is None:
-        recipients = [(_fingerprint_stand_in(role, "primary", _raw_public(owners[role])),
-                       _fingerprint_stand_in(role, "subkey", _raw_public(owners[role]))) for role in cardrecord.ROLES]
-        stand_ins.append("ownerauth recipients (OpenPGP primary and subkey fingerprints of the owner cards): stand-ins, no gpg "
-                         "key exists for them; give --owner-recipient to name real TEST keys")
     release_fpr = _fingerprint_stand_in("release", _raw_public(release))
     stand_ins.append("release_key.fingerprint (the release card's OpenPGP fingerprint): a stand-in")
     stand_ins.append("owner_keys[].attestation_sha256: stand-ins, as for every record today (cardrecord.py's limitations, #400)")
@@ -708,7 +718,9 @@ Using it (manifest.py's genesis; see deploy/baremetal/README.md, "Staging TEST g
   manifest propose --genesis --topology single-node --root-key %(root)s
       --card-record TEST-cards.record.json --measurements TEST-measurements.json
       --owner-wg-pub $(cat TEST-owner-wg.pub.hex) ...
-  manifest sign --genesis ... --state-dir TEST-signing-state   (the root signs from its descriptor, --key-fd)
+  manifest sign --genesis ... --signer root --offline-session %(session)s --state-dir TEST-signing-state
+      --key-fd 3 3< <(cat "$TEST_ROOT_PK8")
+  Use an interactive shell with a controlling terminal for the typed confirmations.
   ownerauth check --node-id %(node_id)s --root-key %(root)s --record TEST-ownerauth.record.json < TEST-ownerauth-%(node_id)s.value
   tpm-lockout.sh --set < TEST-lockout.value
 
@@ -721,7 +733,9 @@ use one there, import it onto a TEST SoftHSM token OUTSIDE this tool, on the mac
 keys on the token with pkcs11-tool --keypairgen instead). The card serials in the record (%(serials)s) are TEST
 stand-ins: owner.py's --serial is the TEST token's own serial.
 
-owner.py contribute's --recipient values are in TEST-owner-recipients.txt.
+The checked TEST OpenPGP subkeys for owner.py contribute are in TEST-owner-recipients.txt.
+Before owner unlock, prove that the imported key signs through the staging PKCS#11 module against the
+public key in TEST-genesis.json. See "Staging TEST genesis material" in deploy/baremetal/README.md.
 
 Stand-ins (nothing in deploy.baremetal checks them beyond their form):
 %(stand_ins)s
@@ -760,21 +774,23 @@ def main(argv=None):
     parser.add_argument("--outbound", action="append", default=[], metavar="NAME=CIDR:PROTO:PORT")
     parser.add_argument("--nts", action="append", required=True, metavar="NAME=CIDR[,CIDR]", help="an NTS server (two at least)")
     # TM-9: the measurements
+    parser.add_argument("--uki", required=True, help="the signed TEST UKI verified against the build record")
     parser.add_argument("--build-record", required=True, help="the image's SIGNED build record (uki.py sign)")
+    parser.add_argument("--verified-record-sha256", required=True, help="SHA-256 of the exact build record checked by uki verify")
     parser.add_argument("--pcrs", required=True, help="a JSON file of the host's own PCR 0-7 values, as the operator read them")
     parser.add_argument("--tpm-firmware-version", required=True, help="16 hex")
     parser.add_argument("--device", required=True, help="the node's root volume (regalia.site's device): PCR 12 is computed with it")
     parser.add_argument("--label", help="the measurement set's label (default: the build record's name)")
-    parser.add_argument("--owner-recipient", action="append", default=[], metavar="PRIMARY:SUBKEY",
-                        help="the owner cards' OpenPGP keys (owner-main, then owner-backup); stand-ins without it")
+    parser.add_argument("--owner-recipient", action="append", required=True, metavar="PRIMARY:SUBKEY",
+                        help="both usable TEST OpenPGP pairs (owner-main, then owner-backup)")
     args = parser.parse_args(argv)
     if args.gateway == "none":
         args.gateway = None
     try:
         check_root(args.root_key)
-        record = _load_json(args.build_record, 1024 * 1024, "--build-record")
+        record = read_verified_record(args.build_record, args.verified_record_sha256, args.uki)
         generate(args.root_key, args.root_pk8, args.out, args.node_id, site_document(args), record, read_pcrs(args.pcrs),
-                 args.tpm_firmware_version, args.device, label=args.label, recipients=_recipients(args.owner_recipient))
+                 args.tpm_firmware_version, args.device, recipients=args.owner_recipient, label=args.label)
     except (Refused, OSError) as refusal:
         print("REFUSED: %s" % refusal, file=sys.stderr)
         return 1

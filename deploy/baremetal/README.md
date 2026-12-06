@@ -1387,13 +1387,60 @@ site field `service_mesh.authority` are gone: a site file that still names one i
 
 For a staging box only, never a production genesis. `deploy.baremetal` verifies the genesis records but does not
 write them; regalia-ceremony's `offline-keys.py` writes them with the sealed offline root. A staging box under a TEST
-root gets the same records from one reviewed tool, `deploy/baremetal/testgenesis.py`:
+root gets the same records from `deploy/baremetal/testgenesis.py`.
+
+### Verify the staging UKI before generation
+
+On the build verifier, use the exact signed TEST UKI selected for staging and its build record. Set `UKI` and
+`RECORD` to those files. Supply the trusted TEST PCR public keys and Secure Boot certificate from the staging build
+inputs. Use the same `--initrd-inventory` if the build specified one. From the approved checkout, run in Bash:
+
+```bash
+(
+    set -euo pipefail
+    before=$(sha256sum < "$RECORD")
+    python3 -Es -m deploy.baremetal.uki verify --image "$UKI" --record "$RECORD" \
+        --initrd-pub "$TEST_INITRD_PUB" --system-pub "$TEST_SYSTEM_PUB" --secure-boot-cert "$TEST_SB_CERT"
+    [ "$before" = "$(sha256sum < "$RECORD")" ]
+    printf 'Verified build record SHA-256: %s\n' "${before%% *}"
+)
+```
+
+Stop if verification fails or the record changes. Keep the printed digest with the verification evidence and pass
+it as `--verified-record-sha256`, along with the same UKI and record files. The generator checks both file bindings
+before reading the TEST root key. The digest is evidence from the successful verification step.
+
+### Prepare both TEST owner recipients
+
+Use two TEST OpenPGP keys with usable encryption subkeys. Put both public keys in the dedicated TEST GnuPG home
+used by `owner contribute`. Use `gpg --homedir "$TEST_ENCRYPT_HOME" --with-colons --with-fingerprint
+--with-subkey-fingerprint --list-keys` to confirm that each encryption subkey fingerprint belongs to its supplied
+primary. Use the full uppercase fingerprints. In a private scratch directory `$CHECK`, exercise the exact subkeys
+from the contribution keyring. Independently decrypt the probe with each TEST decryption home, each holding only
+its own decryption key:
+
+```bash
+printf 'TEST recipient probe\n' > "$CHECK/probe.txt"
+gpg --homedir "$TEST_ENCRYPT_HOME" --batch --trust-model always --encrypt \
+    --recipient "${MAIN_SUBKEY}!" --recipient "${BACKUP_SUBKEY}!" \
+    --output "$CHECK/probe.gpg" "$CHECK/probe.txt" &&
+gpg --homedir "$TEST_MAIN_HOME" --decrypt --output "$CHECK/main.txt" "$CHECK/probe.gpg" &&
+cmp "$CHECK/probe.txt" "$CHECK/main.txt" &&
+gpg --homedir "$TEST_BACKUP_HOME" --decrypt --output "$CHECK/backup.txt" "$CHECK/probe.gpg" &&
+cmp "$CHECK/probe.txt" "$CHECK/backup.txt"
+```
+
+Proceed only if the probe and both comparisons succeed. Pass the confirmed pairs in main, then backup order.
+
+### Generate the TEST bundle
 
     python3 -I /abs/path/to/checkout/deploy/baremetal/testgenesis.py --root-key HEX --root-pk8 TEST-root.pk8.pem --out DIR --node-id NODE \
         --site SITE --host-ipv4 ... --prefix N --gateway ... --nic-mac ... --boot-address ... \
         --owner-underlay ... --owner-address ... --client-cidr ... --monitoring-cidr ... --admin-cidr ... \
         --audit CIDR:tcp:PORT --nts NAME=CIDR --nts NAME=CIDR \
-        --build-record SIGNED-RECORD.json --pcrs PCRS.json --tpm-firmware-version HEX16 --device ROOT-VOLUME
+        --uki "$UKI" --build-record "$RECORD" --verified-record-sha256 "$VERIFIED_RECORD_SHA256" \
+        --pcrs PCRS.json --tpm-firmware-version HEX16 --device ROOT-VOLUME \
+        --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
 
 Run it by its absolute path under `python3 -I`: nothing from the working directory, the environment or the user site
 reaches the module path, and the tool adds the checkout it lives in (found from its own file, never the working
@@ -1405,8 +1452,8 @@ document built with `uki.measurement_set` from the signed build record, the oper
 the site credential (TM-9), a lockout value (TM-10), and `TEST-SHA256SUMS`. Before it reports success it reads every
 record back and checks it with the existing verifiers: `manifest.card_record_keys`, `cardrecord.verify`,
 `manifest.offline_keys_record`, `ownerauth.verify`, `sitecfg.load` and `measurements.load`. It makes no SoftHSM, HSM,
-TPM, gpg or network call. `TEST-README.txt` lists the stand-ins (OpenPGP fingerprints and envelope digests, unless
-`--owner-recipient` names real TEST keys) and how to load the owner key files onto a TEST token.
+TPM, gpg or network call. `TEST-README.txt` lists the remaining stand-ins, including the release fingerprint and the
+ownerauth envelope digests.
 
 **What it refuses**, before the private key is read or anything is written:
 - a real or ceremony root (`testgenesis.REAL_ROOTS`: the roots regalia-ceremony's writers made for this
@@ -1424,3 +1471,69 @@ TPM, gpg or network call. `TEST-README.txt` lists the stand-ins (OpenPGP fingerp
 If a run fails once `--out` exists, it removes every file and directory it wrote there, and `--out` too if the run
 created it: a refusal leaves no TEST secret behind. Before reporting success it reads every TEST key file back and
 checks its public key against the signed records.
+
+### Sign genesis at the controlling terminal
+
+Use `$GENESIS/TEST-signing-state` for both `manifest propose --genesis` and `manifest sign --genesis`. When proposing,
+type the single-node acknowledgement and the two TEST card serials from the bundle at the terminal. In interactive
+Bash, set `GENESIS` to the bundle directory and `TEST_ROOT_PK8` to the original TEST root key file. With the proposal
+written at `$PROPOSAL`, use:
+
+```bash
+(
+    set -euo pipefail
+    root=$(jq -er '.root | select(test("^[0-9a-f]{64}$"))' "$GENESIS/TEST-genesis.json")
+    session=$(jq -er '.session | select(test("^[0-9a-f]{32}$"))' "$GENESIS/TEST-genesis.json")
+    python3 -Es -m deploy.baremetal.manifest sign --genesis --root-key "$root" \
+        --proposal "$PROPOSAL" --signer root --offline-session "$session" \
+        --state-dir "$GENESIS/TEST-signing-state" --key-fd 3 \
+        --out "$SIGNED" --chain-out "$CHAIN" 3< <(cat "$TEST_ROOT_PK8")
+)
+```
+
+Descriptor 3 is a pipe carrying the TEST root PEM. The signing prompts read the controlling terminal
+(`/dev/tty`). Type the full `root_fingerprint` from the checked TEST bundle and then the displayed epoch and
+eight-character digest prefix. Verify the signed chain before enrollment.
+
+### Check the PKCS#11 owner signer before enrollment
+
+Import the generated Ed25519 key for the role that will unlock into a dedicated staging TEST token. The generator
+does not verify that SoftHSM can import the PKCS#8 file. After import, use the same module, actual token serial,
+and key ID that `owner unlock` will use. The serial in the generated card record is for the genesis ceremony.
+From the approved checkout on the owner machine, set `ROLE` to `owner-main` or `owner-backup` and run the following
+probe on a controlling terminal. It uses the owner unlock signer's PKCS#11 path and verifies the signature against the
+generated public key:
+
+```bash
+python3 -Es - "$GENESIS/TEST-genesis.json" "$ROLE" "$TEST_PKCS11_MODULE" "$TEST_TOKEN_SERIAL" "$TEST_KEY_ID" <<'PY'
+import json
+import sys
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from deploy.baremetal import keyfd, p11sign
+
+summary, role, module, serial, key_id = sys.argv[1:]
+with open(summary, encoding="utf-8") as source:
+    bundle = json.load(source)
+if bundle.get("TEST") is not True:
+    raise SystemExit("REFUSED: expected a TEST bundle")
+expected = bundle["owner_keys"][role]["key"]
+
+def pin():
+    typed = keyfd.tty_secret("TEST token PIN (not shown): ", "the PIN", limit=64)
+    try:
+        return typed.decode("ascii")
+    finally:
+        keyfd.zero(typed)
+
+signer = p11sign.Pkcs11Signer(module, serial, key_id, None, only_token=True, pin=pin, alg="ed25519")
+if signer.public() != expected:
+    raise SystemExit("REFUSED: token public key differs from the generated TEST owner key")
+message = b"Regalia staging TEST PKCS#11 signing probe"
+Ed25519PublicKey.from_public_bytes(bytes.fromhex(expected)).verify(signer.sign(message), message)
+print("Verified TEST owner signature through PKCS#11")
+PY
+```
+
+Require the successful probe before proceeding. Use the two lines of `TEST-owner-recipients.txt` as the two
+`--recipient` arguments to `owner contribute`, with `GNUPGHOME` set to the checked encryption home.
