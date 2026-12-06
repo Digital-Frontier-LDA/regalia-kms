@@ -674,8 +674,8 @@ class EnrolledMeasurements(Case):
                 data, signature = self.sign_quote(attest.qualifying_data(NODE, epoch, session, key, nonce), values)
                 args = (NODE, epoch, session, key, nonce, data, signature)
                 if epoch == 1:
-                    self.refused("quoted PCR digest is not the expected PCR values.*PCR 12", verifier.verify, *args,
-                                 phase="initrd", pcr_values=values)
+                    with self.assertRaisesRegex(attest.Refused, "quoted PCR digest is not the expected PCR values.*PCR 12"):
+                        verifier.verify(*args, phase="initrd", pcr_values=values)
                 else:
                     verifier.verify(*args, phase="initrd", pcr_values=values)
 
