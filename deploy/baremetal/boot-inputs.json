@@ -1,0 +1,21 @@
+{
+  "linux": {
+    "uname": "6.12.113+deb13-amd64",
+    "version": "6.12.113-1",
+    "url": "https://snapshot.debian.org/archive/debian-security/20261023T210712Z/pool/updates/main/l/linux-signed-amd64/linux-image-6.12.113%2Bdeb13-amd64_6.12.113-1_amd64.deb",
+    "package_sha256": "a4ad0bf9f084b199dd2b12cb8a2ed918abb442da467f40b772166a267c784a5b",
+    "sha256": "4336c75fc1a6a58e7bda66cbe9f4042f88064e7abc93faaea9e2aceb19459561"
+  },
+  "microcode": {
+    "version": "20260925-1",
+    "url": "https://archive.archlinux.org/packages/i/intel-ucode/intel-ucode-20260925-1-any.pkg.tar.zst",
+    "package_sha256": "5323b35170c43a34ddfa9f442dc11a8d4d3b9b69c52be09896b9253c900ad7fc",
+    "sha256": "20ea4ffdb9e42e7db372b0b541302cc6f61da387ae5c93f69e5ba5ff1ddc1978"
+  },
+  "stub": {
+    "version": "257.13-1~deb13u1",
+    "url": "https://snapshot.debian.org/archive/debian/20261023T210712Z/pool/main/s/systemd/systemd-boot-efi_257.13-1~deb13u1_amd64.deb",
+    "package_sha256": "390ecdcef9bbb753f51bb6d8f696bdae2f1dbedde7239c49ccb2512f137a8933",
+    "sha256": "9c623743834bb904a3cb941092cffc958c31230263ce896d332a75e9ec48aa85"
+  }
+}

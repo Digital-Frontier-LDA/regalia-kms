@@ -18,8 +18,7 @@ import (
 // The structures a peer sends (its attestation key's public area, the TPMS_ATTEST it signed) are parsed
 // by go-tpm. What is decided here is only what deploy/baremetal/attest.py decides about them.
 
-// akAttributes: fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | restricted | sign, and
-// nothing else (attest.AK_ATTRIBUTES).
+// akAttributes is the legacy AK template. New enrolments add noDA (attest.AK_NODA_ATTRIBUTES).
 var akAttributes = tpm2.TPMAObject{FixedTPM: true, FixedParent: true, SensitiveDataOrigin: true, UserWithAuth: true,
 	Restricted: true, SignEncrypt: true}
 
@@ -41,7 +40,9 @@ func akIdentity(akPublic []byte) ([]byte, *ecdsa.PublicKey, error) {
 	if !bytes.Equal(tpm2.Marshal(tpm2.New2B(*public)), akPublic) {
 		return nil, nil, errors.New("the AK public area is malformed")
 	}
-	if public.Type != tpm2.TPMAlgECC || public.NameAlg != tpm2.TPMAlgSHA256 || public.ObjectAttributes != akAttributes || len(public.AuthPolicy.Buffer) != 0 {
+	attributes := public.ObjectAttributes
+	attributes.NoDA = false // only noDA may differ between the two templates
+	if public.Type != tpm2.TPMAlgECC || public.NameAlg != tpm2.TPMAlgSHA256 || attributes != akAttributes || len(public.AuthPolicy.Buffer) != 0 {
 		return nil, nil, errNotAnAK
 	}
 	parameters, err := public.Parameters.ECCDetail()

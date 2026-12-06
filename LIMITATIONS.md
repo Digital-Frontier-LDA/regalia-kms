@@ -685,6 +685,23 @@ Each row marked not supported or degraded is an accepted risk of the one-node pr
 - **No release-signing tool for the card-held release key** (planned).
 - **No Kubernetes KMS provider** (planned).
 
+## The PIN import key's certification (#702)
+
+- `seal-hsm-pin.sh --init-import-key` opens the verifier's credential to the
+  EK and AK, makes the import key and has the AK certify it; `deploy/baremetal/importkey.py verify` checks the
+  certification with no TPM. Commissioning verifies the proof in
+  `host.pin_import_key_certification` against the independently kept current challenge and the intake EK Name.
+  `e2e/import-key-certify-swtpm.sh`, `e2e/import-key-certify-mutants.sh`. No physical TPM has run it.
+- Not enforced by the ceremony yet: regalia-ceremony step 0 still checks the hand-copied fingerprint only. Its
+  refusal of a missing or failing certification is regalia-ceremony#182's next round.
+- The EK's manufacturer chain is not checked here: `--ek-name` is the intake record (#65 PoC 5.2), trusted.
+- `--init-import-key` requires the EK, a noDA AK and a credential from the verifier. A legacy AK requires
+  fresh enrolment through the approved replacement process. An existing uncertified import key requires
+  `--init-import-key --replace-import-key` with the verifier's credential.
+- Commissioning requires evidence v2 with the certification and challenge. Staging must rerun commissioning
+  and capture and sign fresh v2 evidence. The software TPM lockout test requires zero dictionary-attack
+  increments through commissioning, power cuts and later imports.
+
 ## Tests
 
 - `moved_by_sync` (the sync round that moved a node to an epoch) cannot see how many envelopes a round received:
