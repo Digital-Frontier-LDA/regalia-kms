@@ -70,5 +70,69 @@ class Action(unittest.TestCase):
         self.assertTrue(all(hit.endswith("/tpm.log") for hit in hits))
 
 
+ROOT_PATH = os.path.abspath(ROOT)
+DEATH_STEP_IF = "failure() || steps.abrmd-deaths.outputs.recorded == 'true'"
+
+
+def fixture_jobs(path):
+    """{job: its steps} for each job of a workflow whose scripts run an e2e scenario that imports the three-node fixture."""
+    import yaml
+    doc = yaml.safe_load(open(path))
+    out = {}
+    for name, job in doc["jobs"].items():
+        scripts = "\n".join(step.get("run", "") for step in job.get("steps", []))
+        ran = re.findall(r"python3 -Es (e2e/[\w-]+\.py)", scripts)
+        if any("import threenode" in open(os.path.join(ROOT_PATH, script)).read() for script in ran):
+            out[name] = job["steps"]
+    return out
+
+
+class RecordedDeath(unittest.TestCase):
+    """regalia-q84 (review F2 on #800): a fixture tpm2-abrmd death that recovered leaves a green run, and the scripts then
+    remove their work directory. close() has already kept the logs under KEEP_DIR (keep); keep_deaths adds DEATHS beside
+    them, and each fixture job's step before the diagnostics finds it, so the diagnostics run on that green run too."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(subprocess.run, ["rm", "-rf", self.root])
+
+    def test_a_recorded_death_is_written_where_the_step_finds_it_in_ci_only(self):
+        evidence = [{"node": "c", "death": "c's tpm2-abrmd died while its TPM ran (killed by SIGABRT)", "tpm_log_bytes": 1234}]
+        self.assertIsNone(tpmdiag.keep_deaths(evidence, "three-node-x", root=self.root, environ={}))
+        self.assertIsNone(tpmdiag.keep_deaths([], "three-node-x", root=self.root, environ={"RUNNER_ENVIRONMENT": "github-hosted"}))
+        path = tpmdiag.keep_deaths(evidence, "three-node-x", root=self.root, environ={"RUNNER_ENVIRONMENT": "github-hosted"})
+        self.assertEqual(path, os.path.join(self.root, "three-node-x", tpmdiag.DEATHS))
+        import json
+        self.assertEqual(json.load(open(path)), evidence)
+        done = subprocess.run(["find", self.root, "-maxdepth", "2", "-name", tpmdiag.DEATHS, "-print"], capture_output=True, text=True, check=True)
+        self.assertEqual(done.stdout.split(), [path])
+
+    def test_every_fixture_job_runs_its_diagnostics_on_a_recorded_death(self):
+        workflows = [os.path.join(ROOT_PATH, ".github", "workflows", w) for w in ("node-units.yml", "e2e-repro.yml")]
+        seen = []
+        for workflow in workflows:
+            for job, steps in fixture_jobs(workflow).items():
+                with self.subTest(workflow=os.path.basename(workflow), job=job):
+                    seen.append(job)
+                    detect, diag = steps[-2], steps[-1]
+                    self.assertIn("tpm-diagnostics", diag["uses"])
+                    self.assertEqual(diag["if"], DEATH_STEP_IF)
+                    self.assertEqual((detect["id"], detect["if"]), ("abrmd-deaths", "always()"))
+                    for words in ("sudo find %s -maxdepth 2 -name %s" % (tpmdiag.KEEP_DIR, tpmdiag.DEATHS), 'echo "recorded=true" >> "$GITHUB_OUTPUT"'):
+                        self.assertIn(words, detect["run"])
+        self.assertGreaterEqual(len(seen), 11 + 2, seen)              # node-units' 11 fixture jobs and e2e-repro's two
+
+    def test_jobs_without_the_fixture_keep_their_diagnostics_on_failure_only(self):
+        import yaml
+        doc = yaml.safe_load(open(os.path.join(ROOT_PATH, ".github", "workflows", "node-units.yml")))
+        fixture = fixture_jobs(os.path.join(ROOT_PATH, ".github", "workflows", "node-units.yml"))
+        others = [name for name in doc["jobs"] if name not in fixture]
+        self.assertTrue(others)
+        for name in others:
+            for step in doc["jobs"][name]["steps"]:
+                if "tpm-diagnostics" in step.get("uses", ""):
+                    self.assertEqual(step["if"], "failure()", name)
+
+
 if __name__ == "__main__":
     unittest.main()
