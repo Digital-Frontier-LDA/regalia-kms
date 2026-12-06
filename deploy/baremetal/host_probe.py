@@ -11,7 +11,8 @@ re-seals the PINs and so needs opensc-tool and pkcs11-tool.
 
     sudo python3 -Es deploy/baremetal/host_probe.py --import-key-sha256 HEX     # exit 1 unless every control is true
     sudo python3 -Es deploy/baremetal/host_probe.py --evidence E.json --signature E.json.sig \
-        --evidence-key commissioning-p256.pem --evidence-key-sha256 HEX      # the commissioning pass criterion
+        --evidence-key commissioning-p256.pem --evidence-key-sha256 HEX \
+        --import-key-challenge KEEP.json --intake-ek-name HEX                 # the commissioning pass criterion
 
 PLATFORM AND TPM, measured:
   uefi_boot                 booted through UEFI (/sys/firmware/efi): TPM 2.0 measured boot needs it
@@ -154,7 +155,8 @@ evidence must carry each one (evidence.validate holds its host section to MEASUR
 NOT MEASURED YET: a signed PCR 11 policy on the ROOT DISK. root_disk_tpm_unlocked still requires a
 LUKS2 token bound to PCR 7 exactly; the signed policy covers the PIN credentials only.
 
-Standard library only, plus the tpm2-tools and openssl binaries the host already needs.
+The host probes use the standard library, tpm2-tools and openssl. Evidence verification also needs
+python3-cryptography.
 """
 import argparse
 import base64
@@ -167,9 +169,10 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 import os_probe  # noqa: E402  (the Host and the OS-hardening probes)
-import evidence as evidence_mod  # noqa: E402
+from deploy.baremetal import evidence as evidence_mod  # noqa: E402
 
 SECURE_BOOT_VAR = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 DB_VAR = "/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
@@ -573,9 +576,6 @@ def next_boot(host, esp):
     first, read by deploy/baremetal/bootnext.py as a rollout reads it (the entry must be on the partition BootCurrent's
     is on, `esp` must be that partition's vfat mount, the one systemd-stub was loaded from, and no component of the
     path is followed through a link). Anything it cannot establish raises ValueError."""
-    root = os.path.dirname(os.path.dirname(HERE))
-    if root not in sys.path:
-        sys.path.insert(0, root)
     try:
         from deploy.baremetal import bootnext
     except Exception as error:      # noqa: BLE001  without bootnext nothing names the image the firmware boots next
@@ -705,8 +705,6 @@ def peer_paths(meta, where, unlock_record, binding=None):
             "--unlock-peer per peer (the tokens are judged against that record)" % (where, PEER_TOKEN)
     node, peers = unlock_record
     try:
-        if os.path.dirname(os.path.dirname(HERE)) not in sys.path:
-            sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
         from deploy.baremetal import unlock
     except Exception as error:      # noqa: BLE001  without the judge the shape cannot be accepted
         return False, "%s carries %s tokens, but deploy/baremetal/unlock.py cannot be loaded (%s: %s)" % (
@@ -1482,6 +1480,8 @@ def main(argv=None, host=None, run=None):
     ap.add_argument("--signature", help="its detached signature (openssl dgst -sha256 -sign)")
     ap.add_argument("--evidence-key", help="the commissioning evidence public key (P-256 PEM)")
     ap.add_argument("--evidence-key-sha256", help="that key's recorded SHA-256 (DER), from the commissioning record")
+    ap.add_argument("--import-key-challenge", help="the verifier's independently kept KEEP.json for this commissioning attempt")
+    ap.add_argument("--intake-ek-name", help="the EK Name from the independent hardware intake record (68 lowercase hex)")
     ap.add_argument("--import-key-sha256", help="the import key fingerprint written down at --init-import-key (at "
                     "least 16 hex); with evidence it comes from host.pin_import_key_sha256, and an argument must agree with it")
     ap.add_argument("--secure-boot-cert-sha256", help="the signed image record's secure_boot_cert_sha256 (uki.py sign), "
@@ -1509,6 +1509,8 @@ def main(argv=None, host=None, run=None):
     args = ap.parse_args(argv)
     host = host or Host()
     if args.tpm_algorithms:
+        if args.evidence:
+            ap.error("--tpm-algorithms cannot be combined with --evidence")
         algorithms = tpm_algorithms(host)
         print(json.dumps({"tpm_algorithms": algorithms, "import_key_algorithm": IMPORT_KEY_ALGORITHM}, indent=2))
         return 0 if algorithms[IMPORT_KEY_ALGORITHM] is True else 1
@@ -1531,12 +1533,18 @@ def main(argv=None, host=None, run=None):
     if args.evidence:
         if not (args.signature and args.evidence_key and args.evidence_key_sha256):
             ap.error("--evidence needs --signature, --evidence-key and --evidence-key-sha256")
+        if not (args.import_key_challenge and args.intake_ek_name):
+            ap.error("--evidence needs --import-key-challenge and --intake-ek-name from the verifier and intake records")
+        report["import_key_certification_verified"] = False
         try:
             # One snapshot of all three inputs: the bytes validated are the bytes verified.
             with evidence_mod.Snapshot(evidence=args.evidence, signature=args.signature, key=args.evidence_key) as snap:
                 ev_host = evidence_mod.validate(evidence_mod.load(snap.data["evidence"]), MEASURED)
                 evidence_mod.verify_signature(snap.paths["evidence"], snap.paths["signature"], snap.paths["key"],
                                               args.evidence_key_sha256, **({"run": run} if run else {}))
+                evidence_mod.verify_import_key(ev_host, args.import_key_challenge, args.intake_ek_name,
+                                               **({"run": run} if run else {}))
+            report["import_key_certification_verified"] = True
             want, sb_cert = ev_host["pin_import_key_sha256"], ev_host["secure_boot_cert_sha256"]
             # Arguments may repeat the record; one that disagrees is an operator holding the wrong record, refused
             # rather than silently outvoted (kms#639, regalia-t2h). The host is still measured against the evidence.

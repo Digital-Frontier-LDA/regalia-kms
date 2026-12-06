@@ -446,9 +446,9 @@ class InitOnSwtpm(unittest.TestCase):
                     raise Crash()
                 return subprocess.run(argv, *a, **kw)
             return run
-        # (A) killed at tpm2_createak, then a foreign AK at 0x81010002
+        # (A) killed while creating the AK, then a foreign AK at 0x81010002
         with self.assertRaises(Crash):
-            self.init(run=crash_at("tpm2_createak"))
+            self.init(run=crash_at("tpm2_create"))
         subprocess.run(["tpm2_flushcontext", "-t"], capture_output=True)
         os.mkdir(self.d + "/foreign")
         subprocess.run(["tpm2_createak", "-C", attest.EK_HANDLE, "-c", self.d + "/foreign/ak.ctx", "-G", "ecc", "-g", "sha256",
