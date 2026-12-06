@@ -290,7 +290,7 @@ func TestDepositAuthorizationSpendLimits(t *testing.T) {
 }
 
 // AN EMPTY spend_limit IS AN UNLIMITED FEE ALLOWANCE. It parses with no amounts; policy refuses it
-// (TestAnUnlimitedFeeAllowanceIsRefused).
+// (the "an unlimited fee allowance" row of TestEachConsoleDimensionIsRefusedUnderItsRule).
 func TestAnUnlimitedBasicAllowanceParsesWithNoAmounts(t *testing.T) {
 	allowance := append(append(encodeString(1, fixtureFunding), encodeString(2, fixtureUser)...),
 		encodeLengthDelimited(3, append(encodeString(1, typeBasicAllowance), encodeLengthDelimited(2, encodeLengthDelimited(2, encodeTopVarint(1, 1)))...))...)
