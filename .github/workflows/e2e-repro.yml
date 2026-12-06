@@ -141,11 +141,19 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-leases: 20 passed, 0 failed$' "$RUNNER_TEMP/leases.log" || {
             echo "::error::the three-node lease test did not pass all 20 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       # The diagnostics action is MAIN's, fetched by the runner from GitHub at a pinned commit (PIN, checked on main and
       # current by the plan job), never from the workspace the dispatched commit's root code could rewrite (CodeQL
       # actions/cache-poisoning/poisonable-step, #788).
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: Digital-Frontier-LDA/regalia-kms/.github/actions/tpm-diagnostics@2833e65fe39a0c238fb0458ab9dcd82d47910c86 # main, 2026-11-25
         with:
           name: three-node-leases-run-${{ matrix.run }}
@@ -191,8 +199,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-outage: 39 passed, 0 failed$' "$RUNNER_TEMP/outage.log" || {
             echo "::error::the three-node outage test did not pass all 39 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: Digital-Frontier-LDA/regalia-kms/.github/actions/tpm-diagnostics@2833e65fe39a0c238fb0458ab9dcd82d47910c86 # main, 2026-11-25
         with:
           name: three-node-outage-run-${{ matrix.run }}

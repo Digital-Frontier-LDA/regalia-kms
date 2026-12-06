@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import unittest.mock
@@ -588,10 +589,12 @@ class AbrmdSupervision(unittest.TestCase):
         self.said(self.c.supervise_abrmd, "b")
         since = self.c._abrmd_pending["b"]
         self.admission(since - 60)                                                     # the lease it held before the death
-        self.assertIsNone(self.said(self.c.lease, "b"))
+        with self.assertRaises(threenode.RecoveryPending):
+            self.said(self.c.lease, "b")
         self.assertTrue(self.said(self.c.recovery_pending, "b"))
         self.admission(since + 5, serve_until=0)                                       # written after, but not serving
-        self.assertIsNone(self.said(self.c.lease, "b"))
+        with self.assertRaises(threenode.RecoveryPending):
+            self.said(self.c.lease, "b")
         document = self.admission(since + 5)
         self.assertEqual(self.said(self.c.lease, "b"), document)
         self.assertFalse(self.said(self.c.recovery_pending, "b"))
@@ -605,14 +608,85 @@ class AbrmdSupervision(unittest.TestCase):
             self.said(self.c.abrmd_report)
         self.assertIn("e2e3: FAIL b's recovery from its tpm2-abrmd restart was never counted", self.out.getvalue())
 
-    def test_fresh_says_no_heartbeat_while_the_recovery_is_pending(self):
-        self.c.services["b"] = ("admission",)
+    def pending(self):
+        self.c.services["b"] = ("sync", "wg-apply", "admission")
         self.said(self.c.supervise_abrmd, "b")
+        self.assertIn("b", self.c._abrmd_pending)
+
+    def test_a_negative_check_on_a_pending_node_never_ends_green(self):
+        """Review F1 on #800: lease() said None while the recovery was pending, which is what "holds no lease" waits for
+        (three-node-wan's until(lambda: not cluster.lease(issuer)), leases, recovery, replace). Every form now fails."""
+        self.pending()
+        with self.assertRaises(threenode.RecoveryPending):                        # a direct read: not cluster.lease("c")
+            not self.said(self.c.lease, "b")
+        with contextlib.redirect_stdout(self.out):
+            stopped = threenode.until(lambda: not self.c.lease("b"), 0.3, 0.1)    # three-node-wan's form
+            served = threenode.until(lambda: self.c.lease("b"), 0.3, 0.1)         # the positive form, at its deadline
+        self.assertIsInstance(stopped, threenode.RecoveryPending)
+        self.assertIsNot(stopped, True)                                           # wan's `stopped is True`: a failed check
+        for got in (stopped, served):
+            with self.assertRaisesRegex(RuntimeError, "gated by a pending tpm2-abrmd recovery"):
+                bool(got)                                                         # ok(bool(until(...))), `not until(...)`
+            with self.assertRaisesRegex(RuntimeError, "gated by a pending tpm2-abrmd recovery"):
+                not got
+        self.assertGreater(self.c.abrmd_gated_reads["b"], 0)
+
+    def test_a_scenario_that_reads_a_pending_node_does_not_end_green(self):
+        """As a scenario's own ok() and main() would see it: the negative check raises (the scenario fails), and even when
+        the recovery counts later, an answer fresh() gave on the gate fails the run at close."""
+        self.pending()
+        results = []
+
+        def scenario():
+            results.append(not self.c.lease("b"))                                 # "b holds no lease"
+        with self.assertRaises(threenode.RecoveryPending):
+            self.said(scenario)
+        self.assertEqual(results, [], "the negative check got an answer from the gate")
         self.c.manifest = {"epoch": 1, "schema": threenode.membership.QUORUM_SCHEMAS[0]}
-        self.c.running = lambda name: True
-        with unittest.mock.patch.object(self.c, "node", side_effect=AssertionError("read the TPM of a node not yet recovered")), \
-                unittest.mock.patch.object(threenode, "until", side_effect=lambda what, seconds, interval=1.0: what()):
-            self.assertEqual(self.said(self.c.fresh, ["b"]), {"b": False})
+        with unittest.mock.patch.object(self.c, "node", side_effect=AssertionError("read the TPM of a node not yet recovered")):
+            self.assertEqual(self.said(self.c.fresh, ["b"], 1, 0.1), {"b": False})
+        self.assertIn("e2e3: FAIL fresh() answered for b while its recovery from a tpm2-abrmd restart was pending", self.out.getvalue())
+        self.admission(time.time() + 5)                                           # the recovery counts afterwards...
+        self.assertFalse(self.said(self.c.recovery_pending, "b"))
+        with self.assertRaisesRegex(RuntimeError, r"supervision failed .*b: fresh\(\) answered while its recovery was pending"):
+            self.said(self.c.abrmd_report)                                        # ...and the run still fails
+
+    def test_a_power_cycle_ends_a_pending_recovery_after_its_daemon_is_down(self):
+        """Review F3 on #800: the pending entry is dropped under the guard, AFTER the stop, so a restart that completes
+        while the stop waits for the guard cannot leave it behind (a false "recovery never counted")."""
+        real_down = self.c._abrmd_down
+
+        def down(n, bus=False):
+            self.c.__dict__.setdefault("_abrmd_pending", {})["b"] = time.time()  # a restart that finished just before
+            real_down(n, bus)
+        self.c._abrmd_down = down
+        self.said(self.c._abrmd_power_off, self.b)
+        self.assertEqual(self.c._abrmd_pending, {})
+        self.assertIn("e2e3: b powered off before a fresh admission counted its recovery", self.out.getvalue())
+        self.said(self.c.abrmd_report)                                            # one death, no pending: no failure
+
+    def close_cluster(self):
+        c = self.c
+        c.members, c.audit, c.single, c.loops, c.work, c.stop_threads = (lambda: []), False, False, {}, self.work, False
+        return c
+
+    def test_close_fails_the_run_when_a_daemon_was_given_up(self):
+        """Review F4 on #800: close() itself reports, last, and raises: the logs are kept first."""
+        c = self.close_cluster()
+        c.abrmd_given_up = [("b", None, "death 3 is past the bound of 2 restarts per node per scenario: not restarted")]
+        with unittest.mock.patch.object(threenode, "sh"), unittest.mock.patch.object(threenode.tpmdiag, "keep") as keep:
+            with self.assertRaisesRegex(RuntimeError, "fixture tpm2-abrmd supervision failed .*b: death 3 is past the bound"):
+                self.said(c.close)
+        keep.assert_called_once()
+
+    def test_close_keeps_a_recorded_death_and_passes_within_the_bound(self):
+        self.said(self.c.supervise_abrmd, "b")                                    # b runs no admission: reported only
+        c = self.close_cluster()
+        with unittest.mock.patch.object(threenode, "sh"), unittest.mock.patch.object(threenode.tpmdiag, "keep"), \
+                unittest.mock.patch.object(threenode.tpmdiag, "keep_deaths") as deaths:
+            self.said(c.close)
+        deaths.assert_called_once_with(c.abrmd_evidence, self.work.name)
+        self.assertIn("e2e3: fixture tpm2-abrmd deaths in this scenario", self.out.getvalue())
 
     def test_a_node_running_no_admission_is_not_gated_and_its_restart_is_said(self):
         self.c.services["b"] = ("sync", "wg-apply")

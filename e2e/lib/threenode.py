@@ -106,6 +106,17 @@ ABRMD_WATCH_S = 0.5                               # how often the supervisor loo
 ABRMD_AWAIT_S = ABRMD_READY_S + 10                # how long a call (tpm_of) waits for the supervisor's replacement
 
 
+class RecoveryPending(RuntimeError):
+    """regalia-q84 (review F1 on #800): what lease() raises, and fresh() ends on, for a node whose recovery from a tpm2-abrmd
+    restart waits for a fresh admission. Never None or False: those would satisfy a NEGATIVE check ("holds no lease")
+    without testing anything. A direct read raises it. An until() that ends on it returns it, and it has no truth value:
+    `bool()`, `not`, `if` on it raise, so neither `ok(bool(until(...)))` nor `not until(...)` can pass on it, and
+    `until(...) is True` is False. fresh() records each answer it gave on one, and close() fails the run for it."""
+
+    def __bool__(self):
+        raise RuntimeError("regalia-q84: an answer gated by a pending tpm2-abrmd recovery was read as true or false: %s" % self)
+
+
 def abrmd_name(node_id):
     """Node `node_id`'s tpm2-abrmd's name on its bus: the default name, then the node. Its tcti names it, so every object
     made from the node's configuration carries its node: under ANOTHER node's bus the name has no owner and a call fails
@@ -1067,7 +1078,8 @@ class Cluster:
         nor a power cycle: lease() and fresh() said None for it meanwhile, which no check may take for the real answer)."""
         evidence = self.__dict__.get("abrmd_evidence", [])
         given_up = self.__dict__.get("abrmd_given_up", [])
-        if not evidence and not given_up:
+        gated = self.__dict__.get("abrmd_gated_answers", [])
+        if not evidence and not given_up and not gated:
             say("e2e3: no fixture tpm2-abrmd died in this scenario")
             return
         per_node = {name: self._abrmd_deaths_of(name) for name in self.nodes}
@@ -1075,12 +1087,24 @@ class Cluster:
             % (ABRMD_RESTARTS, ", ".join("%s %d" % kv for kv in per_node.items())))
         for e in evidence:
             say("e2e3:   %s" % json.dumps({k: v for k, v in e.items() if k != "death"}, sort_keys=True))
+        if self.__dict__.get("abrmd_gated_reads"):
+            say("e2e3: reads refused while a recovery was pending (RecoveryPending): %s" % json.dumps(self.abrmd_gated_reads, sort_keys=True))
         never = sorted(self.__dict__.get("_abrmd_pending", {}))
         for name in never:                            # it ran admission, and none came after the restart: a check that read
             say("e2e3: FAIL %s's recovery from its tpm2-abrmd restart was never counted: no fresh admission since" % name)
-        failures = ["%s: %s" % (name, why) for name, _, why in given_up] + ["%s: recovery never counted (no fresh admission)" % name for name in never]
+        failures = ["%s: %s" % (name, why) for name, _, why in given_up] + ["%s: recovery never counted (no fresh admission)" % name for name in never] \
+            + ["%s: %s answered while its recovery was pending (gated)" % (name, what) for name, what in gated]
         if failures:
             raise RuntimeError("fixture tpm2-abrmd supervision failed (regalia-q84): %s" % " || ".join(failures))
+
+    def _abrmd_power_off(self, n):
+        """power_cycle's stop of the node's daemon, and the end of any recovery it had pending (a new boot, a new daemon),
+        both under the guard (review F3 on #800): a supervisor restart in flight finishes before, never between them, so
+        its pending entry cannot outlive the power cycle and fail the run as a recovery never counted."""
+        with self._abrmd_guard():
+            self._abrmd_down(n)
+            if self.__dict__.get("_abrmd_pending", {}).pop(n.name, None) is not None:
+                print("e2e3: %s powered off before a fresh admission counted its recovery from a tpm2-abrmd restart" % n.name, flush=True)
 
     def _abrmd_down(self, n, bus=False):
         """The node's tpm2-abrmd stopped (before its TPM is), and with `bus` its dbus-daemon too (close). A daemon that had
@@ -1296,9 +1320,7 @@ class Cluster:
         their reset values, every transient object and session gone, as on a host. Without `orderly`, a cut: no
         Shutdown, which a TPM counts against its dictionary-attack limit (#57)."""
         n = self.member(name)
-        if self.__dict__.get("_abrmd_pending", {}).pop(name, None) is not None:     # regalia-q84: a new boot, a new daemon
-            print("e2e3: %s powered off before a fresh admission counted its recovery from a tpm2-abrmd restart" % name, flush=True)
-        self._abrmd_down(n)                           # before its TPM: the Shutdown below is then the last command it sees
+        self._abrmd_power_off(n)                      # before its TPM: the Shutdown below is then the last command it sees
         with self.tpm_of(name):
             shutdown = sh("tpm2_shutdown", "-c", "-T", n.tcti, check=False) if orderly else None
         pid = int((n.dir / "tpm.pid").read_text())
@@ -2367,11 +2389,18 @@ class Cluster:
         return result
 
     def lease(self, name):
-        """The node's admission file, if it holds a lease that has not run out: {epoch, ...}; else None. regalia-q84: None
-        too while its recovery from a tpm2-abrmd restart waits for a fresh admission (recovery_pending)."""
+        """The node's admission file, if it holds a lease that has not run out: {epoch, ...}; else None. regalia-q84: while
+        its recovery from a tpm2-abrmd restart waits for a fresh admission (recovery_pending), neither: RecoveryPending is
+        raised, so no check, positive or negative, takes the gate for the node's real answer."""
         if self.recovery_pending(name):
-            return None
+            raise self._abrmd_gated(name, "lease()")
         return self._lease_document(name)
+
+    def _abrmd_gated(self, name, what):
+        """A read of node `name` refused by the recovery gate: counted (for the report) and returned as RecoveryPending."""
+        self.__dict__.setdefault("abrmd_gated_reads", {}).setdefault(name, 0)
+        self.abrmd_gated_reads[name] += 1
+        return RecoveryPending("%s for %s: its recovery from a tpm2-abrmd restart waits for a fresh admission" % (what, name))
 
     def _lease_document(self, name):
         from deploy.baremetal import admission
@@ -2475,7 +2504,7 @@ class Cluster:
             if manifest is None or manifest["schema"] not in membership.QUORUM_SCHEMAS:
                 return False
             if self.recovery_pending(name):           # regalia-q84: not after a tpm2-abrmd restart, before a fresh admission
-                return False
+                raise self._abrmd_gated(name, "fresh()")
             with self.tpm_of(name):
                 held = self.node(name).freshness().held()
             if held is None:
@@ -2484,7 +2513,14 @@ class Cluster:
             # verify checked every signature and the manifest's threshold on this same envelope.
             return all(sig["party"] != membership.OWNER for sig in held["signatures"])
 
-        return {name: until(lambda name=name: verified(name), timeout, 2) is True for name in names}
+        out = {}
+        for name in names:
+            got = until(lambda name=name: verified(name), timeout, 2)
+            if isinstance(got, RecoveryPending):      # regalia-q84 (F1): False here is the gate's, not the node's: it fails the run
+                self.__dict__.setdefault("abrmd_gated_answers", []).append((name, "fresh()"))
+                print("e2e3: FAIL fresh() answered for %s while its recovery from a tpm2-abrmd restart was pending: %s" % (name, got), flush=True)
+            out[name] = got is True
+        return out
 
     def beat_events(self, names, last=4):
         """{node: its last `last` heartbeat-signing events (beat-propose, the beat-sign answers it gave), from its sync trail}:
@@ -2980,6 +3016,8 @@ class Cluster:
         # regalia-zga: the scripts remove the work directory after this; in CI each node's swtpm log is kept first
         tpmdiag.keep({"%s/%s" % (n.name, log): str(n.dir / log) for n in self.members() for log in KEPT_LOGS},
                      self.work.name)
+        if self.__dict__.get("abrmd_evidence"):       # regalia-q84 (F2): a recorded death keeps those logs on a green run too
+            tpmdiag.keep_deaths(self.abrmd_evidence, self.work.name)
         if self.single:
             self.owner.in_ns("ip", "link", "del", "wg-boot", check=False)
             sh("ip", "netns", "del", self.owner.ns, check=False)

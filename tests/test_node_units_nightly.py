@@ -40,7 +40,10 @@ def job_conditions(text):
 
 # What a step's `if:` may test: its job's outcome so far. Anything else (an event, a ref, an input) could keep the
 # step off the nightly, and is refused until it is reviewed here (#696 review, B1).
-STEP_CONDITIONS = {"failure()", "always()", "cancelled()", "success()"}
+STEP_CONDITIONS = {"failure()", "always()", "cancelled()", "success()",
+                   # regalia-q84 (review F2 on #800): the diagnostics step also runs when the job's own earlier step (always())
+                   # found a recorded tpm2-abrmd death; it tests nothing outside the job, so the nightly runs it as it is
+                   "failure() || steps.abrmd-deaths.outputs.recorded == 'true'"}
 # Each scheduled run must be a group of its own: a push to main must not replace a pending nightly (#696 review, B2).
 GROUP = "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
 

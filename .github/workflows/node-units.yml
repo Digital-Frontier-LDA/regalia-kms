@@ -193,8 +193,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-netns: 44 passed, 0 failed$' "$RUNNER_TEMP/three.log" || {
             echo "::error::the three-node test did not pass all 44 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-netns
@@ -245,8 +253,16 @@ jobs:
           prefix="$(printf '  \033[33mTODO\033[0m ')"
           [ "$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {count++} END {print count+0}' "$RUNNER_TEMP/one.log")" = 0 ] || {
             echo "::error::a one-node step was said as TODO instead of run" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: one-node
@@ -283,8 +299,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-recovery: 69 passed, 0 failed$' "$RUNNER_TEMP/recovery.log" || {
             echo "::error::the three-node recovery test did not pass all 69 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-recovery
@@ -322,8 +346,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^rolling-threenode: 50 passed, 0 failed$' "$RUNNER_TEMP/rolling.log" || {
             echo "::error::the rolling-update test did not pass all 50 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: rolling-threenode
@@ -361,8 +393,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-site-advance: 40 passed, 0 failed$' "$RUNNER_TEMP/site-advance.log" || {
             echo "::error::the site-advance test did not pass all 40 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-site-advance
@@ -399,8 +439,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-outage: 39 passed, 0 failed$' "$RUNNER_TEMP/outage.log" || {
             echo "::error::the three-node outage test did not pass all 39 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-outage
@@ -437,8 +485,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-reanchor: 29 passed, 0 failed$' "$RUNNER_TEMP/reanchor.log" || {
             echo "::error::the three-node re-anchor test did not pass all 29 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-reanchor
@@ -475,8 +531,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-replace: 23 passed, 0 failed$' "$RUNNER_TEMP/replace.log" || {
             echo "::error::the three-node replacement test did not pass all 23 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-replace
@@ -513,8 +577,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-theft: 24 passed, 0 failed$' "$RUNNER_TEMP/theft.log" || {
             echo "::error::the three-node theft test did not pass all 24 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-theft
@@ -554,8 +626,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-leases: 20 passed, 0 failed$' "$RUNNER_TEMP/leases.log" || {
             echo "::error::the three-node lease test did not pass all 20 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-leases
@@ -593,8 +673,16 @@ jobs:
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-wan: 33 passed, 0 failed$' "$RUNNER_TEMP/wan.log" || {
             echo "::error::the three-node WAN test did not pass all 33 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: three-node-wan
