@@ -2004,7 +2004,7 @@ def main(argv=None):
     c.add_argument("--secure-boot-cert", required=True, help="the Secure Boot certificate the record names: it is what covers the stub")
     c.add_argument("--initrd-inventory", default=None, help="the reviewed inventory the initrd must match (#198)")
     c.add_argument("--print-record-sha256", action="store_true",
-                   help="print the verified record's SHA-256 for enrolment (uses enrolment's build-record size limit)")
+                   help="print the verified record's SHA-256 for enrolment (default inventory and enrolment's build-record size limit)")
     c = sub.add_parser("set", help="print the measurement set of this image for one host")
     c.add_argument("--record", required=True)
     c.add_argument("--label", required=True)
@@ -2068,6 +2068,8 @@ def main(argv=None):
                 record = sign(_inputs(args), unsigned, keys, args.key_source, args.out, second_record=second, inventory=args.initrd_inventory)
             print("signed %s: image %s" % (record["name"], record["signed"]["image_sha256"]))
         elif args.command == "verify":
+            require(not (args.print_record_sha256 and args.initrd_inventory is not None),
+                    "--print-record-sha256 requires the default initrd inventory used by enrol commit")
             raw_record = read(args.record, membership.MAX_BYTES if args.print_record_sha256 else 1024 * 1024)
             record = load_record(raw_record, signed=True)
             verify(args.image, record, {"initrd": read(args.initrd_pub, 65536), "system": read(args.system_pub, 65536)}, args.secure_boot_cert,

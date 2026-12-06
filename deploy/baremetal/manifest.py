@@ -531,6 +531,24 @@ def _write_all(fd, data):
         view = view[os.write(fd, view):]
 
 
+@contextlib.contextmanager
+def _new_output_parent(path):
+    """Hold the operator-selected output directory through the no-clobber write."""
+    parent, name = os.path.split(path)
+    require(name, "%s does not name a new output file" % path)
+    directory = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise Refused("%s exists: nothing is overwritten" % path)
+        yield directory, name
+    finally:
+        os.close(directory)
+
+
 def _write_new(path, data, mode=0o644, *, dir_fd=None):
     """Write and flush a new file without replacing an existing one. On failure, remove the partial file
     or report that cleanup failed (regalia-kms-48)."""
@@ -699,14 +717,21 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
         membership.transition(current, candidate, signer_role)
         require(candidate["epoch"] == current["epoch"] + 1, "the proposal is epoch %d, already in the chain" % candidate["epoch"])
         judged = measurement_step(current, candidate, step)                                     # 2a
-    for path in (out,) + ((chain_out,) if chain_out else ()):
-        require(not os.path.lexists(path), "%s exists: nothing is overwritten" % path)
     require(not offline or signer_role == "root", "--key-fd is the offline root's: a revocation key signs on its token")
-    with _open_record(state) as record:
-        envelope = _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis)
-        _write_new(out, membership.canonical(envelope) + b"\n")
+    with contextlib.ExitStack() as opened:
+        out_dir, out_name = opened.enter_context(_new_output_parent(out))
         if chain_out:
-            _write_new(chain_out, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n")
+            chain_dir, chain_name = opened.enter_context(_new_output_parent(chain_out))
+        record = opened.enter_context(_open_record(state))
+        envelope = _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis)
+        _write_new(out_name, membership.canonical(envelope) + b"\n", dir_fd=out_dir)
+        if chain_out:
+            try:
+                _write_new(chain_name, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n", dir_fd=chain_dir)
+            except (OSError, Refused, KeyboardInterrupt) as error:
+                raise Refused("the signed envelope %s was written and its signature recorded. --chain-out %s could not be "
+                              "written (%s). To recover, append the envelope to the verified input chain by hand and do not sign this "
+                              "epoch again" % (out, chain_out, str(error) or type(error).__name__)) from None
     say("signed epoch %d: %s" % (candidate["epoch"], out))
     return envelope
 
