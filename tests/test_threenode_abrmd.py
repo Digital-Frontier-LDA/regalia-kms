@@ -483,10 +483,10 @@ class AbrmdSupervision(unittest.TestCase):
         self.assertIn("Bail out!", log, "the daemon's own lines were not kept")
         self.assertIs(self.b.abrmd, self.spawned[0][2])
         self.assertEqual(evidence["restart"], 1)
-        said = self.out.getvalue().splitlines()
-        self.assertEqual(said[0], "e2e3: " + kept[0]["death"])
+        said = self.out.getvalue()                                                   # the death's log tail has lines of its own
+        self.assertTrue(said.startswith("e2e3: " + kept[0]["death"] + "\n"), said[:300])
         self.assertIn("e2e3: b's tpm2-abrmd restarted (restart 1 of at most 2, --flush-all) and answers; its recovery counts only "
-                      "after a fresh admission", said)
+                      "after a fresh admission", said.splitlines())
         self.assertEqual(self.c.abrmd_deaths, [kept[0]["death"]])
         self.assertIn("b", self.c._abrmd_pending)
 
