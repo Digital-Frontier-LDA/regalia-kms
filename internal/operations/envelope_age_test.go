@@ -11,7 +11,7 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/secrets"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/sealing"
 )
 
 // An envelope's created_at was authenticated and compared to nothing, so one sealed years ago
