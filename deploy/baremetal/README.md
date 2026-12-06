@@ -1500,19 +1500,23 @@ eight-character digest prefix. Verify the signed chain before enrollment.
 Import the generated Ed25519 key for the role that will unlock into a dedicated staging TEST token. The generator
 does not verify that SoftHSM can import the PKCS#8 file. After import, use the same module, actual token serial,
 and key ID that `owner unlock` will use. The serial in the generated card record is for the genesis ceremony.
-From the approved checkout on the owner machine, set `ROLE` to `owner-main` or `owner-backup` and run the following
-probe on a controlling terminal. It uses the owner unlock signer's PKCS#11 path and verifies the signature against the
-generated public key:
+Set `REGALIA_CHECKOUT` to the absolute path of the approved checkout and `ROLE` to `owner-main` or `owner-backup`.
+Run the probe at a controlling terminal with the approved interpreter. It uses the owner unlock signer's PKCS#11
+path and verifies the signature against the generated public key:
 
 ```bash
-python3 -Es - "$GENESIS/TEST-genesis.json" "$ROLE" "$TEST_PKCS11_MODULE" "$TEST_TOKEN_SERIAL" "$TEST_KEY_ID" <<'PY'
+python3 -I - "$REGALIA_CHECKOUT" "$GENESIS/TEST-genesis.json" "$ROLE" \
+    "$TEST_PKCS11_MODULE" "$TEST_TOKEN_SERIAL" "$TEST_KEY_ID" <<'PY'
 import json
 import sys
+from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+checkout, summary, role, module, serial, key_id = sys.argv[1:]
+sys.path.insert(0, str(Path(checkout).resolve(strict=True)))
 from deploy.baremetal import keyfd, p11sign
 
-summary, role, module, serial, key_id = sys.argv[1:]
 with open(summary, encoding="utf-8") as source:
     bundle = json.load(source)
 if bundle.get("TEST") is not True:
