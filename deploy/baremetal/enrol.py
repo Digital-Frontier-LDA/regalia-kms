@@ -2252,7 +2252,7 @@ def render_credentials(journal, esp, site, chain, root_key, anchor, device=None)
     "espcreds". A chain the TPM did not anchor is refused by esp_files before anything is written."""
     from deploy.baremetal import bootcreds, uki
     envelopes = chain if isinstance(chain, list) else [chain]
-    files = bootcreds.esp_files(site, envelopes, root_key, device or "/dev/disk/by-partlabel/regalia-root", anchor)
+    files = bootcreds.esp_files(site, envelopes, root_key, device or ROOT_DEVICE, anchor)
     planned = sorted((_rendered_path(path), data) for path, data in files.items())
     require(all(data is None or isinstance(data, bytes) for _, data in planned), "bootcreds gave something that is neither bytes nor None")
     journal.started("render")
