@@ -133,18 +133,20 @@ def _atomic_json(path, value):
 
 
 class Journal:
-    def __init__(self, directory, node_id):
+    def __init__(self, directory, node_id, *, create=True):
         self.path = os.path.join(directory, "journal.json")
-        if os.path.exists(self.path):
+        try:
             with open(self.path) as f:
                 self.doc = json.load(f)
+        except FileNotFoundError:
+            require(create, "this host has no enrolment journal: run `enrol init` first")
+            self.doc = {"schema": SCHEMA_JOURNAL, "node_id": node_id, "steps": {}}
+            _atomic_json(self.path, self.doc)
+        else:
             require(self.doc.get("schema") == SCHEMA_JOURNAL, "%s is not an enrolment journal" % self.path)
             require(self.doc.get("node_id") == node_id,
                     "this host's enrolment was started as node %r, not %r: one host is one node (replacement is #76)"
                     % (self.doc.get("node_id"), node_id))
-        else:
-            self.doc = {"schema": SCHEMA_JOURNAL, "node_id": node_id, "steps": {}}
-            _atomic_json(self.path, self.doc)
 
     def state(self, step):
         return self.doc["steps"].get(step, {}).get("state")
@@ -2315,10 +2317,8 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     Under v4 every owner-authorized step is THIS process's (#419): define_anchors before the regalia-sync step, which
     then commits by policy with no owner authorization, and define_first_counter after the sync step's heartbeat probe
     (`probe`, default run_probe_as_sync), from heartbeats this process verifies itself. v1-v3 (a lab chain): as before."""
-    journal = Journal(directory, _bundle(directory)["node_id"])
+    journal = Journal(directory, _bundle(directory)["node_id"], create=False)
     require(journal.state("identity") == "done", "this host has no identity yet: run `enrol init` first")
-    identity(journal, directory, run)                               # a done identity is re-checked by Name at both handles
-    recheck_signing_key(journal, directory, run)                    # and the signing key at its own (#199; CodeRabbit on #358)
     manifest = check_manifest(directory, chain, root_key, typed, document, replace)
     # regalia-kms-dx7.19: a single-node replacement after the owner's revocation starts its own heartbeat counter
     sole = replace is not None and sole_node_replacement(chain if isinstance(chain, list) else [chain], root_key,
@@ -2345,6 +2345,8 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
         require(bootstrap or journal.state("heartbeat_first") == "done",
                 "the first single-node epoch-1 enrolment requires --bootstrap: there is no peer heartbeat source. "
                 "Nothing was written")
+    identity(journal, directory, run)                               # a done identity is re-checked by Name at both handles
+    recheck_signing_key(journal, directory, run)                    # and the signing key at its own (#199)
     owner_auth = commit_owner_auth(manifest, ownerauth_given, root_key, journal.doc["node_id"], run, directory)
     note = signing_note(directory, manifest)
     if note:
