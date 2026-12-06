@@ -237,7 +237,9 @@ class Signing(Case):
         out = os.path.join(self.d, "e2.json")
         chain_out = os.path.join(self.d, "chain2.json")
         error = OSError(28, "TEST envelope write failed")
-        with unittest.mock.patch.object(tool, "_write_new", side_effect=error) as write, self.assertRaises(m.Refused) as refused:
+        stderr = io.StringIO()
+        with unittest.mock.patch.object(tool, "_write_new", side_effect=error) as write, \
+                unittest.mock.patch("sys.stderr", stderr), self.assertRaises(m.Refused) as refused:
             self.sign(candidate, chain_out="chain2.json")
         write.assert_called_once()
         message = str(refused.exception)
@@ -245,7 +247,16 @@ class Signing(Case):
         for expected in ("signature for epoch 2 was recorded in the audit", digest, out, "could not be written",
                          "TEST envelope write failed", "ceremony owner", "do not sign this epoch again"):
             self.assertIn(expected, message)
-        self.assertEqual([(line["epoch"], line["digest"], line["verified"]) for line in self.record()], [(2, digest, True)])
+        (audit,) = self.record()
+        self.assertEqual((audit["epoch"], audit["digest"], audit["verified"]), (2, digest, True))
+        _, begin, tail = stderr.getvalue().partition("-----BEGIN REGALIA MANIFEST ENVELOPE-----\n")
+        payload, end, _ = tail.partition("-----END REGALIA MANIFEST ENVELOPE-----\n")
+        self.assertTrue(begin and end, stderr.getvalue())
+        self.assertEqual(payload.encode("ascii"), write.call_args.args[1])
+        envelope = json.loads(payload)
+        recovered = m.accept(self.current, envelope, self.root)
+        self.assertEqual(recovered, candidate)
+        self.assertEqual(m.digest(recovered), audit["digest"])
         self.assertFalse(os.path.lexists(out))
         self.assertFalse(os.path.lexists(chain_out))
 
