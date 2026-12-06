@@ -55,6 +55,12 @@ func trustedObservation(account, next, height uint64) SequenceRecovery {
 	}
 }
 
+// acknowledged is an observation whose operator acknowledged orphaned signatures above it.
+func acknowledged(recovery SequenceRecovery) SequenceRecovery {
+	recovery.AcknowledgedOrphanedSignatures = true
+	return recovery
+}
+
 // wedgedState opens a journal whose account 42 reserved 7 and 8, neither of which landed: the
 // journal expects 9 and the chain still expects 7.
 func wedgedState(t *testing.T) (*FileState, string) {
@@ -83,7 +89,7 @@ func TestARecoveryReanchorsTheNextSequenceToTheChainsObservation(t *testing.T) {
 	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_0007_retry", 42, 7)); !errors.Is(err, ErrSequence) {
 		t.Fatalf("before recovery the sequence the chain expects was not refused as a repeat: %v", err)
 	}
-	recorded, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000))
+	recorded, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 7, 1000)))
 	if err != nil {
 		t.Fatalf("a recovery from a trusted observation of a wedged account was refused: %v", err)
 	}
@@ -162,7 +168,7 @@ func TestARecoveryToSequenceZeroAcceptsOnlyZero(t *testing.T) {
 func TestARecoverySurvivesReopenAndVerification(t *testing.T) {
 	state, path := wedgedState(t)
 	ctx := context.Background()
-	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000)); err != nil {
+	if _, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 7, 1000))); err != nil {
 		t.Fatal(err)
 	}
 	headSequence, headHash := state.Head()
@@ -324,7 +330,7 @@ func TestARecoveryLeavesOtherAccountsAlone(t *testing.T) {
 	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_other_20", 77, 20)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000)); err != nil {
+	if _, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 7, 1000))); err != nil {
 		t.Fatal(err)
 	}
 	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_other_20b", 77, 20)); !errors.Is(err, ErrSequence) {
@@ -394,7 +400,7 @@ func TestAForgedForwardRecoveryIsRefusedAtOpenAndVerification(t *testing.T) {
 		t.Fatal("a journal carrying a forward recovery opened for writing")
 	}
 	// The same journal with an honest recovery opens: the refusal above is the rule, not the shape.
-	honest := trustedObservation(42, 7, 1000)
+	honest := acknowledged(trustedObservation(42, 7, 1000))
 	honest.ExpectedBefore = 9
 	good := writeRecoveryJournal(t, []stateEvent{
 		{Reservation: recoveryReservation("nonce_recovery_0007", 42, 7)},
@@ -496,3 +502,98 @@ func TestCosmosAccountPolicyNamesOnlyAListedChainAndAccount(t *testing.T) {
 type memoryRecoveryState struct{}
 
 func (memoryRecoveryState) Reserve(context.Context, Reservation) error { return nil }
+
+// S1: A RECOVERY OVER ORPHANED SIGNATURES. The journal reserved 7 and 8 and the chain expects 7. The
+// signature for 8 stays valid on chain and becomes executable once 7 is filled, so its intent
+// re-requested at 7 would execute twice. The recovery is refused unless acknowledged, the orphans
+// are listed, and the acknowledgement is recorded and replayed.
+func TestARecoveryOverOrphanedSignaturesIsRefusedUnlessAcknowledged(t *testing.T) {
+	state, path := wedgedState(t)
+	ctx := context.Background()
+	_, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 1000))
+	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "orphaned signatures") || !strings.Contains(err.Error(), "8 to 8") {
+		t.Fatalf("a recovery leaving the signature for 8 live was not refused as orphaning it: %v", err)
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_orphan_9", 42, 9)); err != nil {
+		t.Fatalf("a refused recovery changed the expected sequence: %v", err)
+	}
+	// The journal now expects 10 and holds 7, 8, 9 live above the chain's 7.
+	orphans, err := state.OrphanedReservations(recoveryChain, 42, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed []string
+	for _, orphan := range orphans {
+		listed = append(listed, fmt.Sprintf("%d:%s", orphan.Sequence, orphan.Nonce))
+	}
+	if strings.Join(listed, ",") != "7:nonce_recovery_0007,8:nonce_recovery_0008,9:nonce_recovery_orphan_9" {
+		t.Fatalf("orphans listed %v, want every reservation at or above 7", listed)
+	}
+	recorded, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 7, 1000)))
+	if err != nil || !recorded.AcknowledgedOrphanedSignatures {
+		t.Fatalf("an acknowledged recovery was refused or lost its acknowledgement: %+v %v", recorded, err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyState(path); err != nil {
+		t.Fatalf("a journal holding an acknowledged recovery did not verify: %v", err)
+	}
+}
+
+// The orphans of an EARLIER recovery are still live after a later one: every reservation at or
+// above the observed sequence is listed, not only those since the last recovery.
+func TestOrphansFromBeforeAnEarlierRecoveryAreStillListed(t *testing.T) {
+	state, _ := wedgedState(t) // 7, 8; chain at 7
+	ctx := context.Background()
+	if _, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 7, 1000))); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_later_7", 42, 7)); err != nil {
+		t.Fatal(err)
+	}
+	// The chain still expects 7; the journal 8. The old 8 is still live although 8 is next here.
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 7, 2000)); !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "orphaned signatures") {
+		t.Fatalf("a recovery leaving the pre-recovery signature for 8 live was not refused: %v", err)
+	}
+	orphans, err := state.OrphanedReservations(recoveryChain, 42, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(orphans) != 3 {
+		t.Fatalf("listed %d orphans, want the old 7, the old 8 and the later 7: %+v", len(orphans), orphans)
+	}
+}
+
+// S2: A FAULT AFTER THE APPEND IS NEVER A REFUSAL. The high-water mark cannot be written (a
+// directory at its temporary path, the fault the ledger uses), after the event is durable. The
+// error is ErrRecoveryIndeterminate, not ErrSequenceRecovery, and the recovery is in force at the
+// next open.
+func TestAFaultAfterTheAppendIsIndeterminateAndTheRecoveryIsInForce(t *testing.T) {
+	state, path := wedgedState(t)
+	blocker := path + highWaterSuffix + ".tmp"
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := state.RecoverSequence(context.Background(), acknowledged(trustedObservation(42, 7, 1000)))
+	if !errors.Is(err, ErrRecoveryIndeterminate) || errors.Is(err, ErrSequenceRecovery) {
+		t.Fatalf("a high-water fault after the append was not reported as indeterminate: %v", err)
+	}
+	if state.Ready(context.Background()) {
+		t.Fatal("the state stayed ready after a write fault: it must latch failed")
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenFileState(path)
+	if err != nil {
+		t.Fatalf("a journal one event ahead of its mark did not reopen: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.Reserve(context.Background(), recoveryReservation("nonce_recovery_in_force_7", 42, 7)); err != nil {
+		t.Fatalf("the recovery reported as indeterminate is not in force after the reopen: %v", err)
+	}
+}

@@ -163,11 +163,15 @@ func (d *sequenceDrill) sign(sequence uint64, nonce string) (drillTx, policy.Dec
 	transaction := *d.tx
 	transaction.Sequence = sequence
 	id := d.requestID()
+	var sequenceBytes [8]byte
+	binary.BigEndian.PutUint64(sequenceBytes[:], sequence)
+	digest := sha256.Sum256(append(append(append([]byte{}, d.signDoc...), sequenceBytes[:]...), nonce...))
 	decision := d.engine.Evaluate(context.Background(), policy.Request{
 		RequestID: id, Principal: "spiffe://regalia/workload/drill", ObjectID: "wallet",
 		Purpose: "cosmos-transaction", Environment: "staging", Operation: "sign", Algorithm: "secp256k1",
 		ContentType: policy.CosmosSignDocContentType, PayloadBytes: int64(len(d.signDoc)),
 		ExpiresAt: d.now.Add(30 * time.Second), Nonce: nonce, Cosmos: &transaction,
+		PayloadSHA256: hex.EncodeToString(digest[:]),
 	})
 	draft := audit.Draft{
 		Timestamp: d.now, RequestID: id, Principal: "spiffe://regalia/workload/drill", Decision: "deny",
@@ -177,9 +181,7 @@ func (d *sequenceDrill) sign(sequence uint64, nonce string) (drillTx, policy.Dec
 	}
 	var tx drillTx
 	if decision.Allowed {
-		var sequenceBytes [8]byte
-		binary.BigEndian.PutUint64(sequenceBytes[:], sequence)
-		tx = drillTx{sequence: sequence, digest: sha256.Sum256(append(append(append([]byte{}, d.signDoc...), sequenceBytes[:]...), nonce...))}
+		tx = drillTx{sequence: sequence, digest: digest}
 		signature, err := ecdsa.SignASN1(rand.Reader, d.key, tx.digest[:])
 		if err != nil {
 			d.t.Fatal(err)
@@ -214,6 +216,26 @@ func (d *sequenceDrill) auditEvents() []audit.Event {
 	return events
 }
 
+// recoveryOutcomes are the first words of the drill's recovery audit records, in order.
+func (d *sequenceDrill) recoveryRecords() []audit.Event {
+	d.t.Helper()
+	var records []audit.Event
+	for _, event := range d.auditEvents() {
+		if event.Operation == sequenceRecoveryOperation {
+			records = append(records, event)
+		}
+	}
+	return records
+}
+
+func outcomesOf(records []audit.Event) string {
+	var outcomes []string
+	for _, event := range records {
+		outcomes = append(outcomes, strings.Fields(event.Outcome)[0])
+	}
+	return strings.Join(outcomes, ",")
+}
+
 func TestTheSequenceRecoveryDrill(t *testing.T) {
 	d := newSequenceDrill(t)
 	d.start()
@@ -228,17 +250,9 @@ func TestTheSequenceRecoveryDrill(t *testing.T) {
 		t.Fatalf("the drill's CheckTx refusal did not happen as staged: err=%v next=%d", err, d.chain.next)
 	}
 
-	// 2. THE WEDGE. The chain's sequence is refused as a repeat; the next one is accepted by the
-	// policy and refused by the chain.
+	// 2. THE WEDGE. The chain's sequence is refused as a repeat.
 	if _, decision, _ := d.sign(7, "nonce_drill_retry_7"); decision.Allowed || decision.Rule != "sequence" {
 		t.Fatalf("before recovery, the chain's sequence 7 was not refused by the policy: %#v", decision)
-	}
-	ahead, decision, _ := d.sign(8, "nonce_drill_ahead_8")
-	if !decision.Allowed {
-		t.Fatalf("before recovery, sequence 8 was refused by the policy: %#v", decision)
-	}
-	if err := d.chain.broadcast(ahead); err == nil {
-		t.Fatal("the chain model executed sequence 8 while it expected 7")
 	}
 
 	trusted := sequenceRecoveryInput{
@@ -258,29 +272,27 @@ func TestTheSequenceRecoveryDrill(t *testing.T) {
 	}
 	d.stop()
 
-	// 4. NOT FROM A BROADCAST ANSWER. The expected sequence in CheckTx's error text is what the node
-	// that answered the broadcast said, not a chain observation. Refused, and the refusal audited.
+	// 4. NOT FROM A BROADCAST ANSWER, nor forward. Refused, and the refusals audited.
 	untrusted := trusted
 	untrusted.Source = "checktx-response"
 	if _, err := d.recover(untrusted); !errors.Is(err, policy.ErrSequenceRecovery) {
 		t.Fatalf("a recovery from a broadcast answer was not refused: %v", err)
 	}
-	// Nor forward, past what the journal reserved.
 	forward := trusted
 	forward.ObservedNext, forward.ObservedHeight = 12, 1001
 	if _, err := d.recover(forward); !errors.Is(err, policy.ErrSequenceRecovery) {
 		t.Fatalf("a forward recovery was not refused: %v", err)
 	}
 
-	// 5. RECOVER FROM A TRUSTED CHAIN OBSERVATION.
+	// 5. RECOVER FROM A TRUSTED CHAIN OBSERVATION. One slot back: no signature above 7 exists, so
+	// nothing is orphaned above it; the live signature AT 7 is listed, as it competes for 7.
 	out, err := d.recover(trusted)
 	if err != nil {
 		t.Fatalf("the recovery from a trusted observation was refused: %v", err)
 	}
-	if !strings.Contains(out, "now expects sequence 7 (the journal expected 9)") {
-		t.Fatalf("the recovery did not report what it changed: %q", out)
+	if !strings.Contains(out, "now expects sequence 7 (the journal expected 8)") || !strings.Contains(out, "live signature: sequence=7 nonce=nonce_drill_first_7") {
+		t.Fatalf("the recovery did not report what it changed and which signature stays live: %q", out)
 	}
-	// Running it twice is refused: the journal now expects what the chain reports.
 	again := trusted
 	again.ObservedHeight = 1002
 	if _, err := d.recover(again); !errors.Is(err, policy.ErrSequenceRecovery) {
@@ -299,33 +311,19 @@ func TestTheSequenceRecoveryDrill(t *testing.T) {
 	if err := d.chain.broadcast(next); err != nil {
 		t.Fatalf("the recovered transaction was refused by the chain: %v", err)
 	}
-
-	// 7. NO DOUBLE SPEND. The first signature for 7 is still a valid signature, and the chain refuses
-	// it: 7 is used. The signature issued for 8 before the recovery competes with the KMS's next 8
-	// for the same slot -- whichever lands first executes, and the other is refused.
+	// 7. The pre-recovery signature for 7 competed for the same slot and lost: refused.
 	if err := d.chain.broadcast(first); err == nil {
 		t.Fatal("the pre-recovery signature for 7 executed after the recovered one: a sequence executed twice")
 	}
-	competing, decision, _ := d.sign(8, "nonce_drill_recovered_8")
+	following, decision, _ := d.sign(8, "nonce_drill_recovered_8")
 	if !decision.Allowed {
-		t.Fatalf("after recovery sequence 8 did not sign: %#v", decision)
+		t.Fatalf("sequence 8 did not sign: %#v", decision)
 	}
-	if err := d.chain.broadcast(ahead); err != nil {
-		t.Fatalf("the pre-recovery signature for 8 was refused although 8 was unused: %v", err)
+	if err := d.chain.broadcast(following); err != nil {
+		t.Fatalf("sequence 8 was refused by the chain: %v", err)
 	}
-	if err := d.chain.broadcast(competing); err == nil {
-		t.Fatal("two transactions executed at sequence 8")
-	}
-	if d.chain.executed[8] != ahead.digest || len(d.chain.executed) != 2 {
-		t.Fatalf("the chain executed %d transactions, want exactly one at 7 and one at 8", len(d.chain.executed))
-	}
-	// The journal and the chain agree again with no second recovery: both expect 9.
-	last, decision, _ := d.sign(9, "nonce_drill_recovered_9")
-	if !decision.Allowed {
-		t.Fatalf("sequence 9 did not sign: %#v", decision)
-	}
-	if err := d.chain.broadcast(last); err != nil {
-		t.Fatalf("sequence 9 was refused by the chain: %v", err)
+	if len(d.chain.executed) != 2 || d.chain.executed[7] != next.digest {
+		t.Fatalf("the chain executed %d transactions, want the recovered 7 and the next 8", len(d.chain.executed))
 	}
 	d.stop()
 
@@ -334,47 +332,152 @@ func TestTheSequenceRecoveryDrill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the policy journal does not verify after the drill: %v", err)
 	}
-	// Reservations: 7, 8 before; 7, 8, 9 after. The recovery is the third journal event.
-	if summary.Reservations != 5 || summary.SequenceRecoveries != 1 || summary.HeadSequence != 6 {
-		t.Fatalf("policy journal summary %+v, want 5 reservations, 1 sequence recovery, head 6", summary)
+	// Reservations: 7 before; 7, 8 after. The recovery is the second journal event.
+	if summary.Reservations != 3 || summary.SequenceRecoveries != 1 || summary.HeadSequence != 4 {
+		t.Fatalf("policy journal summary %+v, want 3 reservations, 1 sequence recovery, head 4", summary)
 	}
-	var recoveries, signs []audit.Event
+	signs := 0
 	for _, event := range d.auditEvents() {
-		switch event.Operation {
-		case sequenceRecoveryOperation:
-			recoveries = append(recoveries, event)
-		case "sign":
-			signs = append(signs, event)
+		if event.Operation == "sign" {
+			signs++
 		}
 	}
-	// Every signing request, allowed or refused, has its record: 7, 7 (sequence), 8, then after the
-	// restart 7 (replay), 7, 8, 9.
-	if len(signs) != 7 {
-		t.Fatalf("%d sign records, want 7", len(signs))
+	// 7, 7 (sequence), then after the restart 7 (replay), 7, 8.
+	if signs != 5 {
+		t.Fatalf("%d sign records, want 5", signs)
 	}
-	var outcomes []string
+	recoveries := d.recoveryRecords()
+	want := "sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-refused," + // the broadcast answer
+		"sequence-recovery-requested,sequence-recovery-refused," + // forward: nothing live at or above 12
+		"sequence-recovery-requested,sequence-recovery-orphan,sequence-recovered," + // the trusted observation
+		"sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-refused" // the second run
+	if got := outcomesOf(recoveries); got != want {
+		t.Fatalf("recovery audit records\n got %s\nwant %s", got, want)
+	}
 	for _, event := range recoveries {
-		outcomes = append(outcomes, strings.Fields(event.Outcome)[0])
-		if event.Principal != "operator:drill-operator" || event.ObjectID != "wallet" || !strings.Contains(event.Outcome, "failed_request_id="+failedRequest) {
-			t.Errorf("a recovery record does not name its operator, object and failed request: %+v", event)
+		if event.Principal != "operator:drill-operator" || event.ObjectID != "wallet" {
+			t.Errorf("a recovery record does not name its operator and object: %+v", event)
 		}
 	}
-	want := []string{
-		"sequence-recovery-requested", "sequence-recovery-refused", // the broadcast answer
-		"sequence-recovery-requested", "sequence-recovery-refused", // forward
-		"sequence-recovery-requested", "sequence-recovered", // the trusted observation
-		"sequence-recovery-requested", "sequence-recovery-refused", // the second run
-	}
-	if strings.Join(outcomes, ",") != strings.Join(want, ",") {
-		t.Fatalf("recovery audit records %v, want %v", outcomes, want)
-	}
-	recovered := recoveries[5]
-	if recovered.Decision != "allow" || recovered.PolicySequence != 3 || !strings.Contains(recovered.Outcome, "expected_before=9") ||
-		!strings.Contains(recovered.Outcome, "observed_next_sequence=7") || !strings.Contains(recovered.Outcome, "source=account-query") {
+	recovered := recoveries[7]
+	if recovered.Decision != "allow" || recovered.PolicySequence != 2 || !strings.Contains(recovered.Outcome, "expected_before=8") ||
+		!strings.Contains(recovered.Outcome, "observed_next_sequence=7") || !strings.Contains(recovered.Outcome, "source=account-query") ||
+		!strings.Contains(recovered.Outcome, "failed_request_id="+failedRequest) {
 		t.Fatalf("the recovery's outcome record does not carry its observation and the journal event it wrote: %+v", recovered)
 	}
-	if refused := recoveries[1]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "source=checktx-response") {
+	if orphan := recoveries[6]; !strings.Contains(orphan.Outcome, "sequence=7 nonce=nonce_drill_first_7 payload_sha256="+hex.EncodeToString(first.digest[:])) {
+		t.Fatalf("the live signature was not audited with its sequence, nonce and payload digest: %+v", orphan)
+	}
+	if refused := recoveries[2]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "source=checktx-response") {
 		t.Fatalf("the refused broadcast-answer recovery was not audited as a denial: %+v", refused)
+	}
+}
+
+// S1, THE DRILL VARIANT: ONE INTENT, TWO SEQUENCES. The journal signs 7 (CheckTx refuses it) and then
+// 8 (the chain refuses it: 7 is unfilled). The obvious next move is to re-request the slot-8
+// transfer at the recovered 7, and that executes it twice: once at 7, and once more when the old
+// slot-8 signature, still valid on chain, lands at 8. The op refuses the recovery until the operator
+// acknowledges the orphaned signature, and lists it (and audits it) either way.
+func TestARecoveryOverOrphanedSignaturesNeedsAcknowledgementAndListsThem(t *testing.T) {
+	d := newSequenceDrill(t)
+	d.start()
+	first, _, failedRequest := d.sign(7, "nonce_drill_first_7")
+	d.chain.refuseOne = "insufficient fees"
+	if err := d.chain.broadcast(first); err == nil {
+		t.Fatal("the staged CheckTx refusal did not happen")
+	}
+	slot8, decision, _ := d.sign(8, "nonce_drill_transfer_x")
+	if !decision.Allowed {
+		t.Fatalf("sequence 8 was refused by the policy: %#v", decision)
+	}
+	if err := d.chain.broadcast(slot8); err == nil {
+		t.Fatal("the chain executed 8 while it expected 7")
+	}
+	d.stop()
+
+	input := sequenceRecoveryInput{
+		ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+		ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+		Operator: "drill-operator", FailedRequestID: failedRequest,
+	}
+	slot8Line := "live signature: sequence=8 nonce=nonce_drill_transfer_x payload_sha256=" + hex.EncodeToString(slot8.digest[:])
+	out, err := d.recover(input)
+	if !errors.Is(err, policy.ErrSequenceRecovery) || !strings.Contains(err.Error(), "orphaned signatures") {
+		t.Fatalf("a recovery orphaning the slot-8 signature was not refused: %v", err)
+	}
+	if !strings.Contains(out, slot8Line) {
+		t.Fatalf("the refusal did not list the orphaned slot-8 signature:\n%s", out)
+	}
+	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-orphan,sequence-recovery-refused" {
+		t.Fatalf("the refused recovery's audit records: %s", got)
+	}
+
+	input.AcknowledgeOrphans, input.ObservedHeight = true, 1001
+	out, err = d.recover(input)
+	if err != nil {
+		t.Fatalf("the acknowledged recovery was refused: %v", err)
+	}
+	if !strings.Contains(out, slot8Line) || !strings.Contains(out, "never re-request its intent at a different sequence") {
+		t.Fatalf("the acknowledged recovery did not list the live signature and the rule:\n%s", out)
+	}
+	recovered := d.recoveryRecords()
+	if last := recovered[len(recovered)-1]; !strings.HasPrefix(last.Outcome, "sequence-recovered") || !strings.Contains(last.Outcome, "acknowledged_orphaned_signatures=true") {
+		t.Fatalf("the acknowledgement is not in the outcome record: %+v", last)
+	}
+
+	// WHY THE ACKNOWLEDGEMENT EXISTS: the slot-8 transfer re-requested at 7 executes, and then the
+	// old slot-8 signature for the same transfer executes too. The procedure forbids this request.
+	d.start()
+	again, decision, _ := d.sign(7, "nonce_drill_transfer_x_again")
+	if !decision.Allowed {
+		t.Fatalf("after recovery 7 did not sign: %#v", decision)
+	}
+	if err := d.chain.broadcast(again); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.chain.broadcast(slot8); err != nil {
+		t.Fatalf("the orphaned slot-8 signature did not become executable once 7 was filled: %v", err)
+	}
+	if len(d.chain.executed) != 2 {
+		t.Fatalf("the chain executed %d transactions", len(d.chain.executed))
+	}
+	d.stop()
+}
+
+// S2: A FAULT AFTER THE APPEND IS INDETERMINATE, NEVER "REFUSED". The high-water mark cannot be
+// written after the recovery event is durable; the op prints and audits an indeterminate outcome,
+// and the recovery is in force (the journal verifies with it).
+func TestAFaultAfterTheAppendIsAuditedAsIndeterminateNotRefused(t *testing.T) {
+	d := newSequenceDrill(t)
+	d.start()
+	first, _, failedRequest := d.sign(7, "nonce_drill_first_7")
+	d.chain.refuseOne = "insufficient fees"
+	_ = d.chain.broadcast(first)
+	d.stop()
+	blocker := d.statePath + ".high-water.tmp"
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.recover(sequenceRecoveryInput{
+		ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+		ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+		Operator: "drill-operator", FailedRequestID: failedRequest,
+	})
+	if !errors.Is(err, policy.ErrRecoveryIndeterminate) || errors.Is(err, policy.ErrSequenceRecovery) {
+		t.Fatalf("a high-water fault after the append was not indeterminate: %v", err)
+	}
+	if !strings.Contains(out, "INDETERMINATE") || !strings.Contains(out, "-verify-policy-state") {
+		t.Fatalf("the operator was not told the outcome is indeterminate and to verify first:\n%s", out)
+	}
+	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-indeterminate" {
+		t.Fatalf("the audit trail for an indeterminate recovery: %s", got)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := policy.VerifyState(d.statePath)
+	if err != nil || summary.SequenceRecoveries != 1 {
+		t.Fatalf("the recovery is not in force after the fault: %+v %v", summary, err)
 	}
 }
 
