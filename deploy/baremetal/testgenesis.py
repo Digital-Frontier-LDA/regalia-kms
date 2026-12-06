@@ -47,8 +47,8 @@ the names manifest.py and cardrecord.py read; their directory says TEST):
                                           by sitecfg.load
         TEST-regalia.site.cred            the site credential used by enrollment (bootcreds.site_document)
   TM-9  TEST-measurements.json            epoch-1 bootstrap set: signed build record, PCRs 0-7 and a site-only PCR 12.
-                                          After enrol paths, finalize reads the signed enrolment record and adds the
-                                          set for the full ESP. The TEST root approves it before owner-assisted boot.
+                                          After enrol paths, finalize checks the signed enrolment record against the live
+                                          ESP. The TEST root replaces the bootstrap set before owner-assisted boot.
   TM-10 TEST-lockout.value                a TPM lockout authorization: 32 printable characters and a newline
                                           (tpm-lockout.sh --set reads one line on stdin)
         TEST-genesis.json                 what was made (public values only), "TEST": true
@@ -736,7 +736,8 @@ keys on the token with pkcs11-tool --keypairgen instead). The card serials in th
 stand-ins: owner.py's --serial is the TEST token's own serial.
 
 TEST-measurements.json is for epoch-1 bootstrapping. After enrol paths, run testgenesis finalize on the signed
-enrolment record. Approve, sign and deliver the full ESP measurements before an owner-assisted reboot.
+enrolment record and the live ESP. Replace the bootstrap set with the full ESP measurements before an owner-assisted
+reboot, using the TEST root signature and the explicit lockout acknowledgement in the staging runbook.
 
 The checked TEST OpenPGP subkeys for owner.py contribute are in TEST-owner-recipients.txt.
 Before owner unlock, prove that the imported key signs through the staging PKCS#11 module against the
@@ -750,8 +751,8 @@ TEST-SHA256SUMS: sha256sum -c TEST-SHA256SUMS
            stand_ins="".join("  * %s\n" % s for s in summary["stand_ins"]))
 
 
-def enrolled_measurements(root, document, site_cred, chain, signed_record, allow=None):
-    """Approve the full measured ESP beside the bootstrap set, from the node's signed enrolment record."""
+def enrolled_measurements(root, document, site_cred, chain, signed_record, *, live_esp, allow=None):
+    """Prepare the sole first-boot set after the live ESP matches the node's signed enrolment record."""
     check_root(root, allow)
     tip = manifest.verify_chain(chain, root)
     require(tip["schema"] == membership.SCHEMA_V5 and tip["epoch"] == 1
@@ -788,20 +789,24 @@ def enrolled_measurements(root, document, site_cred, chain, signed_record, allow
         by_file[name] = entry
     require(pcr12 not in (espcreds.ZERO, site_only["pcr12"]), "enrolled ESP PCR 12 must cover more than the TEST site credential")
     require(by_file[site_file] == site_only["credentials"][0], "the enrolled site credential differs from the TEST bundle")
+    require(espcreds.record(uki.credential_files(live_esp)) == esp,
+            "live ESP credentials differ from the signed enrolment record: do not approve the first boot")
 
     enrolled = dict(current, label="TEST-enrolled-" + pcr12[:16], pcrs=dict(current["pcrs"], **{"12": pcr12}))
     updated = dict(document, name=document["name"][:55] + "-enrolled",
-                   nodes={node_id: {"accepted": [current, enrolled]}})
-    require(measurements.transition(document, updated) == "approve", "the enrolled measurements must be a rollout approval")
+                   nodes={node_id: {"accepted": [enrolled]}})
+    require(measurements.transition(document, updated, emergency=True) == "replace-without-overlap",
+            "the enrolled measurements must replace the TEST bootstrap set without overlap")
     return updated
 
 
 def _finalize(argv):
-    parser = argparse.ArgumentParser(prog="testgenesis finalize", description="Prepare a TEST document for approving the enrolled ESP measurements")
+    parser = argparse.ArgumentParser(prog="testgenesis finalize", description="Verify the live TEST ESP and prepare its first-boot measurements")
     parser.add_argument("--root-key", required=True, help="the pinned TEST membership root")
-    parser.add_argument("--bundle", required=True, help="the private TEST genesis bundle")
+    parser.add_argument("--bundle", required=True, help="directory with TEST-measurements.json and TEST-regalia.site.cred from genesis")
     parser.add_argument("--chain", required=True, help="the signed epoch-1 TEST chain")
     parser.add_argument("--enrolment-record", required=True, help="the signed enrolment.json from enrol paths")
+    parser.add_argument("--esp", required=True, help="the live enrolled ESP, mounted read-only in a trusted inspection environment")
     parser.add_argument("--out", required=True, help="a new measurement document for the TEST root's approval")
     args = parser.parse_args(argv)
     try:
@@ -811,9 +816,9 @@ def _finalize(argv):
         site_cred = uki.read(os.path.join(args.bundle, "TEST-regalia.site.cred"), uki.MAX_CREDENTIAL_BYTES)
         chain = _load_json(args.chain, membership.MAX_CHAIN_BYTES, "--chain")
         record = _load_json(args.enrolment_record, membership.MAX_BYTES, "--enrolment-record")
-        updated = enrolled_measurements(args.root_key, document, site_cred, chain, record)
+        updated = enrolled_measurements(args.root_key, document, site_cred, chain, record, live_esp=args.esp)
         manifest._write_new(args.out, membership.canonical(updated) + b"\n", mode=0o600)
-        print("Wrote TEST enrolled measurements %s; approve, sign, and deliver before owner unlock" % measurements.version(updated))
+        print("Verified live TEST ESP and wrote measurements %s; replace the bootstrap set before owner unlock" % measurements.version(updated))
     except (Refused, enrol.Refused, attest.Refused, OSError, ValueError, TypeError, KeyError) as refusal:
         print("REFUSED: %s" % refusal, file=sys.stderr)
         return 1
