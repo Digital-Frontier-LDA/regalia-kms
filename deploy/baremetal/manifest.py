@@ -532,39 +532,49 @@ def _write_all(fd, data):
 
 
 def _write_new(path, data, mode=0o644, *, dir_fd=None):
-    """A new file, never an existing one replaced, flushed to disk. A write that fails part way (a full disk)
-    removes the file, so no truncated envelope is left that a later run could not replace (regalia-kms-48)."""
+    """Write and flush a new file without replacing an existing one. On failure, remove the partial file
+    or report that cleanup failed (regalia-kms-48)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
     try:
         _write_all(fd, data)
         os.fsync(fd)
+        if dir_fd is not None:
+            os.fsync(dir_fd)
     except BaseException:
-        os.close(fd)
-        os.unlink(path, dir_fd=dir_fd)
+        try:
+            os.unlink(path, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup:
+            print("regalia-manifest: INCOMPLETE output %s could not be removed (%s)" % (path, cleanup), file=sys.stderr)
         raise
-    os.close(fd)
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
-def _open_record(state_dir):
-    if isinstance(state_dir, int):
-        path, parent = RECORD, state_dir
-    else:
-        path, parent = os.path.join(state_dir, RECORD), None
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open(path, flags, 0o600, dir_fd=parent)
-    try:
-        held = os.fstat(fd)
-        require(stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and held.st_mode & 0o077 == 0,
-                "the signing record must be a regular file of this user's, mode 0600")
-        yield fd
-    finally:
-        os.close(fd)
+def _open_record(state):
+    directory = contextlib.nullcontext(state) if isinstance(state, int) else state_dir(state)
+    with directory as parent:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(RECORD, flags, 0o600, dir_fd=parent)
+        try:
+            held = os.fstat(fd)
+            require(stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and held.st_mode & 0o077 == 0,
+                    "the signing record must be a regular file of this user's, mode 0600")
+            # A newly created directory entry must survive a crash before this key is used.
+            os.fsync(parent)
+            yield fd
+        finally:
+            os.close(fd)
 
 
 def _append_record(fd, line):
     _write_all(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
     os.fsync(fd)
+    require(os.fstat(fd).st_nlink > 0,
+            "the signing record was unlinked while signing epoch %d (%s): no envelope was written. "
+            "Record this signature by hand in the ceremony log" % (line["epoch"], line["digest"]))
 
 
 @contextlib.contextmanager
@@ -694,10 +704,9 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
     require(not offline or signer_role == "root", "--key-fd is the offline root's: a revocation key signs on its token")
     with _open_record(state) as record:
         envelope = _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis)
-    data = membership.canonical(envelope) + b"\n"
-    _write_new(out, data)
-    if chain_out:
-        _write_new(chain_out, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n")
+        _write_new(out, membership.canonical(envelope) + b"\n")
+        if chain_out:
+            _write_new(chain_out, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n")
     say("signed epoch %d: %s" % (candidate["epoch"], out))
     return envelope
 
@@ -722,6 +731,7 @@ def _sign_and_record(current, root, candidate, signer_role, open_signer, confirm
             "approved image)" % ", ".join(judged["locked_out"]) if judged["locked_out"] else ""))
     typed = confirm("type the new epoch and the first 8 hex digits of the digest (e.g. %d abcd1234): " % candidate["epoch"]).split()
     require(typed == [str(candidate["epoch"]), digest[:8]], "the confirmation does not match: nothing was signed")
+    require(os.fstat(record).st_nlink > 0, "the signing record was unlinked before signing: nothing was signed")
     message = membership.DOMAIN + membership.canonical(candidate)                              # 6
     signature = signer.sign(message)
     envelope = {"manifest": candidate, "signature": {"signer": signer_role, "key": public, "sig": signature.hex()}}
@@ -746,7 +756,7 @@ def _sign_and_record(current, root, candidate, signer_role, open_signer, confirm
         if genesis:
             line["genesis"] = True
         _append_record(record, line)
-    except OSError as unrecorded:
+    except (OSError, Refused) as unrecorded:
         if failed is not None:            # both: say both (regalia-kms-95)
             raise Refused("the token's signature did not verify (%s) AND it could not be recorded (%s): nothing was written; "
                           "note this signature by hand in the ceremony log" % (reason, unrecorded)) from None

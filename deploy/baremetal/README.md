@@ -1411,7 +1411,8 @@ root gets the same records from `deploy/baremetal/testgenesis.py`.
 
 On the build verifier, use the exact signed TEST UKI selected for staging and its build record. Set `UKI` and
 `RECORD` to those files. Supply the trusted TEST PCR public keys and Secure Boot certificate from the staging build
-inputs. Use the same `--initrd-inventory` if the build specified one. From the approved checkout, run in Bash:
+inputs. Use the default initrd inventory. `enrol commit` re-reviews the image with that inventory and
+has no override. From the approved checkout, run in Bash:
 
 ```bash
 python3 -Es -m deploy.baremetal.uki verify --image "$UKI" --record "$RECORD" \
@@ -1456,7 +1457,8 @@ Proceed only if the probe and both comparisons succeed. Pass the confirmed pairs
         --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
 
 Use the device path exactly as shown. `enrol commit` renders that literal into `regalia.site.cred`, so another
-spelling for the same volume yields different measured bytes.
+spelling for the same volume yields different measured bytes. Use the same node ID as `enrol init`.
+It starts with a lowercase letter.
 
 Run it by its absolute path under `python3 -I`: nothing from the working directory, the environment or the user site
 reaches the module path, and the tool adds the checkout it lives in (found from its own file, never the working
@@ -1485,15 +1487,19 @@ ownerauth envelope digests.
   a git checkout. Give the real path under trusted directories. The generator holds an open descriptor for the
   validated output directory and writes relative to it.
 
-If a run fails once `--out` exists, it removes every file and directory it wrote there, and `--out` too if the run
-created it: a refusal leaves no TEST secret behind. Before reporting success it reads every TEST key file back and
-checks its public key against the signed records.
+On failure or interruption the generator attempts to remove the files and directories it created. If any removal
+fails, it reports the remaining names and the bundle is incomplete. Before reporting success it reads every TEST
+key file back and checks its public key against the signed records.
 
 ### Sign genesis at the controlling terminal
 
+Set `GENESIS` to the fresh bundle directory and run `(cd "$GENESIS" && sha256sum -c TEST-SHA256SUMS)` before signing.
+`manifest sign` appends to `TEST-signing-state/signing-record.jsonl`, so that file intentionally differs from its
+original checksum after signing.
+
 Use `$GENESIS/TEST-signing-state` for both `manifest propose --genesis` and `manifest sign --genesis`. When proposing,
 type the single-node acknowledgement and the two TEST card serials from the bundle at the terminal. In interactive
-Bash, set `GENESIS` to the bundle directory and `TEST_ROOT_PK8` to the original TEST root key file. With the proposal
+Bash, set `TEST_ROOT_PK8` to the original TEST root key file. With the proposal
 written at `$PROPOSAL`, use:
 
 ```bash
@@ -1563,7 +1569,16 @@ Require the successful probe before proceeding. Use the two lines of `TEST-owner
 
 The epoch-1 document is a bootstrap policy. Its site-only PCR 12 holds the PCR selection
 and permits enrollment to check the signed image, but an ESP with both sealed credentials
-measures differently. Complete `enrol commit` with that document and the epoch-1 chain.
+measures differently. For this first epoch-1 enrolment, run `enrol commit --bootstrap` with
+that document and the signed epoch-1 chain. The single-node genesis has no peer heartbeat
+source. Use `--bootstrap` only for first bring-up, before any etcd history or heartbeat exists.
+
+If an older tool already attempted this first commit without `--bootstrap`, confirm this is
+the original genesis and no etcd history ever existed. Rerun the same commit with `--bootstrap`.
+After it succeeds, remove the existing `restore-pending` marker at the path printed in enrol's
+note so etcd and the daemon can start. If this is a replacement or any history existed, keep the
+marker and follow the restore procedure in [ETCD.md](ETCD.md).
+
 Then finish `enrol paths` and `owner contribute` using the same chain and document. The
 contribution step adopts the AK and wraps the LUKS path key. It does not attest a boot.
 

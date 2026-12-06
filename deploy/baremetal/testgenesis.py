@@ -380,6 +380,11 @@ class Output:
         return _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) == _identity(os.fstat(fd))
 
     def require_attached(self):
+        """Flush the file names, including the signing record, before publishing success."""
+        for directory in self.dirs.values():
+            os.fsync(directory)
+        os.fsync(self.fd)
+        os.fsync(self.parent)
         require(self._attached(self.parent, self.name, self.fd), "--out changed after it was opened")
 
     def discard(self):
@@ -448,7 +453,7 @@ def read_pcrs(path):
 def read_verified_record(path, expected_sha256, image):
     """Bind the input bytes to the operator's successful UKI verification."""
     membership.hex_field(expected_sha256, 64, "--verified-record-sha256")
-    raw = uki.read(path, 1024 * 1024)
+    raw = uki.read(path, membership.MAX_BYTES)
     require(hmac.compare_digest(uki.sha256(raw), expected_sha256),
             "--build-record differs from the verified UKI build record")
     record = uki.load_record(raw, signed=True)
@@ -509,7 +514,9 @@ def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmwar
     from cryptography.hazmat.primitives import hashes
     check_root(root, allow, deny)
     recipients = _recipients(recipients)
-    require(isinstance(node_id, str) and re.fullmatch(sitecfg.NODE_ID, node_id) is not None, "--node-id %r is not a node ID" % (node_id,))
+    require(isinstance(node_id, str) and enrol.NODE_ID.fullmatch(node_id) is not None,
+            "--node-id %r is not an enrolment node ID: start with a lowercase letter" % (node_id,))
+    require(device == enrol.ROOT_DEVICE, "--device must match the enrolment renderer: %s" % enrol.ROOT_DEVICE)
     # the inputs judged before any key is read or any file written
     try:
         cfg = sitecfg.validate(site)
@@ -548,8 +555,11 @@ def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmwar
                           "in it is to be used" % (failure, output.path, ", ".join(left))) from None
         raise Refused("%s; everything this run wrote under %s was removed" % (failure, output.path)) from None
     finally:
-        if not done:                                   # any other exception, an interrupt included: no TEST secret stays
-            output.discard()
+        if not done:                                   # any other exception, including an interrupt
+            left = output.discard()
+            if left:
+                print("testgenesis: %s is INCOMPLETE and still holds TEST material this run could not remove (%s): "
+                      "delete it, nothing in it is to be used" % (output.path, ", ".join(left)), file=sys.stderr)
         output.close()
 
 
@@ -779,6 +789,8 @@ Made by %(tool)s at %(at)s for node %(node_id)s (site %(site)s, single-node) und
 membership root %(root)s. Every record here verifies under that root only.
 
 Using it (manifest.py's genesis; see deploy/baremetal/README.md, "Staging TEST genesis material"):
+  Check the fresh bundle before signing: sha256sum -c TEST-SHA256SUMS
+  manifest sign appends to TEST-signing-state/signing-record.jsonl, which then differs from the original checksum.
   manifest propose --genesis --topology single-node --root-key %(root)s
       --card-record TEST-cards.record.json --measurements TEST-measurements.json
       --owner-wg-pub $(cat TEST-owner-wg.pub.hex) ...
@@ -807,8 +819,6 @@ public key in TEST-genesis.json. See "Staging TEST genesis material" in deploy/b
 
 Stand-ins (nothing in deploy.baremetal checks them beyond their form):
 %(stand_ins)s
-
-TEST-SHA256SUMS: sha256sum -c TEST-SHA256SUMS
 """ % dict(summary, serials=", ".join(v["serial"] for v in summary["owner_keys"].values()),
            stand_ins="".join("  * %s\n" % s for s in summary["stand_ins"]))
 

@@ -465,6 +465,7 @@ class Directory(Case):
             os.mkdir(self.out, 0o755)
         finally:
             os.umask(old_umask)
+        os.chmod(self.out, 0o755)
         held = os.stat(self.out)
         real_fstat = os.fstat
 
@@ -501,6 +502,7 @@ class Directory(Case):
 
     def test_an_existing_directory_must_be_empty_and_is_made_private(self):
         os.mkdir(self.out, 0o755)
+        os.chmod(self.out, 0o755)
         with open(os.path.join(self.out, "x"), "w") as f:
             f.write("x")
         self.refused("is not empty", self.generate)

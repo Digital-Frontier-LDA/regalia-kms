@@ -2338,6 +2338,13 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
                        "is not one, so it is refused before anything is written. A re-enrolment of a lost disk runs "
                        "`enrol commit` without --bootstrap (the marker written as its first persistent write); "
                        "`restore.py mark-pending` holds the marker while it is decided. Nothing was written")
+    production = manifest["schema"] in membership.QUORUM_SCHEMAS
+    # A single-node genesis has no heartbeat source. Decide whether it can start the counter before holding
+    # services back, installing configuration, or anchoring anything. A completed heartbeat step may resume.
+    if production and manifest["epoch"] == 1 and membership.profile(manifest) == membership.SINGLE_NODE and not sole:
+        require(bootstrap or journal.state("heartbeat_first") == "done",
+                "the first single-node epoch-1 enrolment requires --bootstrap: there is no peer heartbeat source. "
+                "Nothing was written")
     owner_auth = commit_owner_auth(manifest, ownerauth_given, root_key, journal.doc["node_id"], run, directory)
     note = signing_note(directory, manifest)
     if note:
@@ -2354,7 +2361,6 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     # before the anchor: the store commits no epoch whose document it does not hold
     store_documents(prefix + config["state_dir"], document, as_sync is None)
     journal.started("anchor")
-    production = manifest["schema"] in membership.QUORUM_SCHEMAS
     if production:                                  # #419: the owner's definitions here, as root; the sync step gets none
         # no regalia-sync process meanwhile: its service's locks are not these, so only that keeps its writers out
         # while root defines (regalia-kms-d9); it was also the handoff's guard
