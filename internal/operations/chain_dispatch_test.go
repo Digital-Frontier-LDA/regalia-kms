@@ -5,7 +5,9 @@ package operations
 // digest (covered by cosmos_signature_test.go) and its refusal outcomes.
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"testing"
 	"time"
 
@@ -14,10 +16,16 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
 )
 
-type recordingToken struct{ calls []string }
+// recordingToken keeps each operation and a COPY of the data it is handed, so a test can assert the
+// exact bytes the token signed (no re-hash, no truncation), not only that it was called.
+type recordingToken struct {
+	calls []string
+	data  [][]byte
+}
 
-func (token *recordingToken) Execute(_ context.Context, _ registry.Route, operation, _, _ string, _, _ []byte) ([]byte, string, error) {
+func (token *recordingToken) Execute(_ context.Context, _ registry.Route, operation, _, _ string, data, _ []byte) ([]byte, string, error) {
 	token.calls = append(token.calls, operation)
+	token.data = append(token.data, append([]byte(nil), data...))
 	return make([]byte, 64), "application/octet-stream", nil
 }
 
@@ -54,11 +62,34 @@ func TestNonChainContentIsNotParsedOrRehashed(t *testing.T) {
 		PolicyID: "wallet", Binding: registry.Binding{DeviceID: "piv-1"}}
 	coordinator, _ := allowingCoordinator(t, route, token)
 	request := operationRequest()
-	request.Operation, request.Format, request.ContentType, request.Data = "sign", "", "application/vnd.regalia.digest", make([]byte, 32)
+	digest := make([]byte, 32)
+	for i := range digest {
+		digest[i] = 0xa0 + byte(i) // nonzero and position-dependent: a re-hash or a reorder cannot match it
+	}
+	request.Operation, request.Format, request.ContentType, request.Data = "sign", "", "application/vnd.regalia.digest", append([]byte(nil), digest...)
 	if _, err := coordinator.Execute(context.Background(), request); err != nil {
 		t.Fatalf("a digest sign on an Ed25519 route was refused: %v", err)
 	}
 	if len(token.calls) != 1 || token.calls[0] != "sign" {
 		t.Fatalf("token calls = %v, want one sign and no public-key read (no chain verification)", token.calls)
+	}
+	if !bytes.Equal(token.data[0], digest) {
+		t.Fatalf("DEFECT: the token was handed %x, want the payload as sent %x (non-chain content must not be re-hashed)", token.data[0], digest)
+	}
+}
+
+// The Cosmos row's signing input, pinned: the token is handed SHA-256 of the canonical SignDoc (the
+// pre-hashed CKM_ECDSA input), never the SignDoc itself.
+func TestCosmosSignDocReachesTheTokenAsItsSHA256(t *testing.T) {
+	card := newCosmosCard(t)
+	registered := secp256k1SPKI(card.signer.PubKey())
+	signDoc := cosmosFixture(t)
+	coordinator, recorder := allowingCoordinator(t, cosmosRoute(spkiPin(registered)), card)
+	if _, err := coordinator.Execute(context.Background(), cosmosRequest(signDoc)); err != nil {
+		t.Fatalf("a canonical SignDoc signed by the registered key was refused: %v (audit %v)", err, outcomes(recorder))
+	}
+	want := sha256.Sum256(signDoc)
+	if len(card.signed) != 1 || !bytes.Equal(card.signed[0], want[:]) {
+		t.Fatalf("DEFECT: the token was handed %x, want sha256(SignDoc) = %x", card.signed, want)
 	}
 }
