@@ -453,8 +453,8 @@ class BootstrapRefusal(unittest.TestCase):
         out = io.StringIO()
         manifest = chain
         with patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
-                patch.object(enrol, "identity", lambda journal, directory, run: None), \
-                patch.object(enrol, "recheck_signing_key", lambda journal, directory, run: None), \
+                patch.object(enrol, "identity", lambda *a, **k: self.fail("TPM identity probe reached before the refusal")), \
+                patch.object(enrol, "recheck_signing_key", lambda *a, **k: self.fail("TPM signing-key probe reached before the refusal")), \
                 patch.object(enrol, "check_manifest", lambda directory, chain_, root_key, typed, document, replace_=None: manifest), \
                 patch.object(enrol, "sole_node_replacement", lambda envelopes, root_key, node_id: sole), \
                 patch.object(enrol, "first_epoch", lambda envelopes, root_key, node_id: counter), \
@@ -488,6 +488,13 @@ class BootstrapRefusal(unittest.TestCase):
         self.assertIn("requires --bootstrap", result["error"])
         self.assertEqual(result["writes"], [])
         self.assertEqual(os.stat(self.d + "/journal.json").st_mtime_ns, before)
+
+    def test_commit_with_no_journal_does_not_create_one(self):
+        os.unlink(self.d + "/journal.json")
+        with patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}):
+            with self.assertRaisesRegex(enrol.Refused, "run `enrol init` first"):
+                enrol.commit(self.d, [], "root_key", "typed", None, None, None)
+        self.assertEqual(os.listdir(self.d), ["bundle.json"])
 
     def test_a_replacement_refuses_before_any_write(self):
         """The manifest is a replacement (--replace typed): its old node held the history, so it is not a first bring-up.
@@ -586,7 +593,7 @@ class BootstrapRefusal(unittest.TestCase):
                 patch.object(enrol, "run_probe_as_sync", lambda config: ([], ["no other node exists"])), \
                 patch.object(enrol, "define_first_counter",
                              lambda config, manifest, probed, directory, owner_auth, bootstrap, run, sole_replacement: 0), \
-                patch.object(enrol, "Journal", lambda directory, node_id: Doc()), \
+                patch.object(enrol, "Journal", lambda directory, node_id, **kwargs: Doc()), \
                 patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
                 patch.object(enrol, "_no_sync_process", lambda run: None):
             try:
@@ -597,6 +604,6 @@ class BootstrapRefusal(unittest.TestCase):
         self.assertIsNone(result["error"], result["error"])
         self.assertEqual(result["epoch"], (1, membership.digest(manifest)))
         # the guard ran (nothing written between check_manifest and install_config), and the steps did
-        self.assertListEqual(writes, ["identity", "signing_key", "check_manifest", "install_config",
+        self.assertListEqual(writes, ["check_manifest", "identity", "signing_key", "install_config",
                                       "hand_over", "store_documents", "define_anchors", "anchor"])
         self.assertFalse(os.path.lexists(self.d + "/restore-pending"))
