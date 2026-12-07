@@ -598,12 +598,58 @@ def idle_esp(work, agreed):
     sh("systemctl", "daemon-reload")
 
     # AC2: no mount at the check's first run still fails it closed, by the document's path: a failed efi.mount, then none
-    for case in ("efi.mount fails (What= missing)", "no efi.mount or efi.automount at all"):
-        sh("systemctl", "stop", "regalia-site-check.service", "efi.mount", check=False)
+    def unmounted(seconds):
+        """AC2's precondition (regalia-kms-p8ny): efi.mount inactive (the idled() control) and nothing mounted at /efi, not
+        even the automount's autofs. A daemon-reload does not unmount an active mount, and an armed efi.automount mounts
+        the What= it had on the next access: run 47693917034 started the check over the MUTANT's bind, which read the
+        moved document and refused it (status 2), not the failed mount AC2 is about (226)."""
+        return until(lambda: show("efi.mount", "ActiveState")["ActiveState"] == "inactive"
+                     and sh("mountpoint", "-q", ESP, check=False).returncode != 0, seconds, 0.5) is True
+
+    def at_efi():
+        return (show("efi.mount", "ActiveState", "What"), sh("findmnt", "-n", ESP, check=False).stdout.strip())
+
+    def bound_again():
+        """A fresh bind of the backing directory, holding the moved document, as the MUTANT step leaves it: the state a
+        stale mount would carry into AC2 (an access to /efi through the armed automount mounts it)."""
+        on_backing.write_bytes(moved)
+        mount_unit(backing)
+        sh("systemctl", "daemon-reload")
+        sh("systemctl", "reset-failed", "efi.mount", "efi.automount", check=False)
+        sh("systemctl", "start", "efi.automount")
+        try:
+            os.listdir(ESP)
+        except OSError:
+            pass
+        return until(lambda: show("efi.mount", "ActiveState")["ActiveState"] == "active", 10, 0.5) is True
+
+    def stop_for_ac2():
+        """regalia-kms-p8ny: the automount too, and with check on. Left armed, it keeps its autofs at /efi and mounts the old
+        What= on the next access, so the case would not start from a failed mount."""
+        sh("systemctl", "stop", "regalia-site-check.service", "efi.automount", "efi.mount")
+
+    # the mutant, in the test: AC2's old stop (site-check and efi.mount, efi.automount left armed), then an access to
+    # /efi. The precondition must refuse it: the old bind is back, or the autofs is still there.
+    ok(bound_again(), "AC2 setup: a fresh bind of the backing directory at /efi, through the automount", at_efi())
+    sh("systemctl", "stop", "regalia-site-check.service", "efi.mount", check=False)
+    try:
+        os.listdir(ESP)
+    except OSError:
+        pass
+    ok(not unmounted(3), "MUTANT (efi.automount left armed): AC2's precondition refuses /efi as it is", at_efi())
+    # the first case three times, each from a fresh bind, so one lucky pass does not count
+    cases = ["efi.mount fails (What= missing), run %d of 3" % i for i in (1, 2, 3)] + ["no efi.mount or efi.automount at all"]
+    for case in cases:
         if case.startswith("efi.mount fails"):
+            bound = bound_again()
+            stop_for_ac2()
+            ok(bound and unmounted(30), "AC2 precondition (%s): site-check, efi.automount and efi.mount stopped; efi.mount "
+               "inactive and nothing mounted at /efi before What= is rewritten" % case.split(", ")[1], (bound, at_efi()))
             mount_unit(work / "no-such-esp")
             sh("systemctl", "daemon-reload")
+            sh("systemctl", "start", "efi.automount")           # armed again, now over the mount that fails
         else:
+            sh("systemctl", "stop", "regalia-site-check.service", "efi.mount", check=False)
             esp_fixture_down()
         sh("systemctl", "reset-failed", "regalia-site-check.service", "efi.mount", check=False)
         if SITE_PROM.exists():
