@@ -56,7 +56,7 @@ func TestRepositoryPolicyFileLoads(t *testing.T) {
 // equally consistent with a loader that refuses everything.
 func TestPolicyLoaderRejectsUnknownFieldsAndTrailingDocuments(t *testing.T) {
 	const policyEntry = `{"id":"p","object_id":"o","purpose":"sign","environment":"production",` +
-		`"operation":"sign","algorithm":"secp256k1","content_types":["application/octet-stream"],` +
+		`"operation":"sign","algorithm":"p256","content_types":["application/octet-stream"],` +
 		`"max_payload_bytes":1024,"max_future_seconds":60}`
 	sound := `{"schema_version":1,"policies":[` + policyEntry + `]}`
 

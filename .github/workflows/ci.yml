@@ -916,6 +916,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # regalia-kms-bze.1: the console funding-wallet fixtures (internal/policy/testdata/cosmos-msgs) are the bytes
+      # the chain's own generated bindings write -- the Akash fork of the Cosmos SDK and pkg.akt.dev/go, pinned in
+      # tools/cosmosmsgfixtures/go.mod -- never an encoder in this repository. That module has no go.sum: every module
+      # this resolves is checked against the Go checksum database. A mismatch prints both encodings.
+      - name: The console message fixtures are what the upstream bindings generate
+        working-directory: tools/cosmosmsgfixtures
+        run: GOFLAGS=-mod=mod go run . -check ../../internal/policy/testdata/cosmos-msgs
+
       - name: Restore simd built from the pinned commit
         id: simd-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

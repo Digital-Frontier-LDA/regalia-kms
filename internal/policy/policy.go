@@ -1,5 +1,11 @@
 // Package policy evaluates server-owned, purpose-bound rules before any
 // hardware operation is invoked.
+//
+// No blind chain signing: a policy that admits Cosmos SignDocs must carry a Cosmos section, and a
+// secp256k1 sign policy must carry one whatever it admits. One residual is known and documented
+// (COSMOS-SUPPORT.md): a p256 sign policy with no Cosmos section still loads, because p256 also
+// signs release digests, so a p256 key that is a Cosmos secp256r1 account is protected only if its
+// policy names the section.
 package policy
 
 import (
@@ -44,11 +50,26 @@ type Coin struct {
 	Amount uint64
 }
 
+// CosmosMessage is one parsed message. Source is the account whose authority it uses; Destination is
+// the type's counterparty (MsgSend's recipient, MsgDelegate's validator, a grant's grantee, a lease's
+// provider, ...; COSMOS-SUPPORT.md lists it per type) and is empty for a type that has none. Amounts
+// are the coins it moves or grants authority over.
+//
+// The last four fields are set only by the types that carry them (regalia-kms-bze.1), and each is
+// judged against the type's MessageRules entry (regalia-kms-bze.2): Authorization is a MsgGrant's
+// authorization type, a MsgGrantAllowance's allowance type, or the msg_type_url a MsgRevoke revokes;
+// Scopes are escrow scopes (a DepositAuthorization's, a MsgAccountDeposit account's); DepositSources
+// are where a deposit's funds come from; Inner are the messages a MsgExec executes, parsed by the
+// same rules, one level deep.
 type CosmosMessage struct {
-	Type        string
-	Source      string
-	Destination string
-	Amounts     []Coin
+	Type           string
+	Source         string
+	Destination    string
+	Amounts        []Coin
+	Authorization  string
+	Scopes         []string
+	DepositSources []string
+	Inner          []CosmosMessage
 }
 
 // CosmosTransaction must be produced by a trusted parser from the complete
@@ -76,6 +97,36 @@ type CosmosPolicy struct {
 	MaxFee            map[string]uint64
 	MaxPerTransaction map[string]uint64
 	MaxPerDay         map[string]uint64
+	// MessageRules gives every listed message type other than MsgSend and MsgDelegate its explicit
+	// dimensions (regalia-kms-bze.2), keyed by type URL. MsgSend and MsgDelegate keep the top-level
+	// Destinations; every other type is judged by its own rule and nothing else, so a listed type with
+	// no rule refuses to load, and so does a rule that leaves one of its type's dimensions empty.
+	MessageRules map[string]CosmosMessageRule
+}
+
+// CosmosMessageRule is one message type's dimensions. A dimension the type does not have must be left
+// empty, and one it has must be listed, with no wildcard and no duplicate (the loader refuses
+// otherwise). Which dimensions each type has is cosmosMessageSpecs, documented in COSMOS-SUPPORT.md.
+type CosmosMessageRule struct {
+	// Counterparties are the allowed values of the type's counterparty (CosmosMessage.Destination): a
+	// grant's grantee, a lease's provider, MsgMintACT's recipient, a deposit's escrow-account owner.
+	// For MsgExec they are the granters whose authority it may exercise, judged against each executed
+	// message's own source.
+	Counterparties []string `json:"counterparties,omitempty"`
+	// Authorizations are the authorization types a MsgGrant may grant, the allowance types a
+	// MsgGrantAllowance may grant, or the msg_type_urls a MsgRevoke may revoke.
+	Authorizations []string `json:"authorizations,omitempty"`
+	// Scopes are the escrow scopes ("deployment", "bid") a DepositAuthorization or a MsgAccountDeposit
+	// may name.
+	Scopes []string `json:"scopes,omitempty"`
+	// DepositSources are the deposit sources ("balance", "grant") a deposit may draw on.
+	DepositSources []string `json:"deposit_sources,omitempty"`
+	// InnerTypes are the message types a MsgExec may execute. Each needs its own rule, and none may be
+	// MsgExec, MsgSend or MsgDelegate.
+	InnerTypes []string `json:"inner_types,omitempty"`
+	// ZeroValue must be true for a type that moves no coins, and false for every other: a type is
+	// allowed to move nothing only where the policy says so by name.
+	ZeroValue bool `json:"zero_value,omitempty"`
 }
 
 type Policy struct {
@@ -196,6 +247,15 @@ type compiledPolicy struct {
 	messages     map[string]struct{}
 	destinations map[string]struct{}
 	sources      map[string]struct{}
+	rules        map[string]compiledMessageRule
+}
+
+type compiledMessageRule struct {
+	counterparties map[string]struct{}
+	authorizations map[string]struct{}
+	scopes         map[string]struct{}
+	depositSources map[string]struct{}
+	innerTypes     map[string]struct{}
 }
 
 func New(policies []Policy, state State, now func() time.Time) (*Engine, error) {
@@ -240,9 +300,17 @@ func New(policies []Policy, state State, now func() time.Time) (*Engine, error) 
 			compiled.messages = stringSet(policy.Cosmos.MessageTypes)
 			compiled.destinations = stringSet(policy.Cosmos.Destinations)
 			compiled.sources = stringSet(policy.Cosmos.Sources)
-			if len(compiled.chains) == 0 || len(compiled.accounts) == 0 || len(compiled.messages) == 0 || len(compiled.destinations) == 0 || len(compiled.sources) == 0 ||
+			// THE TOP-LEVEL DESTINATIONS ARE MsgSend's AND MsgDelegate's (regalia-kms-bze.2). Every other
+			// type names its counterparties in its own message rule, so a policy listing neither of the
+			// two transfer types has no top-level destination to require, and may not set one: a list
+			// that governs nothing would read as a control.
+			transfers := listsLegacyTransfer(policy.Cosmos.MessageTypes)
+			if len(compiled.chains) == 0 || len(compiled.accounts) == 0 || len(compiled.messages) == 0 || (transfers && len(compiled.destinations) == 0) || len(compiled.sources) == 0 ||
 				policy.Cosmos.MaxGasLimit == 0 || len(policy.Cosmos.MaxFee) == 0 || len(policy.Cosmos.MaxPerTransaction) == 0 || len(policy.Cosmos.MaxPerDay) == 0 {
 				return nil, errors.New("Cosmos policy dimensions must be explicit")
+			}
+			if !transfers && len(policy.Cosmos.Destinations) != 0 {
+				return nil, errors.New("Cosmos destinations govern only MsgSend and MsgDelegate; name other types' counterparties in their message rules")
 			}
 			if len(compiled.chains) != len(policy.Cosmos.ChainIDs) || len(compiled.accounts) != len(policy.Cosmos.AccountNumbers) ||
 				len(compiled.messages) != len(policy.Cosmos.MessageTypes) || len(compiled.destinations) != len(policy.Cosmos.Destinations) || len(compiled.sources) != len(policy.Cosmos.Sources) {
@@ -271,6 +339,30 @@ func New(policies []Policy, state State, now func() time.Time) (*Engine, error) 
 			if len(policy.Cosmos.MaxPerTransaction) != len(policy.Cosmos.MaxPerDay) {
 				return nil, errors.New("Cosmos daily and transaction denominations must match")
 			}
+			rules, err := compileMessageRules(policy.Cosmos)
+			if err != nil {
+				return nil, err
+			}
+			compiled.rules = rules
+		} else if _, cosmosContent := compiled.contentTypes[CosmosSignDocContentType]; cosmosContent {
+			// NO BLIND COSMOS SIGNING (regalia-kms-bze.2). A policy that admits SignDocs with no Cosmos
+			// section would load with no chain, account, message, destination, amount or fee limit applied:
+			// every transaction the key's caller builds. Such a policy is refused here, not merely denied
+			// request by request, so it cannot be deployed. This holds for every key type. (chain.go's
+			// checkChainContent, regalia-kms-bze.8, leaves Cosmos content to this block.)
+			return nil, fmt.Errorf("policy %q lists %s with no Cosmos section: a SignDoc would be signed unread", policy.ID, CosmosSignDocContentType)
+		} else if policy.Operation == "sign" && policy.Algorithm == "secp256k1" {
+			// A secp256k1 KEY IS A CHAIN KEY, AND SIGNS ONLY WHAT A CHAIN SECTION HAS READ (regalia-kms-bze.2,
+			// the #806 review). The token signs secp256k1 with pre-hashed ECDSA, so a section-less policy
+			// admitting a digest or opaque bytes would sign SHA-256(SignDoc) handed over as a digest: a valid
+			// Cosmos signature over a transaction no policy read. This KMS has no non-chain secp256k1 use
+			// (CONFIGURATIONS.md: "secp256k1 sign (Cosmos)"), so the key type alone decides it.
+			//
+			// p256 IS NOT REFUSED HERE, AND THAT IS A RESIDUAL. p256 signs release and artifact digests, so
+			// a section-less p256 sign policy still loads -- and a Cosmos chain can accept secp256r1 account
+			// keys. A p256 key that is a chain account must carry a Cosmos section; nothing here can tell
+			// such a key from a release key (COSMOS-SUPPORT.md, "Blind-signing residual").
+			return nil, fmt.Errorf("policy %q signs with secp256k1, a chain key, with no Cosmos section: a transaction digest would be signed unread", policy.ID)
 		}
 		engine.policies[key] = compiled
 	}
@@ -430,9 +522,9 @@ const (
 	RuleCosmosTransaction = "cosmos-transaction" // no parsed transaction, or one carrying no messages
 	RuleCosmosChain       = "cosmos-chain"       // a chain ID the policy does not list
 	RuleCosmosAccount     = "cosmos-account"     // an account number the policy does not list
-	RuleCosmosMessage     = "cosmos-message"     // a message type the policy does not list, or one moving no coins
-	RuleCosmosDestination = "cosmos-destination" // a destination the policy does not list
-	RuleCosmosSource      = "cosmos-source"      // a source the policy does not list
+	RuleCosmosMessage     = "cosmos-message"     // a message type the policy does not list, a value-bearing one moving no coins, or a type-specific dimension (authorization, scope, deposit source, executed type) its rule does not list
+	RuleCosmosDestination = "cosmos-destination" // a destination or per-type counterparty the policy does not list
+	RuleCosmosSource      = "cosmos-source"      // a source the policy does not list, or a MsgExec granter its rule does not list
 	RuleCosmosAmount      = "cosmos-amount"      // an unknown denomination, a zero amount, or more than the per-transaction cap
 	RuleCosmosGas         = "cosmos-gas"         // no gas limit, or one over the cap
 	RuleCosmosFee         = "cosmos-fee"         // a fee in an unknown denomination, of zero, or over the cap
@@ -460,23 +552,40 @@ func (policy compiledPolicy) validateCosmos(transaction *CosmosTransaction) (map
 	// ONE DIMENSION AT A TIME, ACROSS EVERY MESSAGE. A single loop that checked each message in full
 	// would report the first message's amount before the second message's destination, and the rule
 	// order CosmosRules promises would hold only for single-message transactions.
+	//
+	// A MsgExec's executed messages are judged in the same passes as the message carrying them
+	// (regalia-kms-bze.2): their shape under cosmos-message, their counterparties under
+	// cosmos-destination, their granters under cosmos-source, and their coins in the same totals.
 	for _, message := range transaction.Messages {
-		if _, ok := policy.messages[message.Type]; !ok || len(message.Amounts) == 0 {
+		if _, ok := policy.messages[message.Type]; !ok || !policy.messageShapeAllowed(message) {
 			return nil, RuleCosmosMessage
 		}
 	}
 	for _, message := range transaction.Messages {
-		if _, ok := policy.destinations[message.Destination]; !ok {
-			return nil, RuleCosmosDestination
+		for _, judged := range withExecuted(message) {
+			if !policy.destinationAllowed(judged) {
+				return nil, RuleCosmosDestination
+			}
 		}
 	}
 	for _, message := range transaction.Messages {
 		if _, ok := policy.sources[message.Source]; !ok {
 			return nil, RuleCosmosSource
 		}
+		// AN EXECUTED MESSAGE'S SOURCE IS THE GRANTER whose authority the MsgExec exercises, not this
+		// key: it is judged against the MsgExec rule's counterparties, never the policy's sources.
+		for _, executed := range message.Inner {
+			if _, ok := policy.rules[typeMsgExec].counterparties[executed.Source]; !ok {
+				return nil, RuleCosmosSource
+			}
+		}
 	}
 	totals := make(map[string]uint64)
+	var moving []CosmosMessage
 	for _, message := range transaction.Messages {
+		moving = append(moving, withExecuted(message)...)
+	}
+	for _, message := range moving {
 		for _, coin := range message.Amounts {
 			maximum, known := policy.policy.Cosmos.MaxPerTransaction[coin.Denom]
 			if !known || coin.Amount == 0 || coin.Amount > maximum || ^uint64(0)-totals[coin.Denom] < coin.Amount {

@@ -106,7 +106,7 @@ func concat(parts ...[]byte) []byte {
 // decodes as garbage or not at all, and the failure looks exactly like the over-wide guard the
 // control exists to rule out — same symptom, opposite cause.
 func TestAMultiCoinSendSurvivesACoinPast127Bytes(t *testing.T) {
-	long := strings.Repeat("d", 200)
+	long := strings.Repeat("d", 128) // a two-byte length, and the longest denom the chain accepts (ValidateDenom)
 	body := concat(
 		encodeString(1, "from"),
 		encodeString(2, "dst1"),
