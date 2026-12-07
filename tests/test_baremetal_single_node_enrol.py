@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import types
@@ -61,6 +62,83 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
 
     def test_mutant_later_single_node_enrolment_without_a_heartbeat_is_refused_before_any_write(self):
         self.replacement("gap")
+
+    def test_epoch_one_lost_disk_with_an_advanced_counter_refuses_before_writes(self):
+        self.epoch_one_resume(lost_disk=True, sequence=1)
+
+    def test_epoch_one_lost_disk_with_a_zero_counter_refuses_before_writes(self):
+        self.epoch_one_resume(lost_disk=True, sequence=0)
+
+    def test_epoch_one_resumes_on_the_same_disk_at_heartbeat_zero(self):
+        self.epoch_one_resume(lost_disk=False, sequence=0)
+
+    def epoch_one_resume(self, lost_disk, sequence):
+        p = self.prepare()
+        self.assertEqual(p.status, 0, p.stderr.getvalue())
+        with open(p.candidate_path) as f:
+            man = json.load(f)
+        chain = [tm.sign(man, tm.ROOT)]
+        expected = (1, membership.digest(man))
+        site, etc, example = self.site()
+        state = example["state_dir"]
+        chrony = self.d + "/etc-chrony"
+        # Preserve only valid pre-commit identity material. A bare replacement disk cannot regenerate the
+        # original identities against this TPM and chain. The test exercises commit even if it is given them.
+        before_commit = self.d + "/before-commit"
+        shutil.copytree(self.dir, before_commit)
+        sync_calls = []
+
+        def commit(bootstrap, run):
+            def as_sync(config, envelopes, **kwargs):
+                sync_calls.append(config)
+                return enrol.anchor_and_store(config, envelopes, run=run, **kwargs)
+
+            return enrol.commit(self.dir, chain, p.root, enrol.fingerprint(p.root), p.document, site, example,
+                                as_sync=as_sync, out=io.StringIO(), bootstrap=bootstrap, ownerauth_given=p.given,
+                                probe=lambda config: ([], []), run=run)
+
+        with self.installed(etc, p.public, p.signature_path):
+            self.assertEqual(commit(True, subprocess.run), expected)
+            here = node.Node(node.load(etc + "node.json"))
+            counter = node.heartbeat_counter(here.cfg)
+            if sequence:
+                counter.advance(sequence)
+            self.assertEqual(counter.value(), sequence)
+            self.assertEqual(here.anchor().record(), expected)
+            self.assertTrue(os.path.isfile(here.path("membership.json")))
+            sync_calls.clear()
+            if lost_disk:
+                for directory in (self.dir, etc, state, chrony):
+                    shutil.rmtree(directory)
+                shutil.copytree(before_commit, self.dir)
+                self.assertIsNone(enrol.Journal(self.dir, "a", create=False).state("heartbeat_first"))
+                before = self.config_inventory(self.dir, etc, state, chrony)
+                nv_before = self.nv_indices()
+                run = unittest.mock.Mock(wraps=subprocess.run)
+                with self.assertRaises((enrol.Refused, membership.Refused)) as refused:
+                    commit(False, run)
+                with self.subTest(check="no filesystem writes"):
+                    self.assertFalse(os.path.lexists(etc + "restore-pending"))
+                    self.assertFalse(os.path.lexists(etc + "node.json"))
+                    self.assertFalse(os.path.lexists(state))
+                    self.assertEqual(self.config_inventory(self.dir, etc, state, chrony), before)
+                with self.subTest(check="only read-only TPM probes"):
+                    self.assertEqual([call.args[0][0] for call in run.call_args_list], ["tpm2_nvreadpublic"] * 2)
+                    self.assertEqual(self.nv_indices(), nv_before)
+                    self.assertEqual(sync_calls, [])
+                self.assertIn("no membership store", str(refused.exception))
+                self.assertIn("re-enrolment is replacement, #76", str(refused.exception))
+                self.assertIn("Nothing was written", str(refused.exception))
+            else:
+                # The last journal write was interrupted after the counter was defined at zero.
+                enrol.Journal(self.dir, "a", create=False).started("heartbeat_first")
+                self.assertEqual(commit(False, subprocess.run), expected)
+                self.assertEqual(sync_calls, [etc + "node.json"])
+                self.assertFalse(os.path.lexists(etc + "restore-pending"))
+                first = enrol.Journal(self.dir, "a", create=False)
+                self.assertEqual(first.state("heartbeat_first"), "done")
+                self.assertIsNone(first.get("heartbeat_first")["sequence"])
+                self.assertEqual(counter.value(), 0)
 
     def nv_indices(self):
         result = subprocess.run(["tpm2_getcap", "handles-nv-index"], check=True, capture_output=True, text=True)
@@ -449,23 +527,32 @@ class BootstrapRefusal(unittest.TestCase):
         with open(self.d + "/bundle.json", "w") as f:
             f.write("{}")
 
-    def run_commit(self, chain, bootstrap=True, sole=None, replace=None, counter=None):
+    def example(self):
+        with open(os.path.join(enrol.PACKAGE_ROOT, "deploy/baremetal/node.example.json")) as f:
+            return dict(json.load(f), tcti="device:/dev/tpmrm1", nv_heartbeat="0x01500020")
+
+    def run_commit(self, chain, bootstrap=True, sole=None, replace=None, counter=None, present=()):
         out = io.StringIO()
         manifest = chain
+
+        def run(argv, *, capture_output, env):
+            self.assertEqual(argv[0], "tpm2_nvreadpublic")
+            return subprocess.CompletedProcess(argv, 0 if int(argv[1], 16) in present else 1)
+
         with patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
-                patch.object(enrol, "identity", lambda journal, directory, run: None), \
-                patch.object(enrol, "recheck_signing_key", lambda journal, directory, run: None), \
+                patch.object(enrol, "identity", lambda *a, **k: self.fail("TPM identity probe reached before the refusal")), \
+                patch.object(enrol, "recheck_signing_key", lambda *a, **k: self.fail("TPM signing-key probe reached before the refusal")), \
                 patch.object(enrol, "check_manifest", lambda directory, chain_, root_key, typed, document, replace_=None: manifest), \
                 patch.object(enrol, "sole_node_replacement", lambda envelopes, root_key, node_id: sole), \
                 patch.object(enrol, "first_epoch", lambda envelopes, root_key, node_id: counter), \
                 patch.object(enrol, "commit_owner_auth", lambda *a, **k: None), \
                 patch.object(enrol, "signing_note", lambda directory, manifest_: None), \
-                patch.object(enrol, "hold_restore_pending", lambda *a, **k: False), \
+                patch.object(enrol, "hold_restore_pending", lambda *a, **k: self.fail("restore-pending reached before the refusal")), \
                 patch.object(enrol, "install_config", lambda *a, **k: self.fail("install_config wrote before the refusal")):
             result = {"error": None, "writes": None}
             try:
-                enrol.commit(self.d, [object()], "root_key", "typed", None, None, None,
-                             bootstrap=bootstrap, replace=replace, out=out,
+                enrol.commit(self.d, [object()], nt.ROOT, "typed", None, nt.SITE, self.example(),
+                             bootstrap=bootstrap, replace=replace, out=out, run=run,
                              as_sync=lambda config, chain_, owner_auth=None: self.fail("the sync step wrote before the refusal"))
             except (enrol.Refused, membership.Refused) as error:
                 result["error"] = str(error)
@@ -480,6 +567,29 @@ class BootstrapRefusal(unittest.TestCase):
                                   "topology": {"profile": membership.SINGLE_NODE}}, counter=1)
         self.assertIn("--bootstrap is the network's genesis", result["error"])
         self.assertEqual(result["writes"], [])
+
+    def test_single_node_epoch_one_without_bootstrap_refuses_before_any_write(self):
+        manifest = {"schema": membership.SCHEMA_V5, "epoch": 1, "topology": {"profile": membership.SINGLE_NODE}}
+        before = os.stat(self.d + "/journal.json").st_mtime_ns
+        result = self.run_commit(manifest, bootstrap=False, counter=1)
+        self.assertIn("requires --bootstrap", result["error"])
+        self.assertEqual(result["writes"], [])
+        self.assertEqual(os.stat(self.d + "/journal.json").st_mtime_ns, before)
+
+    def test_epoch_one_with_only_one_heartbeat_index_refuses_before_any_write(self):
+        manifest = {"schema": membership.SCHEMA_V5, "epoch": 1, "topology": {"profile": membership.SINGLE_NODE}}
+        before = os.stat(self.d + "/journal.json").st_mtime_ns
+        result = self.run_commit(manifest, bootstrap=False, counter=1, present={0x1500020})
+        self.assertIn("half defined", result["error"])
+        self.assertEqual(result["writes"], [])
+        self.assertEqual(os.stat(self.d + "/journal.json").st_mtime_ns, before)
+
+    def test_commit_with_no_journal_does_not_create_one(self):
+        os.unlink(self.d + "/journal.json")
+        with patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}):
+            with self.assertRaisesRegex(enrol.Refused, "run `enrol init` first"):
+                enrol.commit(self.d, [], "root_key", "typed", None, None, None)
+        self.assertEqual(os.listdir(self.d), ["bundle.json"])
 
     def test_a_replacement_refuses_before_any_write(self):
         """The manifest is a replacement (--replace typed): its old node held the history, so it is not a first bring-up.
@@ -578,7 +688,7 @@ class BootstrapRefusal(unittest.TestCase):
                 patch.object(enrol, "run_probe_as_sync", lambda config: ([], ["no other node exists"])), \
                 patch.object(enrol, "define_first_counter",
                              lambda config, manifest, probed, directory, owner_auth, bootstrap, run, sole_replacement: 0), \
-                patch.object(enrol, "Journal", lambda directory, node_id: Doc()), \
+                patch.object(enrol, "Journal", lambda directory, node_id, **kwargs: Doc()), \
                 patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
                 patch.object(enrol, "_no_sync_process", lambda run: None):
             try:
@@ -589,6 +699,6 @@ class BootstrapRefusal(unittest.TestCase):
         self.assertIsNone(result["error"], result["error"])
         self.assertEqual(result["epoch"], (1, membership.digest(manifest)))
         # the guard ran (nothing written between check_manifest and install_config), and the steps did
-        self.assertListEqual(writes, ["identity", "signing_key", "check_manifest", "install_config",
+        self.assertListEqual(writes, ["check_manifest", "identity", "signing_key", "install_config",
                                       "hand_over", "store_documents", "define_anchors", "anchor"])
         self.assertFalse(os.path.lexists(self.d + "/restore-pending"))

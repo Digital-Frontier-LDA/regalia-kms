@@ -541,10 +541,17 @@ An update is three documents:
    with the PCR-signing key (so the PIN and the disk unseal under it with no reseal), and write the
    CURRENT + NEXT document. `measurements.transition(old, new)` must say `approve`.
 2. **Approve.** The root's operator computes `measurements.version(document)` from the file in hand, at
-   signing time, and the root signs manifest N+1 with that as `policy_version`. Give both to one node,
-   `sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json --chain CHAIN.json --documents
-   DOC.json` (as regalia-sync it puts the document, commits the epoch through the node's Store and republishes the
-   chain); sync brings both to every other node (#332). (`deliver` replaces #199's retired `authority accept`.)
+   signing time, and the root signs manifest N+1 with that as `policy_version`. Copy the chain and document to
+   one node and set `DELIVERY` to the absolute path of the directory containing them.
+
+   ```bash
+   (cd /usr/lib/regalia-kms &&
+       sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json \
+           --chain "$DELIVERY/CHAIN.json" --documents "$DELIVERY/DOC.json")
+   ```
+
+   As regalia-sync, `deliver` puts the document, commits the epoch through the node's Store and republishes
+   the chain. Sync brings both to every other node (#332). (`deliver` replaces #199's retired `authority accept`.)
 3. **One node at a time.** On each node, in the order of the node IDs, `rollout.may_reboot(...)` must
    pass before the reboot: an update is approved for this node and it is not yet on NEXT; every node
    before it has been seen back on NEXT by this node's own verifier; and every peer that will have to
@@ -1400,3 +1407,606 @@ site field `service_mesh.authority` are gone: a site file that still names one i
   `clear-pin-latch` (manifest.py's) removes it, after the credential is fixed.
 - **Time:** a node signs only under authenticated time (`authtime`, NTS-only chrony; fail closed, each
   transition on the time trail, #303).
+
+## 9. Staging TEST genesis material (regalia-kms-223)
+
+For a staging box only, never a production genesis. `deploy.baremetal` verifies the genesis records but does not
+write them; regalia-ceremony's `offline-keys.py` writes them with the sealed offline root. A staging box under a TEST
+root gets the same records from `deploy/baremetal/testgenesis.py`.
+
+Start with a freshly installed staging node. Finish [firmware setup](#2-firmware-settings-rbsu--ilo),
+including appending the TEST Secure Boot certificate to db, and [OS setup](#3-operating-system-debian-13),
+including enrolling the LUKS recovery key and keeping its card at the console. Attach exactly one
+SmartCard-HSM. Have an Ed25519 SSH host key in persistent storage for `enrol init`. This section is
+for first bring-up. [Revocation and replacement (#76)](https://github.com/Digital-Frontier-LDA/regalia-kms/issues/76)
+is the intended recovery for an epoch-1 single-node host that loses its disk. A surviving TPM
+requires a retire/re-anchor step that has yet to be demonstrated (regalia-kms-s6fu).
+
+### Verify the staging UKI before generation
+
+On the build verifier, use the exact signed TEST UKI selected for staging and its build record. Set `UKI` and
+`RECORD` to those files. Set `TEST_INITRD_PUB`, `TEST_SYSTEM_PUB` and `TEST_SB_CERT` to the trusted
+public inputs from the staging build. On a Debian verifier, install `python3`, `python3-cryptography`,
+`openssl`, `sbsigntool` (for `sbverify`), `zstd` and `lz4` (for those initrd formats).
+Use the default initrd inventory. `enrol commit` re-reviews the image with that inventory and
+has no override. From the approved checkout, run in Bash:
+
+```bash
+python3 -Es -m deploy.baremetal.uki verify --image "$UKI" --record "$RECORD" \
+    --initrd-pub "$TEST_INITRD_PUB" --system-pub "$TEST_SYSTEM_PUB" \
+    --secure-boot-cert "$TEST_SB_CERT" --print-record-sha256
+```
+
+Stop if verification fails. Keep the printed `Verified build record SHA-256` with the verification evidence.
+On the owner machine, set `VERIFIED_RECORD_SHA256` to the 64-hex digest from that line.
+It covers the exact bytes that the verifier parsed. Pass it as `--verified-record-sha256`, along with the same
+UKI and record files. The generator checks both file bindings before reading the TEST root key.
+
+### Prepare both TEST owner recipients
+
+Use two TEST OpenPGP keys with usable encryption subkeys. Put both public keys in the dedicated TEST GnuPG home
+used by `owner contribute`. Use `gpg --homedir "$TEST_ENCRYPT_HOME" --with-colons --with-fingerprint
+--with-subkey-fingerprint --list-keys` to confirm that each encryption subkey fingerprint belongs to its supplied
+primary. Use the full uppercase fingerprints. In a fresh private scratch directory, exercise the exact subkeys
+from the contribution keyring. Independently decrypt the probe with each TEST decryption home, each holding only
+its own decryption key:
+
+```bash
+CHECK=$(mktemp -d) &&
+printf 'TEST recipient probe\n' > "$CHECK/probe.txt" &&
+gpg --homedir "$TEST_ENCRYPT_HOME" --batch --trust-model always --encrypt \
+    --recipient "${MAIN_SUBKEY}!" --recipient "${BACKUP_SUBKEY}!" \
+    --output "$CHECK/probe.gpg" "$CHECK/probe.txt" &&
+gpg --homedir "$TEST_MAIN_HOME" --decrypt --output "$CHECK/main.txt" "$CHECK/probe.gpg" &&
+cmp "$CHECK/probe.txt" "$CHECK/main.txt" &&
+gpg --homedir "$TEST_BACKUP_HOME" --decrypt --output "$CHECK/backup.txt" "$CHECK/probe.gpg" &&
+cmp "$CHECK/probe.txt" "$CHECK/backup.txt"
+```
+
+Proceed only if the probe and both comparisons succeed. Pass the confirmed pairs in main, then backup order.
+
+### Node identity
+
+After adding the TEST certificate to db, select the installed signed staging UKI in the firmware boot menu
+and boot it. At this commissioning boot, open LUKS with the recovery key at the console. Keep the node on
+this boot through activation, PCR collection and commit. Choose `NODE`, the ID to use throughout, and set
+`TEST_SYSTEM_PUB` to the absolute path of the staging system-phase PCR public key on the node. During
+provisioning with `ssh-keygen`, place the Ed25519 host key and its public half at
+`/var/lib/regalia-etc/ssh/ssh_host_ed25519_key{,.pub}` as specified in the
+[persistent file inventory](image/etc-inventory.txt).
+
+In the node console shell, initialize the node and make a private transfer directory:
+
+```bash
+NODE_XFER=$(mktemp -d) &&
+(
+    set -eu
+    cd /usr/lib/regalia-kms
+    sudo python3 -Es -m deploy.baremetal.enrol init --node-id "$NODE" --system-pub "$TEST_SYSTEM_PUB"
+    sudo install -m 0600 -o "$(id -u)" /var/lib/regalia-enrol/bundle.json "$NODE_XFER/bundle.json"
+)
+```
+
+Transfer `bundle.json` over the authenticated staging channel to a private directory on the owner machine.
+Set `OWNER_XFER` to that directory's absolute path, and run from the approved owner checkout:
+
+```bash
+BUNDLE="$OWNER_XFER/bundle.json"
+KEEP="$OWNER_XFER/challenge.keep.json"
+python3 -Es -m deploy.baremetal.enrol challenge --bundle "$BUNDLE" \
+    --out "$OWNER_XFER/challenge.credential" --keep "$KEEP"
+```
+
+Copy only `challenge.credential` back into `$NODE_XFER`. Keep `$KEEP` on the owner machine.
+From the node's console:
+
+```bash
+(
+    set -eu
+    cd /usr/lib/regalia-kms
+    sudo python3 -Es -m deploy.baremetal.enrol activate --credential "$NODE_XFER/challenge.credential" \
+        --out /var/lib/regalia-enrol/activation.json
+    sudo install -m 0600 -o "$(id -u)" /var/lib/regalia-enrol/activation.json "$NODE_XFER/activation.json"
+)
+```
+
+`challenge` and `activate` refuse existing output files. For a new attempt choose new output names
+and keep the bundle, kept challenge and activation from the same exchange.
+
+On the node, read the SHA-256 PCRs of this same boot after the db change. This writes
+`{"0":"<64 lowercase hex>",…,"7":"<64 lowercase hex>"}` without requiring a JSON tool on the node:
+
+```bash
+(
+    set -euo pipefail
+    umask 077
+    {
+        printf '{'
+        for pcr in 0 1 2 3 4 5 6 7; do
+            value=$(sudo cat "/sys/class/tpm/tpm0/pcr-sha256/$pcr" | tr '[:upper:]' '[:lower:]')
+            [[ $value =~ ^[0-9a-f]{64}$ ]]
+            if [ "$pcr" -ne 0 ]; then printf ','; fi
+            printf '"%s":"%s"' "$pcr" "$value"
+        done
+        printf '}\n'
+    } > "$NODE_XFER/PCRS.json"
+)
+```
+
+If a read fails, discard the incomplete survey and repeat on the same boot. Transfer `activation.json` and
+`PCRS.json` to `$OWNER_XFER`. On the owner machine, set `TEST_SYSTEM_PUB` to its own trusted copy of
+the system PCR public key, then check the identity and extract the firmware version from the bundle:
+
+```bash
+ACTIVATION="$OWNER_XFER/activation.json"
+PCRS="$OWNER_XFER/PCRS.json"
+python3 -Es -m deploy.baremetal.enrol entry --bundle "$BUNDLE" --system-pub "$TEST_SYSTEM_PUB" \
+    --keep "$KEEP" --activation "$ACTIVATION" &&
+TPM_FIRMWARE_VERSION=$(jq -er '.tpm_firmware_version | select(test("^[0-9a-f]{16}$"))' "$BUNDLE")
+```
+
+### Generate the TEST bundle
+
+    python3 -I /abs/path/to/checkout/deploy/baremetal/testgenesis.py --root-key HEX --root-pk8 TEST-root.pk8.pem --out DIR --node-id NODE \
+        --site SITE --host-ipv4 ... --prefix N --gateway ... --nic-mac ... --boot-address ... \
+        --owner-underlay ... --owner-address ... --client-cidr ... --monitoring-cidr ... --admin-cidr ... \
+        --audit CIDR:tcp:PORT --nts NAME=CIDR --nts NAME=CIDR \
+        --uki "$UKI" --build-record "$RECORD" --verified-record-sha256 "$VERIFIED_RECORD_SHA256" \
+        --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device /dev/disk/by-partlabel/regalia-root \
+        --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
+
+Use the device path exactly as shown. `enrol commit` renders that literal into `regalia.site.cred`, so another
+spelling for the same volume yields different measured bytes. Use the same node ID as `enrol init`.
+It starts with a lowercase letter.
+
+Run it by its absolute path under `python3 -I`: nothing from the working directory, the environment or the user site
+reaches the module path, and the tool adds the checkout it lives in (found from its own file, never the working
+directory). It writes into DIR (made 0700, or an existing empty directory; every file 0600, every name `TEST-…`): the card
+ceremony record and the root's signing-state directory (TM-3), the offline-keys record with K_A (TM-4), the
+ownerauth record and the node's value (TM-5), the owner, release and SSH keys as plain TEST key files (TM-6), the
+owner's WireGuard pair, its public key also in hex (TM-7), the single-node site file (TM-8), the measurements
+bootstrap document built with `uki.measurement_set` over PCR 7 from the operator's PCR 0-7 survey, PCR 11 from the
+signed build record and PCR 12 from the site credential alone (TM-9), a lockout value (TM-10), and `TEST-SHA256SUMS`.
+The selection matches the shipped initrd's unlock quote. Before it reports success it reads every
+record back and checks it with the existing verifiers: `manifest.card_record_keys`, `cardrecord.verify`,
+`manifest.offline_keys_record`, `ownerauth.verify`, `sitecfg.validate` and `measurements.load`. It makes no SoftHSM, HSM,
+TPM, gpg or network call. `TEST-README.txt` lists the remaining stand-ins, including the release fingerprint and the
+ownerauth envelope digests.
+
+**What it refuses**:
+- a real or ceremony root (`testgenesis.REAL_ROOTS`: the roots regalia-ceremony's writers made for this
+  repository's vectors). It is refused even if it is also on the allow-list, and a caller's own deny-list only adds
+  to it. When a production root exists, its id
+  goes on this list in the same change that records it;
+- any root that is not on the explicit TEST allow-list (`testgenesis.TEST_ROOTS`, the dx7-14 staging root
+  `6df81ed70ee55731…`), an unknown root included. The command line cannot extend the list;
+- a `--root-pk8` that is not the named root's key, is not mode 0600, or is a link;
+- a signed build record whose initrd review did not pass, or whose image pins another root or none
+  (`initrd_review.root_key`, the SHA-256 of the canonical root-key.json: `"<hex>"` or `["<hex>"]`);
+- a `--out` that is not empty, reaches a link, belongs to another user, is writable by group or others, or is inside
+  a git checkout. Give the real path under trusted directories. The generator holds an open descriptor for the
+  validated output directory and writes relative to it.
+
+On failure or interruption the generator attempts to remove the files and directories it created. If any removal
+fails, it reports the remaining names and the bundle is incomplete. Before reporting success it reads every TEST
+key file back and checks its public key against the signed records.
+
+### Sign genesis at the controlling terminal
+
+Set `GENESIS` to the fresh bundle directory and run `(cd "$GENESIS" && sha256sum -c TEST-SHA256SUMS)` before signing.
+`manifest sign` appends to `TEST-signing-state/signing-record.jsonl`, so that file intentionally differs from its
+original checksum after signing.
+
+On the owner machine, set `TEST_ROOT_PK8` to the original TEST root key file and `ROOT` to its pinned public
+key. From the approved checkout in interactive Bash, choose new absolute output paths `PROPOSAL`, `SIGNED`
+and `CHAIN`. Use the same state directory for propose and sign. Type the single-node acknowledgement and
+the two TEST card serials from the bundle at the proposal prompt:
+
+```bash
+(
+    set -euo pipefail
+    test "$(jq -er .root "$GENESIS/TEST-genesis.json")" = "$ROOT"
+    python3 -Es -m deploy.baremetal.manifest propose --genesis --topology single-node --root-key "$ROOT" \
+        --card-record "$GENESIS/TEST-cards.record.json" --measurements "$GENESIS/TEST-measurements.json" \
+        --state-dir "$GENESIS/TEST-signing-state" --offline-keys-record "$GENESIS/TEST-offline-keys.record.json" \
+        --system-pub "$TEST_SYSTEM_PUB" --owner-wg-pub "$(cat "$GENESIS/TEST-owner-wg.pub.hex")" \
+        --node "$BUNDLE" "$KEEP" "$ACTIVATION" --out "$PROPOSAL"
+)
+```
+
+Once the proposal succeeds, sign it:
+
+```bash
+(
+    set -euo pipefail
+    root=$(jq -er '.root | select(test("^[0-9a-f]{64}$"))' "$GENESIS/TEST-genesis.json")
+    session=$(jq -er '.session | select(test("^[0-9a-f]{32}$"))' "$GENESIS/TEST-genesis.json")
+    python3 -Es -m deploy.baremetal.manifest sign --genesis --root-key "$root" \
+        --proposal "$PROPOSAL" --signer root --offline-session "$session" \
+        --state-dir "$GENESIS/TEST-signing-state" --key-fd 3 \
+        --out "$SIGNED" --chain-out "$CHAIN" 3< <(cat "$TEST_ROOT_PK8")
+)
+```
+
+Descriptor 3 is a pipe carrying the TEST root PEM. The signing prompts read the controlling terminal
+(`/dev/tty`). Type the full `root_fingerprint` from the checked TEST bundle and then the displayed epoch and
+eight-character digest prefix. Before enrollment, verify the signed chain under the pinned root:
+
+```bash
+python3 -Es -m deploy.baremetal.manifest verify --chain "$CHAIN" --root-key "$ROOT"
+```
+
+If `manifest sign` reports a recorded signature and a failed `--out` write, stop the ceremony.
+Keep `TEST-signing-state/signing-record.jsonl`, the proposal and any input chain for the ceremony owner.
+Save only the JSON between the `BEGIN REGALIA MANIFEST ENVELOPE` and `END REGALIA MANIFEST ENVELOPE`
+markers on stderr. Append that envelope to a copy of the input chain. At genesis, make a list containing
+only the recovered epoch-1 envelope. Run `manifest verify` under the pinned root and compare the reported
+tip digest to the audit line before using the recovered chain. If only the audit line survives, keep the
+ceremony stopped for review. Do not sign the epoch again or skip to the next one. These steps also apply
+to the epoch-2 signing step below.
+
+If `--out` succeeded and `--chain-out` failed, stop and keep the audit record, proposal, envelope and input chain.
+Use the saved envelope at `$SIGNED` (the `--out` path at epoch 2). Append it to a copy of the input chain, or make
+a list containing only that envelope at genesis. Run `manifest verify` under the pinned root and compare the
+reported tip digest to the audit line before using the recovered chain. Do not sign the epoch again.
+
+### Check the PKCS#11 owner signer before enrollment
+
+Import the generated Ed25519 key for the role that will unlock into a dedicated staging TEST token. Use a
+SoftHSM build and import tooling that support an existing Ed25519 PKCS#8 key. Import support is unverified
+here and varies by build. If the import is refused or the probe below fails, stop and use a TEST PKCS#11
+setup that can import and sign with that same key. Generating a different key on the token would disagree
+with the signed manifest. After import, use the same module, actual token serial,
+and key ID that `owner unlock` will use. The serial in the generated card record is for the genesis ceremony.
+Set `REGALIA_CHECKOUT` to the absolute path of the approved checkout and `ROLE` to `owner-main` or `owner-backup`.
+Run the probe at a controlling terminal with the approved interpreter. It uses the owner unlock signer's PKCS#11
+path and verifies the signature against the generated public key:
+
+```bash
+python3 -I - "$REGALIA_CHECKOUT" "$GENESIS/TEST-genesis.json" "$ROLE" \
+    "$TEST_PKCS11_MODULE" "$TEST_TOKEN_SERIAL" "$TEST_KEY_ID" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+checkout, summary, role, module, serial, key_id = sys.argv[1:]
+sys.path.insert(0, str(Path(checkout).resolve(strict=True)))
+from deploy.baremetal import keyfd, p11sign
+
+with open(summary, encoding="utf-8") as source:
+    bundle = json.load(source)
+if bundle.get("TEST") is not True:
+    raise SystemExit("REFUSED: expected a TEST bundle")
+expected = bundle["owner_keys"][role]["key"]
+
+def pin():
+    typed = keyfd.tty_secret("TEST token PIN (not shown): ", "the PIN", limit=64)
+    try:
+        return typed.decode("ascii")
+    finally:
+        keyfd.zero(typed)
+
+signer = p11sign.Pkcs11Signer(module, serial, key_id, None, only_token=True, pin=pin, alg="ed25519")
+if signer.public() != expected:
+    raise SystemExit("REFUSED: token public key differs from the generated TEST owner key")
+message = b"Regalia staging TEST PKCS#11 signing probe"
+Ed25519PublicKey.from_public_bytes(bytes.fromhex(expected)).verify(signer.sign(message), message)
+print("Verified TEST owner signature through PKCS#11")
+PY
+```
+
+Require the successful probe before proceeding. Use the two lines of `TEST-owner-recipients.txt` as the two
+`--recipient` arguments to `owner contribute`, with `GNUPGHOME` set to the checked encryption home.
+
+### Approve the enrolled ESP measurements before the first owner-assisted boot
+
+The epoch-1 document is a bootstrap policy. Its site-only PCR 12 holds the PCR selection
+and lets enrollment check the signed image. The ESP measures differently once it holds both sealed credentials.
+After `enrol init` on a fresh TEST TPM, set the lockout and owner authorizations before the first
+`enrol commit --bootstrap`. The single-node genesis has no peer heartbeat source. Use `--bootstrap`
+only for first bring-up, before any etcd history or heartbeat exists.
+
+At the enrollment console, set `NODE` to the node ID used by `enrol init` and `ROOT` to the pinned
+TEST root public key. Over the authenticated staging channel, put copies in `TEST_INPUTS`, the absolute
+path of a mode-0700 directory on the node holding
+`TEST-lockout.value`, `TEST-ownerauth-NODE.value`, `TEST-ownerauth.record.json`, `TEST-measurements.json`
+and `TEST-site.json`. Also transfer `TEST-regalia.site.cred` there for the later comparison. Keep the
+signing and owner private keys on the owner machine. Set `CHAIN` to the absolute path of the verified
+epoch-1 chain on the node. Set `ESP` to the node's ESP mount point (normally `/efi`) and `UKI` to
+the exact staging UKI on that ESP. Set `RECORD`, `TEST_INITRD_PUB`, `TEST_SYSTEM_PUB` and `TEST_SB_CERT`
+to absolute paths on the node for the signed build record and its three trusted public inputs.
+
+On the fresh TPM, set the two authorizations once:
+
+```bash
+(
+    set -eu
+    cd /usr/lib/regalia-kms
+    sudo deploy/baremetal/tpm-lockout.sh --set < "$TEST_INPUTS/TEST-lockout.value"
+    sudo python3 -Es -m deploy.baremetal.enrol ownerauth --node-id "$NODE" --root-key "$ROOT" \
+        --record "$TEST_INPUTS/TEST-ownerauth.record.json" < "$TEST_INPUTS/TEST-ownerauth-${NODE}.value"
+)
+```
+
+If the owner authorization was already installed, verify it with `enrol ownerauth --check` using
+the same arguments and stdin. If that check fails, stop. The next block is independently retryable.
+After a failure, correct the cause and retry only the commit block:
+
+```bash
+(
+    set -eu
+    cd /usr/lib/regalia-kms
+    sudo python3 -Es -m deploy.baremetal.enrol ownerauth --check --node-id "$NODE" --root-key "$ROOT" \
+        --record "$TEST_INPUTS/TEST-ownerauth.record.json" < "$TEST_INPUTS/TEST-ownerauth-${NODE}.value"
+    sudo python3 -Es -m deploy.baremetal.enrol commit --bootstrap --manifest "$CHAIN" --root-key "$ROOT" \
+        --measurements "$TEST_INPUTS/TEST-measurements.json" --site "$TEST_INPUTS/TEST-site.json" \
+        --image "$UKI" --image-record "$RECORD" --initrd-pub "$TEST_INITRD_PUB" --system-pub "$TEST_SYSTEM_PUB" \
+        --secure-boot-cert "$TEST_SB_CERT" --esp "$ESP" \
+        --ownerauth "$TEST_INPUTS/TEST-ownerauth.record.json" < "$TEST_INPUTS/TEST-ownerauth-${NODE}.value"
+)
+```
+
+Pass the authorization values only on standard input. Keep their contents out of argv and the
+environment. Type the root fingerprint at the controlling terminal when commit prompts for it.
+
+If an older tool already attempted this first commit without `--bootstrap`, confirm this is
+the original genesis and no etcd history ever existed. Rerun the same commit with `--bootstrap`.
+After it succeeds, remove the existing `restore-pending` marker at the path printed in enrol's
+note so etcd and the daemon can start. If any history existed, keep the marker and stop this
+genesis procedure. Revocation and replacement (#76) is the intended lost-disk recovery.
+On a surviving TPM, the required retire/re-anchor step remains unproven (regalia-kms-s6fu).
+
+#### Enrol the owner's unlock path
+
+Keep the node console and owner terminal open for this exchange.
+
+| Node console | Owner machine |
+| --- | --- |
+| Run the paths command and type the LUKS recovery key from its card. Leave the command running at the answer-file prompt. | Wait for the node's public request and independently confirmed enrolment-key fingerprint. |
+| From a second console, copy out the request. Transfer it using the authenticated staging channel. Compare the fingerprint with the one displayed by the running command. | Run the contribution command with the epoch-1 chain and bootstrap measurements. Type the confirmed fingerprint at the controlling terminal and keep the encrypted envelope and verifier state. |
+| Receive the wrapped answer into `$NODE_XFER` and type its absolute path at the waiting prompt. Confirm `enrol paths` finishes and writes `enrolment.json`. | Transfer only the wrapped answer back. The contribution adopts the node's AK for later boot verification. |
+
+On the node:
+
+```bash
+(cd /usr/lib/regalia-kms &&
+    sudo python3 -Es -m deploy.baremetal.enrol paths --esp "$ESP" --device /dev/disk/by-partlabel/regalia-root)
+```
+
+In the second console, set `NODE_XFER` to the same private directory used in Node identity.
+
+```bash
+sudo install -m 0600 -o "$(id -u)" /var/lib/regalia-enrol/owner-path-request.json \
+    "$NODE_XFER/owner-path-request.json"
+```
+
+On the owner machine, put the request at `$OWNER_XFER/owner-path-request.json`. From the approved
+checkout, use the same `GENESIS`, `CHAIN` and `ROOT` as for signing. Retain the output paths and
+`OWNER_STATE_DIR` for epoch 2 and the first boot:
+
+```bash
+OWNER_STATE_DIR="$OWNER_XFER/TEST-owner-state"
+OWNER_ENVELOPE="$OWNER_XFER/TEST-owner-path.gpg"
+WRAPPED_OUT="$OWNER_XFER/TEST-owner-path.wrapped.json"
+install -d -m 0700 "$OWNER_STATE_DIR" &&
+GNUPGHOME="$TEST_ENCRYPT_HOME" python3 -Es -m deploy.baremetal.owner contribute \
+    --chain "$CHAIN" --root-key "$ROOT" --measurements "$GENESIS/TEST-measurements.json" \
+    --state "$OWNER_STATE_DIR" --request "$OWNER_XFER/owner-path-request.json" \
+    --recipient "$MAIN_SUBKEY" --recipient "$BACKUP_SUBKEY" \
+    --envelope-out "$OWNER_ENVELOPE" --wrapped-out "$WRAPPED_OUT"
+```
+
+If the exchange fails, keep any encrypted envelope and inspect the verifier's issued-path state before
+retrying. The two output names must be new. Use the request and fingerprint from the current waiting console.
+
+#### Measure the live enrolled ESP
+
+From the trusted enrollment console, inspect the actual ESP that the enrolled node will boot. Set
+`REGALIA_CHECKOUT` to an approved checkout's absolute path on this system. It must be trusted for
+execution as root. Set `CHAIN` to the signed epoch-1 chain and `ROOT` to the pinned TEST root.
+Set `ENROLMENT_RECORD` to `/var/lib/regalia-enrol/enrolment.json` and `BOOTSTRAP_INPUTS` to
+`$TEST_INPUTS`, which holds the original `TEST-measurements.json` and `TEST-regalia.site.cred`.
+Keep the TEST signing keys on the owner machine. Use a fresh, root-owned mode-0700 scratch directory
+and mount the live ESP at `LIVE_ESP` with a read-only bind mount. Keep the first owner-assisted
+boot pending and keep the credential files fixed through delivery and reboot.
+
+```bash
+CHECK=$(sudo mktemp -d /var/tmp/regalia-esp-check.XXXXXXXX) &&
+LIVE_ESP="$CHECK/esp" &&
+sudo install -d -m 0700 "$LIVE_ESP" &&
+sudo mount --bind "$ESP" "$LIVE_ESP" &&
+sudo mount -o remount,bind,ro "$LIVE_ESP" &&
+sudo findmnt --mountpoint "$LIVE_ESP" -no SOURCE,OPTIONS
+```
+
+Match the source to the ESP used by commit and require `ro` before proceeding. Run finalize and
+compute the output digest with the same root identity:
+
+```bash
+(
+    set -euo pipefail
+    umask 077
+    new="$CHECK/TEST-enrolled-measurements.json"
+    sudo python3 -I "$REGALIA_CHECKOUT/deploy/baremetal/testgenesis.py" finalize \
+        --root-key "$ROOT" --bundle "$BOOTSTRAP_INPUTS" --chain "$CHAIN" \
+        --enrolment-record "$ENROLMENT_RECORD" --esp "$LIVE_ESP" --out "$new"
+    sudo sha256sum "$new"
+    sudo install -m 0600 -o "$(id -u)" "$new" "$NODE_XFER/TEST-enrolled-measurements.json"
+)
+```
+
+`finalize` verifies the node's AK-signed enrollment record against the genesis chain and
+compares it with a fresh measurement of the live ESP, including the names, lengths and
+hashes of `regalia.site.cred`, `regalia.unlock-local.cred`, and `regalia.wg-boot-key.cred`.
+If the comparison fails or the ESP cannot be read, stop. Investigate the discrepancy and
+obtain matching signed enrollment evidence and a fresh live read before proceeding.
+
+Transfer the resulting document over the authenticated staging channel to the owner machine.
+Set `GENESIS` to the original bundle, `CHAIN` to the signed epoch-1 chain and `ROOT` to the
+pinned TEST root. Put the transferred document at `$GENESIS/TEST-enrolled-measurements.json`
+and set `ENROLLED_MEASUREMENTS_SHA256` to the digest from the trusted console. Set
+`OWNER_STATE_DIR` to the `--state` directory used by `owner contribute`. Set `TEST_ROOT_PK8` to the
+original TEST root key file on the owner machine.
+
+Use the existing `replace-without-overlap` rollout for epoch 2. The bootstrap policy was
+for enrollment and could never match the full three-credential ESP. The replacement
+requires the owner's attestation state and an explicit acknowledgement that the TEST node
+will be refused if it presents the bootstrap PCR 12. The updated policy accepts only the
+enrolled set and preserves the PCR selection and image signing pins.
+
+```bash
+(
+    set -euo pipefail
+    set -C
+    umask 077
+    test -r "$TEST_ROOT_PK8"
+    inputs=$(mktemp -d "$GENESIS/.epoch2-inputs.XXXXXXXX")
+    old="$inputs/bootstrap.json"
+    new="$inputs/enrolled.json"
+    trap 'rm -- "${old:?}" "${new:?}"; rmdir -- "${inputs:?}"' EXIT
+    cp -- "$GENESIS/TEST-measurements.json" "$old"
+    cp -- "$GENESIS/TEST-enrolled-measurements.json" "$new"
+    measured=$(sha256sum < "$new")
+    [ "${measured%% *}" = "$ENROLLED_MEASUREMENTS_SHA256" ]
+    session=$(jq -er '.session | select(test("^[0-9a-f]{32}$"))' "$GENESIS/TEST-genesis.json")
+    test_node=$(jq -er '.node_id' "$GENESIS/TEST-genesis.json")
+    witness="owner=$OWNER_STATE_DIR/attest.json"
+    python3 -Es -m deploy.baremetal.rollout --json propose \
+        --membership "$CHAIN" --root-key "$ROOT" --old "$old" --new "$new" \
+        --state "$witness" --emergency --locked-out "$test_node" \
+        > "$GENESIS/TEST-epoch2-rollout.json"
+    python3 -Es -m deploy.baremetal.manifest propose --chain "$CHAIN" --root-key "$ROOT" \
+        --from-rollout "$GENESIS/TEST-epoch2-rollout.json" --old "$old" --new "$new" --state "$witness" \
+        --out "$GENESIS/TEST-epoch2.json"
+    python3 -Es -m deploy.baremetal.manifest sign --chain "$CHAIN" --root-key "$ROOT" \
+        --expected-epoch 1 --proposal "$GENESIS/TEST-epoch2.json" --signer root \
+        --offline-session "$session" --state-dir "$GENESIS/TEST-signing-state" --key-fd 3 \
+        --old "$old" --new "$new" --state "$witness" --emergency --locked-out "$test_node" \
+        --out "$GENESIS/TEST-epoch2.signed.json" \
+        --chain-out "$GENESIS/TEST-chain-enrolled.json" 3< <(cat "$TEST_ROOT_PK8")
+)
+```
+
+The digest check and all three approval commands use the same private measurement
+copies. Delivery checks the transferred document against the signed chain.
+
+At the controlling terminal, require `replace-without-overlap`, the expected TEST node
+in the lockout acknowledgement, and epoch 2. Confirm the epoch and proposal digest prefix.
+
+If signing fails, inspect `$GENESIS/TEST-signing-state/signing-record.jsonl` first. Only if you
+confirm no epoch-2 signature was recorded, remove this attempt's unsigned
+`$GENESIS/TEST-epoch2-rollout.json` and `$GENESIS/TEST-epoch2.json`, then retry the block.
+If the signature was recorded, use the signed-envelope or chain-write recovery above. Do not
+sign epoch 2 again.
+
+On the owner machine, verify the approved chain and record its tip digest:
+
+```bash
+python3 -Es -m deploy.baremetal.manifest verify --chain "$GENESIS/TEST-chain-enrolled.json" --root-key "$ROOT"
+```
+
+On the enrolled node, unmount the read-only inspection mount and confirm the normal ESP mount
+is writable without changing its credentials:
+
+```bash
+sudo umount -- "$LIVE_ESP" &&
+sudo systemctl start efi.mount &&
+sudo findmnt --mountpoint "$ESP" --options rw --noheadings -o SOURCE,OPTIONS
+```
+
+Check the source again. Deliver `TEST-chain-enrolled.json` and
+`TEST-enrolled-measurements.json` together. Set `DELIVERY` to the absolute path of the directory
+holding the two transferred files on the node.
+
+```bash
+(cd /usr/lib/regalia-kms &&
+    sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json \
+        --chain "$DELIVERY/TEST-chain-enrolled.json" --documents "$DELIVERY/TEST-enrolled-measurements.json") &&
+    sudo systemctl start regalia-esp-advance
+```
+
+Require `DELIVERED: this node is at epoch 2`. On the node, verify both copies against the pinned
+TEST root and compare their epoch-2 tip digests to the one recorded on the owner machine:
+
+```bash
+(
+    set -eu
+    cd /usr/lib/regalia-kms
+    sudo python3 -Es -m deploy.baremetal.manifest verify --root-key "$ROOT" \
+        --chain /var/lib/regalia-sync/chain.json
+    sudo python3 -Es -m deploy.baremetal.manifest verify --root-key "$ROOT" \
+        --chain "$ESP/EFI/regalia/membership.json"
+    sudo journalctl -u regalia-esp-advance -n 20
+)
+```
+
+In the service log, require confirmation that the ESP chain and TPM anchor are both at epoch 2
+and no warning that the initrd cannot render its boot configuration. Keep the node up until
+the owner's listener is ready.
+
+#### Bring up the owner's boot tunnel and listener
+
+On the Linux owner machine, use `iproute2`, `wireguard-tools`, GnuPG and the approved checkout.
+Set `REGALIA_CHECKOUT` to that checkout's absolute path. Use the same `GENESIS` and pinned
+`ROOT`, and the epoch-2 chain and enrolled measurements from the approval step. From
+`TEST-site.json` allow incoming WireGuard UDP on `boot_mesh.listen_port` at
+`boot_mesh.owner.underlay`, reachable by the staging node. The node initiates WireGuard.
+Use a fresh dedicated interface `wg-test-owner` and allow only the node's boot tunnel address
+to reach the unlock port on it.
+
+```bash
+(
+    set -euo pipefail
+    site="$GENESIS/TEST-site.json"
+    chain="$GENESIS/TEST-chain-enrolled.json"
+    address=$(jq -er '.boot_mesh.owner.address' "$site")
+    sudo ip link add dev wg-test-owner type wireguard
+    python3 -I - "$REGALIA_CHECKOUT" "$site" "$chain" "$ROOT" "$GENESIS/TEST-owner-wg.key" <<'PY' |
+import sys
+from pathlib import Path
+
+checkout, site_path, chain_path, root, key_path = sys.argv[1:]
+sys.path.insert(0, checkout)
+from deploy.baremetal import bootnet, manifest, sitecfg
+
+tip = manifest.verify_chain(manifest.read_json(chain_path, 4 * 1024 * 1024), manifest.root_key(root))
+conf = bootnet.owner_wg_conf(sitecfg.load(site_path), tip)
+sys.stdout.write(bootnet.with_key(conf, Path(key_path).read_text(encoding="ascii")))
+PY
+        sudo wg setconf wg-test-owner /dev/stdin
+    sudo ip address add "$address/32" dev wg-test-owner
+    sudo ip link set dev wg-test-owner up
+    sudo ip route add "$(jq -er '.boot_mesh.address' "$site")/32" dev wg-test-owner
+)
+```
+
+The renderer takes the node's boot public key from the verified chain and its tunnel address
+from the TEST site. It streams the configuration to WireGuard. The TEST owner WireGuard
+private key's contents stay off argv and out of a separate config file. After a partial
+interface setup failure, run `sudo ip link delete dev wg-test-owner` before retrying.
+Deleting the interface also removes the route to the node's tunnel address.
+
+Set `TEST_DECRYPT_HOME` to the TEST GnuPG home for the owner role serving this boot. Use that
+role's verified `TEST_PKCS11_MODULE`, `TEST_TOKEN_SERIAL` and `TEST_KEY_ID`. Keep `OWNER_ENVELOPE`
+and `OWNER_STATE_DIR` from the contribution step. From the approved checkout at the owner's
+controlling terminal:
+
+```bash
+(
+    set -euo pipefail
+    listen=$(jq -er '.boot_mesh | "\(.owner.address):\(.unlock_port)"' "$GENESIS/TEST-site.json")
+    python3 -Es -m deploy.baremetal.owner unlock --contribution-fd 3 \
+        --chain "$GENESIS/TEST-chain-enrolled.json" --root-key "$ROOT" \
+        --measurements "$GENESIS/TEST-enrolled-measurements.json" --state "$OWNER_STATE_DIR" \
+        --listen "$listen" --module "$TEST_PKCS11_MODULE" --serial "$TEST_TOKEN_SERIAL" --key-id "$TEST_KEY_ID" \
+        3< <(gpg --homedir "$TEST_DECRYPT_HOME" --decrypt "$OWNER_ENVELOPE")
+)
+```
+
+Unlock the TEST token at the prompt. After the owner reports `LISTENING` at epoch 2, reboot the
+node into the approved staging UKI. In a second owner terminal, check for a recent handshake with
+`sudo wg show wg-test-owner latest-handshakes`. The node's first owner-assisted quote must match the
+full enrolled ESP. Epoch 2 refuses the site-only PCR 12. Once the console shows the disk opened and the
+boot is complete, stop the owner listener and remove the dedicated TEST interface.
