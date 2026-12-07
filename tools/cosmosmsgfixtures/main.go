@@ -110,7 +110,7 @@ func fixtures() map[string]proto.Message {
 						Endpoints: rtypes.Endpoints{{}},
 					},
 					Count: 1,
-					Price: sdk.DecCoin{Denom: "uakt", Amount: sdkmath.LegacyNewDec(1)},
+					Price: sdk.DecCoin{Denom: "uact", Amount: sdkmath.LegacyNewDec(1)},
 				}},
 			}},
 			Hash:    hash,

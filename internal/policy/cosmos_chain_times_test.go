@@ -104,7 +104,7 @@ func TestTimestampsAndDurationsTheChainCannotDecodeAreRefused(t *testing.T) {
 		{"seconds and nanos of different signs", 1, -1, false},
 		{"the largest time.Duration", maxDurationWholeSeconds, 854_775_807, true},
 		{"one hour", 3600, 0, true},
-		{"a negative second", -1, 0, true},
+		{"zero", 0, 0, true}, // a negative window decodes, but MsgCreateDeployment refuses it (cosmos_validate_basic_test.go)
 	}
 	type row struct {
 		name           string

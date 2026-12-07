@@ -194,7 +194,7 @@ func TestNestedUnknownAndRepeatedFieldsAreRefused(t *testing.T) {
 		"the invalid deposit source": {typeMsgAccountDeposit, accountDeposit(append(encodeLengthDelimited(1, coin("uact", "5")), encodeLengthDelimited(5, []byte{0})...)), "Deposit.sources value 0"},
 		"no deposit source":          {typeMsgAccountDeposit, accountDeposit(encodeLengthDelimited(1, coin("uact", "5"))), "sources is empty"},
 		"a deposit source twice":     {typeMsgAccountDeposit, accountDeposit(append(encodeLengthDelimited(1, coin("uact", "5")), encodeLengthDelimited(5, []byte{2, 2})...)), "names grant twice"},
-		"an xid with no owner":       {typeMsgAccountDeposit, append(append(encodeString(1, fixtureFunding), encodeLengthDelimited(2, append(encodeTopVarint(1, 1), encodeString(2, "1234")...))...), encodeLengthDelimited(3, deposit(nil))...), "is not owner/sequence"},
+		"an xid with no owner":       {typeMsgAccountDeposit, append(append(encodeString(1, fixtureFunding), encodeLengthDelimited(2, append(encodeTopVarint(1, 1), encodeString(2, "1234")...))...), encodeLengthDelimited(3, deposit(nil))...), "id.xid"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := decodeCosmosMessage(test.typeURL, test.inner, false)

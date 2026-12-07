@@ -85,7 +85,9 @@ func TestChainIntegerBoundsAreTheChainDecodersBounds(t *testing.T) {
 // AN EMPTY VALUE IS REFUSED (the #806 review, C1). The chain decodes an empty math.Int or LegacyDec to
 // nil, not to zero, and Akash's validation calls methods on it (DecCoin.Validate, Price.Amount.GT,
 // Units.Val.Uint64), which can panic. No canonical encoder writes one: a zero is written "0". These
-// rows parsed before the fix; "0" at the same place is the control.
+// rows parsed before the fix. A zero price is the control; ten CPU units, the chain's minimum, is the
+// CPU control. ZERO CPU UNITS WAS A CONTROL HERE AND WAS WRONG (the #806 review, T7): the chain refuses
+// fewer than 10 (validation_config.go:95, resourceunit.go:101-104), so it is a refusal row now.
 func TestAnEmptyResourceValueOrPriceIsRefused(t *testing.T) {
 	cpuUnitsVal := []uint64{2, 3, 1, 2, 1, 1} // groups.resources.resource.cpu.units.val
 	priceAmount := []uint64{2, 3, 3, 2}       // groups.resources.price.amount
@@ -97,7 +99,8 @@ func TestAnEmptyResourceValueOrPriceIsRefused(t *testing.T) {
 	}{
 		"empty CPU units": {cpuUnitsVal, "", "ResourceValue.val", false},
 		"empty price":     {priceAmount, "", "DecCoin.amount", false},
-		"zero CPU units":  {cpuUnitsVal, "0", "", true},
+		"zero CPU units":  {cpuUnitsVal, "0", "CPU units", false},
+		"ten CPU units":   {cpuUnitsVal, "10", "", true},
 		"zero price":      {priceAmount, "0", "", true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -106,8 +109,39 @@ func TestAnEmptyResourceValueOrPriceIsRefused(t *testing.T) {
 				t.Fatalf("%q, which the chain decodes, was refused: %v", test.value, err)
 			}
 			if !test.ok && (!errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), test.want)) {
-				t.Fatalf("DEFECT: an empty %s was not refused as malformed (err=%v): the chain decodes it to nil", test.want, err)
+				t.Fatalf("DEFECT: %q at %s was not refused as malformed (err=%v): the chain refuses it at CheckTx", test.value, test.want, err)
 			}
 		})
+	}
+}
+
+// AN OVERSIZED NUMBER IS REFUSED BY ITS LENGTH, AND THE REFUSAL DOES NOT CARRY IT (the #806 review,
+// T6). A math.Int below 2^256 has at most 78 digits and a LegacyDec's integer below 2^256 * 10^18 at
+// most 96, so a longer canonical decimal is beyond the chain's range without being parsed, and the
+// error names its length, not its digits: a 200,000-digit price must not become a 200 KB error in the
+// audit log. The 78- and 96-digit values just below the limits are the controls
+// (TestChainIntegerBoundsAreTheChainDecodersBounds).
+func TestOversizedChainIntegersAreRefusedByTheirLength(t *testing.T) {
+	for _, test := range []struct {
+		kind protoKind
+		text string
+		want string
+	}{
+		{protoChainInt, strings.Repeat("9", 79), "79 digits"},
+		{protoLegacyDec, strings.Repeat("9", 97), "97 digits"},
+	} {
+		err := checkChainInteger(test.text, test.kind)
+		if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), test.text) {
+			t.Errorf("DEFECT: a %s refusal = %v; want one naming %q and not the digits", test.want, err, test.want)
+		}
+	}
+	huge := strings.Repeat("9", 200_000)
+	_, err := ParseCosmosSignDoc(mutatedFixture(t, "msgcreatedeployment", []uint64{2, 3, 3, 2}, []byte(huge)))
+	if err == nil || !errors.Is(err, ErrCosmosSignDoc) || len(err.Error()) >= 256 {
+		length := 0
+		if err != nil {
+			length = len(err.Error())
+		}
+		t.Fatalf("DEFECT: a 200,000-digit price was not refused with a short error (%d bytes)", length)
 	}
 }
