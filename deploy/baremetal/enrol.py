@@ -988,8 +988,8 @@ def hold_restore_pending(manifest, marker, node_json, bootstrap, out=sys.stdout)
     if bootstrap:
         if os.path.lexists(marker):
             print("NOTE: %s is kept: etcd and the daemon stay stopped at every boot while it is there. If this is the cluster's "
-                  "genesis (no etcd history ever existed), remove it by hand; if this disk replaced a lost one, keep it and "
-                  "restore etcd (restore.py run)" % marker, file=out)
+                  "genesis (no etcd history ever existed), remove it by hand after commit succeeds. For a lost disk, "
+                  "keep the marker and revoke and replace the node (#76)" % marker, file=out)
         return False
     if os.path.lexists(node_json):
         return False
@@ -2334,28 +2334,29 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     # a genesis member: a later epoch (heartbeats were issued), a replacement (--replace typed, or the sole node's
     # revocation), or this node not first named at epoch 1 -- is_genesis_member is the last of these, and its None case
     # (a node no manifest names) fails closed because a signing KMS never treats "unknown" as genesis. It is refused
-    # here, before anything is written. The refusal names the marker (restore.py mark-pending) and the re-enrolment's
-    # own path (enrol commit without --bootstrap). A re-enrolment on the SAME epoch-1 manifest cannot be told apart from
-    # genesis: the operator holds the marker by hand (ETCD.md).
+    # here, before anything is written. The same epoch-1 manifest cannot distinguish a lost disk from genesis.
+    # Operators recover a lost disk by revoking and replacing the node (#76).
     if bootstrap and (manifest["epoch"] != 1 or replace or sole
                       or not is_genesis_member(chain if isinstance(chain, list) else [chain], root_key,
                                                journal.doc["node_id"])):
         raise Refused("--bootstrap is the network's genesis (epoch 1, no replacement): the verified manifest proves this "
-                       "is not one, so it is refused before anything is written. A re-enrolment of a lost disk runs "
-                       "`enrol commit` without --bootstrap (the marker written as its first persistent write); "
-                       "`restore.py mark-pending` holds the marker while it is decided. Nothing was written")
+                       "is not one. For a lost disk, revoke and replace the node (#76). Nothing was written")
     production = manifest["schema"] in membership.QUORUM_SCHEMAS
-    # At epoch 1 a single node has no peer heartbeat source. A lost disk can leave a fresh journal and both NV
-    # indices intact. Check this on the TPM named by the config we will render, before the first persistent write.
+    # At epoch 1 a single node has no peer heartbeat source. Without bootstrap, only the disk with the store
+    # can resume. anchor_and_store still checks the counter values and verifies the store against this TPM and chain.
     if (production and manifest["epoch"] == 1 and membership.profile(manifest) == membership.SINGLE_NODE
-            and not sole and not bootstrap and journal.state("heartbeat_first") != "done"):
+            and not sole and not bootstrap):
         from deploy.baremetal import heartbeat, sitecfg
         config = node_config(journal.doc["node_id"], root_key, example, sitecfg.validate(site))
         counter = heartbeat.Counter(config["nv_heartbeat"], config["tcti"], run)
         require(_present_heartbeat_indices(counter),
                 "the first single-node epoch-1 enrolment requires --bootstrap: there is no peer heartbeat source. "
-                "For a lost disk with no counter on this TPM, follow restore (ETCD.md). "
+                "For a lost disk, revoke and replace the node (#76). "
                 "Nothing was written")
+        require(os.path.isfile(os.path.join(prefix + config["state_dir"], "membership.json")),
+                "this TPM holds a previous enrolment's heartbeat indices and this disk has no membership store: "
+                "enrolment does not take them over (anchor_and_store; re-enrolment is replacement, #76). "
+                "Revoke and replace the node. Nothing was written")
     identity(journal, directory, run)                               # a done identity is re-checked by Name at both handles
     recheck_signing_key(journal, directory, run)                    # and the signing key at its own (#199)
     owner_auth = commit_owner_auth(manifest, ownerauth_given, root_key, journal.doc["node_id"], run, directory)

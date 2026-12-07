@@ -797,22 +797,30 @@ membership root %(root)s. Every record here verifies under that root only.
 Using it (manifest.py's genesis; see deploy/baremetal/README.md, "Staging TEST genesis material"):
   Check the fresh bundle before signing: sha256sum -c TEST-SHA256SUMS
   manifest sign appends to TEST-signing-state/signing-record.jsonl, which then differs from the original checksum.
-  manifest propose --genesis --topology single-node --root-key %(root)s
-      --card-record TEST-cards.record.json --measurements TEST-measurements.json
-      --owner-wg-pub $(cat TEST-owner-wg.pub.hex) ...
-  manifest sign --genesis ... --signer root --offline-session %(session)s --state-dir TEST-signing-state
-      --key-fd 3 3< <(cat "$TEST_ROOT_PK8")
-  Use an interactive shell with a controlling terminal for the typed confirmations.
-  ownerauth check --node-id %(node_id)s --root-key %(root)s --record TEST-ownerauth.record.json < TEST-ownerauth-%(node_id)s.value
-  tpm-lockout.sh --set < TEST-lockout.value
+  Follow the runbook's Node identity step to obtain BUNDLE, KEEP and ACTIVATION.
+  From the approved owner checkout, set GENESIS to this directory and TEST_SYSTEM_PUB to
+  the trusted staging system PCR public key. Choose a new PROPOSAL path and run:
+  python3 -Es -m deploy.baremetal.manifest propose --genesis --topology single-node --root-key %(root)s \\
+      --card-record "$GENESIS/TEST-cards.record.json" --measurements "$GENESIS/TEST-measurements.json" \\
+      --state-dir "$GENESIS/TEST-signing-state" --offline-keys-record "$GENESIS/TEST-offline-keys.record.json" \\
+      --system-pub "$TEST_SYSTEM_PUB" --owner-wg-pub "$(cat "$GENESIS/TEST-owner-wg.pub.hex")" \\
+      --node "$BUNDLE" "$KEEP" "$ACTIVATION" --out "$PROPOSAL"
+  At the controlling terminal in Bash, set TEST_ROOT_PK8 to the original TEST key and
+  choose new SIGNED and CHAIN paths:
+  python3 -Es -m deploy.baremetal.manifest sign --genesis --root-key %(root)s --proposal "$PROPOSAL" \\
+      --signer root --offline-session %(session)s --state-dir "$GENESIS/TEST-signing-state" \\
+      --out "$SIGNED" --chain-out "$CHAIN" --key-fd 3 3< <(cat "$TEST_ROOT_PK8")
+  On the node, follow the runbook's one-time lockout and owner authorization setup.
+  Set TEST_INPUTS to the private directory of TEST inputs on the node. Check an already-installed
+  value from /usr/lib/regalia-kms:
+  sudo python3 -Es -m deploy.baremetal.enrol ownerauth --check --node-id %(node_id)s --root-key %(root)s \\
+      --record "$TEST_INPUTS/TEST-ownerauth.record.json" < "$TEST_INPUTS/TEST-ownerauth-%(node_id)s.value"
 
 The owner "cards" are plain key files (TEST-owner-main.ed25519.pk8.pem, TEST-owner-backup.ed25519.pk8.pem: unencrypted
 PKCS#8 PEM, Ed25519). owner.py opens the owner's key through PKCS#11 by --serial and --key-id (p11sign.Pkcs11Signer); to
-use one there, import it onto a TEST SoftHSM token OUTSIDE this tool, on the machine that runs owner.py, e.g.
-  softhsm2-util --init-token --free --label owner-test --so-pin ... --pin ...
-  softhsm2-util --import TEST-owner-main.ed25519.pk8.pem --token owner-test --label owner-main --id 01 --pin ...
-(that softhsm2-util imports an Ed25519 PKCS#8 key is NOT verified by this tool; e2e/lib/threenode.py generates its owner
-keys on the token with pkcs11-tool --keypairgen instead). The card serials in the record (%(serials)s) are TEST
+use one there, import it on the machine that runs owner.py using a dedicated TEST token and tooling that supports
+Ed25519 PKCS#8 import. SoftHSM import is unverified here. Confirm signing with the same key via the runbook probe.
+The card serials in the record (%(serials)s) are TEST
 stand-ins: owner.py's --serial is the TEST token's own serial.
 
 TEST-measurements.json is for epoch-1 bootstrapping. After enrol paths, run testgenesis finalize on the signed
