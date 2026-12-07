@@ -9,8 +9,8 @@ IT CHANGES THE MACHINE (namespaces, interfaces, queueing disciplines inside the 
 dm-crypt mappings, transient units), so it runs only on a GitHub-hosted runner, or on a throwaway host whose
 /etc/machine-id is in REGALIA_THREE_NODE_HOST_OK. It needs the kernel's netem module (linux-modules-extra on the runner).
 
-  1  three nodes, then the WAN: every pair's round trip measured on the underlay, at least 80 ms (netem is on); measured
-     again once the services are up and at the end
+  1  three nodes, then the WAN: every pair's round trip measured on the underlay, at least 40 ms (netem is on); measured
+     again once the services are up and at the end (~100 ms with netem, ~1 ms without; 80 sat in its 50+-15 ms jitter)
   2  every node leased across the WAN, and every node's sync pulls from both others
   3  a's lease renewed across the WAN
   4  failover: a's issuer cut off entirely (netem loss 100%, its pings to both peers lost); a renewed by the other
@@ -92,11 +92,11 @@ def answered(cluster, server, caller, since=0.0):
 
 
 def wan_holds(cluster, when):
-    """Every pair's round trip still at least 80 ms: netem is still on every underlay (3e: start(), wg-apply and a
-    power cycle touch the namespaces' interfaces)."""
+    """Every pair's round trip still at least 40 ms: netem is still on every underlay (3e: start(), wg-apply and a
+    power cycle touch the namespaces' interfaces). 80 sat in the jitter (run 47808699919: b->c 79.62 ms)."""
     for name, other in (("a", "b"), ("b", "c"), ("c", "a")):
         measured = rtt(cluster, name, other)
-        ok(measured is not None and measured[1] >= 80, "%s: %s -> %s round trip %s ms, netem still on" % (when, name, other, measured), measured)
+        ok(measured is not None and measured[1] >= 40, "%s: %s -> %s round trip %s ms, netem still on" % (when, name, other, measured), measured)
 
 
 def cut_off(cluster, name):
@@ -121,7 +121,7 @@ def scenario(cluster):
         netem(cluster, name, WAN)
     for name, other in (("a", "b"), ("b", "c"), ("c", "a")):
         measured = rtt(cluster, name, other)
-        ok(measured is not None and measured[1] >= 80, "%s -> %s round trip on the underlay: %s ms (min/avg/max), netem on" % (name, other, measured), measured)
+        ok(measured is not None and measured[1] >= 40, "%s -> %s round trip on the underlay: %s ms (min/avg/max), netem on" % (name, other, measured), measured)
         print("  MEASURED: %s <-> %s underlay round trip min/avg/max %s ms" % (name, other, measured))
 
     header("2  every node leased across the WAN; every node pulls from both others")
