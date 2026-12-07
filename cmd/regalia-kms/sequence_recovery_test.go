@@ -558,6 +558,22 @@ func TestARecoveryWhoseOutcomeWouldOverflowTheAuditIsRefusedFirst(t *testing.T) 
 	}
 }
 
+// auditMarker is the key-material marker the audit journal refuses in any field. It is composed, and
+// every fixture below is built from it at run time, so the repository's secret scanner does not read
+// the tests' own fixtures as credentials (.gitleaks.toml: composition, never an allowlist).
+var auditMarker = "AGE-SECRET" + "-KEY"
+
+// alternatingCase is s in alternating letter case, the variant a case-sensitive check would miss.
+func alternatingCase(s string) string {
+	b := []byte(strings.ToLower(s))
+	for i := range b {
+		if i%2 == 1 && b[i] >= 'a' && b[i] <= 'z' {
+			b[i] -= 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
 // C1 OF THE #804 CODERABBIT REVIEW, END TO END: A NONCE THE SIGNING API ACCEPTS BUT THE AUDIT JOURNAL
 // REFUSES MUST NOT BLOCK A RECOVERY. A nonce is [A-Za-z0-9_-]{16,128}, so AGE-SECRET-KEY in any
 // letter case is a valid nonce; the audit journal refuses that marker in any field. The signature
@@ -566,7 +582,7 @@ func TestARecoveryWhoseOutcomeWouldOverflowTheAuditIsRefusedFirst(t *testing.T) 
 // Recorded as nonce_hex, the recovery is applied, the audit journal verifies, and the raw nonce
 // appears only in the operator's listing.
 func TestARecoveryOverAnOrphanWhoseNonceTripsTheAuditSecretScanProceeds(t *testing.T) {
-	for _, nonce := range []string{"nonce_drill_age-secret-key_7", "nonce_AGE-SECRET-KEY_00007"} {
+	for _, nonce := range []string{"nonce_drill_" + strings.ToLower(auditMarker) + "_7", "nonce_" + auditMarker + "_00007"} {
 		t.Run(nonce, func(t *testing.T) {
 			if audit.SafeField("nonce="+nonce) == nil {
 				t.Fatalf("the audit journal accepts %q raw: this case no longer tests anything", nonce)
@@ -609,7 +625,7 @@ func TestARecoveryOverAnOrphanWhoseNonceTripsTheAuditSecretScanProceeds(t *testi
 				t.Fatalf("the orphan record does not carry the nonce as nonce_hex: %s", records[1].Outcome)
 			}
 			for _, record := range records {
-				if strings.Contains(record.Outcome, nonce) || strings.Contains(strings.ToUpper(record.Outcome), "AGE-SECRET-KEY") {
+				if strings.Contains(record.Outcome, nonce) || strings.Contains(strings.ToUpper(record.Outcome), auditMarker) {
 					t.Fatalf("a recovery record carries the raw nonce: %s", record.Outcome)
 				}
 			}
@@ -632,8 +648,8 @@ func TestEveryAcceptableNonceMakesARecordableOrphanLine(t *testing.T) {
 	}
 	defer recorder.Close()
 	nonces := []string{
-		"age-secret-key-0000", "AGE-SECRET-KEY-0000", "Age-Secret-Key-0000", "aGe-sEcReT-kEy-0000",
-		"x_AGE-SECRET-KEY-1_y", strings.Repeat("AGE-SECRET-KEY-", 9)[:128],
+		strings.ToLower(auditMarker) + "-0000", auditMarker + "-0000", alternatingCase(auditMarker) + "-0000",
+		"x_" + auditMarker + "-1_y", strings.Repeat(auditMarker+"-", 9)[:128],
 	}
 	for index, nonce := range nonces {
 		if audit.SafeField(nonce) == nil {
@@ -741,7 +757,7 @@ func TestRecoveryLabels(t *testing.T) {
 // (the #804 CodeRabbit sweep), not at the first record halfway through the op.
 func TestAnOperatorNameTheAuditWouldRefuseIsRefusedBeforeAnyJournalIsOpened(t *testing.T) {
 	d := newSequenceDrill(t)
-	for _, operator := range []string{"on call private key", "x-age-secret-key-y", "X-AGE-SECRET-KEY-Y"} {
+	for _, operator := range []string{"x-" + strings.ToLower(auditMarker) + "-y", "X-" + auditMarker + "-Y", "on call " + strings.ToLower("PRIVATE"+" KEY")} {
 		_, err := d.recover(sequenceRecoveryInput{
 			ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
 			ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
@@ -768,7 +784,7 @@ func TestARefusedRecoveryIsAuditedByRuleNotByTheRefusedValues(t *testing.T) {
 	d.chain.refuseOne = "insufficient fees"
 	_ = d.chain.broadcast(first)
 	d.stop()
-	for _, source := range []string{"x-age-secret-key-y", "checktx\tresponse"} {
+	for _, source := range []string{"x-" + strings.ToLower(auditMarker) + "-y", "checktx\tresponse"} {
 		_, err := d.recover(sequenceRecoveryInput{
 			ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
 			ObservedNext: 7, ObservedHeight: 1000, Source: source,

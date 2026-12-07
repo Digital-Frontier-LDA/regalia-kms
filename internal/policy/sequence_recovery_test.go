@@ -307,11 +307,10 @@ func TestEveryRecoveryRefusalNamesItsRule(t *testing.T) {
 	}
 	for rule, recovery := range map[string]SequenceRecovery{
 		"chain-id":                mutated(func(r *SequenceRecovery) { r.ChainID = "akash net" }),
-		"source":                  mutated(func(r *SequenceRecovery) { r.Source = "x-age-secret-key-y" }),
+		"source":                  mutated(func(r *SequenceRecovery) { r.Source = "x-" + strings.ToLower("AGE-SECRET"+"-KEY") + "-y" }),
 		"observed-height":         mutated(func(r *SequenceRecovery) { r.ObservedHeight = 0 }),
 		"observed-sequence":       mutated(func(r *SequenceRecovery) { r.ObservedNextSequence = ^uint64(0) }),
-		"operator":                mutated(func(r *SequenceRecovery) { r.Operator = "on
-call" }),
+		"operator":                mutated(func(r *SequenceRecovery) { r.Operator = "on\ncall" }),
 		"failed-request-id":       mutated(func(r *SequenceRecovery) { r.FailedRequestID = "yesterday" }),
 		"recorded-at":             mutated(func(r *SequenceRecovery) { r.RecordedAt = "today" }),
 		"nothing-to-recover":      mutated(func(r *SequenceRecovery) { r.AccountNumber = 43 }),
