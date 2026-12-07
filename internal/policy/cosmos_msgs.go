@@ -114,13 +114,14 @@ func decodeMsgGrant(inner []byte) (CosmosMessage, error) {
 	if err != nil {
 		return CosmosMessage{}, err
 	}
-	// THE GRANTED AMOUNT IS spend_limits, PLUS spend_limit WHEN IT IS POSITIVE. spend_limit is
-	// deprecated and a current encoder writes it as zero; the chain still folds a positive one into
-	// spend_limits when the grant is used (akash escrow v1 DepositAuthorization.TryAccept), so it is
-	// counted rather than ignored. A zero spend_limit grants nothing and is dropped.
+	// THE GRANTED AMOUNT IS spend_limits. spend_limit is deprecated: a current encoder writes it as
+	// zero, and the chain refuses a positive one (akash escrow v1 DepositAuthorization.ValidateBasic,
+	// "spend limit is deprecated and must be zero") at DeliverTx, after the fee and sequence are
+	// spent, so a positive one is refused here (the #806 review). A zero one grants nothing and is
+	// dropped; its denom was still checked by decodeCoin.
 	amounts := coinsOf(deposit, 3)
 	if limits := deposit.values[1]; len(limits) == 1 && limits[0].coin.Amount > 0 {
-		amounts = append(amounts, limits[0].coin)
+		return CosmosMessage{}, fmt.Errorf("%w: DepositAuthorization.spend_limit is deprecated and must be zero, as the chain requires", ErrCosmosSignDoc)
 	}
 	if err := distinctDenominations(amounts, "DepositAuthorization spend limits"); err != nil {
 		return CosmosMessage{}, err
@@ -539,7 +540,9 @@ func (field protoField) decode(owner string, wire uint64, value []byte, depth in
 // an Int, and below 2^256 * 10^18 for a LegacyDec's integer. That is narrower than the chain (no sign,
 // no prefix, no leading zero), so nothing accepted here reads two ways or fails to decode on the chain.
 // A negative value is refused too: no console message carries a negative resource or price. An empty
-// value is accepted: the chain's decoder reads it as zero, exactly as it reads an absent field.
+// value is refused (the #806 review, C1): the chain decodes it to nil, not zero, and its validation
+// calls methods on that nil (DecCoin.Validate, Price.Amount.GT, Units.Val.Uint64); no canonical
+// encoder writes one, since a zero is written "0".
 var (
 	chainIntLimit  = new(big.Int).Lsh(big.NewInt(1), 256)
 	legacyDecLimit = new(big.Int).Mul(chainIntLimit, new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil))
@@ -547,7 +550,7 @@ var (
 
 func checkChainInteger(text string, kind protoKind) error {
 	if text == "" {
-		return nil
+		return fmt.Errorf("is empty, which the chain decodes to nil, not zero")
 	}
 	for index := 0; index < len(text); index++ { // by byte, as decodeCoinAmount does
 		if text[index] < '0' || text[index] > '9' {

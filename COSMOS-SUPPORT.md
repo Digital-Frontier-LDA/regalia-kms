@@ -21,12 +21,16 @@ re-encoded: the KMS signs only bytes the caller sent.
 A number the chain decodes from text is held to the chain's decoder in the same way: a deployment's
 resource quantities (`math.Int`) and its price (`math.LegacyDec`, carried as the value times 10^18)
 are accepted only as canonical unsigned decimals inside the chain's range. Any other spelling (a sign,
-a decimal point, a `0x` prefix, a leading zero the chain would read as octal) is refused before
+a decimal point, a `0x` prefix, a leading zero the chain would read as octal) or an empty value (which
+the chain decodes to nil, not zero, and its validation can panic on) is refused before
 policy, because a transaction the chain cannot decode would fail at `CheckTx` after its sequence was
 spent. The same holds for the other values the chain's decoder range-checks: a grant's or fee
 allowance's `expiration` (a `Timestamp`: seconds in [0001-01-01, 10000-01-01), nanos in [0, 1e9))
 and a deployment's reclamation `min_window` (a `Duration`: the protobuf range, and it must fit a Go
-`time.Duration`), and every string in a console message, which must be UTF-8.
+`time.Duration`), and every string in a console message, which must be UTF-8. Every coin
+denomination the parser decodes, including one policy never reads (a zero deprecated `spend_limit`),
+must match the SDK's denomination rule (`[a-zA-Z][a-zA-Z0-9/:._-]{2,127}`), and a positive deprecated
+`spend_limit` is refused: the chain refuses both at `DeliverTx`, after the fee and sequence are spent.
 
 The complete SignDoc is parsed before policy evaluation. A malformed or unsupported document is
 refused before hardware use. The independent generated fixture in
@@ -45,7 +49,7 @@ TypeScript encoder writes `Deposit.sources` one tagged varint per element); both
 |---|---|---|---|---|
 | `/cosmos.bank.v1beta1.MsgSend` | source, destination, coins | top-level `destinations` | amount | implemented and tested |
 | `/cosmos.staking.v1beta1.MsgDelegate` | delegator, validator, coin | top-level `destinations` | amount | implemented and tested |
-| `/cosmos.authz.v1beta1.MsgGrant` | granter, grantee, authorization type (only `/akash.escrow.v1.DepositAuthorization`), scopes, spend limits, expiration (decoded, not judged) | grantee | `spend_limits`, plus a positive deprecated `spend_limit` | implemented and tested |
+| `/cosmos.authz.v1beta1.MsgGrant` | granter, grantee, authorization type (only `/akash.escrow.v1.DepositAuthorization`), scopes, spend limits, expiration (decoded, not judged) | grantee | `spend_limits` (a positive deprecated `spend_limit` is refused, as the chain refuses it) | implemented and tested |
 | `/cosmos.feegrant.v1beta1.MsgGrantAllowance` | granter, grantee, allowance type (only `BasicAllowance`), spend limit | grantee | `spend_limit`; an empty one (unlimited) is refused by policy | implemented and tested |
 | `/cosmos.authz.v1beta1.MsgRevoke` | granter, grantee, revoked `msg_type_url` | grantee | none (zero-value) | implemented and tested |
 | `/cosmos.feegrant.v1beta1.MsgRevokeAllowance` | granter, grantee | grantee | none (zero-value) | implemented and tested |

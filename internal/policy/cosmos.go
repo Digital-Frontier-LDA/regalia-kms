@@ -687,5 +687,33 @@ func decodeCoin(input []byte) (string, uint64, error) {
 	if denom == "" || !seenAmt {
 		return "", 0, fmt.Errorf("%w: Coin missing denom or amount", ErrCosmosSignDoc)
 	}
+	if !validDenom(denom) {
+		return "", 0, fmt.Errorf("%w: Coin.denom %q is not a denomination the chain accepts", ErrCosmosSignDoc, denom)
+	}
 	return denom, amount, nil
+}
+
+// validDenom is the Cosmos SDK's ValidateDenom rule, [a-zA-Z][a-zA-Z0-9/:._-]{2,127} (types/coin.go),
+// checked by byte so it is ASCII too (the #806 review, C2). Policy refuses an unknown denom only
+// where it reads one; a coin it never reads (a zero deprecated spend_limit, dropped at parse) would
+// otherwise be signed, and the chain refuses such a coin at DeliverTx, after the fee and sequence
+// are spent.
+func validDenom(denom string) bool {
+	if len(denom) < 3 || len(denom) > 128 {
+		return false
+	}
+	for index := 0; index < len(denom); index++ {
+		c := denom[index]
+		letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if index == 0 {
+			if !letter {
+				return false
+			}
+			continue
+		}
+		if !letter && !(c >= '0' && c <= '9') && c != '/' && c != ':' && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
