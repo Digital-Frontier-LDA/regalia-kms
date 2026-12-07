@@ -1365,6 +1365,14 @@ def probe_heartbeats(config_path, run=subprocess.run):
     return envelopes, failures
 
 
+def _present_heartbeat_indices(counter):
+    """Read the public area of each index without acquiring a disk lock or using owner authorization."""
+    present = [i for i in (counter.index, counter.base_index) if counter._tpm("nvreadpublic", i).returncode == 0]
+    require(len(present) != 1,
+            "the heartbeat counter is half defined (%s): that is recount.py's case, not enrolment's" % ", ".join(present))
+    return present
+
+
 def define_first_counter(config_path, manifest, probed, directory, owner_auth, bootstrap=False, run=subprocess.run, now=None,
                          sole_replacement=False):
     """#419, as ROOT, under v4: the heartbeat counter's one definition, from heartbeats the root parent VERIFIES ITSELF
@@ -1389,11 +1397,9 @@ def define_first_counter(config_path, manifest, probed, directory, owner_auth, b
     counter = heartbeat.Counter(cfg["nv_heartbeat"], cfg["tcti"], run, lock_path=os.path.join(directory, "define-heartbeat.lock"),
                                 define_policy=lambda: node_module.define_policy(cfg, manifest=manifest),
                                 image_key=lambda: node_module.image_key(cfg, manifest=manifest), owner_auth=owner_auth)
-    present = [i for i in (counter.index, counter.base_index) if counter._tpm("nvreadpublic", i).returncode == 0]
-    if len(present) == 2:
+    if _present_heartbeat_indices(counter):
         counter.value()                                    # a resumed commit: adopted only as defined here (see define_anchors)
         return None
-    require(not present, "the heartbeat counter is half defined (%s): that is recount.py's case, not enrolment's" % ", ".join(present))
     envelopes, failures = probed
     verified, seconds = [], None
     for item in envelopes:
@@ -2339,11 +2345,16 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
                        "`enrol commit` without --bootstrap (the marker written as its first persistent write); "
                        "`restore.py mark-pending` holds the marker while it is decided. Nothing was written")
     production = manifest["schema"] in membership.QUORUM_SCHEMAS
-    # A single-node genesis has no heartbeat source. Decide whether it can start the counter before holding
-    # services back, installing configuration, or anchoring anything. A completed heartbeat step may resume.
-    if production and manifest["epoch"] == 1 and membership.profile(manifest) == membership.SINGLE_NODE and not sole:
-        require(bootstrap or journal.state("heartbeat_first") == "done",
+    # At epoch 1 a single node has no peer heartbeat source. A lost disk can leave a fresh journal and both NV
+    # indices intact. Check this on the TPM named by the config we will render, before the first persistent write.
+    if (production and manifest["epoch"] == 1 and membership.profile(manifest) == membership.SINGLE_NODE
+            and not sole and not bootstrap and journal.state("heartbeat_first") != "done"):
+        from deploy.baremetal import heartbeat, sitecfg
+        config = node_config(journal.doc["node_id"], root_key, example, sitecfg.validate(site))
+        counter = heartbeat.Counter(config["nv_heartbeat"], config["tcti"], run)
+        require(_present_heartbeat_indices(counter),
                 "the first single-node epoch-1 enrolment requires --bootstrap: there is no peer heartbeat source. "
+                "For a lost disk with no counter on this TPM, follow restore (ETCD.md). "
                 "Nothing was written")
     identity(journal, directory, run)                               # a done identity is re-checked by Name at both handles
     recheck_signing_key(journal, directory, run)                    # and the signing key at its own (#199)

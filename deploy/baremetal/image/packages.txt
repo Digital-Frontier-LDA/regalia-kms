@@ -47,6 +47,9 @@ wireguard-tools | wg | the service and unlock tunnels (wgsvc, node, enrol)
 iproute2 | ip ss | the tunnels' interfaces and addresses (node, wgsvc); os_probe's listening sockets
 nftables | nft /usr/sbin/nft | the host firewall, loaded by nftables.service (enabled under /usr, gated on this host's ruleset); host_probe reads its ruleset, and regalia-kms.service checks its table is loaded (units/regalia-kms.service.d/firewall.conf)
 openssl | openssl | attest and evidence's certificate checks
+sbsigntool | sbverify | enrol commit uses uki.verify to check the boot image's Secure Boot signature
+zstd | zstd | uki.verify accepts Zstandard-compressed initrds during enrolment; debverify also uses it for package checks
+lz4 | lz4 | uki.verify also accepts LZ4-compressed initrds, so enrolling an approved image in that format needs lz4
 opensc | pkcs11-tool | enrol's HSM token checks (Nitrokey HSM 2)
 yubikey-manager | ykman | enrol's YubiKey checks
 efibootmgr | /usr/bin/efibootmgr | bootnext and update: BootNext, BootOrder (#75, #61's first finding)
@@ -71,7 +74,6 @@ git | uki.Checkout: the build's provenance, read at signing on the laptop (uki.p
 /usr/lib/systemd/systemd-measure | uki.py signs the PCR 11 policy on the laptop
 keyctl | uki.py purges systemd-measure's cached PIN on the laptop
 gpgv | debverify: the initrd builder's archive check
-zstd | debverify: the initrd builder's package check
 dpkg-deb | bootpins: the builder extracts the kernel and EFI stub from verified packages
 tar | bootpins: the builder extracts the pinned boot payloads
 pkcheck | os_probe only looks for polkit, which the image does not ship (absence is the expected answer)

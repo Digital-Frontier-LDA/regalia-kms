@@ -1473,8 +1473,9 @@ directory). It writes into DIR (made 0700, or an existing empty directory; every
 ceremony record and the root's signing-state directory (TM-3), the offline-keys record with K_A (TM-4), the
 ownerauth record and the node's value (TM-5), the owner, release and SSH keys as plain TEST key files (TM-6), the
 owner's WireGuard pair, its public key also in hex (TM-7), the single-node site file (TM-8), the measurements
-bootstrap document built with `uki.measurement_set` from the signed build record, the operator's PCR 0-7 file and
-the site credential alone (TM-9), a lockout value (TM-10), and `TEST-SHA256SUMS`. Before it reports success it reads every
+bootstrap document built with `uki.measurement_set` over PCR 7 from the operator's PCR 0-7 survey, PCR 11 from the
+signed build record and PCR 12 from the site credential alone (TM-9), a lockout value (TM-10), and `TEST-SHA256SUMS`.
+The selection matches the shipped initrd's unlock quote. Before it reports success it reads every
 record back and checks it with the existing verifiers: `manifest.card_record_keys`, `cardrecord.verify`,
 `manifest.offline_keys_record`, `ownerauth.verify`, `sitecfg.validate` and `measurements.load`. It makes no SoftHSM, HSM,
 TPM, gpg or network call. `TEST-README.txt` lists the remaining stand-ins, including the release fingerprint and the
@@ -1533,6 +1534,11 @@ only the recovered epoch-1 envelope. Run `manifest verify` under the pinned root
 tip digest to the audit line before using the recovered chain. If only the audit line survives, keep the
 ceremony stopped for review. Do not sign the epoch again or skip to the next one. These steps also apply
 to the epoch-2 signing step below.
+
+If `--out` succeeded and `--chain-out` failed, stop and keep the audit record, proposal, envelope and input chain.
+Use the saved envelope at `$SIGNED` (the `--out` path at epoch 2). Append it to a copy of the input chain, or make
+a list containing only that envelope at genesis. Run `manifest verify` under the pinned root and compare the
+reported tip digest to the audit line before using the recovered chain. Do not sign the epoch again.
 
 ### Check the PKCS#11 owner signer before enrollment
 

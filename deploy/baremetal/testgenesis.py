@@ -46,7 +46,7 @@ the names manifest.py and cardrecord.py read; their directory says TEST):
   TM-8  TEST-site.json                    regalia.baremetal-site/v1 of a single-node host (boot_mesh.owner), loaded back
                                           by sitecfg.load
         TEST-regalia.site.cred            the site credential used by enrollment (bootcreds.site_document)
-  TM-9  TEST-measurements.json            epoch-1 bootstrap set: signed build record, PCRs 0-7 and a site-only PCR 12.
+  TM-9  TEST-measurements.json            epoch-1 bootstrap set: host PCR 7, build-record PCR 11, and site-only PCR 12.
                                           After enrol paths, finalize checks the signed enrolment record against the live
                                           ESP. The TEST root replaces the bootstrap set before owner-assisted boot.
   TM-10 TEST-lockout.value                a TPM lockout authorization: 32 printable characters and a newline
@@ -138,7 +138,8 @@ REAL_ROOTS = types.MappingProxyType({
 # the TEST card serials (decimal, no leading zero: cardrecord.SERIAL), none a bench YubiKey's
 OWNER_SERIALS = ("91000001", "91000002")
 RELEASE_SERIALS = ("91000003", "91000004")
-PCR_INDICES = tuple(str(i) for i in range(8))      # the host's own PCRs 0-7 (11 is the record's, 12 the credentials')
+PCR_SURVEY_INDICES = {str(i) for i in range(8)}
+HOST_UNLOCK_PCRS = tuple(str(i) for i in bootcreds.UNLOCK_PCRS if i not in (11, 12))
 LOCKOUT_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"   # printable, no space, none easily misread
 LOCKOUT_LENGTH = 32
 MAX_KEY_FILE = 16 * 1024
@@ -438,15 +439,18 @@ def _load_json(path, limit, what):
         raise Refused("%s %s cannot be read (%s)" % (what, path, error.strerror)) from None
 
 
-def read_pcrs(path):
-    """The host's own PCR 0-7 values, from the operator's file ({"0": "<64 hex>", ..., "7": ...}): exactly those eight.
-    Read from the file, never from a TPM."""
-    pcrs = _load_json(path, 65536, "--pcrs")
-    require(isinstance(pcrs, dict) and sorted(pcrs) == sorted(PCR_INDICES),
+def _validate_pcr_survey(pcrs):
+    require(isinstance(pcrs, dict) and set(pcrs) == PCR_SURVEY_INDICES,
             "--pcrs is not exactly PCRs 0-7 ({\"0\": \"<64 hex>\", ..., \"7\": ...}): 11 comes from the build record, 12 from the "
             "site credential")
     for index, value in pcrs.items():
         membership.hex_field(value, 64, "--pcrs PCR %s" % index)
+
+
+def read_pcrs(path):
+    """Read the host's PCR 0-7 survey from the operator's file."""
+    pcrs = _load_json(path, 65536, "--pcrs")
+    _validate_pcr_survey(pcrs)
     return pcrs
 
 
@@ -535,10 +539,11 @@ def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmwar
     require(pinned in root_key_pins(root),
             "the build record's image pins another membership root (initrd_review.root_key %s is the SHA-256 of neither form of "
             "root-key.json for %s alone): TEST material is made only for an image that trusts this TEST root" % (pinned, root))
-    require(isinstance(pcrs, dict) and sorted(pcrs) == sorted(PCR_INDICES), "the PCR values are exactly PCRs 0-7")
+    _validate_pcr_survey(pcrs)
+    host_pcrs = {index: pcrs[index] for index in HOST_UNLOCK_PCRS}
     site_cred = bootcreds.site_document(cfg, device)
     # Bootstrap keeps PCR 12 selected. The enrolled ESP digest is known only after the two seals are written.
-    entry = uki.measurement_set(record, label or record["name"], tpm_firmware_version, pcrs, {"regalia.site.cred": site_cred})
+    entry = uki.measurement_set(record, label or record["name"], tpm_firmware_version, host_pcrs, {"regalia.site.cred": site_cred})
     root_key = read_root_private(root_pk8, root)
 
     output = Output(out)
@@ -941,7 +946,7 @@ def main(argv=None):
     parser.add_argument("--uki", required=True, help="the signed TEST UKI verified against the build record")
     parser.add_argument("--build-record", required=True, help="the image's SIGNED build record (uki.py sign)")
     parser.add_argument("--verified-record-sha256", required=True, help="SHA-256 of the exact build record checked by uki verify")
-    parser.add_argument("--pcrs", required=True, help="a JSON file of the host's own PCR 0-7 values, as the operator read them")
+    parser.add_argument("--pcrs", required=True, help="a JSON file of the host's PCR 0-7 survey (only the initrd's host PCR is used)")
     parser.add_argument("--tpm-firmware-version", required=True, help="16 hex")
     parser.add_argument("--device", required=True, choices=(enrol.ROOT_DEVICE,),
                         help="the staging root volume, spelled exactly as enrol commit renders it")
