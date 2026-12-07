@@ -224,6 +224,9 @@ func New(policies []Policy, state State, now func() time.Time) (*Engine, error) 
 			len(compiled.approvers) != len(policy.Approvers) || policy.RequiredApprovals < 0 || policy.RequiredApprovals > len(compiled.approvers) {
 			return nil, errors.New("policy lists are empty, duplicated or inconsistent")
 		}
+		if err := checkChainContent(policy); err != nil { // no blind signing (chain.go, regalia-kms-bze.8)
+			return nil, err
+		}
 		if policy.Cosmos != nil {
 			compiled.cosmos = true
 			if _, generic := compiled.contentTypes["application/octet-stream"]; generic {
