@@ -32,6 +32,32 @@ denomination the parser decodes, including one policy never reads (a zero deprec
 must match the SDK's denomination rule (`[a-zA-Z][a-zA-Z0-9/:._-]{2,127}`), and a positive deprecated
 `spend_limit` is refused: the chain refuses both at `DeliverTx`, after the fee and sequence are spent.
 
+Every Akash console message is also held to the stateless `ValidateBasic` of the pinned
+`pkg.akt.dev/go` v0.4.8 messages, which the chain runs at `CheckTx`; a refusal there, or a panic the
+chain recovers, would fail the transaction after its sequence was spent. The parser refuses what that
+`ValidateBasic` refuses: a deployment's hash that is not 32 bytes, a `dseq` of 0, a negative
+`min_window`, a group with no name, a resource with id 0, an id repeated in a group, no `cpu`, `gpu`
+or `memory`, no storage, an absent or out-of-bounds quantity (per unit: CPU 10 to 384000, GPU 0 to 24,
+memory 1 MiB to 2 TiB, storage 5 MiB to 32 TiB; per group, CPU, GPU and memory times `count` at most
+50 units' worth, and CPU and memory above 0), a GPU with 0 units and attributes, an attribute key
+outside the chain's pattern or repeated, a price with an invalid denomination, absent or above
+10000000, a group priced in two denominations or in one other than a non-zero deposit's; an escrow
+`xid` that is not `owner/dseq` (deployment) or `owner/dseq/gseq/oseq/provider` (bid), and a zero
+deposit; a lease whose `dseq`, `gseq` or `oseq` is 0, whose `bseq` is not 0, or that is a self-bid; a
+mint whose recipient is not its owner, or that burns zero. The rules and their upstream lines are in
+`internal/policy/cosmos_validate_basic_test.go`, one table per message type. A refusal names a number by
+its length, never by its digits.
+
+Not mirrored, recorded rather than implied:
+
+- **Bech32 validity** of the addresses those `ValidateBasic` methods parse (an owner, a provider, an
+  `xid` owner). Sources are bounded by `policy.sources` and counterparties by the rule lists; a
+  mistyped address in policy is an operator error.
+- **`MsgCreateCertificate`'s certificate checks** (one PEM `CERTIFICATE` and one PEM `EC PUBLIC KEY`
+  that parse, the signature verifying under that key, and a bech32 `CN` equal to the owner;
+  `cert/v1/cert.go:13-62`). The parser checks only that both are present, so a certificate the chain
+  refuses still fails at `CheckTx` after its sequence is reserved. Tracked as regalia-kms-wx5y.
+
 The complete SignDoc is parsed before policy evaluation. A malformed or unsupported document is
 refused before hardware use. The independent generated fixture in
 [`internal/policy/testdata/signdoc-akashnet2-msgsend.hex`](internal/policy/testdata/signdoc-akashnet2-msgsend.hex)

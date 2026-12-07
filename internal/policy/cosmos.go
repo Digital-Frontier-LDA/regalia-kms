@@ -688,7 +688,7 @@ func decodeCoin(input []byte) (string, uint64, error) {
 		return "", 0, fmt.Errorf("%w: Coin missing denom or amount", ErrCosmosSignDoc)
 	}
 	if !validDenom(denom) {
-		return "", 0, fmt.Errorf("%w: Coin.denom %q is not a denomination the chain accepts", ErrCosmosSignDoc, denom)
+		return "", 0, fmt.Errorf("%w: Coin.denom %s is not a denomination the chain accepts", ErrCosmosSignDoc, quoted(denom))
 	}
 	return denom, amount, nil
 }
