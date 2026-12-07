@@ -1418,8 +1418,9 @@ Start with a freshly installed staging node. Finish [firmware setup](#2-firmware
 including appending the TEST Secure Boot certificate to db, and [OS setup](#3-operating-system-debian-13),
 including enrolling the LUKS recovery key and keeping its card at the console. Attach exactly one
 SmartCard-HSM. Have an Ed25519 SSH host key in persistent storage for `enrol init`. This section is
-for first bring-up. If an epoch-1 single-node host loses its disk, revoke and [replace the node (#76)](https://github.com/Digital-Frontier-LDA/regalia-kms/issues/76),
-regardless of whether the TPM survived.
+for first bring-up. [Revocation and replacement (#76)](https://github.com/Digital-Frontier-LDA/regalia-kms/issues/76)
+is the intended recovery for an epoch-1 single-node host that loses its disk. A surviving TPM
+requires a retire/re-anchor step that has yet to be demonstrated (regalia-kms-s6fu).
 
 ### Verify the staging UKI before generation
 
@@ -1753,7 +1754,8 @@ If an older tool already attempted this first commit without `--bootstrap`, conf
 the original genesis and no etcd history ever existed. Rerun the same commit with `--bootstrap`.
 After it succeeds, remove the existing `restore-pending` marker at the path printed in enrol's
 note so etcd and the daemon can start. If any history existed, keep the marker and stop this
-genesis procedure. A lost disk requires revocation and replacement (#76).
+genesis procedure. Revocation and replacement (#76) is the intended lost-disk recovery.
+On a surviving TPM, the required retire/re-anchor step remains unproven (regalia-kms-s6fu).
 
 #### Enrol the owner's unlock path
 
@@ -1975,14 +1977,15 @@ PY
         sudo wg setconf wg-test-owner /dev/stdin
     sudo ip address add "$address/32" dev wg-test-owner
     sudo ip link set dev wg-test-owner up
+    sudo ip route add "$(jq -er '.boot_mesh.address' "$site")/32" dev wg-test-owner
 )
 ```
 
 The renderer takes the node's boot public key from the verified chain and its tunnel address
 from the TEST site. It streams the configuration to WireGuard. The TEST owner WireGuard
 private key's contents stay off argv and out of a separate config file. After a partial
-interface setup failure, remove only that dedicated interface with
-`sudo ip link delete dev wg-test-owner` before retrying.
+interface setup failure, run `sudo ip link delete dev wg-test-owner` before retrying.
+Deleting the interface also removes the route to the node's tunnel address.
 
 Set `TEST_DECRYPT_HOME` to the TEST GnuPG home for the owner role serving this boot. Use that
 role's verified `TEST_PKCS11_MODULE`, `TEST_TOKEN_SERIAL` and `TEST_KEY_ID`. Keep `OWNER_ENVELOPE`
@@ -2002,6 +2005,7 @@ controlling terminal:
 ```
 
 Unlock the TEST token at the prompt. After the owner reports `LISTENING` at epoch 2, reboot the
-node into the approved staging UKI. Its first owner-assisted quote must match the full enrolled
-ESP. Epoch 2 refuses the site-only PCR 12. Once the console shows the disk opened and the
+node into the approved staging UKI. In a second owner terminal, check for a recent handshake with
+`sudo wg show wg-test-owner latest-handshakes`. The node's first owner-assisted quote must match the
+full enrolled ESP. Epoch 2 refuses the site-only PCR 12. Once the console shows the disk opened and the
 boot is complete, stop the owner listener and remove the dedicated TEST interface.
