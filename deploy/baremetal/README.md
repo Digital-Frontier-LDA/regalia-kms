@@ -541,10 +541,17 @@ An update is three documents:
    with the PCR-signing key (so the PIN and the disk unseal under it with no reseal), and write the
    CURRENT + NEXT document. `measurements.transition(old, new)` must say `approve`.
 2. **Approve.** The root's operator computes `measurements.version(document)` from the file in hand, at
-   signing time, and the root signs manifest N+1 with that as `policy_version`. Give both to one node,
-   `sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json --chain CHAIN.json --documents
-   DOC.json` (as regalia-sync it puts the document, commits the epoch through the node's Store and republishes the
-   chain); sync brings both to every other node (#332). (`deliver` replaces #199's retired `authority accept`.)
+   signing time, and the root signs manifest N+1 with that as `policy_version`. Copy the chain and document to
+   one node and set `DELIVERY` to the absolute path of the directory containing them.
+
+   ```bash
+   (cd /usr/lib/regalia-kms &&
+       sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json \
+           --chain "$DELIVERY/CHAIN.json" --documents "$DELIVERY/DOC.json")
+   ```
+
+   As regalia-sync, `deliver` puts the document, commits the epoch through the node's Store and republishes
+   the chain. Sync brings both to every other node (#332). (`deliver` replaces #199's retired `authority accept`.)
 3. **One node at a time.** On each node, in the order of the node IDs, `rollout.may_reboot(...)` must
    pass before the reboot: an update is approved for this node and it is not yet on NEXT; every node
    before it has been seen back on NEXT by this node's own verifier; and every peer that will have to
@@ -1577,10 +1584,36 @@ Require the successful probe before proceeding. Use the two lines of `TEST-owner
 ### Approve the enrolled ESP measurements before the first owner-assisted boot
 
 The epoch-1 document is a bootstrap policy. Its site-only PCR 12 holds the PCR selection
-and permits enrollment to check the signed image, but an ESP with both sealed credentials
-measures differently. For this first epoch-1 enrolment, run `enrol commit --bootstrap` with
-that document and the signed epoch-1 chain. The single-node genesis has no peer heartbeat
-source. Use `--bootstrap` only for first bring-up, before any etcd history or heartbeat exists.
+and lets enrollment check the signed image. The ESP measures differently once it holds both sealed credentials.
+After `enrol init` on a fresh TEST TPM, set the lockout and owner authorizations before the first
+`enrol commit --bootstrap`. The single-node genesis has no peer heartbeat source. Use `--bootstrap`
+only for first bring-up, before any etcd history or heartbeat exists.
+
+At the enrollment console, set `NODE` to the node ID used by `enrol init` and `ROOT` to the pinned
+TEST root public key. Set `TEST_INPUTS` to the absolute path of a private directory on the node holding
+`TEST-lockout.value`, `TEST-ownerauth-NODE.value`, `TEST-ownerauth.record.json`, `TEST-measurements.json`
+and `TEST-site.json`. Keep the signing keys on the owner machine. Set `CHAIN` to the absolute path of the
+verified epoch-1 chain. Use absolute paths on the node for the staging UKI on the ESP (`UKI`),
+its signed build record (`RECORD`), its trusted PCR public keys and Secure Boot certificate, and
+the ESP mount point (`ESP`).
+
+```bash
+(
+    set -e
+    cd /usr/lib/regalia-kms
+    sudo deploy/baremetal/tpm-lockout.sh --set < "$TEST_INPUTS/TEST-lockout.value"
+    sudo python3 -Es -m deploy.baremetal.enrol ownerauth --node-id "$NODE" --root-key "$ROOT" \
+        --record "$TEST_INPUTS/TEST-ownerauth.record.json" < "$TEST_INPUTS/TEST-ownerauth-${NODE}.value"
+    sudo python3 -Es -m deploy.baremetal.enrol commit --bootstrap --manifest "$CHAIN" --root-key "$ROOT" \
+        --measurements "$TEST_INPUTS/TEST-measurements.json" --site "$TEST_INPUTS/TEST-site.json" \
+        --image "$UKI" --image-record "$RECORD" --initrd-pub "$TEST_INITRD_PUB" --system-pub "$TEST_SYSTEM_PUB" \
+        --secure-boot-cert "$TEST_SB_CERT" --esp "$ESP" \
+        --ownerauth "$TEST_INPUTS/TEST-ownerauth.record.json" < "$TEST_INPUTS/TEST-ownerauth-${NODE}.value"
+)
+```
+
+Pass the authorization values only on standard input. Keep their contents out of argv and the
+environment. Type the root fingerprint at the controlling terminal when commit prompts for it.
 
 If an older tool already attempted this first commit without `--bootstrap`, confirm this is
 the original genesis and no etcd history ever existed. Rerun the same commit with `--bootstrap`.
@@ -1671,12 +1704,14 @@ in the lockout acknowledgement, and epoch 2. Confirm the epoch and proposal dige
 
 On the enrolled node, restore the ESP mount to its normal writable mode without changing
 credentials. Deliver `TEST-chain-enrolled.json` and
-`TEST-enrolled-measurements.json` together using the installed `deliver` command:
+`TEST-enrolled-measurements.json` together. Set `DELIVERY` to the absolute path of the directory
+holding the two transferred files on the node.
 
 ```bash
-sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json \
-    --chain TEST-chain-enrolled.json --documents TEST-enrolled-measurements.json
-sudo systemctl start regalia-esp-advance
+(cd /usr/lib/regalia-kms &&
+    sudo python3 -Es -m deploy.baremetal.deliver --config /etc/regalia/node.json \
+        --chain "$DELIVERY/TEST-chain-enrolled.json" --documents "$DELIVERY/TEST-enrolled-measurements.json") &&
+    sudo systemctl start regalia-esp-advance
 ```
 
 Check that the published chain, the chain on the ESP, and the TPM anchor all stand at

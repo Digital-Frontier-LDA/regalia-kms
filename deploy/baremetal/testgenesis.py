@@ -516,6 +516,7 @@ def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmwar
     recipients = _recipients(recipients)
     require(isinstance(node_id, str) and enrol.NODE_ID.fullmatch(node_id) is not None,
             "--node-id %r is not an enrolment node ID: start with a lowercase letter" % (node_id,))
+    require(node_id != membership.OWNER, "--node-id %r is reserved for the owner party" % (node_id,))
     require(device == enrol.ROOT_DEVICE, "--device must match the enrolment renderer: %s" % enrol.ROOT_DEVICE)
     # the inputs judged before any key is read or any file written
     try:
