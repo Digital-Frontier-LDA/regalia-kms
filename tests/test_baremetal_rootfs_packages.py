@@ -264,7 +264,16 @@ def definitions(tree):
     return defs
 
 
-def runs_of(text, tree, commands):
+def literal_choices(expr):
+    """Possible string keys in a literal or in the branches of a conditional expression."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return {expr.value}
+    if isinstance(expr, ast.IfExp):
+        return literal_choices(expr.body) | literal_choices(expr.orelse)
+    return set()
+
+
+def runs_of(text, tree, commands, tool_table=None):
     """The defs of a module that run one of `commands`: by the scanner's own patterns over the def's source, or through
     a module-level table naming the command (TOOLS = {"measure": "/usr/lib/systemd/systemd-measure"}; tools["measure"])."""
     def found(segment):
@@ -277,14 +286,26 @@ def runs_of(text, tree, commands):
                     hit = {c for c in commands if v.value == c or os.path.basename(v.value) == os.path.basename(c)}
                     if hit:
                         keys[k.value] = hit
+    if tool_table is not None:
+        for key, command in tool_table.items():
+            if command in commands:
+                keys.setdefault(key, set()).add(command)
     sinks = {}
     for name, entries in definitions(tree).items():
         for node, _ in entries:
             segment = ast.get_source_segment(text, node) or ""
             hit = found(segment)
+            choices = {}
+            for inner in own_scope(node):
+                if isinstance(inner, ast.Assign):
+                    for target in inner.targets:
+                        if isinstance(target, ast.Name):
+                            choices.setdefault(target.id, set()).update(literal_choices(inner.value))
             for inner in ast.walk(node):
-                if isinstance(inner, ast.Subscript) and isinstance(inner.slice, ast.Constant) and inner.slice.value in keys:
-                    hit |= keys[inner.slice.value]
+                if isinstance(inner, ast.Subscript):
+                    candidates = choices.get(inner.slice.id, ()) if isinstance(inner.slice, ast.Name) else literal_choices(inner.slice)
+                    for key in candidates:
+                        hit.update(keys.get(key, ()))
             if hit:
                 sinks.setdefault(name, set()).update(hit)
     return sinks
@@ -376,6 +397,7 @@ class TheLaptopOnlyCommandsAreUnreachedFromTheHost(unittest.TestCase):
     def setUpClass(cls):
         with open(LIST) as f:
             spec = parse(f.read())
+        cls.packaged = {command for _, (what, _) in spec["packages"] for command in what.split()}
         local = local_modules()
         cls.host, _ = closure([name for name, _ in spec["roots"]], local)
         with open(os.path.join(BASE, cls.MODULE + ".py")) as f:
@@ -398,6 +420,18 @@ class TheLaptopOnlyCommandsAreUnreachedFromTheHost(unittest.TestCase):
         bad = {name: (" -> ".join(path[name]), sorted(self.sinks[name])) for name in self.sinks if name in path}
         self.assertEqual(bad, {}, "the host reaches, through uki.py, a def that runs a command [imported-not-run] says "
                                   "runs only on the laptop: move the call off the host's path, or list the package")
+
+    def test_every_uki_tool_the_host_reaches_has_a_package(self):
+        from deploy.baremetal import uki
+        path = reached(self.defs, self.entries)
+        sinks = runs_of(self.text, self.tree, set(uki.TOOLS.values()), tool_table=uki.TOOLS)
+        self.assertIn("_stream", path, "the host re-reviews the UKI initrd")
+        self.assertTrue({uki.TOOLS["zstd"], uki.TOOLS["lz4"]} <= sinks.get("_stream", set()), sinks.get("_stream"))
+        self.assertIn(uki.TOOLS["sbverify"], sinks.get("verify", ()))
+        self.assertIn("verify", path)
+        missing = {name: (" -> ".join(path[name]), absent) for name, commands in sinks.items() if name in path
+                   if (absent := sorted(c for c in commands if not provides(self.packaged, c)))}
+        self.assertEqual(missing, {}, "a tool from uki.TOOLS on the host's path needs a [packages] provider")
 
     def test_every_host_import_of_uki_is_a_shape_the_entries_see(self):
         """An alias (from deploy.baremetal import uki as u) or a dotted import would bring in names the entries never

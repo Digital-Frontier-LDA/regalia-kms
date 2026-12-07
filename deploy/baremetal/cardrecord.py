@@ -160,7 +160,7 @@ def _read_own(directory, name, limit, what):
     """`name` in `directory`, never through a link: a regular file of this user's, 0600, read whole (at most `limit`
     bytes, else refused whole: never a silent truncation)."""
     try:
-        fd = os.open(os.path.join(directory, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
     except FileNotFoundError:
         return None
     except OSError as error:
@@ -186,15 +186,26 @@ def read_signing_state(state_dir, root):
     by name, unless: the directory is a real directory of this user's, mode 0700; the marker regalia-signing-state.json
     is there, exactly {schema, root} with root the PINNED root (a missing marker, or another root's, would let a second
     "gapless" record be judged); the signing record is there; and the WHOLE file parses, each line a JSON object
-    ending in a newline (a torn last line is refused, never skipped). Returns the lines in file order."""
+    ending in a newline (a torn last line is refused, never skipped). The caller can supply a path or a directory
+    descriptor. Returns the lines in file order."""
     _key(root, "the pinned root")
     try:
-        info = os.lstat(state_dir)
+        directory = os.dup(state_dir) if isinstance(state_dir, int) else os.open(
+            state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as error:
-        raise Refused("the state directory %s cannot be read (%s)" % (state_dir, error.strerror)) from None
+        raise Refused("the state directory %s cannot be read (%s): give a real directory, not a link"
+                      % (state_dir, error.strerror)) from None
+    try:
+        return _read_signing_state(directory, state_dir, root)
+    finally:
+        os.close(directory)
+
+
+def _read_signing_state(directory, state_dir, root):
+    info = os.fstat(directory)
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
             "the state directory %s must be a directory of this user's, mode 0700, not a link" % state_dir)
-    marker = _read_own(state_dir, SIGNING_STATE, 4096, "the state directory's marker %s" % SIGNING_STATE)
+    marker = _read_own(directory, SIGNING_STATE, 4096, "the state directory's marker %s" % SIGNING_STATE)
     require(marker is not None, "the state directory %s has no %s: it is not the root's signing state (wrong --state-dir?)"
             % (state_dir, SIGNING_STATE))
     try:
@@ -204,12 +215,12 @@ def read_signing_state(state_dir, root):
     _exact(state, "signing_state", "the state directory's marker")
     require(state["schema"] == SIGNING_STATE_SCHEMA, "the state directory's marker is not a %s" % SIGNING_STATE_SCHEMA)
     require(state["root"] == root, "the state directory is another root's signing state: it is not this network's laptop")
-    data = _read_own(state_dir, SIGNING_RECORD, MAX_SIGNING_RECORD, "the signing record %s" % SIGNING_RECORD)
+    data = _read_own(directory, SIGNING_RECORD, MAX_SIGNING_RECORD, "the signing record %s" % SIGNING_RECORD)
     require(data, "the state directory %s holds no signing record: no card record can be shown to be the newest" % state_dir)
     lines = parse_signing_record(data)
     baselines = [line for line in lines if line["kind"] == BASELINE_KIND]
     if baselines:                       # a rebuilt record carries the root-signed record of its rebuild (d9 on #406)
-        held = _read_own(state_dir, REBUILD_RECORD, MAX_REBUILD_RECORD, "the rebuild record %s" % REBUILD_RECORD)
+        held = _read_own(directory, REBUILD_RECORD, MAX_REBUILD_RECORD, "the rebuild record %s" % REBUILD_RECORD)
         require(held is not None, "the signing record has a baseline but %s holds no %s as a regular file" % (state_dir, REBUILD_RECORD))
         try:
             rebuild = verify_rebuild(json.loads(held.decode("ascii")), root)
