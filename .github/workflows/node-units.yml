@@ -671,8 +671,8 @@ jobs:
             python3 -Es e2e/three-node-wan.py | tee "$RUNNER_TEMP/wan.log"
           grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/wan.log" || {
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
-          grep -q '^three-node-wan: 33 passed, 0 failed$' "$RUNNER_TEMP/wan.log" || {
-            echo "::error::the three-node WAN test did not pass all 33 checks" >&2; exit 1; }
+          grep -q '^three-node-wan: 42 passed, 0 failed$' "$RUNNER_TEMP/wan.log" || {
+            echo "::error::the three-node WAN test did not pass all 42 checks" >&2; exit 1; }
       - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
         id: abrmd-deaths
         if: always()
