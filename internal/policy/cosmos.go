@@ -612,19 +612,19 @@ func decodeCoinAmount(text string) (uint64, error) {
 		if text[index] < '0' || text[index] > '9' {
 			// No sign, no decimal point, no exponent. Cosmos Int is a non-negative integer string;
 			// anything else is a document no conforming encoder produces.
-			return 0, fmt.Errorf("%w: Coin.amount %q is not a decimal integer", ErrCosmosSignDoc, text)
+			return 0, fmt.Errorf("%w: Coin.amount %s is not a decimal integer", ErrCosmosSignDoc, quoted(text))
 		}
 	}
 	if len(text) > 1 && text[0] == '0' {
 		// Canonicality, for the same reason duplicate scalars are refused: two spellings of one
 		// value are two documents that hash differently and mean the same thing, and only one of
 		// them is what an encoder emits.
-		return 0, fmt.Errorf("%w: Coin.amount %q has a leading zero", ErrCosmosSignDoc, text)
+		return 0, fmt.Errorf("%w: Coin.amount %s has a leading zero", ErrCosmosSignDoc, quoted(text))
 	}
 	amount, err := strconv.ParseUint(text, 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%w: Coin.amount %q exceeds the largest expressible per-transaction cap",
-			ErrCosmosSignDoc, text)
+		return 0, fmt.Errorf("%w: Coin.amount %s exceeds the largest expressible per-transaction cap",
+			ErrCosmosSignDoc, quoted(text))
 	}
 	return amount, nil
 }

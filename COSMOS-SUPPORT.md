@@ -52,7 +52,10 @@ Not mirrored, recorded rather than implied:
 
 - **Bech32 validity** of the addresses those `ValidateBasic` methods parse (an owner, a provider, an
   `xid` owner). Sources are bounded by `policy.sources` and counterparties by the rule lists; a
-  mistyped address in policy is an operator error.
+  mistyped address in policy is an operator error. One address is bounded by no list: the provider in
+  a bid-scope escrow `xid` (`owner/dseq/gseq/oseq/provider`), which is checked only to be non-empty,
+  so a non-bech32 provider there fails at `CheckTx`. It is reachable only under a policy whose
+  `MsgAccountDeposit` rule lists the bid scope; the console policy lists only deployment.
 - **`MsgCreateCertificate`'s certificate checks** (one PEM `CERTIFICATE` and one PEM `EC PUBLIC KEY`
   that parse, the signature verifying under that key, and a bech32 `CN` equal to the owner;
   `cert/v1/cert.go:13-62`). The parser checks only that both are present, so a certificate the chain

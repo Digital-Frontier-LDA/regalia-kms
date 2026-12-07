@@ -180,6 +180,11 @@ func TestMsgCreateDeploymentResourcesFollowValidateBasic(t *testing.T) {
 		{"CPU 2^64", f, []fieldEdit{setAt(cpuUnits, textField(1, "18446744073709551616"))}, "CPU units"},
 		{"CPU val absent", f, []fieldEdit{dropAt(cpuUnits)}, "CPU units"},
 		{"CPU units absent", f, []fieldEdit{dropAt(under(deploymentResource, 2, 1))}, "CPU units"},
+		// regalia-kms-9g1p: an absent GPU units, memory quantity or storage quantity is a nil math.Int,
+		// which Units.Value() panics on (resourceunit.go:116,137,155). The generated values are the controls.
+		{"GPU units absent", f, []fieldEdit{dropAt(under(deploymentResource, 5, 1))}, "GPU units is absent"},
+		{"memory quantity absent", f, []fieldEdit{dropAt(under(deploymentResource, 3, 1))}, "Memory quantity is absent"},
+		{"storage quantity absent", f, []fieldEdit{dropAt(under(deploymentResource, 4, 2))}, "Storage quantity is absent"},
 		{"GPU 0", f, []fieldEdit{setAt(gpuUnits, decimal(0))}, ""},
 		{"GPU 24", f, []fieldEdit{setAt(gpuUnits, decimal(24))}, ""},
 		{"GPU 25", f, []fieldEdit{setAt(gpuUnits, decimal(25))}, "GPU units"},
