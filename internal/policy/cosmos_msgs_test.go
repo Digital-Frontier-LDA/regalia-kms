@@ -264,8 +264,10 @@ func TestGrantsOfUninspectableAuthorityAreRefused(t *testing.T) {
 	}
 }
 
-// spend_limit is deprecated: a zero one grants nothing and is dropped, a positive one is counted (the
-// chain folds it into spend_limits), and one naming a denomination spend_limits also names is refused.
+// spend_limit is deprecated: a zero one grants nothing and is dropped, and a positive one is refused,
+// as the chain refuses it (akash escrow v1 DepositAuthorization.ValidateBasic: "spend limit is
+// deprecated and must be zero", at DeliverTx, after the fee and sequence are spent). spend_limits
+// naming one denomination twice is refused.
 func TestDepositAuthorizationSpendLimits(t *testing.T) {
 	coin := func(denom, amount string) []byte { return append(encodeString(1, denom), encodeString(2, amount)...) }
 	grant := func(authorization []byte) []byte {
@@ -276,12 +278,16 @@ func TestDepositAuthorizationSpendLimits(t *testing.T) {
 	scopes := encodeLengthDelimited(2, []byte{1})
 	positive := append(append(encodeLengthDelimited(1, coin("uakt", "7")), scopes...), encodeLengthDelimited(3, coin("uact", "5"))...)
 	got, err := decodeCosmosMessage(typeMsgGrant, grant(positive), false)
-	if err != nil || !reflect.DeepEqual(got.Amounts, []Coin{{Denom: "uact", Amount: 5}, {Denom: "uakt", Amount: 7}}) {
-		t.Fatalf("a positive deprecated spend_limit was not counted: %+v %v", got.Amounts, err)
+	if !errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), "deprecated") {
+		t.Fatalf("DEFECT: a positive deprecated spend_limit, which the chain refuses, was accepted (%+v) or refused for another reason: %v", got.Amounts, err)
 	}
-	clash := append(append(encodeLengthDelimited(1, coin("uact", "7")), scopes...), encodeLengthDelimited(3, coin("uact", "5"))...)
+	zero := append(append(encodeLengthDelimited(1, coin("uakt", "0")), scopes...), encodeLengthDelimited(3, coin("uact", "5"))...)
+	if got, err := decodeCosmosMessage(typeMsgGrant, grant(zero), false); err != nil || !reflect.DeepEqual(got.Amounts, []Coin{{Denom: "uact", Amount: 5}}) {
+		t.Fatalf("the control, a zero spend_limit, = %+v, %v; want 5uact alone", got.Amounts, err)
+	}
+	clash := append(append(append(encodeLengthDelimited(1, coin("uakt", "0")), scopes...), encodeLengthDelimited(3, coin("uact", "7"))...), encodeLengthDelimited(3, coin("uact", "5"))...)
 	if _, err := decodeCosmosMessage(typeMsgGrant, grant(clash), false); !errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), "twice") {
-		t.Fatalf("DEFECT: spend_limit and spend_limits both naming uact was accepted: %v", err)
+		t.Fatalf("DEFECT: spend_limits naming uact twice was accepted: %v", err)
 	}
 	noScope := append(encodeLengthDelimited(1, coin("uakt", "0")), encodeLengthDelimited(3, coin("uact", "5"))...)
 	if _, err := decodeCosmosMessage(typeMsgGrant, grant(noScope), false); !errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), "scopes is empty") {

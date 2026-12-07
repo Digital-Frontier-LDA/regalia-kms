@@ -59,8 +59,8 @@ func TestResourceValuesAndPricesTheChainCannotDecodeAreRefused(t *testing.T) {
 }
 
 // The range bounds are the chain's own: math.Int holds at most 256 bits, and a LegacyDec's integer
-// (its value times 10^18) at most 2^256 * 10^18 - 1. Zero and an empty value (the decoder's zero)
-// are accepted.
+// (its value times 10^18) at most 2^256 * 10^18 - 1. Zero is accepted; an empty value is refused
+// (TestAnEmptyResourceValueOrPriceIsRefused).
 func TestChainIntegerBoundsAreTheChainDecodersBounds(t *testing.T) {
 	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
 	decLimit := new(big.Int).Mul(two256, new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil))
@@ -70,14 +70,44 @@ func TestChainIntegerBoundsAreTheChainDecodersBounds(t *testing.T) {
 		text string
 		ok   bool
 	}{
-		{protoChainInt, "", true}, {protoChainInt, "0", true}, {protoChainInt, "100", true},
+		{protoChainInt, "", false}, {protoChainInt, "0", true}, {protoChainInt, "100", true},
 		{protoChainInt, below(two256), true}, {protoChainInt, two256.String(), false},
-		{protoLegacyDec, "", true}, {protoLegacyDec, "0", true}, {protoLegacyDec, "1000000000000000000", true},
+		{protoLegacyDec, "", false}, {protoLegacyDec, "0", true}, {protoLegacyDec, "1000000000000000000", true},
 		{protoLegacyDec, below(decLimit), true}, {protoLegacyDec, decLimit.String(), false},
 		{protoChainInt, "00", false}, {protoLegacyDec, " 1", false}, {protoChainInt, "1_000", false},
 	} {
 		if err := checkChainInteger(test.text, test.kind); (err == nil) != test.ok {
 			t.Errorf("checkChainInteger(%q, kind %d) = %v, want accepted=%v", test.text, test.kind, err, test.ok)
 		}
+	}
+}
+
+// AN EMPTY VALUE IS REFUSED (the #806 review, C1). The chain decodes an empty math.Int or LegacyDec to
+// nil, not to zero, and Akash's validation calls methods on it (DecCoin.Validate, Price.Amount.GT,
+// Units.Val.Uint64), which can panic. No canonical encoder writes one: a zero is written "0". These
+// rows parsed before the fix; "0" at the same place is the control.
+func TestAnEmptyResourceValueOrPriceIsRefused(t *testing.T) {
+	cpuUnitsVal := []uint64{2, 3, 1, 2, 1, 1} // groups.resources.resource.cpu.units.val
+	priceAmount := []uint64{2, 3, 3, 2}       // groups.resources.price.amount
+	for name, test := range map[string]struct {
+		path  []uint64
+		value string
+		want  string
+		ok    bool
+	}{
+		"empty CPU units": {cpuUnitsVal, "", "ResourceValue.val", false},
+		"empty price":     {priceAmount, "", "DecCoin.amount", false},
+		"zero CPU units":  {cpuUnitsVal, "0", "", true},
+		"zero price":      {priceAmount, "0", "", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseCosmosSignDoc(mutatedFixture(t, "msgcreatedeployment", test.path, []byte(test.value)))
+			if test.ok && err != nil {
+				t.Fatalf("%q, which the chain decodes, was refused: %v", test.value, err)
+			}
+			if !test.ok && (!errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), test.want)) {
+				t.Fatalf("DEFECT: an empty %s was not refused as malformed (err=%v): the chain decodes it to nil", test.want, err)
+			}
+		})
 	}
 }
