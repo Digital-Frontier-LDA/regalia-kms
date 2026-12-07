@@ -370,10 +370,12 @@ func TestTheSequenceRecoveryDrill(t *testing.T) {
 		!strings.Contains(recovered.Outcome, "failed_request_id="+failedRequest) {
 		t.Fatalf("the recovery's outcome record does not carry its observation and the journal event it wrote: %+v", recovered)
 	}
-	if orphan := recoveries[3]; !strings.Contains(orphan.Outcome, "sequence=7 nonce=nonce_drill_first_7 payload_sha256="+hex.EncodeToString(first.digest[:])) {
+	if orphan := recoveries[3]; !strings.Contains(orphan.Outcome, "sequence=7 nonce_hex="+hex.EncodeToString([]byte("nonce_drill_first_7"))+" payload_sha256="+hex.EncodeToString(first.digest[:])) {
 		t.Fatalf("the live signature was not audited with its sequence, nonce and payload digest: %+v", orphan)
 	}
-	if refused := recoveries[0]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "source=checktx-response") {
+	// The denial names the rule and the typed value's length, never the refused value itself.
+	if refused := recoveries[0]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "rule=source ") ||
+		!strings.Contains(refused.Outcome, "source_length=16") || strings.Contains(refused.Outcome, "checktx-response") {
 		t.Fatalf("the refused broadcast-answer recovery was not audited as a denial: %+v", refused)
 	}
 }
@@ -469,7 +471,7 @@ func TestAFaultAfterTheAppendIsAuditedAsIndeterminateNotRefused(t *testing.T) {
 		ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
 		Operator: "drill-operator", FailedRequestID: failedRequest,
 	})
-	if !errors.Is(err, policy.ErrRecoveryIndeterminate) || errors.Is(err, policy.ErrSequenceRecovery) {
+	if !errors.Is(err, policy.ErrRecoveryIndeterminate) || errors.Is(err, policy.ErrSequenceRecovery) || errors.Is(err, errRecoveryAppliedUnaudited) {
 		t.Fatalf("a high-water fault after the append was not indeterminate: %v", err)
 	}
 	if !strings.Contains(out, "INDETERMINATE") || !strings.Contains(out, "-verify-policy-state") {
@@ -553,6 +555,238 @@ func TestARecoveryWhoseOutcomeWouldOverflowTheAuditIsRefusedFirst(t *testing.T) 
 	}
 	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-refused,sequence-recovery-requested,sequence-recovery-orphan,sequence-recovered" {
 		t.Fatalf("the at-limit recovery's audit records: %s", got)
+	}
+}
+
+// C1 OF THE #804 CODERABBIT REVIEW, END TO END: A NONCE THE SIGNING API ACCEPTS BUT THE AUDIT JOURNAL
+// REFUSES MUST NOT BLOCK A RECOVERY. A nonce is [A-Za-z0-9_-]{16,128}, so AGE-SECRET-KEY in any
+// letter case is a valid nonce; the audit journal refuses that marker in any field. The signature
+// at 7 carries such a nonce and is orphaned above nothing but listed at 7, the one at 8 is a normal
+// one. Recorded raw, the orphan record is refused and every recovery at or below 7 fails for good.
+// Recorded as nonce_hex, the recovery is applied, the audit journal verifies, and the raw nonce
+// appears only in the operator's listing.
+func TestARecoveryOverAnOrphanWhoseNonceTripsTheAuditSecretScanProceeds(t *testing.T) {
+	for _, nonce := range []string{"nonce_drill_age-secret-key_7", "nonce_AGE-SECRET-KEY_00007"} {
+		t.Run(nonce, func(t *testing.T) {
+			if audit.SafeField("nonce="+nonce) == nil {
+				t.Fatalf("the audit journal accepts %q raw: this case no longer tests anything", nonce)
+			}
+			d := newSequenceDrill(t)
+			d.start()
+			first, decision, failedRequest := d.sign(7, nonce)
+			if !decision.Allowed {
+				t.Fatalf("the signing policy refused nonce %q, so the hazard cannot arise: %#v", nonce, decision)
+			}
+			d.chain.refuseOne = "insufficient fees"
+			if err := d.chain.broadcast(first); err == nil {
+				t.Fatal("the staged CheckTx refusal did not happen")
+			}
+			slot8, decision, _ := d.sign(8, "nonce_drill_normal_8")
+			if !decision.Allowed {
+				t.Fatalf("sequence 8 was refused by the policy: %#v", decision)
+			}
+			if err := d.chain.broadcast(slot8); err == nil {
+				t.Fatal("the chain executed 8 while it expected 7")
+			}
+			d.stop()
+
+			out, err := d.recover(sequenceRecoveryInput{
+				ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+				ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+				Operator: "drill-operator", FailedRequestID: failedRequest, AcknowledgeOrphans: true,
+			})
+			if err != nil {
+				t.Fatalf("the recovery over an orphan with nonce %q failed: %v", nonce, err)
+			}
+			if summary, err := policy.VerifyState(d.statePath); err != nil || summary.SequenceRecoveries != 1 {
+				t.Fatalf("the recovery is not in the policy journal: %+v %v", summary, err)
+			}
+			records := d.recoveryRecords() // audit.VerifyIntegrity passes inside
+			if got := outcomesOf(records); got != "sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-orphan,sequence-recovered" {
+				t.Fatalf("the recovery's audit records: %s", got)
+			}
+			if !strings.Contains(records[1].Outcome, "sequence=7 nonce_hex="+hex.EncodeToString([]byte(nonce))+" ") {
+				t.Fatalf("the orphan record does not carry the nonce as nonce_hex: %s", records[1].Outcome)
+			}
+			for _, record := range records {
+				if strings.Contains(record.Outcome, nonce) || strings.Contains(strings.ToUpper(record.Outcome), "AGE-SECRET-KEY") {
+					t.Fatalf("a recovery record carries the raw nonce: %s", record.Outcome)
+				}
+			}
+			// The operator's listing keeps the nonce as the client sent it.
+			if !strings.Contains(out, "live signature: sequence=7 nonce="+nonce+" payload_sha256=") {
+				t.Fatalf("the operator's listing does not show the raw nonce:\n%s", out)
+			}
+		})
+	}
+}
+
+// THE ONE RULE, AS A CONTRACT ROW: whatever nonce the signing API accepts, the orphan line the audit
+// journal records passes the audit journal's own checks. Every case variant of the markers the
+// audit refuses that a nonce can spell (PRIVATE KEY needs a space, which no nonce has), at the widest
+// numbers and the longest nonce, through the real recorder.
+func TestEveryAcceptableNonceMakesARecordableOrphanLine(t *testing.T) {
+	recorder, err := audit.Open(filepath.Join(t.TempDir(), "audit.jsonl"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recorder.Close()
+	nonces := []string{
+		"age-secret-key-0000", "AGE-SECRET-KEY-0000", "Age-Secret-Key-0000", "aGe-sEcReT-kEy-0000",
+		"x_AGE-SECRET-KEY-1_y", strings.Repeat("AGE-SECRET-KEY-", 9)[:128],
+	}
+	for index, nonce := range nonces {
+		if audit.SafeField(nonce) == nil {
+			t.Fatalf("%q does not trip the audit journal's scanner: this row tests nothing", nonce)
+		}
+		line := "sequence-recovery-orphan " + liveSignatureLine(policy.OrphanedReservation{
+			JournalSequence: ^uint64(0), Sequence: ^uint64(0), Nonce: nonce, PayloadSHA256: strings.Repeat("f", 64),
+		})
+		if len(line) > auditFieldLimit {
+			t.Fatalf("the orphan line for a %d-character nonce is %d characters", len(nonce), len(line))
+		}
+		err := recorder.Record(context.Background(), audit.Draft{
+			Timestamp: time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC), RequestID: fmt.Sprintf("00000000-0000-4000-8000-%012d", index+1),
+			Principal: "operator:drill-operator", Decision: "allow", ObjectID: "wallet", Operation: sequenceRecoveryOperation,
+			Outcome:        line,
+			RegistryDigest: drillDigests.registry, PolicyDigest: drillDigests.policy, RBACDigest: drillDigests.rbac,
+		}, false)
+		if err != nil {
+			t.Errorf("the orphan line for nonce %q was refused by the audit journal: %v", nonce, err)
+		}
+	}
+}
+
+// auditFailingOn is the audit journal with one fault: a record whose outcome starts with prefix is
+// refused, as a full disk would refuse it.
+type auditFailingOn struct {
+	recoveryAudit
+	prefix string
+}
+
+func (failing auditFailingOn) Record(ctx context.Context, draft audit.Draft, requireRemote bool) error {
+	if strings.HasPrefix(draft.Outcome, failing.prefix) {
+		return errors.New("append audit event: no space left on device")
+	}
+	return failing.recoveryAudit.Record(ctx, draft, requireRemote)
+}
+
+// C2 OF THE #804 CODERABBIT REVIEW: A RECOVERY WHOSE EVENT IS DURABLE BUT WHOSE OUTCOME RECORD FAILED IS
+// APPLIED, AND IS REPORTED SO -- never as REFUSED, which would leave the operator believing nothing
+// changed, and a rerun is refused as "not wedged".
+func TestARecoveryAppliedButNotAuditedIsReportedAppliedNotRefused(t *testing.T) {
+	d := newSequenceDrill(t)
+	d.start()
+	first, _, failedRequest := d.sign(7, "nonce_drill_first_7")
+	d.chain.refuseOne = "insufficient fees"
+	_ = d.chain.broadcast(first)
+	d.stop()
+	genuine := openRecoveryAudit
+	t.Cleanup(func() { openRecoveryAudit = genuine })
+	openRecoveryAudit = func(path string) (recoveryAudit, error) {
+		recorder, err := genuine(path)
+		if err != nil {
+			return nil, err
+		}
+		return auditFailingOn{recoveryAudit: recorder, prefix: "sequence-recovered"}, nil
+	}
+	input := sequenceRecoveryInput{
+		ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+		ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+		Operator: "drill-operator", FailedRequestID: failedRequest,
+	}
+	out, err := d.recover(input)
+	if !errors.Is(err, errRecoveryAppliedUnaudited) || errors.Is(err, policy.ErrSequenceRecovery) || errors.Is(err, policy.ErrRecoveryIndeterminate) {
+		t.Fatalf("an applied recovery with a failed outcome record was not reported as applied-unaudited: %v", err)
+	}
+	if label := recoveryLabel(err); !strings.Contains(label, "APPLIED_UNAUDITED") || strings.Contains(label, "REFUSED") {
+		t.Fatalf("run() would label it %q", label)
+	}
+	if !strings.Contains(out, "APPLIED_UNAUDITED") || !strings.Contains(out, "-verify-policy-state") {
+		t.Fatalf("the operator was not told the recovery is in force and to verify first:\n%s", out)
+	}
+	if summary, err := policy.VerifyState(d.statePath); err != nil || summary.SequenceRecoveries != 1 {
+		t.Fatalf("the recovery is not in force: %+v %v", summary, err)
+	}
+	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-requested,sequence-recovery-orphan" {
+		t.Fatalf("the audit trail of an applied-unaudited recovery: %s", got)
+	}
+	openRecoveryAudit = genuine
+	input.ObservedHeight = 1001
+	if _, err := d.recover(input); !errors.Is(err, policy.ErrSequenceRecovery) || !strings.Contains(err.Error(), "not wedged") {
+		t.Fatalf("a rerun after an applied-unaudited recovery was not refused as not wedged: %v", err)
+	}
+}
+
+func TestRecoveryLabels(t *testing.T) {
+	for _, row := range []struct {
+		err        error
+		want, deny string
+	}{
+		{fmt.Errorf("%w: forward", policy.ErrSequenceRecovery), "sequence recovery REFUSED", ""},
+		{fmt.Errorf("%w: sync", policy.ErrRecoveryIndeterminate), "INDETERMINATE", "REFUSED"},
+		{fmt.Errorf("%w: disk full", errRecoveryAppliedUnaudited), "APPLIED_UNAUDITED", "REFUSED"},
+	} {
+		label := recoveryLabel(row.err)
+		if !strings.Contains(label, row.want) || (row.deny != "" && strings.Contains(label, row.deny)) {
+			t.Errorf("%v is labelled %q, want %q", row.err, label, row.want)
+		}
+		if row.want != "sequence recovery REFUSED" && !strings.Contains(label, "-verify-policy-state") {
+			t.Errorf("%q does not send the operator to -verify-policy-state", label)
+		}
+	}
+}
+
+// AN OPERATOR NAME THE AUDIT JOURNAL WOULD REFUSE IS REFUSED UP FRONT, before any journal is opened
+// (the #804 CodeRabbit sweep), not at the first record halfway through the op.
+func TestAnOperatorNameTheAuditWouldRefuseIsRefusedBeforeAnyJournalIsOpened(t *testing.T) {
+	d := newSequenceDrill(t)
+	for _, operator := range []string{"on call private key", "x-age-secret-key-y", "X-AGE-SECRET-KEY-Y"} {
+		_, err := d.recover(sequenceRecoveryInput{
+			ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+			ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+			Operator: operator, FailedRequestID: "00000000-0000-4000-8000-000000000001",
+		})
+		if !errors.Is(err, policy.ErrSequenceRecovery) || !strings.Contains(err.Error(), "operator's name") {
+			t.Errorf("operator %q was not refused up front: %v", operator, err)
+		}
+	}
+	for _, path := range []string{d.statePath, d.auditPath} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a refused recovery created %s", path)
+		}
+	}
+}
+
+// A REFUSED RECOVERY'S DENIAL CARRIES THE RULE AND LENGTHS, NOT THE REFUSED VALUES (the #804 CodeRabbit
+// sweep). A source refused for its shape that also spells an audit marker would otherwise leave the
+// refusal unaudited; here it is one denial, and the audit journal verifies.
+func TestARefusedRecoveryIsAuditedByRuleNotByTheRefusedValues(t *testing.T) {
+	d := newSequenceDrill(t)
+	d.start()
+	first, _, failedRequest := d.sign(7, "nonce_drill_first_7")
+	d.chain.refuseOne = "insufficient fees"
+	_ = d.chain.broadcast(first)
+	d.stop()
+	for _, source := range []string{"x-age-secret-key-y", "checktx\tresponse"} {
+		_, err := d.recover(sequenceRecoveryInput{
+			ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+			ObservedNext: 7, ObservedHeight: 1000, Source: source,
+			Operator: "drill-operator", FailedRequestID: failedRequest,
+		})
+		if !errors.Is(err, policy.ErrSequenceRecovery) || strings.Contains(err.Error(), "could not be audited") {
+			t.Fatalf("source %q: not refused, or the refusal went unaudited: %v", source, err)
+		}
+	}
+	records := d.recoveryRecords() // audit.VerifyIntegrity passes inside
+	if got := outcomesOf(records); got != "sequence-recovery-refused,sequence-recovery-refused" {
+		t.Fatalf("the refusals' audit records: %s", got)
+	}
+	for _, record := range records {
+		if record.Decision != "deny" || !strings.Contains(record.Outcome, "rule=source ") || strings.Contains(strings.ToLower(record.Outcome), "secret") ||
+			strings.Contains(record.Outcome, "chain_id=") || strings.Contains(record.Outcome, "failed_request_id=") {
+			t.Fatalf("a denial carries a refused value, or not its rule: %+v", record)
+		}
 	}
 }
 

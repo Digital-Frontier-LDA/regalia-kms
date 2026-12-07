@@ -210,10 +210,7 @@ func run() error {
 			return err
 		}
 		if err := runSequenceRecovery(settings, input, os.Stdout); err != nil {
-			if errors.Is(err, policy.ErrRecoveryIndeterminate) {
-				return reported("sequence recovery INDETERMINATE (run -verify-policy-state before anything else)", err)
-			}
-			return reported("sequence recovery REFUSED", err)
+			return reported(recoveryLabel(err), err)
 		}
 		return nil
 	}

@@ -550,13 +550,24 @@ func validateDraft(draft Draft) error {
 	}
 	values := []string{draft.RequestID, draft.Principal, draft.Decision, draft.ObjectID, draft.Purpose, draft.Operation, draft.DeviceID, draft.Outcome, draft.RegistryDigest, draft.PolicyDigest, draft.RBACDigest, draft.PolicyHash}
 	for _, value := range values {
-		if len(value) > 512 || strings.Contains(strings.ToUpper(value), "PRIVATE KEY") || strings.Contains(strings.ToUpper(value), "AGE-SECRET-KEY") {
-			return errors.New("unsafe audit metadata")
+		if err := SafeField(value); err != nil {
+			return err
 		}
-		for _, character := range value {
-			if unicode.IsControl(character) {
-				return errors.New("unsafe audit metadata")
-			}
+	}
+	return nil
+}
+
+// SafeField is the check every string field of a record must pass: at most 512 bytes, no control
+// character, and no key-material marker (PRIVATE KEY, AGE-SECRET-KEY) in any letter case. It is
+// exported so that a caller can refuse an operator-typed value up front, before anything is
+// written, instead of meeting the same refusal halfway through a sequence of records.
+func SafeField(value string) error {
+	if len(value) > 512 || strings.Contains(strings.ToUpper(value), "PRIVATE KEY") || strings.Contains(strings.ToUpper(value), "AGE-SECRET-KEY") {
+		return errors.New("unsafe audit metadata")
+	}
+	for _, character := range value {
+		if unicode.IsControl(character) {
+			return errors.New("unsafe audit metadata")
 		}
 	}
 	return nil

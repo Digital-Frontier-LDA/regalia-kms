@@ -273,6 +273,63 @@ func TestCheckingARecoveryAppliesEveryRuleAndWritesNothing(t *testing.T) {
 	}
 }
 
+// C3 OF THE #804 CODERABBIT REVIEW: THE RULES COMPARE WITH THE JOURNAL, NOT THE CHAIN. This pins a
+// limitation, not a fix. The journal expects 9; the chain is at 7. A mistyped observation of 8
+// passes every rule (8 is below 9, not below the floor of 7, and nothing was signed above 8, so it
+// needs no acknowledgement). The correct observation of 7, later and at a greater height, is then
+// refused for good: a later recovery may not report a lower sequence. The account stays wedged until
+// a path to correct a mistaken recovery exists (regalia-kms-n4xu); when it lands, this test changes.
+func TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists(t *testing.T) {
+	state, _ := wedgedState(t)
+	ctx := context.Background()
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 8, 1000)); err != nil {
+		t.Fatalf("the mistyped observation of 8 was refused (the limitation this test pins no longer holds): %v", err)
+	}
+	_, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 7, 1001)))
+	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "never decreases") || RecoveryRefusalRule(err) != "decreasing-sequence" {
+		t.Fatalf("the correct observation of 7 after a mistaken 8 was not refused by the never-decreases rule: %v", err)
+	}
+	if !strings.Contains(err.Error(), "regalia-kms-n4xu") {
+		t.Fatalf("the refusal does not point at the missing correction path: %v", err)
+	}
+}
+
+// EVERY REFUSAL NAMES ITS RULE, so the op's denial record can carry the rule instead of the refused
+// values (the #804 CodeRabbit sweep): a value refused for its shape may be one the audit journal
+// would refuse too.
+func TestEveryRecoveryRefusalNamesItsRule(t *testing.T) {
+	state, _ := wedgedState(t)
+	ctx := context.Background()
+	mutated := func(mutate func(*SequenceRecovery)) SequenceRecovery {
+		recovery := acknowledged(trustedObservation(42, 7, 1000))
+		mutate(&recovery)
+		return recovery
+	}
+	for rule, recovery := range map[string]SequenceRecovery{
+		"chain-id":                mutated(func(r *SequenceRecovery) { r.ChainID = "akash net" }),
+		"source":                  mutated(func(r *SequenceRecovery) { r.Source = "x-age-secret-key-y" }),
+		"observed-height":         mutated(func(r *SequenceRecovery) { r.ObservedHeight = 0 }),
+		"observed-sequence":       mutated(func(r *SequenceRecovery) { r.ObservedNextSequence = ^uint64(0) }),
+		"operator":                mutated(func(r *SequenceRecovery) { r.Operator = "on
+call" }),
+		"failed-request-id":       mutated(func(r *SequenceRecovery) { r.FailedRequestID = "yesterday" }),
+		"recorded-at":             mutated(func(r *SequenceRecovery) { r.RecordedAt = "today" }),
+		"nothing-to-recover":      mutated(func(r *SequenceRecovery) { r.AccountNumber = 43 }),
+		"not-wedged":              mutated(func(r *SequenceRecovery) { r.ObservedNextSequence = 9 }),
+		"forward":                 mutated(func(r *SequenceRecovery) { r.ObservedNextSequence = 10 }),
+		"below-first-reservation": mutated(func(r *SequenceRecovery) { r.ObservedNextSequence = 3 }),
+		"unacknowledged-orphans":  mutated(func(r *SequenceRecovery) { r.AcknowledgedOrphanedSignatures = false }),
+	} {
+		_, err := state.CheckSequenceRecovery(ctx, recovery)
+		if !errors.Is(err, ErrSequenceRecovery) || RecoveryRefusalRule(err) != rule {
+			t.Errorf("%s: refused as rule %q: %v", rule, RecoveryRefusalRule(err), err)
+		}
+	}
+	if rule := RecoveryRefusalRule(errors.New("policy state unavailable")); rule != "" {
+		t.Fatalf("an error that is not a refusal named rule %q", rule)
+	}
+}
+
 func TestARecoveryBelowTheFirstReservedSequenceIsRefused(t *testing.T) {
 	state, _ := wedgedState(t)
 	_, err := state.RecoverSequence(context.Background(), trustedObservation(42, 3, 1000))

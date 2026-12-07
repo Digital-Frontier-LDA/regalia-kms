@@ -14,9 +14,11 @@ package policy
 // with every rule below applied again -- at each open and each verification.
 //
 // THE OBSERVATION IS NOT AUTHENTICATED. The operator types it: nothing checks a node signature, a
-// light-client proof or the height. What bounds it is the rules below. A wrong value that passes
-// them has the same effect as a genuine lower observation: it can only move the sequence BACK, to no
-// lower than the account's first reserved sequence and the last recovery's observation.
+// light-client proof or the height. What bounds it is the rules below, and they compare it with the
+// JOURNAL, never with the chain: a wrong value that passes them can only move the sequence BACK
+// from what the journal expects, to no lower than the account's first reserved sequence and the
+// last recovery's observation. It is not thereby close to the chain's true value (see the end of
+// this comment).
 //
 // REPLAY AND DOUBLE EXECUTION, ARGUED PER INTENT, NOT PER SLOT. The chain executes at most one
 // transaction per account sequence, so no SLOT runs twice. That is not enough: an INTENT (a transfer
@@ -54,9 +56,20 @@ package policy
 //     answered the broadcast, and the "expected sequence" in its error text is not a chain observation;
 //   - leave signatures orphaned above the observed sequence unless the operator acknowledges them.
 //
-// A bad observation that passes all of these can only be LOWER than the truth (forward is refused).
-// A signature for a sequence the chain already used is refused by the chain, so a too-low value
-// costs another wedge, plus orphans, which the operator is shown and must acknowledge.
+// WHAT THE RULES DO NOT CATCH. They bound the observation by the journal, not by the chain. A wrong
+// observation anywhere from the first reserved sequence up to just below the journal's expectation
+// passes, whether it is below or ABOVE the chain's true value:
+//
+//   - too low: the next signature carries a sequence the chain already used, and the chain refuses
+//     it. Another wedge, plus orphans, which the operator is shown and must acknowledge;
+//   - too high, for example a mistyped 8 when the journal expects 9 and the chain 7: it passes (and
+//     needs no acknowledgement when nothing was signed above 8), the chain then refuses the 8, and
+//     the CORRECT observation of 7 is refused for good by the rule that a later recovery may not
+//     report a lower sequence than an earlier one. The account stays wedged -- closed: nothing signs
+//     twice, the account only stops signing -- until a path to correct a mistaken recovery exists
+//     (regalia-kms-n4xu). TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists pins it.
+//
+// A recovery is only as right as the observation typed into it: read the account query twice.
 
 import (
 	"context"
@@ -128,44 +141,64 @@ type recoveryMark struct {
 	next   uint64
 }
 
-func refuseRecovery(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrSequenceRecovery, fmt.Sprintf(format, args...))
+// recoveryRefusal is a refused recovery and the rule it broke.
+type recoveryRefusal struct {
+	rule string
+	err  error
+}
+
+func (refusal *recoveryRefusal) Error() string { return refusal.err.Error() }
+func (refusal *recoveryRefusal) Unwrap() error { return refusal.err }
+
+func refuseRecovery(rule, format string, args ...any) error {
+	return &recoveryRefusal{rule: rule, err: fmt.Errorf("%w: %s", ErrSequenceRecovery, fmt.Sprintf(format, args...))}
+}
+
+// RecoveryRefusalRule names the rule a refused recovery broke, or "" when err is not a refusal. The
+// op's denial record carries the rule, never the refused values themselves: a value refused for
+// its shape (a source, a request id, a chain id) is exactly what the audit journal may refuse too.
+func RecoveryRefusalRule(err error) string {
+	var refusal *recoveryRefusal
+	if errors.As(err, &refusal) {
+		return refusal.rule
+	}
+	return ""
 }
 
 // validateSequenceRecovery checks the statement on its own, before any state is consulted.
 func validateSequenceRecovery(recovery SequenceRecovery) error {
 	if recovery.ChainID == "" || len(recovery.ChainID) > 128 {
-		return refuseRecovery("a chain ID of 1 to 128 characters is required")
+		return refuseRecovery("chain-id", "a chain ID of 1 to 128 characters is required")
 	}
 	for _, character := range recovery.ChainID {
 		if character <= 0x20 || character >= 0x7f {
-			return refuseRecovery("the chain ID must be printable ASCII without spaces")
+			return refuseRecovery("chain-id", "the chain ID must be printable ASCII without spaces")
 		}
 	}
 	if recovery.Source != SequenceObservationAccountQuery {
-		return refuseRecovery("source %q is not a chain observation: only %q is, an account query at a stated height from a node the operator trusts. A broadcast or CheckTx answer, including the expected sequence in its error text, is never one",
+		return refuseRecovery("source", "source %q is not a chain observation: only %q is, an account query at a stated height from a node the operator trusts. A broadcast or CheckTx answer, including the expected sequence in its error text, is never one",
 			recovery.Source, SequenceObservationAccountQuery)
 	}
 	if recovery.ObservedHeight == 0 {
-		return refuseRecovery("the observation's block height is required")
+		return refuseRecovery("observed-height", "the observation's block height is required")
 	}
 	if recovery.ObservedNextSequence == ^uint64(0) {
-		return refuseRecovery("the observed sequence is out of range")
+		return refuseRecovery("observed-sequence", "the observed sequence is out of range")
 	}
 	if recovery.Operator == "" || len(recovery.Operator) > 128 {
-		return refuseRecovery("the operator's name, of 1 to 128 characters, is required")
+		return refuseRecovery("operator", "the operator's name, of 1 to 128 characters, is required")
 	}
 	for _, character := range recovery.Operator {
 		if unicode.IsControl(character) {
-			return refuseRecovery("the operator's name may not contain control characters")
+			return refuseRecovery("operator", "the operator's name may not contain control characters")
 		}
 	}
 	if !recoveryRequestIDPattern.MatchString(recovery.FailedRequestID) {
-		return refuseRecovery("the failed request's id (the request id its audit records carry) is required")
+		return refuseRecovery("failed-request-id", "the failed request's id (the request id its audit records carry) is required")
 	}
 	recorded, err := time.Parse(recoveryTimeLayout, recovery.RecordedAt)
 	if err != nil || recorded.Format(recoveryTimeLayout) != recovery.RecordedAt {
-		return refuseRecovery("the recorded time must be UTC, as %s", recoveryTimeLayout)
+		return refuseRecovery("recorded-at", "the recorded time must be UTC, as %s", recoveryTimeLayout)
 	}
 	return nil
 }
@@ -197,37 +230,37 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 	key := cosmosSequenceKey(recovery.ChainID, recovery.AccountNumber)
 	expected, known := state.expectedNext(key)
 	if !known {
-		return refuseRecovery("the journal has reserved no sequence for chain %q account %d, so there is nothing to recover: the first request's sequence is taken as it is",
+		return refuseRecovery("nothing-to-recover", "the journal has reserved no sequence for chain %q account %d, so there is nothing to recover: the first request's sequence is taken as it is",
 			recovery.ChainID, recovery.AccountNumber)
 	}
 	if recovery.ExpectedBefore != expected {
-		return refuseRecovery("the recovery was recorded against expected sequence %d, but the journal expects %d", recovery.ExpectedBefore, expected)
+		return refuseRecovery("expected-before", "the recovery was recorded against expected sequence %d, but the journal expects %d", recovery.ExpectedBefore, expected)
 	}
 	observed := recovery.ObservedNextSequence
 	if observed == expected {
-		return refuseRecovery("the journal already expects sequence %d, which is what the chain reports: the account is not wedged here", expected)
+		return refuseRecovery("not-wedged", "the journal already expects sequence %d, which is what the chain reports: the account is not wedged here", expected)
 	}
 	if observed > expected {
-		return refuseRecovery("the chain reports next sequence %d, ahead of the %d this journal expects: sequences were spent that this KMS never reserved (the key signed somewhere else) or the observation is wrong. This is an incident to escalate, not a recovery",
+		return refuseRecovery("forward", "the chain reports next sequence %d, ahead of the %d this journal expects: sequences were spent that this KMS never reserved (the key signed somewhere else) or the observation is wrong. This is an incident to escalate, not a recovery",
 			observed, expected)
 	}
 	if floor, ok := state.sequenceFloors[key]; ok && observed < floor {
-		return refuseRecovery("the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's, which this op cannot recover (regalia-kms-n4xu)",
+		return refuseRecovery("below-first-reservation", "the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's, which this op cannot recover (regalia-kms-n4xu)",
 			observed, floor)
 	}
 	if last, ok := state.recoveries[key]; ok {
 		if recovery.ObservedHeight <= last.height {
-			return refuseRecovery("the observation at height %d is not newer than the one the last recovery of this account used (height %d)", recovery.ObservedHeight, last.height)
+			return refuseRecovery("stale-height", "the observation at height %d is not newer than the one the last recovery of this account used (height %d)", recovery.ObservedHeight, last.height)
 		}
 		if observed < last.next {
-			return refuseRecovery("the chain reports next sequence %d at height %d, below the %d it reported at height %d; an account's sequence never decreases",
+			return refuseRecovery("decreasing-sequence", "the chain reports next sequence %d at height %d, below the %d it reported at height %d; an account's sequence never decreases. If the earlier recovery's observation was mistaken, correcting it needs a path this op does not have (regalia-kms-n4xu)",
 				observed, recovery.ObservedHeight, last.next, last.height)
 		}
 	}
 	// Every sequence ever reserved at or above the observed one is unused on chain, so the highest
 	// reserved sequence says whether a signature is orphaned above the observed slot.
 	if ceiling := state.sequenceCeilings[key]; ceiling > observed && !recovery.AcknowledgedOrphanedSignatures {
-		return refuseRecovery("orphaned signatures: this journal authorized signatures for sequences %d to %d, above the observed %d. They stay valid on chain and become executable once %d is filled, so re-requesting any of their intents at another sequence can execute it twice. Review the listed orphans, then acknowledge them (-acknowledge-orphaned-signatures)",
+		return refuseRecovery("unacknowledged-orphans", "orphaned signatures: this journal authorized signatures for sequences %d to %d, above the observed %d. They stay valid on chain and become executable once %d is filled, so re-requesting any of their intents at another sequence can execute it twice. Review the listed orphans, then acknowledge them (-acknowledge-orphaned-signatures)",
 			observed+1, ceiling, observed, observed)
 	}
 	return nil
@@ -338,7 +371,7 @@ func (state *FileState) prepareRecovery(ctx context.Context, recovery SequenceRe
 	}
 	expected, known := state.expectedNext(cosmosSequenceKey(recovery.ChainID, recovery.AccountNumber))
 	if !known {
-		return SequenceRecovery{}, refuseRecovery("the journal has reserved no sequence for chain %q account %d, so there is nothing to recover: the first request's sequence is taken as it is",
+		return SequenceRecovery{}, refuseRecovery("nothing-to-recover", "the journal has reserved no sequence for chain %q account %d, so there is nothing to recover: the first request's sequence is taken as it is",
 			recovery.ChainID, recovery.AccountNumber)
 	}
 	recovery.ExpectedBefore = expected
