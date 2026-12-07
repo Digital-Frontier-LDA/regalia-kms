@@ -21,7 +21,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from deploy.baremetal import (attest, cardrecord, enrol, espcreds, manifest, measurements, membership, ownerauth, ownerunlock,
+from deploy.baremetal import (attest, bootcreds, cardrecord, enrol, espcreds, manifest, measurements, membership, ownerauth, ownerunlock,
                               sitecfg, testgenesis, uki, wgsvc)
 
 from tests import test_baremetal_attest as attestation
@@ -207,10 +207,11 @@ class Outputs(Case):
         (entry,) = document["nodes"][NODE]["accepted"]
         with open(os.path.join(self.out, "TEST-regalia.site.cred"), "rb") as f:
             cred = f.read()
-        self.assertEqual(entry, uki.measurement_set(record, "image-7", "2019102300163636", PCRS, {"regalia.site.cred": cred}))
-        self.assertEqual(entry["pcrs"], dict(PCRS, **{"12": espcreds.pcr12({"regalia.site.cred": cred})}))
+        host_pcrs = {str(pcr): PCRS[str(pcr)] for pcr in bootcreds.UNLOCK_PCRS if pcr not in (11, 12)}
+        self.assertEqual(entry, uki.measurement_set(record, "image-7", "2019102300163636", host_pcrs, {"regalia.site.cred": cred}))
+        self.assertEqual(entry["pcrs"], dict(host_pcrs, **{"12": espcreds.pcr12({"regalia.site.cred": cred})}))
         self.assertEqual(entry["phases"], {"initrd": {"11": record["pcr11"]["initrd"]}, "system": {"11": record["pcr11"]["system"]}})
-        self.assertEqual(attest.selection(entry), list(range(8)) + [11, 12])
+        self.assertEqual(attest.selection(entry), list(bootcreds.UNLOCK_PCRS))
         self.assertTrue(document["name"].startswith("TEST-"))
         self.assertEqual(json.loads(cred)["device"], DEVICE)
 
@@ -725,6 +726,15 @@ class CommandLine(Case):
 
 
 class StagingRunbook(unittest.TestCase):
+    def test_signing_recovery_covers_an_already_saved_envelope(self):
+        readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
+        signing = readme.split("If `manifest sign` reports a recorded signature", 1)[1].split("\n### ", 1)[0]
+        recovery = next((p for p in signing.split("\n\n") if "`--chain-out`" in p), "")
+        self.assertIn("`$SIGNED`", recovery)
+        self.assertIn("audit", recovery)
+        self.assertIn("`manifest verify`", recovery)
+        self.assertIn("Do not sign", recovery)
+
     def test_staging_uki_verification_uses_the_default_initrd_inventory(self):
         readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
         verify = readme.split("### Verify the staging UKI before generation", 1)[1].split("\n### ", 1)[0]
@@ -828,13 +838,14 @@ class EnrolledMeasurements(Case):
         enrolled, = updated["nodes"][NODE]["accepted"]
         self.assertEqual(enrolled["pcrs"]["12"], espcreds.pcr12(self.credentials))
         self.assertEqual(enrolled["pcrs"], dict(current["pcrs"], **{"12": espcreds.pcr12(self.credentials)}))
-        self.assertEqual(attest.selection(enrolled), attest.selection(current))
+        self.assertEqual(attest.selection(enrolled), list(bootcreds.UNLOCK_PCRS))
         self.assertEqual(measurements.transition(self.bootstrap, updated, emergency=True), "replace-without-overlap")
         self.assertEqual(self.load("TEST-measurements.json"), self.bootstrap)
 
     def verify_boot_quote(self, verifier, epoch, entry):
         nonce = verifier.nonce(NODE)
-        values = attest.values(entry, "initrd")
+        expected = attest.values(entry, "initrd")
+        values = {str(pcr): expected[str(pcr)] for pcr in bootcreds.UNLOCK_PCRS}
         session, key = b"S" * 32, b"TEST ephemeral key"
         data, signature = self.sign_quote(attest.qualifying_data(NODE, epoch, session, key, nonce), values)
         verifier.verify(NODE, epoch, session, key, nonce, data, signature, phase="initrd", pcr_values=values)
@@ -860,6 +871,16 @@ class EnrolledMeasurements(Case):
         with self.assertRaisesRegex(attest.Refused, "quoted PCR digest is not the expected PCR values.*PCR 12"):
             self.verify_boot_quote(verifier, 2, measurements.target(self.bootstrap, NODE))
         self.verify_boot_quote(verifier, 2, measurements.target(updated, NODE))
+
+    def test_owner_verifier_refuses_a_set_with_a_pcr_the_initrd_does_not_quote(self):
+        document = self.finalize(self.signed_record())
+        entry = measurements.target(document, NODE)
+        entry["pcrs"]["0"] = PCRS["0"]
+        tip = dict(self.tip, policy_version=measurements.version(document))
+        verifier = ownerunlock.verifier(tip, document, os.path.join(self.d, "attest.json"))
+        verifier.adopt(NODE, self.ak_public, self.node["ak_name"])
+        with self.assertRaisesRegex(attest.Refused, "the quote covers PCRs"):
+            self.verify_boot_quote(verifier, 1, entry)
 
     def test_resigned_record_with_extra_credential_is_refused(self):
         (self.credential_dir / "extra.cred").write_bytes(b"extra TEST credential")

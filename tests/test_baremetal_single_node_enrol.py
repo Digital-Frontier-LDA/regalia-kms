@@ -449,9 +449,18 @@ class BootstrapRefusal(unittest.TestCase):
         with open(self.d + "/bundle.json", "w") as f:
             f.write("{}")
 
-    def run_commit(self, chain, bootstrap=True, sole=None, replace=None, counter=None):
+    def example(self):
+        with open(os.path.join(enrol.PACKAGE_ROOT, "deploy/baremetal/node.example.json")) as f:
+            return dict(json.load(f), tcti="device:/dev/tpmrm1", nv_heartbeat="0x01500020")
+
+    def run_commit(self, chain, bootstrap=True, sole=None, replace=None, counter=None, present=()):
         out = io.StringIO()
         manifest = chain
+
+        def run(argv, *, capture_output, env):
+            self.assertEqual(argv[0], "tpm2_nvreadpublic")
+            return subprocess.CompletedProcess(argv, 0 if int(argv[1], 16) in present else 1)
+
         with patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
                 patch.object(enrol, "identity", lambda *a, **k: self.fail("TPM identity probe reached before the refusal")), \
                 patch.object(enrol, "recheck_signing_key", lambda *a, **k: self.fail("TPM signing-key probe reached before the refusal")), \
@@ -464,8 +473,8 @@ class BootstrapRefusal(unittest.TestCase):
                 patch.object(enrol, "install_config", lambda *a, **k: self.fail("install_config wrote before the refusal")):
             result = {"error": None, "writes": None}
             try:
-                enrol.commit(self.d, [object()], "root_key", "typed", None, None, None,
-                             bootstrap=bootstrap, replace=replace, out=out,
+                enrol.commit(self.d, [object()], nt.ROOT, "typed", None, nt.SITE, self.example(),
+                             bootstrap=bootstrap, replace=replace, out=out, run=run,
                              as_sync=lambda config, chain_, owner_auth=None: self.fail("the sync step wrote before the refusal"))
             except (enrol.Refused, membership.Refused) as error:
                 result["error"] = str(error)
@@ -488,6 +497,65 @@ class BootstrapRefusal(unittest.TestCase):
         self.assertIn("requires --bootstrap", result["error"])
         self.assertEqual(result["writes"], [])
         self.assertEqual(os.stat(self.d + "/journal.json").st_mtime_ns, before)
+
+    def test_epoch_one_with_only_one_heartbeat_index_refuses_before_any_write(self):
+        manifest = {"schema": membership.SCHEMA_V5, "epoch": 1, "topology": {"profile": membership.SINGLE_NODE}}
+        before = os.stat(self.d + "/journal.json").st_mtime_ns
+        result = self.run_commit(manifest, bootstrap=False, counter=1, present={0x1500020})
+        self.assertIn("half defined", result["error"])
+        self.assertEqual(result["writes"], [])
+        self.assertEqual(os.stat(self.d + "/journal.json").st_mtime_ns, before)
+
+    def test_lost_disk_at_epoch_one_holds_restore_pending_and_adopts_the_tpm_counter(self):
+        manifest = {"schema": membership.SCHEMA_V5, "epoch": 1, "topology": {"profile": membership.SINGLE_NODE}}
+        marker = self.d + enrol.stored(enrol.RESTORE_PENDING)
+        node_path = self.d + enrol.stored(enrol.NODE_JSON)
+        self.assertFalse(os.path.lexists(marker))
+        self.assertFalse(os.path.lexists(node_path))
+        install_config = enrol.install_config
+
+        def install(*args):
+            self.assertTrue(os.path.isfile(marker))
+            self.assertFalse(os.path.lexists(node_path))
+            return install_config(*args)
+
+        reads = []
+
+        def run(argv, *, capture_output, env):
+            self.assertEqual(argv[0], "tpm2_nvreadpublic")
+            self.assertEqual(env["TPM2TOOLS_TCTI"], "device:/dev/tpmrm1")
+            reads.append((argv[1], os.path.exists(marker)))
+            return subprocess.CompletedProcess(argv, 0 if int(argv[1], 16) in (0x1500020, 0x1500021) else 1)
+
+        def adopt(counter):
+            self.assertEqual(int(counter.index, 16), 0x1500020)
+            self.assertTrue(os.path.isfile(marker))
+            self.assertTrue(os.path.isfile(node_path))
+            return 9
+
+        with patch.object(enrol, "_bundle", return_value={"node_id": "a"}), \
+                patch.object(enrol, "check_manifest", return_value=manifest), \
+                patch.object(enrol, "identity"), patch.object(enrol, "recheck_signing_key"), \
+                patch.object(enrol, "commit_owner_auth", return_value=None), \
+                patch.object(enrol, "signing_note", return_value=None), \
+                patch.object(enrol, "_ensure_trusted_dir", side_effect=lambda path: os.makedirs(path, exist_ok=True)), \
+                patch.object(enrol, "install_config", side_effect=install), \
+                patch.object(enrol, "_hand_over"), patch.object(enrol, "store_documents"), \
+                patch.object(enrol, "_no_sync_process"), patch.object(enrol, "define_anchors", return_value=[]), \
+                patch.object(heartbeat.Counter, "value", autospec=True, side_effect=adopt) as value, \
+                patch.object(heartbeat.Counter, "define_at") as define:
+            expected = (1, membership.digest(manifest))
+            result = enrol.commit(self.d, [object()], nt.ROOT, "typed", None, nt.SITE, self.example(),
+                                  run=run, prefix=self.d, as_sync=lambda *a, **k: expected,
+                                  out=io.StringIO(), probe=lambda cfg: ([], []))
+        self.assertEqual(result, expected)
+        self.assertEqual([(int(index, 16), held) for index, held in reads],
+                         [(0x1500020, False), (0x1500021, False), (0x1500020, True), (0x1500021, True)])
+        value.assert_called_once()
+        define.assert_not_called()
+        journal = enrol.Journal(self.d, "a", create=False)
+        self.assertEqual(journal.state("heartbeat_first"), "done")
+        self.assertIsNone(journal.get("heartbeat_first")["sequence"])
 
     def test_commit_with_no_journal_does_not_create_one(self):
         os.unlink(self.d + "/journal.json")
