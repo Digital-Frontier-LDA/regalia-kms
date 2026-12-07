@@ -347,28 +347,33 @@ func TestTheSequenceRecoveryDrill(t *testing.T) {
 		t.Fatalf("%d sign records, want 5", signs)
 	}
 	recoveries := d.recoveryRecords()
-	want := "sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-refused," + // the broadcast answer
-		"sequence-recovery-requested,sequence-recovery-refused," + // forward: nothing live at or above 12
+	// A refused recovery is checked before its first record, so it writes one denial and no "allow"
+	// (the #804 review, N1); only the recovery that is applied records its intent and live signature.
+	want := "sequence-recovery-refused," + // the broadcast answer
+		"sequence-recovery-refused," + // forward
 		"sequence-recovery-requested,sequence-recovery-orphan,sequence-recovered," + // the trusted observation
-		"sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-refused" // the second run
+		"sequence-recovery-refused" // the second run
 	if got := outcomesOf(recoveries); got != want {
 		t.Fatalf("recovery audit records\n got %s\nwant %s", got, want)
 	}
-	for _, event := range recoveries {
+	for index, event := range recoveries {
 		if event.Principal != "operator:drill-operator" || event.ObjectID != "wallet" {
 			t.Errorf("a recovery record does not name its operator and object: %+v", event)
 		}
+		if applied := index >= 2 && index <= 4; (event.Decision == "allow") != applied {
+			t.Errorf("record %d (%s) has decision %q: only the applied recovery's records are allowed", index, strings.Fields(event.Outcome)[0], event.Decision)
+		}
 	}
-	recovered := recoveries[7]
+	recovered := recoveries[4]
 	if recovered.Decision != "allow" || recovered.PolicySequence != 2 || !strings.Contains(recovered.Outcome, "expected_before=8") ||
 		!strings.Contains(recovered.Outcome, "observed_next_sequence=7") || !strings.Contains(recovered.Outcome, "source=account-query") ||
 		!strings.Contains(recovered.Outcome, "failed_request_id="+failedRequest) {
 		t.Fatalf("the recovery's outcome record does not carry its observation and the journal event it wrote: %+v", recovered)
 	}
-	if orphan := recoveries[6]; !strings.Contains(orphan.Outcome, "sequence=7 nonce=nonce_drill_first_7 payload_sha256="+hex.EncodeToString(first.digest[:])) {
+	if orphan := recoveries[3]; !strings.Contains(orphan.Outcome, "sequence=7 nonce=nonce_drill_first_7 payload_sha256="+hex.EncodeToString(first.digest[:])) {
 		t.Fatalf("the live signature was not audited with its sequence, nonce and payload digest: %+v", orphan)
 	}
-	if refused := recoveries[2]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "source=checktx-response") {
+	if refused := recoveries[0]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "source=checktx-response") {
 		t.Fatalf("the refused broadcast-answer recovery was not audited as a denial: %+v", refused)
 	}
 }
@@ -377,7 +382,8 @@ func TestTheSequenceRecoveryDrill(t *testing.T) {
 // 8 (the chain refuses it: 7 is unfilled). The obvious next move is to re-request the slot-8
 // transfer at the recovered 7, and that executes it twice: once at 7, and once more when the old
 // slot-8 signature, still valid on chain, lands at 8. The op refuses the recovery until the operator
-// acknowledges the orphaned signature, and lists it (and audits it) either way.
+// acknowledges the orphaned signature, and lists it to the operator either way. The refusal is
+// audited as one denial; the live signatures are audited when the recovery is applied.
 func TestARecoveryOverOrphanedSignaturesNeedsAcknowledgementAndListsThem(t *testing.T) {
 	d := newSequenceDrill(t)
 	d.start()
@@ -408,7 +414,7 @@ func TestARecoveryOverOrphanedSignaturesNeedsAcknowledgementAndListsThem(t *test
 	if !strings.Contains(out, slot8Line) {
 		t.Fatalf("the refusal did not list the orphaned slot-8 signature:\n%s", out)
 	}
-	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-orphan,sequence-recovery-refused" {
+	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-refused" {
 		t.Fatalf("the refused recovery's audit records: %s", got)
 	}
 
@@ -478,6 +484,75 @@ func TestAFaultAfterTheAppendIsAuditedAsIndeterminateNotRefused(t *testing.T) {
 	summary, err := policy.VerifyState(d.statePath)
 	if err != nil || summary.SequenceRecoveries != 1 {
 		t.Fatalf("the recovery is not in force after the fault: %+v %v", summary, err)
+	}
+}
+
+// N2 OF THE #804 REVIEW: A RECOVERY WHOSE RECORDS WOULD NOT FIT THE AUDIT JOURNAL IS REFUSED BEFORE
+// ITS FIRST RECORD. Without the bound, a long policy id passes every rule, the recovery event is
+// durable, and only then is the success record refused for length. The refusal is one denial and
+// the policy journal is untouched; a policy id that brings the widest outcome to exactly the limit
+// is the control, and recovers.
+func TestARecoveryWhoseOutcomeWouldOverflowTheAuditIsRefusedFirst(t *testing.T) {
+	// The bound is the audit journal's own: a field of exactly auditFieldLimit is recorded, one more
+	// is refused.
+	limitPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	limitRecorder, err := audit.Open(limitPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, length := range []int{auditFieldLimit, auditFieldLimit + 1} {
+		err := limitRecorder.Record(context.Background(), audit.Draft{
+			Timestamp: time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC), RequestID: "00000000-0000-4000-8000-000000000001",
+			Principal: "operator:drill-operator", Decision: "deny", ObjectID: "wallet", Operation: sequenceRecoveryOperation,
+			Outcome:        strings.Repeat("o", length),
+			RegistryDigest: drillDigests.registry, PolicyDigest: drillDigests.policy, RBACDigest: drillDigests.rbac,
+		}, false)
+		if (err == nil) != (length == auditFieldLimit) {
+			t.Fatalf("the audit journal's limit is not %d: an outcome of %d characters gave %v", auditFieldLimit, length, err)
+		}
+	}
+	if err := limitRecorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d := newSequenceDrill(t)
+	d.start()
+	first, _, failedRequest := d.sign(7, "nonce_drill_first_7")
+	d.chain.refuseOne = "insufficient fees"
+	_ = d.chain.broadcast(first)
+	d.stop()
+	input := sequenceRecoveryInput{
+		ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+		ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+		Operator: "drill-operator", FailedRequestID: failedRequest,
+	}
+	atLimit := auditFieldLimit - widestRecoveryOutcome(recoveryDetail(input, ""))
+	if atLimit <= 0 {
+		t.Fatalf("the drill's detail alone is over the limit (%d)", atLimit)
+	}
+
+	d.policies[0].ID = strings.Repeat("p", atLimit+1)
+	_, err = d.recover(input)
+	if !errors.Is(err, policy.ErrSequenceRecovery) || !strings.Contains(err.Error(), "over the audit journal's 512") {
+		t.Fatalf("a recovery whose outcome would be %d characters was not refused: %v", auditFieldLimit+1, err)
+	}
+	records := d.recoveryRecords()
+	if len(records) != 1 || records[0].Decision != "deny" || !strings.HasPrefix(records[0].Outcome, "sequence-recovery-refused audit-outcome-over-limit length=513 limit=512") {
+		t.Fatalf("the over-limit refusal was not audited as one denial: %+v", records)
+	}
+	if summary, err := policy.VerifyState(d.statePath); err != nil || summary.SequenceRecoveries != 0 || summary.HeadSequence != 1 {
+		t.Fatalf("the over-limit refusal changed the policy journal: %+v %v", summary, err)
+	}
+
+	d.policies[0].ID = strings.Repeat("p", atLimit)
+	if widest := widestRecoveryOutcome(recoveryDetail(input, d.policies[0].ID)); widest != auditFieldLimit {
+		t.Fatalf("the control's widest outcome is %d, want exactly %d", widest, auditFieldLimit)
+	}
+	if _, err := d.recover(input); err != nil {
+		t.Fatalf("a recovery whose widest outcome is exactly the limit was refused: %v", err)
+	}
+	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-refused,sequence-recovery-requested,sequence-recovery-orphan,sequence-recovered" {
+		t.Fatalf("the at-limit recovery's audit records: %s", got)
 	}
 }
 

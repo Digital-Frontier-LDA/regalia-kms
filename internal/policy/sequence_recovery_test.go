@@ -208,12 +208,68 @@ func TestARecoveryIsRefusedWhenThereIsNothingToRecover(t *testing.T) {
 
 func TestARecoveryNeverMovesTheSequenceForward(t *testing.T) {
 	state, _ := wedgedState(t)
-	_, err := state.RecoverSequence(context.Background(), trustedObservation(42, 12, 1000))
-	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "ahead") {
-		t.Fatalf("a recovery that would skip sequences 9..11 was not refused as the chain being ahead: %v", err)
+	// The journal expects 9. 10 is the boundary: one past the expectation is already forward.
+	for _, observed := range []uint64{10, 12} {
+		_, err := state.RecoverSequence(context.Background(), trustedObservation(42, observed, 1000))
+		if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "ahead") {
+			t.Fatalf("a recovery to %d, ahead of the expected 9, was not refused as the chain being ahead: %v", observed, err)
+		}
 	}
 	if err := state.Reserve(context.Background(), recoveryReservation("nonce_recovery_forward_9", 42, 9)); err != nil {
 		t.Fatalf("a refused recovery changed the expected sequence: %v", err)
+	}
+}
+
+// CHECKING A RECOVERY WRITES NOTHING (the #804 review, N1). The op checks before its first audit
+// record, so the check must refuse exactly what RecoverSequence refuses, report the ExpectedBefore
+// it would record, and leave the journal byte for byte as it was.
+func TestCheckingARecoveryAppliesEveryRuleAndWritesNothing(t *testing.T) {
+	state, path := wedgedState(t)
+	ctx := context.Background()
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBefore, hashBefore := state.Head()
+	for name, refused := range map[string]struct {
+		recovery SequenceRecovery
+		reason   string
+	}{
+		"forward":            {trustedObservation(42, 10, 1000), "ahead"},
+		"equal":              {trustedObservation(42, 9, 1000), "not wedged"},
+		"below the floor":    {trustedObservation(42, 3, 1000), "first sequence"},
+		"untrusted source":   {func() SequenceRecovery { r := trustedObservation(42, 7, 1000); r.Source = "checktx"; return r }(), "not a chain observation"},
+		"unacknowledged":     {trustedObservation(42, 7, 1000), "orphaned signatures"},
+		"nothing to recover": {trustedObservation(43, 0, 1000), "nothing to recover"},
+	} {
+		if _, err := state.CheckSequenceRecovery(ctx, refused.recovery); !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), refused.reason) {
+			t.Errorf("%s: the check did not refuse with %q: %v", name, refused.reason, err)
+		}
+	}
+	checked, err := state.CheckSequenceRecovery(ctx, acknowledged(trustedObservation(42, 7, 1000)))
+	if err != nil {
+		t.Fatalf("the check refused a recovery RecoverSequence accepts: %v", err)
+	}
+	if checked.ExpectedBefore != 9 {
+		t.Fatalf("the check reported expected_before=%d, want 9", checked.ExpectedBefore)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headAfter, hashAfter := state.Head(); string(after) != string(before) || headAfter != headBefore || hashAfter != hashBefore {
+		t.Fatal("checking a recovery changed the policy journal")
+	}
+	// The check applied nothing: the journal still expects 9, and the recovery itself still runs.
+	recorded, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 7, 1000)))
+	if err != nil || recorded.ExpectedBefore != 9 {
+		t.Fatalf("after a check, the recovery recorded %+v, %v; want expected_before=9", recorded, err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.CheckSequenceRecovery(ctx, acknowledged(trustedObservation(42, 7, 2000))); err == nil {
+		t.Fatal("a closed policy state checked a recovery")
 	}
 }
 

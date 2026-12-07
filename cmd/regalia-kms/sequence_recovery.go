@@ -8,11 +8,14 @@ package main
 // exclusive lock refuses it while the daemon holds the journal. That lock is the guarantee that the
 // recovery is not racing a reservation.
 //
-// AUDITED BEFORE AND AFTER. The intent is recorded in the audit journal before the policy journal is
-// touched, and the outcome after, carrying the policy journal's new head. A crash between the two
-// leaves an intent with no outcome, which the policy journal itself answers: the recovery event is
-// there or it is not. The records are written to the local audit journal (no sink: the daemon is
-// stopped), and the daemon ships them to the collector at its next start, as it does any backlog.
+// CHECKED, THEN AUDITED BEFORE AND AFTER. Every rule is checked first, read-only under the policy
+// journal's lock, so a refused recovery writes one denial and nothing else: no audit record says
+// "allow" for a recovery that was refused. A recovery that passes is recorded in the audit journal
+// as an intent before the policy journal is touched, and its outcome after, carrying the policy
+// journal's new head. A crash between the two leaves an intent with no outcome, which the policy
+// journal itself answers: the recovery event is there or it is not. The records are written to the
+// local audit journal (no sink: the daemon is stopped), and the daemon ships them to the collector
+// at its next start, as it does any backlog.
 
 import (
 	"context"
@@ -33,6 +36,39 @@ import (
 
 // sequenceRecoveryOperation is the audit operation every record of a recovery carries.
 const sequenceRecoveryOperation = "cosmos-sequence-recovery"
+
+// auditFieldLimit is the longest field the audit journal records (internal/audit validateDraft).
+// TestARecoveryWhoseOutcomeWouldOverflowTheAuditIsRefusedFirst records an outcome of exactly this
+// length through the real recorder, so the two cannot drift apart unnoticed.
+const auditFieldLimit = 512
+
+// widestRecoveryOutcome is the length of the longest outcome a recovery with this detail can
+// record: the success record, with expected_before at its widest (20 digits). Every other record
+// of the recovery is shorter, so a recovery that passes this bound is never refused by the audit
+// journal for length after its event is durable.
+func widestRecoveryOutcome(detail string) int {
+	return len(fmt.Sprintf("sequence-recovered expected_before=%d %s", ^uint64(0), detail))
+}
+
+// recoveryDetail is what every record of a recovery says about it: the observation, the failed
+// request and the policy it was checked under.
+func recoveryDetail(input sequenceRecoveryInput, policyID string) string {
+	return fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t",
+		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans)
+}
+
+func liveSignatureLine(orphan policy.OrphanedReservation) string {
+	payload := orphan.PayloadSHA256
+	if payload == "" {
+		payload = "unrecorded"
+	}
+	return fmt.Sprintf("sequence=%d nonce=%s payload_sha256=%s journal_event=%d", orphan.Sequence, orphan.Nonce, payload, orphan.JournalSequence)
+}
+
+func printLiveSignature(out io.Writer, orphan policy.OrphanedReservation) {
+	fmt.Fprintf(out, "live signature: %s (still valid on chain: resubmit its intent only at sequence %d, or assume it may execute)\n",
+		liveSignatureLine(orphan), orphan.Sequence)
+}
 
 // sequenceRecoveryInput is what the operator types. Every field is required and none has a default:
 // each is a fact about the incident or the observation, and a default would be a guess.
@@ -158,8 +194,9 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 	if err != nil {
 		return err
 	}
-	// THE ORPHANS, listed before anything is decided and whatever the outcome: every signature this
-	// journal authorized at or above the observed sequence stays valid on chain after the recovery.
+	// THE ORPHANS, listed to the operator whatever the outcome (a refusal for want of an
+	// acknowledgement is answered by reading them): every signature this journal authorized at or
+	// above the observed sequence stays valid on chain after the recovery.
 	orphans, err := state.OrphanedReservations(input.ChainID, input.AccountNumber, input.ObservedNext)
 	if err != nil {
 		return err
@@ -171,8 +208,7 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 		FailedRequestID: input.FailedRequestID, RecordedAt: at.Format("2006-01-02T15:04:05Z"),
 		AcknowledgedOrphanedSignatures: input.AcknowledgeOrphans,
 	}
-	detail := fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t",
-		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans)
+	detail := recoveryDetail(input, policyID)
 	record := func(decision, outcome string) error {
 		draft := audit.Draft{
 			Timestamp: at, RequestID: recoveryID, Principal: "operator:" + input.Operator, Decision: decision,
@@ -184,19 +220,39 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 		}
 		return recorder.Record(context.Background(), draft, false)
 	}
+	// THE RECORDS FIT THE AUDIT JOURNAL, or nothing is attempted (the #804 review, N2). Checked before
+	// the first record: otherwise a long policy id (or chain id, source or request id, not yet
+	// validated here) would leave the success record refused by the audit journal AFTER the recovery
+	// event is durable. The refusal's own record carries lengths, not the detail that did not fit.
+	if widest := widestRecoveryOutcome(detail); widest > auditFieldLimit {
+		refusal := fmt.Errorf("%w: the recovery's audit outcome would be up to %d characters, over the audit journal's %d (the policy id is %d): nothing was changed",
+			policy.ErrSequenceRecovery, widest, auditFieldLimit, len(policyID))
+		if err := record("deny", fmt.Sprintf("sequence-recovery-refused audit-outcome-over-limit length=%d limit=%d policy_id_length=%d account_number=%d",
+			widest, auditFieldLimit, len(policyID), input.AccountNumber)); err != nil {
+			return fmt.Errorf("%w (and its refusal could not be audited: %v)", refusal, err)
+		}
+		return refusal
+	}
+	// EVERY RULE, BEFORE THE FIRST RECORD (the #804 review, N1). The check is read-only and runs under
+	// the lock this process holds, so a refused recovery is audited as one denial, never as an
+	// allowed intent followed by a denial. RecoverSequence checks again before it writes.
+	if _, err := state.CheckSequenceRecovery(context.Background(), recovery); err != nil {
+		for _, orphan := range orphans {
+			printLiveSignature(out, orphan)
+		}
+		if auditErr := record("deny", "sequence-recovery-refused "+detail); auditErr != nil {
+			return fmt.Errorf("%w (and its refusal could not be audited: %v)", err, auditErr)
+		}
+		return err
+	}
 	if err := record("allow", "sequence-recovery-requested "+detail); err != nil {
 		return fmt.Errorf("audit the recovery before applying it (nothing was changed): %w", err)
 	}
 	for _, orphan := range orphans {
-		payload := orphan.PayloadSHA256
-		if payload == "" {
-			payload = "unrecorded"
-		}
-		line := fmt.Sprintf("sequence=%d nonce=%s payload_sha256=%s journal_event=%d", orphan.Sequence, orphan.Nonce, payload, orphan.JournalSequence)
-		if err := record("allow", "sequence-recovery-orphan "+line); err != nil {
+		if err := record("allow", "sequence-recovery-orphan "+liveSignatureLine(orphan)); err != nil {
 			return fmt.Errorf("audit the orphaned signatures before applying the recovery (nothing was changed): %w", err)
 		}
-		fmt.Fprintf(out, "live signature: %s (still valid on chain: resubmit its intent only at sequence %d, or assume it may execute)\n", line, orphan.Sequence)
+		printLiveSignature(out, orphan)
 	}
 	recorded, recoverErr := state.RecoverSequence(context.Background(), recovery)
 	switch {
@@ -209,6 +265,8 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 		}
 		return recoverErr
 	default:
+		// Not reached when the check above passed (same rules, same lock); kept so a refusal here is
+		// still audited as a denial.
 		if err := record("deny", "sequence-recovery-refused "+detail); err != nil {
 			return fmt.Errorf("%w (and its refusal could not be audited: %v)", recoverErr, err)
 		}

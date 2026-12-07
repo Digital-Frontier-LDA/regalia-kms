@@ -41,9 +41,13 @@ package policy
 //     so a chain that is ahead means the key signed somewhere else, or the observation is wrong. That
 //     is an incident to escalate, not a wedge to clear, and skipping would leave a gap unsignable;
 //   - land on the value the journal already expects: nothing is wedged;
-//   - go below the first sequence this journal ever reserved for the account: commissioning observed
-//     the chain at or above it, and an account's sequence never decreases, so a lower observation is
-//     of another chain, a stale node or a typo;
+//   - go below the first sequence this journal ever reserved for the account. NOTHING ANCHORS THAT
+//     FIRST SEQUENCE TO THE CHAIN: Evaluate takes the first request's sequence as it is, and no
+//     commissioning step observes the chain. Below the floor the journal holds no reservation that
+//     explains the observation: it is of another chain, from a stale node, mistyped -- or the
+//     account's first request carried a sequence above the chain's. That last case is NOT
+//     recoverable by this op: the account stays wedged (closed: nothing signs twice, the account
+//     only stops signing) until a below-floor path exists (regalia-kms-n4xu);
 //   - reuse or go back on an earlier recovery's observation: a later recovery needs a greater height,
 //     and may not report a lower sequence than the earlier observation did;
 //   - come from anything but an account query: a broadcast or CheckTx answer is produced by whoever
@@ -208,7 +212,7 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 			observed, expected)
 	}
 	if floor, ok := state.sequenceFloors[key]; ok && observed < floor {
-		return refuseRecovery("the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d); an account's sequence never decreases, so the observation is of another chain, a stale node, or mistyped",
+		return refuseRecovery("the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's, which this op cannot recover (regalia-kms-n4xu)",
 			observed, floor)
 	}
 	if last, ok := state.recoveries[key]; ok {
@@ -320,16 +324,12 @@ func validRecoveryEvent(event stateEvent) bool {
 	return event.Recovery != nil && reflect.ValueOf(event.Reservation).IsZero() && validateSequenceRecovery(*event.Recovery) == nil
 }
 
-// RecoverSequence records a recovery and applies it. The caller states the observation; the
-// journal fills in ExpectedBefore. It returns the recovery as recorded. Run it with the daemon
-// stopped: the journal's lock is what makes it the only writer (COSMOS-SUPPORT.md, the
-// Cosmos sequence recovery procedure).
-func (state *FileState) RecoverSequence(ctx context.Context, recovery SequenceRecovery) (SequenceRecovery, error) {
+// prepareRecovery fills in ExpectedBefore and applies every rule, writing nothing. The caller holds
+// state.mu.
+func (state *FileState) prepareRecovery(ctx context.Context, recovery SequenceRecovery) (SequenceRecovery, error) {
 	if err := ctx.Err(); err != nil {
 		return SequenceRecovery{}, err
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
 	if state.closed || state.failed || state.file == nil {
 		return SequenceRecovery{}, errors.New("policy state unavailable")
 	}
@@ -343,6 +343,30 @@ func (state *FileState) RecoverSequence(ctx context.Context, recovery SequenceRe
 	}
 	recovery.ExpectedBefore = expected
 	if err := state.checkSequenceRecovery(recovery); err != nil {
+		return SequenceRecovery{}, err
+	}
+	return recovery, nil
+}
+
+// CheckSequenceRecovery applies every rule RecoverSequence applies, against the journal as it
+// stands, and writes nothing. It returns the recovery as RecoverSequence would record it. The op
+// runs it before its first audit record, so a refused recovery is audited as one denial and never
+// as an allowed intent; RecoverSequence checks again under the same lock before it writes.
+func (state *FileState) CheckSequenceRecovery(ctx context.Context, recovery SequenceRecovery) (SequenceRecovery, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.prepareRecovery(ctx, recovery)
+}
+
+// RecoverSequence records a recovery and applies it. The caller states the observation; the
+// journal fills in ExpectedBefore. It returns the recovery as recorded. Run it with the daemon
+// stopped: the journal's lock is what makes it the only writer (COSMOS-SUPPORT.md, the
+// Cosmos sequence recovery procedure).
+func (state *FileState) RecoverSequence(ctx context.Context, recovery SequenceRecovery) (SequenceRecovery, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	recovery, err := state.prepareRecovery(ctx, recovery)
+	if err != nil {
 		return SequenceRecovery{}, err
 	}
 	event := stateEvent{Sequence: state.sequence + 1, Recovery: &recovery, PreviousHash: state.lastHash}
