@@ -86,11 +86,9 @@ the same opstate, Reserve, watch cache and state epoch as three nodes, with no r
     `regalia-etcd.service` nor `regalia-kms.service` starts, at any boot (`10-restore-pending.conf` in each unit's
     drop-in directory: `ConditionPathExists=!`, so the units read skipped, not failed). It persists: `/etc/regalia`
     links to `/var`, and every writer writes its `/var` name.
-    - **Written** by `enrol commit` under single-node **without `--bootstrap`** (a replacement disk), as its first
-      persistent write, before `node.json`; by `restore.py run` when there is no live store, before it stops anything; and
-      by hand with `restore.py mark-pending` (root, at the console). `--bootstrap` is the cluster's genesis only, when no
-      etcd history ever existed. Never use it to re-enrol a lost disk: the commit is refused when the verified chain
-      proves non-genesis (see below), and no marker is written on the one residual case where it is not refused.
+    - **Written** by `enrol commit` under single-node for a replacement past epoch 1, as its first persistent write,
+      before `node.json`; by `restore.py run` when there is no live store, before it stops anything; and by hand with
+      `restore.py mark-pending` (root, at the console).
     - **Lifted for etcd alone** by the restore's `/run` drop-in, whose empty `ConditionPathExists=` resets the
       conditions before it and lists the unit's own two gates again. systemd reads drop-ins in file-name order whatever their
       directory, so `10-restore-pending.conf` sorts before `50-restore.conf`. The order is pinned by a test.
@@ -102,15 +100,11 @@ the same opstate, Reserve, watch cache and state epoch as three nodes, with no r
       verified chain (`is_genesis_member`, enrol.py). When the chain proves otherwise — a later epoch (heartbeats were
       issued), a replacement (`--replace`, or the sole node's revocation), or a node not first named at epoch 1 — the
       commit is refused before anything is written. A node no manifest names is refused too (it fails closed: a signing
-      KMS never treats "unknown" as genesis), though `check_manifest` already refuses that earlier (enrol.py:922). The
-      refusal names the correct path: `enrol commit` without `--bootstrap` (which writes the marker), or `restore.py run`
-      once the restore's exchange has raised the epoch.
-    - **The same-epoch-1 residual.** A re-enrolment on the very same epoch-1 manifest that the original genesis used
-      (the owner rolled the chain back, or reused it) cannot be told apart from genesis: the epoch is 1, no
-      replacement is named, and the node is first named at epoch 1. The refusal does not fire, and
-      no marker is written. In that case the operator holds the marker by hand: `restore.py mark-pending` (root, at
-      the console) before the reboot, then `restore.py run` once the restored store is ready. This is the one case
-      where the operator must act; the docs and the `mark-pending` subcommand exist for it.
+      KMS never treats "unknown" as genesis), though `check_manifest` already refuses that earlier (enrol.py:922).
+      For a lost disk, the refusal points to revoking and replacing the node (#76).
+    - **Epoch-1 single-node lost-disk re-enrolment is refused.** Revocation and replacement (#76) is the intended
+      path. On a surviving TPM it requires a retire/re-anchor step that is not yet proven (regalia-kms-s6fu).
+      Use `--bootstrap` only for first bring-up, before any etcd history exists.
 - A take-over and a rejoin are refused under single-node (dx7.3), and a restore statement is refused under multi-node.
 
 ## The disks: an fdatasync measurement plan for the DL360s (before production)

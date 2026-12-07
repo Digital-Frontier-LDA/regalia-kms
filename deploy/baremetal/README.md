@@ -1438,6 +1438,7 @@ python3 -Es -m deploy.baremetal.uki verify --image "$UKI" --record "$RECORD" \
 ```
 
 Stop if verification fails. Keep the printed `Verified build record SHA-256` with the verification evidence.
+On the owner machine, set `VERIFIED_RECORD_SHA256` to the 64-hex digest from that line.
 It covers the exact bytes that the verifier parsed. Pass it as `--verified-record-sha256`, along with the same
 UKI and record files. The generator checks both file bindings before reading the TEST root key.
 
