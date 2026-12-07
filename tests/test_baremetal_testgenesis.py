@@ -228,10 +228,14 @@ class Outputs(Case):
         readme = pathlib.Path(self.out, "TEST-README.txt").read_text()
         self.assertIn("TEST ONLY", readme)
         self.assertRegex(summary["session"], r"^[0-9a-f]{32}$")
-        self.assertIn("--offline-session " + summary["session"] + " --state-dir TEST-signing-state", readme)
+        self.assertIn('--offline-session ' + summary["session"] + ' --state-dir "$GENESIS/TEST-signing-state"', readme)
         self.assertIn("--key-fd 3", readme)
         self.assertLess(readme.index("sha256sum -c TEST-SHA256SUMS"), readme.index("manifest sign --genesis"))
         self.assertIn("manifest sign appends to TEST-signing-state/signing-record.jsonl", readme)
+        for flag in ('--state-dir "$GENESIS/TEST-signing-state"', '--offline-keys-record "$GENESIS/TEST-offline-keys.record.json"',
+                     '--system-pub "$TEST_SYSTEM_PUB"', '--node "$BUNDLE" "$KEEP" "$ACTIVATION"', '--out "$PROPOSAL"'):
+            self.assertIn(flag, readme)
+        self.assertIn("enrol ownerauth --check", readme)
         with open(os.path.join(self.out, "TEST-SHA256SUMS")) as f:
             sums = dict(reversed(line.rstrip("\n").split("  ", 1)) for line in f)
         self.assertEqual(sorted(sums), [n for n in names if n != "TEST-SHA256SUMS"])
@@ -726,6 +730,35 @@ class CommandLine(Case):
 
 
 class StagingRunbook(unittest.TestCase):
+    def test_node_identity_and_pcr_survey_precede_genesis(self):
+        readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
+        identity = readme.split("### Node identity", 1)[1].split("### Generate the TEST bundle", 1)[0]
+        commands = ("enrol init", "enrol challenge", "enrol activate", "enrol entry")
+        self.assertEqual(list(map(identity.index, commands)), sorted(map(identity.index, commands)))
+        self.assertIn("/sys/class/tpm/tpm0/pcr-sha256/", identity)
+        self.assertIn(".tpm_firmware_version", identity)
+        self.assertIn("--node \"$BUNDLE\" \"$KEEP\" \"$ACTIVATION\"", readme.split("### Sign genesis", 1)[1])
+
+    def test_owner_contribution_and_boot_mesh_commands_are_ordered(self):
+        readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
+        staging = readme.split("### Approve the enrolled ESP measurements", 1)[1]
+        commands = ("deploy.baremetal.enrol paths", "deploy.baremetal.owner contribute", "bootnet.owner_wg_conf",
+                    "wg setconf", "deploy.baremetal.owner unlock")
+        self.assertEqual(list(map(staging.index, commands)), sorted(map(staging.index, commands)))
+        for flag in ("--envelope-out", "--wrapped-out", "--contribution-fd 3", "--listen", "--module", "--serial", "--key-id"):
+            self.assertIn(flag, staging)
+        self.assertIn('gpg --homedir "$TEST_DECRYPT_HOME" --decrypt', staging)
+
+    def test_finalize_uses_a_trusted_console_checkout_and_root_scratch(self):
+        readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
+        console = readme.split("From the trusted enrollment console", 1)[1].split("Transfer the resulting document", 1)[0]
+        setup, commands = console.split("```bash", 1)
+        for variable in ("REGALIA_CHECKOUT", "CHAIN", "ROOT", "BOOTSTRAP_INPUTS", "ENROLMENT_RECORD", "LIVE_ESP"):
+            self.assertIn("`" + variable + "`", setup)
+        self.assertIn('CHECK=$(sudo mktemp -d', commands)
+        self.assertIn('sudo python3 -I "$REGALIA_CHECKOUT/deploy/baremetal/testgenesis.py" finalize', commands)
+        self.assertIn('sudo sha256sum "$new"', commands)
+
     def test_signing_recovery_covers_an_already_saved_envelope(self):
         readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
         signing = readme.split("If `manifest sign` reports a recorded signature", 1)[1].split("\n### ", 1)[0]
@@ -751,6 +784,13 @@ class StagingRunbook(unittest.TestCase):
         self.assertRegex(prepare, r'(?s)deploy\.baremetal\.enrol ownerauth\b.*--record "[^"]*/TEST-ownerauth\.record\.json"\s*< "[^"]*/TEST-ownerauth-[^"]+\.value"')
         self.assertRegex(commit.split("```", 1)[0],
                          r'--ownerauth "[^"]*/TEST-ownerauth\.record\.json"\s*< "[^"]*/TEST-ownerauth-[^"]+\.value"')
+        blocks = re.findall(r"```bash\n(.*?)```", staging, re.S)
+        setup, = [b for b in blocks if "deploy.baremetal.enrol ownerauth --node-id" in b]
+        retry, = [b for b in blocks if "deploy.baremetal.enrol commit --bootstrap" in b]
+        self.assertIn("set -eu", setup)
+        self.assertIn("set -eu", retry)
+        self.assertNotIn("enrol ownerauth --node-id", retry)
+        self.assertIn("retry only the commit block", staging)
 
     def test_testgenesis_command_uses_the_enrolment_device(self):
         readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")

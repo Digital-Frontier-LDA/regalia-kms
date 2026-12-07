@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import types
@@ -61,6 +62,83 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
 
     def test_mutant_later_single_node_enrolment_without_a_heartbeat_is_refused_before_any_write(self):
         self.replacement("gap")
+
+    def test_epoch_one_lost_disk_with_an_advanced_counter_refuses_before_writes(self):
+        self.epoch_one_resume(lost_disk=True, sequence=1)
+
+    def test_epoch_one_lost_disk_with_a_zero_counter_refuses_before_writes(self):
+        self.epoch_one_resume(lost_disk=True, sequence=0)
+
+    def test_epoch_one_resumes_on_the_same_disk_at_heartbeat_zero(self):
+        self.epoch_one_resume(lost_disk=False, sequence=0)
+
+    def epoch_one_resume(self, lost_disk, sequence):
+        p = self.prepare()
+        self.assertEqual(p.status, 0, p.stderr.getvalue())
+        with open(p.candidate_path) as f:
+            man = json.load(f)
+        chain = [tm.sign(man, tm.ROOT)]
+        expected = (1, membership.digest(man))
+        site, etc, example = self.site()
+        state = example["state_dir"]
+        chrony = self.d + "/etc-chrony"
+        # Preserve only valid pre-commit identity material. A bare replacement disk cannot regenerate the
+        # original identities against this TPM and chain. The test exercises commit even if it is given them.
+        before_commit = self.d + "/before-commit"
+        shutil.copytree(self.dir, before_commit)
+        sync_calls = []
+
+        def commit(bootstrap, run):
+            def as_sync(config, envelopes, **kwargs):
+                sync_calls.append(config)
+                return enrol.anchor_and_store(config, envelopes, run=run, **kwargs)
+
+            return enrol.commit(self.dir, chain, p.root, enrol.fingerprint(p.root), p.document, site, example,
+                                as_sync=as_sync, out=io.StringIO(), bootstrap=bootstrap, ownerauth_given=p.given,
+                                probe=lambda config: ([], []), run=run)
+
+        with self.installed(etc, p.public, p.signature_path):
+            self.assertEqual(commit(True, subprocess.run), expected)
+            here = node.Node(node.load(etc + "node.json"))
+            counter = node.heartbeat_counter(here.cfg)
+            if sequence:
+                counter.advance(sequence)
+            self.assertEqual(counter.value(), sequence)
+            self.assertEqual(here.anchor().record(), expected)
+            self.assertTrue(os.path.isfile(here.path("membership.json")))
+            sync_calls.clear()
+            if lost_disk:
+                for directory in (self.dir, etc, state, chrony):
+                    shutil.rmtree(directory)
+                shutil.copytree(before_commit, self.dir)
+                self.assertIsNone(enrol.Journal(self.dir, "a", create=False).state("heartbeat_first"))
+                before = self.config_inventory(self.dir, etc, state, chrony)
+                nv_before = self.nv_indices()
+                run = unittest.mock.Mock(wraps=subprocess.run)
+                with self.assertRaises((enrol.Refused, membership.Refused)) as refused:
+                    commit(False, run)
+                with self.subTest(check="no filesystem writes"):
+                    self.assertFalse(os.path.lexists(etc + "restore-pending"))
+                    self.assertFalse(os.path.lexists(etc + "node.json"))
+                    self.assertFalse(os.path.lexists(state))
+                    self.assertEqual(self.config_inventory(self.dir, etc, state, chrony), before)
+                with self.subTest(check="only read-only TPM probes"):
+                    self.assertEqual([call.args[0][0] for call in run.call_args_list], ["tpm2_nvreadpublic"] * 2)
+                    self.assertEqual(self.nv_indices(), nv_before)
+                    self.assertEqual(sync_calls, [])
+                self.assertIn("no membership store", str(refused.exception))
+                self.assertIn("re-enrolment is replacement, #76", str(refused.exception))
+                self.assertIn("Nothing was written", str(refused.exception))
+            else:
+                # The last journal write was interrupted after the counter was defined at zero.
+                enrol.Journal(self.dir, "a", create=False).started("heartbeat_first")
+                self.assertEqual(commit(False, subprocess.run), expected)
+                self.assertEqual(sync_calls, [etc + "node.json"])
+                self.assertFalse(os.path.lexists(etc + "restore-pending"))
+                first = enrol.Journal(self.dir, "a", create=False)
+                self.assertEqual(first.state("heartbeat_first"), "done")
+                self.assertIsNone(first.get("heartbeat_first")["sequence"])
+                self.assertEqual(counter.value(), 0)
 
     def nv_indices(self):
         result = subprocess.run(["tpm2_getcap", "handles-nv-index"], check=True, capture_output=True, text=True)
@@ -505,57 +583,6 @@ class BootstrapRefusal(unittest.TestCase):
         self.assertIn("half defined", result["error"])
         self.assertEqual(result["writes"], [])
         self.assertEqual(os.stat(self.d + "/journal.json").st_mtime_ns, before)
-
-    def test_lost_disk_at_epoch_one_holds_restore_pending_and_adopts_the_tpm_counter(self):
-        manifest = {"schema": membership.SCHEMA_V5, "epoch": 1, "topology": {"profile": membership.SINGLE_NODE}}
-        marker = self.d + enrol.stored(enrol.RESTORE_PENDING)
-        node_path = self.d + enrol.stored(enrol.NODE_JSON)
-        self.assertFalse(os.path.lexists(marker))
-        self.assertFalse(os.path.lexists(node_path))
-        install_config = enrol.install_config
-
-        def install(*args):
-            self.assertTrue(os.path.isfile(marker))
-            self.assertFalse(os.path.lexists(node_path))
-            return install_config(*args)
-
-        reads = []
-
-        def run(argv, *, capture_output, env):
-            self.assertEqual(argv[0], "tpm2_nvreadpublic")
-            self.assertEqual(env["TPM2TOOLS_TCTI"], "device:/dev/tpmrm1")
-            reads.append((argv[1], os.path.exists(marker)))
-            return subprocess.CompletedProcess(argv, 0 if int(argv[1], 16) in (0x1500020, 0x1500021) else 1)
-
-        def adopt(counter):
-            self.assertEqual(int(counter.index, 16), 0x1500020)
-            self.assertTrue(os.path.isfile(marker))
-            self.assertTrue(os.path.isfile(node_path))
-            return 9
-
-        with patch.object(enrol, "_bundle", return_value={"node_id": "a"}), \
-                patch.object(enrol, "check_manifest", return_value=manifest), \
-                patch.object(enrol, "identity"), patch.object(enrol, "recheck_signing_key"), \
-                patch.object(enrol, "commit_owner_auth", return_value=None), \
-                patch.object(enrol, "signing_note", return_value=None), \
-                patch.object(enrol, "_ensure_trusted_dir", side_effect=lambda path: os.makedirs(path, exist_ok=True)), \
-                patch.object(enrol, "install_config", side_effect=install), \
-                patch.object(enrol, "_hand_over"), patch.object(enrol, "store_documents"), \
-                patch.object(enrol, "_no_sync_process"), patch.object(enrol, "define_anchors", return_value=[]), \
-                patch.object(heartbeat.Counter, "value", autospec=True, side_effect=adopt) as value, \
-                patch.object(heartbeat.Counter, "define_at") as define:
-            expected = (1, membership.digest(manifest))
-            result = enrol.commit(self.d, [object()], nt.ROOT, "typed", None, nt.SITE, self.example(),
-                                  run=run, prefix=self.d, as_sync=lambda *a, **k: expected,
-                                  out=io.StringIO(), probe=lambda cfg: ([], []))
-        self.assertEqual(result, expected)
-        self.assertEqual([(int(index, 16), held) for index, held in reads],
-                         [(0x1500020, False), (0x1500021, False), (0x1500020, True), (0x1500021, True)])
-        value.assert_called_once()
-        define.assert_not_called()
-        journal = enrol.Journal(self.d, "a", create=False)
-        self.assertEqual(journal.state("heartbeat_first"), "done")
-        self.assertIsNone(journal.get("heartbeat_first")["sequence"])
 
     def test_commit_with_no_journal_does_not_create_one(self):
         os.unlink(self.d + "/journal.json")
