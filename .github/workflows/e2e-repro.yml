@@ -1,4 +1,5 @@
-# regalia-kms-9xw: reproduce a three-node e2e flake on GitHub-hosted runners, by hand, at one commit. The three-node
+# regalia-kms-9xw: reproduce a three-node e2e flake on GitHub-hosted runners, by hand, at one commit (regalia-q84: of
+# three-node-leases or three-node-outage, the `scenario` input, one scenario per dispatch). The three-node
 # e2e changes the machine as root (namespaces, loop devices, dm-crypt, transient units), so it cannot run on the
 # shared heavy pool; this is the one place it is re-run on purpose.
 #
@@ -11,7 +12,7 @@
 # anything but a full SHA that is in main's history or is the head of an open pull request from THIS repository (a
 # fork's commit would otherwise run as root here, in main's cache scope), failing closed when GitHub cannot answer.
 #
-# Its steps are node-units.yml's three-node-leases job, held equal by tests/test_e2e_repro_workflow.py, except
+# Each scenario's job's steps are node-units.yml's job of that name, held equal by tests/test_e2e_repro_workflow.py, except
 # (a) the checkout takes the dispatched commit, (b) setup-go caches nothing, (c) the TPM diagnostics action is main's,
 # referenced remotely at a pinned commit the plan job checks is on main and current, so no action code comes from the
 # dispatched commit or its workspace (its tree is recorded as ACTION_TREE: any later change to the action on main makes
@@ -28,8 +29,14 @@ on:
         description: "The full 40-hex commit SHA to run at (nothing else is accepted)"
         required: true
         type: string
+      scenario:
+        description: "Which three-node scenario to run (node-units.yml's job of that name)"
+        required: true
+        type: choice
+        options: ["three-node-leases", "three-node-outage"]
+        default: "three-node-leases"
       runs:
-        description: "How many runs of three-node-leases (1-5)"
+        description: "How many runs of the scenario (1-5)"
         required: true
         type: choice
         options: ["1", "2", "3", "4", "5"]
@@ -49,11 +56,12 @@ jobs:
     outputs:
       runs: ${{ steps.plan.outputs.runs }}
     steps:
-      - name: The commit is a full SHA from this repository and the run count is 1-5
+      - name: The commit is a full SHA from this repository, the run count is 1-5, the scenario is one this repro runs
         id: plan
         env:
           REF: ${{ inputs.ref }}
           RUNS: ${{ inputs.runs }}
+          SCENARIO: ${{ inputs.scenario }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           PIN: 2833e65fe39a0c238fb0458ab9dcd82d47910c86   # the diagnostics action's commit, as in its `uses:` below
@@ -61,6 +69,7 @@ jobs:
         run: |
           [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref must be a full 40-hex commit SHA" >&2; exit 1; }
           [[ "$RUNS" =~ ^[1-5]$ ]] || { echo "::error::runs must be 1-5" >&2; exit 1; }
+          [[ "$SCENARIO" =~ ^three-node-(leases|outage)$ ]] || { echo "::error::scenario must be three-node-leases or three-node-outage" >&2; exit 1; }
           # the diagnostics action is used remotely at PIN: PIN must be on main, and its action must be main's current one
           if ! pin_status=$(gh api "repos/$REPO/compare/heads/main...$PIN" --jq .status); then
             echo "::error::GitHub could not say whether the diagnostics pin $PIN is on main: refused" >&2; exit 1
@@ -95,6 +104,7 @@ jobs:
 
   three-node-leases:
     needs: plan
+    if: inputs.scenario == 'three-node-leases'
     strategy:
       fail-fast: false
       matrix:
@@ -125,17 +135,80 @@ jobs:
         run: |
           set -o pipefail
           REGALIA_UNLOCK_BIN="$RUNNER_TEMP/regalia-unlock" REGALIA_AUDIT_BIN="$RUNNER_TEMP/audit" \
-            sudo --preserve-env=RUNNER_ENVIRONMENT,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN \
+            sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_STEP_SUMMARY,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN \
             python3 -Es e2e/three-node-leases.py | tee "$RUNNER_TEMP/leases.log"
           grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/leases.log" || {
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
           grep -q '^three-node-leases: 20 passed, 0 failed$' "$RUNNER_TEMP/leases.log" || {
             echo "::error::the three-node lease test did not pass all 20 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
       # The diagnostics action is MAIN's, fetched by the runner from GitHub at a pinned commit (PIN, checked on main and
       # current by the plan job), never from the workspace the dispatched commit's root code could rewrite (CodeQL
       # actions/cache-poisoning/poisonable-step, #788).
       - name: Keep the software TPMs' logs (regalia-zga)
-        if: failure()
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
         uses: Digital-Frontier-LDA/regalia-kms/.github/actions/tpm-diagnostics@2833e65fe39a0c238fb0458ab9dcd82d47910c86 # main, 2026-11-25
         with:
           name: three-node-leases-run-${{ matrix.run }}
+
+  # The same by-hand repro for node-units.yml's three-node-outage job (regalia-q84: where the fixture's tpm2-abrmd aborted
+  # in run 47661695795), under the same exception and bounds. One dispatch runs one scenario: the `scenario` input.
+  three-node-outage:
+    needs: plan
+    if: inputs.scenario == 'three-node-outage'
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.plan.outputs.runs) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          # a dispatch runs in main's cache scope: the dispatched commit writes no cache entry main could read (CodeQL)
+          cache: false
+      - name: The software TPM, tpm2-tools, WireGuard, cryptsetup
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends tzdata-legacy swtpm swtpm-tools tpm2-tools tpm-udev wireguard-tools iproute2 \
+            python3-cryptography cryptsetup e2fsprogs softhsm2 opensc python3-pykcs11 tpm2-abrmd libtss2-tcti-tabrmd0 dbus-daemon   # the owner's keys (#199)
+      - name: Build the pre-root client, and the audit trail shipper and collector (#340)
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/regalia-unlock" ./cmd/regalia-unlock
+          mkdir -p "$RUNNER_TEMP/audit"
+          for name in regalia-audit-ship regalia-audit-collector; do go build -o "$RUNNER_TEMP/audit/$name" "./cmd/$name"; done
+      - name: A total outage, one node by hand, the rest through it; every event in the audit collector
+        run: |
+          set -o pipefail
+          REGALIA_UNLOCK_BIN="$RUNNER_TEMP/regalia-unlock" REGALIA_AUDIT_BIN="$RUNNER_TEMP/audit" \
+            sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_STEP_SUMMARY,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN \
+            python3 -Es e2e/three-node-outage.py | tee "$RUNNER_TEMP/outage.log"
+          grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/outage.log" || {
+            echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
+          grep -q '^three-node-outage: 39 passed, 0 failed$' "$RUNNER_TEMP/outage.log" || {
+            echo "::error::the three-node outage test did not pass all 39 checks" >&2; exit 1; }
+      - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
+        id: abrmd-deaths
+        if: always()
+        run: |
+          if sudo find /tmp/regalia-tpm-diagnostics -maxdepth 2 -name abrmd-deaths.json -print 2>/dev/null | grep -q .; then
+            echo "recorded=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::a fixture tpm2-abrmd died in this run (regalia-q84): its TPM logs are kept"
+          fi
+      - name: Keep the software TPMs' logs (regalia-zga)
+        if: failure() || steps.abrmd-deaths.outputs.recorded == 'true'
+        uses: Digital-Frontier-LDA/regalia-kms/.github/actions/tpm-diagnostics@2833e65fe39a0c238fb0458ab9dcd82d47910c86 # main, 2026-11-25
+        with:
+          name: three-node-outage-run-${{ matrix.run }}
