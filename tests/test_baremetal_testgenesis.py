@@ -398,6 +398,15 @@ class Guard(Case):
             read_key.assert_not_called()
         self.assertFalse(os.path.lexists(self.out))
 
+    def test_reserved_owner_node_id_is_refused_before_reading_the_root_key(self):
+        cfg = site()
+        cfg["boot_mesh"]["node_id"] = membership.OWNER
+        with mock.patch.object(testgenesis, "read_root_private", wraps=testgenesis.read_root_private) as read_key:
+            self.refused("reserved.*owner", self.generate, node_id=membership.OWNER, site=cfg)
+            read_key.assert_not_called()
+        self.assertFalse(os.path.lexists(self.out))
+        self.assertEqual(self.generate()["node_id"], NODE)
+
     def test_generate_refuses_the_device_alias_too(self):
         with mock.patch.object(testgenesis, "read_root_private", wraps=testgenesis.read_root_private) as read_key:
             self.refused("--device", self.generate, device="/dev/mapper/root")
@@ -727,6 +736,11 @@ class StagingRunbook(unittest.TestCase):
         staging = readme.split("### Approve the enrolled ESP measurements", 1)[1]
         self.assertIn("enrol commit --bootstrap", staging)
         self.assertIn("restore-pending", staging)
+        prepare, commit = staging.split("deploy.baremetal.enrol commit --bootstrap", 1)
+        self.assertRegex(prepare, r'tpm-lockout\.sh --set < "[^"]*/TEST-lockout\.value"')
+        self.assertRegex(prepare, r'(?s)deploy\.baremetal\.enrol ownerauth\b.*--record "[^"]*/TEST-ownerauth\.record\.json"\s*< "[^"]*/TEST-ownerauth-[^"]+\.value"')
+        self.assertRegex(commit.split("```", 1)[0],
+                         r'--ownerauth "[^"]*/TEST-ownerauth\.record\.json"\s*< "[^"]*/TEST-ownerauth-[^"]+\.value"')
 
     def test_testgenesis_command_uses_the_enrolment_device(self):
         readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
