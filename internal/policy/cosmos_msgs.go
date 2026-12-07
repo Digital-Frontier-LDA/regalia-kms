@@ -5,6 +5,8 @@ import (
 	"math"
 	"math/big"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // THE CONSOLE FUNDING-WALLET MESSAGE SET (regalia-kms-bze.1, G-C1).
@@ -404,6 +406,9 @@ type protoField struct {
 type protoSchema struct {
 	name   string
 	fields map[uint64]protoField
+	// valid, when set, is the chain decoder's own check on the whole decoded message (a Timestamp's or
+	// a Duration's range): what it refuses, the chain cannot decode.
+	valid func(*protoMessage) error
 }
 
 type protoValue struct {
@@ -449,6 +454,11 @@ func decodeStrictAt(schema *protoSchema, input []byte, depth int) (*protoMessage
 	if err != nil {
 		return nil, err
 	}
+	if schema.valid != nil {
+		if err := schema.valid(message); err != nil {
+			return nil, fmt.Errorf("%w: %s %v", ErrCosmosSignDoc, schema.name, err)
+		}
+	}
 	return message, nil
 }
 
@@ -474,6 +484,13 @@ func (field protoField) decode(owner string, wire uint64, value []byte, depth in
 		case protoChainInt, protoLegacyDec:
 			if err := checkChainInteger(string(value), field.kind); err != nil {
 				return nil, fmt.Errorf("%w: %s.%s %v", ErrCosmosSignDoc, owner, field.name, err)
+			}
+			return []protoValue{{text: string(value)}}, nil
+		case protoString:
+			// The chain's tx decoder (cosmossdk.io/x/tx decode, anyutil.Unpack) reads each message with
+			// google.golang.org/protobuf, which refuses a proto3 string that is not UTF-8.
+			if !utf8.Valid(value) {
+				return nil, fmt.Errorf("%w: %s.%s %q is not UTF-8", ErrCosmosSignDoc, owner, field.name, value)
 			}
 			return []protoValue{{text: string(value)}}, nil
 		default:
@@ -551,6 +568,63 @@ func checkChainInteger(text string, kind protoKind) error {
 	return nil
 }
 
+// TIMESTAMPS AND DURATIONS, DECODED AS THE CHAIN DECODES THEM (the #806 review, T1's class). Grant
+// and BasicAllowance expirations are stdtime and a deployment's reclamation window is stdduration
+// upstream, so the chain reads them through the gogoproto fork's StdTimeUnmarshal and
+// StdDurationUnmarshal (gogoproto v1.7.0-akash.2, types/timestamp.go and types/duration.go). A value
+// those refuse fails to decode at CheckTx, after the KMS has spent its sequence. These are the same
+// rules, exactly.
+const (
+	minTimestampSeconds = -62135596800 // 0001-01-01T00:00:00Z
+	maxTimestampSeconds = 253402300800 // 10000-01-01T00:00:00Z, excluded
+	maxDurationSeconds  = int64(10000 * 365.25 * 24 * 60 * 60)
+)
+
+func (message *protoMessage) signed(tag uint64) int64 {
+	if values := message.values[tag]; len(values) > 0 {
+		return int64(values[0].number) // int64 is two's complement; int32 was sign-extended
+	}
+	return 0
+}
+
+// checkTimestamp is validateTimestamp: seconds in [0001-01-01, 10000-01-01), nanos in [0, 1e9).
+func checkTimestamp(message *protoMessage) error {
+	seconds, nanos := message.signed(1), message.signed(2)
+	if seconds < minTimestampSeconds || seconds >= maxTimestampSeconds {
+		return fmt.Errorf("seconds %d is outside [0001-01-01, 10000-01-01)", seconds)
+	}
+	if nanos < 0 || nanos >= 1e9 {
+		return fmt.Errorf("nanos %d is outside [0, 1e9)", nanos)
+	}
+	return nil
+}
+
+// checkDuration is DurationFromProto: validateDuration (|seconds| at most 10,000 years, |nanos| below
+// 1e9, the two of one sign), then the time.Duration overflow checks, in the same arithmetic.
+func checkDuration(message *protoMessage) error {
+	seconds, nanos := message.signed(1), message.signed(2)
+	if seconds < -maxDurationSeconds || seconds > maxDurationSeconds {
+		return fmt.Errorf("seconds %d is out of range", seconds)
+	}
+	if nanos <= -1e9 || nanos >= 1e9 {
+		return fmt.Errorf("nanos %d is out of range", nanos)
+	}
+	if (seconds < 0 && nanos > 0) || (seconds > 0 && nanos < 0) {
+		return fmt.Errorf("seconds %d and nanos %d have different signs", seconds, nanos)
+	}
+	duration := time.Duration(seconds) * time.Second
+	if int64(duration/time.Second) != seconds {
+		return fmt.Errorf("seconds %d overflow a time.Duration", seconds)
+	}
+	if nanos != 0 {
+		duration += time.Duration(nanos) * time.Nanosecond
+		if (duration < 0) != (nanos < 0) {
+			return fmt.Errorf("%ds %dns overflow a time.Duration", seconds, nanos)
+		}
+	}
+	return nil
+}
+
 // check refuses a varint its field's type cannot hold, so no value is truncated on the way to policy.
 func (field protoField) check(owner string, number uint64) (uint64, error) {
 	switch field.kind {
@@ -623,9 +697,9 @@ var (
 // The schemas, field number by field number, as the upstream .proto files declare them.
 var (
 	timestampSchema = &protoSchema{name: "Timestamp", fields: map[uint64]protoField{
-		1: scalar("seconds", protoInt64), 2: scalar("nanos", protoInt32)}}
+		1: scalar("seconds", protoInt64), 2: scalar("nanos", protoInt32)}, valid: checkTimestamp}
 	durationSchema = &protoSchema{name: "Duration", fields: map[uint64]protoField{
-		1: scalar("seconds", protoInt64), 2: scalar("nanos", protoInt32)}}
+		1: scalar("seconds", protoInt64), 2: scalar("nanos", protoInt32)}, valid: checkDuration}
 	anySchema = &protoSchema{name: "Any", fields: map[uint64]protoField{
 		1: scalar("type_url", protoString), 2: scalar("value", protoBytes)}}
 

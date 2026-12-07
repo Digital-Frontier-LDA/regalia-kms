@@ -23,7 +23,10 @@ resource quantities (`math.Int`) and its price (`math.LegacyDec`, carried as the
 are accepted only as canonical unsigned decimals inside the chain's range. Any other spelling (a sign,
 a decimal point, a `0x` prefix, a leading zero the chain would read as octal) is refused before
 policy, because a transaction the chain cannot decode would fail at `CheckTx` after its sequence was
-spent.
+spent. The same holds for the other values the chain's decoder range-checks: a grant's or fee
+allowance's `expiration` (a `Timestamp`: seconds in [0001-01-01, 10000-01-01), nanos in [0, 1e9))
+and a deployment's reclamation `min_window` (a `Duration`: the protobuf range, and it must fit a Go
+`time.Duration`), and every string in a console message, which must be UTF-8.
 
 The complete SignDoc is parsed before policy evaluation. A malformed or unsupported document is
 refused before hardware use. The independent generated fixture in
