@@ -9,8 +9,11 @@ IT CHANGES THE MACHINE (namespaces, interfaces, queueing disciplines inside the 
 dm-crypt mappings, transient units), so it runs only on a GitHub-hosted runner, or on a throwaway host whose
 /etc/machine-id is in REGALIA_THREE_NODE_HOST_OK. It needs the kernel's netem module (linux-modules-extra on the runner).
 
-  1  three nodes, then the WAN: every pair's round trip measured on the underlay, at least 80 ms (netem is on); measured
-     again once the services are up and at the end
+  1  three nodes, then the WAN: each node's own eth0 root qdisc read as WAN's netem (delay, jitter, loss), which proves
+     netem on every underlay, and every pair's round trip on the underlay at least 40 ms as the end-to-end sanity check
+     that it delays at all; both again once the services are up and at the end. netem is per egress, so a pair is
+     ~100 ms with both ends on, ~50 ms with one off and ~1 ms with both off: the round trip alone can't see one node off.
+     (80 ms was ~3 sd below the 10-ping mean of ~100 and tripped at 79.62 ms, b->c in run 47808699919.)
   2  every node leased across the WAN, and every node's sync pulls from both others
   3  a's lease renewed across the WAN
   4  failover: a's issuer cut off entirely (netem loss 100%, its pings to both peers lost); a renewed by the other
@@ -42,6 +45,12 @@ passed, failed = 0, 0
 SERVICES = ("sync", "wg-apply", "admission")
 WAN = ("delay", "50ms", "15ms", "distribution", "normal", "loss", "0.5%")   # each way: ~100 ms round trip per pair
 CUT = ("loss", "100%")
+# What each node's eth0 root qdisc must read while the WAN is on, taken from WAN itself. tc prints netem as e.g.
+# "qdisc netem 8001: root refcnt 2 limit 1000 delay 50ms  15ms loss 0.5%": kind, root, delay, jitter and loss. It does
+# not reliably print the distribution (regalia-6x5's exact check in e2e/wg-boot-netns.sh reads only delay and loss), so
+# that one field is not asserted.
+WAN_QDISC = {"kind": "netem", "delay": WAN[WAN.index("delay") + 1], "jitter": WAN[WAN.index("delay") + 2],
+             "loss": WAN[WAN.index("loss") + 1]}
 
 
 def ok(condition, text, detail=""):
@@ -91,12 +100,41 @@ def answered(cluster, server, caller, since=0.0):
                for e in cluster.trail(server))
 
 
+def root_qdisc(shown):
+    """`tc qdisc show dev eth0`'s root line, parsed exactly: {"kind", "delay", "jitter", "loss"} (None for a field it
+    does not carry), or None unless exactly one line is the root's. A child (parent ...) qdisc is never the root."""
+    roots = [line.split() for line in shown.splitlines() if line.split()[:1] == ["qdisc"] and line.split()[3:4] == ["root"]]
+    if len(roots) != 1:
+        return None
+    words = roots[0]
+
+    def after(word, n=1):
+        at = words.index(word) + n if word in words else len(words)
+        return words[at] if at < len(words) else None
+    jitter = after("delay", 2)
+    return {"kind": words[1], "delay": after("delay"), "jitter": jitter if jitter and re.fullmatch(r"[\d.]+[mun]?s", jitter) else None,
+            "loss": after("loss")}
+
+
+def netem_on(cluster, when):
+    """Each node's own eth0 root qdisc (tc qdisc show, in its namespace) is the WAN netem: kind, delay, jitter and loss
+    exactly WAN_QDISC. netem on every underlay, node by node; another netem, or one that is not the root, fails."""
+    for name in ("a", "b", "c"):
+        member = cluster.member(name)
+        shown = member.in_ns("tc", "qdisc", "show", "dev", "eth0", check=False).stdout
+        got = root_qdisc(shown)
+        ok(got == WAN_QDISC, "%s: netem WAN qdisc on %s's underlay (namespace %s, eth0 root)" % (when, name, member.ns),
+           "read %r, parsed %s, want %s" % (shown.strip(), got, WAN_QDISC))
+
+
 def wan_holds(cluster, when):
-    """Every pair's round trip still at least 80 ms: netem is still on every underlay (3e: start(), wg-apply and a
-    power cycle touch the namespaces' interfaces)."""
+    """netem still on every underlay (3e: start(), wg-apply and a power cycle touch the namespaces' interfaces): each
+    node's own qdisc is the WAN netem (netem_on), which proves it per node. Every pair's round trip at least 40 ms stays
+    as the end-to-end sanity check that netem delays at all; alone it can't see one node off (that pair is ~50 ms)."""
+    netem_on(cluster, when)
     for name, other in (("a", "b"), ("b", "c"), ("c", "a")):
         measured = rtt(cluster, name, other)
-        ok(measured is not None and measured[1] >= 80, "%s: %s -> %s round trip %s ms, netem still on" % (when, name, other, measured), measured)
+        ok(measured is not None and measured[1] >= 40, "%s: %s -> %s round trip %s ms, netem still on" % (when, name, other, measured), measured)
 
 
 def cut_off(cluster, name):
@@ -119,9 +157,10 @@ def scenario(cluster):
         cluster.enrol(name)
     for name in names:
         netem(cluster, name, WAN)
+    netem_on(cluster, "after the WAN")
     for name, other in (("a", "b"), ("b", "c"), ("c", "a")):
         measured = rtt(cluster, name, other)
-        ok(measured is not None and measured[1] >= 80, "%s -> %s round trip on the underlay: %s ms (min/avg/max), netem on" % (name, other, measured), measured)
+        ok(measured is not None and measured[1] >= 40, "%s -> %s round trip on the underlay: %s ms (min/avg/max), netem on" % (name, other, measured), measured)
         print("  MEASURED: %s <-> %s underlay round trip min/avg/max %s ms" % (name, other, measured))
 
     header("2  every node leased across the WAN; every node pulls from both others")

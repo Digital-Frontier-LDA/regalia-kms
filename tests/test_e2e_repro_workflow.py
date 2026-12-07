@@ -1,6 +1,7 @@
-"""e2e-repro.yml (regalia-kms-9xw): the by-hand re-run of node-units.yml's three-node-leases job at one commit, on hosted
-runners, under the GA's conditions (2026-11-25): read-only token, no secrets or environments, a full 40-hex SHA only,
-at most 5 runs, one dispatch at a time. Its steps are node-units.yml's, held equal here, so a repro runs what CI runs."""
+"""e2e-repro.yml (regalia-kms-9xw): the by-hand re-run of node-units.yml's three-node-leases job, or (regalia-q84) its
+three-node-outage job, at one commit, on hosted runners, under the GA's conditions (2026-11-25): read-only token, no
+secrets or environments, a full 40-hex SHA only, at most 5 runs, one dispatch at a time, one scenario per dispatch. Each
+job's steps are node-units.yml's job of the same name, held equal here, so a repro runs what CI runs."""
 import os
 import re
 import subprocess
@@ -15,6 +16,7 @@ REPRO = ROOT / ".github" / "workflows" / "e2e-repro.yml"
 NODE_UNITS = ROOT / ".github" / "workflows" / "node-units.yml"
 ACTION = ".github/actions/tpm-diagnostics"
 REMOTE = "Digital-Frontier-LDA/regalia-kms/" + ACTION + "@"
+SCENARIOS = ("three-node-leases", "three-node-outage")       # the jobs a dispatch can run, by node-units.yml's names
 
 
 def load(path):
@@ -23,11 +25,14 @@ def load(path):
 
 
 class Repro(unittest.TestCase):
+    """Every test here holds for each scenario's job: ReproOutage runs them all again for three-node-outage."""
+    SCENARIO = "three-node-leases"
+
     def setUp(self):
         self.text = REPRO.read_text()
         self.doc = load(REPRO)
-        self.job = self.doc["jobs"]["three-node-leases"]
-        self.ci = load(NODE_UNITS)["jobs"]["three-node-leases"]
+        self.job = self.doc["jobs"][self.SCENARIO]
+        self.ci = load(NODE_UNITS)["jobs"][self.SCENARIO]
 
     def test_it_is_dispatched_by_hand_only(self):
         triggers = self.doc.get(True, self.doc.get("on"))     # YAML 1.1 reads the key `on` as True
@@ -53,7 +58,7 @@ class Repro(unittest.TestCase):
         self.assertEqual(inputs["runs"]["options"], ["1", "2", "3", "4", "5"])
         self.assertEqual(inputs["runs"]["default"], "1", "a mis-click should cost one run, not five")
         [plan] = self.doc["jobs"]["plan"]["steps"]
-        self.assertEqual(plan["env"], {"REF": "${{ inputs.ref }}", "RUNS": "${{ inputs.runs }}",
+        self.assertEqual(plan["env"], {"REF": "${{ inputs.ref }}", "RUNS": "${{ inputs.runs }}", "SCENARIO": "${{ inputs.scenario }}",
                                        "REPO": "${{ github.repository }}", "GH_TOKEN": "${{ github.token }}",
                                        "PIN": self.pin(), "ACTION_TREE": plan["env"]["ACTION_TREE"]})
         self.assertEqual(self.job["needs"], "plan")
@@ -132,10 +137,34 @@ class Repro(unittest.TestCase):
             git("add", "--force", "--", ACTION)
             self.assertEqual(git("write-tree", "--prefix=%s/" % ACTION), expected)
 
-    def test_the_job_it_mirrors_still_runs_the_three_node_lease_test(self):
+    def test_the_job_it_mirrors_still_runs_its_scenario(self):
         """If node-units.yml's job is renamed or emptied, the equality above would hold vacuously: it is not."""
         scripts = "\n".join(step.get("run", "") for step in self.ci["steps"])
-        self.assertRegex(scripts, re.escape("python3 -Es e2e/three-node-leases.py"))
+        self.assertRegex(scripts, re.escape("python3 -Es e2e/%s.py" % self.SCENARIO))
+
+    def test_one_dispatch_runs_one_scenario_its_job_by_name(self):
+        """regalia-q84: the scenario input chooses the job; three-node-leases stays the default, and nothing else runs."""
+        inputs = self.doc.get(True, self.doc.get("on"))["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["scenario"]["type"], "choice")
+        self.assertEqual(inputs["scenario"]["options"], list(SCENARIOS))
+        self.assertEqual(inputs["scenario"]["default"], "three-node-leases")
+        self.assertEqual(set(self.doc["jobs"]), {"plan"} | set(SCENARIOS))
+        self.assertEqual(self.job["if"], "inputs.scenario == '%s'" % self.SCENARIO)
+        self.assertEqual(sorted(self.doc["jobs"][s]["if"] for s in SCENARIOS), sorted("inputs.scenario == '%s'" % s for s in SCENARIOS))
+
+    def test_the_owner_accepted_exception_and_its_bounds_are_kept(self):
+        """The header the owner accepted (2026-11-25) stands as it was: hosted root e2e that heavy cannot run, N<=5 per
+        dispatch, the GA alone dispatching, once per flake bead, at a same-repo 40-hex SHA, each use logged."""
+        header = self.text.split("\nname:", 1)[0]
+        for words in ("OWNER-ACCEPTED STANDING EXCEPTION to the pre-run rule (2026-11-25)", "bounded to N<=5 per dispatch",
+                      "dispatched by the GA only, once per flake bead, at a same-repo", "40-hex SHA, each use logged on the bead",
+                      "Dispatch only: no pull_request, push or schedule"):
+            self.assertIn(words, header)
+
+
+class ReproOutage(Repro):
+    """regalia-q84: the three-node-outage job, held to everything the three-node-leases job is."""
+    SCENARIO = "three-node-outage"
 
 
 SHA = "a" * 40
@@ -160,7 +189,7 @@ class PlanRefusesAnyCommitNotFromThisRepository(unittest.TestCase):
     every commit GitHub cannot vouch for."""
 
     def run_plan(self, ref=SHA, runs="5", compare="behind", compare_rc="", pulls="", pulls_rc="",
-                 pincmp="identical", pincmp_rc="", pin_tree=None, main_tree=None, tree_rc=""):
+                 pincmp="identical", pincmp_rc="", pin_tree=None, main_tree=None, tree_rc="", scenario="three-node-leases"):
         [plan] = load(REPRO)["jobs"]["plan"]["steps"]
         self.pin, self.tree = str(plan["env"]["PIN"]), str(plan["env"]["ACTION_TREE"])
         pin_tree = self.tree if pin_tree is None else pin_tree
@@ -172,7 +201,7 @@ class PlanRefusesAnyCommitNotFromThisRepository(unittest.TestCase):
             out, log = Path(tmp) / "output", Path(tmp) / "log"
             out.write_text("")
             log.write_text("")
-            env = {"PATH": "%s:/usr/bin:/bin" % tmp, "REF": ref, "RUNS": runs, "REPO": REPO_NAME, "GH_TOKEN": "x",
+            env = {"PATH": "%s:/usr/bin:/bin" % tmp, "REF": ref, "RUNS": runs, "SCENARIO": scenario, "REPO": REPO_NAME, "GH_TOKEN": "x",
                    "GITHUB_OUTPUT": str(out), "FAKE_LOG": str(log), "FAKE_COMPARE": compare,
                    "FAKE_COMPARE_RC": compare_rc, "FAKE_PULLS": pulls, "FAKE_PULLS_RC": pulls_rc, "PIN": self.pin, "ACTION_TREE": self.tree,
                    "FAKE_PINCMP": pincmp, "FAKE_PINCMP_RC": pincmp_rc, "FAKE_PIN_TREE": pin_tree,
@@ -249,6 +278,19 @@ class PlanRefusesAnyCommitNotFromThisRepository(unittest.TestCase):
     def test_github_not_answering_about_the_pin_is_a_refusal(self):
         self.assert_refused(self.run_plan(pincmp_rc="1"), "could not say whether the diagnostics pin")
         self.assert_refused(self.run_plan(tree_rc="1"), "could not read the diagnostics action")
+
+    def test_either_scenario_runs(self):
+        for scenario in SCENARIOS:
+            with self.subTest(scenario=scenario):
+                rc, output, _, _ = self.run_plan(runs="3", scenario=scenario)
+                self.assertEqual((rc, output), (0, "runs=[1,2,3]\n"))
+
+    def test_a_scenario_this_repro_does_not_run_is_refused_before_github_is_asked(self):
+        for scenario in ("three-node-theft", "", "three-node-leases\n", "THREE-NODE-OUTAGE", "three-node-outage ", "leases"):
+            with self.subTest(scenario=scenario):
+                result = self.run_plan(scenario=scenario)
+                self.assert_refused(result, "scenario must be")
+                self.assertEqual(result[2], "", "GitHub was asked about a malformed input")
 
     def test_a_malformed_input_is_refused_before_github_is_asked(self):
         for ref, runs in ((SHA[:39], "5"), (SHA.upper(), "5"), (SHA + "\n", "5"), ("main", "5"), (SHA, "6"), (SHA, "0")):
