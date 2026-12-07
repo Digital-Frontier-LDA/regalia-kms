@@ -93,6 +93,9 @@ func TestTheConsolePolicyAdmitsEveryConsoleMessageType(t *testing.T) {
 // names, a zero-value type carrying coins).
 func TestEachConsoleDimensionIsRefusedUnderItsRule(t *testing.T) {
 	other := "akash1" + strings.Repeat("x", 38)
+	// An executed mint that passes every check but inner_types: its source is a granter the exec rule
+	// lists, and the mint rule admits its recipient (TestAnExecutedMintIsRefusedOnlyForItsInnerType).
+	executedMint := executedMintFrom(t)
 	for name, test := range map[string]struct {
 		fixture string
 		policy  func(*Policy)
@@ -126,6 +129,9 @@ func TestEachConsoleDimensionIsRefusedUnderItsRule(t *testing.T) {
 		"a deposit from an unlisted source of funds": {"msgaccountdeposit", func(p *Policy) {
 			withRule(p, typeMsgAccountDeposit, func(r *CosmosMessageRule) { r.DepositSources = []string{"balance"} })
 		}, nil, RuleCosmosMessage},
+		"a deployment drawing on an unlisted source of funds": {"msgcreatedeployment", func(p *Policy) {
+			withRule(p, typeMsgCreateDeployment, func(r *CosmosMessageRule) { r.DepositSources = []string{"balance"} })
+		}, nil, RuleCosmosMessage},
 		"a deployment from an unlisted source": {"msgcreatedeployment", func(p *Policy) {
 			p.Cosmos.Sources = []string{other}
 		}, nil, RuleCosmosSource},
@@ -151,7 +157,7 @@ func TestEachConsoleDimensionIsRefusedUnderItsRule(t *testing.T) {
 			withRule(p, typeMsgAccountDeposit, func(r *CosmosMessageRule) { r.DepositSources = []string{"balance"} })
 		}, nil, RuleCosmosMessage},
 		"an executed type the exec rule does not list": {"msgexec-msgaccountdeposit", nil, func(r *Request) {
-			r.Cosmos.Messages[0].Inner[0].Type = typeMsgMintACT
+			r.Cosmos.Messages[0].Inner[0] = executedMint
 		}, RuleCosmosMessage},
 		"an exec two levels deep": {"msgexec-msgaccountdeposit", nil, func(r *Request) {
 			r.Cosmos.Messages[0].Inner[0].Inner = []CosmosMessage{r.Cosmos.Messages[0].Inner[0]}
@@ -173,6 +179,30 @@ func TestEachConsoleDimensionIsRefusedUnderItsRule(t *testing.T) {
 				t.Fatalf("want a denial under %q with nothing reserved; got %#v, %d reservations", test.rule, decision, len(state.reservations))
 			}
 		})
+	}
+}
+
+// executedMintFrom is the generated MsgMintACT, as a message MsgExec carries for the granter the exec
+// rule lists.
+func executedMintFrom(t *testing.T) CosmosMessage {
+	t.Helper()
+	mint := consoleRequest(t, "msgmintact").Cosmos.Messages[0]
+	mint.Source = fixtureUser
+	return mint
+}
+
+// The inner_types row above is refused for its inner type alone: the same executed mint is admitted
+// once the exec rule lists MsgMintACT. Without this control the row could pass on another check.
+func TestAnExecutedMintIsRefusedOnlyForItsInnerType(t *testing.T) {
+	request := consoleRequest(t, "msgexec-msgaccountdeposit")
+	request.Cosmos.Messages[0].Inner[0] = executedMintFrom(t)
+	if decision, _ := evaluateConsole(t, loadConsolePolicy(t), request); decision.Allowed || decision.Rule != RuleCosmosMessage {
+		t.Fatalf("DEFECT: an executed mint the exec rule does not list was not refused under %q: %#v", RuleCosmosMessage, decision)
+	}
+	configured := loadConsolePolicy(t)
+	withRule(&configured, typeMsgExec, func(r *CosmosMessageRule) { r.InnerTypes = append(r.InnerTypes, typeMsgMintACT) })
+	if decision, _ := evaluateConsole(t, configured, request); !decision.Allowed {
+		t.Fatalf("the control: the executed mint was refused with MsgMintACT in inner_types: %#v", decision)
 	}
 }
 

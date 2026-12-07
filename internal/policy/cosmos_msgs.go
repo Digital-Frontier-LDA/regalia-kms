@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 )
 
@@ -379,15 +380,17 @@ func distinctDenominations(coins []Coin, what string) error {
 type protoKind uint8
 
 const (
-	protoString protoKind = iota // wire 2, kept as text
-	protoBytes                   // wire 2, kept as bytes (in protoValue.text)
-	protoUint64                  // wire 0
-	protoUint32                  // wire 0, at most 2^32-1
-	protoInt64                   // wire 0, two's complement
-	protoInt32                   // wire 0, an int32 sign-extended to 64 bits
-	protoEnum                    // wire 0, one of the field's named values
-	protoCoin                    // wire 2, a cosmos.base.v1beta1.Coin, read by decodeCoin
-	protoNested                  // wire 2, a nested schema
+	protoString    protoKind = iota // wire 2, kept as text
+	protoBytes                      // wire 2, kept as bytes (in protoValue.text)
+	protoUint64                     // wire 0
+	protoUint32                     // wire 0, at most 2^32-1
+	protoInt64                      // wire 0, two's complement
+	protoInt32                      // wire 0, an int32 sign-extended to 64 bits
+	protoEnum                       // wire 0, one of the field's named values
+	protoCoin                       // wire 2, a cosmos.base.v1beta1.Coin, read by decodeCoin
+	protoNested                     // wire 2, a nested schema
+	protoChainInt                   // wire 2, a cosmossdk.io/math.Int as text, checked by checkChainInteger
+	protoLegacyDec                  // wire 2, a cosmossdk.io/math.LegacyDec as text (the value times 10^18), checked likewise
 )
 
 type protoField struct {
@@ -451,7 +454,7 @@ func decodeStrictAt(schema *protoSchema, input []byte, depth int) (*protoMessage
 
 func (field protoField) decode(owner string, wire uint64, value []byte, depth int) ([]protoValue, error) {
 	switch field.kind {
-	case protoString, protoBytes, protoCoin, protoNested:
+	case protoString, protoBytes, protoCoin, protoNested, protoChainInt, protoLegacyDec:
 		if wire != 2 {
 			return nil, fmt.Errorf("%w: %s.%s wire %d not allowed", ErrCosmosSignDoc, owner, field.name, wire)
 		}
@@ -468,6 +471,11 @@ func (field protoField) decode(owner string, wire uint64, value []byte, depth in
 				return nil, err
 			}
 			return []protoValue{{message: nested}}, nil
+		case protoChainInt, protoLegacyDec:
+			if err := checkChainInteger(string(value), field.kind); err != nil {
+				return nil, fmt.Errorf("%w: %s.%s %v", ErrCosmosSignDoc, owner, field.name, err)
+			}
+			return []protoValue{{text: string(value)}}, nil
 		default:
 			return []protoValue{{text: string(value)}}, nil
 		}
@@ -504,6 +512,43 @@ func (field protoField) decode(owner string, wire uint64, value []byte, depth in
 	default:
 		return nil, fmt.Errorf("%w: %s.%s wire %d not allowed", ErrCosmosSignDoc, owner, field.name, wire)
 	}
+}
+
+// THE CHAIN'S NUMBERS, DECODED AS THE CHAIN DECODES THEM (the #806 review, T1). A math.Int or
+// math.LegacyDec field is text the chain reads with big.Int.UnmarshalText, which takes base 0: a sign,
+// a 0x/0o/0b prefix, underscores and a leading 0 (octal) are all read, and anything else fails to
+// decode, so the transaction fails at CheckTx after the KMS has spent its sequence. This accepts only
+// the canonical unsigned decimal the chain's encoder writes, inside the chain's range: below 2^256 for
+// an Int, and below 2^256 * 10^18 for a LegacyDec's integer. That is narrower than the chain (no sign,
+// no prefix, no leading zero), so nothing accepted here reads two ways or fails to decode on the chain.
+// A negative value is refused too: no console message carries a negative resource or price. An empty
+// value is accepted: the chain's decoder reads it as zero, exactly as it reads an absent field.
+var (
+	chainIntLimit  = new(big.Int).Lsh(big.NewInt(1), 256)
+	legacyDecLimit = new(big.Int).Mul(chainIntLimit, new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil))
+)
+
+func checkChainInteger(text string, kind protoKind) error {
+	if text == "" {
+		return nil
+	}
+	for index := 0; index < len(text); index++ { // by byte, as decodeCoinAmount does
+		if text[index] < '0' || text[index] > '9' {
+			return fmt.Errorf("%q is not an unsigned decimal integer", text)
+		}
+	}
+	if len(text) > 1 && text[0] == '0' {
+		return fmt.Errorf("%q has a leading zero, which the chain reads as octal", text)
+	}
+	value, _ := new(big.Int).SetString(text, 10)
+	limit := chainIntLimit
+	if kind == protoLegacyDec {
+		limit = legacyDecLimit
+	}
+	if value.Cmp(limit) >= 0 {
+		return fmt.Errorf("%q is beyond the chain's range", text)
+	}
+	return nil
 }
 
 // check refuses a varint its field's type cannot hold, so no value is truncated on the way to policy.
@@ -627,7 +672,7 @@ var (
 	placementRequirementsSchema = &protoSchema{name: "PlacementRequirements", fields: map[uint64]protoField{
 		1: messageField("signed_by", signedBySchema), 2: repeatedMessage("attributes", attributeSchema)}}
 	resourceValueSchema = &protoSchema{name: "ResourceValue", fields: map[uint64]protoField{
-		1: scalar("val", protoBytes)}}
+		1: scalar("val", protoChainInt)}}
 	cpuSchema = &protoSchema{name: "CPU", fields: map[uint64]protoField{
 		1: messageField("units", resourceValueSchema), 2: repeatedMessage("attributes", attributeSchema)}}
 	memorySchema = &protoSchema{name: "Memory", fields: map[uint64]protoField{
@@ -644,7 +689,7 @@ var (
 		4: repeatedMessage("storage", storageSchema), 5: messageField("gpu", gpuSchema),
 		6: repeatedMessage("endpoints", endpointSchema)}}
 	decCoinSchema = &protoSchema{name: "DecCoin", fields: map[uint64]protoField{
-		1: scalar("denom", protoString), 2: scalar("amount", protoString)}}
+		1: scalar("denom", protoString), 2: scalar("amount", protoLegacyDec)}}
 	resourceUnitSchema = &protoSchema{name: "ResourceUnit", fields: map[uint64]protoField{
 		1: messageField("resource", resourcesSchema), 2: scalar("count", protoUint32), 3: messageField("price", decCoinSchema)}}
 	groupSpecSchema = &protoSchema{name: "GroupSpec", fields: map[uint64]protoField{

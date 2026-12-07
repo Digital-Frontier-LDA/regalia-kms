@@ -141,6 +141,31 @@ func TestEveryConsoleMessageTypeIsRefusedBeforeTheToken(t *testing.T) {
 	}
 }
 
+// A resource value the chain cannot decode (the #806 review, T1) is refused as malformed before the
+// token and before any reservation: CheckTx would reject the transaction, and a sequence the KMS
+// reserved for it would be spent. The generated fixture's CPU units, "100", become "1x0".
+func TestAResourceValueTheChainCannotDecodeIsRefusedBeforeTheToken(t *testing.T) {
+	signDoc := consoleMessageFixture(t, "msgcreatedeployment")
+	needle := []byte("\x0a\x03100")
+	if count := bytes.Count(signDoc, needle); count != 1 {
+		t.Fatalf("the CPU units occur %d times in the fixture, want once", count)
+	}
+	malformed := bytes.Replace(signDoc, needle, []byte("\x0a\x031x0"), 1)
+	card := newCosmosCard(t)
+	coordinator, state, recorder := consoleCoordinator(t, card, consolePolicy(t, nil))
+	_, err := coordinator.Execute(context.Background(), consoleSignRequest(malformed))
+	failure, ok := err.(*api.Failure)
+	if !ok || failure.Status != 400 || failure.Code != "INVALID_ARGUMENT" {
+		t.Fatalf("DEFECT: CPU units the chain cannot decode were not refused as malformed: %v", err)
+	}
+	if len(card.calls) != 0 || len(state.reserved) != 0 {
+		t.Fatalf("DEFECT: the undecodable deployment reached the token (%v) or spent a reservation (%d)", card.calls, len(state.reserved))
+	}
+	if got := outcomes(recorder); len(got) != 1 || got[0] != "policy-cosmos-malformed" {
+		t.Fatalf("audit outcomes = %v, want policy-cosmos-malformed", got)
+	}
+}
+
 // wireField is one top-level protobuf field of a fixture: its one-byte tag, and the value of a
 // length-delimited field or the varint bytes of any other.
 type wireField struct {

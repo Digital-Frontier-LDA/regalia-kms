@@ -6,8 +6,11 @@
 // come from an encoder written in this repository: the parser's correctness claim is that it reads
 // what the chain's own encoder writes (regalia-kms-bze.1; COSMOS-SUPPORT.md, expansion rule 1).
 //
-//	go run . -write ../../internal/policy/testdata/cosmos-msgs   # regenerate
-//	go run . -check ../../internal/policy/testdata/cosmos-msgs   # CI: the committed bytes are these
+//	GOFLAGS=-mod=mod go run . -write ../../internal/policy/testdata/cosmos-msgs   # regenerate
+//	GOFLAGS=-mod=mod go run . -check ../../internal/policy/testdata/cosmos-msgs   # CI: the committed bytes are these
+//
+// GOFLAGS=-mod=mod because no go.sum is committed: the module checksums come from the Go checksum
+// database, as in CI.
 package main
 
 import (

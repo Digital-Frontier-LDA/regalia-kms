@@ -18,6 +18,13 @@ non-minimal varint, an explicit `account_number` 0) is refused (`ErrCosmosSignDo
 `policy-cosmos-malformed`) before policy, so it spends no nonce, sequence or quota. It is refused, not
 re-encoded: the KMS signs only bytes the caller sent.
 
+A number the chain decodes from text is held to the chain's decoder in the same way: a deployment's
+resource quantities (`math.Int`) and its price (`math.LegacyDec`, carried as the value times 10^18)
+are accepted only as canonical unsigned decimals inside the chain's range. Any other spelling (a sign,
+a decimal point, a `0x` prefix, a leading zero the chain would read as octal) is refused before
+policy, because a transaction the chain cannot decode would fail at `CheckTx` after its sequence was
+spent.
+
 The complete SignDoc is parsed before policy evaluation. A malformed or unsupported document is
 refused before hardware use. The independent generated fixture in
 [`internal/policy/testdata/signdoc-akashnet2-msgsend.hex`](internal/policy/testdata/signdoc-akashnet2-msgsend.hex)
@@ -118,7 +125,10 @@ rule for a type nothing lists, and a misspelt key.
 A value-bearing message carrying no coins is refused (an unlimited fee allowance is the case that
 matters). A zero-value message carrying coins is refused. Granted authority (grant spend limits, fee
 allowance limits) counts toward `max_per_transaction` and the durable daily cap exactly as moved coins
-do, so authority cannot be granted past the day's cap across many transactions.
+do, so authority cannot be granted past the day's cap across many transactions. Fees are not counted
+toward the daily cap: each fee coin is bounded per transaction by `max_fee` only, so a zero-value
+message still pays fees after the day's cap is spent. Counting fees toward the daily cap is tracked as
+regalia-kms-t71i.
 
 `MsgExec` is evaluated one level deep: each executed message must be a type listed in the exec
 rule's `inner_types`, is judged by its own rule for counterparties, scopes and sources of funds, adds
