@@ -133,18 +133,20 @@ def _atomic_json(path, value):
 
 
 class Journal:
-    def __init__(self, directory, node_id):
+    def __init__(self, directory, node_id, *, create=True):
         self.path = os.path.join(directory, "journal.json")
-        if os.path.exists(self.path):
+        try:
             with open(self.path) as f:
                 self.doc = json.load(f)
+        except FileNotFoundError:
+            require(create, "this host has no enrolment journal: run `enrol init` first")
+            self.doc = {"schema": SCHEMA_JOURNAL, "node_id": node_id, "steps": {}}
+            _atomic_json(self.path, self.doc)
+        else:
             require(self.doc.get("schema") == SCHEMA_JOURNAL, "%s is not an enrolment journal" % self.path)
             require(self.doc.get("node_id") == node_id,
                     "this host's enrolment was started as node %r, not %r: one host is one node (replacement is #76)"
                     % (self.doc.get("node_id"), node_id))
-        else:
-            self.doc = {"schema": SCHEMA_JOURNAL, "node_id": node_id, "steps": {}}
-            _atomic_json(self.path, self.doc)
 
     def state(self, step):
         return self.doc["steps"].get(step, {}).get("state")
@@ -986,8 +988,8 @@ def hold_restore_pending(manifest, marker, node_json, bootstrap, out=sys.stdout)
     if bootstrap:
         if os.path.lexists(marker):
             print("NOTE: %s is kept: etcd and the daemon stay stopped at every boot while it is there. If this is the cluster's "
-                  "genesis (no etcd history ever existed), remove it by hand; if this disk replaced a lost one, keep it and "
-                  "restore etcd (restore.py run)" % marker, file=out)
+                  "genesis (no etcd history ever existed), remove it by hand after commit succeeds. For a lost disk, "
+                  "keep the marker and revoke and replace the node (#76)" % marker, file=out)
         return False
     if os.path.lexists(node_json):
         return False
@@ -1363,6 +1365,14 @@ def probe_heartbeats(config_path, run=subprocess.run):
     return envelopes, failures
 
 
+def _present_heartbeat_indices(counter):
+    """Read the public area of each index without acquiring a disk lock or using owner authorization."""
+    present = [i for i in (counter.index, counter.base_index) if counter._tpm("nvreadpublic", i).returncode == 0]
+    require(len(present) != 1,
+            "the heartbeat counter is half defined (%s): that is recount.py's case, not enrolment's" % ", ".join(present))
+    return present
+
+
 def define_first_counter(config_path, manifest, probed, directory, owner_auth, bootstrap=False, run=subprocess.run, now=None,
                          sole_replacement=False):
     """#419, as ROOT, under v4: the heartbeat counter's one definition, from heartbeats the root parent VERIFIES ITSELF
@@ -1387,11 +1397,9 @@ def define_first_counter(config_path, manifest, probed, directory, owner_auth, b
     counter = heartbeat.Counter(cfg["nv_heartbeat"], cfg["tcti"], run, lock_path=os.path.join(directory, "define-heartbeat.lock"),
                                 define_policy=lambda: node_module.define_policy(cfg, manifest=manifest),
                                 image_key=lambda: node_module.image_key(cfg, manifest=manifest), owner_auth=owner_auth)
-    present = [i for i in (counter.index, counter.base_index) if counter._tpm("nvreadpublic", i).returncode == 0]
-    if len(present) == 2:
+    if _present_heartbeat_indices(counter):
         counter.value()                                    # a resumed commit: adopted only as defined here (see define_anchors)
         return None
-    require(not present, "the heartbeat counter is half defined (%s): that is recount.py's case, not enrolment's" % ", ".join(present))
     envelopes, failures = probed
     verified, seconds = [], None
     for item in envelopes:
@@ -2252,7 +2260,7 @@ def render_credentials(journal, esp, site, chain, root_key, anchor, device=None)
     "espcreds". A chain the TPM did not anchor is refused by esp_files before anything is written."""
     from deploy.baremetal import bootcreds, uki
     envelopes = chain if isinstance(chain, list) else [chain]
-    files = bootcreds.esp_files(site, envelopes, root_key, device or "/dev/disk/by-partlabel/regalia-root", anchor)
+    files = bootcreds.esp_files(site, envelopes, root_key, device or ROOT_DEVICE, anchor)
     planned = sorted((_rendered_path(path), data) for path, data in files.items())
     require(all(data is None or isinstance(data, bytes) for _, data in planned), "bootcreds gave something that is neither bytes nor None")
     journal.started("render")
@@ -2315,10 +2323,8 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     Under v4 every owner-authorized step is THIS process's (#419): define_anchors before the regalia-sync step, which
     then commits by policy with no owner authorization, and define_first_counter after the sync step's heartbeat probe
     (`probe`, default run_probe_as_sync), from heartbeats this process verifies itself. v1-v3 (a lab chain): as before."""
-    journal = Journal(directory, _bundle(directory)["node_id"])
+    journal = Journal(directory, _bundle(directory)["node_id"], create=False)
     require(journal.state("identity") == "done", "this host has no identity yet: run `enrol init` first")
-    identity(journal, directory, run)                               # a done identity is re-checked by Name at both handles
-    recheck_signing_key(journal, directory, run)                    # and the signing key at its own (#199; CodeRabbit on #358)
     manifest = check_manifest(directory, chain, root_key, typed, document, replace)
     # regalia-kms-dx7.19: a single-node replacement after the owner's revocation starts its own heartbeat counter
     sole = replace is not None and sole_node_replacement(chain if isinstance(chain, list) else [chain], root_key,
@@ -2328,16 +2334,31 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     # a genesis member: a later epoch (heartbeats were issued), a replacement (--replace typed, or the sole node's
     # revocation), or this node not first named at epoch 1 -- is_genesis_member is the last of these, and its None case
     # (a node no manifest names) fails closed because a signing KMS never treats "unknown" as genesis. It is refused
-    # here, before anything is written. The refusal names the marker (restore.py mark-pending) and the re-enrolment's
-    # own path (enrol commit without --bootstrap). A re-enrolment on the SAME epoch-1 manifest cannot be told apart from
-    # genesis: the operator holds the marker by hand (ETCD.md).
+    # here, before anything is written. The same epoch-1 manifest cannot distinguish a lost disk from genesis.
+    # Operators recover a lost disk by revoking and replacing the node (#76).
     if bootstrap and (manifest["epoch"] != 1 or replace or sole
                       or not is_genesis_member(chain if isinstance(chain, list) else [chain], root_key,
                                                journal.doc["node_id"])):
         raise Refused("--bootstrap is the network's genesis (epoch 1, no replacement): the verified manifest proves this "
-                       "is not one, so it is refused before anything is written. A re-enrolment of a lost disk runs "
-                       "`enrol commit` without --bootstrap (the marker written as its first persistent write); "
-                       "`restore.py mark-pending` holds the marker while it is decided. Nothing was written")
+                       "is not one. For a lost disk, revoke and replace the node (#76). Nothing was written")
+    production = manifest["schema"] in membership.QUORUM_SCHEMAS
+    # At epoch 1 a single node has no peer heartbeat source. Without bootstrap, only the disk with the store
+    # can resume. anchor_and_store still checks the counter values and verifies the store against this TPM and chain.
+    if (production and manifest["epoch"] == 1 and membership.profile(manifest) == membership.SINGLE_NODE
+            and not sole and not bootstrap):
+        from deploy.baremetal import heartbeat, sitecfg
+        config = node_config(journal.doc["node_id"], root_key, example, sitecfg.validate(site))
+        counter = heartbeat.Counter(config["nv_heartbeat"], config["tcti"], run)
+        require(_present_heartbeat_indices(counter),
+                "the first single-node epoch-1 enrolment requires --bootstrap: there is no peer heartbeat source. "
+                "For a lost disk, revoke and replace the node (#76). "
+                "Nothing was written")
+        require(os.path.isfile(os.path.join(prefix + config["state_dir"], "membership.json")),
+                "this TPM holds a previous enrolment's heartbeat indices and this disk has no membership store: "
+                "enrolment does not take them over (anchor_and_store; re-enrolment is replacement, #76). "
+                "Revoke and replace the node. Nothing was written")
+    identity(journal, directory, run)                               # a done identity is re-checked by Name at both handles
+    recheck_signing_key(journal, directory, run)                    # and the signing key at its own (#199)
     owner_auth = commit_owner_auth(manifest, ownerauth_given, root_key, journal.doc["node_id"], run, directory)
     note = signing_note(directory, manifest)
     if note:
@@ -2354,7 +2375,6 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     # before the anchor: the store commits no epoch whose document it does not hold
     store_documents(prefix + config["state_dir"], document, as_sync is None)
     journal.started("anchor")
-    production = manifest["schema"] in membership.QUORUM_SCHEMAS
     if production:                                  # #419: the owner's definitions here, as root; the sync step gets none
         # no regalia-sync process meanwhile: its service's locks are not these, so only that keeps its writers out
         # while root defines (regalia-kms-d9); it was also the handoff's guard

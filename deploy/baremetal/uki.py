@@ -91,10 +91,12 @@ boot. Nothing here has run with a hardware token.
 import argparse
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -1831,9 +1833,17 @@ def verify(image, record, public_keys, secure_boot_cert, run=subprocess.run, too
     found = dict(sections(data)).get(".pcrsig")
     require(found is not None, "the image carries no PCR signatures")
     check_pcrsig(found, record, keys, run, tools)
-    certificate = _run(run, [tools["openssl"], "x509", "-outform", "der"], "reading the Secure Boot certificate", input=read(secure_boot_cert, 65536))
+    certificate_pem = read(secure_boot_cert, 65536)
+    certificate = _run(run, [tools["openssl"], "x509", "-outform", "der"], "reading the Secure Boot certificate", input=certificate_pem)
     require(sha256(certificate) == record["signed"]["secure_boot_cert_sha256"], "the Secure Boot certificate given is not the one the record names")
-    _run(run, [tools["sbverify"], "--cert", secure_boot_cert, image], "checking the Secure Boot signature")
+    # sbverify takes paths. Give it private copies of the exact bytes checked above.
+    with tempfile.TemporaryDirectory(prefix="uki-verify-") as work:
+        image_copy = os.path.join(work, "image.efi")
+        cert_copy = os.path.join(work, "secure-boot.crt")
+        for path, content in ((image_copy, data), (cert_copy, certificate_pem)):
+            with open(path, "xb") as stream:
+                stream.write(content)
+        _run(run, [tools["sbverify"], "--cert", cert_copy, image_copy], "checking the Secure Boot signature")
     # and the initrd it carries reviewed again, here, on the operator's machine (#198): the signatures say
     # the reviewed record was signed, this says the bytes still pass the same rules
     require(record["initrd_review"]["passed"] and review_initrd_data(parts["initrd"], run, tools, inventory,
@@ -1860,33 +1870,61 @@ def credential_files(esp):
     # The whole tree is walked once: no link anywhere (a link would measure files the installed ESP does
     # not hold), no per-image credentials or addons (*.efi.extra.d, wherever an image may sit), no global
     # addons (loader/addons), and no two names in one directory that FAT would take for one.
-    require(not os.path.islink(esp), "%s is a link: give the ESP itself" % esp)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        esp_fd = os.open(esp, directory_flags)
+    except FileNotFoundError:
+        raise Refused("%s has no loader/credentials directory: a KMS host's ESP holds its credentials there" % esp) from None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise Refused("%s is a link: give the ESP itself, as a directory" % esp) from None
+        raise
+    try:
+        return _credential_files(esp, esp_fd)
+    finally:
+        os.close(esp_fd)
+
+
+def _credential_files(esp, esp_fd):
+    def scan_error(error):
+        raise error
+
     credentials, extra, addons = None, [], []
-    for top, dirs, files_here in os.walk(esp):
+    for top, dirs, files_here, directory in os.fwalk(".", dir_fd=esp_fd, onerror=scan_error):
+        display = os.path.join(esp, top[2:]) if top != "." else esp
         for name in dirs + files_here:
-            require(not os.path.islink(os.path.join(top, name)), "%s is a link: the ESP is read as it will be installed, with no link"
-                    % os.path.join(top, name))
+            entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            require(not stat.S_ISLNK(entry.st_mode), "%s is a link: the ESP is read as it will be installed, with no link"
+                    % os.path.join(display, name))
         folded = [n.casefold() for n in dirs + files_here]
         twins = sorted({n for n in folded if folded.count(n) > 1})
-        require(not twins, "%s holds names FAT would take for one (%s)" % (top, ", ".join(twins)))
-        where = os.path.relpath(top, esp).casefold().replace(os.sep, "/")
-        extra += [os.path.relpath(os.path.join(top, d), esp) for d in dirs if d.casefold().endswith(".extra.d")]
+        require(not twins, "%s holds names FAT would take for one (%s)" % (display, ", ".join(twins)))
+        where = os.path.normpath(top).casefold()
+        extra += [os.path.normpath(os.path.join(top, d)) for d in dirs if d.casefold().endswith(".extra.d")]
         if where == "loader/addons":
             addons += files_here + dirs
-        if where == "loader":
-            credentials = next((os.path.join(top, d) for d in dirs if d.casefold() == "credentials"), None)
+        if where == "loader/credentials":
+            credentials = _read_credentials(directory, display, dirs + files_here)
     require(not extra, "the ESP holds per-image credentials or addons (%s): systemd-stub measures them into PCR 12 too, and a KMS host has none"
             % ", ".join(sorted(extra)))
     require(not addons, "the ESP holds global addons (%s): systemd-stub measures them into PCR 12 too, and a KMS host has none" % ", ".join(sorted(addons)))
     require(credentials is not None, "%s has no loader/credentials directory: a KMS host's ESP holds its credentials there" % esp)
-    directory = credentials
-    names = sorted(os.listdir(directory))
-    require(len(names) <= MAX_CREDENTIALS, "%s holds %d files; a KMS host has a handful of credentials" % (directory, len(names)))
+    return credentials
+
+
+def _read_credentials(directory, display, names):
+    require(len(names) <= MAX_CREDENTIALS, "%s holds %d files; a KMS host has a handful of credentials" % (display, len(names)))
     files = {}
-    for name in names:
-        path = os.path.join(directory, name)
-        require(not os.path.islink(path) and os.path.isfile(path), "%s is not a regular file: a credential directory holds files only" % path)
-        files[name] = read(path, MAX_CREDENTIAL_BYTES)
+    for name in sorted(names):
+        path = os.path.join(display, name)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "%s is not a regular file: a credential directory holds files only" % path)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                files[name] = stream.read(MAX_CREDENTIAL_BYTES + 1)
+            require(len(files[name]) <= MAX_CREDENTIAL_BYTES, "%s is larger than %d bytes" % (path, MAX_CREDENTIAL_BYTES))
+        finally:
+            os.close(fd)
     return files
 
 
@@ -1965,6 +2003,8 @@ def main(argv=None):
     c.add_argument("--system-pub", required=True, help="the system-phase PCR key: public key or certificate (PEM)")
     c.add_argument("--secure-boot-cert", required=True, help="the Secure Boot certificate the record names: it is what covers the stub")
     c.add_argument("--initrd-inventory", default=None, help="the reviewed inventory the initrd must match (#198)")
+    c.add_argument("--print-record-sha256", action="store_true",
+                   help="print the verified record's SHA-256 for enrolment (default inventory and enrolment's build-record size limit)")
     c = sub.add_parser("set", help="print the measurement set of this image for one host")
     c.add_argument("--record", required=True)
     c.add_argument("--label", required=True)
@@ -2028,10 +2068,15 @@ def main(argv=None):
                 record = sign(_inputs(args), unsigned, keys, args.key_source, args.out, second_record=second, inventory=args.initrd_inventory)
             print("signed %s: image %s" % (record["name"], record["signed"]["image_sha256"]))
         elif args.command == "verify":
-            record = load_record(read(args.record, 1024 * 1024), signed=True)
+            require(not (args.print_record_sha256 and args.initrd_inventory is not None),
+                    "--print-record-sha256 requires the default initrd inventory used by enrol commit")
+            raw_record = read(args.record, membership.MAX_BYTES if args.print_record_sha256 else 1024 * 1024)
+            record = load_record(raw_record, signed=True)
             verify(args.image, record, {"initrd": read(args.initrd_pub, 65536), "system": read(args.system_pub, 65536)}, args.secure_boot_cert,
                    inventory=args.initrd_inventory)
             print("VERIFIED %s: the image is the record's, and both PCR signatures verify" % record["name"])
+            if args.print_record_sha256:
+                print("Verified build record SHA-256: %s" % sha256(raw_record))
         else:
             record = load_record(read(args.record, 1024 * 1024))
             files = credential_files(args.esp)

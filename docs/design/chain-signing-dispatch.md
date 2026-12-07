@@ -58,6 +58,14 @@ second chain that way would have meant a second set of special cases in the sign
    32-byte account key (the fee payer), a 32-byte recent blockhash and a one-byte instruction count.
    An ed25519 policy with no chain section admits at most 64 bytes, so no Solana message can be
    signed under it. `TestSmallestSolanaMessageExceedsTheUnparsedEd25519Bound` pins that margin.
+
+   **The Cosmos key types (regalia-kms-bze.2).** A policy that lists the Cosmos SignDoc type with no
+   Cosmos section is refused on every algorithm, and a `secp256k1` sign policy with no Cosmos section
+   is refused whatever it lists, since the token signs secp256k1 pre-hashed and a digest is all a
+   Cosmos signature needs. A `p256` sign policy with no Cosmos section still loads: p256 also signs
+   release digests, and nothing at load tells a release key from a Cosmos secp256r1 account. That
+   residual is recorded in COSMOS-SUPPORT.md ("Blind-signing residual: p256") and pinned by
+   `TestASectionlessDigestPolicyStillLoadsForNonChainKeyTypes`; a chain-key marker is the follow-up.
 4. **Cosmos is unchanged.** The Cosmos row reproduces the existing behaviour exactly: the same parser,
    the same refusal outcomes (`policy-cosmos-malformed`, `cosmos-signer-key-unbound`), the same
    SHA-256 digest handed to the token, the same verification before success. The Cosmos policy
