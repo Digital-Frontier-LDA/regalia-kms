@@ -237,11 +237,13 @@ func TestBech32PrimitivesFollowBIP173(t *testing.T) {
 			}
 		})
 	}
+	// BIP-173-invalid: the two ...y9e2w / A1G7SGD8 strings carry a corrupted checksum, and the
+	// two 12UEL5L variants mix upper and lower case; the chain's decoder refuses each of them.
 	refused := []string{
-		"split1checkupstagehandshakeupstreamerranterredcaperred2y9e2w", // invalid checksum
-		"A1G7SGD8",                                                     // invalid checksum
-		"a12UEL5L",                                                     // mixed case
-		"A12uEL5L",                                                     // mixed case
+		"split1checkupstagehandshakeupstreamerranterredcaperred2y9e2w",
+		"A1G7SGD8",
+		"a12UEL5L",
+		"A12uEL5L",
 	}
 	for _, str := range refused {
 		t.Run("refused/"+str, func(t *testing.T) {
