@@ -380,7 +380,10 @@ func decodeMsgCreateCertificate(inner []byte) (CosmosMessage, error) {
 		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate missing owner, cert or pubkey", ErrCosmosSignDoc)
 	}
 	// msgs.go:35-38: the owner is a bech32 account address (also the reference for the CN below).
-	if _, err := bech32AccountAddress(owner); err != nil {
+	// Its bytes are carried forward: the CN is compared with them, not with a second decoding of
+	// the same string.
+	ownerBytes, err := bech32AccountAddress(owner)
+	if err != nil {
 		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate owner %s is not a bech32 address the chain accepts: %v",
 			ErrCosmosSignDoc, quoted(owner), err)
 	}
@@ -406,7 +409,6 @@ func decodeMsgCreateCertificate(inner []byte) (CosmosMessage, error) {
 		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate certificate CommonName %s is not a bech32 address the chain accepts: %v",
 			ErrCosmosSignDoc, quoted(parsedCert.Subject.CommonName), err)
 	}
-	ownerBytes, _ := bech32AccountAddress(owner)
 	if !bytes.Equal(ownerBytes, cnBytes) {
 		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate certificate CommonName does not match the owner", ErrCosmosSignDoc)
 	}

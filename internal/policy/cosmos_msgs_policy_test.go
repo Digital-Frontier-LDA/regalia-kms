@@ -83,9 +83,9 @@ func TestTheConsolePolicyAdmitsEveryConsoleMessageType(t *testing.T) {
 	for messageType, fixture := range consoleFixtures {
 		t.Run(fixture, func(t *testing.T) {
 			// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser now
-			// refuses (TestThePlaceholderCertificateIsRefused, cosmos_certificate_test.go), so the
-			// admitted shape is a runtime-built certificate whose owner -- a valid bech32 address --
-			// the policy lists as a source.
+			// refuses at the owner check (TestThePlaceholderCertificateIsRefused,
+			// cosmos_certificate_test.go), so the admitted shape is a runtime-built certificate whose
+			// owner -- a valid bech32 address -- the policy lists as a source.
 			configured := loadConsolePolicy(t)
 			var request Request
 			if messageType == typeMsgCreateCertificate {

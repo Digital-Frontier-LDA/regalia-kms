@@ -169,6 +169,13 @@ func TestMsgCreateCertificateFollowsValidateBasic(t *testing.T) {
 		// Rule 4: the CN is a bech32 address equal to the owner (msgs.go:35-38; cert.go:55-62).
 		{"a CN that is not bech32", "CommonName", a.owner, pemBlock("CERTIFICATE", makeCertDER(t, a.key, "not-bech32")), a.pubkey},
 		{"a CN that is a different address", "does not match the owner", a.owner, pemBlock("CERTIFICATE", makeCertDER(t, a.key, b.owner)), a.pubkey},
+		// The chain's bech32 decoder folds case (btcutil lowercases the whole string before the
+		// checksum and the prefix), so a CN that differs from the owner only in case is the same
+		// address and the chain accepts the certificate.
+		{"a CN that differs from the owner only in case", "", a.owner, pemBlock("CERTIFICATE", makeCertDER(t, a.key, strings.ToUpper(a.owner))), a.pubkey},
+		// A CN under another prefix is not an account address: the chain's AccAddressFromBech32
+		// refuses it, and so does this mirror.
+		{"a CN under another prefix", "CommonName", a.owner, pemBlock("CERTIFICATE", makeCertDER(t, a.key, bech32Encode("cosmos", fixedOwnerBytes(1)))), a.pubkey},
 		{"an owner that is not bech32", "is not a bech32 address", flipLastChar(a.owner), a.cert, a.pubkey},
 	}
 	for _, row := range rows {
@@ -200,13 +207,60 @@ func TestAParsedCertificateCarriesItsOwnerAsSource(t *testing.T) {
 	}
 }
 
-// The placeholder the fixture carried before this change is now refused: a KMS-signed message whose
-// cert and pubkey are "fixture" would have burned a sequence at CheckTx.
+// placeholderCertificatePEMs returns the certificate and the public key the committed fixture
+// carries: the placeholders the chain's ValidateBasic refuses.
+func placeholderCertificatePEMs(t *testing.T) (string, string) {
+	t.Helper()
+	_, value, _ := splitFixture(t, consoleFixture(t, "msgcreatecertificate"))
+	message, err := decodeStrict(msgCreateCertificateSchema, value)
+	if err != nil {
+		t.Fatalf("the fixture's certificate message did not decode: %v", err)
+	}
+	cert, pubkey := message.text(2), message.text(3)
+	if cert == "" || pubkey == "" {
+		t.Fatal("the fixture carries no certificate or public key")
+	}
+	return cert, pubkey
+}
+
+// THE PLACEHOLDER CERTIFICATE, REFUSED BY NAME. The fixture's owner is a placeholder that is not valid
+// bech32, so the chain refuses the fixture as committed at its owner check (msgs.go:35-38) before it
+// ever reaches a certificate rule; the rows below put the fixture's own placeholder PEMs under a valid
+// runtime owner, so the rules that fire are the certificate's own. A KMS-signed message carrying them
+// would have burned a sequence at CheckTx.
 func TestThePlaceholderCertificateIsRefused(t *testing.T) {
-	original := consoleFixture(t, "msgcreatecertificate")
-	_, err := ParseCosmosSignDoc(original)
-	if !errors.Is(err, ErrCosmosSignDoc) {
-		t.Fatalf("DEFECT: the placeholder certificate fixture parsed: %v", err)
+	identity := validCertIdentity(t, fixedOwnerBytes(4))
+	cert, pubkey := placeholderCertificatePEMs(t)
+	// The fixture as committed is refused by the owner check: its owner is a placeholder that is
+	// not valid bech32, so the chain refuses it before it reaches a certificate rule.
+	t.Run("the committed fixture", func(t *testing.T) {
+		_, err := ParseCosmosSignDoc(consoleFixture(t, "msgcreatecertificate"))
+		if !errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), "is not a bech32 address") {
+			t.Fatalf("DEFECT: the committed placeholder fixture was not refused by the owner check: %v", err)
+		}
+	})
+	rows := []struct {
+		name string
+		want string
+		cert string
+		pub  string
+	}{
+		// cert.go:14-31: the placeholder public key is not an EC PUBLIC KEY block parsing as ECDSA.
+		{"the placeholder public key", "MsgCreateCertificate.pubkey", cert, pubkey},
+		// cert.go:33-45: the placeholder certificate is not a CERTIFICATE block parsing as x509.
+		{"the placeholder certificate", "MsgCreateCertificate.cert", cert, identity.pubkey},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			_, err := ParseCosmosSignDoc(certificateSignDocFor(t, identity.owner, row.cert, row.pub))
+			if !errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), row.want) {
+				t.Fatalf("DEFECT: the chain's ValidateBasic refuses this at CheckTx, but it was not refused as malformed with %q (err=%v): the KMS would spend a sequence the chain never moves",
+					row.want, err)
+			}
+			if strings.Contains(err.Error(), "MsgCreateCertificate owner") {
+				t.Fatalf("DEFECT: the placeholder was refused by the owner check, not by %q: %v", row.want, err)
+			}
+		})
 	}
 }
 
@@ -269,6 +323,12 @@ func TestBech32PrimitivesFollowBIP173(t *testing.T) {
 		// The account-address wrapper accepts a valid akash address...
 		if _, err := bech32AccountAddress(encoded); err != nil {
 			t.Fatalf("a valid akash address was refused: %v", err)
+		}
+		// ...and the same address in upper case: the chain's decoder folds case before it checks
+		// the checksum and the prefix, so the upper case is the same address and the chain
+		// accepts it (a certificate whose CN differs from the owner only in case).
+		if _, err := bech32AccountAddress(strings.ToUpper(encoded)); err != nil {
+			t.Fatalf("the upper-case form of a valid akash address was refused: %v", err)
 		}
 		// ...and refuses the same valid bytes under another HRP (a valid checksum, wrong prefix)
 		// and under a bech32 string too long for the chain's decoder.

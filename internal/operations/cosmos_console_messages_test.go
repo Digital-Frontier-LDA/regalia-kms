@@ -7,10 +7,11 @@ package operations
 // shares nothing with the signing path. And for every type, a malformed message and a policy
 // refusal both stop before the token is called and before anything is reserved.
 //
-// regalia-kms-wx5y: MsgCreateCertificate is the one type whose committed fixture is a PLACEHOLDER
-// certificate (a PEM the chain's ValidateBasic refuses), so it cannot be signed end to end: the
-// parser now refuses it before the token, asserted below. Its accepted shape is covered by a
-// runtime-built certificate in internal/policy (no key or PEM is committed).
+// regalia-kms-wx5y: MsgCreateCertificate is the one type whose committed fixture is a PLACEHOLDER: its
+// owner is not valid bech32 and its cert and pubkey are the word "fixture", so the chain refuses it
+// at its owner check and the parser refuses it before the token, asserted below. It therefore cannot
+// be signed end to end; its accepted shape is covered by a runtime-built certificate in
+// internal/policy (no key or PEM is committed). COSMOS-SUPPORT.md records the gap.
 
 import (
 	"bytes"
@@ -92,9 +93,10 @@ func consoleSignRequest(signDoc []byte) api.Request {
 func TestEveryConsoleMessageTypeIsSignedAndVerifiedEndToEnd(t *testing.T) {
 	for _, name := range consoleMessageFixtures {
 		t.Run(name, func(t *testing.T) {
-			// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser now
-			// refuses (TestThePlaceholderCertificateIsRefusedBeforeTheToken, below); the accepted
-			// shape is a runtime-built certificate, which this hardware path cannot commit.
+			// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser refuses
+			// at the owner check (TestTheCertificateFixtureIsRefusedByTheOwnerCheckBeforeTheToken,
+			// below); the accepted shape is a runtime-built certificate, which this hardware path
+			// cannot commit.
 			if name == "msgcreatecertificate" {
 				t.Skip("placeholder certificate fixture: refused before the token, not signed")
 			}
@@ -138,7 +140,8 @@ func TestEveryConsoleMessageTypeIsRefusedBeforeTheToken(t *testing.T) {
 		})
 		t.Run(name+"/a source the policy does not list", func(t *testing.T) {
 			// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser refuses
-			// before policy (TestThePlaceholderCertificateIsRefusedBeforeTheToken, below), so a policy
+			// at the owner check, before policy
+			// (TestTheCertificateFixtureIsRefusedByTheOwnerCheckBeforeTheToken, below), so a policy
 			// source-listing is never consulted for it. The other types parse to their policy.
 			if name == "msgcreatecertificate" {
 				t.Skip("placeholder certificate fixture is refused at parse, before policy")
@@ -158,14 +161,22 @@ func TestEveryConsoleMessageTypeIsRefusedBeforeTheToken(t *testing.T) {
 	}
 }
 
-// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser now refuses (a
-// cert and pubkey the chain's ValidateBasic rejects). It must stop before the token and before any
-// reservation, with the malformed audit outcome: signing it would have spent a sequence the chain
-// never moves at CheckTx.
-func TestThePlaceholderCertificateIsRefusedBeforeTheToken(t *testing.T) {
+// regalia-kms-wx5y: the committed certificate fixture is a placeholder, and the rule that refuses it
+// is the owner check: the fixture's owner is `akash1` + 38 × `q`, which is not valid bech32, so the
+// chain refuses the document at msgs.go:35-38 before it reaches a certificate rule, and so does this
+// parser. Its cert and pubkey are placeholders too (the word "fixture"), which the certificate rules
+// would refuse as well (internal/policy/cosmos_certificate_test.go). The fixture must stop before the
+// token and before any reservation, with the malformed audit outcome: signing it would have spent a
+// sequence the chain never moves at CheckTx.
+func TestTheCertificateFixtureIsRefusedByTheOwnerCheckBeforeTheToken(t *testing.T) {
+	fixture := consoleMessageFixture(t, "msgcreatecertificate")
+	if _, err := policy.ParseCosmosSignDoc(fixture); err == nil ||
+		!strings.Contains(err.Error(), "is not a bech32 address") {
+		t.Fatalf("DEFECT: the fixture was not refused by the owner check: %v", err)
+	}
 	card := newCosmosCard(t)
 	coordinator, state, recorder := consoleCoordinator(t, card, consolePolicy(t, nil))
-	_, err := coordinator.Execute(context.Background(), consoleSignRequest(consoleMessageFixture(t, "msgcreatecertificate")))
+	_, err := coordinator.Execute(context.Background(), consoleSignRequest(fixture))
 	failure, ok := err.(*api.Failure)
 	if !ok || failure.Status != 400 || failure.Code != "INVALID_ARGUMENT" {
 		t.Fatalf("DEFECT: the placeholder certificate was not refused as malformed: %v", err)

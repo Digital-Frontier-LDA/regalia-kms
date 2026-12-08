@@ -119,8 +119,9 @@ func TestEveryConsoleMessageTypeParsesFromItsGeneratedFixture(t *testing.T) {
 	for messageType := range cosmosMessageSpecs {
 		t.Run(consoleFixtures[messageType], func(t *testing.T) {
 			// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser now
-			// refuses (TestThePlaceholderCertificateIsRefused, cosmos_certificate_test.go); the
-			// accepted shape is a runtime-built certificate (no key or PEM is committed), covered there.
+			// refuses at the owner check (TestThePlaceholderCertificateIsRefused,
+			// cosmos_certificate_test.go); the accepted shape is a runtime-built certificate (no key
+			// or PEM is committed), covered there.
 			if messageType == typeMsgCreateCertificate {
 				t.Skip("placeholder certificate fixture: refused before policy, not parsed")
 			}
