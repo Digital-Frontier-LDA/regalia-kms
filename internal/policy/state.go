@@ -18,11 +18,16 @@ import (
 
 const stateGenesisHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
+// stateEvent is one journal line: a reservation, or a sequence recovery (sequence_recovery.go).
+// omitzero on Reservation and omitempty on Recovery are load-bearing: a reservation event marshals
+// to exactly the bytes it did before recoveries existed, so every existing journal still verifies
+// (TestAReservationEventHashesAsItDidBeforeRecoveriesExisted).
 type stateEvent struct {
-	Sequence     uint64      `json:"sequence"`
-	Reservation  Reservation `json:"reservation"`
-	PreviousHash string      `json:"previous_hash"`
-	Hash         string      `json:"hash"`
+	Sequence     uint64            `json:"sequence"`
+	Reservation  Reservation       `json:"reservation,omitzero"`
+	Recovery     *SequenceRecovery `json:"sequence_recovery,omitempty"`
+	PreviousHash string            `json:"previous_hash"`
+	Hash         string            `json:"hash"`
 }
 
 type FileState struct {
@@ -38,9 +43,16 @@ type FileState struct {
 	// budget a newer leader owns, and an epoch-0 reservation after a fenced one is a
 	// site that lost its fence without losing its journal.
 	maxEpoch uint64
-	closed   bool
-	failed   bool
-	path     string
+	// The sequence recovery state (sequence_recovery.go): accounts recovered to sequence zero, the
+	// lowest and highest sequence ever reserved per account, and each account's last recovery.
+	zeroAnchored       map[string]struct{}
+	sequenceFloors     map[string]uint64
+	sequenceCeilings   map[string]uint64
+	recoveries         map[string]recoveryMark
+	sequenceRecoveries uint64
+	closed             bool
+	failed             bool
+	path               string
 }
 
 // highWaterSuffix names the sidecar recording the furthest this journal has ever reached.
@@ -108,6 +120,9 @@ type StateSummary struct {
 	// already exceeds the epoch the authority granted is stale in the other direction,
 	// and one below the last known spend is missing the newer leader's reservations.
 	HeadEpoch uint64
+	// SequenceRecoveries counts the Cosmos sequence recoveries the journal records; they are
+	// journal events but not reservations, so Reservations does not count them.
+	SequenceRecoveries uint64
 }
 
 // VerifyState checks a policy state journal without opening it for writing.
@@ -140,6 +155,12 @@ func VerifyState(path string) (StateSummary, error) {
 	}
 	replay := &FileState{lastHash: stateGenesisHash, nonces: make(map[string]struct{}), totals: make(map[string]uint64), sequences: make(map[string]uint64)}
 	for _, event := range events {
+		if event.Recovery != nil {
+			if err := replay.replayRecovery(event); err != nil {
+				return StateSummary{}, fmt.Errorf("policy state journal contains an invalid sequence recovery at sequence %d: %w", event.Sequence, err)
+			}
+			continue
+		}
 		if err := replay.apply(event.Reservation); err != nil {
 			return StateSummary{}, fmt.Errorf("policy state journal contains an invalid reservation at sequence %d", event.Sequence)
 		}
@@ -210,7 +231,8 @@ func VerifyState(path string) (StateSummary, error) {
 	if replay.sequence == mark.Sequence && mark.Hash != stateGenesisHash && replay.lastHash != mark.Hash {
 		return StateSummary{}, errors.New("policy state journal does not match its recorded history: it was rewritten rather than shortened")
 	}
-	return StateSummary{Reservations: uint64(len(events)), HeadSequence: replay.sequence, HeadHash: replay.lastHash, HeadEpoch: replay.maxEpoch}, nil
+	return StateSummary{Reservations: uint64(len(events)) - replay.sequenceRecoveries, HeadSequence: replay.sequence, HeadHash: replay.lastHash, HeadEpoch: replay.maxEpoch,
+		SequenceRecoveries: replay.sequenceRecoveries}, nil
 }
 
 func OpenFileState(path string) (*FileState, error) {
@@ -226,6 +248,12 @@ func OpenFileState(path string) (*FileState, error) {
 		return nil, err
 	}
 	for _, event := range events {
+		if event.Recovery != nil {
+			if err := state.replayRecovery(event); err != nil {
+				return nil, fmt.Errorf("policy state journal contains an invalid sequence recovery: %w", err)
+			}
+			continue
+		}
 		if err := state.apply(event.Reservation); err != nil {
 			return nil, errors.New("policy state journal contains an invalid reservation")
 		}
@@ -328,6 +356,9 @@ func (state *FileState) Reserve(ctx context.Context, reservation Reservation) er
 	}
 	if reservation.Sequence != nil {
 		key := reservation.SequenceKey
+		if err := state.requireAnchoredSequence(key, *reservation.Sequence); err != nil {
+			return err
+		}
 		if previous, exists := state.sequences[key]; exists && *reservation.Sequence != previous+1 {
 			return ErrSequence
 		}
@@ -400,6 +431,7 @@ func (state *FileState) apply(reservation Reservation) error {
 	state.nonces[nonce] = struct{}{}
 	if reservation.Sequence != nil {
 		state.sequences[reservation.SequenceKey] = *reservation.Sequence
+		state.noteSequenceBounds(reservation.SequenceKey, *reservation.Sequence)
 	}
 	return nil
 }
@@ -463,6 +495,15 @@ func readState(path string) ([]stateEvent, error) {
 		// the Hash operand is pinned by state_test.go's TestFileStateRejectsCorruptJournal.
 		if event.Sequence != uint64(len(events)+1) || event.PreviousHash != previous || event.Hash != stateEventHash(event) {
 			return nil, errors.New("policy state integrity check failed")
+		}
+		if event.Recovery != nil {
+			// A recovery event, checked for shape here and against the state it changes at replay.
+			if !validRecoveryEvent(event) {
+				return nil, errors.New("policy state sequence recovery is invalid")
+			}
+			previous = event.Hash
+			events = append(events, event)
+			continue
 		}
 		if err := validateReservation(event.Reservation); err != nil {
 			return nil, errors.New("policy state reservation is invalid")
