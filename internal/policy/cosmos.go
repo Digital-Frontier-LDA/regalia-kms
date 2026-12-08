@@ -357,16 +357,16 @@ func parseSignerInfo(input []byte) (uint64, *CosmosPublicKey, error) {
 // signing it would spend the account sequence on a transaction the chain refuses.
 // SIGN_MODE_LEGACY_AMINO_JSON (127) is refused deliberately: the KMS signs the SHA-256 of the
 // protobuf SignDoc, not the amino-JSON bytes an amino-mode signer would sign, so its signatures
-// could never verify. The authinfo-parser spec's accepted list is amended to name only
-// SIGN_MODE_DIRECT (regalia-kms-6sn).
+// could never verify. The authinfo-parser spec's accepted list is being amended
+// to name only SIGN_MODE_DIRECT (regalia #661, regalia-kms-0ekz).
 const signModeDirect = 1
 
 // parseModeInfo decodes a SignerInfo.mode_info and refuses anything that is not the direct sign
 // mode. ModeInfo is a oneof over the signing modes; the KMS reads exactly the single arm and
-// nothing else. An arm it does not read (the multisig or legacy oneofs) is an unsupported sign mode,
-// an empty or missing single arm is one, and a sign mode other than SIGN_MODE_DIRECT is one. This
-// runs before the SignDoc is returned, so the refusal is before policy, before any sequence
-// reservation, and before the token — the same boundary as the rest of the parser.
+// nothing else. An arm it does not read (the multi arm or an unknown field) is an unsupported
+// sign mode, an empty or missing single arm is one, and a sign mode other than SIGN_MODE_DIRECT
+// is one. This runs before the SignDoc is returned, so the refusal is before policy, before
+// any sequence reservation, and before the token — the same boundary as the rest of the parser.
 func parseModeInfo(input []byte) error {
 	var seenSingle bool
 	var mode uint64

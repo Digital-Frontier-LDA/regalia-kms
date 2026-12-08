@@ -83,25 +83,45 @@ func TestParseSignerInfoRefusesEveryUnsupportedModeInfo(t *testing.T) {
 		// single{mode: 255}: a mode this build has never heard of — refuse, do not guess. 255 is a
 		// two-byte varint (ff 01), so the arm body is three bytes.
 		{"a future sign mode", []byte{0x0a, 0x03, 0x08, 0xff, 0x01}, "unsupported sign mode"},
-		// the multisig oneof arm: a ModeInfo with no single arm is not a direct sign mode.
+		// the multisig oneof arm, empty. FIRST-REACHED at the oneof-arm gate (cosmos.go:376) but
+		// backstopped by the empty-arm check at :392, so this row is a valid refusal, not the sole
+		// detector for :376 — that is "the multi arm carrying the direct payload" below.
 		{"the multisig arm", []byte{0x12, 0x00}, "unsupported sign mode"},
-		// a ModeInfo field with no upstream meaning: ModeInfo has only the single (1) and multi (2)
-		// arms, so field 3 is an unknown field and is refused like any field the parser does not
-		// read.
+		// a ModeInfo field with no upstream meaning, empty: first-reached at :376, backstopped by
+		// :392 like the multisig row; the sole detector for :376 is below.
 		{"an unknown ModeInfo field", []byte{0x1a, 0x00}, "unsupported sign mode"},
+		// the multi arm (field 2) carrying a DIRECT-shaped payload: refused ONLY at the oneof-arm
+		// gate (cosmos.go:376, tag != 1). If :376 were deleted, the body 0801 would decode as
+		// single{mode: 1} and be ACCEPTED — so this row is the sole detector for :376.
+		{"the multi arm carrying the direct payload", []byte{0x12, 0x02, 0x08, 0x01}, "unsupported sign mode"},
+		// an unknown ModeInfo field (field 3) carrying a DIRECT-shaped payload: refused ONLY at
+		// :376 for the same reason — without it, 0801 is accepted as single{mode: 1}. Sole
+		// detector for :376 against an unknown tag.
+		{"an unknown field carrying the direct payload", []byte{0x1a, 0x02, 0x08, 0x01}, "unsupported sign mode"},
 		// the single arm twice: a oneof carries exactly one arm, and a second single arm is not a
-		// direct sign mode. Two well-formed 0a02 0801 arms, back to back.
+		// direct sign mode. Two well-formed 0a02 0801 arms, back to back. Sole detector for the
+		// repeated-arm guard (cosmos.go:379).
 		{"a repeated single arm", []byte{0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x01}, "unsupported sign mode"},
 		// the mode field twice inside one arm: Single has one mode, and a second one is a duplicate
-		// field. Arm body 0801 0801 is four bytes, so the arm's declared length is 4.
+		// field. Arm body 0801 0801 is four bytes, so the arm's declared length is 4. Sole detector
+		// for the repeated-mode guard (cosmos.go:410).
 		{"a repeated mode field", []byte{0x0a, 0x04, 0x08, 0x01, 0x08, 0x01}, "unsupported sign mode"},
-		// a trailing field inside Single: even a DIRECT mode is refused if the arm carries a field
-		// Single does not define (field 2). Arm body 0801 1001 is four bytes, so the arm's declared
-		// length is 4.
+		// a trailing field inside Single, empty: first-reached at the Single field gate
+		// (cosmos.go:407) but backstopped by the repeated-field guard at :410, so a valid refusal,
+		// not the sole detector for :407 — that is the two rows below.
 		{"a trailing field inside the single arm", []byte{0x0a, 0x04, 0x08, 0x01, 0x10, 0x01}, "unsupported sign mode"},
-		// the mode on a length-delimited wire type instead of a varint: a sign mode is an enum, and
-		// its value is a varint. Arm body 0a00 is two bytes, so the arm's declared length is 2.
+		// the mode on a length-delimited wire type, empty: first-reached at :407 (wire != 0),
+		// backstopped by the varint decode at :416 (a truncated-varint error) — a valid refusal,
+		// not the sole detector for :407.
 		{"a mode on the wrong wire type", []byte{0x0a, 0x02, 0x0a, 0x00}, "unsupported sign mode"},
+		// the mode in the SECOND field of Single (field 2, varint 1): refused ONLY at the Single
+		// field gate (cosmos.go:407, tag != 1). If :407 were deleted, the field would read as mode
+		// 1 and be ACCEPTED — so this row is the sole detector for :407 on the tag side.
+		{"the mode in a second single-arm field", []byte{0x0a, 0x02, 0x10, 0x01}, "unsupported sign mode"},
+		// the mode as a LENGTH-DELIMITED field in Single (field 1, wire 2, payload 01): refused ONLY
+		// at :407 (wire != 0). If :407 were deleted, the payload 01 would decode as mode 1 and be
+		// ACCEPTED — so this row is the sole detector for :407 on the wire side.
+		{"the mode as a length-delimited single-arm field", []byte{0x0a, 0x03, 0x0a, 0x01, 0x01}, "unsupported sign mode"},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
