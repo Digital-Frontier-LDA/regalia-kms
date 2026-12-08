@@ -353,8 +353,12 @@ func parseSignerInfo(input []byte) (uint64, *CosmosPublicKey, error) {
 
 // signModeDirect is the ONE sign mode the KMS signs: SIGN_MODE_DIRECT, the SHA-256 digest of the
 // canonical SignDoc (docs/design/chain-signing-dispatch.md). Every other ModeInfo names a document
-// the KMS has no signing path for — the secp256r1 direct mode, an amino mode, a future mode — and
+// the KMS has no signing path for — the direct-aux mode, an amino mode, a future mode — and
 // signing it would spend the account sequence on a transaction the chain refuses.
+// SIGN_MODE_LEGACY_AMINO_JSON (127) is refused deliberately: the KMS signs the SHA-256 of the
+// protobuf SignDoc, not the amino-JSON bytes an amino-mode signer would sign, so its signatures
+// could never verify. The authinfo-parser spec's accepted list is amended to name only
+// SIGN_MODE_DIRECT (regalia-kms-6sn).
 const signModeDirect = 1
 
 // parseModeInfo decodes a SignerInfo.mode_info and refuses anything that is not the direct sign

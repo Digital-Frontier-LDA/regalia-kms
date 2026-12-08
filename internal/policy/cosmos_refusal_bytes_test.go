@@ -15,9 +15,9 @@ import (
 // are pending work, and the scenarios stay unclaimed rather than claimed by a test that does not
 // exercise them.
 //
-// unsupported-sign-mode-is-refused (the direct_secp256r1 arm) is no longer pending: the parser now
-// reads the ModeInfo and refuses every arm that is not the direct sign mode, claimed by
-// cosmos_signmode_test.go (regalia-kms-6sn).
+// unsupported-sign-mode-is-refused (the DIRECT_AUX arm the bead named "secp256r1") is no longer
+// pending: the parser now reads the ModeInfo and refuses every arm that is not the direct sign
+// mode, claimed by cosmos_signmode_test.go (regalia-kms-6sn).
 
 // signDocWithAuth builds a complete SignDoc around the given AuthInfo bytes.
 func signDocWithAuth(auth []byte) []byte {

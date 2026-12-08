@@ -18,13 +18,13 @@ import (
 // refusal: a parser that accepted the mode would let the engine reserve the sequence and the
 // token sign it.
 
-// signModeDirectSecp256r1 is the secp256r1 direct sign mode: the canonical SIGN_MODE_DIRECT
+// signModeDirectAux is the SIGN_MODE_DIRECT_AUX document: the canonical SIGN_MODE_DIRECT
 // ModeInfo (single{mode: 1}) with the SignMode enum value 3, the identical document with one
 // byte changed.
-func signModeDirectSecp256r1(signDoc []byte) []byte {
+func signModeDirectAux(signDoc []byte) []byte {
 	const direct = "\x0a\x02\x08\x01"
-	const r1 = "\x0a\x02\x08\x03"
-	return bytes.Replace(signDoc, []byte(direct), []byte(r1), 1)
+	const aux = "\x0a\x02\x08\x03"
+	return bytes.Replace(signDoc, []byte(direct), []byte(aux), 1)
 }
 
 func TestCosmosUnsupportedSignModeIsRefusedBeforeTheToken(t *testing.T) {
@@ -35,13 +35,13 @@ func TestCosmosUnsupportedSignModeIsRefusedBeforeTheToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("secp256r1 sign mode", func(t *testing.T) {
+	t.Run("the direct-aux sign mode", func(t *testing.T) {
 		card := newCosmosCard(t)
 		// A PINNED route, so the refusal is decided at the sign-mode rule and not at the
 		// unpinned signer-key-unbound check: a pinned binding signs with or without the SignDoc's
 		// own key, which this fixture does not carry.
 		coordinator, state, recorder, now := realEngineCoordinator(t, transaction, cosmosRoute(spkiPin(secp256k1SPKI(card.signer.PubKey()))), card)
-		request := cosmosRequest(signModeDirectSecp256r1(cosmosFixture(t)))
+		request := cosmosRequest(signModeDirectAux(cosmosFixture(t)))
 		request.Context.ExpiresAt = now.Add(30 * time.Second)
 		result, err := coordinator.Execute(context.Background(), request)
 		failure, ok := err.(*api.Failure)
