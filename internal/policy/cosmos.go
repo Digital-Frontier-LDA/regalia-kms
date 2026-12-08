@@ -91,10 +91,10 @@ func parseSignDoc(input []byte) (*CosmosTransaction, error) {
 			if wire != 2 {
 				return fmt.Errorf("%w: auth_info_bytes wire %d not allowed", ErrCosmosSignDoc, wire)
 			}
-			// auth_info_bytes is required by the schema. The KMS does not
-			// extract anything from it today because policy uses
-			// account_number from field 4, but a missing field must still
-			// fail closed so a partial SignDoc cannot pass.
+			// auth_info_bytes is required by the schema and decoded by
+			// parseAuthInfo for signer sequence, mode_info presence, signer
+			// public key, fee, and gas limit; a missing or empty AuthInfo
+			// fails closed.
 			if seenAuth {
 				return fmt.Errorf("%w: auth_info_bytes appears twice", ErrCosmosSignDoc)
 			}
