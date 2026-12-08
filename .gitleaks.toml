@@ -93,3 +93,8 @@ regexes = [
 description = "A FILE NAME, not a secret: tests/test_baremetal_testgenesis.py lists the TEST output files that must be 0600, and generic-api-key reads the name of the owner's TEST key file as a key (regalia-kms-223, #787, in commit 52b34484 of the PR's range and in main's history once merged). The file it names is written by testgenesis at run time and is never committed (--out inside a checkout is refused). Pinned by exact value."
 regexTarget = "secret"
 regexes = ['''^TEST-owner-main\.ed25519\.pk8\.pem$''']
+
+[[allowlists]]
+description = "A TEST NONCE, not a secret: the C1 test of #804 (regalia-kms-47g, TestARecoveryOverAnOrphanWhoseNonceTripsTheAuditSecretScanProceeds in cmd/regalia-kms/sequence_recovery_test.go) wrote the nonce as a literal in commit a09d53a5, where generic-api-key reads it as a key. Since 7344f82f the value is composed at run time and appears in no file; the literal stays in the PR's commit range and in main's history once merged, so pinned by exact value. No path."
+regexTarget = "secret"
+regexes = ['''^nonce_AGE-SECRET-KEY_00007$''']

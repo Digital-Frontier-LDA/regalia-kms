@@ -102,6 +102,18 @@ func run() error {
 	expectSite := flag.String("expect-site", "", "bind an inspected export to the site it is being restored as; a file naming any other site is refused")
 	authorityKeyPEM := flag.String("authority-key-pem", "", "custody authority P-256 private key (PEM) that opens an export")
 	scanTree := flag.String("scan-tree", "", "scan a restored directory tree for secret shapes and exit")
+	// THE COSMOS SEQUENCE RECOVERY (regalia-kms-47g, COSMOS-SUPPORT.md). The numbers are strings so
+	// an absent flag is not read as 0, which is a real account number and a real sequence.
+	recoverSequence := flag.String("recover-cosmos-sequence", "", "with the daemon stopped, move this Cosmos object's account back to the next sequence a trusted chain observation reports, audited, then exit")
+	recoveryFlags := sequenceRecoveryFlags{}
+	flag.StringVar(&recoveryFlags.chainID, "chain-id", "", "-recover-cosmos-sequence: the chain ID")
+	flag.StringVar(&recoveryFlags.accountNumber, "account-number", "", "-recover-cosmos-sequence: the account number")
+	flag.StringVar(&recoveryFlags.observedNext, "observed-next-sequence", "", "-recover-cosmos-sequence: the account's sequence on chain, from the account query")
+	flag.StringVar(&recoveryFlags.observedHeight, "observed-height", "", "-recover-cosmos-sequence: the block height the account was queried at")
+	flag.StringVar(&recoveryFlags.source, "observation-source", "", "-recover-cosmos-sequence: where the sequence came from; only account-query is accepted")
+	flag.StringVar(&recoveryFlags.operator, "operator", "", "-recover-cosmos-sequence: the name of the operator running the recovery")
+	flag.StringVar(&recoveryFlags.failedRequestID, "failed-request-id", "", "-recover-cosmos-sequence: the request id of the signature that did not land")
+	flag.BoolVar(&recoveryFlags.acknowledgeOrphans, "acknowledge-orphaned-signatures", false, "-recover-cosmos-sequence: proceed although signatures were issued above the observed sequence; they stay live, and their intents must never be re-requested at another sequence")
 	flag.Parse()
 
 	// AN AUDIT TRAIL NOBODY CAN CHECK IS TAMPER-EVIDENT ONLY IN PRINCIPLE.
@@ -187,6 +199,20 @@ func run() error {
 	}
 	if *listen != "" {
 		settings.ListenAddress = *listen
+	}
+	if *recoverSequence != "" {
+		if *configPath == "" {
+			return errors.New("-recover-cosmos-sequence requires -config")
+		}
+		recoveryFlags.objectID = *recoverSequence
+		input, err := parseSequenceRecoveryFlags(recoveryFlags)
+		if err != nil {
+			return err
+		}
+		if err := runSequenceRecovery(settings, input, os.Stdout); err != nil {
+			return reported(recoveryLabel(err), err)
+		}
+		return nil
 	}
 	// THE EXPORT SIDE OF #49: the durable, reconstructable control plane leaves the host as
 	// a sealed envelope for the custody procedure — never as a machine image. Runs as the kms
@@ -1367,5 +1393,8 @@ func verifyPolicyStateJournal(path string, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "policy state journal %s is intact: %d reservations, head sequence %d, head hash %s\n",
 		path, summary.Reservations, summary.HeadSequence, summary.HeadHash)
+	if summary.SequenceRecoveries > 0 {
+		fmt.Fprintf(out, "it records %d Cosmos sequence recoveries (COSMOS-SUPPORT.md, Procedure: Cosmos sequence recovery)\n", summary.SequenceRecoveries)
+	}
 	return nil
 }
