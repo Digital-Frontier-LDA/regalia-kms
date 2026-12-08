@@ -317,6 +317,9 @@ func parseSignerInfo(input []byte) (uint64, *CosmosPublicKey, error) {
 			if seenMode {
 				return fmt.Errorf("%w: SignerInfo.mode_info appears twice", ErrCosmosSignDoc)
 			}
+			if err := parseModeInfo(value); err != nil {
+				return err
+			}
 			seenMode = true
 		case 3:
 			if wire != 0 {
@@ -346,6 +349,80 @@ func parseSignerInfo(input []byte) (uint64, *CosmosPublicKey, error) {
 		return 0, nil, fmt.Errorf("%w: SignerInfo missing mode_info", ErrCosmosSignDoc)
 	}
 	return sequence, signerKey, nil
+}
+
+// signModeDirect is the ONE sign mode the KMS signs: SIGN_MODE_DIRECT, the SHA-256 digest of the
+// canonical SignDoc (docs/design/chain-signing-dispatch.md). Every other ModeInfo names a document
+// the KMS has no signing path for — the direct-aux mode, an amino mode, a future mode — and
+// signing it would spend the account sequence on a transaction the chain refuses.
+// SIGN_MODE_LEGACY_AMINO_JSON (127) is refused deliberately: the KMS signs the SHA-256 of the
+// protobuf SignDoc, not the amino-JSON bytes an amino-mode signer would sign, so its signatures
+// could never verify. The authinfo-parser spec's accepted list is being amended
+// to name only SIGN_MODE_DIRECT (regalia #661, regalia-kms-0ekz).
+const signModeDirect = 1
+
+// parseModeInfo decodes a SignerInfo.mode_info and refuses anything that is not the direct sign
+// mode. ModeInfo is a oneof over the signing modes; the KMS reads exactly the single arm and
+// nothing else. An arm it does not read (the multi arm or an unknown field) is an unsupported
+// sign mode, an empty or missing single arm is one, and a sign mode other than SIGN_MODE_DIRECT
+// is one. This runs before the SignDoc is returned, so the refusal is before policy, before
+// any sequence reservation, and before the token — the same boundary as the rest of the parser.
+func parseModeInfo(input []byte) error {
+	var seenSingle bool
+	var mode uint64
+	var haveMode bool
+	err := walkFields(input, func(tag, wire uint64, value []byte) error {
+		// The single arm is ModeInfo field 1 (wire 2), the only one a direct sign mode occupies.
+		if tag != 1 || wire != 2 {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		if seenSingle {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		parsed, present, err := parseSingleSignMode(value)
+		if err != nil {
+			return err
+		}
+		seenSingle, mode, haveMode = true, parsed, present
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !seenSingle || !haveMode || mode != signModeDirect {
+		return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+	}
+	return nil
+}
+
+// parseSingleSignMode reads the single oneof arm of a ModeInfo and returns the sign mode it
+// carries. The arm is a message (Single) with a single SignMode varint in field 1; every other
+// field in it is refused, and a mode field appearing twice is refused like any other repeated
+// field. An arm with no mode (an empty Single, or a mode the encoder left as the unset 0) is
+// reported as absent, not parsed, so the caller can distinguish "no mode" from "a mode the KMS
+// does not sign".
+func parseSingleSignMode(input []byte) (mode uint64, present bool, err error) {
+	var seenModeField bool
+	err = walkFields(input, func(tag, wire uint64, value []byte) error {
+		if tag != 1 || wire != 0 {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		if seenModeField {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		seenModeField = true
+		parsed, _, err := decodeVarint(value)
+		if err != nil {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		if parsed == 0 {
+			// SIGN_MODE_UNSPECIFIED: the arm is present but names no mode.
+			return nil
+		}
+		mode, present = parsed, true
+		return nil
+	})
+	return mode, present, err
 }
 
 func parseFee(input []byte) ([]Coin, uint64, error) {
