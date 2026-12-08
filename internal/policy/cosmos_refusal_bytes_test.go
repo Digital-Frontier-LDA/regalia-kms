@@ -61,14 +61,28 @@ func TestParseFeeSumsRepeatedAmountEntriesForOneDenomination(t *testing.T) {
 	}
 }
 
-// TestParseCosmosSignDocRefusesEmptyOrSignerlessAuthInfo (regalia-kms-1bga):
-// parseAuthInfo must refuse an empty AuthInfo or one with no SignerInfo itself
-// so the parser stays the single boundary for SignerInfo and sign-mode checks,
-// rather than relying on the policy's gas-0 refusal downstream.
-func TestParseCosmosSignDocRefusesEmptyOrSignerlessAuthInfo(t *testing.T) {
+// TestParseCosmosSignDocRefusesAuthInfoMissingSignerOrFee (regalia-kms-1bga):
+// parseAuthInfo must refuse an AuthInfo that carries no SignerInfo or no Fee
+// ITSELF, and by name: the refusal says the signer or the fee is missing. An
+// empty AuthInfo was refused before this too, but later and less specifically, as
+// a "non-canonical SignDoc encoding" -- a diagnosis about the encoder's field
+// order and varints rather than about the AuthInfo that carries neither a signer
+// nor a fee.
+//
+// The sign mode is not what this checks: the SignerInfo must carry a mode_info,
+// and the mode_info's value is not read here.
+func TestParseCosmosSignDocRefusesAuthInfoMissingSignerOrFee(t *testing.T) {
 	coin := append(encodeString(1, "uatom"), encodeString(2, "1000")...)
 	fee := append(encodeLengthDelimited(1, coin), encodeTopVarint(2, 200000)...)
 	feeOnlyAuth := encodeLengthDelimited(2, fee)
+	// A WELL-FORMED SignerInfo, built the way encodeAuthInfo() builds it: a
+	// mode_info (field 2) carrying a ModeInfo message whose single mode (field 1)
+	// is set, and a sequence (field 3). With that signer present, the only part
+	// this AuthInfo lacks is the Fee -- so the row exercises the missing-fee half
+	// of the check, not the missing-signer half.
+	modeInfo := encodeLengthDelimited(1, encodeTopVarint(1, 1))
+	signer := append(encodeLengthDelimited(2, modeInfo), encodeTopVarint(3, 7)...)
+	signerOnlyAuth := encodeLengthDelimited(1, signer)
 
 	const wantMsg = "malformed canonical Cosmos SignDoc: AuthInfo missing signer or fee"
 
@@ -78,6 +92,7 @@ func TestParseCosmosSignDocRefusesEmptyOrSignerlessAuthInfo(t *testing.T) {
 	}{
 		{name: "empty AuthInfo", auth: nil},
 		{name: "AuthInfo with fee but no SignerInfo", auth: feeOnlyAuth},
+		{name: "AuthInfo with a SignerInfo but no Fee", auth: signerOnlyAuth},
 	}
 
 	for _, tc := range cases {

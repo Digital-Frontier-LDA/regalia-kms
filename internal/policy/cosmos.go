@@ -169,8 +169,11 @@ func parseSignDoc(input []byte) (*CosmosTransaction, error) {
 	// cannot have checked; refusing makes the request bytes the canonical bytes by construction, so
 	// the coordinator's sha256 over request.Data is the digest a verifier computes. One comparison
 	// covers every non-canonical shape: field order, non-minimal tags, lengths and varints, an
-	// explicit account_number 0, and a present-but-empty field. body and auth_info are the chain's
-	// own bytes (TxRaw carries them verbatim), so only this outer layer decides verifiability.
+	// explicit account_number 0, and a present-but-empty chain_id. The other present-but-empty
+	// shapes are refused before this comparison, each with its own diagnosis: an empty auth_info by
+	// parseAuthInfo (which names the missing signer or fee) and an empty body by the body parser
+	// (which names the missing messages). body and auth_info are the chain's own bytes (TxRaw
+	// carries them verbatim), so only this outer layer decides verifiability.
 	if !bytes.Equal(input, canonicalSignDocBytes(bodyBytes, authBytes, chainID, accountNumber)) {
 		return nil, fmt.Errorf("%w: non-canonical SignDoc encoding", ErrCosmosSignDoc)
 	}
@@ -198,10 +201,17 @@ func canonicalSignDocBytes(body, authInfo []byte, chainID string, accountNumber 
 }
 
 // parseAuthInfo decodes AuthInfo and requires both a single SignerInfo and a Fee.
-// Empty AuthInfo is refused here (via the missing signer/fee check below) rather
-// than tolerated as sequence 0 / gas 0, so the parser itself enforces the
-// SignerInfo and sign-mode boundary instead of relying on policy's gas-0 refusal
-// downstream (regalia-kms-1bga).
+// An empty or signerless AuthInfo is refused HERE, by the missing signer/fee check
+// below, and the refusal names what is missing: the signer or the fee. An empty
+// AuthInfo used to pass through this function without an error and was refused
+// later, by the canonicality comparison, with the less specific "non-canonical
+// SignDoc encoding" -- a diagnosis that points an operator at the encoder's field
+// order and varints rather than at the AuthInfo that carries neither a signer nor
+// a fee (regalia-kms-1bga).
+//
+// WHAT THIS CHECK COVERS, AND WHAT IT DOES NOT: a SignerInfo and a Fee. The
+// SignerInfo must carry a mode_info, but the mode_info's VALUE is not read here,
+// so the sign-mode rule is not enforced by this check.
 func parseAuthInfo(input []byte) (uint64, []Coin, uint64, *CosmosPublicKey, error) {
 	var signerInfo, feeBytes []byte
 	var seenSigner, seenFee bool
