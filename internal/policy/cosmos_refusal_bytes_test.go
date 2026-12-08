@@ -9,13 +9,15 @@ import (
 // behavior the parser implemented, but no test exercised it, so the join key reported it as an
 // orphan.
 //
-// Three siblings are NOT here: tip-field-present, unsupported-sign-mode-is-refused (the
-// direct_secp256r1 arm) and fee-payer-field-present. On this tree the parser accepts ModeInfo
-// arm 3 and a length-delimited Fee field 3 or 4 (cosmos-sdk tx.proto: Fee.payer = 3,
-// Fee.granter = 4), so a test that claimed those refusals would either fail or pass only on a
-// malformed-wire fixture. Those
-// refusals are pending work, and the scenarios stay unclaimed rather than claimed by a test
-// that does not exercise them.
+// Two siblings are NOT here: tip-field-present and fee-payer-field-present. The parser accepts a
+// length-delimited Fee field 3 or 4 (cosmos-sdk tx.proto: Fee.payer = 3, Fee.granter = 4), so a
+// test that claimed those refusals would pass only on a malformed-wire fixture. Those refusals
+// are pending work, and the scenarios stay unclaimed rather than claimed by a test that does not
+// exercise them.
+//
+// unsupported-sign-mode-is-refused (the direct_secp256r1 arm) is no longer pending: the parser now
+// reads the ModeInfo and refuses every arm that is not the direct sign mode, claimed by
+// cosmos_signmode_test.go (regalia-kms-6sn).
 
 // signDocWithAuth builds a complete SignDoc around the given AuthInfo bytes.
 func signDocWithAuth(auth []byte) []byte {
