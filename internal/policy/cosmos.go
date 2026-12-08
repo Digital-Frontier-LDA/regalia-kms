@@ -197,13 +197,12 @@ func canonicalSignDocBytes(body, authInfo []byte, chainID string, accountNumber 
 	return out
 }
 
+// parseAuthInfo decodes AuthInfo and requires both a single SignerInfo and a Fee.
+// Empty AuthInfo is refused here (via the missing signer/fee check below) rather
+// than tolerated as sequence 0 / gas 0, so the parser itself enforces the
+// SignerInfo and sign-mode boundary instead of relying on policy's gas-0 refusal
+// downstream (regalia-kms-1bga).
 func parseAuthInfo(input []byte) (uint64, []Coin, uint64, *CosmosPublicKey, error) {
-	// Empty AuthInfo is wire-valid protobuf but not spendable. Keep parsing it so
-	// callers receive the canonical envelope's other diagnostics; policy rejects
-	// the zero sequence/gas shape before hardware use.
-	if len(input) == 0 {
-		return 0, nil, 0, nil, nil
-	}
 	var signerInfo, feeBytes []byte
 	var seenSigner, seenFee bool
 	err := walkFields(input, func(tag, wire uint64, value []byte) error {
