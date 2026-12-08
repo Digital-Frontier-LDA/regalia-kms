@@ -57,14 +57,15 @@ func TestParseSignerInfoRefusesEveryUnsupportedModeInfo(t *testing.T) {
 		modeInfo []byte
 		want     string
 	}{
-		// an empty single arm: the arm is present but carries no mode at all.
-		{"an empty single arm", []byte{0x0a, 0x00}, "unsupported sign mode"},
-		// single{mode: 0} — SIGN_MODE_UNSPECIFIED: the arm names a mode the chain reads as unset.
-		{"an unset mode in the single arm", []byte{0x0a, 0x01, 0x08, 0x00}, "unsupported sign mode"},
+		// an empty single arm: the arm is present but carries no mode at all. This is also the
+		// on-the-wire form of single{mode: 0} (SIGN_MODE_UNSPECIFIED) — proto3 omits an unset
+		// varint, so there is no distinct byte sequence for "arm present, mode unset".
+		{"an empty single arm (the unset mode)", []byte{0x0a, 0x00}, "unsupported sign mode"},
 		// single{mode: 3}: the secp256r1 direct sign mode — the bead's arm.
 		{"the secp256r1 direct mode", []byte{0x0a, 0x02, 0x08, 0x03}, "unsupported sign mode"},
-		// single{mode: 255}: a mode this build has never heard of — refuse, do not guess.
-		{"a future sign mode", []byte{0x0a, 0x02, 0x08, 0xff}, "unsupported sign mode"},
+		// single{mode: 255}: a mode this build has never heard of — refuse, do not guess. 255 is a
+		// two-byte varint (ff 01), so the arm body is three bytes.
+		{"a future sign mode", []byte{0x0a, 0x03, 0x08, 0xff, 0x01}, "unsupported sign mode"},
 		// the multisig oneof arm: a ModeInfo with no single arm is not a direct sign mode.
 		{"the multisig arm", []byte{0x12, 0x00}, "sign mode"},
 		// the legacy_amino_signing oneof arm: an amino sign mode, which the KMS never signed.
