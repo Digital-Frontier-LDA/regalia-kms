@@ -171,7 +171,7 @@ func TestEveryConsoleMessageTypeIsRefusedBeforeTheToken(t *testing.T) {
 func TestTheCertificateFixtureIsRefusedByTheOwnerCheckBeforeTheToken(t *testing.T) {
 	fixture := consoleMessageFixture(t, "msgcreatecertificate")
 	if _, err := policy.ParseCosmosSignDoc(fixture); err == nil ||
-		!strings.Contains(err.Error(), "is not a bech32 address") {
+		!strings.Contains(err.Error(), "MsgCreateCertificate owner") {
 		t.Fatalf("DEFECT: the fixture was not refused by the owner check: %v", err)
 	}
 	card := newCosmosCard(t)

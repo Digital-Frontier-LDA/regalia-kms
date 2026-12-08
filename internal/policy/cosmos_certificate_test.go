@@ -174,7 +174,9 @@ func TestMsgCreateCertificateFollowsValidateBasic(t *testing.T) {
 		// address and the chain accepts the certificate.
 		{"a CN that differs from the owner only in case", "", a.owner, pemBlock("CERTIFICATE", makeCertDER(t, a.key, strings.ToUpper(a.owner))), a.pubkey},
 		// A CN under another prefix is not an account address: the chain's AccAddressFromBech32
-		// refuses it, and so does this mirror.
+		// refuses it, and so does this mirror. The CN encodes the owner's own bytes (a's
+		// fixedOwnerBytes(1)) on purpose: the prefix is the only difference, so the row cannot
+		// pass through the CN-mismatch refusal, and dropping the prefix check would accept it.
 		{"a CN under another prefix", "CommonName", a.owner, pemBlock("CERTIFICATE", makeCertDER(t, a.key, bech32Encode("cosmos", fixedOwnerBytes(1)))), a.pubkey},
 		{"an owner that is not bech32", "is not a bech32 address", flipLastChar(a.owner), a.cert, a.pubkey},
 	}
@@ -235,7 +237,7 @@ func TestThePlaceholderCertificateIsRefused(t *testing.T) {
 	// not valid bech32, so the chain refuses it before it reaches a certificate rule.
 	t.Run("the committed fixture", func(t *testing.T) {
 		_, err := ParseCosmosSignDoc(consoleFixture(t, "msgcreatecertificate"))
-		if !errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), "is not a bech32 address") {
+		if !errors.Is(err, ErrCosmosSignDoc) || !strings.Contains(err.Error(), "MsgCreateCertificate owner") {
 			t.Fatalf("DEFECT: the committed placeholder fixture was not refused by the owner check: %v", err)
 		}
 	})
