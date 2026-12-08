@@ -45,7 +45,10 @@ import (
 	rtypes "pkg.akt.dev/go/node/types/resources/v1beta4"
 )
 
-// Placeholder addresses: not valid bech32, and nothing on the parser's path checks them.
+// Placeholder addresses: not valid bech32. No parser path checks an address, except a certificate's
+// owner, which the chain parses in its ValidateBasic (msgs.go:35-38): the certificate fixture below
+// is therefore a document the parser refuses, committed as a placeholder and not as a message the KMS
+// signs.
 var (
 	funding  = "akash1" + strings.Repeat("q", 38)
 	user     = "akash1" + strings.Repeat("v", 38)

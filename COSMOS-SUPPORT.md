@@ -92,8 +92,18 @@ TypeScript encoder writes `Deposit.sources` one tagged varint per element); both
 | `/akash.deployment.v1beta4.MsgUpdateDeployment` | owner, hash | none | none (zero-value) | implemented and tested |
 | `/akash.deployment.v1beta4.MsgCloseDeployment` | owner | none | none (zero-value) | implemented and tested |
 | `/akash.market.v1beta5.MsgCreateLease` | owner, bid (dseq, gseq, oseq, provider, bseq) | provider | none (zero-value) | implemented and tested |
-| `/akash.cert.v1.MsgCreateCertificate` | owner (bech32), public key (one `EC PUBLIC KEY` PEM block, ECDSA), certificate (one `CERTIFICATE` PEM block, x509, signature verifying under the key, `CN` a bech32 address equal to the owner) | none | none (zero-value) | implemented and tested |
+| `/akash.cert.v1.MsgCreateCertificate` | owner (bech32), public key (one `EC PUBLIC KEY` PEM block, ECDSA), certificate (one `CERTIFICATE` PEM block, x509, signature verifying under the key, `CN` a bech32 address equal to the owner) | none | none (zero-value) | implemented and tested; no end-to-end fixture (below) |
 | every other message type | none | | | refused until a dedicated parser and policy tests exist |
+
+The certificate row is the one type whose committed fixture is a **placeholder the parser refuses**,
+not a message it parses: `internal/policy/testdata/cosmos-msgs/msgcreatecertificate.hex` carries the
+placeholder owner (`akash1` + 38 × `q`), which is not valid bech32, and placeholder PEMs (the word
+`fixture`) for the certificate and the public key. The chain refuses that document at its owner
+check (`cert/v1/msgs.go:35-38`), before any certificate rule, so the parser refuses it too, before
+policy and before the token. The type therefore has **no end-to-end path test**: nothing signs it and
+verifies the signature through the hardware path, which the expansion rule asks for. The certificate
+rules themselves are covered, one per rule, in `internal/policy/cosmos_certificate_test.go`, where a
+valid certificate is built at runtime. Recorded rather than implied.
 
 The parser rejects unknown `Any` type URLs rather than passing opaque messages to a signer, and an
 `Any` carrying `type_url` or `value` twice. This is intentional: a policy cannot constrain a
@@ -108,7 +118,7 @@ what a deployment can spend); `TxBody` memo and `timeout_height` are still refus
 Each type has an upstream-generated fixture in
 [`internal/policy/testdata/cosmos-msgs`](internal/policy/testdata/cosmos-msgs); CI regenerates them with
 the upstream Go bindings ([`tools/cosmosmsgfixtures`](tools/cosmosmsgfixtures)) and fails on any byte
-difference.
+difference. The certificate's fixture is the one the parser refuses (above).
 
 ## Policy semantics currently enforced
 
