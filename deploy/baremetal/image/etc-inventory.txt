@@ -50,7 +50,7 @@
 /etc/nsswitch.conf | the package default; regalia-authtime and regalia-boot-session bind it read-only
 /etc/ld.so.conf | the package default; elfclosure.py reads it on the build tree
 /etc/apparmor.d | the daemon's profile (build-rootfs.sh installs usr.sbin.regalia-kms) and the packages' profiles; loaded by apparmor.service AFTER the factory copy (units/apparmor.service.d/regalia-etc.conf)
-/etc/polkit-1/rules.d | 50-regalia-kms-pcscd.rules is the same on every host: it belongs in the image (today README.md has the operator install it; not yet in build-rootfs.sh: [open]); os_probe reads it
+/etc/polkit-1/rules.d | holds no rules file: 50-regalia-kms-pcscd.rules is the same on every host and is the image's, installed by build-rootfs.sh under /usr/share/polkit-1/rules.d, where verity covers it (regalia-kms-r1s.9; e2e/etc-factory.sh and OnQemuVerity check it); os_probe reads it there and refuses any rules file here (one of the same name would shadow it)
 /etc/crypttab | the image's own (Debian's, empty); the volume is opened by the INITRD's crypttab (90regalia-unlock: PARTLABEL=regalia-root, nothing per host); host_probe reads /etc/crypttab and must read the initrd's: K61V-3/-4's
 /etc/initrd-release | only in the initrd; regalia-boot-session's ConditionPathExists=! tells the two apart
 /etc/systemd/tpm2-pcr-signature.json | never written: systemd-stub puts the UKI's into /run/systemd; signkey and seal-hsm-pin.sh read the first of /run, /etc, /usr
@@ -81,7 +81,7 @@
 /etc/systemd/system/tpm2-abrmd.service.d/e2e.conf | e2e/node-units-systemd.py (the units' e2e-tcti.conf drop-ins, chrony.service.d, /etc/sysusers.d, /etc/tmpfiles.d, on the runner) | /run/systemd/system drop-ins (a daemon-reload after writing), never /etc
 /etc/regalia/audit-ship.env | e2e/audit-ship-systemd.py (and its client certificate under /etc/regalia/audit-ship, units in /etc/systemd/system, on the runner) | the /var names; units from /run/systemd/system
 /etc/credstore.encrypted | e2e/etcd-unit-sandbox.sh (the test credential regalia-etcd-peer.key, sealed on the runner) | the /var name (/var/lib/regalia-etc/credstore.encrypted)
-/etc/regalia-kms | e2e/kms-hardened-serve.sh, e2e/kms-two-token-systemd.sh (config.json, opensc.conf, the unit in /etc/systemd/system, the polkit rule, on the runner) | the /var name; the unit and the polkit rule from the image
+/etc/regalia-kms | e2e/kms-hardened-serve.sh, e2e/kms-two-token-systemd.sh (config.json, opensc.conf, the unit in /etc/systemd/system, on the runner; the polkit rule into the runner's /usr/share/polkit-1/rules.d, the image's path) | the /var name; the unit and the polkit rule from the image
 /etc/dbus-1/system.d/regalia-e2e-tabrmd.conf | e2e/abrmd-probe.sh (on the runner) | test-only: /run or a test image
 /etc/machine-id | read by the three-node and node-units e2e tests as the runner's identity (REGALIA_*_HOST_OK) | read only
 
@@ -114,5 +114,4 @@
 
 [open]
 # subject | the question | recommendation (who decides)
-polkit rule | 50-regalia-kms-pcscd.rules is installed by the operator into /etc/polkit-1/rules.d | install it into /usr/share/polkit-1/rules.d at build (regalia-kms-r1s.9)
 chronyd's AppArmor profile | chronyd reads /etc/chrony/regalia.conf through the link, and AppArmor checks the /var file | shipped: the local include (apparmor/local/usr.sbin.chronyd) linked by 00-regalia-etc.conf; K61V-4's boot shows chronyd starts in enforce mode

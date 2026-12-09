@@ -202,10 +202,13 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
   connected to pcscd must be the KMS binary. Measured: `token_clients_root_only`. A KMS user that
   brings its own client is caught by the pcscd check only while it is connected.
-- **pcscd admits the KMS user and root, and nobody else.** Install
-  `deploy/polkit/50-regalia-kms-pcscd.rules` as `/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules`,
-  byte for byte, `root:root`, mode `0644` (polkitd reads it as its own user: a file only root can
-  read is silently not loaded). **It is required, not an extra:** Debian's pcscd asks polkit, and its
+- **pcscd admits the KMS user and root, and nobody else.** The image carries
+  `deploy/polkit/50-regalia-kms-pcscd.rules` as `/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules`
+  (`image/build-rootfs.sh`, under the verity `/usr`, the same on every host; regalia-kms-r1s.9), byte for
+  byte, `root:root`, mode `0644` (polkitd reads it as its own user: a file only root can read is silently
+  not loaded). The operator installs nothing, and puts no rules file under `/etc/polkit-1/rules.d`: `/etc`
+  is a tmpfs, and a file there of the same name would shadow the image's (the control refuses any).
+  **It is required, not an extra:** Debian's pcscd asks polkit, and its
   policy lets in only a user with an active local session. The daemon's user has none, so without the
   rule pcscd refuses it and the daemon reaches neither the HSM nor the YubiKey: it starts, is never
   ready, and every key is unavailable (measured with pcscd 2.3.3 under the shipped unit,
