@@ -877,8 +877,23 @@ the client are on the console with no kernel argument. It is not secret. When a 
   - **Recovering a refused node**, at its console or over SSH (the tunnels are down, the host is not):
     `journalctl -u regalia-site-check` names the differing keys and both files. After a move, the ESP's
     document is the new site's: replace `/etc/regalia`'s site configuration with the new site's (the move
-    sheet's), then `systemctl restart regalia-site-check regalia-wg-apply`. Never edit the ESP's document to
-    match instead: it is measured, and the peers accept only a PCR 12 the root has approved.
+    sheet's). Then replace this host's resolver file: `enrol commit` wrote it once, from the OLD site's `dns`
+    entry, and nothing rewrites it (enrol never replaces a configuration file, re-running it refuses the changed
+    one, and no unit renders it), so chronyd would go on asking the old site's DNS server for the NTS servers'
+    names. Render it from the new site's configuration with the image's own `sitecfg.resolv_conf`, as enrol
+    does, and install it at its `/var` name (`SITE` is the absolute path node.json's `site` names):
+
+    ```bash
+    (cd /usr/lib/regalia-kms &&
+        sudo python3 -Es -c 'import sys; from deploy.baremetal import sitecfg; sys.stdout.write(sitecfg.resolv_conf(sitecfg.load(sys.argv[1])) or "")' "$SITE") > resolv.conf.new &&
+        sudo install -m 0644 -o root -g root resolv.conf.new /var/lib/regalia-etc/resolv.conf
+    ```
+
+    A refused site (no `dns` entry, or no `tcp` port 53 beside it) prints the reason and installs nothing. An
+    empty `resolv.conf.new` means the new site names its NTS servers by address only: `sudo rm
+    /var/lib/regalia-etc/resolv.conf` instead. Then `systemctl restart chrony regalia-site-check regalia-wg-apply`.
+    Never edit the ESP's document to match instead: it is measured, and the peers accept only a PCR 12 the root
+    has approved.
   - Proven by unit tests (`tests/test_baremetal_site_check.py`) and under a real systemd
     (`e2e/node-units-systemd.py` section 3b: accept, refuse, a missing document at setup, and the recovery;
     section 3c: the result kept through an idle unmount of an automounted `/efi`, a `Requires=efi.mount` mutant
