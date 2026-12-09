@@ -585,8 +585,8 @@ func TestTheBelowFirstReservationAcknowledgementWaivesNoOtherRule(t *testing.T) 
 }
 
 // A RE-ANCHOR TO ZERO BELOW A POSITIVE FLOOR (regalia-kms-n4xu). Zero is a real sequence, not an
-// absent one: the account is anchored at zero, so only zero may sign, and the slots the re-anchor
-// orphaned are still refused by name.
+// absent one: the account is anchored at zero, so zero is the only sequence that may sign next, and
+// the slots the re-anchor orphaned are still refused by name.
 func TestABelowFirstReservationRecoveryToZeroAnchorsTheAccountAtZero(t *testing.T) {
 	state, _ := wedgedState(t) // 7 and 8 reserved
 	ctx := context.Background()
@@ -606,10 +606,8 @@ func TestABelowFirstReservationRecoveryToZeroAnchorsTheAccountAtZero(t *testing.
 	if recorded.OrphanedSlots == nil || recorded.OrphanedSlots.First != 7 || recorded.OrphanedSlots.Last != 8 {
 		t.Fatalf("the recovery recorded %+v, want the orphaned slots 7 to 8", recorded)
 	}
-	// ZERO AND ONLY ZERO SIGNS: the account is anchored at zero.
-	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_zero_below_floor_0000", 42, 0)); err != nil {
-		t.Fatalf("after the recovery to zero, sequence 0 did not sign: %v", err)
-	}
+	// BEFORE ZERO SIGNS: THE ACCOUNT IS ANCHORED AT ZERO, so one is refused, and the slots the
+	// re-anchor orphaned are refused by name.
 	for _, refused := range []struct {
 		sequence uint64
 		err      error
@@ -618,8 +616,28 @@ func TestABelowFirstReservationRecoveryToZeroAnchorsTheAccountAtZero(t *testing.
 		{7, ErrOrphanedSlot}, // the slots the re-anchor orphaned
 		{8, ErrOrphanedSlot},
 	} {
-		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_zero_below_floor_%04d", refused.sequence), 42, refused.sequence)); !errors.Is(err, refused.err) {
-			t.Errorf("after the recovery to zero, sequence %d was accepted: %v", refused.sequence, err)
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_zero_below_floor_before_%04d", refused.sequence), 42, refused.sequence)); !errors.Is(err, refused.err) {
+			t.Errorf("before zero signed, sequence %d was accepted: %v", refused.sequence, err)
+		}
+	}
+	// ZERO AND ONLY ZERO SIGNS: the account is anchored at zero.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_zero_below_floor_0000", 42, 0)); err != nil {
+		t.Fatalf("after the recovery to zero, sequence 0 did not sign: %v", err)
+	}
+	// ZERO IS SPENT: THE ACCOUNT SIGNS ON FROM ONE. The anchor is a floor, not a wall.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_zero_below_floor_0001", 42, 1)); err != nil {
+		t.Fatalf("after zero signed, sequence 1 did not sign: %v", err)
+	}
+	// THE ORPHANED SLOTS STAY REFUSED: THE ACCOUNT SIGNS AROUND THEM, NEVER ON THEM.
+	for _, refused := range []struct {
+		sequence uint64
+		err      error
+	}{
+		{7, ErrOrphanedSlot}, // the slots the re-anchor orphaned
+		{8, ErrOrphanedSlot},
+	} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_zero_below_floor_after_%04d", refused.sequence), 42, refused.sequence)); !errors.Is(err, refused.err) {
+			t.Errorf("after zero signed, sequence %d was accepted: %v", refused.sequence, err)
 		}
 	}
 }
