@@ -136,6 +136,25 @@ type SequenceRecovery struct {
 	// floor (checkSequenceRecovery). It never waives the forward, stale-height, decreasing-sequence
 	// or orphan rules, and it never moves the sequence forward. (regalia-kms-n4xu)
 	AcknowledgedBelowFirstReservation bool `json:"acknowledged_below_first_reservation,omitempty"`
+	// AcknowledgedOrphanedSlotsExecuted is the operator's statement that the slots a
+	// below-first-reservation re-anchor orphaned have been executed on chain, so the account may
+	// move forward across them. It is required for that move and for nothing else: every slot the
+	// move skips must be one this journal signed before the re-anchor, or the move is refused as
+	// an incident. (regalia-kms-n4xu)
+	AcknowledgedOrphanedSlotsExecuted bool `json:"acknowledged_orphaned_slots_executed,omitempty"`
+	// OrphanedSlots is the range of sequences a below-first-reservation re-anchor orphaned: every
+	// sequence in [First, Last] was signed before the re-anchor, stays valid on chain, and must
+	// never be signed again. Only a below-first-reservation re-anchor carries it, and the journal
+	// re-derives it from the account's reserved sequences at every open and verification.
+	OrphanedSlots *OrphanedSlotRange `json:"orphaned_slots,omitempty"`
+}
+
+// OrphanedSlotRange is the range of account sequences a below-first-reservation re-anchor
+// orphaned: every sequence in [First, Last] was signed before the re-anchor, it stays valid on
+// chain, and it must never be signed again (regalia-kms-n4xu).
+type OrphanedSlotRange struct {
+	First uint64 `json:"first"`
+	Last  uint64 `json:"last"`
 }
 
 // OrphanedReservation is a signature this journal authorized for a sequence the chain has not used:
