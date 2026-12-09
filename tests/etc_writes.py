@@ -759,14 +759,62 @@ def _logical_lines(code):
     for number, line in enumerate(code.splitlines(), 1):
         if start is None:
             start = number
-        if line.endswith("\\"):
-            current += line[:-1] + " "
+        if line.endswith("\\") and not _double_quote_open(current):
+            current += line[:-1] + " "      # a trailing backslash continues the line (not inside a multi-line string)
             continue
-        lines.append((start, current + line))
+        current += line
+        if _double_quote_open(current):
+            # a double quote is still OPEN at the end: a multi-line string, kept with the lines until it closes, so
+            # its closing quote is not paired with a quote on a later line (a quote's pairing must never cross a
+            # line boundary wrongly, regalia-kms-r1s.7). A single quote is data to the end of its own line
+            current += "\n"
+            continue
+        lines.append((start, current))
         current, start = "", None
     if current:
         lines.append((start, current))
     return lines
+
+
+def _double_quote_open(text):
+    """Whether a double quote is left open at the end of a (possibly multi-line) text. Inside a double quote a
+    single quote is DATA (not an opener) and a command substitution holds its own quotes, so only the outer
+    double quotes count."""
+    i, n, double_depth, in_single = 0, len(text), 0, False
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_single:
+            if c == "'":
+                in_single = False
+            i += 1
+            continue
+        if double_depth > 0:
+            if c == '"':
+                double_depth -= 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                i = _skip_substitution(text, i) - 1
+            elif c == "`":
+                i = _skip_backticks(text, i) - 1
+            i += 1
+            continue
+        if c == "'":
+            in_single = True
+            i += 1
+        elif c == '"':
+            double_depth += 1
+            i += 1
+        elif c == "$" and i + 1 < n and text[i + 1] == "(":
+            i = _skip_substitution(text, i)
+            continue
+        elif c == "`":
+            i = _skip_backticks(text, i)
+            continue
+        else:
+            i += 1
+    return double_depth > 0
 
 
 @functools.lru_cache(maxsize=None)
