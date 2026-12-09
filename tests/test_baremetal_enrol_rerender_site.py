@@ -240,6 +240,40 @@ class RerenderSite(unittest.TestCase):
         self.assertEqual(self._read(enrol.CHRONY_CONF), before_chrony)
         self.assertEqual(self._read(enrol.NODE_JSON), before_node)
 
+    def test_symlink_parent_directory_is_refused_without_changing_anything(self):
+        targets = (enrol.NODE_JSON, enrol.CHRONY_CONF, enrol.RESOLV_CONF)
+        for victim in targets:
+            with self.subTest(victim=victim):
+                shutil.rmtree(self.prefix, ignore_errors=True)
+                shutil.rmtree(self.d + "/enrol", ignore_errors=True)
+                os.makedirs(self.d + "/enrol", 0o700)
+                self.journal = enrol.Journal(self.d + "/enrol", "a")
+                self.install()
+
+                parent = os.path.dirname(self.prefix + enrol.stored(victim))
+                elsewhere = self.d + "/elsewhere-dir-" + os.path.basename(parent)
+                shutil.rmtree(elsewhere, ignore_errors=True)
+                os.rename(parent, elsewhere)
+                os.symlink(elsewhere, parent)
+
+                before = {}
+                for p in targets:
+                    resolved = os.path.realpath(self.prefix + enrol.stored(p))
+                    os.utime(resolved, (1_000_000_000, 1_000_000_000))
+                    with open(resolved, "rb") as f:
+                        data = f.read()
+                    before[p] = (resolved, data, os.stat(resolved).st_mtime_ns)
+
+                with self.assertRaisesRegex(enrol.Refused, "is not a real directory"):
+                    enrol.rerender_site(moved_site(), prefix=self.prefix)
+
+                self.assertTrue(os.path.islink(parent))
+                for p, (resolved, data, mtime_ns) in before.items():
+                    self.assertEqual(os.path.realpath(self.prefix + enrol.stored(p)), resolved, p)
+                    with open(resolved, "rb") as f:
+                        self.assertEqual(f.read(), data, "%s bytes changed despite refusal" % p)
+                    self.assertEqual(os.stat(resolved).st_mtime_ns, mtime_ns, "%s mtime changed despite refusal" % p)
+
     def test_cli_rerender_site(self):
         self.install()
         site_path = self.d + "/new-site.json"
