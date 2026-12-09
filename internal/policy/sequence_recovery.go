@@ -77,6 +77,11 @@ package policy
 // an incident (a slot this journal never signed was spent), and a chain that is ahead by LESS would
 // land on an orphaned slot, which the journal refuses to sign again.
 //
+// ONE RANGE PER ACCOUNT, ENFORCED. The journal holds one orphaned range per account, and a second
+// below-first-reservation re-anchor is REFUSED, by name (orphaned-slots-already-recorded): it
+// would overwrite the first range, and the slots that range holds would be signed again. The
+// correction path (regalia-kms-ajh6) is what carries more than one range.
+//
 // WHAT THE RULES DO NOT CATCH. They bound the observation by the journal, not by the chain. A wrong
 // observation anywhere from the first reserved sequence up to just below the journal's expectation
 // passes, whether it is below or ABOVE the chain's true value:
@@ -314,6 +319,19 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 	if observed == expected {
 		return refuseRecovery("not-wedged", "the journal already expects sequence %d, which is what the chain reports: the account is not wedged here", expected)
 	}
+	floor, hasFloor := state.sequenceFloors[key]
+	// ONE ORPHANED RANGE PER ACCOUNT (regalia-kms-n4xu). A below-first-reservation re-anchor
+	// records the slots it orphaned, and a second one would overwrite that range: the slots the
+	// first re-anchor orphaned would be signed again. So the second is refused, by name, and it is
+	// refused before the forward and the never-decreases rules below, because a second re-anchor
+	// may look like either of them and the operator is told the one that is true of it. The
+	// correction path (regalia-kms-ajh6) is what carries more than one range.
+	if hasFloor && observed < floor {
+		if orphaned, recorded := state.orphanedSlots[key]; recorded {
+			return refuseRecovery("orphaned-slots-already-recorded", "the account already holds the orphaned slots %d to %d, recorded by an earlier below-first-reservation re-anchor: a second re-anchor would overwrite that range, and the slots it orphaned would be signed again. The journal holds one orphaned range per account, and a second one needs a path this op does not have (regalia-kms-ajh6)",
+				orphaned.First, orphaned.Last)
+		}
+	}
 	if observed > expected {
 		// A FORWARD MOVE ACROSS THE ORPHANED SLOTS (regalia-kms-n4xu). The chain is ahead of the
 		// journal because the orphaned transactions landed: the slots this journal signed before the
@@ -334,15 +352,16 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 	// anchors an account's first sequence to the chain: Evaluate takes the first request's sequence
 	// as it is, so a too-high first request can wedge the account with every recovery refused. The
 	// acknowledgement lets a trusted observation re-anchor the account below the floor. It applies
-	// ONLY below the floor: observed < floor < expected, so it is necessarily a BACKWARD move and
-	// can never go forward or land on the expected value (those are the rules above, checked and
-	// not waived). It does not waive the stale-height or never-decreases rules (below), so it cannot
-	// be used to correct an earlier recovery's mistaken observation. The signatures above the
-	// observation stay live, so the orphan rule still applies and still needs its own
-	// acknowledgement. A below-floor move never makes a sequence sign twice: the slots it signed
-	// above the observation are recorded as ORPHANED SLOTS and refused by name for ever (see
-	// OrphanedSlots), so the journal cannot reach them again.
-	if floor, ok := state.sequenceFloors[key]; ok && observed < floor {
+	// ONLY below the floor: observed < floor < expected (the one-range rule above keeps that true
+	// for a second re-anchor), so it is necessarily a BACKWARD move and can never go forward or
+	// land on the expected value (those are the rules above, checked and not waived). It does not
+	// waive the stale-height or never-decreases rules (below), so it cannot be used to correct an
+	// earlier recovery's mistaken observation. The signatures above the observation stay live, so
+	// the orphan rule still applies and still needs its own acknowledgement. A below-floor move
+	// never makes a sequence sign twice: the slots it signed above the observation are recorded as
+	// ORPHANED SLOTS and refused by name for ever (see OrphanedSlots), so the journal cannot reach
+	// them again.
+	if hasFloor && observed < floor {
 		if !recovery.AcknowledgedBelowFirstReservation {
 			return refuseRecovery("below-first-reservation", "the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's. The explicit -acknowledge-below-first-reservation acknowledgement re-anchors the account to that trusted observation (regalia-kms-n4xu)",
 				observed, floor)
@@ -401,7 +420,12 @@ func (state *FileState) applySequenceRecovery(recovery SequenceRecovery) {
 		if state.orphanedSlots == nil {
 			state.orphanedSlots = make(map[string]OrphanedSlotRange)
 		}
-		state.orphanedSlots[key] = *recovery.OrphanedSlots
+		// ONE RANGE PER ACCOUNT, NEVER OVERWRITTEN (regalia-kms-n4xu). checkSequenceRecovery refuses
+		// a second below-first-reservation re-anchor, and this guard holds the line even if that
+		// rule is ever weakened: the range the account holds is the range it keeps.
+		if _, recorded := state.orphanedSlots[key]; !recorded {
+			state.orphanedSlots[key] = *recovery.OrphanedSlots
+		}
 	}
 	state.sequenceRecoveries++
 }
