@@ -379,6 +379,8 @@ class ImagePolkitRule(unittest.TestCase):
         self.assertIn('[ "$(stat -c \'%u:%g:%a\' "$RULE_IMG")" != 0:0:644 ]', factory)
         self.assertIn('for tree in "$IMG/etc" "$F"; do', factory)
         self.assertIn('find "$tree/polkit-1" -name \'*.rules\'', factory)
+        # a rules directory that is a link would be listed as empty by find: refused instead (an absent one stays valid)
+        self.assertIn('if [ -L "$tree/polkit-1" ] || [ -L "$tree/polkit-1/rules.d" ]; then bad ', factory)
         report = (ROOT / "e2e" / "lib" / "boot-guest" / "e2e-report").read_text()
         self.assertIn("rule=" + self.SHIPPED + "\n", report)
         self.assertIn('echo "REGALIA-E2E-POLKIT sha256=$rulesum owner-mode=$rulemode etc-rules=', report)
