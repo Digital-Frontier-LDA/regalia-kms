@@ -314,13 +314,17 @@ def _writes(node, modules=frozenset()):
 
 
 def _copy_destination(node):
-    """The node naming where a copy writes: its destination, never its source (a copy READS its source, so a copy
+    """The node(s) naming where a copy writes: its destination, never its source (a copy READS its source, so a copy
     of a per-host /etc file to /tmp is not a write to it). The destination is the SECOND positional argument when
     there are at least two (shutil.copytree(src, dst, symlinks=...) takes dst positionally, so the LAST argument can
-    be a flag, regalia-kms-r1s.7)."""
+    be a flag, regalia-kms-r1s.7). If a starred argument (*args) appears at or before the destination position,
+    positions after it are unknown, so every argument from the starred one onward is judged."""
     for keyword in node.keywords:
         if keyword.arg == "dst":
             return [keyword.value]
+    for i, arg in enumerate(node.args[:2]):
+        if isinstance(arg, ast.Starred):
+            return list(node.args[i:])
     return [node.args[1]] if len(node.args) >= 2 else ([node.args[0]] if node.args else [])
 
 
