@@ -139,6 +139,13 @@ MUTANTS = [
     ("python argv systemctl --root=/ writes this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted(run):\n    run(["systemctl", "--root=/", "enable", "x.service"])\n'),
      "/etc/systemd/system", "deploy/baremetal/node.py"),
+    # a systemctl verb in a variable (regalia-kms-r1s.11): the verb is read after the variable is expanded
+    ("shell a systemctl verb in a variable (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\naction=enable; systemctl "$action" x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a literal systemctl verb (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -173,6 +180,11 @@ NO_OPS = [
         '\nsystemctl --root=/mnt enable x.service\n')),
     ("python argv systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _noop(run):\n    run(["systemctl", "--root=/mnt", "enable", "x.service"])\n')),
+    # a systemctl option in a variable (regalia-kms-r1s.11): the option is read after the variable is expanded
+    ("shell a systemctl mode in a variable (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmode=--runtime; systemctl enable "$mode" x\n')),
+    ("shell a literal systemctl --runtime (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl enable --runtime x.service\n')),
 ]
 
 
