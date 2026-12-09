@@ -1,6 +1,12 @@
 package policy
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -359,15 +365,252 @@ func decodeMsgCreateLease(inner []byte) (CosmosMessage, error) {
 	return CosmosMessage{Type: typeMsgCreateLease, Source: bid.text(1), Destination: bid.text(5)}, nil
 }
 
+// THE PINNED AKASH ValidateBasic, MIRRORED (the #806 triage S18, regalia-kms-wx5y). The chain runs
+// MsgCreateCertificate.ValidateBasic in CheckTx (node/cert/v1/msgs.go:34-46, over
+// ParseAndValidateCertificate, node/cert/v1/cert.go:13-62): a refusal there leaves the account
+// sequence where it was while the KMS has already reserved it. So every rule the chain applies is
+// applied here, in the chain's order, before policy. (pkg.akt.dev/go v0.4.8.)
 func decodeMsgCreateCertificate(inner []byte) (CosmosMessage, error) {
 	message, err := decodeStrict(msgCreateCertificateSchema, inner)
 	if err != nil {
 		return CosmosMessage{}, err
 	}
-	if message.text(1) == "" || message.text(2) == "" || message.text(3) == "" {
+	owner, cert, pubkey := message.text(1), message.text(2), message.text(3)
+	if owner == "" || cert == "" || pubkey == "" {
 		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate missing owner, cert or pubkey", ErrCosmosSignDoc)
 	}
-	return CosmosMessage{Type: typeMsgCreateCertificate, Source: message.text(1)}, nil
+	// msgs.go:35-38: the owner is a bech32 account address (also the reference for the CN below).
+	// Its bytes are carried forward: the CN is compared with them, not with a second decoding of
+	// the same string.
+	ownerBytes, err := bech32AccountAddress(owner)
+	if err != nil {
+		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate owner %s is not a bech32 address the chain accepts: %v",
+			ErrCosmosSignDoc, quoted(owner), err)
+	}
+	// cert.go:14-31: the pubkey is exactly one EC PUBLIC KEY block parsing as an ECDSA key.
+	ecKey, err := decodeCertPubkey(pubkey)
+	if err != nil {
+		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate.pubkey %s", ErrCosmosSignDoc, err)
+	}
+	// cert.go:33-45: the cert is exactly one CERTIFICATE block parsing as an x509 certificate.
+	parsedCert, err := decodeCertPEM(cert)
+	if err != nil {
+		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate.cert %s", ErrCosmosSignDoc, err)
+	}
+	// cert.go:47-53: the certificate's signature, over its TBS bytes, verifies under the pubkey.
+	hash := sha256.Sum256(parsedCert.RawTBSCertificate)
+	if !ecdsa.VerifyASN1(ecKey, hash[:], parsedCert.Signature) {
+		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate certificate signature does not verify under its public key",
+			ErrCosmosSignDoc)
+	}
+	// cert.go:55-62: the Subject CN is a bech32 account address equal to the owner.
+	cnBytes, err := bech32AccountAddress(parsedCert.Subject.CommonName)
+	if err != nil {
+		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate certificate CommonName %s is not a bech32 address the chain accepts: %v",
+			ErrCosmosSignDoc, quoted(parsedCert.Subject.CommonName), err)
+	}
+	if !bytes.Equal(ownerBytes, cnBytes) {
+		return CosmosMessage{}, fmt.Errorf("%w: MsgCreateCertificate certificate CommonName does not match the owner", ErrCosmosSignDoc)
+	}
+	return CosmosMessage{Type: typeMsgCreateCertificate, Source: owner}, nil
+}
+
+// decodeCertPubkey is cert.go:14-31: exactly one PEM block (no trailing bytes), of type EC PUBLIC
+// KEY (types.go:13), whose bytes parse as an ECDSA public key.
+func decodeCertPubkey(pubkey string) (*ecdsa.PublicKey, error) {
+	block, rest := pem.Decode([]byte(pubkey))
+	if block == nil || len(rest) > 0 {
+		return nil, errors.New("is not exactly one PEM block")
+	}
+	if block.Type != "EC PUBLIC KEY" { // types.go:13, PemBlkTypeECPublicKey
+		return nil, fmt.Errorf("is a %q PEM block, not EC PUBLIC KEY", quoted(block.Type))
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("does not parse as a public key: %v", err)
+	}
+	ecKey, ok := parsed.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, errors.New("is not an ECDSA public key")
+	}
+	return ecKey, nil
+}
+
+// decodeCertPEM is cert.go:33-45: exactly one PEM block (no trailing bytes), of type CERTIFICATE
+// (types.go:11), whose bytes parse as an x509 certificate.
+func decodeCertPEM(cert string) (*x509.Certificate, error) {
+	block, rest := pem.Decode([]byte(cert))
+	if block == nil || len(rest) > 0 {
+		return nil, errors.New("is not exactly one PEM block")
+	}
+	if block.Type != "CERTIFICATE" { // types.go:11, PemBlkTypeCertificate
+		return nil, fmt.Errorf("is a %q PEM block, not CERTIFICATE", quoted(block.Type))
+	}
+	parsed, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("does not parse as an x509 certificate: %v", err)
+	}
+	return parsed, nil
+}
+
+// bech32AccountAddress is the chain's AccAddressFromBech32 (cosmos-sdk types/address.go:194-212,
+// GetFromBech32 :687-702 over github.com/cosmos/btcutil/bech32, then VerifyAddressFormat
+// :166-180): the string decodes as bech32, its HRP is the account prefix, and the decoded bytes are
+// a non-empty address of at most 255 bytes. It returns the decoded bytes, which are what the chain
+// compares (owner.Equals). This KMS is akash-specific, so the account prefix is "akash".
+func bech32AccountAddress(s string) ([]byte, error) {
+	hrp, addr, err := bech32Decode(s)
+	if err != nil {
+		return nil, err
+	}
+	if hrp != "akash" {
+		return nil, fmt.Errorf("bech32 prefix %q is not the account prefix", quoted(hrp))
+	}
+	if len(addr) == 0 || len(addr) > 255 {
+		return nil, fmt.Errorf("decodes to %d bytes, outside [1, 255]", len(addr))
+	}
+	return addr, nil
+}
+
+// bech32Decode mirrors the chain's bech32 decoder (btcutil bech32.Decode, limit 1023, then
+// DecodeAndConvert's ConvertBits 5->8, pad false): a single case, each character in 33..126, a
+// separator with a non-empty HRP and at least a 6-character data tail, data in the BIP-173 charset,
+// a valid checksum. It returns the lowercased HRP and the decoded address bytes.
+func bech32Decode(s string) (string, []byte, error) {
+	if len(s) < 8 || len(s) > 1023 {
+		return "", nil, errors.New("length outside [8, 1023]")
+	}
+	hasLower, hasUpper := false, false
+	lower := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 33 || c > 126 {
+			return "", nil, errors.New("has a character outside 33..126")
+		}
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+			lower[i] = c
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+			lower[i] = c + ('a' - 'A')
+		default:
+			lower[i] = c
+		}
+	}
+	if hasLower && hasUpper {
+		return "", nil, errors.New("mixes upper and lower case")
+	}
+	s = string(lower)
+	sep := strings.LastIndexByte(s, '1')
+	if sep < 1 || sep+7 > len(s) {
+		return "", nil, errors.New("has no separator with a HRP and a checksum")
+	}
+	hrp := s[:sep]
+	data := make([]byte, 0, len(s)-sep-1)
+	for i := sep + 1; i < len(s); i++ {
+		index := strings.IndexByte(bech32Charset, s[i])
+		if index < 0 {
+			return "", nil, errors.New("has a data character outside the charset")
+		}
+		data = append(data, byte(index))
+	}
+	checksum := data[len(data)-6:]
+	values := data[:len(data)-6]
+	if bech32Polymod(hrp, append(append([]byte{}, values...), checksum...)) != 1 {
+		return "", nil, errors.New("has an invalid checksum")
+	}
+	addr, err := bech32ConvertBits(values, 5, 8, false)
+	if err != nil {
+		return "", nil, err
+	}
+	return hrp, addr, nil
+}
+
+// bech32Charset is the BIP-173 alphabet, in the same order the chain's decoder uses.
+const bech32Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+// bech32Gen is the BIP-173 generator polynomial (the chain's decoder's own constants).
+var bech32Gen = []uint32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3}
+
+// bech32Polymod is the BIP-173 polymod over the HRP and a data/checksum value list, the same
+// arithmetic btcutil bech32.bech32Polymod runs.
+func bech32Polymod(hrp string, values []byte) uint32 {
+	chk := uint32(1)
+	for i := 0; i < len(hrp); i++ {
+		b := chk >> 25
+		chk = ((chk & 0x1ffffff) << 5) ^ uint32(hrp[i]>>5)
+		for j := 0; j < 5; j++ {
+			if (b>>uint(j))&1 == 1 {
+				chk ^= bech32Gen[j]
+			}
+		}
+	}
+	b := chk >> 25
+	chk = (chk & 0x1ffffff) << 5
+	for j := 0; j < 5; j++ {
+		if (b>>uint(j))&1 == 1 {
+			chk ^= bech32Gen[j]
+		}
+	}
+	for i := 0; i < len(hrp); i++ {
+		b := chk >> 25
+		chk = ((chk & 0x1ffffff) << 5) ^ uint32(hrp[i]&31)
+		for j := 0; j < 5; j++ {
+			if (b>>uint(j))&1 == 1 {
+				chk ^= bech32Gen[j]
+			}
+		}
+	}
+	for _, v := range values {
+		b := chk >> 25
+		chk = ((chk & 0x1ffffff) << 5) ^ uint32(v)
+		for j := 0; j < 5; j++ {
+			if (b>>uint(j))&1 == 1 {
+				chk ^= bech32Gen[j]
+			}
+		}
+	}
+	return chk
+}
+
+// bech32ConvertBits is btcutil bech32.ConvertBits: regroup a value list of fromBits-bit groups into
+// toBits-bit groups, padding the final group only when pad is set, and refusing a final group that
+// carries non-zero bits past its length.
+func bech32ConvertBits(data []byte, fromBits, toBits uint8, pad bool) ([]byte, error) {
+	out := make([]byte, 0, len(data)*int(fromBits)/int(toBits)+1)
+	nextByte := byte(0)
+	filledBits := uint8(0)
+	for _, b := range data {
+		b = b << (8 - fromBits)
+		remFromBits := fromBits
+		for remFromBits > 0 {
+			remToBits := toBits - filledBits
+			toExtract := remFromBits
+			if remToBits < toExtract {
+				toExtract = remToBits
+			}
+			nextByte = (nextByte << toExtract) | (b >> (8 - toExtract))
+			b = b << toExtract
+			remFromBits -= toExtract
+			filledBits += toExtract
+			if filledBits == toBits {
+				out = append(out, nextByte)
+				filledBits = 0
+				nextByte = 0
+			}
+		}
+	}
+	if pad && filledBits > 0 {
+		nextByte = nextByte << (toBits - filledBits)
+		out = append(out, nextByte)
+		filledBits = 0
+		nextByte = 0
+	}
+	if filledBits > 0 && (filledBits > 4 || nextByte != 0) {
+		return nil, errors.New("has a non-zero trailing bit group")
+	}
+	return out, nil
 }
 
 func deploymentOwner(message *protoMessage, what string) (string, error) {

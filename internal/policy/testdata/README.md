@@ -14,7 +14,10 @@ difference (job `cosmos-node`). Regenerate with:
 cd tools/cosmosmsgfixtures && GOFLAGS=-mod=mod go run . -write ../../internal/policy/testdata/cosmos-msgs
 ```
 
-The addresses (`akash1` + 38 × `q`, `v`, `p`) are placeholders, not valid bech32, as below. Upstream
+The addresses (`akash1` + 38 × `q`, `v`, `p`) are placeholders, not valid bech32, as below. No parser
+path checks an address, except a certificate's owner: the chain parses that one in its
+`ValidateBasic`, so the parser refuses `msgcreatecertificate.hex` at the owner check, and that fixture
+is committed as a placeholder, not as a message the KMS signs. Upstream
 gogoproto writes repeated enums packed; the console's TypeScript encoder writes `Deposit.sources`
 unpacked, which the parser also accepts (`TestRepeatedEnumsParsePackedAndUnpacked`).
 `cosmos-msgs/console-policy.json` is the policy that admits every fixture, loaded through `Load` by the
@@ -52,10 +55,11 @@ assert len(raw) == 109, len(raw)          # the length the test asserts
 Path("msgsend-uakt-1000000.bin").write_bytes(raw)
 ```
 
-The addresses are placeholders and are not valid bech32; nothing in this path checks them, and the
-test asserts the `to_address` verbatim. Changing either address changes the byte count, which is why
-the assertion above is there — the test refuses a fixture of a different length rather than silently
-checking different bytes than the ones its expectations describe.
+The addresses are placeholders and are not valid bech32; nothing in the `MsgSend` path checks them
+(the one address a parser path checks is a certificate's owner, above), and the test asserts the
+`to_address` verbatim. Changing either address changes the byte count, which is why the assertion
+above is there — the test refuses a fixture of a different length rather than silently checking
+different bytes than the ones its expectations describe.
 
 `signdoc-akashnet2-msgsend.hex` is a complete Cosmos SDK `tx.v1beta1.SignDoc` generated from the
 same bindings. It includes a `TxBody`, `AuthInfo` with sequence 7 and a 200000 gas limit, the
