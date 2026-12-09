@@ -407,6 +407,13 @@ MUTANTS = [
     ("python shutil.copytree with a starred argument before dst (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted():\n    import shutil\n    shutil.copytree("/tmp/src", *(), "/etc/regalia")\n'),
      "/etc/regalia", "deploy/baremetal/node.py"),
+    # an assignment-only command with no command word: POSIX lets the shell assign before opening its redirection (r1s.7)
+    ("shell assignment-only command assigns before opening its redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell assignment-only command overwrites variable before opening its redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/out; D=/etc/regalia/node.json > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
