@@ -357,50 +357,73 @@ def _written_args(command, words):
     return [i for i, w in enumerate(words) if w is None or not w.startswith("-") or "/" in w]
 
 
-# options that carry a VALUE (not a path): the value is not an operand. install uses them (-m 0644, -o user, ...);
-# cp does not (its short options are flags), so a flag-then-path cp never loses an operand
-INSTALL_VALUE_OPTIONS = {"-m", "--mode", "-g", "--group", "-o", "--owner", "-p", "--preserve", "-s", "--strip-trailing-slash"}
+# options that carry a VALUE (not a path) in the next word: the value is not an operand. GNU coreutils install: -m/--mode,
+# -g/--group, -o/--owner, -S/--suffix, --strip-program; cp: -S/--suffix, --sparse, --no-preserve (--backup, --preserve,
+# --reflink, --update and --context take theirs only attached, with "="). -p (--preserve-timestamps), -s (--strip),
+# -D, -C, -v, -b and cp's --strip-trailing-slashes are FLAGS: the word after one is an operand (regalia-kms-r1s.7)
+INSTALL_VALUE_OPTIONS = frozenset(("-m", "--mode", "-g", "--group", "-o", "--owner", "-S", "--suffix", "--strip-program"))
+CP_VALUE_OPTIONS = frozenset(("-S", "--suffix", "--sparse", "--no-preserve"))
+# the short options whose value is the rest of the cluster or the next word (-t is read on its own: it names the target)
+INSTALL_SHORT_VALUES, CP_SHORT_VALUES = "mgoS", "S"
 
 
 def _copy_written(command, words):
     """The indices of the arguments a copy writes: its destination, never its source (regalia-kms-r1s.7). A copy
     writes its destination (the last operand, or the -t/--target-directory it names); install -d/--directory writes
-    EVERY operand (it makes each a directory). GNU coreutils forms: -t may be attached or combined (-t/etc/x, -at,
-    -Dt) or be --target-directory(=path), and an option with a value may come after the operands (install x dst
-    -m 0644)."""
-    value_options = INSTALL_VALUE_OPTIONS if command == "install" else frozenset()
+    EVERY operand (it makes each a directory). GNU coreutils forms: a short-option cluster is read letter by letter as
+    getopt reads it (-dm 0755, -Dt /x, -at/x, -t$D/x: a -t with its path attached names it), and an option with a
+    value may come after the operands (install x dst -m 0644). FAIL-SAFE: an option AFTER an operand leaves the roles
+    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts."""
+    value_options = INSTALL_VALUE_OPTIONS if command == "install" else CP_VALUE_OPTIONS
+    short_values = INSTALL_SHORT_VALUES if command == "install" else CP_SHORT_VALUES
     directory = False
     target = []
     operands = []
-    prev_was_value_option = False
+    unsure = False
+    skip = False
     for i, w in enumerate(words):
-        if w is None:
+        if skip:
+            skip = False                       # the value of the preceding option: not an operand
+            continue
+        if w is None or w == "-" or not w.startswith("-"):
             operands.append(i)
-            prev_was_value_option = False
-        elif w in ("-d", "--directory"):
-            directory = True
-        elif w == "-t" or w == "--target-directory":
-            target = [i + 1] if i + 1 < len(words) else []
-        elif w.startswith("-t/") or w.startswith("--target-directory/") \
-                or w.startswith("-t=") or w.startswith("--target-directory="):
-            target = [i]                       # the path is attached to the option
-        elif len(w) > 2 and w.startswith("-") and not w.startswith("--") and w.endswith("t") \
-                and "=" not in w and "/" not in w:
-            # a combined short-option cluster whose LAST option is -t: the value is the NEXT argument (-at, -Dt)
-            target = [i + 1] if i + 1 < len(words) else []
+            continue
+        if operands:
+            unsure = True                      # an option after an operand
+        if w == "--target-directory":
+            target.append(i + 1)
+            skip = True
+        elif w.startswith("--target-directory=") or w.startswith("--target-directory/"):
+            target.append(i)                   # the path is attached to the option
+        elif w == "--directory":
+            directory = directory or command == "install"
         elif w in value_options:
-            prev_was_value_option = True       # its value follows; neither is an operand
-        elif w.startswith("-"):
-            prev_was_value_option = False
-        elif prev_was_value_option:
-            prev_was_value_option = False      # the value of the preceding option: not an operand
-        else:
-            operands.append(i)
+            skip = True                        # its value follows; neither is an operand
+        elif not w.startswith("--"):
+            for k in range(1, len(w)):         # a short-option cluster, letter by letter
+                letter = w[k]
+                if letter == "d" and command == "install":
+                    directory = True           # (cp's -d is --no-dereference --preserve=links: a flag)
+                elif letter == "t":
+                    if k + 1 < len(w):
+                        target.append(i)       # -t/etc/x, -at/etc/x, -t$D/x: the path is attached
+                    else:
+                        target.append(i + 1)   # -t /etc/x, -at /etc/x: the path is the next word
+                        skip = True
+                    break
+                elif letter in short_values:
+                    skip = k + 1 == len(w)     # -m0644 carries its value; -m (or -dm) takes the next word
+                    break
+    target = [t for t in target if t < len(words)]
     if target:
         return target
-    if directory:
+    if directory or unsure:
         return operands
     return [operands[-1]] if operands else []
+
+
+# a short-option cluster up to its -t, with the target's path attached after it (a "/" or a variable's "$")
+_ATTACHED_TARGET = re.compile(r"-[A-Za-z]*?t=?(?=[/$])")
 
 
 def _strip_path_prefix(word):
@@ -410,9 +433,11 @@ def _strip_path_prefix(word):
     for prefix in ("--target-directory=", "-t="):
         if w.startswith(prefix):
             return w[len(prefix):]
-    for option in ("--target-directory", "-t"):    # -t/etc/x: the option's name only, the path keeps its "/"
-        if w.startswith(option + "/"):
-            return w[len(option):]
+    if w.startswith("--target-directory/"):         # the option's name only: the path keeps its "/"
+        return w[len("--target-directory"):]
+    attached = _ATTACHED_TARGET.match(w)            # -t/etc/x, -at/etc/x, -t$D/x: the cluster up to its -t only
+    if attached:
+        return w[attached.end():]
     if w.startswith("of="):
         return w[len("of="):]
     return w
