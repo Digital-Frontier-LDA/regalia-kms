@@ -92,9 +92,10 @@ func parseSignDoc(input []byte) (*CosmosTransaction, error) {
 				return fmt.Errorf("%w: auth_info_bytes wire %d not allowed", ErrCosmosSignDoc, wire)
 			}
 			// auth_info_bytes is required by the schema and decoded by
-			// parseAuthInfo for signer sequence, mode_info presence, signer
-			// public key, fee, and gas limit; a missing or empty AuthInfo
-			// fails closed.
+			// parseAuthInfo for signer sequence, sign mode (parseSignerInfo
+			// requires a mode_info and parseModeInfo accepts only
+			// SIGN_MODE_DIRECT), signer public key, fee, and gas limit; a
+			// missing or empty AuthInfo fails closed.
 			if seenAuth {
 				return fmt.Errorf("%w: auth_info_bytes appears twice", ErrCosmosSignDoc)
 			}
@@ -171,7 +172,7 @@ func parseSignDoc(input []byte) (*CosmosTransaction, error) {
 	// covers every non-canonical shape: field order, non-minimal tags, lengths and varints, an
 	// explicit account_number 0, and a present-but-empty chain_id. The other present-but-empty
 	// shapes are refused before this comparison, each with its own diagnosis: an empty auth_info by
-	// parseAuthInfo (which names the missing signer or fee) and an empty body by the body parser
+	// parseAuthInfo (as missing a signer or a fee) and an empty body by the body parser
 	// (which names the missing messages). body and auth_info are the chain's own bytes (TxRaw
 	// carries them verbatim), so only this outer layer decides verifiability.
 	if !bytes.Equal(input, canonicalSignDocBytes(bodyBytes, authBytes, chainID, accountNumber)) {
@@ -201,17 +202,25 @@ func canonicalSignDocBytes(body, authInfo []byte, chainID string, accountNumber 
 }
 
 // parseAuthInfo decodes AuthInfo and requires both a single SignerInfo and a Fee.
-// An empty or signerless AuthInfo is refused HERE, by the missing signer/fee check
-// below, and the refusal names what is missing: the signer or the fee. An empty
-// AuthInfo used to pass through this function without an error and was refused
-// later, by the canonicality comparison, with the less specific "non-canonical
-// SignDoc encoding" -- a diagnosis that points an operator at the encoder's field
-// order and varints rather than at the AuthInfo that carries neither a signer nor
-// a fee (regalia-kms-1bga).
+// An AuthInfo that is empty, or that lacks a SignerInfo or a Fee, is refused HERE,
+// by the signer/fee check below, as "AuthInfo missing signer or fee". The refusal
+// is a disjunction: it says the AuthInfo lacks a signer or a fee, not which one.
+// An empty AuthInfo used to pass through this function without an error and was
+// refused later, by the canonicality comparison, with the less specific
+// "non-canonical SignDoc encoding" -- a diagnosis that points an operator at the
+// encoder's field order and varints rather than at the AuthInfo that carries
+// neither a signer nor a fee (regalia-kms-1bga).
 //
-// WHAT THIS CHECK COVERS, AND WHAT IT DOES NOT: a SignerInfo and a Fee. The
-// SignerInfo must carry a mode_info, but the mode_info's VALUE is not read here,
-// so the sign-mode rule is not enforced by this check.
+// WHAT THIS CHECK COVERS, AND WHAT IT DOES NOT: the signer/fee check requires only
+// that a SignerInfo and a Fee are PRESENT; it reads neither. Their contents are
+// checked after it: parseSignerInfo requires a mode_info and passes it to
+// parseModeInfo, which reads the sign mode and refuses every mode but
+// SIGN_MODE_DIRECT; parseFee then reads the Fee.
+//
+// ORDER: the signer/fee check runs before parseSignerInfo. An AuthInfo with no Fee
+// and a SignerInfo whose sign mode is not DIRECT is therefore refused as
+// "AuthInfo missing signer or fee", not as an unsupported sign mode: the sign mode
+// is read only once both a SignerInfo and a Fee are present.
 func parseAuthInfo(input []byte) (uint64, []Coin, uint64, *CosmosPublicKey, error) {
 	var signerInfo, feeBytes []byte
 	var seenSigner, seenFee bool

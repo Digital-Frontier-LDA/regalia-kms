@@ -65,14 +65,19 @@ func TestParseFeeSumsRepeatedAmountEntriesForOneDenomination(t *testing.T) {
 
 // TestParseCosmosSignDocRefusesAuthInfoMissingSignerOrFee (regalia-kms-1bga):
 // parseAuthInfo must refuse an AuthInfo that carries no SignerInfo or no Fee
-// ITSELF, and by name: the refusal says the signer or the fee is missing. An
+// ITSELF, and by name: the refusal says the AuthInfo lacks a signer or a fee (a
+// disjunction; it does not say which). An
 // empty AuthInfo was refused before this too, but later and less specifically, as
 // a "non-canonical SignDoc encoding" -- a diagnosis about the encoder's field
 // order and varints rather than about the AuthInfo that carries neither a signer
 // nor a fee.
 //
-// The sign mode is not what this checks: the SignerInfo must carry a mode_info,
-// and the mode_info's value is not read here.
+// The sign mode is not what this checks: the signer/fee check requires only that
+// a SignerInfo and a Fee are present. parseSignerInfo, which requires a mode_info,
+// and parseModeInfo, which refuses every sign mode but SIGN_MODE_DIRECT, run only
+// after it. The last row pins that order: a SignerInfo with an unsupported sign
+// mode and no Fee is refused as missing a signer or a fee, not as an unsupported
+// sign mode.
 func TestParseCosmosSignDocRefusesAuthInfoMissingSignerOrFee(t *testing.T) {
 	coin := append(encodeString(1, "uatom"), encodeString(2, "1000")...)
 	fee := append(encodeLengthDelimited(1, coin), encodeTopVarint(2, 200000)...)
@@ -85,6 +90,13 @@ func TestParseCosmosSignDocRefusesAuthInfoMissingSignerOrFee(t *testing.T) {
 	modeInfo := encodeLengthDelimited(1, encodeTopVarint(1, 1))
 	signer := append(encodeLengthDelimited(2, modeInfo), encodeTopVarint(3, 7)...)
 	signerOnlyAuth := encodeLengthDelimited(1, signer)
+	// A SignerInfo whose mode_info is single{mode: 127} (SIGN_MODE_LEGACY_AMINO_JSON,
+	// which parseModeInfo refuses), and no Fee. The signer/fee check runs before
+	// parseSignerInfo, so the refusal is the missing signer or fee, not the
+	// unsupported sign mode.
+	aminoModeInfo := encodeLengthDelimited(1, encodeTopVarint(1, 127))
+	aminoSigner := append(encodeLengthDelimited(2, aminoModeInfo), encodeTopVarint(3, 7)...)
+	aminoSignerOnlyAuth := encodeLengthDelimited(1, aminoSigner)
 
 	const wantMsg = "malformed canonical Cosmos SignDoc: AuthInfo missing signer or fee"
 
@@ -95,6 +107,7 @@ func TestParseCosmosSignDocRefusesAuthInfoMissingSignerOrFee(t *testing.T) {
 		{name: "empty AuthInfo", auth: nil},
 		{name: "AuthInfo with fee but no SignerInfo", auth: feeOnlyAuth},
 		{name: "AuthInfo with a SignerInfo but no Fee", auth: signerOnlyAuth},
+		{name: "AuthInfo with an unsupported-sign-mode SignerInfo and no Fee", auth: aminoSignerOnlyAuth},
 	}
 
 	for _, tc := range cases {
