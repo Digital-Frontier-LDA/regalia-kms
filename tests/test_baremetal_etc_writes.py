@@ -345,6 +345,19 @@ MUTANTS = [
     ("shell systemctl --root=/mnt overridden by an unresolved --root= (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nsystemctl --root=/mnt --root="$TARGET" enable x.service\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # assignments inside a child shell (sh -c, $( ), a subshell) do not change the parent's variables; eval does (r1s.7)
+    ("shell sh -c assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; sh -c \'D=/tmp/out\'; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell $(...) assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; x="$(D=/tmp/out; echo hi)"; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell subshell assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; ( echo hi; D=/tmp/out; echo bye ); printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell eval assignment persists in parent variable scope (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/out; eval \'D=/etc/regalia/node.json\'; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
