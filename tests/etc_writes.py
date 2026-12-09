@@ -710,11 +710,11 @@ def _quoted_spans(text):
 _CASE_WORD = re.compile(r"(?<![\w${/.-])(case|esac)(?![\w}/.-])")
 
 
-def _skip_substitution(text, j):
-    """From a '$(' at j, the index just past the matching ')': the substitution's own quotes and nested $( ) hold
-    their own, so a ')' inside them does not close it. Inside a case ... esac, a ')' ends a PATTERN (foo) cmd;;), not
-    the substitution: from a case to its esac no parenthesis counts, and a case with no esac runs to the text's end
-    (FAIL-SAFE: its arms are code, regalia-kms-r1s.7)."""
+def _skip_substitution_checked(text, j):
+    """From a '$(' at j, (the index just past the matching ')', closed?): the substitution's own quotes and nested
+    $( ) hold their own, so a ')' inside them does not close it. Inside a case ... esac, a ')' ends a PATTERN
+    (foo) cmd;;), not the substitution: from a case to its esac no parenthesis counts, and a case with no esac runs
+    to the text's end (FAIL-SAFE: its arms are code, regalia-kms-r1s.7)."""
     n, depth, k, cases = len(text), 0, j, 0
     while k < n:
         c = text[k]
@@ -733,14 +733,16 @@ def _skip_substitution(text, j):
         if c == "'":
             end = text.find("'", k + 1)
             if end < 0:
-                return n
+                return n, False
             k = end + 1
             continue
         if c == '"':
             k = _skip_double_quoted(text, k)
             continue
         if c == "`":
-            k = _skip_backticks(text, k)
+            k, ok = _skip_backticks_checked(text, k)
+            if not ok:
+                return n, False
             continue
         if cases:
             pass                               # inside a case ... esac no parenthesis counts: a ')' ends a pattern
@@ -749,9 +751,14 @@ def _skip_substitution(text, j):
         elif c == ")":
             depth -= 1
             if depth == 0:
-                return k + 1
+                return k + 1, True
         k += 1
-    return n
+    return n, False
+
+
+def _skip_substitution(text, j):
+    """From a '$(' at j, the index just past the matching ')' (or len(text) if unclosed)."""
+    return _skip_substitution_checked(text, j)[0]
 
 
 def _skip_double_quoted(text, k):
@@ -773,17 +780,73 @@ def _skip_double_quoted(text, k):
     return n
 
 
-def _skip_backticks(text, k):
-    """From a '`' at k, the index just past its closing '`' (a backtick inside it must be escaped)."""
+def _skip_backticks_checked(text, k):
+    """From a '`' at k, (the index just past its closing '`', closed?) (a backtick inside it must be escaped)."""
     n, j = len(text), k + 1
     while j < n:
         if text[j] == "\\":
             j += 2
             continue
         if text[j] == "`":
-            return j + 1
+            return j + 1, True
         j += 1
-    return n
+    return n, False
+
+
+def _skip_backticks(text, k):
+    """From a '`' at k, the index just past its closing '`' (or len(text) if unclosed)."""
+    return _skip_backticks_checked(text, k)[0]
+
+
+def _unclosed_substitutions(text):
+    """Reasons ('unclosed command substitution' / 'unclosed backtick') for any $( or ` that never closes in text."""
+    reasons, i, n, in_double = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_double:
+            if c == '"':
+                in_double = False
+                i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                end, closed = _skip_substitution_checked(text, i)
+                if not closed:
+                    reasons.append("unclosed command substitution")
+                i = end
+            elif c == "`":
+                end, closed = _skip_backticks_checked(text, i)
+                if not closed:
+                    reasons.append("unclosed backtick")
+                i = end
+            else:
+                i += 1
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                break
+            i = end + 1
+            continue
+        if c == '"':
+            in_double = True
+            i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end, closed = _skip_substitution_checked(text, i)
+            if not closed:
+                reasons.append("unclosed command substitution")
+            i = end
+            continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            if not closed:
+                reasons.append("unclosed backtick")
+            i = end
+            continue
+        i += 1
+    return list(dict.fromkeys(reasons))
 
 
 def _in_spans(spans, position):
@@ -994,6 +1057,152 @@ def _expanded(word, variables, assigned):
     return [None]
 
 
+def _extract_heredocs(text):
+    """Strip here-document bodies (preserving line numbers) and return (stripped, [(start_line, delimiter), ...])
+    for any here-document that never terminates before EOF. Tracks quotes and $(...) nesting so heredocs declared
+    inside "$(...)" (such as "$(python3 - <<'PY' ... PY\n)") are recognized and stripped cleanly without leaking
+    their body text into quote pairing (regalia-kms-r1s.7)."""
+    output, heredocs, stack = [], [], []
+    for line_no, line in enumerate(text.splitlines(keepends=True), 1):
+        if heredocs:
+            delimiter, dash, _ = heredocs[0]
+            body = line[:-1] if line.endswith("\n") else line
+            candidate = body.lstrip("\t") if dash else body
+            output.append("\n" if line.endswith("\n") else "")
+            if candidate == delimiter:
+                heredocs.pop(0)
+            continue
+        clean_spans = []
+        i, n, at_word_start = 0, len(line), True
+        while i < n:
+            top = stack[-1] if stack else None
+            c = line[i]
+            if top == "'":
+                if c == "'":
+                    stack.pop()
+                    at_word_start = False
+                i += 1
+                continue
+            if top == "`":
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "`":
+                    stack.pop()
+                    at_word_start = False
+                i += 1
+                continue
+            if top == '"':
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == '"':
+                    stack.pop()
+                    at_word_start = False
+                    i += 1
+                    continue
+                if c == "$" and i + 1 < n and line[i + 1] == "(":
+                    stack.append(["$(", 0, 0])
+                    at_word_start = True
+                    i += 2
+                    continue
+                if c == "`":
+                    stack.append("`")
+                    at_word_start = False
+                    i += 1
+                    continue
+                i += 1
+                continue
+            if c == "\\":
+                i += 2
+                at_word_start = False
+                continue
+            if c == "#" and at_word_start:
+                break
+            if c == "'":
+                stack.append("'")
+                at_word_start = False
+                i += 1
+                continue
+            if c == '"':
+                stack.append('"')
+                at_word_start = False
+                i += 1
+                continue
+            if c == "`":
+                stack.append("`")
+                at_word_start = False
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and line[i + 1] == "(":
+                stack.append(["$(", 0, 0])
+                at_word_start = True
+                i += 2
+                continue
+            if isinstance(top, list):
+                if c in "ce":
+                    m = _CASE_WORD.match(line, i)
+                    if m:
+                        if m.group(1) == "case":
+                            top[2] += 1
+                        elif top[2] > 0:
+                            top[2] -= 1
+                        at_word_start = False
+                        i = m.end()
+                        continue
+                if c == "(" and top[2] == 0:
+                    top[1] += 1
+                    at_word_start = True
+                    i += 1
+                    continue
+                if c == ")" and top[2] == 0:
+                    if top[1] > 0:
+                        top[1] -= 1
+                    else:
+                        stack.pop()
+                    at_word_start = False
+                    i += 1
+                    continue
+            if line[i:i + 3] == "<<<":
+                i += 3
+                at_word_start = False
+                continue
+            if line[i:i + 2] == "<<":
+                cursor = i + 2
+                dash = False
+                if cursor < n and line[cursor] == "-":
+                    dash = True
+                    cursor += 1
+                while cursor < n and line[cursor] in " \t":
+                    cursor += 1
+                delim_quote = line[cursor] if cursor < n and line[cursor] in "'\"" else None
+                if delim_quote:
+                    cursor += 1
+                elif cursor < n and line[cursor] == "\\":
+                    cursor += 1
+                start = cursor
+                while cursor < n and (line[cursor].isalnum() or line[cursor] in "_-"):
+                    cursor += 1
+                if cursor > start and (not delim_quote or (cursor < n and line[cursor] == delim_quote)):
+                    heredocs.append((line[start:cursor], dash, line_no))
+                    if delim_quote:
+                        cursor += 1
+                    clean_spans.append((i, cursor))
+                at_word_start = False
+                i = cursor
+                continue
+            at_word_start = c.isspace() or c in ";|&()"
+            i += 1
+        if clean_spans:
+            chars = list(line)
+            for s, e in clean_spans:
+                chars[s:e] = [" "] * (e - s)
+            output.append("".join(chars))
+        else:
+            output.append(line)
+    return "".join(output), [(start_line, delimiter) for delimiter, _, start_line in heredocs]
+
+
 def _logical_lines(code, join_strings=True):
     """(first line number, text) of each logical line; join_strings=False: line by line (a trailing backslash still
     continues a line), the reading df4f54e had."""
@@ -1001,14 +1210,13 @@ def _logical_lines(code, join_strings=True):
     for number, line in enumerate(code.splitlines(), 1):
         if start is None:
             start = number
-        if line.endswith("\\") and not (join_strings and _double_quote_open(current)):
+        if line.endswith("\\") and not (join_strings and _open_quote(current)):
             current += line[:-1] + " "      # a trailing backslash continues the line (not inside a multi-line string)
             continue
         current += line
-        if join_strings and _double_quote_open(current):
-            # a double quote is still OPEN at the end: a multi-line string, kept with the lines until it closes, so
-            # its closing quote is not paired with a quote on a later line (a quote's pairing must never cross a
-            # line boundary wrongly, regalia-kms-r1s.7). A single quote is data to the end of its own line
+        if join_strings and _open_quote(current):
+            # a double or single quote is still OPEN at the end: a multi-line string, kept with the lines until it
+            # closes, so its closing quote is not paired with a quote on a later line (regalia-kms-r1s.7)
             current += "\n"
             continue
         lines.append((start, current))
@@ -1018,10 +1226,10 @@ def _logical_lines(code, join_strings=True):
     return lines
 
 
-def _double_quote_open(text):
-    """Whether a double quote is left open at the end of a (possibly multi-line) text. Inside a double quote a
-    single quote is DATA (not an opener) and a command substitution holds its own quotes, so only the outer
-    double quotes count."""
+def _open_quote(text):
+    """The quote ('"' or "'") left open at the end of a (possibly multi-line) text, or None. Inside a double quote a
+    single quote is DATA (not an opener) and a command substitution holds its own quotes; inside a single quote
+    everything including backslashes is DATA until the closing "'"."""
     i, n, double_depth, in_single = 0, len(text), 0, False
     while i < n:
         c = text[i]
@@ -1056,7 +1264,11 @@ def _double_quote_open(text):
             continue
         else:
             i += 1
-    return double_depth > 0
+    if in_single:
+        return "'"
+    if double_depth > 0:
+        return '"'
+    return None
 
 
 @functools.lru_cache(maxsize=None)
@@ -1070,11 +1282,25 @@ def scan_shell(text, name):
 
 def _scan_shell(text, name):
     """FAIL-SAFE (regalia-kms-r1s.7): the text is read twice and a write EITHER reading finds is reported: once with a
-    multi-line double-quoted string kept on one logical line (so its closing quote is not paired with a later line's),
-    and once line by line, as df4f54e read it. A quote's pairing across lines can be ambiguous (a heredoc's
-    apostrophe, a multi-line single-quoted string, $'...'), and a wrong pairing hides code in one reading or the other."""
-    code = shell_code(text)
-    findings = _scan_lines(_logical_lines(code), name)
+    multi-line quoted string kept on one logical line (so its closing quote is not paired with a later line's),
+    and once line by line, as df4f54e read it. Fail closed on unclosed quotes at EOF, unclosed $( or backticks at
+    the end of a logical line, and unterminated here-documents."""
+    stripped, unterminated = _extract_heredocs(text)
+    code = shell_code(stripped)
+    joined = _logical_lines(code)
+    findings = _scan_lines(joined, name)
+    for line_no, delimiter in unterminated:
+        findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", "unterminated here-document <<%s" % delimiter))
+    if joined:
+        last_line, last_text = joined[-1]
+        unclosed = _open_quote(last_text)
+        if unclosed == '"':
+            findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed double quote"))
+        elif unclosed == "'":
+            findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed single quote"))
+    for line_no, line_text in joined:
+        for reason in _unclosed_substitutions(line_text):
+            findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", reason))
     for f in _scan_lines(_logical_lines(code, join_strings=False), name):
         if f not in findings:
             findings.append(f)
@@ -1270,6 +1496,9 @@ def describe(f):
                "[per-host], gated on a per-host file)" % (f.file, f.line, f.path, f.how)
     if f.entry == "(nesting limit)":
         return "%s:%d could not be scanned (%s: %s): shell nesting exceeded the scanner's limit; simplify the line so it can be scanned" \
+               % (f.file, f.line, f.path, f.how)
+    if f.entry == "(unparsed)":
+        return "%s:%d could not be scanned (%s: %s): shell syntax could not be parsed; fix or simplify the construct so it can be scanned" \
                % (f.file, f.line, f.path, f.how)
     return "%s:%d writes %s (%s) by its /etc name: %s is this host's own (hostpaths.PER_HOST) and lives on /var; " \
            "write %s (hostpaths.persistent)" % (f.file, f.line, f.path, f.how, f.entry, hostpaths.VAR_ETC + f.entry[len("/etc"):])
