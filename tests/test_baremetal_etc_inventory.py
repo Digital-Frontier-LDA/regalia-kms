@@ -347,11 +347,30 @@ class ImagePolkitRule(unittest.TestCase):
         self.assertNotIn("[open]", image["/etc/polkit-1/rules.d"])
         self.assertIn("/usr/share/polkit-1/rules.d", image["/etc/polkit-1/rules.d"])
         # nothing tells anyone to install it under /etc any more: the README's step, the rule's own header, the bench e2e
+        # (the bench e2e names it once, to refuse a host that still has it: test_the_bench_e2e_refuses_a_left_etc_rule)
         for rel in ("deploy/baremetal/README.md", "deploy/polkit/50-regalia-kms-pcscd.rules", "deploy/baremetal/os_probe.py",
-                    "e2e/kms-two-token-systemd.sh", "deploy/baremetal/image/etc-inventory.txt"):
+                    "deploy/baremetal/image/etc-inventory.txt"):
             with self.subTest(file=rel):
                 self.assertNotIn(self.ETC_RULE, (ROOT / rel).read_text())
         self.assertIn("\nRULE=" + self.SHIPPED + "\n", (ROOT / "e2e" / "kms-two-token-systemd.sh").read_text())
+
+    def test_the_bench_e2e_refuses_a_left_etc_rule(self):
+        """A bench host that still has the rule an earlier version installed under /etc (of the same name, it shadows the
+        one under test, and os_probe refuses it) is refused before anything is set up; the script installs and removes
+        only the /usr/share rule, never the /etc one (CodeRabbit on #811)."""
+        script = (ROOT / "e2e" / "kms-two-token-systemd.sh").read_text()
+        self.assertIn("\nOLD_RULE=" + self.ETC_RULE + "\n", script)
+        self.assertEqual(script.count(self.ETC_RULE), 1, "the /etc path is named once, by OLD_RULE")
+        guard = '{ ! sudo test -e "$OLD_RULE" && ! sudo test -L "$OLD_RULE"; } || die '
+        self.assertEqual(script.count("$OLD_RULE"), 2, "OLD_RULE is read by the preflight guard alone")
+        self.assertIn(guard, script)
+        # before the first thing the script makes on the host or the token
+        self.assertLess(script.index(guard), script.index('W="$(mktemp -d)"'))
+        for line in shell_code(script).splitlines():
+            if re.search(r"\bsudo\s+(rm|install|cp|mv|ln)\b", line) and "RULE" in line:
+                with self.subTest(line=line):
+                    self.assertNotIn("OLD_RULE", line)
+                    self.assertIn('"$RULE"', line)
 
     def test_the_image_content_is_checked_on_the_build_and_on_the_boot(self):
         factory = (ROOT / "e2e" / "etc-factory.sh").read_text()
