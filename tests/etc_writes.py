@@ -814,16 +814,18 @@ def _expanded(word, variables, assigned):
     return text if complete else word.strip("\"'")
 
 
-def _logical_lines(code):
+def _logical_lines(code, join_strings=True):
+    """(first line number, text) of each logical line; join_strings=False: line by line (a trailing backslash still
+    continues a line), the reading df4f54e had."""
     lines, current, start = [], "", None
     for number, line in enumerate(code.splitlines(), 1):
         if start is None:
             start = number
-        if line.endswith("\\") and not _double_quote_open(current):
+        if line.endswith("\\") and not (join_strings and _double_quote_open(current)):
             current += line[:-1] + " "      # a trailing backslash continues the line (not inside a multi-line string)
             continue
         current += line
-        if _double_quote_open(current):
+        if join_strings and _double_quote_open(current):
             # a double quote is still OPEN at the end: a multi-line string, kept with the lines until it closes, so
             # its closing quote is not paired with a quote on a later line (a quote's pairing must never cross a
             # line boundary wrongly, regalia-kms-r1s.7). A single quote is data to the end of its own line
@@ -843,13 +845,13 @@ def _double_quote_open(text):
     i, n, double_depth, in_single = 0, len(text), 0, False
     while i < n:
         c = text[i]
-        if c == "\\":
-            i += 2
-            continue
-        if in_single:
+        if in_single:                       # a backslash inside single quotes is a plain character (POSIX)
             if c == "'":
                 in_single = False
             i += 1
+            continue
+        if c == "\\":
+            i += 2
             continue
         if double_depth > 0:
             if c == '"':
@@ -887,9 +889,20 @@ def scan_shell(text, name):
 
 
 def _scan_shell(text, name):
+    """FAIL-SAFE (regalia-kms-r1s.7): the text is read twice and a write EITHER reading finds is reported: once with a
+    multi-line double-quoted string kept on one logical line (so its closing quote is not paired with a later line's),
+    and once line by line, as df4f54e read it. A quote's pairing across lines can be ambiguous (a heredoc's
+    apostrophe, a multi-line single-quoted string, $'...'), and a wrong pairing hides code in one reading or the other."""
     code = shell_code(text)
+    findings = _scan_lines(_logical_lines(code), name)
+    for f in _scan_lines(_logical_lines(code, join_strings=False), name):
+        if f not in findings:
+            findings.append(f)
+    return findings
+
+
+def _scan_lines(lines, name):
     variables, assigned, findings = {}, set(), []
-    lines = _logical_lines(code)
     for _, line in lines:
         for m in ASSIGN.finditer(line):
             assigned.add(m.group(1))
