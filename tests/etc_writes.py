@@ -24,8 +24,9 @@ WHAT COUNTS AS A WRITE, by kind of file:
   tmpfiles any line on a per-host /etc path, except 00-regalia-etc.conf's L/L+ line linking it to its /var name
 AND ANY WRITE UNDER /etc/systemd/system (regalia-kms-r1s.8), by the same rules, and a `systemctl` that writes there
 (enable, disable, mask, link, preset, edit, set-property, revert, add-wants, set-default, ... without --runtime or a
---root= that names another tree; --root=/ is this host's own root): PID 1 loads units while /etc is empty, so a link
-or drop-in there is never seen and is gone at the next boot.
+--root= that names another tree; --root=/ is this host's own root), its arguments expanded through the file's own
+assignments (regalia-kms-r1s.11): PID 1 loads units while /etc is empty, so a link or drop-in there is never seen and
+is gone at the next boot.
 What a host starts is the image's, under /usr (image/units-enabled.txt [per-host], gated on per-host files).
 NOT SEEN (a limitation, stated): a path built at run time from data (node.json's "site" is a value read from a file;
 enrol._install guards that one itself, by writing only hostpaths' /var names); prose procedures in the .md files
@@ -593,6 +594,13 @@ def _commands(line):
     return parts
 
 
+def _expanded(word, variables, assigned):
+    """A shell word with its variables expanded: the word itself when it is known, its SOURCE text when it is not (so
+    that an option's own prefix is still read: an unresolved --root= stays another tree, regalia-kms-r1s.11)."""
+    text, complete = _expand(word, variables, assigned)
+    return text if complete else word.strip("\"'")
+
+
 def _logical_lines(code):
     lines, current, start = [], "", None
     for number, line in enumerate(code.splitlines(), 1):
@@ -655,7 +663,7 @@ def _scan_shell(text, name):
                 words = words[1:]
             command_name = os.path.basename(words[0].strip("\"'")) if words else None
             if command_name == "systemctl":
-                verb = systemctl_writes([w.strip("\"'") for w in words[1:]])
+                verb = systemctl_writes([_expanded(w, variables, assigned) for w in words[1:]])
                 if verb:
                     findings.append(Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb))
             if command_name in SHELL_WRITERS:
