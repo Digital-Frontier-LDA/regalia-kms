@@ -23,8 +23,9 @@ WHAT COUNTS AS A WRITE, by kind of file:
            lines read as shell (sh -c bodies included)
   tmpfiles any line on a per-host /etc path, except 00-regalia-etc.conf's L/L+ line linking it to its /var name
 AND ANY WRITE UNDER /etc/systemd/system (regalia-kms-r1s.8), by the same rules, and a `systemctl` that writes there
-(enable, disable, mask, link, preset, edit, set-property, revert, add-wants, set-default, ... without --runtime or
---root=): PID 1 loads units while /etc is empty, so a link or drop-in there is never seen and is gone at the next boot.
+(enable, disable, mask, link, preset, edit, set-property, revert, add-wants, set-default, ... without --runtime or a
+--root= that names another tree; --root=/ is this host's own root): PID 1 loads units while /etc is empty, so a link
+or drop-in there is never seen and is gone at the next boot.
 What a host starts is the image's, under /usr (image/units-enabled.txt [per-host], gated on per-host files).
 NOT SEEN (a limitation, stated): a path built at run time from data (node.json's "site" is a value read from a file;
 enrol._install guards that one itself, by writing only hostpaths' /var names); prose procedures in the .md files
@@ -64,7 +65,8 @@ UNKNOWN = None   # a segment of a value not known statically
 # writes nothing there. Refused like a per-host path, with its own reason (describe).
 SYSTEMD_ETC = "/etc/systemd/system"
 # systemctl verbs that write /etc/systemd/system (links, masks, drop-ins, presets, the default target) unless given
-# --runtime (/run) or --root=/--image= (another tree, as build-rootfs.sh's chroot preset pass)
+# --runtime (/run) or a --root=/--image= that names ANOTHER tree (as build-rootfs.sh's chroot preset pass). --root=/ is
+# THIS host's own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system
 SYSTEMCTL_WRITES = frozenset(("enable", "disable", "reenable", "mask", "unmask", "link", "preset", "preset-all", "edit",
                               "set-property", "revert", "add-wants", "add-requires", "set-default"))
 
@@ -86,12 +88,39 @@ def per_host(text, complete):
 
 
 def systemctl_writes(words):
-    """The verb, when a systemctl command line (its arguments, literal words or None) writes /etc/systemd/system."""
+    """The verb, when a systemctl command line (its arguments, literal words or None) writes /etc/systemd/system.
+
+    --runtime writes to /run and --image= names another image, so neither writes here; but --root=/ is THIS host's
+    own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system."""
     literal = [w for w in words if w is not None]
-    if any(w == "--runtime" or w.startswith(("--root=", "--image=")) or w in ("--root", "--image") for w in literal):
+    if any(w == "--runtime" for w in literal):
         return None
-    verb = next((w for w in literal if not w.startswith("-")), None)
+    root, seen, values = None, False, set()
+    for i, w in enumerate(literal):
+        if w in ("--root", "--image"):
+            if i + 1 < len(literal):
+                values.add(i + 1)                     # the option's value is not the verb
+            if w == "--image":
+                return None
+            root = literal[i + 1] if i + 1 < len(literal) else ""
+            seen = True
+        elif w.startswith("--root="):
+            root = w[len("--root="):]
+            seen = True
+        elif w.startswith("--image="):
+            return None
+    if seen and not _is_this_host_root(root):
+        return None                                  # another tree (--root=/mnt): not this host's /etc/systemd/system
+    verb = next((w for i, w in enumerate(literal) if i not in values and not w.startswith("-")), None)
     return verb if verb in SYSTEMCTL_WRITES else None
+
+
+def _is_this_host_root(value):
+    """Whether a --root value names THIS host's own root: "/", an empty value, or an equivalent spelling of it.
+    Anything else is another tree (--root=/mnt), whose /etc/systemd/system is not this host's."""
+    if value == "":
+        return True
+    return os.path.normpath(value) in ("/", "//")
 
 
 # ------------------------------------------------------------------------------------------------ Python
