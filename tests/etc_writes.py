@@ -945,8 +945,8 @@ def _inline_script(words):
         return w
 
     for i, w in enumerate(words[:-1]):
-        # -c, or a short-flag cluster ending in it (-ec, -xc, -euc: letters only, never --)
-        if re.fullmatch(r"-[A-Za-z]*c", w) and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
+        # -c, or a short-flag cluster ending in it (-ec, -xc, -euc: letters only, never --); quoted is still -c
+        if re.fullmatch(r"-[A-Za-z]*c", w.strip("\"'")) and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
             return unquote(words[i + 1]), True
     # only the LEADING wrappers and VAR=val assignments go (as _scan_lines strips them): eval's own words keep if/do/!
     rest = list(words)
