@@ -381,6 +381,10 @@ MUTANTS = [
     ("shell pipeline stage eval assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/etc/regalia/node.json; eval \'D=/tmp/out\' | cat; printf x > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an unquoted expansion splits on whitespace before systemctl reads its options (r1s.10)
+    ("shell systemctl with --root=/ in an unquoted multi-word variable (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nOPT=\'--root=/ --quiet\'; systemctl enable $OPT x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
