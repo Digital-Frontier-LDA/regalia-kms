@@ -61,6 +61,47 @@ func acknowledged(recovery SequenceRecovery) SequenceRecovery {
 	return recovery
 }
 
+// belowFloorAcknowledged is an observation whose operator acknowledged a below-first-reservation
+// re-anchor (regalia-kms-n4xu): the trusted chain observation reports a sequence below the first
+// the journal ever reserved, and the account should re-anchor to it.
+func belowFloorAcknowledged(recovery SequenceRecovery) SequenceRecovery {
+	recovery.AcknowledgedBelowFirstReservation = true
+	return recovery
+}
+
+// orphanedSlotsAcknowledged is an observation whose operator acknowledged that the slots a
+// below-first-reservation re-anchor orphaned have been executed on chain (regalia-kms-n4xu): the
+// account may move forward across them, and across nothing else.
+func orphanedSlotsAcknowledged(recovery SequenceRecovery) SequenceRecovery {
+	recovery.AcknowledgedOrphanedSlotsExecuted = true
+	return recovery
+}
+
+// belowFloorAccount opens a journal whose account 42 reserved 100 and 101, neither of which
+// landed, and re-anchors the account to the chain's 95 with the audited acknowledgement: the
+// journal expects 95 and holds the orphaned slots 100 and 101. It returns the recovery as it was
+// recorded.
+func belowFloorAccount(t *testing.T) (*FileState, string, SequenceRecovery) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	ctx := context.Background()
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_belowfloor_%04d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("reserving the first request's sequence %d: %v", sequence, err)
+		}
+	}
+	recorded, err := state.RecoverSequence(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 95, 1000))))
+	if err != nil {
+		t.Fatalf("the acknowledged below-floor recovery was refused: %v", err)
+	}
+	return state, path, recorded
+}
+
 // wedgedState opens a journal whose account 42 reserved 7 and 8, neither of which landed: the
 // journal expects 9 and the chain still expects 7.
 func wedgedState(t *testing.T) (*FileState, string) {
@@ -278,7 +319,7 @@ func TestCheckingARecoveryAppliesEveryRuleAndWritesNothing(t *testing.T) {
 // passes every rule (8 is below 9, not below the floor of 7, and nothing was signed above 8, so it
 // needs no acknowledgement). The correct observation of 7, later and at a greater height, is then
 // refused for good: a later recovery may not report a lower sequence. The account stays wedged until
-// a path to correct a mistaken recovery exists (regalia-kms-n4xu); when it lands, this test changes.
+// a path to correct a mistaken recovery exists (regalia-kms-ajh6); when it lands, this test changes.
 func TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists(t *testing.T) {
 	state, _ := wedgedState(t)
 	ctx := context.Background()
@@ -289,7 +330,7 @@ func TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists(t *testi
 	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "never decreases") || RecoveryRefusalRule(err) != "decreasing-sequence" {
 		t.Fatalf("the correct observation of 7 after a mistaken 8 was not refused by the never-decreases rule: %v", err)
 	}
-	if !strings.Contains(err.Error(), "regalia-kms-n4xu") {
+	if !strings.Contains(err.Error(), "regalia-kms-ajh6") {
 		t.Fatalf("the refusal does not point at the missing correction path: %v", err)
 	}
 }
@@ -334,6 +375,394 @@ func TestARecoveryBelowTheFirstReservedSequenceIsRefused(t *testing.T) {
 	_, err := state.RecoverSequence(context.Background(), trustedObservation(42, 3, 1000))
 	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "first sequence") {
 		t.Fatalf("a recovery below the first sequence this journal reserved (7) was not refused: %v", err)
+	}
+}
+
+// THE BELOW-FIRST-RESERVATION PATH (regalia-kms-n4xu). No step anchors an account's first sequence
+// to the chain: Evaluate takes the first request's sequence as it is. A first request that carried
+// a sequence above the chain's, refused at CheckTx, wedges the account with no operator path:
+// every recovery is refused, because none may go below the first sequence this journal reserved.
+// The explicit, audited -acknowledge-below-first-reservation acknowledgement is the one way out:
+// it re-anchors the account to a trusted observation below the floor, and it applies ONLY there --
+// never forward, never to the value the journal already expects, and never past the stale-height
+// or never-decreases rules. The signatures above the observation stay live and still need their own
+// orphan acknowledgement. Without it the recovery is refused with the existing error; with it, it
+// is accepted, the observed sequence signs next, and no sequence signs twice.
+func TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	ctx := context.Background()
+	// A FRESH ACCOUNT whose first request carried 100, then 101: the chain never used either (both
+	// refused at CheckTx), so the journal expects 102 and holds 100, 101 live above the chain's 95.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_below_%04d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("reserving the first request's sequence %d: %v", sequence, err)
+		}
+	}
+	// WITHOUT THE ACKNOWLEDGEMENT: refused with the existing below-first-reservation error, and the
+	// journal is untouched.
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 95, 1000)); !errors.Is(err, ErrSequenceRecovery) ||
+		!strings.Contains(err.Error(), "below the first sequence") {
+		t.Fatalf("a below-floor recovery without the acknowledgement was not refused with the existing error: %v", err)
+	}
+	// THE ACKNOWLEDGEMENT RE-ANCHORS. The below-floor acknowledgement, and the orphaned-signature
+	// acknowledgement too, since 100 and 101 are both above 95 and stay live on chain.
+	recorded, err := state.RecoverSequence(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 95, 1000))))
+	if err != nil {
+		t.Fatalf("the acknowledged below-floor recovery was refused: %v", err)
+	}
+	if recorded.ExpectedBefore != 102 || !recorded.AcknowledgedBelowFirstReservation {
+		t.Fatalf("the recovery recorded %+v, want expected_before=102 and the below-floor acknowledgement", recorded)
+	}
+	// 95 SIGNS NEXT: the account is re-anchored to the observation.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_below_0095", 42, 95)); err != nil {
+		t.Fatalf("after the below-floor recovery the observed sequence 95 did not sign: %v", err)
+	}
+	// NO DOUBLE SIGN: a second request for 100 or 101 is refused by the ORPHANED-SLOT rule. The
+	// re-anchor orphaned those slots: their signatures stay live on chain, and the journal will
+	// never sign them again.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_below_%04db", sequence), 42, sequence)); !errors.Is(err, ErrOrphanedSlot) {
+			t.Fatalf("after the below-floor recovery, sequence %d signed again: a sequence signed twice (%v)", sequence, err)
+		}
+	}
+}
+
+// THE ORPHANED SLOTS (regalia-kms-n4xu). A below-first-reservation re-anchor orphans every slot the
+// journal signed above the observation: those signatures stay valid on chain, and none of them may
+// ever be signed again. The range is the account's first through its highest reserved sequence,
+// and it is recorded in the hash-chained recovery event, so a reopen cannot lose it.
+//
+// THE ACCOUNT IS WEDGED AT THE ORPHANED SLOTS, BY DESIGN. The journal signs 95 to 99 and then
+// cannot sign 100 or 101: they are the slots the re-anchor orphaned. The operator's path is a
+// recovery with an observation ABOVE the orphaned range, once the orphaned transactions have
+// landed on chain, and it moves the account across the orphaned slots and across nothing else.
+func TestTheOrphanedSlotsOfABelowFirstReservationReanchorAreNeverSignedAgain(t *testing.T) {
+	state, _, recorded := belowFloorAccount(t)
+	ctx := context.Background()
+	// THE RE-ANCHOR RECORDS THE ORPHANED SLOTS: the account's first through its highest reserved
+	// sequence, 100 to 101.
+	if recorded.OrphanedSlots == nil || recorded.OrphanedSlots.First != 100 || recorded.OrphanedSlots.Last != 101 {
+		t.Fatalf("the recovery recorded %+v, want the orphaned slots 100 to 101", recorded)
+	}
+	// THE ACCOUNT SIGNS UP TO THE ORPHANED SLOTS: 95 to 99 are not the slots the re-anchor
+	// orphaned, so they sign.
+	for sequence := uint64(95); sequence <= 99; sequence++ {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_upto_%04d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("after the below-floor recovery sequence %d did not sign: %v", sequence, err)
+		}
+	}
+	// THE ORPHANED SLOTS ARE NEVER SIGNED AGAIN. The account is wedged at 100, by design.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_orphaned_again_%04d", sequence), 42, sequence)); !errors.Is(err, ErrOrphanedSlot) {
+			t.Fatalf("after the below-floor recovery sequence %d was signed again: a sequence signed twice (%v)", sequence, err)
+		}
+	}
+	// THE OPERATOR'S PATH: the orphaned transactions landed, the chain is at 102, and the account
+	// moves forward across the orphaned slots. Without the acknowledgement it does not move.
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 102, 2000)); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "forward-over-orphaned-slots" {
+		t.Fatalf("a forward move across the orphaned slots without the acknowledgement was not refused: %v", err)
+	}
+	if _, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 102, 2000))); err != nil {
+		t.Fatalf("the acknowledged forward move across the orphaned slots was refused: %v", err)
+	}
+	// 102 SIGNS NEXT: a slot this journal never signed.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_after_orphaned_0102", 42, 102)); err != nil {
+		t.Fatalf("after the forward move across the orphaned slots sequence 102 did not sign: %v", err)
+	}
+	// AND THE ORPHANED SLOTS ARE STILL NEVER SIGNED AGAIN.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_orphaned_still_%04d", sequence), 42, sequence)); !errors.Is(err, ErrOrphanedSlot) {
+			t.Fatalf("after the forward move sequence %d was signed again: a sequence signed twice (%v)", sequence, err)
+		}
+	}
+}
+
+// THE ORPHANED SLOTS SURVIVE A REOPEN (regalia-kms-n4xu). They are in the hash-chained recovery
+// event, so they are replayed at every open and at every verification: a crash cannot lose them,
+// and a journal that carries them verifies.
+func TestTheOrphanedSlotsSurviveAReopenAndVerification(t *testing.T) {
+	state, path, _ := belowFloorAccount(t)
+	ctx := context.Background()
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := VerifyState(path)
+	if err != nil {
+		t.Fatalf("a journal holding a below-floor recovery did not verify: %v", err)
+	}
+	if summary.SequenceRecoveries != 1 {
+		t.Fatalf("the journal holds %d recoveries, want 1", summary.SequenceRecoveries)
+	}
+	reopened, err := OpenFileState(path)
+	if err != nil {
+		t.Fatalf("a journal holding a below-floor recovery did not reopen: %v", err)
+	}
+	defer reopened.Close()
+	// THE ORPHANED SLOTS ARE STILL REFUSED AFTER THE REOPEN.
+	for _, sequence := range []uint64{100, 101} {
+		if err := reopened.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_reopen_%04d", sequence), 42, sequence)); !errors.Is(err, ErrOrphanedSlot) {
+			t.Fatalf("after the reopen sequence %d was signed again: the orphaned slots were lost (%v)", sequence, err)
+		}
+	}
+}
+
+// A FORWARD MOVE CROSSES THE ORPHANED SLOTS AND NOTHING ELSE (regalia-kms-n4xu). The chain is
+// ahead of the journal because the orphaned transactions landed; a chain that is ahead by more (a
+// slot this journal never reserved was spent) is an incident, and a chain that is ahead by less
+// (the account would sign an orphaned slot again) is refused too.
+func TestAForwardMoveCrossesOnlyTheOrphanedSlots(t *testing.T) {
+	state, _, _ := belowFloorAccount(t)
+	ctx := context.Background()
+	// THE ACCOUNT CATCHES UP TO THE ORPHANED SLOTS, and is wedged there.
+	for sequence := uint64(95); sequence <= 99; sequence++ {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_forward_%04d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("after the below-floor recovery sequence %d did not sign: %v", sequence, err)
+		}
+	}
+	// 103 SKIPS A SLOT THIS JOURNAL NEVER SIGNED: an incident to escalate, not a recovery.
+	if _, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 103, 2000))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "forward" {
+		t.Fatalf("a forward move past an unsigned slot was not refused as an incident: %v", err)
+	}
+	// 101 LANDS ON AN ORPHANED SLOT: the account would sign it again. It waits for the slot to land
+	// (TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest).
+	if _, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 101, 2000))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "orphaned-slots-pending" {
+		t.Fatalf("a forward move onto an orphaned slot was not refused: %v", err)
+	}
+	// 100 IS THE SLOT THE ACCOUNT IS WEDGED AT: the journal already expects it.
+	if _, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 100, 2000))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "not-wedged" {
+		t.Fatalf("a recovery to the sequence the journal expects was not refused: %v", err)
+	}
+}
+
+// A FORWARD MOVE WAITS FOR EVERY ORPHANED SLOT TO LAND (regalia-kms-n4xu). The orphaned slots are
+// 100 and 101, only 100 has landed, and the chain reports 101: the slot 101 is still to execute, so
+// the account may not move yet. It is refused by its own rule, which names the slot still to land
+// and the move that waits for it, and not as an incident: every slot the chain spent is one this
+// journal signed. Once 101 lands, the move to 102 goes through.
+func TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest(t *testing.T) {
+	state, _, _ := belowFloorAccount(t) // re-anchored to 95; the orphaned slots 100 to 101
+	ctx := context.Background()
+	for sequence := uint64(95); sequence <= 99; sequence++ {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_partial_%04d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("after the below-floor recovery sequence %d did not sign: %v", sequence, err)
+		}
+	}
+	// 100 LANDED, 101 DID NOT: the chain reports 101.
+	_, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 101, 2000)))
+	if !errors.Is(err, ErrSequenceRecovery) || RecoveryRefusalRule(err) != "orphaned-slots-pending" {
+		t.Fatalf("a forward move inside the orphaned slots was not refused as waiting for them: rule %q: %v", RecoveryRefusalRule(err), err)
+	}
+	if !strings.Contains(err.Error(), "101 to 101") || !strings.Contains(err.Error(), "102") {
+		t.Errorf("the refusal does not name the orphaned slot still to land (101) and the move that waits for it (102): %v", err)
+	}
+	if strings.Contains(err.Error(), "signed somewhere else") {
+		t.Errorf("the refusal calls slots this journal signed an incident: %v", err)
+	}
+	// THE REST LANDED: the chain reports 102, and the account moves across the orphaned slots.
+	if _, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 102, 2001))); err != nil {
+		t.Fatalf("once every orphaned slot landed, the forward move across them was refused: %v", err)
+	}
+}
+
+// A FORWARD MOVE STARTS ONLY FROM THE FIRST ORPHANED SLOT (regalia-kms-n4xu). Reserve refuses
+// every orphaned slot, so a journal holding the range is wedged at its first slot, never inside it:
+// a journal that expects a slot past the first one did not get there by signing, and a forward move
+// from there is refused.
+func TestAForwardMoveStartsOnlyFromTheFirstOrphanedSlot(t *testing.T) {
+	key := cosmosSequenceKey("regalia-test-1", 42)
+	state := &FileState{orphanedSlots: map[string]OrphanedSlotRange{key: {First: 100, Last: 102}}}
+	if !state.forwardOverOrphanedSlotsOnly(key, 100, 103) {
+		t.Fatal("a forward move from the first orphaned slot over the whole range was refused")
+	}
+	for _, expected := range []uint64{99, 101, 102, 103} {
+		if state.forwardOverOrphanedSlotsOnly(key, expected, 103) {
+			t.Errorf("a forward move from %d, not the first orphaned slot (100), was allowed", expected)
+		}
+	}
+}
+
+// THE BELOW-FIRST-RESERVATION ACKNOWLEDGEMENT WAIVES NO OTHER RULE (regalia-kms-n4xu). It is the
+// operator's statement that a trusted observation is below the floor, and it says nothing else: the
+// forward, not-wedged, stale-height, decreasing-sequence and nothing-to-recover rules still refuse
+// a recovery that carries it.
+func TestTheBelowFirstReservationAcknowledgementWaivesNoOtherRule(t *testing.T) {
+	state, _ := wedgedState(t) // 7 and 8 reserved; the journal expects 9 and the chain is at 7
+	ctx := context.Background()
+	// THE ACKNOWLEDGEMENT MAKES NEITHER A FORWARD MOVE NOR A RECOVERY TO THE EXPECTED SEQUENCE NOR
+	// A RECOVERY FOR AN ACCOUNT THE JOURNAL NEVER RESERVED FOR LEGAL.
+	for name, refused := range map[string]SequenceRecovery{
+		"forward":            belowFloorAcknowledged(acknowledged(trustedObservation(42, 12, 1000))),
+		"not-wedged":         belowFloorAcknowledged(acknowledged(trustedObservation(42, 9, 1000))),
+		"nothing-to-recover": belowFloorAcknowledged(acknowledged(trustedObservation(43, 0, 1000))),
+	} {
+		if _, err := state.CheckSequenceRecovery(ctx, refused); !errors.Is(err, ErrSequenceRecovery) ||
+			RecoveryRefusalRule(err) != name {
+			t.Errorf("%s: the acknowledged recovery was not refused as %s: %v", name, name, err)
+		}
+	}
+	// A RECOVERY FIRST, so that the account has a last recovery to be stale against.
+	if _, err := state.RecoverSequence(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 3, 1000)))); err != nil {
+		t.Fatalf("the acknowledged below-floor recovery was refused: %v", err)
+	}
+	// THE ACCOUNT SIGNS ON, so that a recovery can be stale, or decreasing, without another rule
+	// refusing it first.
+	for _, sequence := range []uint64{3, 4} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_waiver_%d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("after the below-floor recovery sequence %d did not sign: %v", sequence, err)
+		}
+	}
+	// A STALE HEIGHT: the account's last recovery used height 1000.
+	if _, err := state.CheckSequenceRecovery(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 3, 1000)))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "stale-height" {
+		t.Errorf("a stale height was not refused: %v", err)
+	}
+	// A DECREASING SEQUENCE, ON AN ACCOUNT THAT HOLDS NO ORPHANED RANGE. The account above was
+	// re-anchored, so it holds one, and a decreasing observation there is a second re-anchor --
+	// which the one-orphaned-range rule refuses first, by name. This account's last recovery was
+	// not a re-anchor, so the never-decreases rule is the one that refuses it.
+	for _, reservation := range []Reservation{
+		recoveryReservation("nonce_recovery_waiver_43_0007", 43, 7),
+		recoveryReservation("nonce_recovery_waiver_43_0008", 43, 8),
+	} {
+		if err := state.Reserve(ctx, reservation); err != nil {
+			t.Fatalf("reserving sequence %d: %v", *reservation.Sequence, err)
+		}
+	}
+	if _, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(43, 7, 1000))); err != nil {
+		t.Fatalf("the account's recovery was refused: %v", err)
+	}
+	if _, err := state.CheckSequenceRecovery(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(43, 6, 2000)))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "decreasing-sequence" {
+		t.Errorf("a decreasing sequence was not refused: %v", err)
+	}
+}
+
+// A RE-ANCHOR TO ZERO BELOW A POSITIVE FLOOR (regalia-kms-n4xu). Zero is a real sequence, not an
+// absent one: the account is anchored at zero, so zero is the only sequence that may sign next, and
+// the slots the re-anchor orphaned are still refused by name.
+func TestABelowFirstReservationRecoveryToZeroAnchorsTheAccountAtZero(t *testing.T) {
+	state, _ := wedgedState(t) // 7 and 8 reserved
+	ctx := context.Background()
+	// WITHOUT THE ACKNOWLEDGEMENT: refused as any below-floor recovery is.
+	if _, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(42, 0, 1000))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "below-first-reservation" {
+		t.Fatalf("a recovery to zero below the floor was not refused: %v", err)
+	}
+	recorded, err := state.RecoverSequence(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 0, 1000))))
+	if err != nil {
+		t.Fatalf("the acknowledged recovery to zero was refused: %v", err)
+	}
+	if recorded.ObservedNextSequence != 0 || recorded.ExpectedBefore != 9 {
+		t.Fatalf("the recovery recorded %+v, want the observation 0 and expected_before=9", recorded)
+	}
+	// THE ORPHANED SLOTS ARE STILL THE ACCOUNT'S FIRST THROUGH ITS HIGHEST RESERVED SEQUENCE.
+	if recorded.OrphanedSlots == nil || recorded.OrphanedSlots.First != 7 || recorded.OrphanedSlots.Last != 8 {
+		t.Fatalf("the recovery recorded %+v, want the orphaned slots 7 to 8", recorded)
+	}
+	// BEFORE ZERO SIGNS: THE ACCOUNT IS ANCHORED AT ZERO, so one is refused, and the slots the
+	// re-anchor orphaned are refused by name.
+	for _, refused := range []struct {
+		sequence uint64
+		err      error
+	}{
+		{1, ErrSequence},     // the account is anchored at zero
+		{7, ErrOrphanedSlot}, // the slots the re-anchor orphaned
+		{8, ErrOrphanedSlot},
+	} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_zero_below_floor_before_%04d", refused.sequence), 42, refused.sequence)); !errors.Is(err, refused.err) {
+			t.Errorf("before zero signed, sequence %d was accepted: %v", refused.sequence, err)
+		}
+	}
+	// ZERO AND ONLY ZERO SIGNS: the account is anchored at zero.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_zero_below_floor_0000", 42, 0)); err != nil {
+		t.Fatalf("after the recovery to zero, sequence 0 did not sign: %v", err)
+	}
+	// ZERO IS SPENT: THE ACCOUNT SIGNS ON FROM ONE. The anchor is a floor, not a wall.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_zero_below_floor_0001", 42, 1)); err != nil {
+		t.Fatalf("after zero signed, sequence 1 did not sign: %v", err)
+	}
+	// THE ORPHANED SLOTS STAY REFUSED: THE ACCOUNT SIGNS AROUND THEM, NEVER ON THEM.
+	for _, refused := range []struct {
+		sequence uint64
+		err      error
+	}{
+		{7, ErrOrphanedSlot}, // the slots the re-anchor orphaned
+		{8, ErrOrphanedSlot},
+	} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_zero_below_floor_after_%04d", refused.sequence), 42, refused.sequence)); !errors.Is(err, refused.err) {
+			t.Errorf("after zero signed, sequence %d was accepted: %v", refused.sequence, err)
+		}
+	}
+}
+
+// ONE ORPHANED RANGE PER ACCOUNT (regalia-kms-n4xu). A below-first-reservation re-anchor records
+// the slots it orphaned, and a second one would overwrite that range: the slots the first
+// re-anchor orphaned would be signed again. So the second is refused, by name, and the range the
+// account holds stands until a correction path can carry more than one (regalia-kms-ajh6).
+func TestASecondBelowFirstReservationReanchorIsRefused(t *testing.T) {
+	state, _, _ := belowFloorAccount(t) // re-anchored to 95; the orphaned slots 100 to 101
+	ctx := context.Background()
+	// A SECOND RE-ANCHOR BELOW THE FLOOR: refused, by name, whatever else it looks like.
+	if _, err := state.RecoverSequence(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 96, 2000)))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "orphaned-slots-already-recorded" {
+		t.Fatalf("a second below-first-reservation re-anchor was not refused: %v", err)
+	}
+	// THE ACCOUNT'S RANGE STANDS: the refused re-anchor changed nothing, and the slots the first
+	// re-anchor orphaned are still refused by name.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_second_reanchor_%04d", sequence), 42, sequence)); !errors.Is(err, ErrOrphanedSlot) {
+			t.Fatalf("after the refused second re-anchor, the orphaned slot %d was signable again: %v", sequence, err)
+		}
+	}
+}
+
+// A BELOW-FIRST-RESERVATION RECOVERY IS RE-CHECKED AT EVERY OPEN AND EVERY VERIFICATION
+// (regalia-kms-n4xu). The journal holds a hash-chained event, and a well-formed one that was
+// re-hashed can still break a rule: a recovery below the floor without the acknowledgement opens
+// nowhere and verifies as nothing.
+func TestABelowFirstReservationRecoveryIsRecheckedAtOpenAndVerification(t *testing.T) {
+	forged := trustedObservation(42, 5, 1000)
+	forged.ExpectedBefore = 9
+	forged.AcknowledgedOrphanedSignatures = true
+	path := writeRecoveryJournal(t, []stateEvent{
+		{Reservation: recoveryReservation("nonce_recovery_replay_0007", 42, 7)},
+		{Reservation: recoveryReservation("nonce_recovery_replay_0008", 42, 8)},
+		{Recovery: &forged},
+	})
+	if _, err := VerifyState(path); err == nil {
+		t.Fatal("a journal carrying a below-floor recovery without the acknowledgement verified clean")
+	}
+	if state, err := OpenFileState(path); err == nil {
+		state.Close()
+		t.Fatal("a journal carrying a below-floor recovery without the acknowledgement opened for writing")
+	}
+	// THE HONEST JOURNAL OPENS, AND THE ORPHANED SLOTS ARE IN FORCE.
+	honest := belowFloorAcknowledged(acknowledged(trustedObservation(42, 5, 1000)))
+	honest.ExpectedBefore = 9
+	honest.OrphanedSlots = &OrphanedSlotRange{First: 7, Last: 8}
+	good := writeRecoveryJournal(t, []stateEvent{
+		{Reservation: recoveryReservation("nonce_recovery_replay_0007", 42, 7)},
+		{Reservation: recoveryReservation("nonce_recovery_replay_0008", 42, 8)},
+		{Recovery: &honest},
+	})
+	state, err := OpenFileState(good)
+	if err != nil {
+		t.Fatalf("an honest below-floor recovery did not open: %v", err)
+	}
+	defer state.Close()
+	for _, sequence := range []uint64{7, 8} {
+		if err := state.Reserve(context.Background(), recoveryReservation(fmt.Sprintf("nonce_recovery_replay_again_%d", sequence), 42, sequence)); !errors.Is(err, ErrOrphanedSlot) {
+			t.Fatalf("after the reopen the orphaned slot %d was signable again: %v", sequence, err)
+		}
 	}
 }
 

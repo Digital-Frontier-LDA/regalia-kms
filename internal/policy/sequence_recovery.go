@@ -16,9 +16,10 @@ package policy
 // THE OBSERVATION IS NOT AUTHENTICATED. The operator types it: nothing checks a node signature, a
 // light-client proof or the height. What bounds it is the rules below, and they compare it with the
 // JOURNAL, never with the chain: a wrong value that passes them can only move the sequence BACK
-// from what the journal expects, to no lower than the account's first reserved sequence and the
-// last recovery's observation. It is not thereby close to the chain's true value (see the end of
-// this comment).
+// from what the journal expects, to no lower than the account's first reserved sequence (unless the
+// operator acknowledges a below-first-reservation re-anchor, regalia-kms-n4xu) and the last
+// recovery's observation. It is not thereby close to the chain's true value (see the end of this
+// comment).
 //
 // REPLAY AND DOUBLE EXECUTION, ARGUED PER INTENT, NOT PER SLOT. The chain executes at most one
 // transaction per account sequence, so no SLOT runs twice. That is not enough: an INTENT (a transfer
@@ -41,20 +42,45 @@ package policy
 //
 //   - move the sequence FORWARD (observed > expected): this KMS never reserved the sequences between,
 //     so a chain that is ahead means the key signed somewhere else, or the observation is wrong. That
-//     is an incident to escalate, not a wedge to clear, and skipping would leave a gap unsignable;
+//     is an incident to escalate, not a wedge to clear, and skipping would leave a gap unsignable.
+//     The ONE exception is a move across the ORPHANED SLOTS (below), which the chain consumed when
+//     the orphaned transactions landed, and which this journal will never sign again;
 //   - land on the value the journal already expects: nothing is wedged;
-//   - go below the first sequence this journal ever reserved for the account. NOTHING ANCHORS THAT
+//   - go below the first sequence this journal ever reserved for the account, UNLESS the operator
+//     gives the explicit AcknowledgedBelowFirstReservation (regalia-kms-n4xu). NOTHING ANCHORS THAT
 //     FIRST SEQUENCE TO THE CHAIN: Evaluate takes the first request's sequence as it is, and no
 //     commissioning step observes the chain. Below the floor the journal holds no reservation that
 //     explains the observation: it is of another chain, from a stale node, mistyped -- or the
-//     account's first request carried a sequence above the chain's. That last case is NOT
-//     recoverable by this op: the account stays wedged (closed: nothing signs twice, the account
-//     only stops signing) until a below-floor path exists (regalia-kms-n4xu);
+//     account's first request carried a sequence above the chain's, which wedges the account. The
+//     acknowledgement is the audited path for that last case: it re-anchors the account to the
+//     observation (a backward move, so it never signs a sequence twice: the slots it signed above
+//     the observation become ORPHANED SLOTS and are refused by name for ever), and it still requires
+//     the orphan acknowledgement, because every signature above the observation stays live on chain.
+//     It does NOT correct a mistaken EARLIER recovery: the never-decreases rule below that recovery
+//     still applies;
 //   - reuse or go back on an earlier recovery's observation: a later recovery needs a greater height,
 //     and may not report a lower sequence than the earlier observation did;
 //   - come from anything but an account query: a broadcast or CheckTx answer is produced by whoever
 //     answered the broadcast, and the "expected sequence" in its error text is not a chain observation;
 //   - leave signatures orphaned above the observed sequence unless the operator acknowledges them.
+//
+// THE ORPHANED SLOTS OF A BELOW-FIRST-RESERVATION RE-ANCHOR (regalia-kms-n4xu). A re-anchor below
+// the floor leaves behind every sequence the journal had signed above the observation: their
+// signatures stay valid on chain, and they are now SPENT. The journal records that range -- the
+// account's first through its highest reserved sequence -- in the recovery event, hash-chained and
+// replayed at every open and every verification, and Reserve refuses those slots BY NAME for ever.
+// So the account is WEDGED at them, by design: it signs up to them and then stops, because signing
+// them again would sign a slot twice. The operator's way past is a recovery with an observation
+// ABOVE the orphaned range, once the orphaned transactions have landed on chain: that move skips
+// only slots the journal signed and orphaned, it needs the explicit
+// AcknowledgedOrphanedSlotsExecuted, and it may skip nothing else. A chain that is ahead by MORE is
+// an incident (a slot this journal never signed was spent), and a chain that is ahead by LESS would
+// land on an orphaned slot, which the journal refuses to sign again.
+//
+// ONE RANGE PER ACCOUNT, ENFORCED. The journal holds one orphaned range per account, and a second
+// below-first-reservation re-anchor is REFUSED, by name (orphaned-slots-already-recorded): it
+// would overwrite the first range, and the slots that range holds would be signed again. The
+// correction path (regalia-kms-ajh6) is what carries more than one range.
 //
 // WHAT THE RULES DO NOT CATCH. They bound the observation by the journal, not by the chain. A wrong
 // observation anywhere from the first reserved sequence up to just below the journal's expectation
@@ -65,9 +91,9 @@ package policy
 //   - too high, for example a mistyped 8 when the journal expects 9 and the chain 7: it passes (and
 //     needs no acknowledgement when nothing was signed above 8), the chain then refuses the 8, and
 //     the CORRECT observation of 7 is refused for good by the rule that a later recovery may not
-//     report a lower sequence than an earlier one. The account stays wedged -- closed: nothing signs
-//     twice, the account only stops signing -- until a path to correct a mistaken recovery exists
-//     (regalia-kms-n4xu). TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists pins it.
+//     report a lower sequence than an earlier one. The account stays wedged -- closed: its
+//     signatures no longer land -- until a path to correct a mistaken recovery exists
+//     (regalia-kms-ajh6). TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists pins it.
 //
 // A recovery is only as right as the observation typed into it: read the account query twice.
 
@@ -124,6 +150,34 @@ type SequenceRecovery struct {
 	// sequences above the observed one, that they stay live, and that their intents will not be
 	// re-requested at another sequence. Required when any exist (see the package comment).
 	AcknowledgedOrphanedSignatures bool `json:"acknowledged_orphaned_signatures,omitempty"`
+	// AcknowledgedBelowFirstReservation is the operator's statement that a trusted chain observation
+	// reports the account's next sequence below the first sequence this journal ever reserved for it,
+	// and that the account should re-anchor to that observation. It is required when and only when
+	// the observation is below the floor (checkSequenceRecovery). It never waives the forward,
+	// stale-height, decreasing-sequence or orphan rules, and it never moves the sequence forward.
+	// The case it exists for is an account whose FIRST REQUEST carried a sequence above the chain's.
+	// A stale or mistyped observation lands below the floor too, and this acknowledgement does not
+	// make it right. (regalia-kms-n4xu)
+	AcknowledgedBelowFirstReservation bool `json:"acknowledged_below_first_reservation,omitempty"`
+	// AcknowledgedOrphanedSlotsExecuted is the operator's statement that the slots a
+	// below-first-reservation re-anchor orphaned have been executed on chain, so the account may
+	// move forward across them. It is required for that move and for nothing else: every slot the
+	// move skips must be one this journal signed before the re-anchor, or the move is refused as
+	// an incident. (regalia-kms-n4xu)
+	AcknowledgedOrphanedSlotsExecuted bool `json:"acknowledged_orphaned_slots_executed,omitempty"`
+	// OrphanedSlots is the range of sequences a below-first-reservation re-anchor orphaned: every
+	// sequence in [First, Last] was signed before the re-anchor, stays valid on chain, and must
+	// never be signed again. Only a below-first-reservation re-anchor carries it, and the journal
+	// re-derives it from the account's reserved sequences at every open and verification.
+	OrphanedSlots *OrphanedSlotRange `json:"orphaned_slots,omitempty"`
+}
+
+// OrphanedSlotRange is the range of account sequences a below-first-reservation re-anchor
+// orphaned: every sequence in [First, Last] was signed before the re-anchor, it stays valid on
+// chain, and it must never be signed again (regalia-kms-n4xu).
+type OrphanedSlotRange struct {
+	First uint64 `json:"first"`
+	Last  uint64 `json:"last"`
 }
 
 // OrphanedReservation is a signature this journal authorized for a sequence the chain has not used:
@@ -220,6 +274,32 @@ func (state *FileState) expectedNext(key string) (uint64, bool) {
 	return 0, false
 }
 
+// forwardOverOrphanedSlotsOnly reports whether a forward move skips nothing but the slots this
+// journal signed and orphaned: the journal is wedged at the first of them (Reserve refuses every
+// orphaned slot, so it never expects one past the first), every sequence up to the
+// last of them is orphaned, and the move lands on the one after them, so the next signature carries
+// a sequence this journal never signed. A move that lands on an orphaned slot would sign it again,
+// and a move that lands further ahead skips a slot this journal never signed.
+func (state *FileState) forwardOverOrphanedSlotsOnly(key string, expected, observed uint64) bool {
+	orphan, ok := state.orphanedSlots[key]
+	if !ok {
+		return false
+	}
+	if expected != orphan.First {
+		return false
+	}
+	// The ceiling is below the maximum sequence a reservation may carry, so this cannot overflow.
+	return observed == orphan.Last+1
+}
+
+// orphanedSlotsText names a recorded orphaned range for a refusal message.
+func orphanedSlotsText(orphan *OrphanedSlotRange) string {
+	if orphan == nil {
+		return "none"
+	}
+	return fmt.Sprintf("%d to %d", orphan.First, orphan.Last)
+}
+
 // checkSequenceRecovery applies every rule to a complete recovery against the state it would
 // change. It is the same function at write and at replay, so a journal cannot hold a recovery that
 // would have been refused when it was written.
@@ -240,20 +320,79 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 	if observed == expected {
 		return refuseRecovery("not-wedged", "the journal already expects sequence %d, which is what the chain reports: the account is not wedged here", expected)
 	}
-	if observed > expected {
-		return refuseRecovery("forward", "the chain reports next sequence %d, ahead of the %d this journal expects: sequences were spent that this KMS never reserved (the key signed somewhere else) or the observation is wrong. This is an incident to escalate, not a recovery",
-			observed, expected)
+	floor, hasFloor := state.sequenceFloors[key]
+	// ONE ORPHANED RANGE PER ACCOUNT (regalia-kms-n4xu). A below-first-reservation re-anchor
+	// records the slots it orphaned, and a second one would overwrite that range: the slots the
+	// first re-anchor orphaned would be signed again. So the second is refused, by name, and it is
+	// refused before the forward and the never-decreases rules below, because a second re-anchor
+	// may look like either of them and the operator is told the one that is true of it. The
+	// correction path (regalia-kms-ajh6) is what carries more than one range.
+	if hasFloor && observed < floor {
+		if orphaned, recorded := state.orphanedSlots[key]; recorded {
+			return refuseRecovery("orphaned-slots-already-recorded", "the account already holds the orphaned slots %d to %d, recorded by an earlier below-first-reservation re-anchor: a second re-anchor would overwrite that range, and the slots it orphaned would be signed again. The journal holds one orphaned range per account, and a second one needs a path this op does not have (regalia-kms-ajh6)",
+				orphaned.First, orphaned.Last)
+		}
 	}
-	if floor, ok := state.sequenceFloors[key]; ok && observed < floor {
-		return refuseRecovery("below-first-reservation", "the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's, which this op cannot recover (regalia-kms-n4xu)",
-			observed, floor)
+	if observed > expected {
+		// A FORWARD MOVE ACROSS THE ORPHANED SLOTS (regalia-kms-n4xu). The chain is ahead of the
+		// journal because the orphaned transactions landed: the slots this journal signed before the
+		// below-first-reservation re-anchor are spent, and the account may move past them. Nothing
+		// else may move forward. A gap that includes a slot this journal never signed is an incident
+		// (the key signed somewhere else), and a landing slot that is itself orphaned would sign it
+		// again.
+		//
+		// A MOVE THAT STOPS INSIDE THE ORPHANED SLOTS is refused by its own rule: the chain spent
+		// only slots this journal signed, so it is no incident, but the orphaned slots from the
+		// observed one to the last are still to land, and the account waits for them (observed >
+		// expected == orphan.First, so the observation is past the first orphaned slot).
+		if orphan, recorded := state.orphanedSlots[key]; recorded && expected == orphan.First && observed <= orphan.Last {
+			return refuseRecovery("orphaned-slots-pending", "the chain reports next sequence %d, inside the orphaned slots %d to %d: the orphaned slots %d to %d have not landed yet. The account moves forward to %d only once they execute: wait for them, then recover with an observation of %d and -acknowledge-orphaned-slots-executed",
+				observed, orphan.First, orphan.Last, observed, orphan.Last, orphan.Last+1, orphan.Last+1)
+		}
+		if !state.forwardOverOrphanedSlotsOnly(key, expected, observed) {
+			return refuseRecovery("forward", "the chain reports next sequence %d, ahead of the %d this journal expects, and it does not skip only the slots a below-first-reservation re-anchor orphaned: a slot this journal never reserved was spent (the key signed somewhere else) or the observation is wrong. This is an incident to escalate, not a recovery",
+				observed, expected)
+		}
+		if !recovery.AcknowledgedOrphanedSlotsExecuted {
+			return refuseRecovery("forward-over-orphaned-slots", "the chain reports next sequence %d, ahead of the %d this journal expects, and every sequence it skips (%d to %d) is one this journal signed before the below-first-reservation re-anchor, so those slots were spent on chain. The explicit -acknowledge-orphaned-slots-executed acknowledgement moves the account forward across them",
+				observed, expected, expected, observed-1)
+		}
+	}
+	// THE ONLY RULE THE BELOW-FIRST-RESERVATION ACKNOWLEDGEMENT WAIVES (regalia-kms-n4xu). Nothing
+	// anchors an account's first sequence to the chain: Evaluate takes the first request's sequence
+	// as it is, so a too-high first request can wedge the account with every recovery refused. The
+	// acknowledgement lets a trusted observation re-anchor the account below the floor. It applies
+	// ONLY below the floor: observed < floor < expected (the one-range rule above keeps that true
+	// for a second re-anchor), so it is necessarily a BACKWARD move and can never go forward or
+	// land on the expected value (those are the rules above, checked and not waived). It does not
+	// waive the stale-height or never-decreases rules (below), so it cannot be used to correct an
+	// earlier recovery's mistaken observation. The signatures above the observation stay live, so
+	// the orphan rule still applies and still needs its own acknowledgement. A below-floor move
+	// never makes a sequence sign twice: the slots it signed above the observation are recorded as
+	// ORPHANED SLOTS and refused by name for ever (see OrphanedSlots), so the journal cannot reach
+	// them again.
+	if hasFloor && observed < floor {
+		if !recovery.AcknowledgedBelowFirstReservation {
+			return refuseRecovery("below-first-reservation", "the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's. The explicit -acknowledge-below-first-reservation acknowledgement re-anchors the account to that trusted observation (regalia-kms-n4xu)",
+				observed, floor)
+		}
+		// THE ORPHANED SLOTS THE RE-ANCHOR RECORDS. The range is the account's first through its
+		// highest reserved sequence, and it is re-derived here from the journal's own account of
+		// those reservations, so a recovery that records another range is refused at every open.
+		if recovery.OrphanedSlots == nil || recovery.OrphanedSlots.First != floor || recovery.OrphanedSlots.Last != state.sequenceCeilings[key] {
+			return refuseRecovery("orphaned-slots", "the recovery re-anchors the account below the first sequence this journal reserved for it (%d), so it orphans the slots %d to %d, but it records %s",
+				floor, floor, state.sequenceCeilings[key], orphanedSlotsText(recovery.OrphanedSlots))
+		}
+	} else if recovery.OrphanedSlots != nil {
+		return refuseRecovery("orphaned-slots", "the recovery records the orphaned slots %s, but it is not a below-first-reservation re-anchor: only that re-anchor orphans slots",
+			orphanedSlotsText(recovery.OrphanedSlots))
 	}
 	if last, ok := state.recoveries[key]; ok {
 		if recovery.ObservedHeight <= last.height {
 			return refuseRecovery("stale-height", "the observation at height %d is not newer than the one the last recovery of this account used (height %d)", recovery.ObservedHeight, last.height)
 		}
 		if observed < last.next {
-			return refuseRecovery("decreasing-sequence", "the chain reports next sequence %d at height %d, below the %d it reported at height %d; an account's sequence never decreases. If the earlier recovery's observation was mistaken, correcting it needs a path this op does not have (regalia-kms-n4xu)",
+			return refuseRecovery("decreasing-sequence", "the chain reports next sequence %d at height %d, below the %d it reported at height %d; an account's sequence never decreases. If the earlier recovery's observation was mistaken, correcting it needs a path this op does not have (regalia-kms-ajh6)",
 				observed, recovery.ObservedHeight, last.next, last.height)
 		}
 	}
@@ -284,6 +423,20 @@ func (state *FileState) applySequenceRecovery(recovery SequenceRecovery) {
 		state.recoveries = make(map[string]recoveryMark)
 	}
 	state.recoveries[key] = recoveryMark{height: recovery.ObservedHeight, next: recovery.ObservedNextSequence}
+	// THE ORPHANED SLOTS ARE IN FORCE FROM HERE ON (regalia-kms-n4xu). They are the slots the
+	// re-anchor signed above the observation: they stay valid on chain, and the journal will never
+	// sign them again.
+	if recovery.OrphanedSlots != nil {
+		if state.orphanedSlots == nil {
+			state.orphanedSlots = make(map[string]OrphanedSlotRange)
+		}
+		// ONE RANGE PER ACCOUNT, NEVER OVERWRITTEN (regalia-kms-n4xu). checkSequenceRecovery refuses
+		// a second below-first-reservation re-anchor, and this guard holds the line even if that
+		// rule is ever weakened: the range the account holds is the range it keeps.
+		if _, recorded := state.orphanedSlots[key]; !recorded {
+			state.orphanedSlots[key] = *recovery.OrphanedSlots
+		}
+	}
 	state.sequenceRecoveries++
 }
 
@@ -375,6 +528,15 @@ func (state *FileState) prepareRecovery(ctx context.Context, recovery SequenceRe
 			recovery.ChainID, recovery.AccountNumber)
 	}
 	recovery.ExpectedBefore = expected
+	// THE ORPHANED SLOTS OF A BELOW-FIRST-RESERVATION RE-ANCHOR (regalia-kms-n4xu). Every sequence
+	// this journal reserved above the observation stays valid on chain, and none of them may ever be
+	// signed again. The range is the account's first through its highest reserved sequence, which
+	// is what the journal holds; the rule that honours it is in checkSequenceRecovery, and the
+	// range is recorded in the hash-chained event, so a reopen cannot lose it.
+	key := cosmosSequenceKey(recovery.ChainID, recovery.AccountNumber)
+	if floor, ok := state.sequenceFloors[key]; ok && recovery.ObservedNextSequence < floor {
+		recovery.OrphanedSlots = &OrphanedSlotRange{First: floor, Last: state.sequenceCeilings[key]}
+	}
 	if err := state.checkSequenceRecovery(recovery); err != nil {
 		return SequenceRecovery{}, err
 	}
