@@ -93,35 +93,42 @@ def systemctl_writes(words):
 
     --runtime writes to /run and --image= names another image, so neither writes here; but --root=/ is THIS host's
     own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system."""
-    literal = [w for w in words if w is not None]
-    if any(w == "--runtime" for w in literal):
+    # the words with None kept: --root/--image pair with the word that FOLLOWS them, and a None value (a variable,
+    # not known statically) is still that option's value -- it must not fall off so the option's value shifts onto
+    # the verb's index (regalia-kms-r1s.10)
+    if any(w == "--runtime" for w in words if w is not None):
         return None
     root, seen, values = None, False, set()
-    for i, w in enumerate(literal):
+    for i, w in enumerate(words):
         if w in ("--root", "--image"):
-            if i + 1 < len(literal):
+            if i + 1 < len(words):
                 values.add(i + 1)                     # the option's value is not the verb
             if w == "--image":
                 return None
-            root = literal[i + 1] if i + 1 < len(literal) else ""
+            root = words[i + 1] if i + 1 < len(words) else ""
             seen = True
-        elif w.startswith("--root="):
+        elif w is not None and w.startswith("--root="):
             root = w[len("--root="):]
             seen = True
-        elif w.startswith("--image="):
+        elif w is not None and w.startswith("--image="):
             return None
     if seen and not _is_this_host_root(root):
         return None                                  # another tree (--root=/mnt): not this host's /etc/systemd/system
-    verb = next((w for i, w in enumerate(literal) if i not in values and not w.startswith("-")), None)
+    verb = next((w for i, w in enumerate(words) if i not in values and w is not None and not w.startswith("-")), None)
     return verb if verb in SYSTEMCTL_WRITES else None
 
 
 def _is_this_host_root(value):
-    """Whether a --root value names THIS host's own root: "/", an empty value, or an equivalent spelling of it.
-    Anything else is another tree (--root=/mnt), whose /etc/systemd/system is not this host's."""
-    if value == "":
+    """Whether a --root value names THIS host's own root: "/", an empty value, or an equivalent spelling of it
+    ("//", "///", "/.", "/a/.."), or a value not known statically (None: not provably another tree, so it counts --
+    the scanner stays fail-safe, never misses a write). A real other directory (/mnt) is another tree, whose
+    /etc/systemd/system is not this host's."""
+    if value is None:
         return True
-    return os.path.normpath(value) in ("/", "//")
+    v = value.strip()
+    if v == "" or set(v) <= {"/", "."}:
+        return True                                  # no path component: a spelling of the root (/, //, ///, /., ./)
+    return os.path.normpath(v) in ("/", "//")
 
 
 # ------------------------------------------------------------------------------------------------ Python
