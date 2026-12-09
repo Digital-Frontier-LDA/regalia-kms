@@ -1081,6 +1081,7 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
     """Scan a shell line or inline script command by command in `variables`; child shells (sh -c, $( ), subshells)
     run in a copy of `variables` so their assignments never overwrite the parent's (regalia-kms-r1s.7)."""
     if depth > 16:
+        findings.append(Finding(name, number, "(nesting limit)", "(nesting limit)", "shell nesting limit"))
         return
 
     def judge(word, how):
@@ -1251,6 +1252,9 @@ def describe(f):
         return "%s:%d writes %s (%s): /etc/systemd/system is empty when PID 1 loads units on a verity host and gone at the " \
                "next boot; enable or configure it in the image, under /usr (deploy/baremetal/image/units-enabled.txt " \
                "[per-host], gated on a per-host file)" % (f.file, f.line, f.path, f.how)
+    if f.entry == "(nesting limit)":
+        return "%s:%d could not be scanned (%s: %s): shell nesting exceeded the scanner's limit; simplify the line so it can be scanned" \
+               % (f.file, f.line, f.path, f.how)
     return "%s:%d writes %s (%s) by its /etc name: %s is this host's own (hostpaths.PER_HOST) and lives on /var; " \
            "write %s (hostpaths.persistent)" % (f.file, f.line, f.path, f.how, f.entry, hostpaths.VAR_ETC + f.entry[len("/etc"):])
 
