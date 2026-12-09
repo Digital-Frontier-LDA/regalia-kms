@@ -1218,6 +1218,9 @@ def rerender_site(site, prefix="", chown=None):
     node_target = prefix + node_stored
     require(os.path.lexists(node_target),
             "%s does not exist: enrol this host before re-rendering its site configuration" % node_stored)
+    for path in (chrony_stored, resolv_stored, node_stored):
+        _check_config_path(path)
+        os.close(_open_trusted(os.path.dirname(prefix + path)))
     _require_regular_if_present(node_target, node_stored)
     try:
         fd = os.open(node_target, os.O_RDONLY | os.O_NOFOLLOW)
