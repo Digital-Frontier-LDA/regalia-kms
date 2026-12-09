@@ -884,8 +884,7 @@ the client are on the console with no kernel argument. It is not secret. When a 
     does, and install it at its `/var` name (`SITE` is the absolute path node.json's `site` names):
 
     ```bash
-    (cd /usr/lib/regalia-kms &&
-        sudo python3 -Es -c 'import sys; from deploy.baremetal import sitecfg; sys.stdout.write(sitecfg.resolv_conf(sitecfg.load(sys.argv[1])) or "")' "$SITE") > resolv.conf.new &&
+    sudo python3 -I -c 'import sys; sys.path.append("/usr/lib/regalia-kms"); from deploy.baremetal import sitecfg; sys.stdout.write(sitecfg.resolv_conf(sitecfg.load(sys.argv[1])) or "")' "$SITE" > resolv.conf.new &&
         if [ -s resolv.conf.new ]; then
             sudo install -m 0644 -o root -g root resolv.conf.new /var/lib/regalia-etc/resolv.conf
         else
