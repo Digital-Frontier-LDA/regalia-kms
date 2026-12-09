@@ -312,6 +312,22 @@ MUTANTS = [
     ("shell install with a trailing stderr redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ninstall -m 0644 /tmp/a /etc/regalia/node.json 2>/dev/null\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # GNU long-option abbreviations (--target-dir, --target-dir=, --dir) are accepted by cp and install (regalia-kms-r1s.7)
+    ("shell cp with abbreviated --target-dir (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp --target-dir /etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp with abbreviated --target-dir= (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp --target-dir=/etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with abbreviated --target-dir (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall --target-dir /etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with abbreviated --dir (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall --dir /etc/regalia /tmp/other\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv cp with abbreviated --target-dir (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["cp", "--target-dir", "/etc/regalia", "/tmp/a"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
