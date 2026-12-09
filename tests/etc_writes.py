@@ -1067,12 +1067,6 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
         spans = _quoted_spans(command)
         stripped = _strip_redirections(command, spans)
         words = _split_words(stripped)
-        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
-        # eval's words run in this same scope (isolated=False) (df4f54e read quoted text as code, regalia-kms-r1s.7)
-        inline = _inline_script(words)
-        if inline:
-            script, child = inline
-            _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1)
         # an assignment persists only in a command that is nothing but assignments (export/local/... included):
         # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
         # (#723 review)
@@ -1095,6 +1089,13 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
             args = words[1:]
             for i in _written_args(command_name, [w.strip("\"'") for w in args]):
                 judge(_strip_path_prefix(args[i]), command_name)
+        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
+        # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
+        # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
+        inline = _inline_script(words)
+        if inline:
+            script, child = inline
+            _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1)
 
 
 def _scan_lines(lines, name):
