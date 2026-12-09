@@ -399,6 +399,10 @@ MUTANTS = [
     ("shell sh with a single-quoted -c flag (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nsh \'-c\' \'echo x > /etc/regalia/node.json\'\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # when shell nesting exceeds the scanner's limit, report the unscannable line rather than passing clean (r1s.7)
+    ("shell nesting past the scanner's limit is reported (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\n' + '( ' * 17 + 'echo x > /etc/regalia/node.json' + ' )' * 17 + '\n'),
+     "(nesting limit)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
