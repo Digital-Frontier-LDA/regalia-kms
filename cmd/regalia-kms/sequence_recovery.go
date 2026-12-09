@@ -44,15 +44,15 @@ const sequenceRecoveryOperation = "cosmos-sequence-recovery"
 const auditFieldLimit = 512
 
 // widestRecoveryOutcome is the length of the longest outcome a recovery with this detail can
-// record: the success record, with expected_before at its widest (20 digits). Every other record
-// fits: the intent and indeterminate records are shorter, an orphan record does not carry the
-// detail and is at most 436 characters (liveSignatureLine), and a refusal records its rule, the
-// three acknowledgement flags and lengths only, the raw values being replaced by their lengths, so
-// it does not grow with the detail (widestRefusedOutcome bounds it, and it fits the audit
-// journal on its own). So a recovery that passes this bound is never refused by the audit journal
-// for length after its event is durable.
+// record: the INDETERMINATE record, which carries expected_before at its widest (20 digits) with
+// the detail. Every other record fits: the intent record is 4 characters shorter, the success
+// record 12, an orphan record does not carry the detail and is at most 436 characters
+// (liveSignatureLine), and a refusal records its rule, the three acknowledgement flags and lengths
+// only, the raw values being replaced by their lengths, so it does not grow with the detail
+// (widestRefusedOutcome bounds it, and it fits the audit journal on its own). So a recovery that
+// passes this bound is never refused by the audit journal for length after its event is durable.
 func widestRecoveryOutcome(detail string) int {
-	return len(fmt.Sprintf("sequence-recovered expected_before=%d %s", ^uint64(0), detail))
+	return len(fmt.Sprintf("sequence-recovery-indeterminate expected_before=%d %s", ^uint64(0), detail))
 }
 
 // refusedOutcomeFormat is a refused recovery's denial: the rule it broke, the numbers (decimal, so
@@ -331,7 +331,8 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 	// THE DENIAL CARRIES THE RULE AND LENGTHS, NOT THE REFUSED VALUES (the #804 CodeRabbit sweep): a
 	// source, request id or chain id refused for its shape is exactly what the audit journal may
 	// refuse too, and the refusal would then go unaudited.
-	if _, err := state.CheckSequenceRecovery(context.Background(), recovery); err != nil {
+	checked, err := state.CheckSequenceRecovery(context.Background(), recovery)
+	if err != nil {
 		for _, orphan := range orphans {
 			printLiveSignature(out, orphan)
 		}
@@ -340,7 +341,11 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 		}
 		return err
 	}
-	if err := record("allow", "sequence-recovery-requested "+detail); err != nil {
+	// THE INTENT RECORD NAMES THE SEQUENCE THE RECOVERY REPLACES (the #804 review, #2). It is
+	// written before the policy journal is touched, so the old sequence belongs here as well as in
+	// the outcome: a crash between the two records leaves the audit trail saying what the recovery
+	// observed and what it moved.
+	if err := record("allow", fmt.Sprintf("sequence-recovery-requested expected_before=%d %s", checked.ExpectedBefore, detail)); err != nil {
 		return fmt.Errorf("audit the recovery before applying it (nothing was changed): %w", err)
 	}
 	for _, orphan := range orphans {
@@ -353,9 +358,11 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 	switch {
 	case recoverErr == nil:
 	case errors.Is(recoverErr, policy.ErrRecoveryIndeterminate):
-		// NOT a refusal: the event may be durable and in force at the next open.
+		// NOT a refusal: the event may be durable and in force at the next open. The record names
+		// the sequence the recovery replaced, because it is the last record before the outcome is
+		// known (the #804 review, #2).
 		fmt.Fprintln(out, "sequence recovery INDETERMINATE: the recovery event may be durable and in force; run -verify-policy-state on the policy state journal before anything else")
-		if err := record("allow", "sequence-recovery-indeterminate "+detail); err != nil {
+		if err := record("allow", fmt.Sprintf("sequence-recovery-indeterminate expected_before=%d %s", checked.ExpectedBefore, detail)); err != nil {
 			return fmt.Errorf("%w (and the indeterminate outcome could not be audited: %v)", recoverErr, err)
 		}
 		return recoverErr

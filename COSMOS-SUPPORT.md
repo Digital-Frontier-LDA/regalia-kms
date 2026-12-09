@@ -409,10 +409,11 @@ is wedged (closed: its signatures no longer land). The explicit
   never-decreases rule still applies (the "too high" case above, `regalia-kms-n4xu`'s sibling, is a
   separate path).
 - It is audited. The acknowledgement is a field of the policy journal's recovery event (hash-chained,
-  re-checked at every open and verification), and every audit record of the recovery -- the
-  `sequence-recovery-requested`, the `sequence-recovered expected_before=<old>`, and the refusal when
-  it is not given -- carries `acknowledged_below_first_reservation=` and the observed sequence, so
-  the re-anchor's old and new sequences are in the same record.
+  re-checked at every open and verification), and every audit record of the recovery carries
+  `acknowledged_below_first_reservation=` and the observed sequence. The records that carry the
+  detail -- the `sequence-recovery-requested expected_before=<old>` and the
+  `sequence-recovered expected_before=<old>` -- carry the old sequence too, so the re-anchor's old
+  and new sequences are in the same record.
   (`TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount`,
   `TestABelowFirstReservationRecoveryIsAuditedAndReanchorsWithoutDoubleSigning`)
 
@@ -454,17 +455,17 @@ value would otherwise make the record, and so the recovery, impossible.
   lengths of the chain ID, source, failed request id and policy id, never those strings themselves
   (`TestARefusedRecoveryIsAuditedByRuleNotByTheRefusedValues`).
 - A recovery that passes every rule writes, in order:
-  1. `sequence-recovery-requested`, with the observation and failed request id, before the policy
-     journal is touched;
+  1. `sequence-recovery-requested expected_before=<previous>`, with the sequence the recovery
+     replaces, the observation and the failed request id, before the policy journal is touched;
   2. `sequence-recovery-orphan sequence=<s> nonce_hex=<hex> payload_sha256=<digest> journal_event=<n>`,
      one for each live signature at or above the observed sequence. The nonce is the client's, so it
      is recorded hex-encoded: lossless, and only `[0-9a-f]`
      (`TestARecoveryOverAnOrphanWhoseNonceTripsTheAuditSecretScanProceeds`,
      `TestEveryAcceptableNonceMakesARecordableOrphanLine`);
   3. `sequence-recovered expected_before=<previous>`, carrying the policy journal head of the
-     recovery event; or `sequence-recovery-indeterminate` after a write fault once the append began.
-     If this record cannot be written after the event is durable, there is no third record and the
-     op reports `APPLIED_UNAUDITED` (above).
+     recovery event; or `sequence-recovery-indeterminate expected_before=<previous>` after a write
+     fault once the append began. If this record cannot be written after the event is durable, there
+     is no third record and the op reports `APPLIED_UNAUDITED` (above).
 
 If the op crashes between the two records, the policy journal shows whether the recovery event was
 written. The recovery event itself records the observation, the operator, the failed request and the
