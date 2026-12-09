@@ -56,6 +56,10 @@ MODULE=""; for c in /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so /usr/lib/opensc-p
 [ -n "$MODULE" ] || die "opensc-pkcs11.so not found"
 ETC=/etc/regalia-kms; STATE=/var/lib/regalia-kms; UNITDIR=/etc/systemd/system; SVC=regalia-kms.service
 RULE=/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules
+# where an earlier version of this script installed it: a file left there shadows the rule under test (polkit reads /etc
+# first, by name) and os_probe refuses it, so such a host is refused here, before anything is made; never written nor removed
+OLD_RULE=/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules
+{ ! sudo test -e "$OLD_RULE" && ! sudo test -L "$OLD_RULE"; } || die "this machine still has $OLD_RULE (an earlier install): it would shadow the rule under test; remove it by hand first"
 for existing in "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms "$RULE"; do
   # asked as root: a polkit rules directory need not be readable by an ordinary user. The rule goes where the
   # image has it (build-rootfs.sh, regalia-kms-r1s.9), where os_probe reads it
