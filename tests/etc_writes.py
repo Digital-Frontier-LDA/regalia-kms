@@ -820,7 +820,8 @@ def _inline_script(words):
         return w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w
 
     for i, w in enumerate(words[:-1]):
-        if w == "-c" and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
+        # -c, or a short-flag cluster ending in it (-ec, -xc, -euc: letters only, never --)
+        if re.fullmatch(r"-[A-Za-z]*c", w) and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
             return unquote(words[i + 1])
     # only the LEADING wrappers and VAR=val assignments go (as _scan_lines strips them): eval's own words keep if/do/!
     rest = list(words)
