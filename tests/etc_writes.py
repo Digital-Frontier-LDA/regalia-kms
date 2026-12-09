@@ -552,7 +552,9 @@ def scan_python_tree(texts, focus=None):
 
 ASSIGN = re.compile(r"(?:^|[\s;])(?:export\s+|local\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|]*)")
 REDIRECT = re.compile(r"(?:\d|&)?>>?\|?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
-SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||\$\(|`|\bthen\b|\bdo\b")
+# a newline separates commands too: a multi-line string kept on one logical line (_logical_lines) may hold a multi-line
+# $( ... ) whose body is several commands (regalia-kms-r1s.7); a newline in QUOTED data is skipped with its span
+SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||\$\(|`|\n|\bthen\b|\bdo\b")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"}
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
