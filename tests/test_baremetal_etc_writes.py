@@ -268,6 +268,16 @@ MUTANTS = [
     ("shell a multi-line single-quoted string holding a double quote (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nx=\'line 1\nline 2 "\nline 3\'\ncp /tmp/a /etc/regalia/node.json\necho "done"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a shell's -c script and eval's words are RUN: quoted, they are still code (df4f54e read them so) (regalia-kms-r1s.7)
+    ("shell sh -c with a double-quoted redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh -c \"echo a > /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell chroot ... bash -c with a single-quoted cp (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nchroot / bash -c \'cp /tmp/a /etc/regalia/node.json\'\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell eval with a double-quoted redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\neval \"echo a > /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
