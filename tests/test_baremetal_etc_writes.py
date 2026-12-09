@@ -433,6 +433,16 @@ MUTANTS = [
     ("shell unterminated <<-EOF heredoc is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ncat <<-EOF\n\thello\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # here-document bodies must still be scanned for /etc writes (r1s.7)
+    ('shell heredoc inside "$(...)" writing to /etc is reported (r1s.7)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(sh <<EOF\necho a > /etc/regalia/node.json\nEOF\n)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell heredoc with backslash-escaped delimiter writing to /etc is reported (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh <<\\EOF\necho a > /etc/regalia/node.json\nEOF\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell heredoc with hyphenated delimiter writing to /etc is reported (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh <<END-OF-FILE\necho a > /etc/regalia/node.json\nEND-OF-FILE\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
