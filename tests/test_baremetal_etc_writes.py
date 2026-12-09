@@ -358,6 +358,16 @@ MUTANTS = [
     ("shell eval assignment persists in parent variable scope (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/tmp/out; eval \'D=/etc/regalia/node.json\'; printf x > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a command's redirection is opened before its body runs, so a body assignment cannot hide the redirection (r1s.7)
+    ("shell eval's redirection is opened before its body assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; eval \'D=/tmp/out\' > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell sh -c's redirection is opened before its body assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; sh -c \'D=/tmp/out\' > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell subshell's redirection is opened before its body assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; ( D=/tmp/out ) > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
