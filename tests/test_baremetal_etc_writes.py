@@ -192,6 +192,11 @@ MUTANTS = [
     ("python shutil.copytree with a third argument (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted():\n    import shutil\n    shutil.copytree("/tmp/src", "/etc/regalia", True)\n'),
      "/etc/regalia", "deploy/baremetal/node.py"),
+    # a multi-line double-quoted string: the line its closing quote is on may carry real code between two quoted
+    # regions, so quote pairing must not cross a line boundary (the write on that line is still code) (r1s.7)
+    ("shell a multi-line double-quoted string (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="line 1\nline 2"; echo a > /etc/regalia/node.json; echo "done"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
