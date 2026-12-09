@@ -818,7 +818,10 @@ def _inline_script(words):
     for i, w in enumerate(words[:-1]):
         if w == "-c" and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
             return unquote(words[i + 1])
-    rest = [w for w in words if w not in WRAPPERS]
+    # only the LEADING wrappers and VAR=val assignments go (as _scan_lines strips them): eval's own words keep if/do/!
+    rest = list(words)
+    while rest and (rest[0] in WRAPPERS or _ASSIGNMENT.fullmatch(rest[0])):
+        rest = rest[1:]
     if rest and rest[0] == "eval":
         return " ".join(unquote(w) for w in rest[1:])
     return None
