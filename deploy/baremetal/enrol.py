@@ -1099,6 +1099,20 @@ def _install(journal, step, path, data, prefix=""):
     return digest
 
 
+def enrollable_site(site):
+    """(the validated site, its resolv.conf text or None) (regalia-kms-r1s.14): sitecfg.validate, then sitecfg.resolv_conf,
+    a site whose NTS names could not be resolved (no "dns" entry, or no TCP port 53 beside UDP port 53) REFUSED by name.
+    commit calls it before hold_restore_pending, its first persistent write, so such a site leaves nothing behind, the
+    marker included; install_config calls it again for its direct callers."""
+    from deploy.baremetal import sitecfg
+    validated = sitecfg.validate(site)
+    try:
+        resolv = sitecfg.resolv_conf(validated)
+    except sitecfg.InvalidSite as error:
+        raise Refused("the site configuration cannot be enrolled: %s. Nothing of the configuration was written" % error)
+    return validated, resolv
+
+
 def install_config(journal, node_id, root_key, example, site, prefix=""):
     """Phase 2's configuration: node.json and the site configuration, each where node.json says, and chrony.conf
     (#303), rendered from the site's time.nts by authtime.conf, at CHRONY_CONF, where the shipped chrony drop-in points chronyd (Debian's own
@@ -1107,12 +1121,8 @@ def install_config(journal, node_id, root_key, example, site, prefix=""):
     Each refused if something else is already there. A site whose NTS names could not be resolved (no "dns" entry, or no
     TCP port 53 beside UDP port 53) is refused by name before any of them is written. The measurements document is not
     configuration: commit puts it into the node's store by digest (#332)."""
-    from deploy.baremetal import authtime, sitecfg
-    validated = sitecfg.validate(site)
-    try:
-        resolv = sitecfg.resolv_conf(validated)
-    except sitecfg.InvalidSite as error:
-        raise Refused("the site configuration cannot be enrolled: %s. Nothing of the configuration was written" % error)
+    from deploy.baremetal import authtime
+    validated, resolv = enrollable_site(site)
     config = node_config(node_id, root_key, example, validated)
     for key in ("site", "measurements"):
         require(config[key].startswith(CONFIG_DIR), "node.json puts %s at %s, outside %s" % (key, config[key], CONFIG_DIR))
@@ -2379,6 +2389,8 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     if boot is not None:                                            # checked before anything is written
         initrd_pub = approved_image(boot["image"], boot["record"], boot["initrd_pub"], boot["system_pub"],
                                     boot["secure_boot_cert"], document, journal.doc["node_id"], run)
+    # regalia-kms-r1s.14: a site whose NTS names cannot be resolved is refused here, before the first write below
+    enrollable_site(site)
     # regalia-kms-dx7.26: a single-node replacement's first persistent write, before node.json
     hold_restore_pending(manifest, prefix + stored(RESTORE_PENDING), prefix + stored(NODE_JSON), bootstrap, out)
     config = install_config(journal, journal.doc["node_id"], root_key, example, site, prefix)
