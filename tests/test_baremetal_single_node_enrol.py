@@ -255,6 +255,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
         with patch.object(enrol, "CONFIG_DIR", etc), patch.object(enrol, "NODE_JSON", etc + "node.json"), \
                 patch.object(enrol, "RESTORE_PENDING", etc + "restore-pending"), \
                 patch.object(enrol, "CHRONY_CONF", self.d + "/etc-chrony/regalia.conf"), \
+                patch.object(enrol, "RESOLV_CONF", self.d + "/etc-resolv/resolv.conf"), \
                 patch.object(signkey, "PCR_PUBLIC_KEY_PATH", public), patch.object(signkey, "PCR_SIGNATURE_PATHS", (signature_path,)):
             yield
 
