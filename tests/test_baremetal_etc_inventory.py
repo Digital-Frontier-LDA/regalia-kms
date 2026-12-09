@@ -374,7 +374,7 @@ class ImagePolkitRule(unittest.TestCase):
         self.assertIn("\nOLD_RULE=" + self.ETC_RULE + "\n", script)
         self.assertEqual(script.count(self.ETC_RULE), 1, "the /etc path is named once, by OLD_RULE")
         guard = '{ ! sudo test -e "$OLD_RULE" && ! sudo test -L "$OLD_RULE"; } || die '
-        self.assertEqual(script.count("$OLD_RULE"), 2, "OLD_RULE is read by the preflight guard alone")
+        self.assertEqual(script.count('"$OLD_RULE"'), 2, "OLD_RULE is read by the preflight guard alone")
         self.assertIn(guard, script)
         # before the first thing the script makes on the host or the token
         self.assertLess(script.index(guard), script.index('W="$(mktemp -d)"'))
