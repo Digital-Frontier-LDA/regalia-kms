@@ -367,6 +367,12 @@ CP_VALUE_OPTIONS = frozenset(("-S", "--suffix", "--sparse", "--no-preserve"))
 INSTALL_SHORT_VALUES, CP_SHORT_VALUES = "mgoS", "S"
 
 
+def _is_target_directory_option(opt):
+    """Any unambiguous GNU prefix of --target-directory (--t .. --target-directory); both cp and install have no
+    other --t* long option (regalia-kms-r1s.7)."""
+    return len(opt) >= 3 and "--target-directory".startswith(opt)
+
+
 def _copy_written(command, words):
     """The indices of the arguments a copy writes: its destination, never its source (regalia-kms-r1s.7). A copy
     writes its destination (the last operand, or the -t/--target-directory it names); install -d/--directory writes
@@ -394,13 +400,14 @@ def _copy_written(command, words):
             continue
         if operands:
             unsure = True                      # an option after an operand
-        if w == "--target-directory":
+        if _is_target_directory_option(w):
             target.append(i + 1)
             skip = True
-        elif w.startswith("--target-directory=") or w.startswith("--target-directory/"):
+        elif ("=" in w and _is_target_directory_option(w.partition("=")[0])) \
+                or ("/" in w and _is_target_directory_option(w.partition("/")[0])):
             target.append(i)                   # the path is attached to the option
-        elif w == "--directory":
-            directory = directory or command == "install"
+        elif command == "install" and len(w) >= 4 and "--directory".startswith(w):
+            directory = True
         elif w in value_options:
             skip = True                        # its value follows; neither is an operand
         elif not w.startswith("--"):
@@ -434,11 +441,12 @@ def _strip_path_prefix(word):
     """The path an argument names, with a path-naming option's value prefix (--target-directory=, -t/, of=, ...)
     and any quotes stripped so the path is judged: a quoted option is still that option (regalia-kms-r1s.7)."""
     w = word.strip("\"'")
-    for prefix in ("--target-directory=", "-t="):
-        if w.startswith(prefix):
-            return w[len(prefix):]
-    if w.startswith("--target-directory/"):         # the option's name only: the path keeps its "/"
-        return w[len("--target-directory"):]
+    if w.startswith("-t="):
+        return w[len("-t="):]
+    if "=" in w and _is_target_directory_option(w.partition("=")[0]):
+        return w.partition("=")[2]
+    if "/" in w and _is_target_directory_option(w.partition("/")[0]):
+        return "/" + w.partition("/")[2]            # the option's name only: the path keeps its "/"
     attached = _ATTACHED_TARGET.match(w)            # -t/etc/x, -at/etc/x, -t$D/x: the cluster up to its -t only
     if attached:
         return w[attached.end():]
