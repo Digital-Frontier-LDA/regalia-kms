@@ -1558,7 +1558,7 @@ TPM_FIRMWARE_VERSION=$(jq -er '.tpm_firmware_version | select(test("^[0-9a-f]{16
     python3 -I /abs/path/to/checkout/deploy/baremetal/testgenesis.py --root-key HEX --root-pk8 TEST-root.pk8.pem --out DIR --node-id NODE \
         --site SITE --host-ipv4 ... --prefix N --gateway ... --nic-mac ... --boot-address ... \
         --owner-underlay ... --owner-address ... --client-cidr ... --monitoring-cidr ... --admin-cidr ... \
-        --audit CIDR:tcp:PORT --nts NAME=CIDR --nts NAME=CIDR \
+        --audit CIDR:tcp:PORT --outbound dns=ADDR/32:udp:53 --outbound dns-tcp=ADDR/32:tcp:53 --nts NAME=CIDR --nts NAME=CIDR \
         --uki "$UKI" --build-record "$RECORD" --verified-record-sha256 "$VERIFIED_RECORD_SHA256" \
         --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device /dev/disk/by-partlabel/regalia-root \
         --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
