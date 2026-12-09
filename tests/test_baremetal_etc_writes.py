@@ -188,6 +188,10 @@ MUTANTS = [
     ("python argv cp --target-directory= (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted(run):\n    run(["cp", "--target-directory=/etc/regalia", "/tmp/x"])\n'),
      "/etc/regalia", "deploy/baremetal/node.py"),
+    # a copytree's destination is the SECOND positional argument (the last is a flag such as symlinks) (r1s.7)
+    ("python shutil.copytree with a third argument (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted():\n    import shutil\n    shutil.copytree("/tmp/src", "/etc/regalia", True)\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
