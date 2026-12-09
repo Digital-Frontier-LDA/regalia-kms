@@ -381,11 +381,15 @@ def _copy_written(command, words):
     operands = []
     unsure = False
     skip = False
+    ended = False
     for i, w in enumerate(words):
         if skip:
             skip = False                       # the value of the preceding option: not an operand
             continue
-        if w is None or w == "-" or not w.startswith("-"):
+        if not ended and w == "--":
+            ended = True                       # -- ends the options: every later word is an operand
+            continue
+        if ended or w is None or w == "-" or not w.startswith("-"):
             operands.append(i)
             continue
         if operands:
