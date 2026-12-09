@@ -7,16 +7,18 @@ per-host /etc paths are hostpaths.PER_HOST (held equal to image/etc-inventory.tx
 
 WHAT COUNTS AS A WRITE, by kind of file:
   Python   a call that writes, makes, moves or removes a file (open() with a writing mode, os.open() with a writing
-           flag, os.mkdir/rename/replace/link/symlink/unlink/chmod/..., shutil.copy*/move/rmtree, Path.write_*,
+           flag, os.mkdir/rename/replace/link/symlink/unlink/chmod/..., shutil.copy*/move/rmtree (a copy READS its
+           source, it writes its destination), Path.write_*,
            the deploy package's own writers: _install, _write_private, _atomic_json, wg_key, _ensure_trusted_dir,
            and any `.write(path, ...)`), or an argv list whose command writes (cp, mv, install, tee, ...), whose
            path argument RESOLVES to a per-host /etc path: a literal, a module constant (this module's or another
            deploy module's), a parameter's default, a local assignment, +, %, f-strings and os.path.join of those.
            A value only partly known (CONFIG_DIR + name) counts when its known prefix is already inside a per-host
            directory. hostpaths.persistent(x) is the /var name, never a finding.
-  shell    a redirection (>, >>, &>) or a writing command (cp, mv, install, ln, mkdir, mktemp, tee, touch, rm,
-           chmod, chown, truncate, systemd-creds, ssh-keygen) with an argument that expands to a per-host /etc
-           path, through the file's own assignments and ${VAR:-default}
+  shell    a redirection (>, >>, &>) found OUTSIDE quotes (one in quoted data is data), or a writing command (cp, mv,
+           install, ln, mkdir, mktemp, tee, touch, rm, chmod, chown, truncate, systemd-creds, ssh-keygen) with an
+           argument that expands to a per-host /etc path, through the file's own assignments and ${VAR:-default}.
+           A copy READS its source: cp and install write their DESTINATION
   units    ReadWritePaths=, BindPaths=, ConfigurationDirectory= naming a per-host /etc path, and the Exec*= command
            lines read as shell (sh -c bodies included)
   tmpfiles any line on a per-host /etc path, except 00-regalia-etc.conf's L/L+ line linking it to its /var name
@@ -213,12 +215,16 @@ def _call_name(node):
 OS_WRITES = {"mkdir", "makedirs", "rename", "renames", "replace", "link", "symlink", "unlink", "remove", "rmdir",
              "removedirs", "chmod", "chown", "lchown", "mknod", "mkfifo", "truncate", "utime"}
 SHUTIL_WRITES = {"copy", "copy2", "copyfile", "copytree", "move", "rmtree", "copymode", "copystat"}
+# a copy READS its source and writes its destination (regalia-kms-r1s.7); a move writes both, rmtree the tree it names
+SHUTIL_COPIES = {"copy", "copy2", "copyfile", "copytree", "copymode", "copystat"}
 PATH_WRITES = {"write_text", "write_bytes", "touch", "symlink_to", "hardlink_to"}
 OWN_WRITERS = {"_install", "_write_private", "_atomic_json", "_atomic_write", "atomic_write", "wg_key",
                "_ensure_trusted_dir", "_safe_directory", "write"}
 WRITING_FLAGS = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"}
 SHELL_WRITERS = {"cp", "mv", "install", "ln", "mkdir", "mktemp", "tee", "touch", "rm", "chmod", "chown", "truncate",
                  "systemd-creds", "ssh-keygen", "rsync", "dd", "sed"}
+# a copy READS its source and writes its destination (regalia-kms-r1s.7); a move writes both
+COPY_COMMANDS = {"cp", "install"}
 
 
 def _writes(node, modules=frozenset()):
@@ -258,6 +264,8 @@ def _writes(node, modules=frozenset()):
     if name.startswith("os.") and last in OS_WRITES:
         return name, args
     if name.startswith("shutil.") and last in SHUTIL_WRITES:
+        if last in SHUTIL_COPIES:
+            return name, _copy_destination(node)     # a copy READS its source: it writes its destination
         return name, args
     if last in PATH_WRITES or (last in ("mkdir", "unlink", "rename", "replace", "chmod", "rmdir") and not name.startswith("os.")):
         receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
@@ -267,6 +275,15 @@ def _writes(node, modules=frozenset()):
             return (name, node.args[:1]) if node.args else None
         return name, args
     return None
+
+
+def _copy_destination(node):
+    """The node naming where a copy writes: its destination, never its source (a copy READS its source, so a copy
+    of a per-host /etc file to /tmp is not a write to it)."""
+    for keyword in node.keywords:
+        if keyword.arg == "dst":
+            return [keyword.value]
+    return [node.args[-1]] if node.args else []
 
 
 def _argv_writes(node):
@@ -296,7 +313,23 @@ def _written_args(command, words):
     if command == "sed":                    # only in place
         return [i for i, w in enumerate(words) if w is None or not w.startswith("-")] if any(
             w and (w == "-i" or w.startswith("-i") or w == "--in-place") for w in words) else []
+    if command in COPY_COMMANDS:            # a copy READS its source: it writes its destination (regalia-kms-r1s.7)
+        return _copy_written(words)
     return [i for i, w in enumerate(words) if w is None or not w.startswith("-") or "/" in w]
+
+
+def _copy_written(words):
+    """The indices of the arguments a copy writes: its destination (the last operand, or the -t/--target-directory
+    it names), never its source."""
+    for i, w in enumerate(words):
+        if w is None:
+            continue
+        if w in ("-t", "--target-directory"):
+            return [i + 1] if i + 1 < len(words) else []
+        if w.startswith("--target-directory="):
+            return [i]
+    operands = [i for i, w in enumerate(words) if w is None or not w.startswith("-")]
+    return [operands[-1]] if operands else []
 
 
 def module_constants(tree, resolver, modules_by_alias):
@@ -431,6 +464,7 @@ def scan_python_tree(texts, focus=None):
 
 ASSIGN = re.compile(r"(?:^|[\s;])(?:export\s+|local\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|]*)")
 REDIRECT = re.compile(r"(?:\d|&)?>>?\|?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
+SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||\$\(|`|\bthen\b|\bdo\b")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"}
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
@@ -475,6 +509,61 @@ def _expand(word, variables, assigned):
     return "".join(out), complete
 
 
+def _quoted_spans(text):
+    """The spans of quoted text in a text (single or double quotes, the quotes in them): inside one, a ';' or a '>'
+    is DATA, not shell syntax. Only a balanced pair is a span: an unbalanced quote is an ordinary character."""
+    spans, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                i += 1
+                continue
+            spans.append((i, end + 1))
+            i = end + 1
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    break
+                j += 1
+            if j >= n:
+                i += 1
+                continue
+            spans.append((i, j + 1))
+            i = j + 1
+            continue
+        i += 1
+    return spans
+
+
+def _in_spans(spans, position):
+    """Whether a position is inside one of the spans."""
+    return any(start <= position < end for start, end in spans)
+
+
+def _commands(line):
+    """The commands in a line: split at the separators that are OUTSIDE quotes (a ';' or a '|' inside a quoted word
+    is data, not a separator)."""
+    spans = _quoted_spans(line)
+    parts, start = [], 0
+    for m in SEPARATOR.finditer(line):
+        if _in_spans(spans, m.start()):
+            continue
+        parts.append(line[start:m.start()])
+        start = m.end()
+    parts.append(line[start:])
+    return parts
+
+
 def _logical_lines(code):
     lines, current, start = [], "", None
     for number, line in enumerate(code.splitlines(), 1):
@@ -516,7 +605,7 @@ def _scan_shell(text, name):
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        for command in re.split(r"&&|\|\||;|(?<!>)\||\$\(|`|\bthen\b|\bdo\b", line):     # >| is a redirection, not a pipe
+        for command in _commands(line):                                              # >| is a redirection, not a pipe
             try:
                 words = shlex.split(command, posix=False)
             except ValueError:
@@ -528,7 +617,10 @@ def _scan_shell(text, name):
                    for w in words):
                 for m in ASSIGN.finditer(command):
                     variables[m.group(1)] = _expand(m.group(2), variables, assigned)
+            spans = _quoted_spans(command)
             for m in REDIRECT.finditer(command):
+                if _in_spans(spans, m.start()):
+                    continue                      # a '>' in quoted data is data, not a redirection
                 judge(m.group(1), "redirection")
             while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
                 words = words[1:]
