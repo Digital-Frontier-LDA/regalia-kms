@@ -328,6 +328,13 @@ MUTANTS = [
     ("python argv cp with abbreviated --target-dir (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted(run):\n    run(["cp", "--target-dir", "/etc/regalia", "/tmp/a"])\n'),
      "/etc/regalia", "deploy/baremetal/node.py"),
+    # a -c script with escaped double quotes: the whole -c argument is read as shell code (regalia-kms-r1s.7)
+    ("shell sh -c with escaped double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh -c "printf \\"%s\\" x; cp /tmp/a /etc/regalia/node.json"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell bash -c with escaped double quotes holding a semicolon (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nbash -c "printf \\"%s\\" \\"a; b\\"; echo x > /etc/regalia/node.json"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
