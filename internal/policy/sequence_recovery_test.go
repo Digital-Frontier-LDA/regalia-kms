@@ -319,7 +319,7 @@ func TestCheckingARecoveryAppliesEveryRuleAndWritesNothing(t *testing.T) {
 // passes every rule (8 is below 9, not below the floor of 7, and nothing was signed above 8, so it
 // needs no acknowledgement). The correct observation of 7, later and at a greater height, is then
 // refused for good: a later recovery may not report a lower sequence. The account stays wedged until
-// a path to correct a mistaken recovery exists (regalia-kms-n4xu); when it lands, this test changes.
+// a path to correct a mistaken recovery exists (regalia-kms-ajh6); when it lands, this test changes.
 func TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists(t *testing.T) {
 	state, _ := wedgedState(t)
 	ctx := context.Background()
@@ -330,7 +330,7 @@ func TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists(t *testi
 	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "never decreases") || RecoveryRefusalRule(err) != "decreasing-sequence" {
 		t.Fatalf("the correct observation of 7 after a mistaken 8 was not refused by the never-decreases rule: %v", err)
 	}
-	if !strings.Contains(err.Error(), "regalia-kms-n4xu") {
+	if !strings.Contains(err.Error(), "regalia-kms-ajh6") {
 		t.Fatalf("the refusal does not point at the missing correction path: %v", err)
 	}
 }

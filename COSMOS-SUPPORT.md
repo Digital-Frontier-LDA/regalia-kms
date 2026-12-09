@@ -246,18 +246,20 @@ below-first-reservation re-anchor, the requests for the slots it orphaned are de
 **What it does:** `regalia-kms -recover-cosmos-sequence` moves the account's next expected sequence
 back to the sequence a trusted chain observation reports. One explicit acknowledgement,
 `-acknowledge-below-first-reservation`, also re-anchors the account below the first sequence this
-journal ever reserved for it (a too-high first request, or a stale or mistyped observation); without
-it the op never goes below that floor. One other explicit acknowledgement,
-`-acknowledge-orphaned-slots-executed`, moves the account forward across the slots such a
-re-anchor orphaned, once they have been spent on chain; without it the op never moves the sequence
-forward.
+journal ever reserved for it -- the case of an account whose first request carried a sequence above
+the chain's; a stale or mistyped observation lands below that floor too, and the acknowledgement
+does not make it right -- and without it the op never goes below that floor. One other explicit
+acknowledgement, `-acknowledge-orphaned-slots-executed`, moves the account forward across the slots
+such a re-anchor orphaned, once they have been spent on chain; without it the op never moves the
+sequence forward.
 
 **The observation is not authenticated.** The operator types it, and `account-query` is the
 operator's statement of where it came from. Nothing checks a node signature, a light-client proof
 or the height. What protects the account is the rules below, not authenticity, and **the rules
 compare the observation with the journal, never with the chain.** A wrong value that passes them can
 only move the sequence back from what the journal expects, no lower than the account's first
-reserved sequence and the last recovery's observation. That does not make it right, and it can land
+reserved sequence (unless the operator acknowledges a below-first-reservation re-anchor, below) and
+the last recovery's observation. That does not make it right, and it can land
 on either side of the chain's true value:
 
 - **Too low:** the next signature carries a sequence the chain already used, and the chain refuses
@@ -265,8 +267,8 @@ on either side of the chain's true value:
 - **Too high:** for example, a mistyped 8 when the journal expects 9 and the chain 7. It passes, and
   needs no acknowledgement when nothing was signed above 8. The chain then refuses 8, and **the
   correct observation of 7 is refused for good**, because a later recovery may not report a lower
-  sequence than an earlier one. The account stays wedged (closed: nothing signs twice) until a path
-  to correct a mistaken recovery exists (regalia-kms-n4xu)
+  sequence than an earlier one. The account stays wedged (closed: its signatures no longer land)
+  until a path to correct a mistaken recovery exists (regalia-kms-ajh6)
   (`TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists`).
 
 So read the account query twice before typing it. The step is recorded as a hash-chained event in
@@ -286,7 +288,7 @@ nonce and no quota.
 | `-operator` | your name, recorded in both journals |
 | `-failed-request-id` | the `request_id` of the failed request's audit records |
 | `-acknowledge-orphaned-signatures` | required only when the journal authorized signatures above the observed sequence (see "Orphaned signatures" below); give it only after reviewing the listed signatures |
-| `-acknowledge-below-first-reservation` | required only when the observed sequence is below the first this journal ever reserved for the account (a too-high first request, or a stale or mistyped observation); it re-anchors the account to that trusted observation (see "Below the first reserved sequence" below) and still requires `-acknowledge-orphaned-signatures` |
+| `-acknowledge-below-first-reservation` | required only when the observed sequence is below the first this journal ever reserved for the account, which is the case of an account whose first request carried a sequence above the chain's; give it only for that case, never for a stale or mistyped observation, which it does not make right. It re-anchors the account to that trusted observation (see "Below the first reserved sequence" below) and still requires `-acknowledge-orphaned-signatures` |
 | `-acknowledge-orphaned-slots-executed` | required only when the chain reports a sequence ahead of the journal's and every sequence it skips is one this journal signed before a below-first-reservation re-anchor, so those slots were spent on chain; it moves the account forward across the orphaned slots and across nothing else (see "The orphaned slots" below) |
 
 **Steps:**
@@ -406,7 +408,7 @@ is wedged (closed: its signatures no longer land). The explicit
 - It does **not** waive the other rules: the observation must still be below the journal's
   expectation, at a height newer than the account's last recovery, and not lower than that
   recovery's observation. In particular it cannot correct a mistaken earlier recovery -- the
-  never-decreases rule still applies (the "too high" case above, `regalia-kms-n4xu`'s sibling, is a
+  never-decreases rule still applies (the "too high" case above, `regalia-kms-ajh6`, is a
   separate path).
 - It is audited. The acknowledgement is a field of the policy journal's recovery event (hash-chained,
   re-checked at every open and verification), and every audit record of the recovery carries

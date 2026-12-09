@@ -155,10 +155,13 @@ type sequenceRecoveryInput struct {
 	// signatures above the observed sequence (they stay live; see COSMOS-SUPPORT.md).
 	AcknowledgeOrphans bool
 	// AcknowledgeBelowFirstReservation is -acknowledge-below-first-reservation: required when and
-	// only when the observed sequence is below the first this journal ever reserved for the account
-	// (a too-high first request, or a stale or mistyped observation). It re-anchors the account to
-	// the observation (a backward move that can never sign twice) and still requires the orphan
-	// acknowledgement, because every signature above the observation stays live.
+	// only when the observed sequence is below the first this journal ever reserved for the
+	// account, which is the case of an account whose first request carried a sequence above the
+	// chain's. Give it only for that case: a stale or mistyped observation lands below the floor
+	// too, and the acknowledgement does not make it right. It re-anchors the account to the
+	// observation (a backward move, and the slots it signed above the observation become orphaned
+	// slots that are refused by name for ever, so it never signs a sequence twice) and still
+	// requires the orphan acknowledgement, because every signature above the observation stays live.
 	AcknowledgeBelowFirstReservation bool
 	// AcknowledgeOrphanedSlotsExecuted is -acknowledge-orphaned-slots-executed: required when the
 	// chain reports a sequence ahead of the journal's and every sequence it skips is one this

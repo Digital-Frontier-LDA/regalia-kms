@@ -88,7 +88,7 @@ package policy
 //     the CORRECT observation of 7 is refused for good by the rule that a later recovery may not
 //     report a lower sequence than an earlier one. The account stays wedged -- closed: its
 //     signatures no longer land -- until a path to correct a mistaken recovery exists
-//     (regalia-kms-n4xu). TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists pins it.
+//     (regalia-kms-ajh6). TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists pins it.
 //
 // A recovery is only as right as the observation typed into it: read the account query twice.
 
@@ -146,11 +146,13 @@ type SequenceRecovery struct {
 	// re-requested at another sequence. Required when any exist (see the package comment).
 	AcknowledgedOrphanedSignatures bool `json:"acknowledged_orphaned_signatures,omitempty"`
 	// AcknowledgedBelowFirstReservation is the operator's statement that a trusted chain observation
-	// reports the account's next sequence below the first sequence this journal ever reserved for it
-	// (a too-high first request, or a stale or mistyped observation), and that the account should
-	// re-anchor to that observation. It is required when and only when the observation is below the
-	// floor (checkSequenceRecovery). It never waives the forward, stale-height, decreasing-sequence
-	// or orphan rules, and it never moves the sequence forward. (regalia-kms-n4xu)
+	// reports the account's next sequence below the first sequence this journal ever reserved for it,
+	// and that the account should re-anchor to that observation. It is required when and only when
+	// the observation is below the floor (checkSequenceRecovery). It never waives the forward,
+	// stale-height, decreasing-sequence or orphan rules, and it never moves the sequence forward.
+	// The case it exists for is an account whose FIRST REQUEST carried a sequence above the chain's.
+	// A stale or mistyped observation lands below the floor too, and this acknowledgement does not
+	// make it right. (regalia-kms-n4xu)
 	AcknowledgedBelowFirstReservation bool `json:"acknowledged_below_first_reservation,omitempty"`
 	// AcknowledgedOrphanedSlotsExecuted is the operator's statement that the slots a
 	// below-first-reservation re-anchor orphaned have been executed on chain, so the account may
@@ -361,7 +363,7 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 			return refuseRecovery("stale-height", "the observation at height %d is not newer than the one the last recovery of this account used (height %d)", recovery.ObservedHeight, last.height)
 		}
 		if observed < last.next {
-			return refuseRecovery("decreasing-sequence", "the chain reports next sequence %d at height %d, below the %d it reported at height %d; an account's sequence never decreases. If the earlier recovery's observation was mistaken, correcting it needs a path this op does not have (regalia-kms-n4xu)",
+			return refuseRecovery("decreasing-sequence", "the chain reports next sequence %d at height %d, below the %d it reported at height %d; an account's sequence never decreases. If the earlier recovery's observation was mistaken, correcting it needs a path this op does not have (regalia-kms-ajh6)",
 				observed, recovery.ObservedHeight, last.next, last.height)
 		}
 	}
