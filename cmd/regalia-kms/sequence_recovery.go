@@ -46,7 +46,7 @@ const auditFieldLimit = 512
 // widestRecoveryOutcome is the length of the longest outcome a recovery with this detail can
 // record: the INDETERMINATE record, which carries expected_before at its widest (20 digits) with
 // the detail. Every other record fits: the intent record is 4 characters shorter, the success
-// record 12, an orphan record does not carry the detail and is at most 436 characters
+// record 13, an orphan record does not carry the detail and is at most 436 characters
 // (liveSignatureLine), and a refusal records its rule, the three acknowledgement flags and lengths
 // only, the raw values being replaced by their lengths, so it does not grow with the detail
 // (widestRefusedOutcome bounds it, and it fits the audit journal on its own). So a recovery that
@@ -75,8 +75,8 @@ func widestRefusedOutcome() int {
 // recoveryDetail is what every record of a recovery says about it: the observation, the failed
 // request and the policy it was checked under. Every recovery that uses
 // -acknowledge-below-first-reservation or -acknowledge-orphaned-slots-executed carries its new
-// sequence (observed_next_sequence) and its old one (expected_before, on the outcome record)
-// here, so the flag's use is audited with the re-anchor it changed.
+// sequence (observed_next_sequence) and its old one (expected_before, on the intent, the
+// indeterminate and the outcome records) here, so the flag's use is audited with the re-anchor it changed.
 func recoveryDetail(input sequenceRecoveryInput, policyID string) string {
 	return fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t acknowledged_orphaned_slots_executed=%t",
 		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans, input.AcknowledgeBelowFirstReservation, input.AcknowledgeOrphanedSlotsExecuted)

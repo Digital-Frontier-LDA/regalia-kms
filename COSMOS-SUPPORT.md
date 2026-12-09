@@ -272,8 +272,10 @@ on either side of the chain's true value:
   (`TestAMistakenRecoveryBlocksTheCorrectOneUntilACorrectionPathExists`).
 
 So read the account query twice before typing it. The step is recorded as a hash-chained event in
-the policy journal and in the audit journal. It never moves the sequence forward, and it frees no
-nonce and no quota.
+the policy journal and in the audit journal. It never moves the sequence forward, except across the
+slots a below-first-reservation re-anchor orphaned, once they are spent on chain and only with the
+explicit `-acknowledge-orphaned-slots-executed` acknowledgement (above); and it frees no nonce and no
+quota.
 
 **Inputs.** All are required, and none has a default:
 
