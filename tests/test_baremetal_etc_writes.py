@@ -165,6 +165,29 @@ MUTANTS = [
     ("shell a mktemp inside $(...) with a quoted path (r1s.7, seal-hsm-pin)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ntmp="$(mktemp "/etc/credstore.encrypted/.seal-XXXXXX")" || fail "cannot create"\n'),
      "/etc/credstore.encrypted/.seal-XXXXXX", "deploy/baremetal/tpm-lockout.sh"),
+    # cp / install write by ROLE (regalia-kms-r1s.7): -d/--directory write EVERY operand, -t names the destination
+    # (attached or combined), a value option may follow the operands, and a quoted option is still that option
+    ("shell install -d writes every operand (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -d /etc/regalia /tmp/other\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -t/ an attached target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -t/etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -at a combined target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -at /etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install -Dt a combined target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -Dt /etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with a value option after the operands (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall /tmp/x /etc/regalia/node.json -m 0644\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a quoted --target-directory= (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "--target-directory=/etc/regalia" /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv cp --target-directory= (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["cp", "--target-directory=/etc/regalia", "/tmp/x"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
