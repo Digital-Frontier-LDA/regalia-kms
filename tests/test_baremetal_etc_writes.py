@@ -7,6 +7,7 @@ tests/etc_writes.py. Every refusal names the file, the line and the path.
 The MUTANT CONTROL: each regression below is planted into a copy of the real file (or a real file with a line
 added) and must be refused BY NAME; each no-op must pass. Without it, a scanner that finds nothing would pass."""
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -479,6 +480,22 @@ class EtcWrites(unittest.TestCase):
                          ("deploy/baremetal/authtime.py", "/etc/chrony/regalia.conf"), ("deploy/seal-hsm-pin.sh", "/etc/credstore.encrypted"),
                          ("deploy/seal-hsm-pin.sh", "/etc/credstore.encrypted/.seal-XXXXXX")]:
             self.assertIn(expected, found)
+
+    def test_redir_strip_double_quote_cannot_backtrack(self):
+        # CodeQL py/redos: inside _REDIR_STRIP's double-quoted alternative, `\\.`
+        # and the plain-character class must be disjoint on `\` so an unterminated
+        # quote like `<"\!\!...` cannot backtrack exponentially. Check structurally
+        # on the compiled pattern (no timing, no hang) and verify an unclosed
+        # escaped quote does not match by falling back to the plain-char branch.
+        pattern = etc_writes._REDIR_STRIP.pattern
+        classes = re.findall(r"\(\?:\\\\\.\|\[\^([^\]]+)\]\)", pattern)
+        self.assertTrue(classes, "expected a double-quoted escape loop in _REDIR_STRIP")
+        for negated in classes:
+            self.assertIn(r"\\", negated, "plain-char class %r must exclude backslash" % negated)
+        self.assertIsNone(etc_writes._REDIR_STRIP.search('<"\\"'))
+        match = etc_writes._REDIR_STRIP.search('> "a\\"b" /tmp/c')
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(0), '> "a\\"b"')
 
 
 if __name__ == "__main__":
