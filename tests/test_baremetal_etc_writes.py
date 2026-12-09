@@ -231,6 +231,27 @@ MUTANTS = [
     ("shell an unclosed $( keeps its last character (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nx=$(echo a > /etc/regalia/node.json\n  echo done)\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # install's -p, -s are FLAGS, not value options: the word after them is an operand (regalia-kms-r1s.7); a short
+    # cluster is read letter by letter (-dm 0755 is -d then -m 0755; -at/x and -t$D/x name their target)
+    ("shell install -d -p writes every operand (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -d -p /etc/regalia\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with -s before its destination (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall /tmp/a -s /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install -dm a combined -d cluster (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -dm 0755 /etc/regalia /tmp/other\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -at/ a combined attached target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -at/etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -t$D an attached target through a variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia\ncp -t$D/node.json /tmp/x\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an option after an operand leaves the roles unsure (an abbreviated --mod takes a value): every operand counts
+    ("shell install with an abbreviated value option after the operands (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall /tmp/a /etc/regalia/node.json --mod 0644\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
