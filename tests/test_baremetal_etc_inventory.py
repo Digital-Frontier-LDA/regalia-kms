@@ -314,6 +314,18 @@ class BuildIdentity(unittest.TestCase):
         chronyd = (ROOT / "deploy" / "baremetal" / "apparmor" / "local" / "usr.sbin.chronyd").read_text()
         self.assertIn("/var/lib/regalia-etc/resolv.conf r,", chronyd.splitlines())
 
+    def test_a_site_move_replaces_the_resolver_file(self):
+        """CodeRabbit on #811 (regalia-kms-r1s.14): enrol commit writes resolv.conf once, from the site it enrolled, and
+        nothing replaces it (_install never overwrites), so the README's recovery after a move says how to render the new
+        site's with sitecfg.resolv_conf, install it at its /var name, and restart chronyd, which resolves with it."""
+        readme = (ROOT / "deploy" / "baremetal" / "README.md").read_text()
+        start = readme.index("**Recovering a refused node**")
+        recovery = readme[start:readme.index("tests/test_baremetal_site_check.py", start)]
+        for needed in ("sitecfg.resolv_conf(sitecfg.load(sys.argv[1]))", "/var/lib/regalia-etc/resolv.conf",
+                       "systemctl restart chrony regalia-site-check regalia-wg-apply"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, recovery)
+
 
 class ImagePolkitRule(unittest.TestCase):
     """regalia-kms-r1s.9: the pcscd polkit rule is the same on every host, so it is the IMAGE's. build-rootfs.sh installs
