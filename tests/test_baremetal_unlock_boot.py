@@ -31,7 +31,7 @@ from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, membership, sitecfg, trails, uki, unlock
+from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, membership, os_probe, sitecfg, trails, uki, unlock
 import tests.test_baremetal_unlock as tub
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
@@ -221,6 +221,14 @@ def firewall_state(said):
     return dict(zip(("table", "input-policy", "ruleset-file"), found.groups())) if found else None
 
 
+def polkit_rule(said):
+    """The REGALIA-E2E-POLKIT line (regalia-kms-r1s.9) as {"sha256", "owner-mode", "etc-rules"}, or None: the image's pcscd
+    rule under /usr/share/polkit-1/rules.d (its sha256, or "absent"; uid:gid:mode) and how many rules files
+    /etc/polkit-1/rules.d holds (none: the rule is the image's, and os_probe refuses any file there)."""
+    found = re.search(r"REGALIA-E2E-POLKIT sha256=(\S+) owner-mode=(\S+) etc-rules=(\d+)", said)
+    return dict(zip(("sha256", "owner-mode", "etc-rules"), found.groups())) if found else None
+
+
 def kms_unit(said):
     """The REGALIA-E2E-KMSUNIT line as {"dropins": [path, ...], "credentials": str}, or None."""
     found = re.search(r"REGALIA-E2E-KMSUNIT dropins=(\S*) credentials=(\S*)", said)
@@ -321,6 +329,13 @@ class VerityReport(unittest.TestCase):
         self.assertEqual(kms_unit(self.SAID)["credentials"], "")
         self.assertIsNone(firewall_state("nothing"))
         self.assertIsNone(kms_unit("nothing"))
+
+    def test_the_polkit_rule(self):
+        said = "REGALIA-E2E-POLKIT sha256=" + "cd" * 32 + " owner-mode=0:0:644 etc-rules=0\r\n"
+        self.assertEqual(polkit_rule(said), {"sha256": "cd" * 32, "owner-mode": "0:0:644", "etc-rules": "0"})
+        self.assertEqual(polkit_rule("REGALIA-E2E-POLKIT sha256=absent owner-mode=none etc-rules=1\n"),
+                         {"sha256": "absent", "owner-mode": "none", "etc-rules": "1"})
+        self.assertIsNone(polkit_rule("nothing"))
 
     def test_the_machine_and_the_entry(self):
         self.assertEqual(machine(self.SAID)["etc-links"], "0")
@@ -1725,6 +1740,10 @@ class OnQemuVerity(OnQemu):
         self.assertRegex(said, r"REGALIA-E2E-APPARMOR enabled=Y regalia-kms=regalia-kms \(enforce\) etc-passwd=present")
         # chronyd confined by its profile in enforce mode while it reads /etc/chrony/regalia.conf through the link to /var
         self.assertRegex(said, r"REGALIA-E2E-CHRONYD confined=\S*chronyd\S* \(enforce\)")
+        # the pcscd polkit rule is the image's (regalia-kms-r1s.9): on the verified /usr, byte for byte the shipped one,
+        # root's and readable by polkitd, and no rules file under /etc (a tmpfs: nothing an operator put there survives)
+        self.assertEqual(polkit_rule(said), {"sha256": os_probe.PCSCD_RULE_SHA256, "owner-mode": "0:0:644", "etc-rules": "0"},
+                         "the image's pcscd rule, as the verity boot reads it")
 
     def exporter_skipped(self, said, units=None):
         """regalia-kms-r1s.17, AC1: the enabled exporter, with its per-host EnvironmentFile absent (the L+ link to

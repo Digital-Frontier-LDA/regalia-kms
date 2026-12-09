@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import etc_writes  # noqa: E402
 from source_lexing import python_code, shell_code  # noqa: E402
-from deploy.baremetal import enrol, hostpaths  # noqa: E402
+from deploy.baremetal import enrol, hostpaths, os_probe  # noqa: E402
 
 ROOT = etc_writes.ROOT
 INVENTORY = ROOT / "deploy" / "baremetal" / "image" / "etc-inventory.txt"
@@ -313,6 +313,56 @@ class BuildIdentity(unittest.TestCase):
         # confined readers check the /var name the link resolves to
         chronyd = (ROOT / "deploy" / "baremetal" / "apparmor" / "local" / "usr.sbin.chronyd").read_text()
         self.assertIn("/var/lib/regalia-etc/resolv.conf r,", chronyd.splitlines())
+
+
+class ImagePolkitRule(unittest.TestCase):
+    """regalia-kms-r1s.9: the pcscd polkit rule is the same on every host, so it is the IMAGE's. build-rootfs.sh installs
+    deploy/polkit/50-regalia-kms-pcscd.rules under /usr/share/polkit-1/rules.d, where dm-verity covers it; nothing writes
+    it under /etc (a tmpfs, empty at every boot), and no operator step installs it. Its content is checked on the built
+    tree by e2e/etc-factory.sh (rootfs-reproducible.sh) and on the verity boot by e2e-report's REGALIA-E2E-POLKIT line
+    (tests/test_baremetal_unlock_boot.py, OnQemuVerity)."""
+
+    SCRIPT = ROOT / "deploy" / "baremetal" / "image" / "build-rootfs.sh"
+    SHIPPED = "/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
+    ETC_RULE = "/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
+    INSTALL = 'install -D -m 0644 "$SRC/deploy/polkit/50-regalia-kms-pcscd.rules" "$ROOT/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules"'
+
+    def test_the_build_installs_it_under_usr_before_the_factory_copy(self):
+        script = shell_code(self.SCRIPT.read_text())
+        copy = script.index('cp -a "$ROOT/etc/." "$ROOT/usr/share/factory/etc/"')
+        self.assertEqual(script.count(self.INSTALL), 1, "build-rootfs.sh does not install the pcscd rule under /usr/share/polkit-1/rules.d")
+        self.assertLess(script.index(self.INSTALL), copy)
+        self.assertNotIn("$ROOT/etc/polkit-1", script, "build-rootfs.sh writes a polkit rule under /etc")
+
+    def test_os_probe_reads_it_where_the_image_has_it(self):
+        self.assertEqual(os_probe.PCSCD_RULE_PATH, self.SHIPPED)
+        self.assertIn(os.path.dirname(self.SHIPPED), os_probe.POLKIT_RULE_DIRECTORIES)
+        self.assertIn("/etc/polkit-1/rules.d", os_probe.POLKIT_RULE_DIRECTORIES, "a rules file under /etc must still be seen (and refused)")
+
+    def test_no_open_row_and_no_operator_step(self):
+        inv = parse(INVENTORY.read_text())
+        self.assertEqual([row for row in inv["open"] if "polkit" in " ".join(row).lower()], [], "the polkit rule's [open] row is closed")
+        image = {row[0]: row[1] for row in inv["image"]}
+        self.assertIn("/etc/polkit-1/rules.d", image)
+        self.assertNotIn("[open]", image["/etc/polkit-1/rules.d"])
+        self.assertIn("/usr/share/polkit-1/rules.d", image["/etc/polkit-1/rules.d"])
+        # nothing tells anyone to install it under /etc any more: the README's step, the rule's own header, the bench e2e
+        for rel in ("deploy/baremetal/README.md", "deploy/polkit/50-regalia-kms-pcscd.rules", "deploy/baremetal/os_probe.py",
+                    "e2e/kms-two-token-systemd.sh", "deploy/baremetal/image/etc-inventory.txt"):
+            with self.subTest(file=rel):
+                self.assertNotIn(self.ETC_RULE, (ROOT / rel).read_text())
+        self.assertIn("\nRULE=" + self.SHIPPED + "\n", (ROOT / "e2e" / "kms-two-token-systemd.sh").read_text())
+
+    def test_the_image_content_is_checked_on_the_build_and_on_the_boot(self):
+        factory = (ROOT / "e2e" / "etc-factory.sh").read_text()
+        self.assertIn('RULE_IMG="$IMG' + self.SHIPPED + '"', factory)
+        self.assertIn('cmp -s "$RULE_IMG" deploy/polkit/50-regalia-kms-pcscd.rules', factory)
+        self.assertIn('[ "$(stat -c \'%u:%g:%a\' "$RULE_IMG")" != 0:0:644 ]', factory)
+        self.assertIn('for tree in "$IMG/etc" "$F"; do', factory)
+        self.assertIn('find "$tree/polkit-1" -name \'*.rules\'', factory)
+        report = (ROOT / "e2e" / "lib" / "boot-guest" / "e2e-report").read_text()
+        self.assertIn("rule=" + self.SHIPPED + "\n", report)
+        self.assertIn('echo "REGALIA-E2E-POLKIT sha256=$rulesum owner-mode=$rulemode etc-rules=', report)
 
 
 class Paths(unittest.TestCase):
