@@ -242,7 +242,10 @@ broadcasts with an account sequence mismatch. A request for the sequence the cha
 as a repeat. A request for the sequence after it is signed, and the chain then refuses it.
 
 **What it does:** `regalia-kms -recover-cosmos-sequence` moves the account's next expected sequence
-back to the sequence a trusted chain observation reports.
+back to the sequence a trusted chain observation reports. One explicit acknowledgement,
+`-acknowledge-below-first-reservation`, also re-anchors the account below the first sequence this
+journal ever reserved for it (a too-high first request, or a stale or mistyped observation); without
+it the op never goes below that floor.
 
 **The observation is not authenticated.** The operator types it, and `account-query` is the
 operator's statement of where it came from. Nothing checks a node signature, a light-client proof
@@ -278,6 +281,7 @@ nonce and no quota.
 | `-operator` | your name, recorded in both journals |
 | `-failed-request-id` | the `request_id` of the failed request's audit records |
 | `-acknowledge-orphaned-signatures` | required only when the journal authorized signatures above the observed sequence (see "Orphaned signatures" below); give it only after reviewing the listed signatures |
+| `-acknowledge-below-first-reservation` | required only when the observed sequence is below the first this journal ever reserved for the account (a too-high first request, or a stale or mistyped observation); it re-anchors the account to that trusted observation (see "Below the first reserved sequence" below) and still requires `-acknowledge-orphaned-signatures` |
 
 **Steps:**
 
@@ -344,7 +348,7 @@ is recorded as exactly one denial, and never as an allowed intent (`TestTheSeque
 | the observed sequence is ahead of the journal's | sequences were spent that this KMS never reserved: the key signed somewhere else, or the observation is wrong. This is an incident to escalate, not a recovery (`TestARecoveryNeverMovesTheSequenceForward`) |
 | the observed sequence equals the journal's | nothing is wedged (`TestARecoveryIsRefusedWhenThereIsNothingToRecover`) |
 | no reservation for the account yet | nothing to recover: the first request's sequence is taken as it is |
-| below the first sequence the journal ever reserved for the account | nothing anchors that first sequence to the chain: it is whatever the account's first request carried. Below it the journal holds no reservation that explains the observation: it is of another chain, from a stale node, or a typo, or the first request carried a sequence above the chain's. **That last case is not recoverable by this op**: the account stays wedged (closed: nothing signs twice) until a below-floor path exists (regalia-kms-n4xu) (`TestARecoveryBelowTheFirstReservedSequenceIsRefused`) |
+| below the first sequence the journal ever reserved for the account, without `-acknowledge-below-first-reservation` | nothing anchors that first sequence to the chain: it is whatever the account's first request carried. Below it the journal holds no reservation that explains the observation: it is of another chain, from a stale node, or a typo, or the first request carried a sequence above the chain's. The explicit `-acknowledge-below-first-reservation` acknowledgement re-anchors the account to that trusted observation (below); it is required when and only when the observation is below the floor (`TestARecoveryBelowTheFirstReservedSequenceIsRefused`, `TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount`) |
 | a height not above the last recovery's height for the account, or a sequence below the one that recovery observed | a stale or reused observation (`TestARecoveryRefusesAStaleObservation`) |
 | signatures were authorized above the observed sequence, without `-acknowledge-orphaned-signatures` | they become executable once the observed slot is filled, so re-requesting their intents could execute them twice (`TestARecoveryOverOrphanedSignaturesNeedsAcknowledgementAndListsThem`) |
 | the recovery's widest audit outcome would exceed the audit journal's 512 characters (a long policy id, chain id, source or request id) | otherwise its success record would be refused by the audit journal after the recovery event is durable. The denial records the lengths, not the detail (`TestARecoveryWhoseOutcomeWouldOverflowTheAuditIsRefusedFirst`) |
@@ -377,6 +381,33 @@ every transaction that can execute was authorized and charged by the journal
 (`TestARecoveryFreesNoNonceAndNoQuota`). The drill signs, has CheckTx refuse, recovers, and signs
 again. It then rebroadcasts the signature issued before the recovery and checks that the chain
 refuses it (`TestTheSequenceRecoveryDrill`).
+
+**Below the first reserved sequence (regalia-kms-n4xu).** Nothing anchors an account's first
+sequence to the chain: the first reservation takes whatever the account's first request carried, and
+no commissioning step observes the chain. A first request that carried a sequence above the chain's
+-- refused at CheckTx, for example -- leaves the journal AHEAD of the chain with no path back: every
+recovery is refused, because none may go below the first sequence this journal reserved. The account
+is wedged (closed: nothing signs twice, it only stops signing). The explicit
+`-acknowledge-below-first-reservation` acknowledgement is the operator's way out:
+
+- It applies **only below the floor** -- when the observed sequence is below the first this journal
+  ever reserved. That is a backward move, so it can never move the sequence forward and can never
+  make a sequence sign twice: the journal re-anchors to the observed sequence, so the observed
+  sequence is the only next signature, and every higher sequence is refused until it is next.
+- It still requires `-acknowledge-orphaned-signatures`, because every signature the journal
+  authorized above the observation stays valid on chain and is listed, as for any recovery.
+- It does **not** waive the other rules: the observation must still be below the journal's
+  expectation, at a height newer than the account's last recovery, and not lower than that
+  recovery's observation. In particular it cannot correct a mistaken earlier recovery -- the
+  never-decreases rule still applies (the "too high" case above, `regalia-kms-n4xu`'s sibling, is a
+  separate path).
+- It is audited. The acknowledgement is a field of the policy journal's recovery event (hash-chained,
+  re-checked at every open and verification), and every audit record of the recovery -- the
+  `sequence-recovery-requested`, the `sequence-recovered expected_before=<old>`, and the refusal when
+  it is not given -- carries `acknowledged_below_first_reservation=` and the observed sequence, so
+  the re-anchor's old and new sequences are in the same record.
+  (`TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount`,
+  `TestABelowFirstReservationRecoveryIsAuditedAndReanchorsWithoutDoubleSigning`)
 
 **What is audited.** The op writes these records to the audit journal, each with operation
 `cosmos-sequence-recovery`, principal `operator:<name>` and the object. **No client-chosen or refused
@@ -422,11 +453,13 @@ retry cannot accidentally reuse it.
 
 The current policy does not query a live chain, and nothing anchors an account's first sequence to
 it: the first reservation takes whatever sequence the account's first request carried. A first
-request that carried a sequence above the chain's leaves the account wedged with no recovery by the
-procedure above, which refuses to go below the first reserved sequence (the below-floor path is
-regalia-kms-n4xu). Keep the active/passive signer state and policy journal together through
-failover. After the first reservation, the only way to move an account's expected sequence is the
-sequence recovery procedure above, and it only moves it back.
+request that carried a sequence above the chain's leaves the account wedged ahead of the chain; the
+sequence recovery procedure above recovers it **only with**
+`-acknowledge-below-first-reservation`, because otherwise it refuses to go below the first reserved
+sequence (regalia-kms-n4xu, "Below the first reserved sequence" above). Keep the active/passive
+signer state and policy journal together through failover. After the first reservation, the only way
+to move an account's expected sequence is the sequence recovery procedure above, and it only moves
+it back.
 
 ## Hardware qualification command
 

@@ -361,6 +361,7 @@ func TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount(
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer state.Close()
 	ctx := context.Background()
 	// A FRESH ACCOUNT whose first request carried 100, then 101: the chain never used either (both
 	// refused at CheckTx), so the journal expects 102 and holds 100, 101 live above the chain's 95.

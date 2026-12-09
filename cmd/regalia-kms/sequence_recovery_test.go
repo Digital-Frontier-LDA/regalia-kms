@@ -452,6 +452,123 @@ func TestARecoveryOverOrphanedSignaturesNeedsAcknowledgementAndListsThem(t *test
 	d.stop()
 }
 
+// THE BELOW-FIRST-RESERVATION DRILL (regalia-kms-n4xu): A TOO-HIGH FIRST REQUEST, AUDITED END TO END.
+// The account's first request carries 100, the chain expects 95: CheckTx refuses it, and the journal
+// is wedged AHEAD of the chain with no path back below the first sequence it reserved. The op
+// refuses until the operator acknowledges, then re-anchors to the trusted observation of 95. Every
+// record of that recovery names the flag and the old and new sequences, 95 signs next, and the old
+// signatures for 100 and 101 are refused by the chain: a sequence signs at most once.
+func TestABelowFirstReservationRecoveryIsAuditedAndReanchorsWithoutDoubleSigning(t *testing.T) {
+	d := newSequenceDrill(t)
+	d.chain.next = 95
+	d.start()
+	// 1. THE FIRST REQUEST CARRIES A SEQUENCE ABOVE THE CHAIN'S, AND CHECKTX REFUSES IT. The journal
+	// spends 100; the chain still expects 95.
+	first, decision, failedRequest := d.sign(100, "nonce_below_floor_first_100")
+	if !decision.Allowed {
+		t.Fatalf("the first request was refused by the policy, so the wedge cannot arise: %#v", decision)
+	}
+	d.chain.refuseOne = "insufficient fees"
+	if err := d.chain.broadcast(first); err == nil || d.chain.next != 95 {
+		t.Fatalf("the drill's CheckTx refusal did not happen as staged: err=%v next=%d", err, d.chain.next)
+	}
+	// 2. THE WEDGE, ONE STEP DEEPER: the journal signs 101, which the chain cannot use while 95 is
+	// unfilled.
+	next101, decision, _ := d.sign(101, "nonce_below_floor_second_101")
+	if !decision.Allowed {
+		t.Fatalf("sequence 101 was refused by the policy: %#v", decision)
+	}
+	if err := d.chain.broadcast(next101); err == nil {
+		t.Fatal("the chain executed 101 while it expected 95")
+	}
+	d.stop()
+
+	base := sequenceRecoveryInput{
+		ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+		ObservedNext: d.chain.next, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+		Operator: "drill-operator", FailedRequestID: failedRequest,
+	}
+	// 3. WITHOUT THE ACKNOWLEDGEMENT: refused as below-first-reservation, audited as one denial that
+	// names the rule.
+	if _, err := d.recover(base); !errors.Is(err, policy.ErrSequenceRecovery) || !strings.Contains(err.Error(), "below the first sequence") {
+		t.Fatalf("a below-floor recovery without the acknowledgement was not refused: %v", err)
+	}
+	// And it still needs the orphan acknowledgement, because 100 and 101 are both above 95 and stay
+	// live.
+	base.AcknowledgeBelowFirstReservation = true
+	if _, err := d.recover(base); !errors.Is(err, policy.ErrSequenceRecovery) || !strings.Contains(err.Error(), "orphaned signatures") {
+		t.Fatalf("a below-floor recovery over live signatures without the orphan acknowledgement was not refused: %v", err)
+	}
+	base.AcknowledgeOrphans = true
+
+	// 4. WITH BOTH ACKNOWLEDGEMENTS: the recovery re-anchors the account to the observation.
+	out, err := d.recover(base)
+	if err != nil {
+		t.Fatalf("the acknowledged below-floor recovery was refused: %v", err)
+	}
+	if !strings.Contains(out, "now expects sequence 95 (the journal expected 102)") {
+		t.Fatalf("the recovery did not report the re-anchor:\n%s", out)
+	}
+
+	// 5. THE RECOVERY IS AUDITED: every record that carries the detail names the flag and the new
+	// sequence; the applied recovery's outcome names the old sequence (expected_before) as well, so
+	// the re-anchor -- old 102, new 95 -- is audited together. The orphan records carry the live
+	// signatures (100 and 101), not the detail.
+	records := d.recoveryRecords() // audit.VerifyIntegrity passes inside
+	if got := outcomesOf(records); got != "sequence-recovery-refused,sequence-recovery-refused,sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-orphan,sequence-recovered" {
+		t.Fatalf("recovery audit records\n got %s", got)
+	}
+	for _, index := range []int{0, 1, 2, 5} {
+		if !strings.Contains(records[index].Outcome, "acknowledged_below_first_reservation=") ||
+			!strings.Contains(records[index].Outcome, "observed_next_sequence=95") {
+			t.Errorf("recovery record %d does not name the flag and the new sequence: %+v", index, records[index])
+		}
+	}
+	if recovered := records[5]; recovered.Decision != "allow" || !strings.Contains(recovered.Outcome, "expected_before=102") ||
+		!strings.Contains(recovered.Outcome, "acknowledged_below_first_reservation=true") {
+		t.Errorf("the recovery's outcome record does not name the old sequence and the flag: %+v", recovered)
+	}
+	for _, index := range []int{0, 1, 2} {
+		if strings.Contains(records[index].Outcome, "expected_before=") {
+			t.Errorf("recovery record %d is not the outcome record but names expected_before: %+v", index, records[index])
+		}
+	}
+	if refused := records[1]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "rule=unacknowledged-orphans") {
+		t.Errorf("the second denial does not name the orphan rule: %+v", refused)
+	}
+	if !strings.Contains(records[3].Outcome, "sequence=100 nonce_hex=") || !strings.Contains(records[4].Outcome, "sequence=101 nonce_hex=") {
+		t.Errorf("the orphan records do not name the live signatures:\n%s\n%s", records[3].Outcome, records[4].Outcome)
+	}
+	// The below-floor acknowledgement is journaled too: the event is re-checked at every open.
+	if summary, err := policy.VerifyState(d.statePath); err != nil || summary.SequenceRecoveries != 1 {
+		t.Fatalf("the below-floor recovery is not in force in the policy journal: %+v %v", summary, err)
+	}
+
+	// 6. 95 SIGNS NEXT, and the old signatures for 100 and 101 are refused by the chain: a sequence
+	// signs at most once.
+	d.start()
+	if _, decision, _ := d.sign(95, "nonce_below_floor_first_100"); decision.Allowed || decision.Code != policy.CodeReplay {
+		t.Fatalf("after the re-anchor the first request's nonce was spendable again: %#v", decision)
+	}
+	recovered95, decision, _ := d.sign(95, "nonce_below_floor_recovered_95")
+	if !decision.Allowed {
+		t.Fatalf("after the below-floor re-anchor sequence 95 did not sign: %#v", decision)
+	}
+	if err := d.chain.broadcast(recovered95); err != nil {
+		t.Fatalf("the re-anchored transaction was refused by the chain: %v", err)
+	}
+	if err := d.chain.broadcast(first); err == nil {
+		t.Fatal("the old signature for 100 executed after the re-anchor: a sequence signed twice")
+	}
+	if err := d.chain.broadcast(next101); err == nil {
+		t.Fatal("the old signature for 101 executed after the re-anchor: a sequence signed twice")
+	}
+	if len(d.chain.executed) != 1 {
+		t.Fatalf("the chain executed %d transactions, want only the re-anchored 95", len(d.chain.executed))
+	}
+	d.stop()
+}
+
 // S2: A FAULT AFTER THE APPEND IS INDETERMINATE, NEVER "REFUSED". The high-water mark cannot be
 // written after the recovery event is durable; the op prints and audits an indeterminate outcome,
 // and the recovery is in force (the journal verifies with it).
@@ -838,6 +955,15 @@ func TestTheRecoveryFlagsAreAllRequiredAndNumbersAreDecimal(t *testing.T) {
 	// 0 is a real account number and a real sequence, so it must parse as 0, not as "absent".
 	if input.AccountNumber != 0 || input.ObservedNext != 0 || input.ObservedHeight != 12 || input.ObjectID != "wallet" {
 		t.Fatalf("parsed %+v", input)
+	}
+	// The acknowledgement flags are optional and default to absent: an operator who does not type
+	// -acknowledge-orphaned-signatures or -acknowledge-below-first-reservation is not giving them.
+	if input.AcknowledgeOrphans || input.AcknowledgeBelowFirstReservation {
+		t.Fatalf("the acknowledgement flags were not absent by default: %+v", input)
+	}
+	complete.acknowledgeBelowFirstReservation = true
+	if input, err := parseSequenceRecoveryFlags(complete); err != nil || !input.AcknowledgeBelowFirstReservation {
+		t.Fatalf("-acknowledge-below-first-reservation did not parse: %+v %v", input, err)
 	}
 	missing := complete
 	missing.observedHeight, missing.operator = "", ""

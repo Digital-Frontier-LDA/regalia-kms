@@ -114,6 +114,7 @@ func run() error {
 	flag.StringVar(&recoveryFlags.operator, "operator", "", "-recover-cosmos-sequence: the name of the operator running the recovery")
 	flag.StringVar(&recoveryFlags.failedRequestID, "failed-request-id", "", "-recover-cosmos-sequence: the request id of the signature that did not land")
 	flag.BoolVar(&recoveryFlags.acknowledgeOrphans, "acknowledge-orphaned-signatures", false, "-recover-cosmos-sequence: proceed although signatures were issued above the observed sequence; they stay live, and their intents must never be re-requested at another sequence")
+	flag.BoolVar(&recoveryFlags.acknowledgeBelowFirstReservation, "acknowledge-below-first-reservation", false, "-recover-cosmos-sequence: proceed although the observed sequence is below the first this journal reserved for the account (a too-high first request, or a stale or mistyped observation): it re-anchors the account to that trusted observation, moves it only back, and still requires -acknowledge-orphaned-signatures")
 	flag.Parse()
 
 	// AN AUDIT TRAIL NOBODY CAN CHECK IS TAMPER-EVIDENT ONLY IN PRINCIPLE.

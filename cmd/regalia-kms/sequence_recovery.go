@@ -46,18 +46,22 @@ const auditFieldLimit = 512
 // widestRecoveryOutcome is the length of the longest outcome a recovery with this detail can
 // record: the success record, with expected_before at its widest (20 digits). Every other record
 // fits: the intent and indeterminate records are shorter, an orphan record does not carry the
-// detail and is at most 436 characters (liveSignatureLine), and a refusal records its rule and
-// lengths only. So a recovery that passes this bound is never refused by the audit journal for
-// length after its event is durable.
+// detail and is at most 436 characters (liveSignatureLine), and a refusal records its rule, the
+// two acknowledgement flags and lengths only, the raw values being replaced by their lengths, so
+// it is shorter than the success record that carries them. So a recovery that passes this bound is
+// never refused by the audit journal for length after its event is durable.
 func widestRecoveryOutcome(detail string) int {
 	return len(fmt.Sprintf("sequence-recovered expected_before=%d %s", ^uint64(0), detail))
 }
 
 // recoveryDetail is what every record of a recovery says about it: the observation, the failed
-// request and the policy it was checked under.
+// request and the policy it was checked under. Every recovery that uses
+// -acknowledge-below-first-reservation carries its new sequence (observed_next_sequence) and its
+// old one (expected_before, on the outcome record) here, so the flag's use is audited with the
+// re-anchor it changed.
 func recoveryDetail(input sequenceRecoveryInput, policyID string) string {
-	return fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t",
-		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans)
+	return fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t",
+		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans, input.AcknowledgeBelowFirstReservation)
 }
 
 // errRecoveryAppliedUnaudited is a recovery whose event is durable and in force in the policy
@@ -132,13 +136,19 @@ type sequenceRecoveryInput struct {
 	// AcknowledgeOrphans is -acknowledge-orphaned-signatures: required when the journal authorized
 	// signatures above the observed sequence (they stay live; see COSMOS-SUPPORT.md).
 	AcknowledgeOrphans bool
+	// AcknowledgeBelowFirstReservation is -acknowledge-below-first-reservation: required when and
+	// only when the observed sequence is below the first this journal ever reserved for the account
+	// (a too-high first request, or a stale or mistyped observation). It re-anchors the account to
+	// the observation (a backward move that can never sign twice) and still requires the orphan
+	// acknowledgement, because every signature above the observation stays live.
+	AcknowledgeBelowFirstReservation bool
 }
 
 // sequenceRecoveryFlags are the raw flag values. The numbers are taken as strings so that an absent
 // flag is distinguishable from 0, which is a real account number and a real sequence.
 type sequenceRecoveryFlags struct {
 	objectID, chainID, accountNumber, observedNext, observedHeight, source, operator, failedRequestID string
-	acknowledgeOrphans                                                                                bool
+	acknowledgeOrphans, acknowledgeBelowFirstReservation                                              bool
 }
 
 func parseSequenceRecoveryFlags(raw sequenceRecoveryFlags) (sequenceRecoveryInput, error) {
@@ -156,7 +166,8 @@ func parseSequenceRecoveryFlags(raw sequenceRecoveryFlags) (sequenceRecoveryInpu
 		return sequenceRecoveryInput{}, fmt.Errorf("-recover-cosmos-sequence requires %s", strings.Join(missing, ", "))
 	}
 	input := sequenceRecoveryInput{ObjectID: raw.objectID, ChainID: raw.chainID, Source: raw.source, Operator: raw.operator,
-		FailedRequestID: raw.failedRequestID, AcknowledgeOrphans: raw.acknowledgeOrphans}
+		FailedRequestID: raw.failedRequestID, AcknowledgeOrphans: raw.acknowledgeOrphans,
+		AcknowledgeBelowFirstReservation: raw.acknowledgeBelowFirstReservation}
 	for _, number := range []struct {
 		name  string
 		value string
@@ -261,6 +272,7 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 		ObservedHeight: input.ObservedHeight, Source: input.Source, Operator: input.Operator,
 		FailedRequestID: input.FailedRequestID, RecordedAt: at.Format("2006-01-02T15:04:05Z"),
 		AcknowledgedOrphanedSignatures: input.AcknowledgeOrphans,
+		AcknowledgedBelowFirstReservation: input.AcknowledgeBelowFirstReservation,
 	}
 	detail := recoveryDetail(input, policyID)
 	record := func(decision, outcome string) error {
@@ -352,8 +364,8 @@ func refusedRecord(err error, input sequenceRecoveryInput, policyID string) stri
 	if rule == "" {
 		rule = "unclassified"
 	}
-	return fmt.Sprintf("sequence-recovery-refused rule=%s account_number=%d observed_next_sequence=%d observed_height=%d acknowledged_orphaned_signatures=%t chain_id_length=%d source_length=%d failed_request_id_length=%d policy_id_length=%d",
-		rule, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.AcknowledgeOrphans,
+	return fmt.Sprintf("sequence-recovery-refused rule=%s account_number=%d observed_next_sequence=%d observed_height=%d acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t chain_id_length=%d source_length=%d failed_request_id_length=%d policy_id_length=%d",
+		rule, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.AcknowledgeOrphans, input.AcknowledgeBelowFirstReservation,
 		len(input.ChainID), len(input.Source), len(input.FailedRequestID), len(policyID))
 }
 

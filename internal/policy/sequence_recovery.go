@@ -16,9 +16,10 @@ package policy
 // THE OBSERVATION IS NOT AUTHENTICATED. The operator types it: nothing checks a node signature, a
 // light-client proof or the height. What bounds it is the rules below, and they compare it with the
 // JOURNAL, never with the chain: a wrong value that passes them can only move the sequence BACK
-// from what the journal expects, to no lower than the account's first reserved sequence and the
-// last recovery's observation. It is not thereby close to the chain's true value (see the end of
-// this comment).
+// from what the journal expects, to no lower than the account's first reserved sequence (unless the
+// operator acknowledges a below-first-reservation re-anchor, regalia-kms-n4xu) and the last
+// recovery's observation. It is not thereby close to the chain's true value (see the end of this
+// comment).
 //
 // REPLAY AND DOUBLE EXECUTION, ARGUED PER INTENT, NOT PER SLOT. The chain executes at most one
 // transaction per account sequence, so no SLOT runs twice. That is not enough: an INTENT (a transfer
@@ -43,13 +44,17 @@ package policy
 //     so a chain that is ahead means the key signed somewhere else, or the observation is wrong. That
 //     is an incident to escalate, not a wedge to clear, and skipping would leave a gap unsignable;
 //   - land on the value the journal already expects: nothing is wedged;
-//   - go below the first sequence this journal ever reserved for the account. NOTHING ANCHORS THAT
+//   - go below the first sequence this journal ever reserved for the account, UNLESS the operator
+//     gives the explicit AcknowledgedBelowFirstReservation (regalia-kms-n4xu). NOTHING ANCHORS THAT
 //     FIRST SEQUENCE TO THE CHAIN: Evaluate takes the first request's sequence as it is, and no
 //     commissioning step observes the chain. Below the floor the journal holds no reservation that
 //     explains the observation: it is of another chain, from a stale node, mistyped -- or the
-//     account's first request carried a sequence above the chain's. That last case is NOT
-//     recoverable by this op: the account stays wedged (closed: nothing signs twice, the account
-//     only stops signing) until a below-floor path exists (regalia-kms-n4xu);
+//     account's first request carried a sequence above the chain's, which wedges the account. The
+//     acknowledgement is the audited path for that last case: it re-anchors the account to the
+//     observation (a backward move, so it can never sign twice), and it still requires the orphan
+//     acknowledgement, because every signature above the observation stays live on chain. It does
+//     NOT correct a mistaken EARLIER recovery: the never-decreases rule below that recovery still
+//     applies;
 //   - reuse or go back on an earlier recovery's observation: a later recovery needs a greater height,
 //     and may not report a lower sequence than the earlier observation did;
 //   - come from anything but an account query: a broadcast or CheckTx answer is produced by whoever
@@ -251,9 +256,23 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 		return refuseRecovery("forward", "the chain reports next sequence %d, ahead of the %d this journal expects: sequences were spent that this KMS never reserved (the key signed somewhere else) or the observation is wrong. This is an incident to escalate, not a recovery",
 			observed, expected)
 	}
+	// THE ONLY RULE THE BELOW-FIRST-RESERVATION ACKNOWLEDGEMENT WAIVES (regalia-kms-n4xu). Nothing
+	// anchors an account's first sequence to the chain: Evaluate takes the first request's sequence
+	// as it is, so a too-high first request can wedge the account with every recovery refused. The
+	// acknowledgement lets a trusted observation re-anchor the account below the floor. It applies
+	// ONLY below the floor: observed < floor < expected, so it is necessarily a BACKWARD move and
+	// can never go forward or land on the expected value (those are the rules above, checked and
+	// not waived). It does not waive the stale-height or never-decreases rules (below), so it cannot
+	// be used to correct an earlier recovery's mistaken observation. The signatures above the
+	// observation stay live, so the orphan rule still applies and still needs its own
+	// acknowledgement. A below-floor move never makes a sequence sign twice: the journal re-anchors
+	// to observed-1, so observed is the only next signature, and every higher sequence is refused
+	// by the monotonic rule at Reserve until it is the next.
 	if floor, ok := state.sequenceFloors[key]; ok && observed < floor {
-		return refuseRecovery("below-first-reservation", "the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's, which this op cannot recover (regalia-kms-n4xu)",
-			observed, floor)
+		if !recovery.AcknowledgedBelowFirstReservation {
+			return refuseRecovery("below-first-reservation", "the chain reports next sequence %d, below the first sequence this journal reserved for the account (%d): the observation is of another chain, from a stale node or mistyped, or the account's first request carried a sequence above the chain's. The explicit -acknowledge-below-first-reservation acknowledgement re-anchors the account to that trusted observation (regalia-kms-n4xu)",
+				observed, floor)
+		}
 	}
 	if last, ok := state.recoveries[key]; ok {
 		if recovery.ObservedHeight <= last.height {
