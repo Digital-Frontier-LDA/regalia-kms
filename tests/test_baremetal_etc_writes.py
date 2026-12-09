@@ -385,6 +385,13 @@ MUTANTS = [
     ("shell systemctl with --root=/ in an unquoted multi-word variable (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nOPT=\'--root=/ --quiet\'; systemctl enable $OPT x.service\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # an unresolved word before -- could be an option such as -t: every operand is a possible destination (r1s.7)
+    ("shell cp with an option in a variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nOPT=-t; cp "$OPT" /etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv cp with a non-literal option (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run, opt):\n    run(["cp", opt, "/etc/regalia", "/tmp/a"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
