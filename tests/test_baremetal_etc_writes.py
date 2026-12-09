@@ -219,6 +219,10 @@ MUTANTS = [
     ("python argv systemctl --root with a non-literal value (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted(run, target_root):\n    run(["systemctl", "--root", target_root, "enable", "x.service"])\n'),
      "/etc/systemd/system", "deploy/baremetal/node.py"),
+    # an attached -t keeps its path's leading slash (regalia-kms-r1s.7): -t/etc/x names /etc/x, not etc/x
+    ("python argv cp -t/ an attached target (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["cp", "-t/etc/regalia", "/tmp/x"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
