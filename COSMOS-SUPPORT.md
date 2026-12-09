@@ -355,8 +355,9 @@ is recorded as exactly one denial, and never as an allowed intent (`TestTheSeque
 | an operator name the audit journal would refuse (a control character, or PRIVATE KEY or AGE-SECRET-KEY in any letter case) | it is every record's principal, so it is refused before any journal is opened (`TestAnOperatorNameTheAuditWouldRefuseIsRefusedBeforeAnyJournalIsOpened`) |
 | no sign policy for the object lists the chain and account | a mistyped chain ID or account number |
 | a source other than `account-query` | a broadcast or CheckTx answer is not an observation (`TestARecoveryRefusesAnUntrustedObservationSource`) |
-| the observed sequence is ahead of the journal's | sequences were spent that this KMS never reserved: the key signed somewhere else, or the observation is wrong. This is an incident to escalate, not a recovery (`TestARecoveryNeverMovesTheSequenceForward`) |
+| the observed sequence is ahead of the journal's (except as in the next two rows) | sequences were spent that this KMS never reserved: the key signed somewhere else, or the observation is wrong. This is an incident to escalate, not a recovery (`TestARecoveryNeverMovesTheSequenceForward`) |
 | the observed sequence is ahead of the journal's, and every sequence it skips is one this journal signed before a below-first-reservation re-anchor, without `-acknowledge-orphaned-slots-executed` | those slots were spent on chain, so the account may move across them -- but only with that acknowledgement, and only across them (`TestTheOrphanedSlotsOfABelowFirstReservationReanchorAreNeverSignedAgain`, `TestAForwardMoveCrossesOnlyTheOrphanedSlots`) |
+| the observed sequence is inside a recorded orphaned range (past its first slot, at or below its last), with or without `-acknowledge-orphaned-slots-executed` | only some of the orphaned slots landed: the chain spent only slots this journal signed, so it is no incident, but the slots from the observed one to the last of the range are still to land. The refusal (`orphaned-slots-pending`) names them; recover to the slot after the range only once they execute (`TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest`) |
 | the observed sequence equals the journal's | nothing is wedged (`TestARecoveryIsRefusedWhenThereIsNothingToRecover`) |
 | no reservation for the account yet | nothing to recover: the first request's sequence is taken as it is |
 | below the first sequence the journal ever reserved for the account, without `-acknowledge-below-first-reservation` | nothing anchors that first sequence to the chain: it is whatever the account's first request carried. Below it the journal holds no reservation that explains the observation: it is of another chain, from a stale node, or a typo, or the first request carried a sequence above the chain's. The explicit `-acknowledge-below-first-reservation` acknowledgement re-anchors the account to that trusted observation (below); it is required when and only when the observation is below the floor (`TestARecoveryBelowTheFirstReservedSequenceIsRefused`, `TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount`) |
@@ -497,8 +498,9 @@ sequence recovery procedure above recovers it **only with**
 `-acknowledge-below-first-reservation`, because otherwise it refuses to go below the first reserved
 sequence (regalia-kms-n4xu, "Below the first reserved sequence" above). Keep the active/passive
 signer state and policy journal together through failover. After the first reservation, the only way
-to move an account's expected sequence is the sequence recovery procedure above, and it only moves
-it back.
+to move an account's expected sequence is the sequence recovery procedure above, and it moves it
+back, and forward only across exactly a recorded orphaned range, once every slot in it has executed,
+with `-acknowledge-orphaned-slots-executed`.
 
 ## Hardware qualification command
 
