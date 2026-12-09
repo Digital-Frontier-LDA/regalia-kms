@@ -132,6 +132,13 @@ MUTANTS = [
     ("generator writes /etc instead of its output directory (r1s.8)", lambda: mutate("deploy/baremetal/generators/regalia-kms-credentials",
         'mkdir -p "$out/regalia-kms.service.d"', 'out=/etc/systemd/system; mkdir -p "$out/regalia-kms.service.d"'),
      "/etc/systemd/system/regalia-kms.service.d", "deploy/baremetal/generators/regalia-kms-credentials"),
+    # --root=/ is THIS host's own root (regalia-kms-r1s.10): the systemctl writes this host's /etc/systemd/system
+    ("shell systemctl --root=/ writes this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/ enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv systemctl --root=/ writes this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["systemctl", "--root=/", "enable", "x.service"])\n'),
+     "/etc/systemd/system", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -161,6 +168,11 @@ NO_OPS = [
         '\ncp /etc/regalia/node.json /tmp/node.json\ninstall -m 0644 /etc/regalia/node.json /tmp/node.json\n')),
     ("shell a quoted operator is data, not a redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nprintf \'%s\\n\' \'example > /etc/regalia/node.json\'\n')),
+    # --root=/mnt is ANOTHER tree (regalia-kms-r1s.10): its /etc/systemd/system is not this host's
+    ("shell systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/mnt enable x.service\n')),
+    ("python argv systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _noop(run):\n    run(["systemctl", "--root=/mnt", "enable", "x.service"])\n')),
 ]
 
 
