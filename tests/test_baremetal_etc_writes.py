@@ -414,6 +414,25 @@ MUTANTS = [
     ("shell assignment-only command overwrites variable before opening its redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/tmp/out; D=/etc/regalia/node.json > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # fail closed: unclosed quotes, unclosed substitutions, and unterminated heredocs are reported as unparsed (r1s.7)
+    ("shell unclosed double quote at EOF is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\necho "never closes\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unclosed single quote at EOF is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\necho 'never closes\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unclosed $( at end of logical line is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=$(echo never closes\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unclosed backtick at end of logical line is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=`echo never closes\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unterminated <<EOF heredoc is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncat <<EOF\nhello\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unterminated <<-EOF heredoc is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncat <<-EOF\n\thello\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -461,6 +480,11 @@ NO_OPS = [
         '\nmode=--runtime; systemctl enable "$mode" x\n')),
     ("shell a literal systemctl --runtime (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nsystemctl enable --runtime x.service\n')),
+    # closed multi-line single quotes and terminated heredocs stay clean (r1s.7)
+    ("shell closed multi-line single-quoted string passes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nx='line 1\nline 2'\n")),
+    ("shell terminated <<EOF and <<-EOF heredocs pass (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\ncat <<EOF\nhello\nEOF\ncat <<-TAB\n\thello\n\tTAB\n")),
 ]
 
 
@@ -541,6 +565,27 @@ class EtcWrites(unittest.TestCase):
         match = etc_writes._REDIR_STRIP.search('> "a\\"b" /tmp/c')
         self.assertIsNotNone(match)
         self.assertEqual(match.group(0), '> "a\\"b"')
+
+    def test_unparsed_findings_name_their_reason(self):
+        cases = [
+            ('echo "never closes\n', "unclosed double quote"),
+            ("echo 'never closes\n", "unclosed single quote"),
+            ("x=$(echo never closes\n", "unclosed command substitution"),
+            ("x=`echo never closes\n", "unclosed backtick"),
+            ("cat <<EOF\nhello\n", "unterminated here-document"),
+            ("cat <<-EOF\n\thello\n", "unterminated here-document"),
+        ]
+        for snippet, expected_reason in cases:
+            with self.subTest(reason=expected_reason, snippet=snippet):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                unparsed = [f for f in found if f.path == "(unparsed)" and f.entry == "(unparsed)"]
+                self.assertTrue(unparsed, "expected (unparsed) finding for %r, got %r" % (snippet, found))
+                self.assertTrue(any(expected_reason in f.how for f in unparsed),
+                                "expected reason %r in %r" % (expected_reason, unparsed))
+
+    def test_python_syntax_error_fails_closed(self):
+        with self.assertRaises(AssertionError):
+            etc_writes.scan(overrides=mutate("deploy/baremetal/node.py", None, "\ndef _broken(:\n"))
 
 
 if __name__ == "__main__":
