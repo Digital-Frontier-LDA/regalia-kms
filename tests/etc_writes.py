@@ -344,22 +344,66 @@ def _written_args(command, words):
         return [i for i, w in enumerate(words) if w is None or not w.startswith("-")] if any(
             w and (w == "-i" or w.startswith("-i") or w == "--in-place") for w in words) else []
     if command in COPY_COMMANDS:            # a copy READS its source: it writes its destination (regalia-kms-r1s.7)
-        return _copy_written(words)
+        return _copy_written(command, words)
     return [i for i, w in enumerate(words) if w is None or not w.startswith("-") or "/" in w]
 
 
-def _copy_written(words):
-    """The indices of the arguments a copy writes: its destination (the last operand, or the -t/--target-directory
-    it names), never its source."""
+# options that carry a VALUE (not a path): the value is not an operand. install uses them (-m 0644, -o user, ...);
+# cp does not (its short options are flags), so a flag-then-path cp never loses an operand
+INSTALL_VALUE_OPTIONS = {"-m", "--mode", "-g", "--group", "-o", "--owner", "-p", "--preserve", "-s", "--strip-trailing-slash"}
+
+
+def _copy_written(command, words):
+    """The indices of the arguments a copy writes: its destination, never its source (regalia-kms-r1s.7). A copy
+    writes its destination (the last operand, or the -t/--target-directory it names); install -d/--directory writes
+    EVERY operand (it makes each a directory). GNU coreutils forms: -t may be attached or combined (-t/etc/x, -at,
+    -Dt) or be --target-directory(=path), and an option with a value may come after the operands (install x dst
+    -m 0644)."""
+    value_options = INSTALL_VALUE_OPTIONS if command == "install" else frozenset()
+    directory = False
+    target = []
+    operands = []
+    prev_was_value_option = False
     for i, w in enumerate(words):
         if w is None:
-            continue
-        if w in ("-t", "--target-directory"):
-            return [i + 1] if i + 1 < len(words) else []
-        if w.startswith("--target-directory="):
-            return [i]
-    operands = [i for i, w in enumerate(words) if w is None or not w.startswith("-")]
+            operands.append(i)
+            prev_was_value_option = False
+        elif w in ("-d", "--directory"):
+            directory = True
+        elif w == "-t" or w == "--target-directory":
+            target = [i + 1] if i + 1 < len(words) else []
+        elif w.startswith("-t/") or w.startswith("--target-directory/") \
+                or w.startswith("-t=") or w.startswith("--target-directory="):
+            target = [i]                       # the path is attached to the option
+        elif len(w) > 2 and w.startswith("-") and not w.startswith("--") and w.endswith("t") \
+                and "=" not in w and "/" not in w:
+            # a combined short-option cluster whose LAST option is -t: the value is the NEXT argument (-at, -Dt)
+            target = [i + 1] if i + 1 < len(words) else []
+        elif w in value_options:
+            prev_was_value_option = True       # its value follows; neither is an operand
+        elif w.startswith("-"):
+            prev_was_value_option = False
+        elif prev_was_value_option:
+            prev_was_value_option = False      # the value of the preceding option: not an operand
+        else:
+            operands.append(i)
+    if target:
+        return target
+    if directory:
+        return operands
     return [operands[-1]] if operands else []
+
+
+def _strip_path_prefix(word):
+    """The path an argument names, with a path-naming option's value prefix (--target-directory=, -t/, of=, ...)
+    and any quotes stripped so the path is judged: a quoted option is still that option (regalia-kms-r1s.7)."""
+    w = word.strip("\"'")
+    for prefix in ("--target-directory=", "--target-directory/", "-t=", "-t/"):
+        if w.startswith(prefix):
+            return w[len(prefix):]
+    if w.startswith("of="):
+        return w[len("of="):]
+    return w
 
 
 def module_constants(tree, resolver, modules_by_alias):
@@ -436,10 +480,12 @@ class _Scanner(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
-    def _judge(self, how, nodes, line):
+    def _judge(self, how, nodes, line, strip_prefix=False):
         for arg in nodes:
             for segments in self.resolver.values(arg, self._scope()):
                 text, complete = _segments_text(segments)
+                if strip_prefix:
+                    text = _strip_path_prefix(text)     # an argv option's value (cp --target-directory=/etc/x)
                 entry = per_host(text, complete)
                 if entry:
                     self.findings.append(Finding(self.name, line, text + ("" if complete else "..."), entry, how))
@@ -451,7 +497,7 @@ class _Scanner(ast.NodeVisitor):
         for arg in node.args:
             argv = _argv_writes(arg)
             if argv:
-                self._judge(argv[0], argv[1], node.lineno)
+                self._judge(argv[0], argv[1], node.lineno, strip_prefix=True)
             if isinstance(arg, (ast.List, ast.Tuple)) and len(arg.elts) >= 3 \
                     and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in arg.elts[:2]) \
                     and os.path.basename(arg.elts[0].value) in ("sh", "bash") and arg.elts[1].value == "-c":
@@ -774,8 +820,7 @@ def _scan_shell(text, name):
             if command_name in SHELL_WRITERS:
                 args = words[1:]
                 for i in _written_args(command_name, [w.strip("\"'") for w in args]):
-                    word = args[i]
-                    judge(word.split("=", 1)[1] if word.startswith(("of=", "--target-directory=")) else word, command_name)
+                    judge(_strip_path_prefix(args[i]), command_name)
     return findings
 
 
