@@ -373,6 +373,10 @@ MUTANTS = [
     ("shell cp with a redirection target containing an escaped space (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ncp /tmp/a /etc/regalia/node.json >/tmp/log\\ file\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a declaration's redirection is opened before the declaration changes the variable (r1s.7)
+    ("shell export's redirection is opened before export assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; export D=/tmp/out > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
