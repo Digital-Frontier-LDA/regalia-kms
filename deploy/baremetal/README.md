@@ -334,11 +334,15 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   (Debian's own `chrony.conf`, a package conffile, is never touched; `/etc/chrony` is where the
   distribution's AppArmor profile lets chronyd read) and conflicts with systemd-timesyncd: chronyd must be
   the only thing on the host that sets the clock. NTS cookies stay in chrony's own state directory
-  (`/var/lib/chrony`, 0750, `_chrony`'s). DNS for the servers' names is an `outbound` entry of the
-  site's, and the resolver is this host's file: on the verity image `/etc/resolv.conf` is a link to
-  `/var/lib/regalia-etc/resolv.conf` (the image has none: regalia-kms-r1s.6), which the operator writes with one
-  `nameserver` line, that entry's address (declare the server for both `udp` and `tcp` port 53, two `outbound` entries: a
-  truncated reply is retried over TCP); until it is written no name resolves and time is not authenticated; an NTS-KE server that hands out an NTP address outside its declared networks is dropped by the
+  (`/var/lib/chrony`, 0750, `_chrony`'s). DNS for the servers' names is the site's `outbound` entry named `dns`
+  (`udp` port 53, one address), with a `tcp` port 53 entry to the same address beside it (`dns-tcp` in
+  `site.example.json`: a truncated reply is retried over TCP). The resolver is this host's file: on the verity image
+  `/etc/resolv.conf` is a link to `/var/lib/regalia-etc/resolv.conf` (the image has none: regalia-kms-r1s.6), and
+  `enrol commit` writes it there, one `nameserver` line rendered from that entry (`sitecfg.resolv_conf`, as
+  `firewall.py` renders the ruleset; regalia-kms-r1s.14). The operator writes nothing. A site that names an NTS
+  server by host name and has no `dns` entry, or no `tcp` port 53 entry to its server, is refused by name at
+  `enrol commit` (nothing of the configuration is written) and by `regalia-site-check` (below): such a host would
+  never resolve the names, never authenticate time, and serve nothing. An NTS-KE server that hands out an NTP address outside its declared networks is dropped by the
   firewall and refused by authtime, so declare every network an operator uses. A host whose RTC is far off never authenticates, because
   NTS checks certificates against the clock: set the RTC by hand; `nocerttimecheck` is not used. A small root
   service asks chrony every 15 s and publishes the answer in `/run/regalia/authtime.json`; the other
@@ -863,7 +867,8 @@ the client are on the console with no kernel argument. It is not secret. When a 
   tunnels. `regalia-site-check.service`, a oneshot at boot that `regalia-wg-apply` `Requires=` and starts
   `After=`, compares every key the two hold (`node.site_compared()`: `host_ipv4` and `boot_mesh` today) and
   refuses on any difference, and when the document is missing or unreadable (bound with no `-`, so a missing
-  one fails the unit at setup). Either way the tunnels stay down. Its result is kept for the boot, through the
+  one fails the unit at setup). It also refuses, by name, a site configuration whose NTS servers' names cannot be
+  resolved: no `outbound` `dns` entry, or none for `tcp` port 53 beside it (`sitecfg.resolver`, regalia-kms-r1s.14). Either way the tunnels stay down. Its result is kept for the boot, through the
   ESP's idle unmount: the unit `Wants=` `efi.mount`, never `Requires=` it, so the automount's stop does not
   clear it and wg-apply's later runs never re-run it against a document a site-advance wrote since
   (regalia-kms-bcw); a failed or missing mount still fails it at setup, by the document's path.
