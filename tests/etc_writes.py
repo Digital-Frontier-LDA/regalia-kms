@@ -936,10 +936,17 @@ def _inline_script(words):
 
 
 def _expanded(word, variables, assigned):
-    """A shell word with its variables expanded: the word itself when it is known, its SOURCE text when it is not (so
-    that an option's own prefix is still read: an unresolved --root= stays another tree, regalia-kms-r1s.11)."""
+    """A shell word with its variables expanded: the word itself when it is known, None when it is not (so an
+    unresolved --root value counts as possibly this host's root, regalia-kms-r1s.10). An attached --root=/--image=
+    with an unresolved value keeps its option prefix with an empty (unknown) value."""
     text, complete = _expand(word, variables, assigned)
-    return text if complete else word.strip("\"'")
+    if complete:
+        return text
+    if text.startswith("--root="):
+        return "--root="
+    if text.startswith("--image="):
+        return "--image="
+    return None
 
 
 def _logical_lines(code, join_strings=True):
