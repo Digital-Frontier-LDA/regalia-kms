@@ -807,13 +807,13 @@ def _strip_redirections(command, spans):
 
 def _commands(line):
     """The (chunk, isolated) command chunks in a line: the runs of code between the separators that are OUTSIDE
-    quotes. A command substitution ($( ... ) or `...`) EXECUTES even inside a double quote, and a subshell (( ... ))
-    executes in a child shell: each body is emitted with isolated=True so its assignments cannot overwrite the
-    parent's variables; a ';' or a '|' inside a QUOTED word is data, not a separator (regalia-kms-r1s.7). Each
-    substitution's or subshell's body is carved out at its own closing ')' / '`' so a stray ')' is not glued to its
-    last word."""
+    quotes. A command substitution ($( ... ) or `...`), a subshell (( ... )), or a pipeline stage (a | b) executes
+    in a child shell: each body is emitted with isolated=True so its assignments cannot overwrite the parent's
+    variables; a ';' or a '|' inside a QUOTED word is data, not a separator (regalia-kms-r1s.7). Each substitution's
+    or subshell's body is carved out at its own closing ')' / '`' so a stray ')' is not glued to its last word."""
     spans = _quoted_spans(line)
     parts, start, i, n = [], 0, 0, len(line)
+    in_pipe, stage_start = False, 0
     while i < n:
         c = line[i]
         if c == "\\":
@@ -829,7 +829,7 @@ def _commands(line):
             # the prefix before the substitution (an assignment, as in x="$(...)") stays its own part; then the body
             # is scanned in an isolated child scope so its assignments never overwrite the parent's
             if i > start:
-                parts.append((line[start:i], False))
+                parts.append((line[start:i], in_pipe))
             open_len = 2 if c == "$" else 1
             end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
             # the body ends before its closing ')' / '`' only when it CLOSES: an unclosed one runs to the line's end,
@@ -842,7 +842,7 @@ def _commands(line):
             prefix = line[start:i].strip()
             if not prefix or prefix in WRAPPERS:
                 if i > start:
-                    parts.append((line[start:i], False))
+                    parts.append((line[start:i], in_pipe))
                 end = _skip_substitution(line, i)
                 closed = end - 1 >= i + 1 and line[end - 1] == ")"
                 parts.append((line[i + 1:end - 1 if closed else end], True))
@@ -850,11 +850,17 @@ def _commands(line):
                 continue
         m = SEPARATOR.match(line, i)
         if m:
-            parts.append((line[start:i], False))
+            is_pipe = m.group(0) == "|"
+            parts.append((line[start:i], in_pipe or is_pipe))
+            if is_pipe:
+                for k in range(stage_start, len(parts)):
+                    parts[k] = (parts[k][0], True)
+            in_pipe = is_pipe
+            stage_start = len(parts)
             start = i = m.end()
             continue
         i += 1
-    parts.append((line[start:], False))
+    parts.append((line[start:], in_pipe))
     return [(p, iso) for p, iso in parts if p.strip()]
 
 
