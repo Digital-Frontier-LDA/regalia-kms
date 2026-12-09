@@ -807,6 +807,23 @@ def _commands(line):
     return [p for p in parts if p.strip()]
 
 
+SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
+
+
+def _inline_script(words):
+    """The script a command runs as shell code from its words: a shell's -c argument, or eval's words; or None."""
+    def unquote(w):
+        return w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w
+
+    for i, w in enumerate(words[:-1]):
+        if w == "-c" and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
+            return unquote(words[i + 1])
+    rest = [w for w in words if w not in WRAPPERS]
+    if rest and rest[0] == "eval":
+        return " ".join(unquote(w) for w in rest[1:])
+    return None
+
+
 def _expanded(word, variables, assigned):
     """A shell word with its variables expanded: the word itself when it is known, its SOURCE text when it is not (so
     that an option's own prefix is still read: an unresolved --root= stays another tree, regalia-kms-r1s.11)."""
@@ -916,11 +933,18 @@ def _scan_lines(lines, name):
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        for command in _commands(line):                                              # >| is a redirection, not a pipe
+        queue = _commands(line)                                                      # >| is a redirection, not a pipe
+        while queue:
+            command = queue.pop(0)
             try:
                 words = shlex.split(command, posix=False)
             except ValueError:
                 words = command.split()
+            # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") and eval's words are RUN: quoted, they are
+            # still code, read next in this same scope (df4f54e read quoted text as code, regalia-kms-r1s.7)
+            script = _inline_script(words)
+            if script:
+                queue[0:0] = _commands(script)
             # an assignment persists only in a command that is nothing but assignments (export/local/... included):
             # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
             # (#723 review)
