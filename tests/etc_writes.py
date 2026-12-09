@@ -806,10 +806,12 @@ def _strip_redirections(command, spans):
 
 
 def _commands(line):
-    """The command chunks in a line: the runs of code between the separators that are OUTSIDE quotes. A command
-    substitution ($( ... ) or `...') EXECUTES even inside a double quote, so its body is code and is scanned as its
-    own command(s); a ';' or a '|' inside a QUOTED word is data, not a separator (regalia-kms-r1s.7). Each
-    substitution's body is carved out at its own closing ')' / '`' so a stray ')' is not glued to its last word."""
+    """The (chunk, isolated) command chunks in a line: the runs of code between the separators that are OUTSIDE
+    quotes. A command substitution ($( ... ) or `...`) EXECUTES even inside a double quote, and a subshell (( ... ))
+    executes in a child shell: each body is emitted with isolated=True so its assignments cannot overwrite the
+    parent's variables; a ';' or a '|' inside a QUOTED word is data, not a separator (regalia-kms-r1s.7). Each
+    substitution's or subshell's body is carved out at its own closing ')' / '`' so a stray ')' is not glued to its
+    last word."""
     spans = _quoted_spans(line)
     parts, start, i, n = [], 0, 0, len(line)
     while i < n:
@@ -824,27 +826,36 @@ def _commands(line):
                     break
             continue
         if (c == "$" and i + 1 < n and line[i + 1] == "(") or c == "`":
-            # the prefix before the substitution (an assignment, as in x="$(...)") stays its own part, as it was
-            # before the quote-aware split; then the body is scanned as its own command(s)
+            # the prefix before the substitution (an assignment, as in x="$(...)") stays its own part; then the body
+            # is scanned in an isolated child scope so its assignments never overwrite the parent's
             if i > start:
-                parts.append(line[start:i])
+                parts.append((line[start:i], False))
             open_len = 2 if c == "$" else 1
             end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
             # the body ends before its closing ')' / '`' only when it CLOSES: an unclosed one runs to the line's end,
             # and its last character is the body's own (a path's, regalia-kms-r1s.7)
             closed = end - 1 >= i + open_len and line[end - 1] == (")" if c == "$" else "`")
-            for part in _commands(line[i + open_len:end - 1 if closed else end]):
-                parts.append(part)
+            parts.append((line[i + open_len:end - 1 if closed else end], True))
             start = i = end
             continue
+        if c == "(" and not (i + 1 < n and line[i + 1] == "("):
+            prefix = line[start:i].strip()
+            if not prefix or prefix in WRAPPERS:
+                if i > start:
+                    parts.append((line[start:i], False))
+                end = _skip_substitution(line, i)
+                closed = end - 1 >= i + 1 and line[end - 1] == ")"
+                parts.append((line[i + 1:end - 1 if closed else end], True))
+                start = i = end
+                continue
         m = SEPARATOR.match(line, i)
         if m:
-            parts.append(line[start:i])
+            parts.append((line[start:i], False))
             start = i = m.end()
             continue
         i += 1
-    parts.append(line[start:])
-    return [p for p in parts if p.strip()]
+    parts.append((line[start:], False))
+    return [(p, iso) for p, iso in parts if p.strip()]
 
 
 SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
@@ -914,7 +925,8 @@ def _split_words(text):
 
 
 def _inline_script(words):
-    """The script a command runs as shell code from its words: a shell's -c argument, or eval's words; or None."""
+    """(script, isolated) a command runs as shell code from its words, or None. A shell's -c argument runs in a child
+    shell (isolated=True); eval's words run in the current shell (isolated=False) (regalia-kms-r1s.7)."""
     def unquote(w):
         if len(w) >= 2 and w[0] == w[-1] and w[0] == "'":
             return w[1:-1]
@@ -925,13 +937,13 @@ def _inline_script(words):
     for i, w in enumerate(words[:-1]):
         # -c, or a short-flag cluster ending in it (-ec, -xc, -euc: letters only, never --)
         if re.fullmatch(r"-[A-Za-z]*c", w) and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
-            return unquote(words[i + 1])
+            return unquote(words[i + 1]), True
     # only the LEADING wrappers and VAR=val assignments go (as _scan_lines strips them): eval's own words keep if/do/!
     rest = list(words)
     while rest and (rest[0] in WRAPPERS or _ASSIGNMENT.fullmatch(rest[0])):
         rest = rest[1:]
     if rest and rest[0] == "eval":
-        return " ".join(unquote(w) for w in rest[1:])
+        return " ".join(unquote(w) for w in rest[1:]), False
     return None
 
 
@@ -1036,54 +1048,65 @@ def _scan_shell(text, name):
     return findings
 
 
+def _scan_code(text, number, name, variables, assigned, findings, depth=0):
+    """Scan a shell line or inline script command by command in `variables`; child shells (sh -c, $( ), subshells)
+    run in a copy of `variables` so their assignments never overwrite the parent's (regalia-kms-r1s.7)."""
+    if depth > 16:
+        return
+
+    def judge(word, how):
+        expanded, complete = _expand(word, variables, assigned)
+        entry = per_host(expanded, complete)
+        if entry:
+            findings.append(Finding(name, number, expanded + ("" if complete else "..."), entry, how))
+
+    for command, isolated in _commands(text):                                        # >| is a redirection, not a pipe
+        if isolated:
+            _scan_code(command, number, name, dict(variables), assigned, findings, depth + 1)
+            continue
+        spans = _quoted_spans(command)
+        stripped = _strip_redirections(command, spans)
+        words = _split_words(stripped)
+        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
+        # eval's words run in this same scope (isolated=False) (df4f54e read quoted text as code, regalia-kms-r1s.7)
+        inline = _inline_script(words)
+        if inline:
+            script, child = inline
+            _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1)
+        # an assignment persists only in a command that is nothing but assignments (export/local/... included):
+        # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
+        # (#723 review)
+        if all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
+               for w in words):
+            for m in ASSIGN.finditer(stripped):
+                variables[m.group(1)] = _expand(m.group(2), variables, assigned)
+        for m in REDIRECT.finditer(command):
+            if _in_spans(spans, m.start()):
+                continue                      # a '>' in quoted data is data, not a redirection
+            judge(m.group(1), "redirection")
+        while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
+            words = words[1:]
+        command_name = os.path.basename(words[0].strip("\"'")) if words else None
+        if command_name == "systemctl":
+            verb = systemctl_writes([_expanded(w, variables, assigned) for w in words[1:]])
+            if verb:
+                findings.append(Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb))
+        if command_name in SHELL_WRITERS:
+            args = words[1:]
+            for i in _written_args(command_name, [w.strip("\"'") for w in args]):
+                judge(_strip_path_prefix(args[i]), command_name)
+
+
 def _scan_lines(lines, name):
     variables, assigned, findings = {}, set(), []
     for _, line in lines:
         for m in ASSIGN.finditer(line):
             assigned.add(m.group(1))
     for number, line in lines:
-        def judge(word, how):
-            text, complete = _expand(word, variables, assigned)
-            entry = per_host(text, complete)
-            if entry:
-                findings.append(Finding(name, number, text + ("" if complete else "..."), entry, how))
-
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        queue = _commands(line)                                                      # >| is a redirection, not a pipe
-        while queue:
-            command = queue.pop(0)
-            spans = _quoted_spans(command)
-            stripped = _strip_redirections(command, spans)
-            words = _split_words(stripped)
-            # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") and eval's words are RUN: quoted, they are
-            # still code, read next in this same scope (df4f54e read quoted text as code, regalia-kms-r1s.7)
-            script = _inline_script(words)
-            if script:
-                queue[0:0] = _commands(script)
-            # an assignment persists only in a command that is nothing but assignments (export/local/... included):
-            # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
-            # (#723 review)
-            if all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
-                   for w in words):
-                for m in ASSIGN.finditer(stripped):
-                    variables[m.group(1)] = _expand(m.group(2), variables, assigned)
-            for m in REDIRECT.finditer(command):
-                if _in_spans(spans, m.start()):
-                    continue                      # a '>' in quoted data is data, not a redirection
-                judge(m.group(1), "redirection")
-            while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
-                words = words[1:]
-            command_name = os.path.basename(words[0].strip("\"'")) if words else None
-            if command_name == "systemctl":
-                verb = systemctl_writes([_expanded(w, variables, assigned) for w in words[1:]])
-                if verb:
-                    findings.append(Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb))
-            if command_name in SHELL_WRITERS:
-                args = words[1:]
-                for i in _written_args(command_name, [w.strip("\"'") for w in args]):
-                    judge(_strip_path_prefix(args[i]), command_name)
+        _scan_code(line, number, name, variables, assigned, findings)
     return findings
 
 
