@@ -394,7 +394,11 @@ def _copy_written(command, words):
         if not ended and w == "--":
             ended = True                       # -- ends the options: every later word is an operand
             continue
-        if ended or w is None or w == "-" or not w.startswith("-"):
+        if not ended and (w is None or w.startswith(("$", "`"))):
+            unsure = True                      # an unresolved word before -- could be an option such as -t or -d
+            operands.append(i)
+            continue
+        if ended or w == "-" or not w.startswith("-"):
             operands.append(i)
             continue
         if operands:
@@ -425,10 +429,10 @@ def _copy_written(command, words):
                     skip = k + 1 == len(w)     # -m0644 carries its value; -m (or -dm) takes the next word
                     break
     target = [t for t in target if t < len(words)]
+    if directory or unsure:
+        return sorted(set(target + operands)) if target else operands
     if target:
         return target
-    if directory or unsure:
-        return operands
     return [operands[-1]] if operands else []
 
 
