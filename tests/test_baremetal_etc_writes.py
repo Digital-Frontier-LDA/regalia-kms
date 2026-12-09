@@ -295,6 +295,13 @@ MUTANTS = [
     ("shell install -d -- with an operand that looks like -m (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ninstall -d -- -m /etc/regalia\n'),
      "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    # a short-flag cluster ending in c after a shell (-ec, -xc, -euc) is -c: its script is code (regalia-kms-r1s.7)
+    ("shell sh -ec with a double-quoted redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh -ec \"echo a > /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell bash -xc with a double-quoted cp after a ; (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nbash -xc \"echo a; cp /tmp/a /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
