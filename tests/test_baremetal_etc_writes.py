@@ -335,6 +335,16 @@ MUTANTS = [
     ("shell bash -c with escaped double quotes holding a semicolon (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nbash -c "printf \\"%s\\" \\"a; b\\"; echo x > /etc/regalia/node.json"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an unresolved --root value may be "/" at runtime: fail-safe, it counts as possibly this host's root (regalia-kms-r1s.10)
+    ("shell systemctl --root= with an unresolved variable (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root="$TARGET" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root (two words) with an unresolved variable (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root "$TARGET" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root=/mnt overridden by an unresolved --root= (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/mnt --root="$TARGET" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -373,6 +383,8 @@ NO_OPS = [
     # --root=/mnt is ANOTHER tree (regalia-kms-r1s.10): its /etc/systemd/system is not this host's
     ("shell systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nsystemctl --root=/mnt enable x.service\n')),
+    ("shell systemctl --root= resolved to /mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nTARGET=/mnt; systemctl --root="$TARGET" enable x.service\n')),
     ("python argv systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _noop(run):\n    run(["systemctl", "--root=/mnt", "enable", "x.service"])\n')),
     # a systemctl option in a variable (regalia-kms-r1s.11): the option is read after the variable is expanded
