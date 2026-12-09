@@ -542,6 +542,36 @@ func TestAForwardMoveCrossesOnlyTheOrphanedSlots(t *testing.T) {
 	}
 }
 
+// A FORWARD MOVE WAITS FOR EVERY ORPHANED SLOT TO LAND (regalia-kms-n4xu). The orphaned slots are
+// 100 and 101, only 100 has landed, and the chain reports 101: the slot 101 is still to execute, so
+// the account may not move yet. It is refused by its own rule, which names the slot still to land
+// and the move that waits for it, and not as an incident: every slot the chain spent is one this
+// journal signed. Once 101 lands, the move to 102 goes through.
+func TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest(t *testing.T) {
+	state, _, _ := belowFloorAccount(t) // re-anchored to 95; the orphaned slots 100 to 101
+	ctx := context.Background()
+	for sequence := uint64(95); sequence <= 99; sequence++ {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_partial_%04d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("after the below-floor recovery sequence %d did not sign: %v", sequence, err)
+		}
+	}
+	// 100 LANDED, 101 DID NOT: the chain reports 101.
+	_, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 101, 2000)))
+	if !errors.Is(err, ErrSequenceRecovery) || RecoveryRefusalRule(err) != "orphaned-slots-pending" {
+		t.Fatalf("a forward move inside the orphaned slots was not refused as waiting for them: rule %q: %v", RecoveryRefusalRule(err), err)
+	}
+	if !strings.Contains(err.Error(), "101 to 101") || !strings.Contains(err.Error(), "102") {
+		t.Errorf("the refusal does not name the orphaned slot still to land (101) and the move that waits for it (102): %v", err)
+	}
+	if strings.Contains(err.Error(), "signed somewhere else") {
+		t.Errorf("the refusal calls slots this journal signed an incident: %v", err)
+	}
+	// THE REST LANDED: the chain reports 102, and the account moves across the orphaned slots.
+	if _, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 102, 2001))); err != nil {
+		t.Fatalf("once every orphaned slot landed, the forward move across them was refused: %v", err)
+	}
+}
+
 // A FORWARD MOVE STARTS ONLY FROM THE FIRST ORPHANED SLOT (regalia-kms-n4xu). Reserve refuses
 // every orphaned slot, so a journal holding the range is wedged at its first slot, never inside it:
 // a journal that expects a slot past the first one did not get there by signing, and a forward move
