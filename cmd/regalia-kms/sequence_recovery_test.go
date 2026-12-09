@@ -684,8 +684,17 @@ func TestTheOrphanedSlotsAreNeverSignedAgainAndTheAccountMovesPastThem(t *testin
 		!strings.Contains(last.Outcome, "observed_next_sequence=102") {
 		t.Fatalf("the forward move's outcome record does not name the acknowledgement and the sequence: %+v", last)
 	}
-	if refused := records[len(records)-2]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "rule=forward-over-orphaned-slots") {
-		t.Fatalf("the refusal of the unacknowledged forward move does not name its rule: %+v", refused)
+	// THE DENIAL IS FOUND BY ITS OUTCOME, NOT BY ITS POSITION: the audit trail's order is not a
+	// fact this test should depend on.
+	var denied *audit.Event
+	for index := range records {
+		if strings.HasPrefix(records[index].Outcome, "sequence-recovery-refused") {
+			denied = &records[index]
+			break
+		}
+	}
+	if denied == nil || denied.Decision != "deny" || !strings.Contains(denied.Outcome, "rule=forward-over-orphaned-slots") {
+		t.Fatalf("the refusal of the unacknowledged forward move does not name its rule: %+v", denied)
 	}
 	summary, err := policy.VerifyState(d.statePath)
 	if err != nil || summary.SequenceRecoveries != 2 {
