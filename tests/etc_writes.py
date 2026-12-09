@@ -1065,19 +1065,19 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
             _scan_code(command, number, name, dict(variables), assigned, findings, depth + 1)
             continue
         spans = _quoted_spans(command)
-        stripped = _strip_redirections(command, spans)
-        words = _split_words(stripped)
-        # an assignment persists only in a command that is nothing but assignments (export/local/... included):
-        # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
-        # (#723 review)
-        if all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
-               for w in words):
-            for m in ASSIGN.finditer(stripped):
-                variables[m.group(1)] = _expand(m.group(2), variables, assigned)
         for m in REDIRECT.finditer(command):
             if _in_spans(spans, m.start()):
                 continue                      # a '>' in quoted data is data, not a redirection
             judge(m.group(1), "redirection")
+        stripped = _strip_redirections(command, spans)
+        words = _split_words(stripped)
+        # an assignment persists only in a command that is nothing but assignments (export/local/... included):
+        # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
+        # (#723 review); a declaration's own redirections are judged above against the incoming state (regalia-kms-r1s.7)
+        if all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
+               for w in words):
+            for m in ASSIGN.finditer(stripped):
+                variables[m.group(1)] = _expand(m.group(2), variables, assigned)
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
             words = words[1:]
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
