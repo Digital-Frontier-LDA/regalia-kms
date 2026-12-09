@@ -154,6 +154,13 @@ NO_OPS = [
     ("python argv systemctl restart, a drop-in under /run (r1s.8)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _noop(run):\n    run(["systemctl", "restart", "regalia-sync.service"])\n'
         '    with open("/run/systemd/system/regalia-kms.service.d/x.conf", "w") as f:\n        f.write("x")\n')),
+    # a copy READS its source (regalia-kms-r1s.7): the destination is what it writes, the source is not
+    ("python shutil.copyfile reads its source, it writes its destination (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _noop():\n    import shutil\n    shutil.copyfile("/etc/regalia/node.json", "/tmp/x")\n')),
+    ("shell cp and install read their source, they write their destination (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /etc/regalia/node.json /tmp/node.json\ninstall -m 0644 /etc/regalia/node.json /tmp/node.json\n')),
+    ("shell a quoted operator is data, not a redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nprintf \'%s\\n\' \'example > /etc/regalia/node.json\'\n')),
 ]
 
 
