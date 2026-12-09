@@ -197,6 +197,21 @@ MUTANTS = [
     ("shell a multi-line double-quoted string (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nx="line 1\nline 2"; echo a > /etc/regalia/node.json; echo "done"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # --root naming THIS host's own root in every spelling (regalia-kms-r1s.10): empty, a multiple-slash "/",
+    # the two-word form, and a value that is not known statically (a variable: not provably another tree, so it
+    # counts) all write this host's /etc/systemd/system
+    ("shell systemctl --root= (empty) is this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root= enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root=/// is this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/// enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root / (two words) is this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root / enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv systemctl --root with a non-literal value (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run, target_root):\n    run(["systemctl", "--root", target_root, "enable", "x.service"])\n'),
+     "/etc/systemd/system", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
