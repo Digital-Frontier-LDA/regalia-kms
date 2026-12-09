@@ -542,6 +542,23 @@ func TestAForwardMoveCrossesOnlyTheOrphanedSlots(t *testing.T) {
 	}
 }
 
+// A FORWARD MOVE STARTS ONLY FROM THE FIRST ORPHANED SLOT (regalia-kms-n4xu). Reserve refuses
+// every orphaned slot, so a journal holding the range is wedged at its first slot, never inside it:
+// a journal that expects a slot past the first one did not get there by signing, and a forward move
+// from there is refused.
+func TestAForwardMoveStartsOnlyFromTheFirstOrphanedSlot(t *testing.T) {
+	key := cosmosSequenceKey("regalia-test-1", 42)
+	state := &FileState{orphanedSlots: map[string]OrphanedSlotRange{key: {First: 100, Last: 102}}}
+	if !state.forwardOverOrphanedSlotsOnly(key, 100, 103) {
+		t.Fatal("a forward move from the first orphaned slot over the whole range was refused")
+	}
+	for _, expected := range []uint64{99, 101, 102, 103} {
+		if state.forwardOverOrphanedSlotsOnly(key, expected, 103) {
+			t.Errorf("a forward move from %d, not the first orphaned slot (100), was allowed", expected)
+		}
+	}
+}
+
 // THE BELOW-FIRST-RESERVATION ACKNOWLEDGEMENT WAIVES NO OTHER RULE (regalia-kms-n4xu). It is the
 // operator's statement that a trusted observation is below the floor, and it says nothing else: the
 // forward, not-wedged, stale-height, decreasing-sequence and nothing-to-recover rules still refuse
