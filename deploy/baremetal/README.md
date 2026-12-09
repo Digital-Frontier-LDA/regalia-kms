@@ -886,12 +886,20 @@ the client are on the console with no kernel argument. It is not secret. When a 
     ```bash
     (cd /usr/lib/regalia-kms &&
         sudo python3 -Es -c 'import sys; from deploy.baremetal import sitecfg; sys.stdout.write(sitecfg.resolv_conf(sitecfg.load(sys.argv[1])) or "")' "$SITE") > resolv.conf.new &&
-        sudo install -m 0644 -o root -g root resolv.conf.new /var/lib/regalia-etc/resolv.conf
+        if [ -s resolv.conf.new ]; then
+            sudo install -m 0644 -o root -g root resolv.conf.new /var/lib/regalia-etc/resolv.conf
+        else
+            sudo rm -f /var/lib/regalia-etc/resolv.conf
+        fi &&
+        rm -f resolv.conf.new &&
+        sudo systemctl restart chrony regalia-site-check regalia-wg-apply
     ```
 
-    A refused site (no `dns` entry, or no `tcp` port 53 beside it) prints the reason and installs nothing. An
-    empty `resolv.conf.new` means the new site names its NTS servers by address only: `sudo rm
-    /var/lib/regalia-etc/resolv.conf` instead. Then `systemctl restart chrony regalia-site-check regalia-wg-apply`.
+    A refused site (no `dns` entry, or no `tcp` port 53 beside it) prints the reason and exits non-zero, so the
+    block installs, removes and restarts nothing. An empty `resolv.conf.new` means the new site names its NTS
+    servers by address only, and enrol writes no resolver file for such a site: the block removes the old one
+    instead of installing an empty file. Either way it then deletes `resolv.conf.new` and restarts chronyd and
+    the two site units.
     Never edit the ESP's document to match instead: it is measured, and the peers accept only a PCR 12 the root
     has approved.
   - Proven by unit tests (`tests/test_baremetal_site_check.py`) and under a real systemd
