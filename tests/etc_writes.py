@@ -540,8 +540,11 @@ def _expand(word, variables, assigned):
 
 
 def _quoted_spans(text):
-    """The spans of quoted text in a text (single or double quotes, the quotes in them): inside one, a ';' or a '>'
-    is DATA, not shell syntax. Only a balanced pair is a span: an unbalanced quote is an ordinary character."""
+    """The spans of QUOTED DATA in a text: a single-quoted string (all of it is data) and the data parts of a
+    double-quoted string. A command substitution -- $( ... ) or `...` -- EXECUTES even inside a double quote, so it
+    is code, not data: its span is left out, so a ';' or a '>' or '$(' inside it is still shell syntax (a write that
+    df4f54e caught must not be missed, regalia-kms-r1s.7). Single quotes stay pure data. Only a balanced pair is a
+    span: an unbalanced quote is an ordinary character."""
     spans, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
@@ -557,6 +560,7 @@ def _quoted_spans(text):
             i = end + 1
             continue
         if c == '"':
+            data_start = i
             j = i + 1
             while j < n:
                 if text[j] == "\\":
@@ -564,15 +568,91 @@ def _quoted_spans(text):
                     continue
                 if text[j] == '"':
                     break
+                if text[j] == "$" and j + 1 < n and text[j + 1] == "(":
+                    if j > data_start:
+                        spans.append((data_start, j))
+                    j = _skip_substitution(text, j)
+                    data_start = j
+                    continue
+                if text[j] == "`":
+                    if j > data_start:
+                        spans.append((data_start, j))
+                    j = _skip_backticks(text, j)
+                    data_start = j
+                    continue
                 j += 1
             if j >= n:
                 i += 1
                 continue
-            spans.append((i, j + 1))
+            if j > data_start:
+                spans.append((data_start, j))
             i = j + 1
             continue
         i += 1
     return spans
+
+
+def _skip_substitution(text, j):
+    """From a '$(' at j, the index just past the matching ')': the substitution's own quotes and nested $( ) hold
+    their own, so a ')' inside them does not close it."""
+    n, depth, k = len(text), 0, j
+    while k < n:
+        c = text[k]
+        if c == "\\":
+            k += 2
+            continue
+        if c == "'":
+            end = text.find("'", k + 1)
+            if end < 0:
+                return n
+            k = end + 1
+            continue
+        if c == '"':
+            k = _skip_double_quoted(text, k)
+            continue
+        if c == "`":
+            k = _skip_backticks(text, k)
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+    return n
+
+
+def _skip_double_quoted(text, k):
+    """From a '"' at k, the index just past its closing '"', over its own $( ) and `...` (which may hold quotes)."""
+    n, j = len(text), k + 1
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            return j + 1
+        if text[j] == "$" and j + 1 < n and text[j + 1] == "(":
+            j = _skip_substitution(text, j)
+            continue
+        if text[j] == "`":
+            j = _skip_backticks(text, j)
+            continue
+        j += 1
+    return n
+
+
+def _skip_backticks(text, k):
+    """From a '`' at k, the index just past its closing '`' (a backtick inside it must be escaped)."""
+    n, j = len(text), k + 1
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "`":
+            return j + 1
+        j += 1
+    return n
 
 
 def _in_spans(spans, position):
@@ -581,17 +661,42 @@ def _in_spans(spans, position):
 
 
 def _commands(line):
-    """The commands in a line: split at the separators that are OUTSIDE quotes (a ';' or a '|' inside a quoted word
-    is data, not a separator)."""
+    """The command chunks in a line: the runs of code between the separators that are OUTSIDE quotes. A command
+    substitution ($( ... ) or `...') EXECUTES even inside a double quote, so its body is code and is scanned as its
+    own command(s); a ';' or a '|' inside a QUOTED word is data, not a separator (regalia-kms-r1s.7). Each
+    substitution's body is carved out at its own closing ')' / '`' so a stray ')' is not glued to its last word."""
     spans = _quoted_spans(line)
-    parts, start = [], 0
-    for m in SEPARATOR.finditer(line):
-        if _in_spans(spans, m.start()):
+    parts, start, i, n = [], 0, 0, len(line)
+    while i < n:
+        c = line[i]
+        if c == "\\":
+            i += 2
             continue
-        parts.append(line[start:m.start()])
-        start = m.end()
+        if _in_spans(spans, i):
+            for s, e in spans:
+                if s <= i < e:
+                    i = e
+                    break
+            continue
+        if (c == "$" and i + 1 < n and line[i + 1] == "(") or c == "`":
+            # the prefix before the substitution (an assignment, as in x="$(...)") stays its own part, as it was
+            # before the quote-aware split; then the body is scanned as its own command(s)
+            if i > start:
+                parts.append(line[start:i])
+            open_len = 2 if c == "$" else 1
+            end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
+            for part in _commands(line[i + open_len:end - 1]):
+                parts.append(part)
+            start = i = end
+            continue
+        m = SEPARATOR.match(line, i)
+        if m:
+            parts.append(line[start:i])
+            start = i = m.end()
+            continue
+        i += 1
     parts.append(line[start:])
-    return parts
+    return [p for p in parts if p.strip()]
 
 
 def _expanded(word, variables, assigned):
