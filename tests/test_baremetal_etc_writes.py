@@ -285,6 +285,16 @@ MUTANTS = [
     ("shell FOO=1 eval with a double-quoted cp after a ; (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nFOO=1 eval \"echo a; cp /tmp/a /etc/regalia/node.json\"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # -- ends option parsing: every later word is an operand, a '-'-led source too (regalia-kms-r1s.7)
+    ("shell cp -- with a source that looks like -t (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -- -tmp /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -- with a source that looks like -S (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -- -S /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install -d -- with an operand that looks like -m (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -d -- -m /etc/regalia\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
