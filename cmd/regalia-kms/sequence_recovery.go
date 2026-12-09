@@ -47,21 +47,39 @@ const auditFieldLimit = 512
 // record: the success record, with expected_before at its widest (20 digits). Every other record
 // fits: the intent and indeterminate records are shorter, an orphan record does not carry the
 // detail and is at most 436 characters (liveSignatureLine), and a refusal records its rule, the
-// two acknowledgement flags and lengths only, the raw values being replaced by their lengths, so
-// it is shorter than the success record that carries them. So a recovery that passes this bound is
-// never refused by the audit journal for length after its event is durable.
+// three acknowledgement flags and lengths only, the raw values being replaced by their lengths, so
+// it does not grow with the detail (widestRefusedOutcome bounds it, and it fits the audit
+// journal on its own). So a recovery that passes this bound is never refused by the audit journal
+// for length after its event is durable.
 func widestRecoveryOutcome(detail string) int {
 	return len(fmt.Sprintf("sequence-recovered expected_before=%d %s", ^uint64(0), detail))
 }
 
+// refusedOutcomeFormat is a refused recovery's denial: the rule it broke, the numbers (decimal, so
+// always recordable) and the LENGTHS of the typed strings, never the strings themselves.
+const refusedOutcomeFormat = "sequence-recovery-refused rule=%s account_number=%d observed_next_sequence=%d observed_height=%d acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t acknowledged_orphaned_slots_executed=%t chain_id_length=%d source_length=%d failed_request_id_length=%d policy_id_length=%d"
+
+// widestRefusalRule is the longest rule name a denial can carry: the one that refuses a forward
+// move across the orphaned slots.
+const widestRefusalRule = "forward-over-orphaned-slots"
+
+// widestRefusedOutcome is the length of the longest denial a recovery can produce: the longest rule
+// name, the widest numbers, and the widest lengths. The denial replaces the detail with lengths,
+// so it does not grow with the detail -- but it is not covered by widestRecoveryOutcome either,
+// and it must fit the audit journal on its own: a denial that did not fit would leave the refusal
+// unaudited.
+func widestRefusedOutcome() int {
+	return len(fmt.Sprintf(refusedOutcomeFormat, widestRefusalRule, ^uint64(0), ^uint64(0), ^uint64(0), true, true, true, 9999, 9999, 9999, 9999))
+}
+
 // recoveryDetail is what every record of a recovery says about it: the observation, the failed
 // request and the policy it was checked under. Every recovery that uses
-// -acknowledge-below-first-reservation carries its new sequence (observed_next_sequence) and its
-// old one (expected_before, on the outcome record) here, so the flag's use is audited with the
-// re-anchor it changed.
+// -acknowledge-below-first-reservation or -acknowledge-orphaned-slots-executed carries its new
+// sequence (observed_next_sequence) and its old one (expected_before, on the outcome record)
+// here, so the flag's use is audited with the re-anchor it changed.
 func recoveryDetail(input sequenceRecoveryInput, policyID string) string {
-	return fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t",
-		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans, input.AcknowledgeBelowFirstReservation)
+	return fmt.Sprintf("chain_id=%s account_number=%d observed_next_sequence=%d observed_height=%d source=%s failed_request_id=%s policy_id=%s acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t acknowledged_orphaned_slots_executed=%t",
+		input.ChainID, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.Source, input.FailedRequestID, policyID, input.AcknowledgeOrphans, input.AcknowledgeBelowFirstReservation, input.AcknowledgeOrphanedSlotsExecuted)
 }
 
 // errRecoveryAppliedUnaudited is a recovery whose event is durable and in force in the policy
@@ -142,13 +160,18 @@ type sequenceRecoveryInput struct {
 	// the observation (a backward move that can never sign twice) and still requires the orphan
 	// acknowledgement, because every signature above the observation stays live.
 	AcknowledgeBelowFirstReservation bool
+	// AcknowledgeOrphanedSlotsExecuted is -acknowledge-orphaned-slots-executed: required when the
+	// chain reports a sequence ahead of the journal's and every sequence it skips is one this
+	// journal signed before a below-first-reservation re-anchor, so those slots were spent on
+	// chain. It moves the account forward across the orphaned slots and across nothing else.
+	AcknowledgeOrphanedSlotsExecuted bool
 }
 
 // sequenceRecoveryFlags are the raw flag values. The numbers are taken as strings so that an absent
 // flag is distinguishable from 0, which is a real account number and a real sequence.
 type sequenceRecoveryFlags struct {
 	objectID, chainID, accountNumber, observedNext, observedHeight, source, operator, failedRequestID string
-	acknowledgeOrphans, acknowledgeBelowFirstReservation                                              bool
+	acknowledgeOrphans, acknowledgeBelowFirstReservation, acknowledgeOrphanedSlotsExecuted            bool
 }
 
 func parseSequenceRecoveryFlags(raw sequenceRecoveryFlags) (sequenceRecoveryInput, error) {
@@ -167,7 +190,8 @@ func parseSequenceRecoveryFlags(raw sequenceRecoveryFlags) (sequenceRecoveryInpu
 	}
 	input := sequenceRecoveryInput{ObjectID: raw.objectID, ChainID: raw.chainID, Source: raw.source, Operator: raw.operator,
 		FailedRequestID: raw.failedRequestID, AcknowledgeOrphans: raw.acknowledgeOrphans,
-		AcknowledgeBelowFirstReservation: raw.acknowledgeBelowFirstReservation}
+		AcknowledgeBelowFirstReservation: raw.acknowledgeBelowFirstReservation,
+		AcknowledgeOrphanedSlotsExecuted: raw.acknowledgeOrphanedSlotsExecuted}
 	for _, number := range []struct {
 		name  string
 		value string
@@ -273,6 +297,7 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 		FailedRequestID: input.FailedRequestID, RecordedAt: at.Format("2006-01-02T15:04:05Z"),
 		AcknowledgedOrphanedSignatures: input.AcknowledgeOrphans,
 		AcknowledgedBelowFirstReservation: input.AcknowledgeBelowFirstReservation,
+		AcknowledgedOrphanedSlotsExecuted: input.AcknowledgeOrphanedSlotsExecuted,
 	}
 	detail := recoveryDetail(input, policyID)
 	record := func(decision, outcome string) error {
@@ -364,8 +389,8 @@ func refusedRecord(err error, input sequenceRecoveryInput, policyID string) stri
 	if rule == "" {
 		rule = "unclassified"
 	}
-	return fmt.Sprintf("sequence-recovery-refused rule=%s account_number=%d observed_next_sequence=%d observed_height=%d acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t chain_id_length=%d source_length=%d failed_request_id_length=%d policy_id_length=%d",
-		rule, input.AccountNumber, input.ObservedNext, input.ObservedHeight, input.AcknowledgeOrphans, input.AcknowledgeBelowFirstReservation,
+	return fmt.Sprintf(refusedOutcomeFormat, rule, input.AccountNumber, input.ObservedNext, input.ObservedHeight,
+		input.AcknowledgeOrphans, input.AcknowledgeBelowFirstReservation, input.AcknowledgeOrphanedSlotsExecuted,
 		len(input.ChainID), len(input.Source), len(input.FailedRequestID), len(policyID))
 }
 

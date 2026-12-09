@@ -479,6 +479,8 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 			return Decision{Code: CodeLimitExceeded, PolicyID: policy.policy.ID, Rule: "quota"}
 		case errors.Is(err, ErrEpoch):
 			return Decision{Code: CodeDenied, PolicyID: policy.policy.ID, Rule: "epoch"}
+		case errors.Is(err, ErrOrphanedSlot):
+			return Decision{Code: CodeDenied, PolicyID: policy.policy.ID, Rule: "orphaned-slot"}
 		case errors.Is(err, ErrSequence):
 			return Decision{Code: CodeDenied, PolicyID: policy.policy.ID, Rule: "sequence"}
 		default:
