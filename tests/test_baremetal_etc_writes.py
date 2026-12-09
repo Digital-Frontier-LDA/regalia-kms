@@ -403,6 +403,10 @@ MUTANTS = [
     ("shell nesting past the scanner's limit is reported (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\n' + '( ' * 17 + 'echo x > /etc/regalia/node.json' + ' )' * 17 + '\n'),
      "(nesting limit)", "deploy/baremetal/tpm-lockout.sh"),
+    # a starred argument shifts later positional indices: judge every candidate from the starred arg onward (r1s.7)
+    ("python shutil.copytree with a starred argument before dst (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted():\n    import shutil\n    shutil.copytree("/tmp/src", *(), "/etc/regalia")\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
