@@ -18,7 +18,7 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/backend/nitrokey"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/envelope"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/secrets"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/sealing"
 )
 
 // regalia#6 ACCEPTANCE CRITERION 4, as a DRILL: "backup and restore work without depending on the
