@@ -530,9 +530,10 @@ func TestAForwardMoveCrossesOnlyTheOrphanedSlots(t *testing.T) {
 		RecoveryRefusalRule(err) != "forward" {
 		t.Fatalf("a forward move past an unsigned slot was not refused as an incident: %v", err)
 	}
-	// 101 LANDS ON AN ORPHANED SLOT: the account would sign it again.
+	// 101 LANDS ON AN ORPHANED SLOT: the account would sign it again. It waits for the slot to land
+	// (TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest).
 	if _, err := state.RecoverSequence(ctx, orphanedSlotsAcknowledged(trustedObservation(42, 101, 2000))); !errors.Is(err, ErrSequenceRecovery) ||
-		RecoveryRefusalRule(err) != "forward" {
+		RecoveryRefusalRule(err) != "orphaned-slots-pending" {
 		t.Fatalf("a forward move onto an orphaned slot was not refused: %v", err)
 	}
 	// 100 IS THE SLOT THE ACCOUNT IS WEDGED AT: the journal already expects it.

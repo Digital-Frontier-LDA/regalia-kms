@@ -340,6 +340,15 @@ func (state *FileState) checkSequenceRecovery(recovery SequenceRecovery) error {
 		// else may move forward. A gap that includes a slot this journal never signed is an incident
 		// (the key signed somewhere else), and a landing slot that is itself orphaned would sign it
 		// again.
+		//
+		// A MOVE THAT STOPS INSIDE THE ORPHANED SLOTS is refused by its own rule: the chain spent
+		// only slots this journal signed, so it is no incident, but the orphaned slots from the
+		// observed one to the last are still to land, and the account waits for them (observed >
+		// expected == orphan.First, so the observation is past the first orphaned slot).
+		if orphan, recorded := state.orphanedSlots[key]; recorded && expected == orphan.First && observed <= orphan.Last {
+			return refuseRecovery("orphaned-slots-pending", "the chain reports next sequence %d, inside the orphaned slots %d to %d: the orphaned slots %d to %d have not landed yet. The account moves forward to %d only once they execute: wait for them, then recover with an observation of %d and -acknowledge-orphaned-slots-executed",
+				observed, orphan.First, orphan.Last, observed, orphan.Last, orphan.Last+1, orphan.Last+1)
+		}
 		if !state.forwardOverOrphanedSlotsOnly(key, expected, observed) {
 			return refuseRecovery("forward", "the chain reports next sequence %d, ahead of the %d this journal expects, and it does not skip only the slots a below-first-reservation re-anchor orphaned: a slot this journal never reserved was spent (the key signed somewhere else) or the observation is wrong. This is an incident to escalate, not a recovery",
 				observed, expected)
