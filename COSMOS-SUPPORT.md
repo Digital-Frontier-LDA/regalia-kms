@@ -44,22 +44,25 @@ outside the chain's pattern or repeated, a price with an invalid denomination, a
 10000000, a group priced in two denominations or in one other than a non-zero deposit's; an escrow
 `xid` that is not `owner/dseq` (deployment) or `owner/dseq/gseq/oseq/provider` (bid), and a zero
 deposit; a lease whose `dseq`, `gseq` or `oseq` is 0, whose `bseq` is not 0, or that is a self-bid; a
-mint whose recipient is not its owner, or that burns zero. The rules and their upstream lines are in
-`internal/policy/cosmos_validate_basic_test.go`, one table per message type. A refusal names a number by
-its length, never by its digits.
+mint whose recipient is not its owner, or that burns zero. A `MsgCreateCertificate` is held to its own
+`ValidateBasic` (`cert/v1/msgs.go:34-46`, over `ParseAndValidateCertificate`, `cert/v1/cert.go:13-62`):
+the owner is a bech32 account address; the public key is exactly one PEM `EC PUBLIC KEY` block parsing
+as an ECDSA key; the certificate is exactly one PEM `CERTIFICATE` block parsing as x509; the
+certificate's signature verifies under that key; and the certificate's Subject `CN` is a bech32
+account address equal to the owner. The rules and their upstream lines are in
+`internal/policy/cosmos_validate_basic_test.go` and `internal/policy/cosmos_certificate_test.go`, one
+table per message type. A refusal names a number by its length, never by its digits.
 
 Not mirrored, recorded rather than implied:
 
-- **Bech32 validity** of the addresses those `ValidateBasic` methods parse (an owner, a provider, an
-  `xid` owner). Sources are bounded by `policy.sources` and counterparties by the rule lists; a
-  mistyped address in policy is an operator error. One address is bounded by no list: the provider in
-  a bid-scope escrow `xid` (`owner/dseq/gseq/oseq/provider`), which is checked only to be non-empty,
-  so a non-bech32 provider there fails at `CheckTx`. It is reachable only under a policy whose
-  `MsgAccountDeposit` rule lists the bid scope; the console policy lists only deployment.
-- **`MsgCreateCertificate`'s certificate checks** (one PEM `CERTIFICATE` and one PEM `EC PUBLIC KEY`
-  that parse, the signature verifying under that key, and a bech32 `CN` equal to the owner;
-  `cert/v1/cert.go:13-62`). The parser checks only that both are present, so a certificate the chain
-  refuses still fails at `CheckTx` after its sequence is reserved. Tracked as regalia-kms-wx5y.
+- **Bech32 validity** of the addresses those `ValidateBasic` methods parse (a deployment or lease
+  owner, a provider, an `xid` owner). Sources are bounded by `policy.sources` and counterparties by the
+  rule lists; a mistyped address in policy is an operator error. One address is bounded by no list: the
+  provider in a bid-scope escrow `xid` (`owner/dseq/gseq/oseq/provider`), which is checked only to be
+  non-empty, so a non-bech32 provider there fails at `CheckTx`. It is reachable only under a policy
+  whose `MsgAccountDeposit` rule lists the bid scope; the console policy lists only deployment. The
+  certificate is the exception: its owner and `CN` are checked as bech32 (above), because the chain
+  parses them in `ValidateBasic` and a refusal there spends the sequence.
 
 The complete SignDoc is parsed before policy evaluation. A malformed or unsupported document is
 refused before hardware use. The independent generated fixture in
@@ -89,8 +92,18 @@ TypeScript encoder writes `Deposit.sources` one tagged varint per element); both
 | `/akash.deployment.v1beta4.MsgUpdateDeployment` | owner, hash | none | none (zero-value) | implemented and tested |
 | `/akash.deployment.v1beta4.MsgCloseDeployment` | owner | none | none (zero-value) | implemented and tested |
 | `/akash.market.v1beta5.MsgCreateLease` | owner, bid (dseq, gseq, oseq, provider, bseq) | provider | none (zero-value) | implemented and tested |
-| `/akash.cert.v1.MsgCreateCertificate` | owner, certificate, public key (both required) | none | none (zero-value) | implemented and tested |
+| `/akash.cert.v1.MsgCreateCertificate` | owner (bech32), public key (one `EC PUBLIC KEY` PEM block, ECDSA), certificate (one `CERTIFICATE` PEM block, x509, signature verifying under the key, `CN` a bech32 address equal to the owner) | none | none (zero-value) | implemented and tested; no end-to-end fixture (below) |
 | every other message type | none | | | refused until a dedicated parser and policy tests exist |
+
+The certificate row is the one type whose committed fixture is a **placeholder the parser refuses**,
+not a message it parses: `internal/policy/testdata/cosmos-msgs/msgcreatecertificate.hex` carries the
+placeholder owner (`akash1` + 38 × `q`), which is not valid bech32, and placeholder PEMs (the word
+`fixture`) for the certificate and the public key. The chain refuses that document at its owner
+check (`cert/v1/msgs.go:35-38`), before any certificate rule, so the parser refuses it too, before
+policy and before the token. The type therefore has **no end-to-end path test**: nothing signs it and
+verifies the signature through the hardware path, which the expansion rule asks for. The certificate
+rules themselves are covered, one per rule, in `internal/policy/cosmos_certificate_test.go`, where a
+valid certificate is built at runtime. Recorded rather than implied.
 
 The parser rejects unknown `Any` type URLs rather than passing opaque messages to a signer, and an
 `Any` carrying `type_url` or `value` twice. This is intentional: a policy cannot constrain a
@@ -105,7 +118,7 @@ what a deployment can spend); `TxBody` memo and `timeout_height` are still refus
 Each type has an upstream-generated fixture in
 [`internal/policy/testdata/cosmos-msgs`](internal/policy/testdata/cosmos-msgs); CI regenerates them with
 the upstream Go bindings ([`tools/cosmosmsgfixtures`](tools/cosmosmsgfixtures)) and fails on any byte
-difference.
+difference. The certificate's fixture is the one the parser refuses (above).
 
 ## Policy semantics currently enforced
 

@@ -41,10 +41,16 @@ func withRule(p *Policy, messageType string, change func(*CosmosMessageRule)) {
 
 func consoleRequest(t *testing.T, fixture string) Request {
 	t.Helper()
-	raw := consoleFixture(t, fixture)
+	return consoleRequestFrom(t, consoleFixture(t, fixture))
+}
+
+// consoleRequestFrom is consoleRequest for a SignDoc that is not a committed fixture -- a runtime
+// certificate whose owner the fixture's placeholder does not carry (regalia-kms-wx5y).
+func consoleRequestFrom(t *testing.T, raw []byte) Request {
+	t.Helper()
 	transaction, err := ParseCosmosSignDoc(raw)
 	if err != nil {
-		t.Fatalf("fixture %s refused: %v", fixture, err)
+		t.Fatalf("SignDoc refused: %v", err)
 	}
 	return Request{
 		RequestID: "018f0000-0000-7000-8000-00000000c001", Principal: "spiffe://regalia/workload/tx-signer",
@@ -76,7 +82,20 @@ func TestTheConsolePolicyAdmitsEveryConsoleMessageType(t *testing.T) {
 	}
 	for messageType, fixture := range consoleFixtures {
 		t.Run(fixture, func(t *testing.T) {
-			decision, state := evaluateConsole(t, loadConsolePolicy(t), consoleRequest(t, fixture))
+			// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser now
+			// refuses at the owner check (TestThePlaceholderCertificateIsRefused,
+			// cosmos_certificate_test.go), so the admitted shape is a runtime-built certificate whose
+			// owner -- a valid bech32 address -- the policy lists as a source.
+			configured := loadConsolePolicy(t)
+			var request Request
+			if messageType == typeMsgCreateCertificate {
+				id := validCertIdentity(t, fixedOwnerBytes(7))
+				configured.Cosmos.Sources = []string{id.owner}
+				request = consoleRequestFrom(t, certificateSignDocFor(t, id.owner, id.cert, id.pubkey))
+			} else {
+				request = consoleRequest(t, fixture)
+			}
+			decision, state := evaluateConsole(t, configured, request)
 			if !decision.Allowed {
 				t.Fatalf("DEFECT: the console policy refused its own %s: %#v", messageType, decision)
 			}
@@ -167,9 +186,19 @@ func TestEachConsoleDimensionIsRefusedUnderItsRule(t *testing.T) {
 		}, RuleCosmosMessage},
 	} {
 		t.Run(name, func(t *testing.T) {
-			configured, request := loadConsolePolicy(t), consoleRequest(t, test.fixture)
+			configured := loadConsolePolicy(t)
 			if test.policy != nil {
 				test.policy(&configured)
+			}
+			// regalia-kms-wx5y: the committed certificate fixture is a placeholder the parser now
+			// refuses, so the certificate row's base is a runtime-built certificate. Its owner (a
+			// valid bech32) is not the policy's listed source, which is the row's fault.
+			var request Request
+			if test.fixture == "msgcreatecertificate" {
+				id := validCertIdentity(t, fixedOwnerBytes(9))
+				request = consoleRequestFrom(t, certificateSignDocFor(t, id.owner, id.cert, id.pubkey))
+			} else {
+				request = consoleRequest(t, test.fixture)
 			}
 			if test.request != nil {
 				test.request(&request)
