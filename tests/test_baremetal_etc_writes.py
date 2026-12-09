@@ -223,6 +223,10 @@ MUTANTS = [
     ("python argv cp -t/ an attached target (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted(run):\n    run(["cp", "-t/etc/regalia", "/tmp/x"])\n'),
      "/etc/regalia", "deploy/baremetal/node.py"),
+    # a multi-line "$( ... )": each line of its body is its own command (regalia-kms-r1s.7), as df4f54e read it
+    ("shell a multi-line \"$( ... )\" (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(\n  echo hi\n  cp /tmp/a /etc/regalia/node.json\n)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
