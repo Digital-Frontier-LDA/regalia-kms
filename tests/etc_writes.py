@@ -953,18 +953,37 @@ def _inline_script(words):
     return None
 
 
+def _has_unquoted_expansion(word):
+    """Whether a shell word contains a $ or ` expansion outside single and double quotes."""
+    spans = _quoted_spans(word)
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] == "\\":
+            i += 2
+            continue
+        if _in_spans(spans, i):
+            i += 1
+            continue
+        if word[i] in "$`":
+            return True
+        i += 1
+    return False
+
+
 def _expanded(word, variables, assigned):
-    """A shell word with its variables expanded: the word itself when it is known, None when it is not (so an
-    unresolved --root value counts as possibly this host's root, regalia-kms-r1s.10). An attached --root=/--image=
-    with an unresolved value keeps its option prefix with an empty (unknown) value."""
+    """The shell word(s) after variable expansion: a list of known words (an unquoted expansion splits on
+    whitespace, as the shell does), or [None] when unresolved (so an unresolved --root value counts as possibly
+    this host's root, regalia-kms-r1s.10). An attached --root=/--image= with an unresolved value keeps its
+    option prefix with an empty (unknown) value."""
     text, complete = _expand(word, variables, assigned)
+    unquoted = _has_unquoted_expansion(word)
     if complete:
-        return text
+        return text.split() if unquoted else [text]
     if text.startswith("--root="):
-        return "--root="
-    if text.startswith("--image="):
-        return "--image="
-    return None
+        return ["--root="]
+    if text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
+        return ["--image="]
+    return [None]
 
 
 def _logical_lines(code, join_strings=True):
@@ -1088,7 +1107,7 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
             words = words[1:]
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "systemctl":
-            verb = systemctl_writes([_expanded(w, variables, assigned) for w in words[1:]])
+            verb = systemctl_writes([w for raw in words[1:] for w in _expanded(raw, variables, assigned)])
             if verb:
                 findings.append(Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb))
         if command_name in SHELL_WRITERS:
