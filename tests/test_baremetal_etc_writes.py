@@ -146,6 +146,25 @@ MUTANTS = [
     ("shell a literal systemctl verb (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nsystemctl enable x.service\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # a command substitution inside double quotes EXECUTES (regalia-kms-r1s.7): its commands and redirections are
+    # code, not data (df4f54e caught them; the quote-aware split must not lose them)
+    ("shell a $(...) inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(echo a > /etc/regalia/node.json)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a $(systemctl enable) inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(systemctl enable x.service)"\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a $(cp) inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(cp /tmp/a /etc/regalia/node.json)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell backticks inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="`echo a > /etc/regalia/node.json`"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # the seal-hsm-pin control: a $(...) whose own argument is a DOUBLE-QUOTED per-host path (deploy/seal-hsm-pin.sh:472
+    # is tmp="$(mktemp "$CREDSTORE/.seal-XXXXXX")"); the nested quotes must not break the word or hide the write
+    ("shell a mktemp inside $(...) with a quoted path (r1s.7, seal-hsm-pin)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ntmp="$(mktemp "/etc/credstore.encrypted/.seal-XXXXXX")" || fail "cannot create"\n'),
+     "/etc/credstore.encrypted/.seal-XXXXXX", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
