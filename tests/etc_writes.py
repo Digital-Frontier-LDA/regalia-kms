@@ -581,6 +581,13 @@ def scan_python_tree(texts, focus=None):
 
 ASSIGN = re.compile(r"(?:^|[\s;])(?:export\s+|local\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|]*)")
 REDIRECT = re.compile(r"(?:\d|&)?>>?\|?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
+# any unquoted shell redirection (output, input, fd duplication) and its target, to strip before choosing command operands
+_REDIR_STRIP = re.compile(
+    r"(?:(?:^|(?<=[\s;&|<>()]))\d+(?:>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
+    r"|&>>?"
+    r"|>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
+    r"\s*(?:\"(?:\\.|[^\"])*\"|'[^']*'|[^\s;&|<>()\"'])+"
+)
 # a newline separates commands too: a multi-line string kept on one logical line (_logical_lines) may hold a multi-line
 # $( ... ) whose body is several commands (regalia-kms-r1s.7); a newline in QUOTED data is skipped with its span
 SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||\$\(|`|\n|\bthen\b|\bdo\b")
@@ -769,6 +776,28 @@ def _in_spans(spans, position):
     return any(start <= position < end for start, end in spans)
 
 
+def _strip_redirections(command, spans):
+    """Remove unquoted shell redirections and their targets so they are not read as command operands
+    (redirection targets are judged separately by REDIRECT, regalia-kms-r1s.7)."""
+    out, last = [], 0
+    for m in _REDIR_STRIP.finditer(command):
+        if _in_spans(spans, m.start()):
+            continue
+        bs, p = 0, m.start() - 1
+        while p >= 0 and command[p] == "\\":
+            bs += 1
+            p -= 1
+        if bs % 2 == 1:
+            continue
+        out.append(command[last:m.start()])
+        out.append(" ")
+        last = m.end()
+    if last == 0:
+        return command
+    out.append(command[last:])
+    return "".join(out)
+
+
 def _commands(line):
     """The command chunks in a line: the runs of code between the separators that are OUTSIDE quotes. A command
     substitution ($( ... ) or `...') EXECUTES even inside a double quote, so its body is code and is scanned as its
@@ -944,10 +973,12 @@ def _scan_lines(lines, name):
         queue = _commands(line)                                                      # >| is a redirection, not a pipe
         while queue:
             command = queue.pop(0)
+            spans = _quoted_spans(command)
+            stripped = _strip_redirections(command, spans)
             try:
-                words = shlex.split(command, posix=False)
+                words = shlex.split(stripped, posix=False)
             except ValueError:
-                words = command.split()
+                words = stripped.split()
             # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") and eval's words are RUN: quoted, they are
             # still code, read next in this same scope (df4f54e read quoted text as code, regalia-kms-r1s.7)
             script = _inline_script(words)
@@ -958,9 +989,8 @@ def _scan_lines(lines, name):
             # (#723 review)
             if all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
                    for w in words):
-                for m in ASSIGN.finditer(command):
+                for m in ASSIGN.finditer(stripped):
                     variables[m.group(1)] = _expand(m.group(2), variables, assigned)
-            spans = _quoted_spans(command)
             for m in REDIRECT.finditer(command):
                 if _in_spans(spans, m.start()):
                     continue                      # a '>' in quoted data is data, not a redirection
