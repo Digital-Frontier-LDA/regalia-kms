@@ -39,7 +39,6 @@ import collections
 import functools
 import os
 import re
-import shlex
 import sys
 from pathlib import Path
 
@@ -851,10 +850,77 @@ def _commands(line):
 SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
 
 
+def _double_quote_closed(text, k, end):
+    """Whether _skip_double_quoted(text, k) -> end actually found a closing '"' (not an escaped '\\"' or EOF)."""
+    if end <= k + 1 or text[end - 1] != '"':
+        return False
+    bs, p = 0, end - 2
+    while p > k and text[p] == "\\":
+        bs += 1
+        p -= 1
+    return bs % 2 == 0
+
+
+def _split_words(text):
+    """Split a shell command into words while keeping quotes intact and honoring shell escape rules
+    (unlike shlex.split(..., posix=False), where \\" inside double quotes ends the word prematurely,
+    regalia-kms-r1s.7)."""
+    words, cur, i, n = [], [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            if cur:
+                words.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        if c == "\\":
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                cur.append(c)
+                i += 1
+            else:
+                cur.append(text[i:end + 1])
+                i = end + 1
+            continue
+        if c == '"':
+            end = _skip_double_quoted(text, i)
+            if _double_quote_closed(text, i, end):
+                cur.append(text[i:end])
+                i = end
+            else:
+                cur.append(c)
+                i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end = _skip_substitution(text, i)
+            cur.append(text[i:end])
+            i = end
+            continue
+        if c == "`":
+            end = _skip_backticks(text, i)
+            cur.append(text[i:end])
+            i = end
+            continue
+        cur.append(c)
+        i += 1
+    if cur:
+        words.append("".join(cur))
+    return words
+
+
 def _inline_script(words):
     """The script a command runs as shell code from its words: a shell's -c argument, or eval's words; or None."""
     def unquote(w):
-        return w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w
+        if len(w) >= 2 and w[0] == w[-1] and w[0] == "'":
+            return w[1:-1]
+        if len(w) >= 2 and w[0] == w[-1] and w[0] == '"':
+            return re.sub(r'\\(["\\$`])', r"\1", w[1:-1])
+        return w
 
     for i, w in enumerate(words[:-1]):
         # -c, or a short-flag cluster ending in it (-ec, -xc, -euc: letters only, never --)
@@ -983,10 +1049,7 @@ def _scan_lines(lines, name):
             command = queue.pop(0)
             spans = _quoted_spans(command)
             stripped = _strip_redirections(command, spans)
-            try:
-                words = shlex.split(stripped, posix=False)
-            except ValueError:
-                words = stripped.split()
+            words = _split_words(stripped)
             # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") and eval's words are RUN: quoted, they are
             # still code, read next in this same scope (df4f54e read quoted text as code, regalia-kms-r1s.7)
             script = _inline_script(words)
