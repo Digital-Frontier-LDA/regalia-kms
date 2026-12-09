@@ -346,6 +346,10 @@ for f in "$SRC"/deploy/baremetal/units/*.tmpfiles.conf; do
   [ -e "$f" ] && install -m 0644 "$f" "$ROOT/usr/lib/tmpfiles.d/$(basename "$f" .tmpfiles.conf).conf"
 done
 install -m 0644 "$SRC/deploy/baremetal/apparmor/usr.sbin.regalia-kms" "$ROOT/etc/apparmor.d/usr.sbin.regalia-kms"
+# pcscd's polkit rule (the KMS user and root, nobody else): the same on every host, so the image's, under /usr where
+# verity covers it, never /etc (a tmpfs; regalia-kms-r1s.9). root:root 0644, byte for byte: os_probe's
+# kms_pcscd_access_rule reads it here; e2e/etc-factory.sh and the verity boot check it
+install -D -m 0644 "$SRC/deploy/polkit/50-regalia-kms-pcscd.rules" "$ROOT/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
 for entry in "${BUILT[@]}"; do
   read -r source path <<< "$entry"
   install -D -m 0755 "$BUILD/build/out/$(basename "$source")" "$ROOT$path"

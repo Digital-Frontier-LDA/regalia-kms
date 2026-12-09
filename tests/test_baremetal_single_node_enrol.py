@@ -82,6 +82,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
         site, etc, example = self.site()
         state = example["state_dir"]
         chrony = self.d + "/etc-chrony"
+        resolv = self.d + "/etc-resolv"                  # regalia-kms-r1s.14: enrol.RESOLV_CONF's directory here
         # Preserve only valid pre-commit identity material. A bare replacement disk cannot regenerate the
         # original identities against this TPM and chain. The test exercises commit even if it is given them.
         before_commit = self.d + "/before-commit"
@@ -108,11 +109,11 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             self.assertTrue(os.path.isfile(here.path("membership.json")))
             sync_calls.clear()
             if lost_disk:
-                for directory in (self.dir, etc, state, chrony):
+                for directory in (self.dir, etc, state, chrony, resolv):
                     shutil.rmtree(directory)
                 shutil.copytree(before_commit, self.dir)
                 self.assertIsNone(enrol.Journal(self.dir, "a", create=False).state("heartbeat_first"))
-                before = self.config_inventory(self.dir, etc, state, chrony)
+                before = self.config_inventory(self.dir, etc, state, chrony, resolv)
                 nv_before = self.nv_indices()
                 run = unittest.mock.Mock(wraps=subprocess.run)
                 with self.assertRaises((enrol.Refused, membership.Refused)) as refused:
@@ -121,7 +122,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                     self.assertFalse(os.path.lexists(etc + "restore-pending"))
                     self.assertFalse(os.path.lexists(etc + "node.json"))
                     self.assertFalse(os.path.lexists(state))
-                    self.assertEqual(self.config_inventory(self.dir, etc, state, chrony), before)
+                    self.assertEqual(self.config_inventory(self.dir, etc, state, chrony, resolv), before)
                 with self.subTest(check="only read-only TPM probes"):
                     self.assertEqual([call.args[0][0] for call in run.call_args_list], ["tpm2_nvreadpublic"] * 2)
                     self.assertEqual(self.nv_indices(), nv_before)
@@ -255,6 +256,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
         with patch.object(enrol, "CONFIG_DIR", etc), patch.object(enrol, "NODE_JSON", etc + "node.json"), \
                 patch.object(enrol, "RESTORE_PENDING", etc + "restore-pending"), \
                 patch.object(enrol, "CHRONY_CONF", self.d + "/etc-chrony/regalia.conf"), \
+                patch.object(enrol, "RESOLV_CONF", self.d + "/etc-resolv/resolv.conf"), \
                 patch.object(signkey, "PCR_PUBLIC_KEY_PATH", public), patch.object(signkey, "PCR_SIGNATURE_PATHS", (signature_path,)):
             yield
 
@@ -294,7 +296,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             if mutant == "without-owner-auth":
                 before_nv = self.nv_indices()
                 self.assertEqual(before_nv, set(), "the fixture starts with no NV indices")
-                config_roots = (etc, self.d + "/etc-chrony", example["state_dir"])
+                config_roots = (etc, self.d + "/etc-chrony", self.d + "/etc-resolv", example["state_dir"])
                 before_config = self.config_inventory(*config_roots)
                 with self.assertRaises((enrol.Refused, membership.Refused)) as refused:
                     commit(authorization=None)
@@ -405,7 +407,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
         with self.installed(etc, p.public, p.signature_path):
             if mutant:
                 self.assertEqual(self.nv_indices(), set(), "the fixture starts with no NV indices")
-                config_roots = (etc, self.d + "/etc-chrony", example["state_dir"])
+                config_roots = (etc, self.d + "/etc-chrony", self.d + "/etc-resolv", example["state_dir"])
                 before_config, before_journal = self.config_inventory(*config_roots), enrol.Journal(self.dir, "a").doc
                 replace, reason = (("z", "does not replace z \\(it replaces b after its revocation\\): not the replacement typed")
                                    if mutant == "another-id" else
@@ -511,6 +513,65 @@ class RestorePendingAtEnrolment(unittest.TestCase):
         from deploy.baremetal import restore
         self.assertEqual(enrol.RESTORE_PENDING, restore.PENDING)
         self.assertEqual(enrol.stored(enrol.RESTORE_PENDING), restore.STORED_PENDING)
+
+
+class UnresolvableSiteAtCommit(unittest.TestCase):
+    """regalia-kms-r1s.14: a single-node commit without --bootstrap (a replacement disk) whose site cannot resolve its NTS
+    names is refused before restore-pending, the commit's first persistent write (regalia-kms-dx7.26): nothing is written,
+    the marker included. The same commit with a resolvable site writes the marker and goes on to install_config."""
+
+    def setUp(self):
+        import tempfile
+        self.d = os.path.realpath(tempfile.mkdtemp())        # enrolment follows no link on the way down (macOS: /var)
+        self.addCleanup(shutil.rmtree, self.d)
+        with open(self.d + "/journal.json", "w") as f:
+            f.write('{"schema": "regalia.enrol-journal/v1", "node_id": "a", "steps": {"identity": {"state": "done"}}}\n')
+        with open(self.d + "/bundle.json", "w") as f:
+            f.write("{}")
+        self.marker = self.d + "/restore-pending"
+
+    def run_commit(self, site):
+        manifest = {"schema": membership.SCHEMA_V5, "epoch": 3, "topology": {"profile": membership.SINGLE_NODE}}
+        reached = []
+
+        def install_config(journal, node_id, root_key, example, site_, prefix=""):
+            reached.append(os.path.isfile(self.marker))
+            raise enrol.Refused("install_config reached")
+
+        with patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
+                patch.object(enrol, "identity", lambda journal, directory, run: None), \
+                patch.object(enrol, "recheck_signing_key", lambda journal, directory, run: None), \
+                patch.object(enrol, "check_manifest", lambda *a, **k: manifest), \
+                patch.object(enrol, "commit_owner_auth", lambda *a, **k: None), \
+                patch.object(enrol, "signing_note", lambda directory, manifest_: None), \
+                patch.object(enrol, "RESTORE_PENDING", self.marker), \
+                patch.object(enrol, "NODE_JSON", self.d + "/node.json"), \
+                patch.object(enrol, "install_config", install_config):
+            with self.assertRaises(enrol.Refused) as refused:
+                enrol.commit(self.d, [object()], nt.ROOT, "typed", None, site, None, out=io.StringIO(),
+                             run=lambda *a, **k: self.fail("a TPM command ran"),
+                             as_sync=lambda *a, **k: self.fail("the sync step ran"))
+        writes = sorted(n for n in os.listdir(self.d) if n not in ("bundle.json", "journal.json"))
+        return str(refused.exception), writes, reached
+
+    def test_a_site_without_a_resolver_writes_nothing_not_even_the_marker(self):
+        dns_less = [o for o in nt.SITE["outbound"] if o["name"] != "dns"]
+        tcp_less = [o for o in nt.SITE["outbound"] if o["name"] != "dns-tcp"]
+        for label, outbound, why in (("no dns entry", dns_less, r"time\.nts names .* by host name and outbound has no 'dns' entry"),
+                                     ("no tcp/53", tcp_less, r"no tcp port 53 entry to the 'dns' server 203\.0\.113\.194/32")):
+            with self.subTest(label):
+                error, writes, reached = self.run_commit(dict(copy.deepcopy(nt.SITE), outbound=outbound))
+                self.assertRegex(error, why)
+                self.assertIn("Nothing of the configuration was written", error)
+                self.assertEqual(writes, [], "restore-pending was written before the refusal")
+                self.assertEqual(reached, [])
+
+    def test_a_resolvable_site_writes_the_marker_before_install_config(self):
+        """The control: the same commit reaches the marker, so the refusal above is what keeps it off."""
+        error, writes, reached = self.run_commit(copy.deepcopy(nt.SITE))
+        self.assertEqual(error, "install_config reached")
+        self.assertEqual(writes, ["restore-pending"])
+        self.assertEqual(reached, [True])
 
 
 class BootstrapRefusal(unittest.TestCase):
@@ -692,7 +753,7 @@ class BootstrapRefusal(unittest.TestCase):
                 patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
                 patch.object(enrol, "_no_sync_process", lambda run: None):
             try:
-                result["epoch"] = enrol.commit(self.d, [object()], "root_key", "typed", None, None, None,
+                result["epoch"] = enrol.commit(self.d, [object()], "root_key", "typed", None, nt.SITE, None,
                                                bootstrap=True, out=io.StringIO(), as_sync=anchor)
             except (enrol.Refused, membership.Refused) as error:
                 result["error"] = str(error)

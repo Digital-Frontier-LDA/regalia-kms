@@ -67,6 +67,19 @@ class SiteCheckTests(unittest.TestCase):
         rootfs["kms_port"] = rootfs["kms_port"] + 1
         self.assertEqual(node.site_check(FakeNode(rootfs), self.esp), ("host_ipv4", "boot_mesh"))
 
+    def test_a_site_whose_nts_names_cannot_be_resolved_is_refused_by_name(self):
+        """regalia-kms-r1s.14: the NTS servers are names, so a site with no outbound "dns" entry, or whose "dns" server lacks
+        TCP port 53 beside UDP port 53, leaves the host unable to authenticate time: site-check reports it, by name, even
+        when the measured document agrees."""
+        self.write(bootcreds.site_document(self.site, DEVICE))
+        for label, drop, why in (("no dns entry", "dns", r"outbound has no 'dns' entry"),
+                                 ("no tcp/53", "dns-tcp", r"no tcp port 53 entry to the 'dns' server 203\.0\.113\.194/32")):
+            with self.subTest(label):
+                rootfs = copy.deepcopy(self.site)
+                rootfs["outbound"] = [o for o in rootfs["outbound"] if o["name"] != drop]
+                with self.assertRaisesRegex(node.Refused, r"the site configuration /etc/regalia/site\.json .*" + why):
+                    node.site_check(FakeNode(rootfs), self.esp)
+
     def test_a_missing_document_is_refused_not_passed(self):
         with self.assertRaisesRegex(node.Refused, "is not there: the site configuration cannot be checked"):
             node.site_check(FakeNode(self.site), self.esp)
@@ -162,6 +175,14 @@ class MainTests(unittest.TestCase):
         self.assertEqual(self.published, [True])
 
     def test_a_refusal_exits_2_and_says_not_ok(self):
+        self.assertEqual(node.main(["--config", "x", "--esp", self.esp, "site-check"]), 2)
+        self.assertEqual(self.published, [False])
+
+    def test_a_site_without_a_resolver_exits_2_and_says_not_ok(self):
+        # regalia-kms-r1s.14: the measured document agrees; the site configuration has no "dns" entry for its NTS names
+        with open(os.path.join(self.esp, node.SITE_ON_ESP), "wb") as f:
+            f.write(bootcreds.site_document(self.site, DEVICE))
+        self.site["outbound"] = [o for o in self.site["outbound"] if o["name"] != "dns"]
         self.assertEqual(node.main(["--config", "x", "--esp", self.esp, "site-check"]), 2)
         self.assertEqual(self.published, [False])
 

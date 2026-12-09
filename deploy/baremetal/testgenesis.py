@@ -44,7 +44,9 @@ the names manifest.py and cardrecord.py read; their directory says TEST):
   TM-7  TEST-owner-wg.key, .pub, .pub.hex the owner's WireGuard pair (X25519, `wg genkey` form, base64), the public key
                                           also as 64 hex: propose --genesis --owner-wg-pub
   TM-8  TEST-site.json                    regalia.baremetal-site/v1 of a single-node host (boot_mesh.owner), loaded back
-                                          by sitecfg.load
+                                          by sitecfg.load; NTS servers named by host name need a resolver, as enrol
+                                          commit requires (sitecfg.resolver): --outbound dns=ADDR/32:udp:53 and
+                                          --outbound dns-tcp=ADDR/32:tcp:53
         TEST-regalia.site.cred            the site credential used by enrollment (bootcreds.site_document)
   TM-9  TEST-measurements.json            epoch-1 bootstrap set: host PCR 7, build-record PCR 11, and site-only PCR 12.
                                           After enrol paths, finalize checks the signed enrolment record against the live
@@ -525,6 +527,7 @@ def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmwar
     # the inputs judged before any key is read or any file written
     try:
         cfg = sitecfg.validate(site)
+        sitecfg.resolver(cfg)          # regalia-kms-r1s.14: enrol commit refuses a site whose NTS names nothing resolves
     except sitecfg.InvalidSite as invalid:
         raise Refused("the site: %s" % invalid) from None
     require(sitecfg.profile(cfg) == sitecfg.SINGLE_NODE and cfg["boot_mesh"]["node_id"] == node_id,
@@ -714,7 +717,7 @@ def _verify_outputs(directory, root, node_id):
     with _regular_at(directory, "TEST-ownerauth-%s.value" % node_id) as f:
         ownerauth.from_envelope(f, envelope, root, node_id)
     try:
-        sitecfg.validate(load("TEST-site.json"))
+        sitecfg.resolver(sitecfg.validate(load("TEST-site.json")))         # as enrol commit takes it (regalia-kms-r1s.14)
     except sitecfg.InvalidSite as invalid:
         raise Refused("TEST-site.json: %s" % invalid) from None
     document = measurements.load(_read_at(directory, "TEST-measurements.json", measurements.MAX_BYTES))

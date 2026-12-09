@@ -70,8 +70,9 @@ and the host's kernel settings and its users (#61 K61V-6, regalia-kms-r1s.5):
 
 and that the daemon, and only the daemon, may talk to pcscd (regalia#541):
 
-  kms_pcscd_access_rule       /etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules is the shipped rule
-                              (deploy/polkit/): pcscd's two polkit actions are granted to the KMS user
+  kms_pcscd_access_rule       /usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules is the shipped rule
+                              (deploy/polkit/; the image's, build-rootfs.sh installs it under the verity
+                              /usr): pcscd's two polkit actions are granted to the KMS user
                               and root and refused to everyone else. Debian's pcscd lets in only users
                               with an active session, so without the grant the daemon reaches no token;
                               without the refusal any user with a console session reaches them all. The
@@ -626,13 +627,15 @@ def opensc_leaves_piv_cards(host):
     return True, f"{conf}: ignored_readers {matching[0]!r} keeps OpenSC off the YubiKey"
 
 
-PCSCD_RULE_PATH = "/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
+# The image's (regalia-kms-r1s.9): build-rootfs.sh installs it under the verity /usr. /etc is a tmpfs made from the
+# image at every boot, and a file of this name under /etc would shadow it, so one there fails the control below.
+PCSCD_RULE_PATH = "/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
 POLKIT_RULE_DIRECTORIES = ("/etc/polkit-1/rules.d", "/run/polkit-1/rules.d", "/usr/local/share/polkit-1/rules.d", "/usr/share/polkit-1/rules.d")
 # sha256 of deploy/polkit/50-regalia-kms-pcscd.rules, and of the same file with ONLY_THE_KMS = false.
 # tests/test_baremetal_os_probe.py holds these to the file. The file is compared byte for byte: what a
 # JavaScript file does cannot be decided by reading it line by line.
-PCSCD_RULE_SHA256 = "75d942b8a3d3c62be4082787eb1373504b09bee0fe0197541c910402a66eb55b"
-PCSCD_RULE_BENCH_SHA256 = "4a052de6c145ea44ebce731bb968099b445e6eb89e80385747025bdbe9a3abbf"
+PCSCD_RULE_SHA256 = "9a6f457125c7c1776ebb216f10f973160936dd868672b3fec6ee7096bd5db2d5"
+PCSCD_RULE_BENCH_SHA256 = "5578734c4a238e67c79ec25e796a56ee3e885f5a130187df80ee11f3ed99b221"
 PCSCD_ACTIONS = ("org.debian.pcsc-lite.access_pcsc", "org.debian.pcsc-lite.access_card")
 # THE ONLY OTHER RULES FILES A KMS HOST MAY CARRY: the distribution's own, known by path and sha256
 # (measured on Debian 13: polkitd 126-2, systemd 257.13, network-manager 1.52.1). Every rules file runs
@@ -669,7 +672,7 @@ def pcscd_access_rule(host):
     raw = host.read_bytes(PCSCD_RULE_PATH)
     if raw is None:
         return False, (f"{PCSCD_RULE_PATH} is missing or unreadable: pcscd admits only users with an active session, "
-                       "so the KMS service user reaches no token (install deploy/polkit/50-regalia-kms-pcscd.rules)")
+                       "so the KMS service user reaches no token (the image installs deploy/polkit/50-regalia-kms-pcscd.rules there: build-rootfs.sh)")
     digest = hashlib.sha256(raw).hexdigest()
     if digest == PCSCD_RULE_BENCH_SHA256:
         return False, f"{PCSCD_RULE_PATH} grants the KMS user and refuses nobody (ONLY_THE_KMS = false): a bench setting, not a KMS host's"

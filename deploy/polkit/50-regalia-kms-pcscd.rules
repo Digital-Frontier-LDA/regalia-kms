@@ -1,8 +1,9 @@
 // pcscd access for the Regalia KMS: the KMS user and root, and nobody else.
 //
-// Install as /etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules (root:root, 0644: polkitd reads it as
-// its own user, so a file only root can read is silently not loaded). Install it byte for byte: the
-// host probe (kms_pcscd_access_rule) compares the installed file with this one.
+// The KMS host image installs it as /usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules at build
+// (deploy/baremetal/image/build-rootfs.sh, under the verity /usr; root:root, 0644: polkitd reads it as
+// its own user, so a file only root can read is silently not loaded). The same file on every host,
+// byte for byte: the host probe (kms_pcscd_access_rule) compares the installed file with this one.
 //
 // WHY IT IS NEEDED. Debian's pcscd asks polkit before it lets a client in
 // (org.debian.pcsc-lite.access_pcsc) and before it lets it use a card (…access_card), and its policy

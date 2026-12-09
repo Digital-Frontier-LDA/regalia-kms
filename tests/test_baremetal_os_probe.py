@@ -132,7 +132,8 @@ class FakeHost:
         for key, value in os_probe.SYSCTL_BASELINE.items():
             for path in sysctl_paths(key):
                 self.files[path] = value + "\n"
-        self.dirs = {"/etc/polkit-1/rules.d": ["50-regalia-kms-pcscd.rules"], "/usr/share/polkit-1/rules.d": ["50-default.rules"],
+        # the KMS rule is the image's, beside the distribution's (regalia-kms-r1s.9); /etc's rules directory is empty
+        self.dirs = {"/etc/polkit-1/rules.d": [], "/usr/share/polkit-1/rules.d": ["50-default.rules", "50-regalia-kms-pcscd.rules"],
                      "/run/polkit-1/rules.d": [], "/usr/local/share/polkit-1/rules.d": [],
                      "/proc/sys/net/ipv4/conf": list(INTERFACES), "/proc/sys/net/ipv6/conf": list(INTERFACES)}
         self.unlistable = set()
@@ -833,6 +834,12 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
         self.assertTrue(SHIPPED_PCSCD_RULE.split("(function () {", 1)[0].count("ONLY_THE_KMS =") == 1
                         and "(function () {\n    var ONLY_THE_KMS = true;" in SHIPPED_PCSCD_RULE)
 
+    def test_the_rule_is_read_where_the_image_installs_it(self):
+        """regalia-kms-r1s.9: the image installs the rule under /usr/share/polkit-1/rules.d (build-rootfs.sh), on the verity
+        /usr; /etc is a tmpfs, and an operator installs nothing there."""
+        self.assertEqual(os_probe.PCSCD_RULE_PATH, "/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules")
+        self.assertIn("50-regalia-kms-pcscd.rules", FakeHost().dirs["/usr/share/polkit-1/rules.d"])
+
     def test_the_shipped_rule_installed_as_shipped_passes(self):
         value, why = self.verdict(FakeHost())
         self.assertTrue(value, why)
@@ -879,7 +886,9 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "the same in the distribution's directory": (other("00-allow.rules", qubes, "/usr/share/polkit-1/rules.d"), "not known to need"),
             "the same in /usr/local": (other("00-allow.rules", qubes, "/usr/local/share/polkit-1/rules.d"), "not known to need"),
             "the same in /run": (other("00-allow.rules", qubes, "/run/polkit-1/rules.d"), "not known to need"),
-            "a file of the same name in another directory": (other("50-regalia-kms-pcscd.rules", SHIPPED_PCSCD_RULE, "/usr/share/polkit-1/rules.d"), "not known to need"),
+            # polkitd reads a file in /etc in place of the same name in /usr/share: the image's rule would be shadowed
+            "a file of the same name in /etc": (other("50-regalia-kms-pcscd.rules", SHIPPED_PCSCD_RULE, "/etc/polkit-1/rules.d"), "not known to need"),
+            "a file of the same name in /usr/local": (other("50-regalia-kms-pcscd.rules", SHIPPED_PCSCD_RULE, "/usr/local/share/polkit-1/rules.d"), "not known to need"),
             "the distribution's file, changed": (lambda h: h.files.update({"/usr/share/polkit-1/rules.d/50-default.rules": DEBIAN_DEFAULT_RULE + qubes}), "digest differs"),
             "the distribution's file, unreadable": (lambda h: h.files.pop("/usr/share/polkit-1/rules.d/50-default.rules"), "cannot be read"),
             "a rules directory that cannot be listed": (lambda h: h.unlistable.add("/usr/share/polkit-1/rules.d"), "cannot be listed"),

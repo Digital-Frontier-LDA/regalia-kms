@@ -42,6 +42,8 @@ MUTANTS = [
      "/etc/regalia/node.json", "deploy/baremetal/enrol.py"),
     ("enrol chrony.conf", lambda: mutate("deploy/baremetal/enrol.py", '_install(journal, "config", stored(CHRONY_CONF)', '_install(journal, "config", CHRONY_CONF'),
      "/etc/chrony/regalia.conf", "deploy/baremetal/enrol.py"),
+    ("enrol resolv.conf (regalia-kms-r1s.14)", lambda: mutate("deploy/baremetal/enrol.py", '_install(journal, "config", stored(RESOLV_CONF)', '_install(journal, "config", RESOLV_CONF'),
+     "/etc/resolv.conf", "deploy/baremetal/enrol.py"),
     ("enrol WG-SERVICE key", lambda: mutate("deploy/baremetal/enrol.py", 'wg_key(journal, "wg_service", stored(wg_service_key), run)', 'wg_key(journal, "wg_service", wg_service_key, run)'),
      "/etc/regalia/wg-service.key", "deploy/baremetal/enrol.py"),
     ("rejoin etcd.conf.yml", lambda: mutate("deploy/baremetal/rejoin.py", "host.write(etcdconf.STORED_CONFIG, text)", "host.write(etcdconf.CONFIG_PATH, text)"),

@@ -128,11 +128,12 @@ class Render(unittest.TestCase):
     def test_outbound_only_to_declared_sinks(self):
         self.assertIn('ip daddr 203.0.113.192/32 tcp dport 6514 accept comment "audit"', self.text)
         self.assertIn('ip daddr 203.0.113.194/32 udp dport 53 accept comment "dns"', self.text)
+        self.assertIn('ip daddr 203.0.113.194/32 tcp dport 53 accept comment "dns-tcp"', self.text)   # r1s.14: a truncated reply retries over TCP
         # #303: each NTS server on NTS-KE and NTP, to its own networks and nowhere else
         for name, net in (("nts.netnod.se", "194.58.200.0/24"), ("ptbtime1.ptb.de", "192.53.103.0/24"), ("time.cloudflare.com", "162.159.200.0/24")):
             self.assertIn('ip daddr { %s } tcp dport 4460 accept comment "time: %s, NTS-KE"' % (net, name), self.text)
             self.assertIn('ip daddr { %s } udp dport 123 accept comment "time: %s, NTP"' % (net, name), self.text)
-        self.assertEqual(self.text.count(" dport "), 11)   # kms, node metrics, ssh, audit, dns, and 2 per NTS server: nothing else opens
+        self.assertEqual(self.text.count(" dport "), 12)   # kms, node metrics, ssh, audit, dns (udp and tcp), and 2 per NTS server: nothing else opens
         # #305: node_exporter from the monitoring zone only, to this host's address only
         self.assertIn('ip daddr 192.0.2.10 tcp dport 9100 ip saddr { 203.0.113.128/32 } accept comment "node metrics: monitoring only (#305)"', self.text)
         self.assertEqual(self.text.count("dport 9100"), 1)

@@ -202,10 +202,13 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
   connected to pcscd must be the KMS binary. Measured: `token_clients_root_only`. A KMS user that
   brings its own client is caught by the pcscd check only while it is connected.
-- **pcscd admits the KMS user and root, and nobody else.** Install
-  `deploy/polkit/50-regalia-kms-pcscd.rules` as `/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules`,
-  byte for byte, `root:root`, mode `0644` (polkitd reads it as its own user: a file only root can
-  read is silently not loaded). **It is required, not an extra:** Debian's pcscd asks polkit, and its
+- **pcscd admits the KMS user and root, and nobody else.** The image carries
+  `deploy/polkit/50-regalia-kms-pcscd.rules` as `/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules`
+  (`image/build-rootfs.sh`, under the verity `/usr`, the same on every host; regalia-kms-r1s.9), byte for
+  byte, `root:root`, mode `0644` (polkitd reads it as its own user: a file only root can read is silently
+  not loaded). The operator installs nothing, and puts no rules file under `/etc/polkit-1/rules.d`: `/etc`
+  is a tmpfs, and a file there of the same name would shadow the image's (the control refuses any).
+  **It is required, not an extra:** Debian's pcscd asks polkit, and its
   policy lets in only a user with an active local session. The daemon's user has none, so without the
   rule pcscd refuses it and the daemon reaches neither the HSM nor the YubiKey: it starts, is never
   ready, and every key is unavailable (measured with pcscd 2.3.3 under the shipped unit,
@@ -331,11 +334,15 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   (Debian's own `chrony.conf`, a package conffile, is never touched; `/etc/chrony` is where the
   distribution's AppArmor profile lets chronyd read) and conflicts with systemd-timesyncd: chronyd must be
   the only thing on the host that sets the clock. NTS cookies stay in chrony's own state directory
-  (`/var/lib/chrony`, 0750, `_chrony`'s). DNS for the servers' names is an `outbound` entry of the
-  site's, and the resolver is this host's file: on the verity image `/etc/resolv.conf` is a link to
-  `/var/lib/regalia-etc/resolv.conf` (the image has none: regalia-kms-r1s.6), which the operator writes with one
-  `nameserver` line, that entry's address (declare the server for both `udp` and `tcp` port 53, two `outbound` entries: a
-  truncated reply is retried over TCP); until it is written no name resolves and time is not authenticated; an NTS-KE server that hands out an NTP address outside its declared networks is dropped by the
+  (`/var/lib/chrony`, 0750, `_chrony`'s). DNS for the servers' names is the site's `outbound` entry named `dns`
+  (`udp` port 53, one address), with a `tcp` port 53 entry to the same address beside it (`dns-tcp` in
+  `site.example.json`: a truncated reply is retried over TCP). The resolver is this host's file: on the verity image
+  `/etc/resolv.conf` is a link to `/var/lib/regalia-etc/resolv.conf` (the image has none: regalia-kms-r1s.6), and
+  `enrol commit` writes it there, one `nameserver` line rendered from that entry (`sitecfg.resolv_conf`, as
+  `firewall.py` renders the ruleset; regalia-kms-r1s.14). The operator writes nothing. A site that names an NTS
+  server by host name and has no `dns` entry, or no `tcp` port 53 entry to its server, is refused by name at
+  `enrol commit` (nothing of the configuration is written) and by `regalia-site-check` (below): such a host would
+  never resolve the names, never authenticate time, and serve nothing. An NTS-KE server that hands out an NTP address outside its declared networks is dropped by the
   firewall and refused by authtime, so declare every network an operator uses. A host whose RTC is far off never authenticates, because
   NTS checks certificates against the clock: set the RTC by hand; `nocerttimecheck` is not used. A small root
   service asks chrony every 15 s and publishes the answer in `/run/regalia/authtime.json`; the other
@@ -860,7 +867,8 @@ the client are on the console with no kernel argument. It is not secret. When a 
   tunnels. `regalia-site-check.service`, a oneshot at boot that `regalia-wg-apply` `Requires=` and starts
   `After=`, compares every key the two hold (`node.site_compared()`: `host_ipv4` and `boot_mesh` today) and
   refuses on any difference, and when the document is missing or unreadable (bound with no `-`, so a missing
-  one fails the unit at setup). Either way the tunnels stay down. Its result is kept for the boot, through the
+  one fails the unit at setup). It also refuses, by name, a site configuration whose NTS servers' names cannot be
+  resolved: no `outbound` `dns` entry, or none for `tcp` port 53 beside it (`sitecfg.resolver`, regalia-kms-r1s.14). Either way the tunnels stay down. Its result is kept for the boot, through the
   ESP's idle unmount: the unit `Wants=` `efi.mount`, never `Requires=` it, so the automount's stop does not
   clear it and wg-apply's later runs never re-run it against a document a site-advance wrote since
   (regalia-kms-bcw); a failed or missing mount still fails it at setup, by the document's path.
@@ -869,8 +877,30 @@ the client are on the console with no kernel argument. It is not secret. When a 
   - **Recovering a refused node**, at its console or over SSH (the tunnels are down, the host is not):
     `journalctl -u regalia-site-check` names the differing keys and both files. After a move, the ESP's
     document is the new site's: replace `/etc/regalia`'s site configuration with the new site's (the move
-    sheet's), then `systemctl restart regalia-site-check regalia-wg-apply`. Never edit the ESP's document to
-    match instead: it is measured, and the peers accept only a PCR 12 the root has approved.
+    sheet's). Then replace this host's resolver file: `enrol commit` wrote it once, from the OLD site's `dns`
+    entry, and nothing rewrites it (enrol never replaces a configuration file, re-running it refuses the changed
+    one, and no unit renders it), so chronyd would go on asking the old site's DNS server for the NTS servers'
+    names. Render it from the new site's configuration with the image's own `sitecfg.resolv_conf`, as enrol
+    does, and install it at its `/var` name (`SITE` is the absolute path node.json's `site` names):
+
+    ```bash
+    sudo python3 -I -c 'import sys; sys.path.append("/usr/lib/regalia-kms"); from deploy.baremetal import sitecfg; sys.stdout.write(sitecfg.resolv_conf(sitecfg.load(sys.argv[1])) or "")' "$SITE" > resolv.conf.new &&
+        if [ -s resolv.conf.new ]; then
+            sudo install -m 0644 -o root -g root resolv.conf.new /var/lib/regalia-etc/resolv.conf
+        else
+            sudo rm -f /var/lib/regalia-etc/resolv.conf
+        fi &&
+        rm -f resolv.conf.new &&
+        sudo systemctl restart chrony regalia-site-check regalia-wg-apply
+    ```
+
+    A refused site (no `dns` entry, or no `tcp` port 53 beside it) prints the reason and exits non-zero, so the
+    block installs, removes and restarts nothing. An empty `resolv.conf.new` means the new site names its NTS
+    servers by address only, and enrol writes no resolver file for such a site: the block removes the old one
+    instead of installing an empty file. Either way it then deletes `resolv.conf.new` and restarts chronyd and
+    the two site units.
+    Never edit the ESP's document to match instead: it is measured, and the peers accept only a PCR 12 the root
+    has approved.
   - Proven by unit tests (`tests/test_baremetal_site_check.py`) and under a real systemd
     (`e2e/node-units-systemd.py` section 3b: accept, refuse, a missing document at setup, and the recovery;
     section 3c: the result kept through an idle unmount of an automounted `/efi`, a `Requires=efi.mount` mutant
@@ -1550,7 +1580,7 @@ TPM_FIRMWARE_VERSION=$(jq -er '.tpm_firmware_version | select(test("^[0-9a-f]{16
     python3 -I /abs/path/to/checkout/deploy/baremetal/testgenesis.py --root-key HEX --root-pk8 TEST-root.pk8.pem --out DIR --node-id NODE \
         --site SITE --host-ipv4 ... --prefix N --gateway ... --nic-mac ... --boot-address ... \
         --owner-underlay ... --owner-address ... --client-cidr ... --monitoring-cidr ... --admin-cidr ... \
-        --audit CIDR:tcp:PORT --nts NAME=CIDR --nts NAME=CIDR \
+        --audit CIDR:tcp:PORT --outbound dns=ADDR/32:udp:53 --outbound dns-tcp=ADDR/32:tcp:53 --nts NAME=CIDR --nts NAME=CIDR \
         --uki "$UKI" --build-record "$RECORD" --verified-record-sha256 "$VERIFIED_RECORD_SHA256" \
         --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device /dev/disk/by-partlabel/regalia-root \
         --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
