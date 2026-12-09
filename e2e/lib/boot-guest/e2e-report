@@ -236,11 +236,12 @@ fw=absent; nft --terse list table inet regalia_kms >/dev/null 2>&1 && fw=loaded
 policy="$(nft --terse list chain inet regalia_kms input 2>/dev/null | grep -o 'policy [a-z]*' | head -1 | cut -d' ' -f2)"
 echo "REGALIA-E2E-FIREWALL table=$fw input-policy=${policy:-none} ruleset-file=$(test -e /etc/nftables.d/regalia-kms.nft && echo present || echo absent)" > /dev/console
 # pcscd's polkit rule (regalia-kms-r1s.9): the image's, on the verified /usr (its sha256 and owner, uid:gid:mode), and
-# how many rules files /etc/polkit-1/rules.d holds (none: /etc is a tmpfs, and os_probe refuses any file there)
+# how many rules files /etc/polkit-1/rules.d holds (none: /etc is a tmpfs, and os_probe refuses any file there), counted
+# through it if it is a link (-H: polkitd reads the files it points to); a missing one counts 0
 rule=/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules
 rulesum=absent; rulemode=none
 if [ -f "$rule" ]; then rulesum="$(sha256sum < "$rule" | cut -d' ' -f1)"; rulemode="$(stat -c '%u:%g:%a' "$rule")"; fi
-echo "REGALIA-E2E-POLKIT sha256=$rulesum owner-mode=$rulemode etc-rules=$(find /etc/polkit-1/rules.d -name '*.rules' 2>/dev/null | wc -l)" > /dev/console
+echo "REGALIA-E2E-POLKIT sha256=$rulesum owner-mode=$rulemode etc-rules=$(find -H /etc/polkit-1/rules.d -name '*.rules' 2>/dev/null | wc -l)" > /dev/console
 # the KMS unit's drop-ins as systemd merged them (the image's, and the generator's for this host's PIN credentials)
 echo "REGALIA-E2E-KMSUNIT dropins=$(systemctl show -P DropInPaths regalia-kms.service 2>/dev/null | tr ' ' ',') credentials=$(systemctl show -P LoadCredentialEncrypted regalia-kms.service 2>/dev/null | tr ' ' ',')" > /dev/console
 # /var was mounted IN THE INITRD (the UKI's systemd.mount-extra=...:x-initrd.mount): the initrd's own journal line for
