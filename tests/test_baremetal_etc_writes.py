@@ -260,6 +260,14 @@ MUTANTS = [
     ("shell a case inside \"$( ... )\" (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nx=\"$(case $a in foo) echo a; cp /tmp/a /etc/regalia/node.json;; esac)\"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a backslash inside single quotes is a plain character, so x='\' closes its quote (POSIX); and a multi-line
+    # single-quoted string holding a " must not hide the lines after it: each line is also read on its own (r1s.7)
+    ("shell a backslash inside single quotes closes them (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=\'\\\' ; y="\na"; cp /tmp/a /etc/regalia/node.json; echo "b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a multi-line single-quoted string holding a double quote (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=\'line 1\nline 2 "\nline 3\'\ncp /tmp/a /etc/regalia/node.json\necho "done"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
