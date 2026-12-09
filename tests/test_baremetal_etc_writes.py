@@ -252,6 +252,14 @@ MUTANTS = [
     ("shell install with an abbreviated value option after the operands (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ninstall /tmp/a /etc/regalia/node.json --mod 0644\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an UNBALANCED double quote is no quote: what follows it is code, a ';' in it a separator (regalia-kms-r1s.7)
+    ("shell an unbalanced double quote before a $(...) (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\necho \" ; cp /tmp/a /etc/regalia/node.json $(foo)\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a case pattern's ')' inside "$( ... )" does not close the substitution: its arms are code (regalia-kms-r1s.7)
+    ("shell a case inside \"$( ... )\" (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=\"$(case $a in foo) echo a; cp /tmp/a /etc/regalia/node.json;; esac)\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
