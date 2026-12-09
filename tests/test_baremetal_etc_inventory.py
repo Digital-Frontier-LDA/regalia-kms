@@ -384,6 +384,8 @@ class ImagePolkitRule(unittest.TestCase):
         report = (ROOT / "e2e" / "lib" / "boot-guest" / "e2e-report").read_text()
         self.assertIn("rule=" + self.SHIPPED + "\n", report)
         self.assertIn('echo "REGALIA-E2E-POLKIT sha256=$rulesum owner-mode=$rulemode etc-rules=', report)
+        # counted through a rules.d that is a link (-H: the start path only); a missing one still counts 0
+        self.assertIn("etc-rules=$(find -H /etc/polkit-1/rules.d -name '*.rules' 2>/dev/null | wc -l)", report)
 
 
 class Paths(unittest.TestCase):
