@@ -61,6 +61,14 @@ func acknowledged(recovery SequenceRecovery) SequenceRecovery {
 	return recovery
 }
 
+// belowFloorAcknowledged is an observation whose operator acknowledged a below-first-reservation
+// re-anchor (regalia-kms-n4xu): the trusted chain observation reports a sequence below the first
+// the journal ever reserved, and the account should re-anchor to it.
+func belowFloorAcknowledged(recovery SequenceRecovery) SequenceRecovery {
+	recovery.AcknowledgedBelowFirstReservation = true
+	return recovery
+}
+
 // wedgedState opens a journal whose account 42 reserved 7 and 8, neither of which landed: the
 // journal expects 9 and the chain still expects 7.
 func wedgedState(t *testing.T) (*FileState, string) {
@@ -334,6 +342,58 @@ func TestARecoveryBelowTheFirstReservedSequenceIsRefused(t *testing.T) {
 	_, err := state.RecoverSequence(context.Background(), trustedObservation(42, 3, 1000))
 	if !errors.Is(err, ErrSequenceRecovery) || !strings.Contains(err.Error(), "first sequence") {
 		t.Fatalf("a recovery below the first sequence this journal reserved (7) was not refused: %v", err)
+	}
+}
+
+// THE BELOW-FIRST-RESERVATION PATH (regalia-kms-n4xu). No step anchors an account's first sequence
+// to the chain: Evaluate takes the first request's sequence as it is. A first request that carried
+// a sequence above the chain's, refused at CheckTx, wedges the account with no operator path:
+// every recovery is refused, because none may go below the first sequence this journal reserved.
+// The explicit, audited -acknowledge-below-first-reservation acknowledgement is the one way out:
+// it re-anchors the account to a trusted observation below the floor, and it applies ONLY there --
+// never forward, never to the value the journal already expects, and never past the stale-height
+// or never-decreases rules. The signatures above the observation stay live and still need their own
+// orphan acknowledgement. Without it the recovery is refused with the existing error; with it, it
+// is accepted, the observed sequence signs next, and no sequence signs twice.
+func TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// A FRESH ACCOUNT whose first request carried 100, then 101: the chain never used either (both
+	// refused at CheckTx), so the journal expects 102 and holds 100, 101 live above the chain's 95.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_below_%04d", sequence), 42, sequence)); err != nil {
+			t.Fatalf("reserving the first request's sequence %d: %v", sequence, err)
+		}
+	}
+	// WITHOUT THE ACKNOWLEDGEMENT: refused with the existing below-first-reservation error, and the
+	// journal is untouched.
+	if _, err := state.RecoverSequence(ctx, trustedObservation(42, 95, 1000)); !errors.Is(err, ErrSequenceRecovery) ||
+		!strings.Contains(err.Error(), "below the first sequence") {
+		t.Fatalf("a below-floor recovery without the acknowledgement was not refused with the existing error: %v", err)
+	}
+	// THE ACKNOWLEDGEMENT RE-ANCHORS. The below-floor acknowledgement, and the orphaned-signature
+	// acknowledgement too, since 100 and 101 are both above 95 and stay live on chain.
+	recorded, err := state.RecoverSequence(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 95, 1000))))
+	if err != nil {
+		t.Fatalf("the acknowledged below-floor recovery was refused: %v", err)
+	}
+	if recorded.ExpectedBefore != 102 || !recorded.AcknowledgedBelowFirstReservation {
+		t.Fatalf("the recovery recorded %+v, want expected_before=102 and the below-floor acknowledgement", recorded)
+	}
+	// 95 SIGNS NEXT: the account is re-anchored to the observation.
+	if err := state.Reserve(ctx, recoveryReservation("nonce_recovery_below_0095", 42, 95)); err != nil {
+		t.Fatalf("after the below-floor recovery the observed sequence 95 did not sign: %v", err)
+	}
+	// NO DOUBLE SIGN: a second request for 100 or 101 is refused by the sequence rule (the journal
+	// now expects 96), even though the old signatures for 100 and 101 stay live on chain.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_below_%04db", sequence), 42, sequence)); !errors.Is(err, ErrSequence) {
+			t.Fatalf("after the below-floor recovery, sequence %d signed again: a sequence signed twice (%v)", sequence, err)
+		}
 	}
 }
 

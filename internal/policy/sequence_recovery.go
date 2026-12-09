@@ -124,6 +124,13 @@ type SequenceRecovery struct {
 	// sequences above the observed one, that they stay live, and that their intents will not be
 	// re-requested at another sequence. Required when any exist (see the package comment).
 	AcknowledgedOrphanedSignatures bool `json:"acknowledged_orphaned_signatures,omitempty"`
+	// AcknowledgedBelowFirstReservation is the operator's statement that a trusted chain observation
+	// reports the account's next sequence below the first sequence this journal ever reserved for it
+	// (a too-high first request, or a stale or mistyped observation), and that the account should
+	// re-anchor to that observation. It is required when and only when the observation is below the
+	// floor (checkSequenceRecovery). It never waives the forward, stale-height, decreasing-sequence
+	// or orphan rules, and it never moves the sequence forward. (regalia-kms-n4xu)
+	AcknowledgedBelowFirstReservation bool `json:"acknowledged_below_first_reservation,omitempty"`
 }
 
 // OrphanedReservation is a signature this journal authorized for a sequence the chain has not used:
