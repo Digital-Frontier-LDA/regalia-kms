@@ -302,6 +302,16 @@ MUTANTS = [
     ("shell bash -xc with a double-quoted cp after a ; (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nbash -xc \"echo a; cp /tmp/a /etc/regalia/node.json\"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a redirection is not a copy operand: strip unquoted redirections before choosing operands (regalia-kms-r1s.7)
+    ("shell cp with a trailing redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a /etc/regalia/node.json >/dev/null\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp with spaced redirection and 2>&1 (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a /etc/regalia/node.json > /dev/null 2>&1\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with a trailing stderr redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -m 0644 /tmp/a /etc/regalia/node.json 2>/dev/null\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
