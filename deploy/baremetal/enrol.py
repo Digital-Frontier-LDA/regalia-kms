@@ -1135,6 +1135,122 @@ def install_config(journal, node_id, root_key, example, site, prefix=""):
     return config
 
 
+def _check_config_path(path):
+    config_dir, files = stored(CONFIG_DIR.rstrip("/")) + "/", (stored(CHRONY_CONF), stored(RESOLV_CONF))
+    require((path.startswith(config_dir) or path in files) and os.path.normpath(path) == path and "\0" not in path,
+            "%s is not under %s: enrolment writes configuration only there (and %s)" % (path, config_dir, ", ".join(files)))
+
+
+def _require_regular_if_present(target, path):
+    if os.path.lexists(target):
+        require(os.path.isfile(target) and not os.path.islink(target), "%s exists and is not a regular file" % path)
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def _replace_config(path, data, prefix="", chown=None):
+    """Atomically write `data` to `path` (0644, root:root when run as root), replacing any existing regular file.
+    `path` is the file's /var name (stored, #61), confined to CONFIG_DIR, CHRONY_CONF or RESOLV_CONF."""
+    _check_config_path(path)
+    target = prefix + path
+    _require_regular_if_present(target, path)
+    directory = os.path.dirname(target)
+    _ensure_trusted_dir(directory)
+    do_chown = (os.geteuid() == 0) if chown is None else chown
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix="." + os.path.basename(target) + ".rerender-")
+    try:
+        try:
+            _write_all(fd, data)
+            os.fchmod(fd, 0o644)
+            if do_chown:
+                os.fchown(fd, 0, 0)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _remove_config(path, prefix=""):
+    """Remove `path` if present (regular file only, never a symlink), fsyncing its trusted directory."""
+    _check_config_path(path)
+    target = prefix + path
+    if not os.path.lexists(target):
+        return False
+    _require_regular_if_present(target, path)
+    directory = os.path.dirname(target)
+    os.close(_open_trusted(directory))
+    os.unlink(target)
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return True
+
+
+def rerender_site(site, prefix="", chown=None):
+    """Re-render the three files enrolment derives from the site configuration (regalia-kms-6beu):
+    chrony.conf (authtime.conf), resolv.conf (sitecfg.resolv_conf, or removed when the site names its NTS
+    servers by address only) and node.json's time_servers (every other node.json field preserved).
+
+    Validates `site` with enrollable_site (the same sitecfg checks as install_config) and validates both the
+    existing and updated node.json before writing or removing anything, so a refused site changes nothing.
+    Each file is written atomically at its /var name (stored, #61), 0644, root:root when run as root."""
+    from deploy.baremetal import authtime, node as node_module
+    validated, resolv = enrollable_site(site)
+    node_stored = stored(NODE_JSON)
+    chrony_stored = stored(CHRONY_CONF)
+    resolv_stored = stored(RESOLV_CONF)
+    node_target = prefix + node_stored
+    require(os.path.lexists(node_target),
+            "%s does not exist: enrol this host before re-rendering its site configuration" % node_stored)
+    for path in (chrony_stored, resolv_stored, node_stored):
+        _check_config_path(path)
+        os.close(_open_trusted(os.path.dirname(prefix + path)))
+    _require_regular_if_present(node_target, node_stored)
+    try:
+        fd = os.open(node_target, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise Refused("%s cannot be read (%s)" % (node_stored, error.strerror)) from None
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), "%s exists and is not a regular file" % node_stored)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as f:
+        current = node_module.validate(membership.load(f.read(node_module.MAX_BYTES + 1), node_module.MAX_BYTES))
+    updated = dict(current, time_servers=[server["name"] for server in validated["time"]["nts"]])
+    node_module.validate(updated)
+    chrony_data = authtime.conf(updated["time_servers"]).encode()
+    resolv_data = None if resolv is None else resolv.encode()
+    node_data = (json.dumps(updated, indent=2, sort_keys=True) + "\n").encode()
+    for path in (chrony_stored, resolv_stored, node_stored):
+        _check_config_path(path)
+        _require_regular_if_present(prefix + path, path)
+    _replace_config(chrony_stored, chrony_data, prefix=prefix, chown=chown)
+    if resolv_data is None:
+        _remove_config(resolv_stored, prefix=prefix)
+    else:
+        _replace_config(resolv_stored, resolv_data, prefix=prefix, chown=chown)
+    _replace_config(node_stored, node_data, prefix=prefix, chown=chown)
+    return {"site": validated["site"], "config": updated, "resolv": resolv}
+
+
 SYNC_USER = "regalia-sync"
 PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -2651,6 +2767,8 @@ def main(argv=None):
     v.add_argument("--record", required=True)
     v.add_argument("--manifest", required=True, help="the root-signed envelope, or the JSON list of envelopes from epoch 1")
     v.add_argument("--root-key", required=True, help="the membership root's public key, 64 hex")
+    r = sub.add_parser("rerender-site", help="re-render node.json time_servers, chrony.conf and resolv.conf from a new site file")
+    r.add_argument("--site", required=True, help="this host's new site configuration")
     x = sub.add_parser("_aks", help=argparse.SUPPRESS)
     x.add_argument("--config", required=True)
     a = sub.add_parser("_anchor", help=argparse.SUPPRESS)
@@ -2658,6 +2776,21 @@ def main(argv=None):
     a.add_argument("--chain", required=True, choices=["-"], help="always -: the chain comes on standard input")
     a.add_argument("--ownerauth-fd", type=int, help=argparse.SUPPRESS)     # commit's memfd (_owner_fd): commit verified it
     args = ap.parse_args(argv)
+    if args.command == "rerender-site":
+        if os.geteuid() != 0:
+            print("REFUSED: enrolment runs as root, at the host's console", file=sys.stderr)
+            return 2
+        try:
+            from deploy.baremetal import sitecfg
+            site = sitecfg.load(args.site)
+            result = rerender_site(site)
+        except (Refused, membership.Refused, OSError, ValueError, KeyError, TypeError) as error:
+            print("REFUSED: %s" % error, file=sys.stderr)
+            return 1
+        resolv_status = "removed" if result["resolv"] is None else "written"
+        print("RERENDERED from site %s: %s, %s, %s (%s)" % (
+            result["site"], stored(NODE_JSON), stored(CHRONY_CONF), stored(RESOLV_CONF), resolv_status))
+        return 0
     if args.command == "ownerauth":
         try:
             ownerauth.measured_once()             # the value stays off the TPM bus only on measured tools (#414)

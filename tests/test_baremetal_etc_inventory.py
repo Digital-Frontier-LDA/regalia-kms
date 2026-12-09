@@ -315,16 +315,21 @@ class BuildIdentity(unittest.TestCase):
         self.assertIn("/var/lib/regalia-etc/resolv.conf r,", chronyd.splitlines())
 
     def test_a_site_move_replaces_the_resolver_file(self):
-        """CodeRabbit on #811 (regalia-kms-r1s.14): enrol commit writes resolv.conf once, from the site it enrolled, and
-        nothing replaces it (_install never overwrites), so the README's recovery after a move says how to render the new
-        site's with sitecfg.resolv_conf, install it at its /var name, and restart chronyd, which resolves with it."""
+        """CodeRabbit on #811 (regalia-kms-r1s.14), regalia-kms-6beu: enrol commit writes resolv.conf, chrony.conf
+        and node.json's time_servers once from the site it enrolled (_install never overwrites), so the README's
+        recovery after a move uses `enrol rerender-site --site "$SITE"` to refresh all three atomically at their
+        /var names (removing resolv.conf for an address-only site) and restarts chrony, regalia-authtime and the
+        site units."""
         readme = (ROOT / "deploy" / "baremetal" / "README.md").read_text()
         start = readme.index("**Recovering a refused node**")
         recovery = readme[start:readme.index("tests/test_baremetal_site_check.py", start)]
-        for needed in ("sitecfg.resolv_conf(sitecfg.load(sys.argv[1]))", "/var/lib/regalia-etc/resolv.conf",
-                       "systemctl restart chrony regalia-site-check regalia-wg-apply"):
+        for needed in ('python3 -Es -m deploy.baremetal.enrol rerender-site --site "$SITE"',
+                       "resolv.conf", "chrony.conf", "node.json",
+                       "systemctl restart chrony regalia-authtime regalia-site-check regalia-wg-apply"):
             with self.subTest(needed=needed):
                 self.assertIn(needed, recovery)
+        self.assertNotIn("resolv.conf.new", recovery,
+                         "the manual python one-liner must be replaced by enrol rerender-site")
 
 
 class ImagePolkitRule(unittest.TestCase):
