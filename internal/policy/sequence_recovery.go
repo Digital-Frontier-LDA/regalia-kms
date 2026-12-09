@@ -275,7 +275,8 @@ func (state *FileState) expectedNext(key string) (uint64, bool) {
 }
 
 // forwardOverOrphanedSlotsOnly reports whether a forward move skips nothing but the slots this
-// journal signed and orphaned: the journal is wedged at the first of them, every sequence up to the
+// journal signed and orphaned: the journal is wedged at the first of them (Reserve refuses every
+// orphaned slot, so it never expects one past the first), every sequence up to the
 // last of them is orphaned, and the move lands on the one after them, so the next signature carries
 // a sequence this journal never signed. A move that lands on an orphaned slot would sign it again,
 // and a move that lands further ahead skips a slot this journal never signed.
@@ -284,7 +285,7 @@ func (state *FileState) forwardOverOrphanedSlotsOnly(key string, expected, obser
 	if !ok {
 		return false
 	}
-	if expected < orphan.First || expected > orphan.Last {
+	if expected != orphan.First {
 		return false
 	}
 	// The ceiling is below the maximum sequence a reservation may carry, so this cannot overflow.

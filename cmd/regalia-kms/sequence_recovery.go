@@ -59,17 +59,19 @@ func widestRecoveryOutcome(detail string) int {
 // always recordable) and the LENGTHS of the typed strings, never the strings themselves.
 const refusedOutcomeFormat = "sequence-recovery-refused rule=%s account_number=%d observed_next_sequence=%d observed_height=%d acknowledged_orphaned_signatures=%t acknowledged_below_first_reservation=%t acknowledged_orphaned_slots_executed=%t chain_id_length=%d source_length=%d failed_request_id_length=%d policy_id_length=%d"
 
-// widestRefusalRule is the longest rule name a denial can carry: the one that refuses a forward
-// move across the orphaned slots.
-const widestRefusalRule = "forward-over-orphaned-slots"
+// widestRefusalRule is the longest rule name a denial can carry (31 characters): the one that
+// refuses a second below-first-reservation re-anchor. The next longest is
+// "forward-over-orphaned-slots" (27).
+const widestRefusalRule = "orphaned-slots-already-recorded"
 
 // widestRefusedOutcome is the length of the longest denial a recovery can produce: the longest rule
-// name, the widest numbers, and the widest lengths. The denial replaces the detail with lengths,
+// name, the widest numbers, the widest flags (false, one character wider than true) and the widest
+// lengths: 396 characters. The denial replaces the detail with lengths,
 // so it does not grow with the detail -- but it is not covered by widestRecoveryOutcome either,
 // and it must fit the audit journal on its own: a denial that did not fit would leave the refusal
 // unaudited.
 func widestRefusedOutcome() int {
-	return len(fmt.Sprintf(refusedOutcomeFormat, widestRefusalRule, ^uint64(0), ^uint64(0), ^uint64(0), true, true, true, 9999, 9999, 9999, 9999))
+	return len(fmt.Sprintf(refusedOutcomeFormat, widestRefusalRule, ^uint64(0), ^uint64(0), ^uint64(0), false, false, false, 9999, 9999, 9999, 9999))
 }
 
 // recoveryDetail is what every record of a recovery says about it: the observation, the failed
@@ -298,7 +300,7 @@ func recoverCosmosSequence(statePath, auditPath string, engine *policy.Engine, d
 		ChainID: input.ChainID, AccountNumber: input.AccountNumber, ObservedNextSequence: input.ObservedNext,
 		ObservedHeight: input.ObservedHeight, Source: input.Source, Operator: input.Operator,
 		FailedRequestID: input.FailedRequestID, RecordedAt: at.Format("2006-01-02T15:04:05Z"),
-		AcknowledgedOrphanedSignatures: input.AcknowledgeOrphans,
+		AcknowledgedOrphanedSignatures:    input.AcknowledgeOrphans,
 		AcknowledgedBelowFirstReservation: input.AcknowledgeBelowFirstReservation,
 		AcknowledgedOrphanedSlotsExecuted: input.AcknowledgeOrphanedSlotsExecuted,
 	}
