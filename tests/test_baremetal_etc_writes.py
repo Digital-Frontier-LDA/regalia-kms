@@ -227,6 +227,10 @@ MUTANTS = [
     ("shell a multi-line \"$( ... )\" (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nx="$(\n  echo hi\n  cp /tmp/a /etc/regalia/node.json\n)"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a $( that does not close on its line: its body runs to the line's end, its last character kept (regalia-kms-r1s.7)
+    ("shell an unclosed $( keeps its last character (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=$(echo a > /etc/regalia/node.json\n  echo done)\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
