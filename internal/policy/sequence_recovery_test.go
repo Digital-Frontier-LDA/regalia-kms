@@ -577,8 +577,22 @@ func TestTheBelowFirstReservationAcknowledgementWaivesNoOtherRule(t *testing.T) 
 		RecoveryRefusalRule(err) != "stale-height" {
 		t.Errorf("a stale height was not refused: %v", err)
 	}
-	// A DECREASING SEQUENCE: an account's sequence never decreases on chain.
-	if _, err := state.CheckSequenceRecovery(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 2, 2000)))); !errors.Is(err, ErrSequenceRecovery) ||
+	// A DECREASING SEQUENCE, ON AN ACCOUNT THAT HOLDS NO ORPHANED RANGE. The account above was
+	// re-anchored, so it holds one, and a decreasing observation there is a second re-anchor --
+	// which the one-orphaned-range rule refuses first, by name. This account's last recovery was
+	// not a re-anchor, so the never-decreases rule is the one that refuses it.
+	for _, reservation := range []Reservation{
+		recoveryReservation("nonce_recovery_waiver_43_0007", 43, 7),
+		recoveryReservation("nonce_recovery_waiver_43_0008", 43, 8),
+	} {
+		if err := state.Reserve(ctx, reservation); err != nil {
+			t.Fatalf("reserving sequence %d: %v", *reservation.Sequence, err)
+		}
+	}
+	if _, err := state.RecoverSequence(ctx, acknowledged(trustedObservation(43, 7, 1000))); err != nil {
+		t.Fatalf("the account's recovery was refused: %v", err)
+	}
+	if _, err := state.CheckSequenceRecovery(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(43, 6, 2000)))); !errors.Is(err, ErrSequenceRecovery) ||
 		RecoveryRefusalRule(err) != "decreasing-sequence" {
 		t.Errorf("a decreasing sequence was not refused: %v", err)
 	}
@@ -638,6 +652,27 @@ func TestABelowFirstReservationRecoveryToZeroAnchorsTheAccountAtZero(t *testing.
 	} {
 		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_zero_below_floor_after_%04d", refused.sequence), 42, refused.sequence)); !errors.Is(err, refused.err) {
 			t.Errorf("after zero signed, sequence %d was accepted: %v", refused.sequence, err)
+		}
+	}
+}
+
+// ONE ORPHANED RANGE PER ACCOUNT (regalia-kms-n4xu). A below-first-reservation re-anchor records
+// the slots it orphaned, and a second one would overwrite that range: the slots the first
+// re-anchor orphaned would be signed again. So the second is refused, by name, and the range the
+// account holds stands until a correction path can carry more than one (regalia-kms-ajh6).
+func TestASecondBelowFirstReservationReanchorIsRefused(t *testing.T) {
+	state, _, _ := belowFloorAccount(t) // re-anchored to 95; the orphaned slots 100 to 101
+	ctx := context.Background()
+	// A SECOND RE-ANCHOR BELOW THE FLOOR: refused, by name, whatever else it looks like.
+	if _, err := state.RecoverSequence(ctx, belowFloorAcknowledged(acknowledged(trustedObservation(42, 96, 2000)))); !errors.Is(err, ErrSequenceRecovery) ||
+		RecoveryRefusalRule(err) != "orphaned-slots-already-recorded" {
+		t.Fatalf("a second below-first-reservation re-anchor was not refused: %v", err)
+	}
+	// THE ACCOUNT'S RANGE STANDS: the refused re-anchor changed nothing, and the slots the first
+	// re-anchor orphaned are still refused by name.
+	for _, sequence := range []uint64{100, 101} {
+		if err := state.Reserve(ctx, recoveryReservation(fmt.Sprintf("nonce_recovery_second_reanchor_%04d", sequence), 42, sequence)); !errors.Is(err, ErrOrphanedSlot) {
+			t.Fatalf("after the refused second re-anchor, the orphaned slot %d was signable again: %v", sequence, err)
 		}
 	}
 }
