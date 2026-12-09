@@ -645,7 +645,9 @@ def _quoted_spans(text):
             i = end + 1
             continue
         if c == '"':
-            data_start = i
+            # the data parts are BUFFERED until the closing quote: an unbalanced double quote keeps none (what follows
+            # it is code, regalia-kms-r1s.7)
+            data_start, pending = i, []
             j = i + 1
             while j < n:
                 if text[j] == "\\":
@@ -655,13 +657,13 @@ def _quoted_spans(text):
                     break
                 if text[j] == "$" and j + 1 < n and text[j + 1] == "(":
                     if j > data_start:
-                        spans.append((data_start, j))
+                        pending.append((data_start, j))
                     j = _skip_substitution(text, j)
                     data_start = j
                     continue
                 if text[j] == "`":
                     if j > data_start:
-                        spans.append((data_start, j))
+                        pending.append((data_start, j))
                     j = _skip_backticks(text, j)
                     data_start = j
                     continue
@@ -670,22 +672,38 @@ def _quoted_spans(text):
                 i += 1
                 continue
             if j > data_start:
-                spans.append((data_start, j))
+                pending.append((data_start, j))
+            spans.extend(pending)
             i = j + 1
             continue
         i += 1
     return spans
 
 
+# a case / esac WORD (not $case, ${case}, a path's or a longer word's part)
+_CASE_WORD = re.compile(r"(?<![\w${/.-])(case|esac)(?![\w}/.-])")
+
+
 def _skip_substitution(text, j):
     """From a '$(' at j, the index just past the matching ')': the substitution's own quotes and nested $( ) hold
-    their own, so a ')' inside them does not close it."""
-    n, depth, k = len(text), 0, j
+    their own, so a ')' inside them does not close it. Inside a case ... esac, a ')' ends a PATTERN (foo) cmd;;), not
+    the substitution: from a case to its esac no parenthesis counts, and a case with no esac runs to the text's end
+    (FAIL-SAFE: its arms are code, regalia-kms-r1s.7)."""
+    n, depth, k, cases = len(text), 0, j, 0
     while k < n:
         c = text[k]
         if c == "\\":
             k += 2
             continue
+        if c in "ce":
+            m = _CASE_WORD.match(text, k)
+            if m:
+                if m.group(1) == "case":
+                    cases += 1
+                elif cases:
+                    cases -= 1
+                k = m.end()
+                continue
         if c == "'":
             end = text.find("'", k + 1)
             if end < 0:
@@ -698,7 +716,9 @@ def _skip_substitution(text, j):
         if c == "`":
             k = _skip_backticks(text, k)
             continue
-        if c == "(":
+        if cases:
+            pass                               # inside a case ... esac no parenthesis counts: a ')' ends a pattern
+        elif c == "(":
             depth += 1
         elif c == ")":
             depth -= 1
