@@ -877,28 +877,23 @@ the client are on the console with no kernel argument. It is not secret. When a 
   - **Recovering a refused node**, at its console or over SSH (the tunnels are down, the host is not):
     `journalctl -u regalia-site-check` names the differing keys and both files. After a move, the ESP's
     document is the new site's: replace `/etc/regalia`'s site configuration with the new site's (the move
-    sheet's). Then replace this host's resolver file: `enrol commit` wrote it once, from the OLD site's `dns`
-    entry, and nothing rewrites it (enrol never replaces a configuration file, re-running it refuses the changed
-    one, and no unit renders it), so chronyd would go on asking the old site's DNS server for the NTS servers'
-    names. Render it from the new site's configuration with the image's own `sitecfg.resolv_conf`, as enrol
-    does, and install it at its `/var` name (`SITE` is the absolute path node.json's `site` names):
+    sheet's). Then refresh the three files `enrol commit` rendered once from the old site — `resolv.conf`,
+    `chrony.conf` (`/etc/chrony/regalia.conf`), and `node.json`'s `time_servers` (enrol's `commit` never
+    overwrites a configuration file, and no unit re-renders them, so chronyd and `regalia-authtime` would go on
+    using the old site's DNS and NTS servers). Run `enrol rerender-site` against the new site file (`SITE` is
+    the absolute path `node.json`'s `site` names):
 
     ```bash
-    sudo python3 -I -c 'import sys; sys.path.append("/usr/lib/regalia-kms"); from deploy.baremetal import sitecfg; sys.stdout.write(sitecfg.resolv_conf(sitecfg.load(sys.argv[1])) or "")' "$SITE" > resolv.conf.new &&
-        if [ -s resolv.conf.new ]; then
-            sudo install -m 0644 -o root -g root resolv.conf.new /var/lib/regalia-etc/resolv.conf
-        else
-            sudo rm -f /var/lib/regalia-etc/resolv.conf
-        fi &&
-        rm -f resolv.conf.new &&
-        sudo systemctl restart chrony regalia-site-check regalia-wg-apply
+    (cd /usr/lib/regalia-kms &&
+        sudo python3 -Es -m deploy.baremetal.enrol rerender-site --site "$SITE") &&
+        sudo systemctl restart chrony regalia-authtime regalia-site-check regalia-wg-apply
     ```
 
-    A refused site (no `dns` entry, or no `tcp` port 53 beside it) prints the reason and exits non-zero, so the
-    block installs, removes and restarts nothing. An empty `resolv.conf.new` means the new site names its NTS
-    servers by address only, and enrol writes no resolver file for such a site: the block removes the old one
-    instead of installing an empty file. Either way it then deletes `resolv.conf.new` and restarts chronyd and
-    the two site units.
+    It validates the new site with the same `sitecfg` checks as `enrol commit`, writes each file atomically at
+    its `/var` name (`0644`, `root:root`), removes `/var/lib/regalia-etc/resolv.conf` for a site whose NTS
+    servers are all addresses, and changes nothing when the site is refused (printing the reason and exiting
+    non-zero so nothing is restarted). Then it restarts `chrony`, `regalia-authtime` (to pick up `node.json`'s
+    refreshed `time_servers`), and the two site units.
     Never edit the ESP's document to match instead: it is measured, and the peers accept only a PCR 12 the root
     has approved.
   - Proven by unit tests (`tests/test_baremetal_site_check.py`) and under a real systemd
