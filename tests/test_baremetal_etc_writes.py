@@ -377,6 +377,10 @@ MUTANTS = [
     ("shell export's redirection is opened before export assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/etc/regalia/node.json; export D=/tmp/out > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # pipeline stages run in child shells, so assignments (including eval) do not reach the parent (r1s.7)
+    ("shell pipeline stage eval assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; eval \'D=/tmp/out\' | cat; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
