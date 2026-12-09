@@ -197,6 +197,13 @@ MUTANTS = [
     ("shell a multi-line double-quoted string (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nx="line 1\nline 2"; echo a > /etc/regalia/node.json; echo "done"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a MOVE writes both its source and its destination (unlike a copy, which reads its source) (regalia-kms-r1s.7)
+    ("shell mv writes its source (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmv /etc/regalia/node.json /tmp/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("python shutil.move writes its source (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted():\n    import shutil\n    shutil.move("/etc/regalia/node.json", "/tmp/node.json")\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/node.py"),
     # --root naming THIS host's own root in every spelling (regalia-kms-r1s.10): empty, a multiple-slash "/",
     # the two-word form, and a value that is not known statically (a variable: not provably another tree, so it
     # counts) all write this host's /etc/systemd/system
@@ -241,6 +248,12 @@ NO_OPS = [
         '\ncp /etc/regalia/node.json /tmp/node.json\ninstall -m 0644 /etc/regalia/node.json /tmp/node.json\n')),
     ("shell a quoted operator is data, not a redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nprintf \'%s\\n\' \'example > /etc/regalia/node.json\'\n')),
+    ("shell a quoted ; and | are data, not separators (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\necho "a; b | c > /etc/regalia/node.json"\n')),
+    ("shell a single-quoted ; and | are data, not separators (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nprintf \'%s\' \'a; b | c > /etc/regalia/node.json\'\n')),
+    ("shell a double-quoted string with no $ and no backtick is data (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="echo a > /etc/regalia/node.json"\n')),
     # --root=/mnt is ANOTHER tree (regalia-kms-r1s.10): its /etc/systemd/system is not this host's
     ("shell systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nsystemctl --root=/mnt enable x.service\n')),
