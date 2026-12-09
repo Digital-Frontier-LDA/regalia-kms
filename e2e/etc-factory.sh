@@ -233,6 +233,8 @@ elif ! cmp -s "$RULE_IMG" deploy/polkit/50-regalia-kms-pcscd.rules; then bad "th
 elif [ "$(stat -c '%u:%g:%a' "$RULE_IMG")" != 0:0:644 ]; then bad "the image's pcscd rule is $(stat -c '%u:%g:%a' "$RULE_IMG"), not root's 0644 (polkitd reads it as its own user)"
 else ok "/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules is the shipped rule, root's, 0644"; fi
 for tree in "$IMG/etc" "$F"; do
+  # a link would be listed as empty by find (it does not follow one), and the factory copy keeps links: refused as such
+  if [ -L "$tree/polkit-1" ] || [ -L "$tree/polkit-1/rules.d" ]; then bad "${tree#"$IMG"}/polkit-1 or its rules.d is a symbolic link"; continue; fi
   found=""     # no polkit-1 there at all is the expected case (the image ships no polkitd): find's exit would stop the run
   [ -d "$tree/polkit-1" ] && found="$(find "$tree/polkit-1" -name '*.rules' | paste -sd' ' -)"
   [ -z "$found" ] && ok "${tree#"$IMG"}/polkit-1 holds no rules file" || bad "rules files in the image under ${tree#"$IMG"}/polkit-1: $found"
