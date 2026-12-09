@@ -407,9 +407,12 @@ def _strip_path_prefix(word):
     """The path an argument names, with a path-naming option's value prefix (--target-directory=, -t/, of=, ...)
     and any quotes stripped so the path is judged: a quoted option is still that option (regalia-kms-r1s.7)."""
     w = word.strip("\"'")
-    for prefix in ("--target-directory=", "--target-directory/", "-t=", "-t/"):
+    for prefix in ("--target-directory=", "-t="):
         if w.startswith(prefix):
             return w[len(prefix):]
+    for option in ("--target-directory", "-t"):    # -t/etc/x: the option's name only, the path keeps its "/"
+        if w.startswith(option + "/"):
+            return w[len(option):]
     if w.startswith("of="):
         return w[len("of="):]
     return w
