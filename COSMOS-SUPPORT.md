@@ -357,7 +357,7 @@ is recorded as exactly one denial, and never as an allowed intent (`TestTheSeque
 | a source other than `account-query` | a broadcast or CheckTx answer is not an observation (`TestARecoveryRefusesAnUntrustedObservationSource`) |
 | the observed sequence is ahead of the journal's (except as in the next two rows) | sequences were spent that this KMS never reserved: the key signed somewhere else, or the observation is wrong. This is an incident to escalate, not a recovery (`TestARecoveryNeverMovesTheSequenceForward`) |
 | the observed sequence is ahead of the journal's, and every sequence it skips is one this journal signed before a below-first-reservation re-anchor, without `-acknowledge-orphaned-slots-executed` | those slots were spent on chain, so the account may move across them -- but only with that acknowledgement, and only across them (`TestTheOrphanedSlotsOfABelowFirstReservationReanchorAreNeverSignedAgain`, `TestAForwardMoveCrossesOnlyTheOrphanedSlots`) |
-| the observed sequence is inside a recorded orphaned range (past its first slot, at or below its last), with or without `-acknowledge-orphaned-slots-executed` | only some of the orphaned slots landed: the chain spent only slots this journal signed, so it is no incident, but the slots from the observed one to the last of the range are still to land. The refusal (`orphaned-slots-pending`) names them; recover to the slot after the range only once they execute (`TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest`) |
+| the journal is wedged at a recorded orphaned range's first slot (it expects that slot next) and the observed sequence is inside that range (past its first slot, at or below its last), with or without `-acknowledge-orphaned-slots-executed` | only some of the orphaned slots landed: the chain spent only slots this journal signed, so it is no incident, but the slots from the observed one to the last of the range are still to land. The refusal (`orphaned-slots-pending`) names them; recover to the slot after the range only once they execute (`TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest`) |
 | the observed sequence equals the journal's | nothing is wedged (`TestARecoveryIsRefusedWhenThereIsNothingToRecover`) |
 | no reservation for the account yet | nothing to recover: the first request's sequence is taken as it is |
 | below the first sequence the journal ever reserved for the account, without `-acknowledge-below-first-reservation` | nothing anchors that first sequence to the chain: it is whatever the account's first request carried. Below it the journal holds no reservation that explains the observation: it is of another chain, from a stale node, or a typo, or the first request carried a sequence above the chain's. The explicit `-acknowledge-below-first-reservation` acknowledgement re-anchors the account to that trusted observation (below); it is required when and only when the observation is below the floor (`TestARecoveryBelowTheFirstReservedSequenceIsRefused`, `TestAnAcknowledgedRecoveryBelowTheFirstReservedSequenceReanchorsTheAccount`) |
@@ -440,13 +440,15 @@ more explicit acknowledgement, `-acknowledge-orphaned-slots-executed`, and it ma
 
 - a chain that is ahead by **more** means a slot this journal never signed was spent: an incident to
   escalate, refused as `forward`;
-- a chain that is ahead by **less** would land on an orphaned slot, which the journal refuses to
-  sign again: refused as `forward` too.
+- a chain that is ahead by **less** stops inside the orphaned range: only some orphaned slots have
+  landed, and the journal refuses to sign the rest again, so the account waits for the remaining
+  orphaned slots to land: refused as `orphaned-slots-pending`, which names them.
 
 Only the slot after the orphaned range is signed next, and it is a slot this journal never signed.
 (`TestTheOrphanedSlotsOfABelowFirstReservationReanchorAreNeverSignedAgain`,
 `TestTheOrphanedSlotsSurviveAReopenAndVerification`,
 `TestAForwardMoveCrossesOnlyTheOrphanedSlots`,
+`TestAForwardMoveInsideTheOrphanedSlotsWaitsForTheRest`,
 `TestTheOrphanedSlotsAreNeverSignedAgainAndTheAccountMovesPastThem`)
 
 **What is audited.** The op writes these records to the audit journal, each with operation
