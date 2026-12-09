@@ -119,7 +119,7 @@ func TestAnUnknownSignDocFieldIsRefused(t *testing.T) {
 	// identically, because a field no conforming encoder emits is dropped on the floor.
 	// That is the malleability the duplicate-scalar and canonicality rules in this file
 	// exist to prevent, arriving through the front door.
-	base := encodeValidSignDoc(t)
+	base := encodeSignDocWithEmptyAuthInfo(t)
 	withExtra := append(append([]byte(nil), base...), encodeString(5, "unexpected")...)
 	_, err := ParseCosmosSignDoc(withExtra)
 	if err == nil || !strings.Contains(err.Error(), "unexpected field") {
@@ -127,12 +127,13 @@ func TestAnUnknownSignDocFieldIsRefused(t *testing.T) {
 	}
 }
 
-func encodeValidSignDoc(t *testing.T) []byte {
+func encodeSignDocWithEmptyAuthInfo(t *testing.T) []byte {
 	t.Helper()
-	// A COMPLETE SignDoc: body_bytes(1), auth_info_bytes(2), chain_id(3),
-	// account_number(4). The first version omitted chain_id, so the row was red by the
-	// missing-required rule under mutation AND on clean code — a wrong detector in the
-	// row written for a wrong-detector finding, caught because the mutation survived.
+	// Carries all four top-level SignDoc fields — body_bytes(1), auth_info_bytes(2),
+	// chain_id(3), account_number(4) — with an empty AuthInfo (and partial MsgSend).
+	// It is NOT a valid SignDoc on its own (parseAuthInfo refuses empty AuthInfo),
+	// which is fine here because TestAnUnknownSignDocFieldIsRefused only relies on
+	// unknown field 5 being refused first during the top-level walk.
 	body := encodeLengthDelimited(1, encodeAny("/cosmos.bank.v1beta1.MsgSend", encodeString(2, "cosmos1target")))
 	return append(append(append(append([]byte(nil),
 		encodeLengthDelimited(1, body)...),
