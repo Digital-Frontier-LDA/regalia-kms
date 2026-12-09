@@ -745,7 +745,10 @@ def _commands(line):
                 parts.append(line[start:i])
             open_len = 2 if c == "$" else 1
             end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
-            for part in _commands(line[i + open_len:end - 1]):
+            # the body ends before its closing ')' / '`' only when it CLOSES: an unclosed one runs to the line's end,
+            # and its last character is the body's own (a path's, regalia-kms-r1s.7)
+            closed = end - 1 >= i + open_len and line[end - 1] == (")" if c == "$" else "`")
+            for part in _commands(line[i + open_len:end - 1 if closed else end]):
                 parts.append(part)
             start = i = end
             continue
