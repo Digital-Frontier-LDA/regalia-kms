@@ -528,10 +528,15 @@ func TestABelowFirstReservationRecoveryIsAuditedAndReanchorsWithoutDoubleSigning
 		!strings.Contains(recovered.Outcome, "acknowledged_below_first_reservation=true") {
 		t.Errorf("the recovery's outcome record does not name the old sequence and the flag: %+v", recovered)
 	}
-	for _, index := range []int{0, 1, 2} {
+	for _, index := range []int{0, 1} {
 		if strings.Contains(records[index].Outcome, "expected_before=") {
-			t.Errorf("recovery record %d is not the outcome record but names expected_before: %+v", index, records[index])
+			t.Errorf("recovery record %d is a denial and names expected_before: %+v", index, records[index])
 		}
+	}
+	// THE INTENT RECORD NAMES THE OLD SEQUENCE TOO (the #804 review, #2): it is written before the
+	// policy journal is touched, so the re-anchor's old and new sequences are in the same record.
+	if requested := records[2]; !strings.Contains(requested.Outcome, "expected_before=102") {
+		t.Errorf("the intent record does not name the sequence the recovery replaced: %+v", requested)
 	}
 	if refused := records[1]; refused.Decision != "deny" || !strings.Contains(refused.Outcome, "rule=unacknowledged-orphans") {
 		t.Errorf("the second denial does not name the orphan rule: %+v", refused)
@@ -688,6 +693,36 @@ func TestTheOrphanedSlotsAreNeverSignedAgainAndTheAccountMovesPastThem(t *testin
 	}
 }
 
+// THE INTENT RECORD NAMES THE SEQUENCE THE RECOVERY REPLACED (the #804 review, #2). It is written
+// BEFORE the policy journal is touched, so without the old sequence the audit trail says what the
+// recovery observed but not what it moved: a crash between the intent and the outcome would leave
+// the old sequence in the policy journal's event alone.
+func TestTheIntentRecordNamesTheSequenceTheRecoveryReplaced(t *testing.T) {
+	d := newSequenceDrill(t)
+	d.start()
+	first, _, failedRequest := d.sign(7, "nonce_drill_first_7")
+	d.chain.refuseOne = "insufficient fees"
+	_ = d.chain.broadcast(first)
+	d.stop()
+	// The journal spent 7 and the chain never used it: the journal expects 8.
+	if _, err := d.recover(sequenceRecoveryInput{
+		ObjectID: "wallet", ChainID: d.tx.ChainID, AccountNumber: d.tx.AccountNumber,
+		ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+		Operator: "drill-operator", FailedRequestID: failedRequest,
+	}); err != nil {
+		t.Fatalf("the recovery was refused: %v", err)
+	}
+	records := d.recoveryRecords()
+	requested := records[0]
+	if !strings.HasPrefix(requested.Outcome, "sequence-recovery-requested") ||
+		!strings.Contains(requested.Outcome, "expected_before=8") {
+		t.Fatalf("the intent record does not name the sequence the recovery replaced: %+v", requested)
+	}
+	if !strings.Contains(requested.Outcome, "observed_next_sequence=7") {
+		t.Fatalf("the intent record does not name the sequence it moved to: %+v", requested)
+	}
+}
+
 // S2: A FAULT AFTER THE APPEND IS INDETERMINATE, NEVER "REFUSED". The high-water mark cannot be
 // written after the recovery event is durable; the op prints and audits an indeterminate outcome,
 // and the recovery is in force (the journal verifies with it).
@@ -715,6 +750,13 @@ func TestAFaultAfterTheAppendIsAuditedAsIndeterminateNotRefused(t *testing.T) {
 	}
 	if got := outcomesOf(d.recoveryRecords()); got != "sequence-recovery-requested,sequence-recovery-orphan,sequence-recovery-indeterminate" {
 		t.Fatalf("the audit trail for an indeterminate recovery: %s", got)
+	}
+	// THE INDETERMINATE RECORD NAMES THE SEQUENCE THE RECOVERY REPLACED (the #804 review, #2): it
+	// is the last record before the outcome is known, so the old sequence belongs in it.
+	records := d.recoveryRecords()
+	if indeterminate := records[len(records)-1]; !strings.Contains(indeterminate.Outcome, "expected_before=8") ||
+		!strings.Contains(indeterminate.Outcome, "observed_next_sequence=7") {
+		t.Fatalf("the indeterminate record does not name the sequence the recovery replaced: %+v", indeterminate)
 	}
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
