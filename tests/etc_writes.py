@@ -1107,11 +1107,23 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
         words = _split_words(stripped)
         # an assignment persists only in a command that is nothing but assignments (export/local/... included):
         # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
-        # (#723 review); a declaration's own redirections are judged above against the incoming state (regalia-kms-r1s.7)
-        if all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
-               for w in words):
+        # (#723 review); when no command word is present, POSIX lets the shell assign before or after opening
+        # redirections (dash assigns first), so judge redirections both before and after applying assignments
+        # (regalia-kms-r1s.7)
+        if words and all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
+                         for w in words):
+            applied = False
             for m in ASSIGN.finditer(stripped):
                 variables[m.group(1)] = _expand(m.group(2), variables, assigned)
+                applied = True
+            if applied:
+                for m in REDIRECT.finditer(command):
+                    if _in_spans(spans, m.start()):
+                        continue
+                    before = len(findings)
+                    judge(m.group(1), "redirection")
+                    if len(findings) > before and findings[-1] in findings[:before]:
+                        findings.pop()
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
             words = words[1:]
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
