@@ -593,7 +593,7 @@ _REDIR_STRIP = re.compile(
     r"(?:(?:^|(?<=[\s;&|<>()]))\d+(?:>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
     r"|&>>?"
     r"|>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
-    r"\s*(?:\"(?:\\.|[^\"])*\"|'[^']*'|[^\s;&|<>()\"'])+"
+    r"\s*(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|[^\s;&|<>()\"'])+"
 )
 # a newline separates commands too: a multi-line string kept on one logical line (_logical_lines) may hold a multi-line
 # $( ... ) whose body is several commands (regalia-kms-r1s.7); a newline in QUOTED data is skipped with its span
