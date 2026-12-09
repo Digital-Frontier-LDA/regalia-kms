@@ -1058,11 +1058,13 @@ def _expanded(word, variables, assigned):
 
 
 def _extract_heredocs(text):
-    """Strip here-document bodies (preserving line numbers) and return (stripped, [(start_line, delimiter), ...])
-    for any here-document that never terminates before EOF. Tracks quotes and $(...) nesting so heredocs declared
-    inside "$(...)" (such as "$(python3 - <<'PY' ... PY\n)") are recognized and stripped cleanly without leaking
-    their body text into quote pairing (regalia-kms-r1s.7)."""
-    output, heredocs, stack = [], [], []
+    """Strip here-document bodies (preserving line numbers) and return
+    (stripped, [(start_line, delimiter), ...], {line_no: body_line, ...}):
+    the stripped text for fail-closed quote/substitution balance checks, any here-document that never terminates
+    before EOF, and every here-document body line so it is still scanned for writes line by line (regalia-kms-r1s.7).
+    Tracks quotes and $(...) nesting so heredocs declared inside "$(...)" (such as "$(python3 - <<'PY' ... PY\n)")
+    are recognized and stripped cleanly without leaking their body text into quote pairing."""
+    output, heredocs, stack, body_lines = [], [], [], {}
     for line_no, line in enumerate(text.splitlines(keepends=True), 1):
         if heredocs:
             delimiter, dash, _ = heredocs[0]
@@ -1071,6 +1073,8 @@ def _extract_heredocs(text):
             output.append("\n" if line.endswith("\n") else "")
             if candidate == delimiter:
                 heredocs.pop(0)
+            else:
+                body_lines[line_no] = candidate
             continue
         clean_spans = []
         i, n, at_word_start = 0, len(line), True
@@ -1200,7 +1204,7 @@ def _extract_heredocs(text):
             output.append("".join(chars))
         else:
             output.append(line)
-    return "".join(output), [(start_line, delimiter) for delimiter, _, start_line in heredocs]
+    return "".join(output), [(start_line, delimiter) for delimiter, _, start_line in heredocs], body_lines
 
 
 def _logical_lines(code, join_strings=True):
@@ -1281,11 +1285,12 @@ def scan_shell(text, name):
 
 
 def _scan_shell(text, name):
-    """FAIL-SAFE (regalia-kms-r1s.7): the text is read twice and a write EITHER reading finds is reported: once with a
-    multi-line quoted string kept on one logical line (so its closing quote is not paired with a later line's),
-    and once line by line, as df4f54e read it. Fail closed on unclosed quotes at EOF, unclosed $( or backticks at
-    the end of a logical line, and unterminated here-documents."""
-    stripped, unterminated = _extract_heredocs(text)
+    """FAIL-SAFE (regalia-kms-r1s.7): the text is read with here-document bodies blanked for fail-closed balance
+    checks (unclosed quotes at EOF, unclosed $( or backticks at the end of a logical line, and unterminated
+    here-documents) and multi-line string joining, then also line by line, and with every here-document body line
+    restored for line-by-line write scanning (as ffb4fa2 effectively did for bodies that leaked past shell_code).
+    A write ANY reading finds is reported."""
+    stripped, unterminated, body_lines = _extract_heredocs(text)
     code = shell_code(stripped)
     joined = _logical_lines(code)
     findings = _scan_lines(joined, name)
@@ -1304,6 +1309,14 @@ def _scan_shell(text, name):
     for f in _scan_lines(_logical_lines(code, join_strings=False), name):
         if f not in findings:
             findings.append(f)
+    if body_lines:
+        code_lines = code.splitlines()
+        total = max(len(code_lines), max(body_lines))
+        merged = [shell_code(body_lines[n]) if n in body_lines else (code_lines[n - 1] if n <= len(code_lines) else "")
+                  for n in range(1, total + 1)]
+        for f in _scan_lines(_logical_lines("\n".join(merged), join_strings=False), name):
+            if f not in findings:
+                findings.append(f)
     return findings
 
 
