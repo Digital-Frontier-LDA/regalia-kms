@@ -598,6 +598,16 @@ MUTANTS = [
     ("shell conditional array reassignment preserves prior element in ${a[0]} (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(/etc/regalia/node.json)\nif false; then a=(/tmp/safe); fi\necho x > "${a[0]}"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # FLOOR must update floor_vars from stripped (not post-array-extraction remainder) (jm0l review 4, finding 1)
+    ("shell conditional multi-word array + scalar assignment preserves FLOOR binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nb=/etc/regalia/node.json\nif false; then a=(foo bar) b=/tmp/safe; fi\necho x > "$b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional local multi-word array + scalar assignment preserves FLOOR binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nb=/etc/regalia/node.json\nif false; then local a=(foo bar) b=/tmp/safe; fi\necho x > "$b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional array append + scalar assignment preserves FLOOR binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nb=/etc/regalia/node.json\nif false; then a+=(foo) b=/tmp/safe; fi\necho x > "$b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
