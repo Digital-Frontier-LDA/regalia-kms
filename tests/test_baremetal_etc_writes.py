@@ -630,6 +630,10 @@ MUTANTS = [
     ("shell double-quoted python3 -c substitutes every value of multi-valued variable (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfor f in /tmp/safe /etc/regalia/node.json; do\n    python3 -c "open(\'$f\', \'w\').write(\'x\')"\ndone\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # unclosed array assignment must fail closed as (unparsed) instead of blanking the line (jm0l review 814, nit 1)
+    ("shell unclosed array assignment fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(foo rm -f /etc/regalia/node.json\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -716,6 +720,10 @@ NO_OPS = [
     ("shell find without -delete on /etc passes (jm0l)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nfind /etc/regalia -name node.json -print\n')),
+    # valid multi-line array literal must not report (unparsed) (jm0l review 814, nit 1)
+    ("shell multi-line array literal passes (jm0l)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(\n  /tmp/safe\n  /tmp/other\n)\n')),
 ]
 
 
@@ -805,6 +813,7 @@ class EtcWrites(unittest.TestCase):
             ("x=`echo never closes\n", "unclosed backtick"),
             ("cat <<EOF\nhello\n", "unterminated here-document"),
             ("cat <<-EOF\n\thello\n", "unterminated here-document"),
+            ("a=(foo rm -f /etc/regalia/node.json\n", "unclosed array assignment"),
         ]
         for snippet, expected_reason in cases:
             with self.subTest(reason=expected_reason, snippet=snippet):
