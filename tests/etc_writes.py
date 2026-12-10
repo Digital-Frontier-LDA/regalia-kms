@@ -2418,6 +2418,30 @@ def _pop_for_loop(loop_stack, rich_vars):
     return True
 
 
+def _command_span(text, command, pos):
+    """Locate `command` in `text` at or after `pos`, returning `(start, end)` or `(-1, -1)`.
+    Handles `<(...)` / `>(...)` chunks where `_commands` substituted `/dev/fd/0`."""
+    idx = text.find(command, pos)
+    if idx >= 0:
+        return idx, idx + len(command)
+    head, sep, _ = command.partition("/dev/fd/0")
+    if not sep:
+        return -1, -1
+    if head:
+        start = text.find(head, pos)
+    else:
+        cands = [p for p in (text.find("<(", pos), text.find(">(", pos)) if p >= 0]
+        start = min(cands) if cands else -1
+    if start < 0:
+        return -1, -1
+    tail_part = command.rsplit("/dev/fd/0", 1)[-1]
+    if tail_part:
+        t_idx = text.find(tail_part, start + len(head))
+        if t_idx >= 0:
+            return start, t_idx + len(tail_part)
+    return start, start + len(head)
+
+
 def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset(), loop_stack=None, mask=False):
     """Scan a shell line or inline script command by command under TWO variable environments (regalia-kms-jm0l):
     - FLOOR (`floor_vars`): exact 622a077 scalar semantics. Bindings from constructs added after 622a077
@@ -2462,7 +2486,152 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             record(expanded, complete, how)
         record_cap(cap)
 
+    def judge_floor_unstripped(unstripped):
+        """FLOOR-only reading of a function-header chunk before `_FUNC_PREFIX` stripping (regalia-kms-wrsh.2)."""
+        u_spans = _quoted_spans(unstripped)
+        u_words = _split_words(_strip_redirections(unstripped, u_spans))
+        while u_words and (u_words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", u_words[0])):
+            u_words = u_words[1:]
+        u_cmd = os.path.basename(u_words[0].strip("\"'")) if u_words else None
+        if u_cmd == "systemctl":
+            verb = systemctl_writes([w.strip("\"'") for w in u_words[1:]])
+            if verb:
+                f = Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb)
+                if f not in findings:
+                    findings.append(f)
+        if u_cmd in SHELL_WRITERS:
+            u_args = u_words[1:]
+            for idx in _written_args(u_cmd, [w.strip("\"'") for w in u_args]):
+                judge_floor(_strip_path_prefix(u_args[idx]), u_cmd)
+        u_inline = _inline_script(u_words)
+        if u_inline:
+            u_script, _ = u_inline
+            _scan_code(u_script, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
+                       functions, call_stack, loop_stack=[])
+
+    def scan_inline(cmd_words, cmd_temp_assigns):
+        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
+        # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
+        # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
+        inline = _inline_script(cmd_words)
+        if inline:
+            script, child = inline
+            if mask:
+                script = _mask_cmdsubst(script)
+            if cmd_temp_assigns:
+                in_rich = dict(rich_vars)
+                temp_names = []
+                for assign_word in cmd_temp_assigns:
+                    vname, _, raw_val = assign_word.partition("=")
+                    temp_names.append(vname)
+                    val_cap = []
+                    vals = _expand_all(raw_val, rich_vars, assigned, _cap=val_cap)
+                    in_rich[vname] = vals[0] if len(vals) == 1 else vals
+                    in_rich.pop(("may_be_unset", vname), None)
+                    if val_cap:
+                        in_rich[("truncated", vname)] = True
+                    else:
+                        in_rich.pop(("truncated", vname), None)
+                _scan_code(
+                    script, number, name,
+                    dict(floor_vars),
+                    in_rich,
+                    assigned, findings, depth + 1, functions, call_stack,
+                    loop_stack=[] if child else loop_stack,
+                    mask=mask,
+                )
+                if not child:
+                    for k, v in in_rich.items():
+                        if k not in temp_names:
+                            rich_vars[k] = v
+                    for vname in temp_names:
+                        prior = rich_vars.get(vname)
+                        prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
+                        cur = in_rich.get(vname)
+                        cur_list = list(cur) if isinstance(cur, list) else ([cur] if cur is not None else [])
+                        merged_all = list(dict.fromkeys(prior_list + cur_list))
+                        if len(merged_all) > 32:
+                            rich_vars[("truncated", vname)] = True
+                        merged = merged_all[:32]
+                        if merged:
+                            rich_vars[vname] = merged[0] if len(merged) == 1 else merged
+                        if prior is None:
+                            rich_vars[("may_be_unset", vname)] = True
+            else:
+                _scan_code(
+                    script, number, name,
+                    dict(floor_vars),
+                    dict(rich_vars) if child else rich_vars,
+                    assigned, findings, depth + 1, functions, call_stack,
+                    loop_stack=[] if child else loop_stack,
+                    mask=mask,
+                )
+        py_bodies, py_capped = _inline_python(cmd_words, rich_vars, assigned)
+        if py_capped:
+            f = Finding(name, number, "(unparsed)", "(unparsed)", "python3 -c candidate cap")
+            if f not in findings:
+                findings.append(f)
+        for py_body in py_bodies:
+            try:
+                py_findings = scan_python_tree({name: py_body})
+            except (AssertionError, SyntaxError, ValueError):
+                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed python3 -c")
+                if f not in findings:
+                    findings.append(f)
+            else:
+                for f in py_findings:
+                    adjusted = f._replace(line=number, how="python3 -c: " + f.how)
+                    if adjusted not in findings:
+                        findings.append(adjusted)
+
+    def bind_for_loop(for_words, has_cmdsubst):
+        items = []
+        loop_cap = []
+        for raw in for_words[3:]:
+            unquoted = _has_unquoted_expansion(raw)
+            for item_text, complete in _expand_all(raw, rich_vars, assigned, _cap=loop_cap):
+                if complete and unquoted:
+                    items.extend((part, True) for part in item_text.split())
+                else:
+                    items.append((item_text, complete))
+        if has_cmdsubst:
+            items.append(("", False))
+        items = list(dict.fromkeys(items))
+        loop_trunc = has_cmdsubst or bool(loop_cap) or len(items) > _FOR_CAP
+        if len(items) > _FOR_CAP:
+            items = items[:_FOR_CAP]
+        vname = for_words[1]
+        has_prior = vname in rich_vars
+        prior_val = rich_vars.get(vname)
+        prior_unset = bool(rich_vars.get(("may_be_unset", vname)))
+        prior_trunc = bool(rich_vars.get(("truncated", vname)))
+        loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, list(items), loop_trunc))
+        if items:
+            rich_vars[vname] = items[0] if len(items) == 1 else list(items)
+            rich_vars.pop(("may_be_unset", vname), None)
+            if loop_trunc:
+                rich_vars[("truncated", vname)] = True
+            else:
+                rich_vars.pop(("truncated", vname), None)
+        elif loop_trunc:
+            rich_vars[("truncated", vname)] = True
+
+    cmd_pos = 0
+    has_func_prefix = bool(_FUNC_PREFIX.search(text))
     for command, isolated, conditional in _commands(text):                           # >| is a redirection, not a pipe
+        cmd_start, cmd_end = _command_span(text, command, cmd_pos)
+        if cmd_start < 0 and cmd_pos > 0:
+            cmd_start, cmd_end = _command_span(text, command, 0)
+        if cmd_end >= 0:
+            cmd_pos = cmd_end
+        has_cmdsubst = cmd_end >= 0 and (text[cmd_end:cmd_end + 2] == "$(" or text[cmd_end:cmd_end + 1] == "`")
+        if conditional and has_func_prefix and cmd_start >= 0:
+            fn_prefix = None
+            for m in _FUNC_PREFIX.finditer(text, 0, cmd_start):
+                if text[m.end():cmd_start].strip(" \t") == "":
+                    fn_prefix = text[m.start():cmd_start]
+            if fn_prefix is not None:
+                judge_floor_unstripped(fn_prefix + command)
         if isolated:
             iso_spans = _quoted_spans(command)
             iso_words = _split_words(_strip_redirections(command, iso_spans))
@@ -2476,8 +2645,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     if not _in_spans(iso_spans, m.start()):
                         judge(m.group(1), "redirection")
                 continue
-            if iso_words and iso_words[0] in ("for", "while", "until", "select") and not re.search(r"\bdone\b", command):
-                loop_stack.append(None)
             _scan_code(command, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
                        functions, call_stack, loop_stack=[], mask=mask)
             if not mask and ("$(" in command or "`" in command):
@@ -2485,6 +2652,12 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if masked_cmd != command:
                     _scan_code(masked_cmd, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
                                functions, call_stack, loop_stack=[], mask=True)
+            if iso_words and iso_words[0] in ("for", "while", "until", "select") and not re.search(r"\bdone\b", command):
+                if (len(iso_words) >= 3 and iso_words[0] == "for"
+                        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", iso_words[1]) and iso_words[2] == "in"):
+                    bind_for_loop(iso_words, has_cmdsubst)
+                else:
+                    loop_stack.append(None)
             continue
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
@@ -2559,38 +2732,13 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         judge(m.group(1), "redirection")
             continue
         if len(words) >= 3 and words[0] == "for" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]) and words[2] == "in":
-            items = []
-            loop_cap = []
-            for raw in words[3:]:
-                unquoted = _has_unquoted_expansion(raw)
-                for text, complete in _expand_all(raw, rich_vars, assigned, _cap=loop_cap):
-                    if complete and unquoted:
-                        items.extend((part, True) for part in text.split())
-                    else:
-                        items.append((text, complete))
-            items = list(dict.fromkeys(items))
-            loop_trunc = bool(loop_cap) or len(items) > _FOR_CAP
-            if len(items) > _FOR_CAP:
-                items = items[:_FOR_CAP]
-            vname = words[1]
-            has_prior = vname in rich_vars
-            prior_val = rich_vars.get(vname)
-            prior_unset = bool(rich_vars.get(("may_be_unset", vname)))
-            prior_trunc = bool(rich_vars.get(("truncated", vname)))
-            loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, list(items), loop_trunc))
-            if items:
-                rich_vars[vname] = items[0] if len(items) == 1 else list(items)
-                rich_vars.pop(("may_be_unset", vname), None)
-                if loop_trunc:
-                    rich_vars[("truncated", vname)] = True
-                else:
-                    rich_vars.pop(("truncated", vname), None)
-            elif loop_trunc:
-                rich_vars[("truncated", vname)] = True
+            scan_inline(words, temp_assigns)
+            bind_for_loop(words, has_cmdsubst)
             continue
         if words and words[0] in ("for", "select", "until"):
             loop_stack.append(None)
             if words[0] in ("for", "select"):
+                scan_inline(words, temp_assigns)
                 continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "unset":
@@ -2658,79 +2806,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             else:
                 for i in _written_args(command_name, [w.strip("\"'") for w in args]):
                     judge(_strip_path_prefix(args[i]), command_name)
-        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
-        # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
-        # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
-        inline = _inline_script(words)
-        if inline:
-            script, child = inline
-            if mask:
-                script = _mask_cmdsubst(script)
-            if temp_assigns:
-                in_rich = dict(rich_vars)
-                temp_names = []
-                for assign_word in temp_assigns:
-                    vname, _, raw_val = assign_word.partition("=")
-                    temp_names.append(vname)
-                    val_cap = []
-                    vals = _expand_all(raw_val, rich_vars, assigned, _cap=val_cap)
-                    in_rich[vname] = vals[0] if len(vals) == 1 else vals
-                    in_rich.pop(("may_be_unset", vname), None)
-                    if val_cap:
-                        in_rich[("truncated", vname)] = True
-                    else:
-                        in_rich.pop(("truncated", vname), None)
-                _scan_code(
-                    script, number, name,
-                    dict(floor_vars),
-                    in_rich,
-                    assigned, findings, depth + 1, functions, call_stack,
-                    loop_stack=[] if child else loop_stack,
-                    mask=mask,
-                )
-                if not child:
-                    for k, v in in_rich.items():
-                        if k not in temp_names:
-                            rich_vars[k] = v
-                    for vname in temp_names:
-                        prior = rich_vars.get(vname)
-                        prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
-                        cur = in_rich.get(vname)
-                        cur_list = list(cur) if isinstance(cur, list) else ([cur] if cur is not None else [])
-                        merged_all = list(dict.fromkeys(prior_list + cur_list))
-                        if len(merged_all) > 32:
-                            rich_vars[("truncated", vname)] = True
-                        merged = merged_all[:32]
-                        if merged:
-                            rich_vars[vname] = merged[0] if len(merged) == 1 else merged
-                        if prior is None:
-                            rich_vars[("may_be_unset", vname)] = True
-            else:
-                _scan_code(
-                    script, number, name,
-                    dict(floor_vars),
-                    dict(rich_vars) if child else rich_vars,
-                    assigned, findings, depth + 1, functions, call_stack,
-                    loop_stack=[] if child else loop_stack,
-                    mask=mask,
-                )
-        py_bodies, py_capped = _inline_python(words, rich_vars, assigned)
-        if py_capped:
-            f = Finding(name, number, "(unparsed)", "(unparsed)", "python3 -c candidate cap")
-            if f not in findings:
-                findings.append(f)
-        for py_body in py_bodies:
-            try:
-                py_findings = scan_python_tree({name: py_body})
-            except (AssertionError, SyntaxError, ValueError):
-                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed python3 -c")
-                if f not in findings:
-                    findings.append(f)
-            else:
-                for f in py_findings:
-                    adjusted = f._replace(line=number, how="python3 -c: " + f.how)
-                    if adjusted not in findings:
-                        findings.append(adjusted)
+        scan_inline(words, temp_assigns)
         if functions and command_name in functions and command_name not in call_stack:
             call_floor = dict(floor_vars)
             call_rich = {
