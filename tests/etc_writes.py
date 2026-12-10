@@ -426,7 +426,7 @@ def _is_value_long_option(opt, prefixes):
     return "=" not in opt and any(opt.startswith(p) and full.startswith(opt) for p, full in prefixes)
 
 
-def _copy_written_pass(command, words, stop_at_amp=False):
+def _copy_written_pass(command, words, stop_at_amp=False, posix=False):
     value_options = INSTALL_VALUE_OPTIONS if command == "install" else CP_VALUE_OPTIONS
     value_long = INSTALL_VALUE_LONG if command == "install" else CP_VALUE_LONG
     short_values = INSTALL_SHORT_VALUES if command == "install" else CP_SHORT_VALUES
@@ -448,9 +448,13 @@ def _copy_written_pass(command, words, stop_at_amp=False):
         if w is None or w.startswith(("$", "`")) or any(ch in w for ch in "*?["):
             unsure = True                      # unresolved/glob word may expand to zero words or an option (regalia-kms-wrsh)
             operands.append(i)
+            if posix:
+                ended = True                   # POSIXLY_CORRECT: option parsing stops at the first operand (regalia-kms-wrsh.5)
             continue
         if ended or w == "-" or not w.startswith("-"):
             operands.append(i)
+            if posix:
+                ended = True                   # POSIXLY_CORRECT: option parsing stops at the first operand (regalia-kms-wrsh.5)
             continue
         if operands:
             unsure = True                      # an option after an operand
@@ -493,13 +497,18 @@ def _copy_written(command, words):
     EVERY operand (it makes each a directory). GNU coreutils forms: a short-option cluster is read letter by letter as
     getopt reads it (-dm 0755, -Dt /x, -at/x, -t$D/x: a -t with its path attached names it), and an option with a
     value may come after the operands (install x dst -m 0644). FAIL-SAFE: an option AFTER an operand leaves the roles
-    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts. When "&"
-    appears in words, union the pass without stopping at "&" and the pass stopping at "&" so a trailing background
-    operator cannot hide the destination and a quoted/argv "&" cannot drop later destinations (regalia-kms-wrsh)."""
-    indices = _copy_written_pass(command, words, stop_at_amp=False)
+    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts. Under
+    POSIXLY_CORRECT, GNU option parsing stops at the first operand, so a value option after the operands (--suf) and
+    the word after it are both operands: union the pass where option parsing stops at the first operand, so such an
+    option cannot hide a destination (regalia-kms-wrsh.5). When "&" appears in words, union the pass without
+    stopping at "&" and the pass stopping at "&" so a trailing background operator cannot hide the destination and a
+    quoted/argv "&" cannot drop later destinations (regalia-kms-wrsh)."""
+    indices = set(_copy_written_pass(command, words, stop_at_amp=False))
+    indices |= set(_copy_written_pass(command, words, stop_at_amp=False, posix=True))
     if "&" in words:
-        indices = sorted(set(indices) | set(_copy_written_pass(command, words, stop_at_amp=True)))
-    return indices
+        indices |= set(_copy_written_pass(command, words, stop_at_amp=True))
+        indices |= set(_copy_written_pass(command, words, stop_at_amp=True, posix=True))
+    return sorted(indices)
 
 
 # a short-option cluster up to its -t, with the target's path attached after it (a "/" or a variable's "$")
