@@ -547,6 +547,13 @@ MUTANTS = [
     ("shell conditional multi-word array assignment preserves prior scalar binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=/etc/regalia/node.json\nif false; then a=(/tmp/safe /tmp/other); fi\necho x > "$a"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # process substitutions in case headers must be carved out and scanned (jm0l review 2, finding 3)
+    ("shell case header <(...) process substitution (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase <(echo>/etc/regalia/node.json) in\n    *) ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case header >(...) process substitution (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase >(tee /etc/regalia/node.json) in\n    *) ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
