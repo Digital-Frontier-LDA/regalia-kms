@@ -1063,6 +1063,21 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         "\neval 'D=/etc/regalia/node.json'\nIFS=:\npaths=/tmp/out:/etc/regalia/node.json\nfor D in $paths; do echo x > \"$D\"; done\n"),
       "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # under an assigned IFS the unknown for-list value is added after the loop cap, so it can never evict a
+    # concrete item the cap kept: with 127 expanded words the concrete path sits at exactly the loop cap (wrsh.5, review)
+    ("shell an assigned IFS keeps a concrete for-list path at the loop cap (wrsh.5, review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\np='" + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + "'\nIFS=:\n"
+        'for f in $p /etc/regalia/node.json; do echo x > "$f"; done\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # the unknown for-list item under an assigned IFS must not enter the loop frame, whose items union with the
+    # in-body values on `done`: at the loop cap it would evict an in-body value the post-loop value must keep
+    # (wrsh.5, review)
+    ("shell an assigned IFS keeps the in-body value after the loop at the cap (wrsh.5, review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\np='" + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + "'\nIFS=:\n"
+        'for v in $p; do a=(/etc/regalia/node.json); v=${a[0]}; done\necho x > "$v"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
