@@ -446,6 +446,8 @@ def _copy_written(command, words):
         if skip:
             skip = False                       # the value of the preceding option: not an operand
             continue
+        if w == "&":
+            break                              # trailing shell background operator is not a copy destination
         if not ended and w == "--":
             ended = True                       # -- ends the options: every later word is an operand
             continue
@@ -676,7 +678,7 @@ _REDIR_DANGLING = re.compile(
 )
 # a newline separates commands too: a multi-line string kept on one logical line (_logical_lines) may hold a multi-line
 # $( ... ) whose body is several commands (regalia-kms-r1s.7); a newline in QUOTED data is skipped with its span
-SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\|&?|(?<![<>|])&(?!>)|\$\(|`|\n|\bthen\b|\bdo\b")
+SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||\$\(|`|\n|\bthen\b|\bdo\b")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"}
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
@@ -1390,17 +1392,7 @@ def _commands(line):
     them with prior bindings (regalia-kms-jm0l)."""
     spans = _quoted_spans(line)
     parts, cur, start, i, n = [], [], 0, 0, len(line)
-    in_pipe, stage_start, list_start, list_char_start, brace_depth, conditional = False, 0, 0, 0, 0, False
-
-    def _update_brace(text):
-        nonlocal brace_depth
-        s = _strip_redirections(text, _quoted_spans(text)).strip()
-        while s == "{" or s.startswith(("{ ", "{\t")):
-            brace_depth += 1
-            s = s[1:].lstrip(" \t")
-        if s == "}" or s.endswith((" }", "\t}")):
-            brace_depth = max(0, brace_depth - 1)
-
+    in_pipe, stage_start, conditional = False, 0, False
     while i < n:
         if i == start and not cur:
             while i < n and line[i] in " \t":
@@ -1412,28 +1404,18 @@ def _commands(line):
             if fn_m:
                 conditional = True
                 start = i = fn_m.end()
-                if len(parts) == list_start:
-                    list_char_start = i
                 continue
             case_end = _match_case_in(line, i)
             if case_end is not None:
-                at_list_start = len(parts) == list_start
                 parts.extend((b, iso, False) for b, iso in _extract_substitutions(line[i:case_end]))
                 conditional = True
                 start = i = case_end
-                if at_list_start:
-                    list_start = len(parts)
-                    list_char_start = i
                 continue
             pat_end = _match_case_pattern(line, i)
             if pat_end is not None:
-                at_list_start = len(parts) == list_start
                 parts.extend((b, iso, False) for b, iso in _extract_substitutions(line[i:pat_end]))
                 conditional = True
                 start = i = pat_end
-                if at_list_start:
-                    list_start = len(parts)
-                    list_char_start = i
                 continue
         c = line[i]
         if c == "\\":
@@ -1461,7 +1443,6 @@ def _commands(line):
             cur = []
             if chunk:
                 parts.append((chunk, in_pipe, conditional))
-                _update_brace(chunk)
             conditional = False
             open_len = 2 if c == "$" else 1
             end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
@@ -1478,7 +1459,6 @@ def _commands(line):
                 cur = []
                 if chunk:
                     parts.append((chunk, in_pipe, conditional))
-                    _update_brace(chunk)
                 conditional = False
                 end = _skip_substitution(line, i)
                 closed = end - 1 >= i + 1 and line[end - 1] == ")"
@@ -1487,25 +1467,16 @@ def _commands(line):
                 continue
         m = SEPARATOR.match(line, i)
         if m:
-            sep = m.group(0)
-            is_pipe = sep in ("|", "|&")
-            is_bg = sep == "&"
+            is_pipe = m.group(0) == "|"
             chunk = "".join(cur) + line[start:i]
             cur = []
             parts.append((chunk, in_pipe or is_pipe, conditional))
             conditional = False
-            _update_brace(chunk)
             if is_pipe:
                 for k in range(stage_start, len(parts)):
                     parts[k] = (parts[k][0], True, parts[k][2])
-            if is_bg:
-                # the entire backgrounded list runs in ONE child subshell so its parts share one scope
-                parts[list_start:] = [(line[list_char_start:i], True, False)]
             in_pipe = is_pipe
             stage_start = len(parts)
-            if not is_pipe and sep not in ("&&", "||") and brace_depth == 0:
-                list_start = len(parts)
-                list_char_start = m.end()
             start = i = m.end()
             continue
         i += 1
@@ -2567,7 +2538,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         in_rich.pop(("truncated", vname), None)
                 _scan_code(
                     script, number, name,
-                    dict(floor_vars) if child else floor_vars,
+                    dict(floor_vars),
                     in_rich,
                     assigned, findings, depth + 1, functions, call_stack,
                     loop_stack=[] if child else loop_stack,
@@ -2592,7 +2563,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             else:
                 _scan_code(
                     script, number, name,
-                    dict(floor_vars) if child else floor_vars,
+                    dict(floor_vars),
                     dict(rich_vars) if child else rich_vars,
                     assigned, findings, depth + 1, functions, call_stack,
                     loop_stack=[] if child else loop_stack,
