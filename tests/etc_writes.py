@@ -426,13 +426,7 @@ def _is_value_long_option(opt, prefixes):
     return "=" not in opt and any(opt.startswith(p) and full.startswith(opt) for p, full in prefixes)
 
 
-def _copy_written(command, words):
-    """The indices of the arguments a copy writes: its destination, never its source (regalia-kms-r1s.7). A copy
-    writes its destination (the last operand, or the -t/--target-directory it names); install -d/--directory writes
-    EVERY operand (it makes each a directory). GNU coreutils forms: a short-option cluster is read letter by letter as
-    getopt reads it (-dm 0755, -Dt /x, -at/x, -t$D/x: a -t with its path attached names it), and an option with a
-    value may come after the operands (install x dst -m 0644). FAIL-SAFE: an option AFTER an operand leaves the roles
-    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts."""
+def _copy_written_pass(command, words, stop_at_amp=False):
     value_options = INSTALL_VALUE_OPTIONS if command == "install" else CP_VALUE_OPTIONS
     value_long = INSTALL_VALUE_LONG if command == "install" else CP_VALUE_LONG
     short_values = INSTALL_SHORT_VALUES if command == "install" else CP_SHORT_VALUES
@@ -446,7 +440,7 @@ def _copy_written(command, words):
         if skip:
             skip = False                       # the value of the preceding option: not an operand
             continue
-        if w == "&":
+        if stop_at_amp and w == "&":
             break                              # trailing shell background operator is not a copy destination
         if not ended and w == "--":
             ended = True                       # -- ends the options: every later word is an operand
@@ -491,6 +485,21 @@ def _copy_written(command, words):
     if target:
         return target
     return [operands[-1]] if operands else []
+
+
+def _copy_written(command, words):
+    """The indices of the arguments a copy writes: its destination, never its source (regalia-kms-r1s.7). A copy
+    writes its destination (the last operand, or the -t/--target-directory it names); install -d/--directory writes
+    EVERY operand (it makes each a directory). GNU coreutils forms: a short-option cluster is read letter by letter as
+    getopt reads it (-dm 0755, -Dt /x, -at/x, -t$D/x: a -t with its path attached names it), and an option with a
+    value may come after the operands (install x dst -m 0644). FAIL-SAFE: an option AFTER an operand leaves the roles
+    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts. When "&"
+    appears in words, union the pass without stopping at "&" and the pass stopping at "&" so a trailing background
+    operator cannot hide the destination and a quoted/argv "&" cannot drop later destinations (regalia-kms-wrsh)."""
+    indices = _copy_written_pass(command, words, stop_at_amp=False)
+    if "&" in words:
+        indices = sorted(set(indices) | set(_copy_written_pass(command, words, stop_at_amp=True)))
+    return indices
 
 
 # a short-option cluster up to its -t, with the target's path attached after it (a "/" or a variable's "$")
