@@ -673,6 +673,8 @@ def _expand_all(word, variables, assigned, _depth=0):
                         variables.get(("may_be_unset", name))
                         or (colon == ":" and any(t == "" for t, _ in choices))):
                     choices = list(dict.fromkeys(_expand_all(default, variables, assigned, _depth + 1) + choices))[:32]
+                elif default is None and variables.get(("may_be_unset", name)):
+                    choices = list(dict.fromkeys([("", False)] + choices))[:32]
             elif default is not None and name not in assigned and not name.isdigit() and _depth < 8:
                 choices = _expand_all(default, variables, assigned, _depth + 1)   # ${VAR:-default}: the default, VAR unset
             else:
@@ -1898,6 +1900,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 continue                      # a '>' in quoted data is data, not a redirection
             judge(m.group(1), "redirection")
         stripped = _strip_redirections(command, spans)
+        floor_words = _split_words(stripped)
         array_assigns, remainder = _extract_array_assigns(stripped, _quoted_spans(stripped))
         words = _split_words(remainder)
         # an assignment persists only in a command that is nothing but assignments (export/local/... included):
@@ -1906,6 +1909,14 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         # redirections (dash assigns first), so judge redirections both before and after applying assignments
         # (regalia-kms-r1s.7)
         applied = False
+        # FLOOR: exact 622a077 assignment-only test and update on `stripped`, independent of array extraction
+        if floor_words and all(
+                _ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and floor_words[0] in DECLARATIONS)
+                for w in floor_words):
+            for m in ASSIGN.finditer(stripped):
+                floor_vars[m.group(1)] = _expand_floor(m.group(2), floor_vars, assigned)
+                applied = True
+        # RICH: array assignments + scalar assignments from `remainder`
         if (array_assigns or words) and all(
                 _ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
                 for w in words):
@@ -1913,7 +1924,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 _apply_array_assigns(array_assigns, rich_vars, assigned)
                 applied = True
             for m in ASSIGN.finditer(remainder):
-                floor_vars[m.group(1)] = _expand_floor(m.group(2), floor_vars, assigned)
                 vals = _expand_all(m.group(2), rich_vars, assigned)
                 rich_vars[m.group(1)] = vals[0] if len(vals) == 1 else vals
                 rich_vars.pop(("may_be_unset", m.group(1)), None)
