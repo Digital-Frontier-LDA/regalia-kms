@@ -1154,24 +1154,50 @@ def _expanded(word, variables, assigned):
     return [None]
 
 
+def _heredoc_is_shell(prefix):
+    """Whether the command prefix before `<<` invokes a shell (sh, bash, ...), including inside `$(...)`."""
+    chunks = _commands(prefix)
+    if not chunks:
+        return False
+    words = _split_words(chunks[-1][0])
+    while words and (words[0] in WRAPPERS or _ASSIGNMENT.fullmatch(words[0])):
+        words = words[1:]
+    if not words:
+        return False
+    cmd = os.path.basename(words[0].strip("\"'"))
+    if cmd in SHELLS:
+        return True
+    if cmd == "chroot" and len(words) >= 3:
+        return os.path.basename(words[2].strip("\"'")) in SHELLS
+    return False
+
+
 def _extract_heredocs(text):
     """Strip here-document bodies and shell comments (preserving line numbers) and return
-    (stripped, [(start_line, delimiter), ...], {line_no: body_line, ...}):
+    (stripped, [(start_line, delimiter), ...], {line_no: body_line, ...}, [(prefix, body_start_line, body_text), ...]):
     the stripped text for fail-closed quote/substitution balance checks, any here-document that never terminates
-    before EOF, and every here-document body line so it is still scanned for writes line by line (regalia-kms-r1s.7).
+    before EOF, every here-document body line so it is still scanned for writes line by line (regalia-kms-r1s.7),
+    and each here-document block so shell-executed bodies (sh <<EOF, bash <<, "$(sh <<EOF ...)") can be scanned as
+    full shell scripts (regalia-kms-jm0l).
     Tracks quotes and $(...) nesting so heredocs declared inside "$(...)" (such as "$(python3 - <<'PY' ... PY\n)")
     and comments following nested quotes inside "$(...)" are stripped cleanly without leaking into quote pairing."""
-    output, heredocs, stack, body_lines = [], [], [], {}
+    output, heredocs, stack, body_lines, blocks = [], [], [], {}, []
     for line_no, line in enumerate(text.splitlines(keepends=True), 1):
         if heredocs:
-            delimiter, dash, _ = heredocs[0]
+            entry = heredocs[0]
+            delimiter, dash = entry[0], entry[1]
             body = line[:-1] if line.endswith("\n") else line
             candidate = body.lstrip("\t") if dash else body
             output.append("\n" if line.endswith("\n") else "")
             if candidate == delimiter:
                 heredocs.pop(0)
+                if entry[5]:
+                    blocks.append((entry[3], entry[4], "\n".join(entry[5])))
             else:
                 body_lines[line_no] = candidate
+                if entry[4] is None:
+                    entry[4] = line_no
+                entry[5].append(candidate)
             continue
         clean_spans = []
         i, n, at_word_start = 0, len(line), True
@@ -1286,7 +1312,7 @@ def _extract_heredocs(text):
                 while cursor < n and (line[cursor].isalnum() or line[cursor] in "_-"):
                     cursor += 1
                 if cursor > start and (not delim_quote or (cursor < n and line[cursor] == delim_quote)):
-                    heredocs.append((line[start:cursor], dash, line_no))
+                    heredocs.append([line[start:cursor], dash, line_no, line[:i], None, []])
                     if delim_quote:
                         cursor += 1
                     clean_spans.append((i, cursor))
@@ -1302,7 +1328,10 @@ def _extract_heredocs(text):
             output.append("".join(chars))
         else:
             output.append(line)
-    return "".join(output), [(start_line, delimiter) for delimiter, _, start_line in heredocs], body_lines
+    for entry in heredocs:
+        if entry[5]:
+            blocks.append((entry[3], entry[4], "\n".join(entry[5])))
+    return "".join(output), [(entry[2], entry[0]) for entry in heredocs], body_lines, blocks
 
 
 def _logical_lines(code, join_strings=True):
@@ -1388,7 +1417,7 @@ def _scan_shell(text, name):
     backticks at the end of a logical line, and unterminated here-documents) and multi-line string joining, then
     also line by line, and with every here-document body line restored for line-by-line write scanning (as ffb4fa2
     effectively did for bodies that leaked past shell_code). A write ANY reading finds is reported."""
-    code, unterminated, body_lines = _extract_heredocs(text)
+    code, unterminated, body_lines, heredoc_blocks = _extract_heredocs(text)
     joined = _logical_lines(code)
     findings = _scan_lines(joined, name)
     for line_no, delimiter in unterminated:
@@ -1414,6 +1443,12 @@ def _scan_shell(text, name):
         for f in _scan_lines(_logical_lines("\n".join(merged), join_strings=False), name):
             if f not in findings:
                 findings.append(f)
+    for prefix, body_start, body_text in heredoc_blocks:
+        if _heredoc_is_shell(prefix):
+            for f in _scan_shell(body_text, name):
+                adjusted = f._replace(line=body_start + f.line - 1)
+                if adjusted not in findings:
+                    findings.append(adjusted)
     return findings
 
 
