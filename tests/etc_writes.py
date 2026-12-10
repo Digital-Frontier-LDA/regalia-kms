@@ -1744,28 +1744,80 @@ def _expanded_choices(word, variables, assigned, _cap=None):
 def _systemctl_capped_verbs(per_args):
     """Fail-safe fallback when the RICH systemctl argv product exceeds its cap (regalia-kms-jm0l): return every
     writing verb appearing in any argument choice unless every combination is guaranteed to pass --runtime,
-    --image, or a non-root --root= before any -- and with no later --root option."""
+    --image, or a non-root --root= before any -- and with no later --root option. Tracks whether a preceding
+    bare --root/--image still expects its value (within a choice or at the next argument) so an option value
+    is never mistaken for --runtime/--image/--root (regalia-kms-wrsh.7)."""
     def _before_dashdash(w):
         return w[:w.index("--")] if "--" in w else w
 
     def _may_end_opts(per_word):
         return any("--" in w for w in per_word)
 
+    def _advance_expect_val(w, states):
+        cur = set(states)
+        for tok in _before_dashdash(w):
+            nxt = set()
+            if True in cur:
+                nxt.add(False)
+            if False in cur:
+                if tok in ("--root", "--image"):
+                    nxt.add(True)
+                elif tok is None:
+                    nxt.update((False, True))
+                else:
+                    nxt.add(False)
+            cur = nxt
+        return cur
+
+    def _choice_no_write(w, expect_val):
+        cur = {expect_val}
+        for tok in _before_dashdash(w):
+            if cur == {False} and (tok in ("--runtime", "--image") or (tok is not None and tok.startswith("--image="))):
+                return True
+            nxt = set()
+            if True in cur:
+                nxt.add(False)
+            if False in cur:
+                if tok in ("--root", "--image"):
+                    nxt.add(True)
+                elif tok is None:
+                    nxt.update((False, True))
+                else:
+                    nxt.add(False)
+            cur = nxt
+        return False
+
+    states = {False}
     for per_word in per_args:
-        if all(any(tok in ("--runtime", "--image") or (tok is not None and tok.startswith("--image="))
-                   for tok in _before_dashdash(w)) for w in per_word):
+        if all(_choice_no_write(w, ev) for ev in states for w in per_word):
             return []
         if _may_end_opts(per_word):
             break
+        states = {ns for w in per_word for ns in _advance_expect_val(w, states)}
 
-    def _choice_other_root(w):
-        root, seen = None, False
+    def _choice_other_root(w, expect_val):
+        root, seen, skip = None, False, expect_val
         head = _before_dashdash(w)
         for i, tok in enumerate(head):
+            if skip:
+                skip = False
+                continue
+            if tok is None:
+                return False
             if tok == "--root":
-                root = head[i + 1] if i + 1 < len(head) else ""
+                val = head[i + 1] if i + 1 < len(head) else ""
+                if val == "--root" or (val is not None and val.startswith("--root=")):
+                    return False
+                root = val
                 seen = True
-            elif tok is not None and tok.startswith("--root="):
+                skip = True
+            elif tok == "--image":
+                if i + 1 < len(head):
+                    val = head[i + 1]
+                    if val == "--root" or (val is not None and val.startswith("--root=")):
+                        return False
+                skip = True
+            elif tok.startswith("--root="):
                 root = tok[len("--root="):]
                 seen = True
         return seen and not _is_this_host_root(root)
@@ -1774,11 +1826,14 @@ def _systemctl_capped_verbs(per_args):
         return any(any(tok == "--root" or (tok is not None and tok.startswith("--root=")) for tok in w)
                    for w in per_word)
 
+    states = {False}
     for idx, per_word in enumerate(per_args):
-        if all(_choice_other_root(w) for w in per_word) and not any(_may_set_root(pw) for pw in per_args[idx + 1:]):
+        if (all(_choice_other_root(w, ev) for ev in states for w in per_word)
+                and not any(_may_set_root(pw) for pw in per_args[idx + 1:])):
             return []
         if _may_end_opts(per_word):
             break
+        states = {ns for w in per_word for ns in _advance_expect_val(w, states)}
     return list(dict.fromkeys(
         tok for per_word in per_args for w in per_word for tok in w
         if tok in SYSTEMCTL_WRITES
