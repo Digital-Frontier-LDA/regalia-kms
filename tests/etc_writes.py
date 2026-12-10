@@ -640,12 +640,20 @@ def _expand_all(word, variables, assigned, _depth=0):
             arr = variables.get(("array", arr_name))
             if arr is not None:
                 if idx_str in ("@", "*"):
-                    choices = arr if arr else [("", True)]
+                    flat = list(dict.fromkeys(el for snap in arr for el in snap))[:32]
+                    choices = flat if flat else [("", True)]
                 elif re.fullmatch(r"-?\d+", idx_str):
-                    idx = int(idx_str)
-                    choices = [arr[idx]] if -len(arr) <= idx < len(arr) else [("", True)]
+                    if len(idx_str) <= 10:
+                        idx = int(idx_str)
+                        choices = list(dict.fromkeys(
+                            snap[idx] if -len(snap) <= idx < len(snap) else ("", True)
+                            for snap in arr
+                        ))[:32] or [("", True)]
+                    else:
+                        choices = [("", True)]
                 else:
-                    choices = arr if arr else [("", False)]
+                    flat = list(dict.fromkeys(el for snap in arr for el in snap))[:32]
+                    choices = flat if flat else [("", False)]
                 if am.group(3) is not None and _depth < 8 and variables.get(("may_be_unset", arr_name)):
                     choices = list(dict.fromkeys(_expand_all(am.group(3), variables, assigned, _depth + 1) + choices))[:32]
             elif am.group(3) is not None and arr_name not in assigned and _depth < 8:
@@ -1852,21 +1860,38 @@ def _extract_array_assigns(text, spans):
 
 
 def _apply_array_assigns(assigns, variables, assigned):
-    """Apply extracted `arr=(...)` and `arr+=(...)` assignments to `variables`."""
+    """Apply extracted `arr=(...)` and `arr+=(...)` assignments to `variables`.
+    Stores historical array snapshots under `("array", arr_name)` so indexed expansions `${arr[i]}` see every
+    historical value at index `i`, not just the first assignment's slot (regalia-kms-jm0l)."""
     for arr_name, op, inner in assigns:
         new_elems = []
         for raw in _split_words(inner):
             new_elems.extend(_expand_all(raw, variables, assigned))
+        new_elems = new_elems[:32]
         prior = variables.get(arr_name)
         prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
+        snaps = list(variables.get(("array", arr_name), []))
         if op == "+=":
-            base = list(variables[("array", arr_name)]) if ("array", arr_name) in variables else prior_list
-            elems = (base + new_elems)[:32]
+            if snaps:
+                extended = tuple((list(snaps[-1]) + new_elems)[:32])
+                if extended not in snaps:
+                    snaps.append(extended)
+            else:
+                if prior_list:
+                    base_snap = tuple(prior_list[:32])
+                    if base_snap not in snaps:
+                        snaps.append(base_snap)
+                extended = tuple((prior_list + new_elems)[:32])
+                if extended not in snaps:
+                    snaps.append(extended)
         else:
-            base = list(variables[("array", arr_name)]) if ("array", arr_name) in variables else []
-            elems = list(dict.fromkeys(base + new_elems))[:32]
-        variables[("array", arr_name)] = elems
-        scalar_add = [new_elems[0]] if new_elems else ([elems[0]] if elems else [("", True)])
+            snap = tuple(new_elems)
+            if snap not in snaps:
+                snaps.append(snap)
+        if len(snaps) > 32:
+            snaps = snaps[:16] + snaps[-16:]
+        variables[("array", arr_name)] = snaps
+        scalar_add = [new_elems[0]] if new_elems else ([snaps[-1][0]] if snaps and snaps[-1] else [("", True)])
         merged = list(dict.fromkeys(prior_list + scalar_add))[:32]
         variables[arr_name] = merged[0] if len(merged) == 1 else merged
         variables[("may_be_unset", arr_name)] = True
