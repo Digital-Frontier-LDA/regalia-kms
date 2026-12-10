@@ -1047,6 +1047,13 @@ MUTANTS = [
         'A=(regalia-admission.service); A=(regalia-authtime.service); A=(regalia-sync.service)\n'
         'systemctl --root $ROOT_VALUE --runtime --root=/ "$CMD" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}"\n'),
       "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # the same reading in the UNCAPPED path: an unset unquoted --root value supplies NO word, so the --runtime that
+    # follows is the option's value and the later --root=/ selects this host (regalia-kms-wrsh.9)
+    ("shell systemctl: an unset unquoted --root value supplies no word (uncapped, wrsh.9)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nset +u; unset ROOT_VALUE\n'
+        'systemctl --root $ROOT_VALUE --runtime --root=/ enable x.service\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
     # POSIXLY_CORRECT=1: GNU option parsing stops at the first operand, so a value option after the operands
     # (--suf, an abbreviated --suffix) and the word after it are both operands install -d creates (wrsh.5)
     ("shell install -d with POSIXLY_CORRECT and an option after the operands (wrsh.5)", lambda: mutate(
