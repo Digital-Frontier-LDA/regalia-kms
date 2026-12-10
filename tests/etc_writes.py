@@ -700,10 +700,10 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
         am = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\](?::?-([\s\S]*))?", inner) if inner is not None else None
         if am:
             arr_name, idx_str = am.group(1), am.group(2)
+            if _cap is not None and (variables.get(("truncated_array", arr_name)) or variables.get(("truncated", arr_name))):
+                _cap.append("shell array cap")
             arr = variables.get(("array", arr_name))
             if arr is not None:
-                if _cap is not None and (variables.get(("truncated_array", arr_name)) or variables.get(("truncated", arr_name))):
-                    _cap.append("shell array cap")
                 if idx_str in ("@", "*"):
                     flat = _cap_word(list(dict.fromkeys(el for snap in arr for el in snap)))
                     choices = flat if flat else [("", True)]
@@ -717,7 +717,7 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                     else:
                         if _cap is not None:
                             _cap.append("shell expansion cap")
-                        choices = [("", True)]
+                        choices = [("", False)]
                 else:
                     flat = _cap_word(list(dict.fromkeys(el for snap in arr for el in snap)))
                     choices = flat if flat else [("", False)]
@@ -754,9 +754,9 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
             else:
                 name, colon, default = sm.group(1), None, None
                 end_i = i + sm.end()
+            if _cap is not None and variables.get(("truncated", name)):
+                _cap.append("shell variable cap")
             if name in variables:
-                if _cap is not None and variables.get(("truncated", name)):
-                    _cap.append("shell variable cap")
                 val = variables[name]
                 choices = list(val) if isinstance(val, list) else [val]
                 if default is not None and (
@@ -2202,12 +2202,11 @@ def _pop_for_loop(loop_stack, rich_vars):
     cur = rich_vars.get(vname)
     cur_list = list(cur) if isinstance(cur, list) else ([cur] if cur is not None else [])
     post_list = list(dict.fromkeys(items + cur_list))
-    post_trunc = loop_trunc or bool(rich_vars.get(("truncated", vname)))
+    post_trunc = loop_trunc or prior_trunc or bool(rich_vars.get(("truncated", vname)))
     post_unset = bool(rich_vars.get(("may_be_unset", vname)))
     if has_prior:
         prior_list = list(prior_val) if isinstance(prior_val, list) else [prior_val]
         post_list = list(dict.fromkeys(prior_list + post_list))
-        post_trunc = post_trunc or prior_trunc
         post_unset = post_unset or prior_unset
     else:
         post_unset = True
