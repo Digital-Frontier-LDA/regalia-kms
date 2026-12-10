@@ -493,6 +493,16 @@ MUTANTS = [
     ('shell for-loop empty item still evaluates :- default (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfor f in ""; do echo x > "${f:-/etc/regalia/node.json}"; done\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # array assignment on a command must not skip scalar assignments or the rest of the command (jm0l review)
+    ("shell array assignment followed by scalar assignment (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(foo) b=/etc/regalia/node.json\necho x > "$b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell local array assignment followed by scalar assignment (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nlocal a=(foo) b=/etc/regalia/node.json\necho x > "$b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell array assignment followed by writing command (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(foo) rm -f /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
