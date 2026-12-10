@@ -7,22 +7,26 @@ per-host /etc paths are hostpaths.PER_HOST (held equal to image/etc-inventory.tx
 
 WHAT COUNTS AS A WRITE, by kind of file:
   Python   a call that writes, makes, moves or removes a file (open() with a writing mode, os.open() with a writing
-           flag, os.mkdir/rename/replace/link/symlink/unlink/chmod/..., shutil.copy*/move/rmtree, Path.write_*,
+           flag, os.mkdir/rename/replace/link/symlink/unlink/chmod/..., shutil.copy*/move/rmtree (a copy READS its
+           source, it writes its destination), Path.write_*,
            the deploy package's own writers: _install, _write_private, _atomic_json, wg_key, _ensure_trusted_dir,
            and any `.write(path, ...)`), or an argv list whose command writes (cp, mv, install, tee, ...), whose
            path argument RESOLVES to a per-host /etc path: a literal, a module constant (this module's or another
            deploy module's), a parameter's default, a local assignment, +, %, f-strings and os.path.join of those.
            A value only partly known (CONFIG_DIR + name) counts when its known prefix is already inside a per-host
            directory. hostpaths.persistent(x) is the /var name, never a finding.
-  shell    a redirection (>, >>, &>) or a writing command (cp, mv, install, ln, mkdir, mktemp, tee, touch, rm,
-           chmod, chown, truncate, systemd-creds, ssh-keygen) with an argument that expands to a per-host /etc
-           path, through the file's own assignments and ${VAR:-default}
+  shell    a redirection (>, >>, &>) found OUTSIDE quotes (one in quoted data is data), or a writing command (cp, mv,
+           install, ln, mkdir, mktemp, tee, touch, rm, chmod, chown, truncate, systemd-creds, ssh-keygen) with an
+           argument that expands to a per-host /etc path, through the file's own assignments and ${VAR:-default}.
+           A copy READS its source: cp and install write their DESTINATION
   units    ReadWritePaths=, BindPaths=, ConfigurationDirectory= naming a per-host /etc path, and the Exec*= command
            lines read as shell (sh -c bodies included)
   tmpfiles any line on a per-host /etc path, except 00-regalia-etc.conf's L/L+ line linking it to its /var name
 AND ANY WRITE UNDER /etc/systemd/system (regalia-kms-r1s.8), by the same rules, and a `systemctl` that writes there
-(enable, disable, mask, link, preset, edit, set-property, revert, add-wants, set-default, ... without --runtime or
---root=): PID 1 loads units while /etc is empty, so a link or drop-in there is never seen and is gone at the next boot.
+(enable, disable, mask, link, preset, edit, set-property, revert, add-wants, set-default, ... without --runtime or a
+--root= that names another tree; --root=/ is this host's own root), its arguments expanded through the file's own
+assignments (regalia-kms-r1s.11): PID 1 loads units while /etc is empty, so a link or drop-in there is never seen and
+is gone at the next boot.
 What a host starts is the image's, under /usr (image/units-enabled.txt [per-host], gated on per-host files).
 NOT SEEN (a limitation, stated): a path built at run time from data (node.json's "site" is a value read from a file;
 enrol._install guards that one itself, by writing only hostpaths' /var names); prose procedures in the .md files
@@ -35,7 +39,6 @@ import collections
 import functools
 import os
 import re
-import shlex
 import sys
 from pathlib import Path
 
@@ -62,7 +65,8 @@ UNKNOWN = None   # a segment of a value not known statically
 # writes nothing there. Refused like a per-host path, with its own reason (describe).
 SYSTEMD_ETC = "/etc/systemd/system"
 # systemctl verbs that write /etc/systemd/system (links, masks, drop-ins, presets, the default target) unless given
-# --runtime (/run) or --root=/--image= (another tree, as build-rootfs.sh's chroot preset pass)
+# --runtime (/run) or a --root=/--image= that names ANOTHER tree (as build-rootfs.sh's chroot preset pass). --root=/ is
+# THIS host's own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system
 SYSTEMCTL_WRITES = frozenset(("enable", "disable", "reenable", "mask", "unmask", "link", "preset", "preset-all", "edit",
                               "set-property", "revert", "add-wants", "add-requires", "set-default"))
 
@@ -84,12 +88,46 @@ def per_host(text, complete):
 
 
 def systemctl_writes(words):
-    """The verb, when a systemctl command line (its arguments, literal words or None) writes /etc/systemd/system."""
-    literal = [w for w in words if w is not None]
-    if any(w == "--runtime" or w.startswith(("--root=", "--image=")) or w in ("--root", "--image") for w in literal):
+    """The verb, when a systemctl command line (its arguments, literal words or None) writes /etc/systemd/system.
+
+    --runtime writes to /run and --image= names another image, so neither writes here; but --root=/ is THIS host's
+    own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system."""
+    # the words with None kept: --root/--image pair with the word that FOLLOWS them, and a None value (a variable,
+    # not known statically) is still that option's value -- it must not fall off so the option's value shifts onto
+    # the verb's index (regalia-kms-r1s.10)
+    if any(w == "--runtime" for w in words if w is not None):
         return None
-    verb = next((w for w in literal if not w.startswith("-")), None)
+    root, seen, values = None, False, set()
+    for i, w in enumerate(words):
+        if w in ("--root", "--image"):
+            if i + 1 < len(words):
+                values.add(i + 1)                     # the option's value is not the verb
+            if w == "--image":
+                return None
+            root = words[i + 1] if i + 1 < len(words) else ""
+            seen = True
+        elif w is not None and w.startswith("--root="):
+            root = w[len("--root="):]
+            seen = True
+        elif w is not None and w.startswith("--image="):
+            return None
+    if seen and not _is_this_host_root(root):
+        return None                                  # another tree (--root=/mnt): not this host's /etc/systemd/system
+    verb = next((w for i, w in enumerate(words) if i not in values and w is not None and not w.startswith("-")), None)
     return verb if verb in SYSTEMCTL_WRITES else None
+
+
+def _is_this_host_root(value):
+    """Whether a --root value names THIS host's own root: "/", an empty value, or an equivalent spelling of it
+    ("//", "///", "/.", "/a/.."), or a value not known statically (None: not provably another tree, so it counts --
+    the scanner stays fail-safe, never misses a write). A real other directory (/mnt) is another tree, whose
+    /etc/systemd/system is not this host's."""
+    if value is None:
+        return True
+    v = value.strip()
+    if v == "" or set(v) <= {"/", "."}:
+        return True                                  # no path component: a spelling of the root (/, //, ///, /., ./)
+    return os.path.normpath(v) in ("/", "//")
 
 
 # ------------------------------------------------------------------------------------------------ Python
@@ -213,12 +251,16 @@ def _call_name(node):
 OS_WRITES = {"mkdir", "makedirs", "rename", "renames", "replace", "link", "symlink", "unlink", "remove", "rmdir",
              "removedirs", "chmod", "chown", "lchown", "mknod", "mkfifo", "truncate", "utime"}
 SHUTIL_WRITES = {"copy", "copy2", "copyfile", "copytree", "move", "rmtree", "copymode", "copystat"}
+# a copy READS its source and writes its destination (regalia-kms-r1s.7); a move writes both, rmtree the tree it names
+SHUTIL_COPIES = {"copy", "copy2", "copyfile", "copytree", "copymode", "copystat"}
 PATH_WRITES = {"write_text", "write_bytes", "touch", "symlink_to", "hardlink_to"}
 OWN_WRITERS = {"_install", "_write_private", "_atomic_json", "_atomic_write", "atomic_write", "wg_key",
                "_ensure_trusted_dir", "_safe_directory", "write"}
 WRITING_FLAGS = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"}
 SHELL_WRITERS = {"cp", "mv", "install", "ln", "mkdir", "mktemp", "tee", "touch", "rm", "chmod", "chown", "truncate",
                  "systemd-creds", "ssh-keygen", "rsync", "dd", "sed"}
+# a copy READS its source and writes its destination (regalia-kms-r1s.7); a move writes both
+COPY_COMMANDS = {"cp", "install"}
 
 
 def _writes(node, modules=frozenset()):
@@ -258,6 +300,8 @@ def _writes(node, modules=frozenset()):
     if name.startswith("os.") and last in OS_WRITES:
         return name, args
     if name.startswith("shutil.") and last in SHUTIL_WRITES:
+        if last in SHUTIL_COPIES:
+            return name, _copy_destination(node)     # a copy READS its source: it writes its destination
         return name, args
     if last in PATH_WRITES or (last in ("mkdir", "unlink", "rename", "replace", "chmod", "rmdir") and not name.startswith("os.")):
         receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
@@ -267,6 +311,21 @@ def _writes(node, modules=frozenset()):
             return (name, node.args[:1]) if node.args else None
         return name, args
     return None
+
+
+def _copy_destination(node):
+    """The node(s) naming where a copy writes: its destination, never its source (a copy READS its source, so a copy
+    of a per-host /etc file to /tmp is not a write to it). The destination is the SECOND positional argument when
+    there are at least two (shutil.copytree(src, dst, symlinks=...) takes dst positionally, so the LAST argument can
+    be a flag, regalia-kms-r1s.7). If a starred argument (*args) appears at or before the destination position,
+    positions after it are unknown, so every argument from the starred one onward is judged."""
+    for keyword in node.keywords:
+        if keyword.arg == "dst":
+            return [keyword.value]
+    for i, arg in enumerate(node.args[:2]):
+        if isinstance(arg, ast.Starred):
+            return list(node.args[i:])
+    return [node.args[1]] if len(node.args) >= 2 else ([node.args[0]] if node.args else [])
 
 
 def _argv_writes(node):
@@ -296,7 +355,111 @@ def _written_args(command, words):
     if command == "sed":                    # only in place
         return [i for i, w in enumerate(words) if w is None or not w.startswith("-")] if any(
             w and (w == "-i" or w.startswith("-i") or w == "--in-place") for w in words) else []
+    if command in COPY_COMMANDS:            # a copy READS its source: it writes its destination (regalia-kms-r1s.7)
+        return _copy_written(command, words)
     return [i for i, w in enumerate(words) if w is None or not w.startswith("-") or "/" in w]
+
+
+# options that carry a VALUE (not a path) in the next word: the value is not an operand. GNU coreutils install: -m/--mode,
+# -g/--group, -o/--owner, -S/--suffix, --strip-program; cp: -S/--suffix, --sparse, --no-preserve (--backup, --preserve,
+# --reflink, --update and --context take theirs only attached, with "="). -p (--preserve-timestamps), -s (--strip),
+# -D, -C, -v, -b and cp's --strip-trailing-slashes are FLAGS: the word after one is an operand (regalia-kms-r1s.7)
+INSTALL_VALUE_OPTIONS = frozenset(("-m", "--mode", "-g", "--group", "-o", "--owner", "-S", "--suffix", "--strip-program"))
+CP_VALUE_OPTIONS = frozenset(("-S", "--suffix", "--sparse", "--no-preserve"))
+# the short options whose value is the rest of the cluster or the next word (-t is read on its own: it names the target)
+INSTALL_SHORT_VALUES, CP_SHORT_VALUES = "mgoS", "S"
+
+
+def _is_target_directory_option(opt):
+    """Any unambiguous GNU prefix of --target-directory (--t .. --target-directory); both cp and install have no
+    other --t* long option (regalia-kms-r1s.7)."""
+    return len(opt) >= 3 and "--target-directory".startswith(opt)
+
+
+def _copy_written(command, words):
+    """The indices of the arguments a copy writes: its destination, never its source (regalia-kms-r1s.7). A copy
+    writes its destination (the last operand, or the -t/--target-directory it names); install -d/--directory writes
+    EVERY operand (it makes each a directory). GNU coreutils forms: a short-option cluster is read letter by letter as
+    getopt reads it (-dm 0755, -Dt /x, -at/x, -t$D/x: a -t with its path attached names it), and an option with a
+    value may come after the operands (install x dst -m 0644). FAIL-SAFE: an option AFTER an operand leaves the roles
+    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts."""
+    value_options = INSTALL_VALUE_OPTIONS if command == "install" else CP_VALUE_OPTIONS
+    short_values = INSTALL_SHORT_VALUES if command == "install" else CP_SHORT_VALUES
+    directory = False
+    target = []
+    operands = []
+    unsure = False
+    skip = False
+    ended = False
+    for i, w in enumerate(words):
+        if skip:
+            skip = False                       # the value of the preceding option: not an operand
+            continue
+        if not ended and w == "--":
+            ended = True                       # -- ends the options: every later word is an operand
+            continue
+        if not ended and (w is None or w.startswith(("$", "`"))):
+            unsure = True                      # an unresolved word before -- could be an option such as -t or -d
+            operands.append(i)
+            continue
+        if ended or w == "-" or not w.startswith("-"):
+            operands.append(i)
+            continue
+        if operands:
+            unsure = True                      # an option after an operand
+        if _is_target_directory_option(w):
+            target.append(i + 1)
+            skip = True
+        elif ("=" in w and _is_target_directory_option(w.partition("=")[0])) \
+                or ("/" in w and _is_target_directory_option(w.partition("/")[0])):
+            target.append(i)                   # the path is attached to the option
+        elif command == "install" and len(w) >= 4 and "--directory".startswith(w):
+            directory = True
+        elif w in value_options:
+            skip = True                        # its value follows; neither is an operand
+        elif not w.startswith("--"):
+            for k in range(1, len(w)):         # a short-option cluster, letter by letter
+                letter = w[k]
+                if letter == "d" and command == "install":
+                    directory = True           # (cp's -d is --no-dereference --preserve=links: a flag)
+                elif letter == "t":
+                    if k + 1 < len(w):
+                        target.append(i)       # -t/etc/x, -at/etc/x, -t$D/x: the path is attached
+                    else:
+                        target.append(i + 1)   # -t /etc/x, -at /etc/x: the path is the next word
+                        skip = True
+                    break
+                elif letter in short_values:
+                    skip = k + 1 == len(w)     # -m0644 carries its value; -m (or -dm) takes the next word
+                    break
+    target = [t for t in target if t < len(words)]
+    if directory or unsure:
+        return sorted(set(target + operands)) if target else operands
+    if target:
+        return target
+    return [operands[-1]] if operands else []
+
+
+# a short-option cluster up to its -t, with the target's path attached after it (a "/" or a variable's "$")
+_ATTACHED_TARGET = re.compile(r"-[A-Za-z]*?t=?(?=[/$])")
+
+
+def _strip_path_prefix(word):
+    """The path an argument names, with a path-naming option's value prefix (--target-directory=, -t/, of=, ...)
+    and any quotes stripped so the path is judged: a quoted option is still that option (regalia-kms-r1s.7)."""
+    w = word.strip("\"'")
+    if w.startswith("-t="):
+        return w[len("-t="):]
+    if "=" in w and _is_target_directory_option(w.partition("=")[0]):
+        return w.partition("=")[2]
+    if "/" in w and _is_target_directory_option(w.partition("/")[0]):
+        return "/" + w.partition("/")[2]            # the option's name only: the path keeps its "/"
+    attached = _ATTACHED_TARGET.match(w)            # -t/etc/x, -at/etc/x, -t$D/x: the cluster up to its -t only
+    if attached:
+        return w[attached.end():]
+    if w.startswith("of="):
+        return w[len("of="):]
+    return w
 
 
 def module_constants(tree, resolver, modules_by_alias):
@@ -373,10 +536,12 @@ class _Scanner(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
-    def _judge(self, how, nodes, line):
+    def _judge(self, how, nodes, line, strip_prefix=False):
         for arg in nodes:
             for segments in self.resolver.values(arg, self._scope()):
                 text, complete = _segments_text(segments)
+                if strip_prefix:
+                    text = _strip_path_prefix(text)     # an argv option's value (cp --target-directory=/etc/x)
                 entry = per_host(text, complete)
                 if entry:
                     self.findings.append(Finding(self.name, line, text + ("" if complete else "..."), entry, how))
@@ -388,7 +553,7 @@ class _Scanner(ast.NodeVisitor):
         for arg in node.args:
             argv = _argv_writes(arg)
             if argv:
-                self._judge(argv[0], argv[1], node.lineno)
+                self._judge(argv[0], argv[1], node.lineno, strip_prefix=True)
             if isinstance(arg, (ast.List, ast.Tuple)) and len(arg.elts) >= 3 \
                     and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in arg.elts[:2]) \
                     and os.path.basename(arg.elts[0].value) in ("sh", "bash") and arg.elts[1].value == "-c":
@@ -404,14 +569,16 @@ def _parse(text):
     return ast.parse(text)          # read only below: one parse per distinct text, for the mutants' many scans
 
 
+def _parse_file(rel, text):
+    try:
+        return _parse(text)
+    except SyntaxError as e:
+        raise AssertionError("%s does not parse: %s" % (rel, e)) from e
+
+
 def scan_python_tree(texts, focus=None):
     """{relative path: text} of every deploy module -> findings; in `focus` only (None: all), the constants of all."""
-    trees = {}
-    for rel, text in texts.items():
-        try:
-            trees[rel] = _parse(text)
-        except SyntaxError as e:
-            raise AssertionError("%s does not parse: %s" % (rel, e))
+    trees = {rel: _parse_file(rel, text) for rel, text in texts.items()}
     modules = {}
     resolver = Resolver(modules)
     for _ in range(3):                                # constants that name another module's, to a fixed point
@@ -431,6 +598,16 @@ def scan_python_tree(texts, focus=None):
 
 ASSIGN = re.compile(r"(?:^|[\s;])(?:export\s+|local\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|]*)")
 REDIRECT = re.compile(r"(?:\d|&)?>>?\|?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>()]+)")
+# any unquoted shell redirection (output, input, fd duplication) and its target, to strip before choosing command operands
+_REDIR_STRIP = re.compile(
+    r"(?:(?:^|(?<=[\s;&|<>()]))\d+(?:>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
+    r"|&>>?"
+    r"|>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
+    r"\s*(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\\.|[^\s;&|<>()\"'\\])+"
+)
+# a newline separates commands too: a multi-line string kept on one logical line (_logical_lines) may hold a multi-line
+# $( ... ) whose body is several commands (regalia-kms-r1s.7); a newline in QUOTED data is skipped with its span
+SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||\$\(|`|\n|\bthen\b|\bdo\b")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"}
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
@@ -475,19 +652,630 @@ def _expand(word, variables, assigned):
     return "".join(out), complete
 
 
-def _logical_lines(code):
+def _quoted_spans(text):
+    """The spans of QUOTED DATA in a text: a single-quoted string (all of it is data) and the data parts of a
+    double-quoted string. A command substitution -- $( ... ) or `...` -- EXECUTES even inside a double quote, so it
+    is code, not data: its span is left out, so a ';' or a '>' or '$(' inside it is still shell syntax (a write that
+    df4f54e caught must not be missed, regalia-kms-r1s.7). Single quotes stay pure data. Only a balanced pair is a
+    span: an unbalanced quote is an ordinary character."""
+    spans, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                i += 1
+                continue
+            spans.append((i, end + 1))
+            i = end + 1
+            continue
+        if c == '"':
+            # the data parts are BUFFERED until the closing quote: an unbalanced double quote keeps none (what follows
+            # it is code, regalia-kms-r1s.7)
+            data_start, pending = i, []
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    break
+                if text[j] == "$" and j + 1 < n and text[j + 1] == "(":
+                    if j > data_start:
+                        pending.append((data_start, j))
+                    j = _skip_substitution(text, j)
+                    data_start = j
+                    continue
+                if text[j] == "`":
+                    if j > data_start:
+                        pending.append((data_start, j))
+                    j = _skip_backticks(text, j)
+                    data_start = j
+                    continue
+                j += 1
+            if j >= n:
+                i += 1
+                continue
+            if j > data_start:
+                pending.append((data_start, j))
+            spans.extend(pending)
+            i = j + 1
+            continue
+        i += 1
+    return spans
+
+
+# a case / esac WORD (not $case, ${case}, a path's or a longer word's part)
+_CASE_WORD = re.compile(r"(?<![\w${/.-])(case|esac)(?![\w}/.-])")
+
+
+def _skip_substitution_checked(text, j):
+    """From a '$(' at j, (the index just past the matching ')', closed?): the substitution's own quotes and nested
+    $( ) hold their own, so a ')' inside them does not close it. Inside a case ... esac, a ')' ends a PATTERN
+    (foo) cmd;;), not the substitution: from a case to its esac no parenthesis counts, and a case with no esac runs
+    to the text's end (FAIL-SAFE: its arms are code, regalia-kms-r1s.7)."""
+    n, depth, k, cases = len(text), 0, j, 0
+    while k < n:
+        c = text[k]
+        if c == "\\":
+            k += 2
+            continue
+        if c in "ce":
+            m = _CASE_WORD.match(text, k)
+            if m:
+                if m.group(1) == "case":
+                    cases += 1
+                elif cases:
+                    cases -= 1
+                k = m.end()
+                continue
+        if c == "'":
+            end = text.find("'", k + 1)
+            if end < 0:
+                return n, False
+            k = end + 1
+            continue
+        if c == '"':
+            k = _skip_double_quoted(text, k)
+            continue
+        if c == "`":
+            k, ok = _skip_backticks_checked(text, k)
+            if not ok:
+                return n, False
+            continue
+        if cases:
+            pass                               # inside a case ... esac no parenthesis counts: a ')' ends a pattern
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return k + 1, True
+        k += 1
+    return n, False
+
+
+def _skip_substitution(text, j):
+    """From a '$(' at j, the index just past the matching ')' (or len(text) if unclosed)."""
+    return _skip_substitution_checked(text, j)[0]
+
+
+def _skip_double_quoted(text, k):
+    """From a '"' at k, the index just past its closing '"', over its own $( ) and `...` (which may hold quotes)."""
+    n, j = len(text), k + 1
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == '"':
+            return j + 1
+        if text[j] == "$" and j + 1 < n and text[j + 1] == "(":
+            j = _skip_substitution(text, j)
+            continue
+        if text[j] == "`":
+            j = _skip_backticks(text, j)
+            continue
+        j += 1
+    return n
+
+
+def _skip_backticks_checked(text, k):
+    """From a '`' at k, (the index just past its closing '`', closed?) (a backtick inside it must be escaped)."""
+    n, j = len(text), k + 1
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "`":
+            return j + 1, True
+        j += 1
+    return n, False
+
+
+def _skip_backticks(text, k):
+    """From a '`' at k, the index just past its closing '`' (or len(text) if unclosed)."""
+    return _skip_backticks_checked(text, k)[0]
+
+
+def _unclosed_substitutions(text):
+    """Reasons ('unclosed command substitution' / 'unclosed backtick') for any $( or ` that never closes in text."""
+    reasons, i, n, in_double = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_double:
+            if c == '"':
+                in_double = False
+                i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                end, closed = _skip_substitution_checked(text, i)
+                if not closed:
+                    reasons.append("unclosed command substitution")
+                i = end
+            elif c == "`":
+                end, closed = _skip_backticks_checked(text, i)
+                if not closed:
+                    reasons.append("unclosed backtick")
+                i = end
+            else:
+                i += 1
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                break
+            i = end + 1
+            continue
+        if c == '"':
+            in_double = True
+            i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end, closed = _skip_substitution_checked(text, i)
+            if not closed:
+                reasons.append("unclosed command substitution")
+            i = end
+            continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            if not closed:
+                reasons.append("unclosed backtick")
+            i = end
+            continue
+        i += 1
+    return list(dict.fromkeys(reasons))
+
+
+def _in_spans(spans, position):
+    """Whether a position is inside one of the spans."""
+    return any(start <= position < end for start, end in spans)
+
+
+def _strip_redirections(command, spans):
+    """Remove unquoted shell redirections and their targets so they are not read as command operands
+    (redirection targets are judged separately by REDIRECT, regalia-kms-r1s.7)."""
+    out, last = [], 0
+    for m in _REDIR_STRIP.finditer(command):
+        if _in_spans(spans, m.start()):
+            continue
+        bs, p = 0, m.start() - 1
+        while p >= 0 and command[p] == "\\":
+            bs += 1
+            p -= 1
+        if bs % 2 == 1:
+            continue
+        out.append(command[last:m.start()])
+        out.append(" ")
+        last = m.end()
+    if last == 0:
+        return command
+    out.append(command[last:])
+    return "".join(out)
+
+
+def _commands(line):
+    """The (chunk, isolated) command chunks in a line: the runs of code between the separators that are OUTSIDE
+    quotes. A command substitution ($( ... ) or `...`), a subshell (( ... )), or a pipeline stage (a | b) executes
+    in a child shell: each body is emitted with isolated=True so its assignments cannot overwrite the parent's
+    variables; a ';' or a '|' inside a QUOTED word is data, not a separator (regalia-kms-r1s.7). Each substitution's
+    or subshell's body is carved out at its own closing ')' / '`' so a stray ')' is not glued to its last word."""
+    spans = _quoted_spans(line)
+    parts, start, i, n = [], 0, 0, len(line)
+    in_pipe, stage_start = False, 0
+    while i < n:
+        c = line[i]
+        if c == "\\":
+            i += 2
+            continue
+        if _in_spans(spans, i):
+            for s, e in spans:
+                if s <= i < e:
+                    i = e
+                    break
+            continue
+        if (c == "$" and i + 1 < n and line[i + 1] == "(") or c == "`":
+            # the prefix before the substitution (an assignment, as in x="$(...)") stays its own part; then the body
+            # is scanned in an isolated child scope so its assignments never overwrite the parent's
+            if i > start:
+                parts.append((line[start:i], in_pipe))
+            open_len = 2 if c == "$" else 1
+            end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
+            # the body ends before its closing ')' / '`' only when it CLOSES: an unclosed one runs to the line's end,
+            # and its last character is the body's own (a path's, regalia-kms-r1s.7)
+            closed = end - 1 >= i + open_len and line[end - 1] == (")" if c == "$" else "`")
+            parts.append((line[i + open_len:end - 1 if closed else end], True))
+            start = i = end
+            continue
+        if c == "(" and not (i + 1 < n and line[i + 1] == "("):
+            prefix = line[start:i].strip()
+            if not prefix or prefix in WRAPPERS:
+                if i > start:
+                    parts.append((line[start:i], in_pipe))
+                end = _skip_substitution(line, i)
+                closed = end - 1 >= i + 1 and line[end - 1] == ")"
+                parts.append((line[i + 1:end - 1 if closed else end], True))
+                start = i = end
+                continue
+        m = SEPARATOR.match(line, i)
+        if m:
+            is_pipe = m.group(0) == "|"
+            parts.append((line[start:i], in_pipe or is_pipe))
+            if is_pipe:
+                for k in range(stage_start, len(parts)):
+                    parts[k] = (parts[k][0], True)
+            in_pipe = is_pipe
+            stage_start = len(parts)
+            start = i = m.end()
+            continue
+        i += 1
+    parts.append((line[start:], in_pipe))
+    return [(p, iso) for p, iso in parts if p.strip()]
+
+
+SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
+
+
+def _double_quote_closed(text, k, end):
+    """Whether _skip_double_quoted(text, k) -> end actually found a closing '"' (not an escaped '\\"' or EOF)."""
+    if end <= k + 1 or text[end - 1] != '"':
+        return False
+    bs, p = 0, end - 2
+    while p > k and text[p] == "\\":
+        bs += 1
+        p -= 1
+    return bs % 2 == 0
+
+
+def _split_words(text):
+    """Split a shell command into words while keeping quotes intact and honoring shell escape rules
+    (unlike shlex.split(..., posix=False), where \\" inside double quotes ends the word prematurely,
+    regalia-kms-r1s.7)."""
+    words, cur, i, n = [], [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c.isspace():
+            if cur:
+                words.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        if c == "\\":
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                cur.append(c)
+                i += 1
+            else:
+                cur.append(text[i:end + 1])
+                i = end + 1
+            continue
+        if c == '"':
+            end = _skip_double_quoted(text, i)
+            if _double_quote_closed(text, i, end):
+                cur.append(text[i:end])
+                i = end
+            else:
+                cur.append(c)
+                i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end = _skip_substitution(text, i)
+            cur.append(text[i:end])
+            i = end
+            continue
+        if c == "`":
+            end = _skip_backticks(text, i)
+            cur.append(text[i:end])
+            i = end
+            continue
+        cur.append(c)
+        i += 1
+    if cur:
+        words.append("".join(cur))
+    return words
+
+
+def _inline_script(words):
+    """(script, isolated) a command runs as shell code from its words, or None. A shell's -c argument runs in a child
+    shell (isolated=True); eval's words run in the current shell (isolated=False) (regalia-kms-r1s.7)."""
+    def unquote(w):
+        if len(w) >= 2 and w[0] == w[-1] and w[0] == "'":
+            return w[1:-1]
+        if len(w) >= 2 and w[0] == w[-1] and w[0] == '"':
+            return re.sub(r'\\(["\\$`])', r"\1", w[1:-1])
+        return w
+
+    for i, w in enumerate(words[:-1]):
+        # -c, or a short-flag cluster ending in it (-ec, -xc, -euc: letters only, never --); quoted is still -c
+        if re.fullmatch(r"-[A-Za-z]*c", w.strip("\"'")) and any(os.path.basename(x.strip("\"'")) in SHELLS for x in words[:i]):
+            return unquote(words[i + 1]), True
+    # only the LEADING wrappers and VAR=val assignments go (as _scan_lines strips them): eval's own words keep if/do/!
+    rest = list(words)
+    while rest and (rest[0] in WRAPPERS or _ASSIGNMENT.fullmatch(rest[0])):
+        rest = rest[1:]
+    if rest and rest[0] == "eval":
+        return " ".join(unquote(w) for w in rest[1:]), False
+    return None
+
+
+def _has_unquoted_expansion(word):
+    """Whether a shell word contains a $ or ` expansion outside single and double quotes."""
+    spans = _quoted_spans(word)
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] == "\\":
+            i += 2
+            continue
+        if _in_spans(spans, i):
+            i += 1
+            continue
+        if word[i] in "$`":
+            return True
+        i += 1
+    return False
+
+
+def _expanded(word, variables, assigned):
+    """The shell word(s) after variable expansion: a list of known words (an unquoted expansion splits on
+    whitespace, as the shell does), or [None] when unresolved (so an unresolved --root value counts as possibly
+    this host's root, regalia-kms-r1s.10). An attached --root=/--image= with an unresolved value keeps its
+    option prefix with an empty (unknown) value."""
+    text, complete = _expand(word, variables, assigned)
+    unquoted = _has_unquoted_expansion(word)
+    if complete:
+        return text.split() if unquoted else [text]
+    if text.startswith("--root="):
+        return ["--root="]
+    if text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
+        return ["--image="]
+    return [None]
+
+
+def _extract_heredocs(text):
+    """Strip here-document bodies and shell comments (preserving line numbers) and return
+    (stripped, [(start_line, delimiter), ...], {line_no: body_line, ...}):
+    the stripped text for fail-closed quote/substitution balance checks, any here-document that never terminates
+    before EOF, and every here-document body line so it is still scanned for writes line by line (regalia-kms-r1s.7).
+    Tracks quotes and $(...) nesting so heredocs declared inside "$(...)" (such as "$(python3 - <<'PY' ... PY\n)")
+    and comments following nested quotes inside "$(...)" are stripped cleanly without leaking into quote pairing."""
+    output, heredocs, stack, body_lines = [], [], [], {}
+    for line_no, line in enumerate(text.splitlines(keepends=True), 1):
+        if heredocs:
+            delimiter, dash, _ = heredocs[0]
+            body = line[:-1] if line.endswith("\n") else line
+            candidate = body.lstrip("\t") if dash else body
+            output.append("\n" if line.endswith("\n") else "")
+            if candidate == delimiter:
+                heredocs.pop(0)
+            else:
+                body_lines[line_no] = candidate
+            continue
+        clean_spans = []
+        i, n, at_word_start = 0, len(line), True
+        while i < n:
+            top = stack[-1] if stack else None
+            c = line[i]
+            if top == "'":
+                if c == "'":
+                    stack.pop()
+                    at_word_start = False
+                i += 1
+                continue
+            if top == "`":
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "`":
+                    stack.pop()
+                    at_word_start = False
+                i += 1
+                continue
+            if top == '"':
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == '"':
+                    stack.pop()
+                    at_word_start = False
+                    i += 1
+                    continue
+                if c == "$" and i + 1 < n and line[i + 1] == "(":
+                    stack.append(["$(", 0, 0])
+                    at_word_start = True
+                    i += 2
+                    continue
+                if c == "`":
+                    stack.append("`")
+                    at_word_start = False
+                    i += 1
+                    continue
+                i += 1
+                continue
+            if c == "\\":
+                i += 2
+                at_word_start = False
+                continue
+            if c == "#" and at_word_start:
+                clean_spans.append((i, n - 1 if line.endswith("\n") else n))
+                break
+            if c == "'":
+                stack.append("'")
+                at_word_start = False
+                i += 1
+                continue
+            if c == '"':
+                stack.append('"')
+                at_word_start = False
+                i += 1
+                continue
+            if c == "`":
+                stack.append("`")
+                at_word_start = False
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and line[i + 1] == "(":
+                stack.append(["$(", 0, 0])
+                at_word_start = True
+                i += 2
+                continue
+            if isinstance(top, list):
+                if c in "ce":
+                    m = _CASE_WORD.match(line, i)
+                    if m:
+                        if m.group(1) == "case":
+                            top[2] += 1
+                        elif top[2] > 0:
+                            top[2] -= 1
+                        at_word_start = False
+                        i = m.end()
+                        continue
+                if c == "(" and top[2] == 0:
+                    top[1] += 1
+                    at_word_start = True
+                    i += 1
+                    continue
+                if c == ")" and top[2] == 0:
+                    if top[1] > 0:
+                        top[1] -= 1
+                    else:
+                        stack.pop()
+                    at_word_start = False
+                    i += 1
+                    continue
+            if line[i:i + 3] == "<<<":
+                i += 3
+                at_word_start = False
+                continue
+            if line[i:i + 2] == "<<":
+                cursor = i + 2
+                dash = False
+                if cursor < n and line[cursor] == "-":
+                    dash = True
+                    cursor += 1
+                while cursor < n and line[cursor] in " \t":
+                    cursor += 1
+                delim_quote = line[cursor] if cursor < n and line[cursor] in "'\"" else None
+                if delim_quote:
+                    cursor += 1
+                elif cursor < n and line[cursor] == "\\":
+                    cursor += 1
+                start = cursor
+                while cursor < n and (line[cursor].isalnum() or line[cursor] in "_-"):
+                    cursor += 1
+                if cursor > start and (not delim_quote or (cursor < n and line[cursor] == delim_quote)):
+                    heredocs.append((line[start:cursor], dash, line_no))
+                    if delim_quote:
+                        cursor += 1
+                    clean_spans.append((i, cursor))
+                at_word_start = False
+                i = cursor
+                continue
+            at_word_start = c.isspace() or c in ";|&()"
+            i += 1
+        if clean_spans:
+            chars = list(line)
+            for s, e in clean_spans:
+                chars[s:e] = [" "] * (e - s)
+            output.append("".join(chars))
+        else:
+            output.append(line)
+    return "".join(output), [(start_line, delimiter) for delimiter, _, start_line in heredocs], body_lines
+
+
+def _logical_lines(code, join_strings=True):
+    """(first line number, text) of each logical line; join_strings=False: line by line (a trailing backslash still
+    continues a line), the reading df4f54e had."""
     lines, current, start = [], "", None
     for number, line in enumerate(code.splitlines(), 1):
         if start is None:
             start = number
-        if line.endswith("\\"):
-            current += line[:-1] + " "
+        if line.endswith("\\") and not (join_strings and _open_quote(current)):
+            current += line[:-1] + " "      # a trailing backslash continues the line (not inside a multi-line string)
             continue
-        lines.append((start, current + line))
+        current += line
+        if join_strings and _open_quote(current):
+            # a double or single quote is still OPEN at the end: a multi-line string, kept with the lines until it
+            # closes, so its closing quote is not paired with a quote on a later line (regalia-kms-r1s.7)
+            current += "\n"
+            continue
+        lines.append((start, current))
         current, start = "", None
     if current:
         lines.append((start, current))
     return lines
+
+
+def _open_quote(text):
+    """The quote ('"' or "'") left open at the end of a (possibly multi-line) text, or None. Inside a double quote a
+    single quote is DATA (not an opener) and a command substitution holds its own quotes; inside a single quote
+    everything including backslashes is DATA until the closing "'"."""
+    i, n, double_depth, in_single = 0, len(text), 0, False
+    while i < n:
+        c = text[i]
+        if in_single:                       # a backslash inside single quotes is a plain character (POSIX)
+            if c == "'":
+                in_single = False
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if double_depth > 0:
+            if c == '"':
+                double_depth -= 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                i = _skip_substitution(text, i) - 1
+            elif c == "`":
+                i = _skip_backticks(text, i) - 1
+            i += 1
+            continue
+        if c == "'":
+            in_single = True
+            i += 1
+        elif c == '"':
+            double_depth += 1
+            i += 1
+        elif c == "$" and i + 1 < n and text[i + 1] == "(":
+            i = _skip_substitution(text, i)
+            continue
+        elif c == "`":
+            i = _skip_backticks(text, i)
+            continue
+        else:
+            i += 1
+    if in_single:
+        return "'"
+    if double_depth > 0:
+        return '"'
+    return None
 
 
 @functools.lru_cache(maxsize=None)
@@ -500,48 +1288,113 @@ def scan_shell(text, name):
 
 
 def _scan_shell(text, name):
-    code = shell_code(text)
+    """FAIL-SAFE (regalia-kms-r1s.7): the text is read with here-document bodies and shell comments blanked
+    (tracking nested quotes and $(...)) for fail-closed balance checks (unclosed quotes at EOF, unclosed $( or
+    backticks at the end of a logical line, and unterminated here-documents) and multi-line string joining, then
+    also line by line, and with every here-document body line restored for line-by-line write scanning (as ffb4fa2
+    effectively did for bodies that leaked past shell_code). A write ANY reading finds is reported."""
+    code, unterminated, body_lines = _extract_heredocs(text)
+    joined = _logical_lines(code)
+    findings = _scan_lines(joined, name)
+    for line_no, delimiter in unterminated:
+        findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", "unterminated here-document <<%s" % delimiter))
+    if joined:
+        last_line, last_text = joined[-1]
+        unclosed = _open_quote(last_text)
+        if unclosed == '"':
+            findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed double quote"))
+        elif unclosed == "'":
+            findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed single quote"))
+    for line_no, line_text in joined:
+        for reason in _unclosed_substitutions(line_text):
+            findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", reason))
+    for f in _scan_lines(_logical_lines(code, join_strings=False), name):
+        if f not in findings:
+            findings.append(f)
+    if body_lines:
+        code_lines = code.splitlines()
+        total = max(len(code_lines), max(body_lines))
+        merged = [shell_code(body_lines[n]) if n in body_lines else (code_lines[n - 1] if n <= len(code_lines) else "")
+                  for n in range(1, total + 1)]
+        for f in _scan_lines(_logical_lines("\n".join(merged), join_strings=False), name):
+            if f not in findings:
+                findings.append(f)
+    return findings
+
+
+def _scan_code(text, number, name, variables, assigned, findings, depth=0):
+    """Scan a shell line or inline script command by command in `variables`; child shells (sh -c, $( ), subshells)
+    run in a copy of `variables` so their assignments never overwrite the parent's (regalia-kms-r1s.7)."""
+    if depth > 16:
+        findings.append(Finding(name, number, "(nesting limit)", "(nesting limit)", "shell nesting limit"))
+        return
+
+    def judge(word, how):
+        expanded, complete = _expand(word, variables, assigned)
+        entry = per_host(expanded, complete)
+        if entry:
+            findings.append(Finding(name, number, expanded + ("" if complete else "..."), entry, how))
+
+    for command, isolated in _commands(text):                                        # >| is a redirection, not a pipe
+        if isolated:
+            _scan_code(command, number, name, dict(variables), assigned, findings, depth + 1)
+            continue
+        spans = _quoted_spans(command)
+        for m in REDIRECT.finditer(command):
+            if _in_spans(spans, m.start()):
+                continue                      # a '>' in quoted data is data, not a redirection
+            judge(m.group(1), "redirection")
+        stripped = _strip_redirections(command, spans)
+        words = _split_words(stripped)
+        # an assignment persists only in a command that is nothing but assignments (export/local/... included):
+        # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
+        # (#723 review); when no command word is present, POSIX lets the shell assign before or after opening
+        # redirections (dash assigns first), so judge redirections both before and after applying assignments
+        # (regalia-kms-r1s.7)
+        if words and all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
+                         for w in words):
+            applied = False
+            for m in ASSIGN.finditer(stripped):
+                variables[m.group(1)] = _expand(m.group(2), variables, assigned)
+                applied = True
+            if applied:
+                for m in REDIRECT.finditer(command):
+                    if _in_spans(spans, m.start()):
+                        continue
+                    before = len(findings)
+                    judge(m.group(1), "redirection")
+                    if len(findings) > before and findings[-1] in findings[:before]:
+                        findings.pop()
+        while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
+            words = words[1:]
+        command_name = os.path.basename(words[0].strip("\"'")) if words else None
+        if command_name == "systemctl":
+            verb = systemctl_writes([w for raw in words[1:] for w in _expanded(raw, variables, assigned)])
+            if verb:
+                findings.append(Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb))
+        if command_name in SHELL_WRITERS:
+            args = words[1:]
+            for i in _written_args(command_name, [w.strip("\"'") for w in args]):
+                judge(_strip_path_prefix(args[i]), command_name)
+        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
+        # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
+        # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
+        inline = _inline_script(words)
+        if inline:
+            script, child = inline
+            _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1)
+
+
+def _scan_lines(lines, name):
     variables, assigned, findings = {}, set(), []
-    lines = _logical_lines(code)
     for _, line in lines:
         for m in ASSIGN.finditer(line):
             assigned.add(m.group(1))
     for number, line in lines:
-        def judge(word, how):
-            text, complete = _expand(word, variables, assigned)
-            entry = per_host(text, complete)
-            if entry:
-                findings.append(Finding(name, number, text + ("" if complete else "..."), entry, how))
-
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        for command in re.split(r"&&|\|\||;|(?<!>)\||\$\(|`|\bthen\b|\bdo\b", line):     # >| is a redirection, not a pipe
-            try:
-                words = shlex.split(command, posix=False)
-            except ValueError:
-                words = command.split()
-            # an assignment persists only in a command that is nothing but assignments (export/local/... included):
-            # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
-            # (#723 review)
-            if all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
-                   for w in words):
-                for m in ASSIGN.finditer(command):
-                    variables[m.group(1)] = _expand(m.group(2), variables, assigned)
-            for m in REDIRECT.finditer(command):
-                judge(m.group(1), "redirection")
-            while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
-                words = words[1:]
-            command_name = os.path.basename(words[0].strip("\"'")) if words else None
-            if command_name == "systemctl":
-                verb = systemctl_writes([w.strip("\"'") for w in words[1:]])
-                if verb:
-                    findings.append(Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb))
-            if command_name in SHELL_WRITERS:
-                args = words[1:]
-                for i in _written_args(command_name, [w.strip("\"'") for w in args]):
-                    word = args[i]
-                    judge(word.split("=", 1)[1] if word.startswith(("of=", "--target-directory=")) else word, command_name)
+        _scan_code(line, number, name, variables, assigned, findings)
     return findings
 
 
@@ -637,7 +1490,7 @@ def scan(root=ROOT, overrides=None):
         # a mutant's scan: the files it changed, and every module that imports a changed module (its constants), in
         # full; the rest are the tree as it is, which the clean scan covers
         changed = {Path(rel).stem for rel in overrides if rel.endswith(".py")}
-        focus = set(overrides) | {rel for rel in texts if changed & set(_aliases(_parse(texts[rel])).values())}
+        focus = set(overrides) | {rel for rel in texts if changed & set(_aliases(_parse_file(rel, texts[rel])).values())}
     findings = scan_python_tree(texts, focus)
     for rel, kind in sorted(files.items()):
         if focus is not None and rel not in focus:
@@ -656,6 +1509,12 @@ def describe(f):
         return "%s:%d writes %s (%s): /etc/systemd/system is empty when PID 1 loads units on a verity host and gone at the " \
                "next boot; enable or configure it in the image, under /usr (deploy/baremetal/image/units-enabled.txt " \
                "[per-host], gated on a per-host file)" % (f.file, f.line, f.path, f.how)
+    if f.entry == "(nesting limit)":
+        return "%s:%d could not be scanned (%s: %s): shell nesting exceeded the scanner's limit; simplify the line so it can be scanned" \
+               % (f.file, f.line, f.path, f.how)
+    if f.entry == "(unparsed)":
+        return "%s:%d could not be scanned (%s: %s): shell syntax could not be parsed; fix or simplify the construct so it can be scanned" \
+               % (f.file, f.line, f.path, f.how)
     return "%s:%d writes %s (%s) by its /etc name: %s is this host's own (hostpaths.PER_HOST) and lives on /var; " \
            "write %s (hostpaths.persistent)" % (f.file, f.line, f.path, f.how, f.entry, hostpaths.VAR_ETC + f.entry[len("/etc"):])
 

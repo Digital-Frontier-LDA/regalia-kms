@@ -7,6 +7,7 @@ tests/etc_writes.py. Every refusal names the file, the line and the path.
 The MUTANT CONTROL: each regression below is planted into a copy of the real file (or a real file with a line
 added) and must be refused BY NAME; each no-op must pass. Without it, a scanner that finds nothing would pass."""
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -134,6 +135,316 @@ MUTANTS = [
     ("generator writes /etc instead of its output directory (r1s.8)", lambda: mutate("deploy/baremetal/generators/regalia-kms-credentials",
         'mkdir -p "$out/regalia-kms.service.d"', 'out=/etc/systemd/system; mkdir -p "$out/regalia-kms.service.d"'),
      "/etc/systemd/system/regalia-kms.service.d", "deploy/baremetal/generators/regalia-kms-credentials"),
+    # --root=/ is THIS host's own root (regalia-kms-r1s.10): the systemctl writes this host's /etc/systemd/system
+    ("shell systemctl --root=/ writes this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/ enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv systemctl --root=/ writes this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["systemctl", "--root=/", "enable", "x.service"])\n'),
+     "/etc/systemd/system", "deploy/baremetal/node.py"),
+    # a systemctl verb in a variable (regalia-kms-r1s.11): the verb is read after the variable is expanded
+    ("shell a systemctl verb in a variable (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\naction=enable; systemctl "$action" x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a literal systemctl verb (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # a command substitution inside double quotes EXECUTES (regalia-kms-r1s.7): its commands and redirections are
+    # code, not data (df4f54e caught them; the quote-aware split must not lose them)
+    ("shell a $(...) inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(echo a > /etc/regalia/node.json)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a $(systemctl enable) inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(systemctl enable x.service)"\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a $(cp) inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(cp /tmp/a /etc/regalia/node.json)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell backticks inside double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="`echo a > /etc/regalia/node.json`"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # the seal-hsm-pin control: a $(...) whose own argument is a DOUBLE-QUOTED per-host path (deploy/seal-hsm-pin.sh:472
+    # is tmp="$(mktemp "$CREDSTORE/.seal-XXXXXX")"); the nested quotes must not break the word or hide the write
+    ("shell a mktemp inside $(...) with a quoted path (r1s.7, seal-hsm-pin)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ntmp="$(mktemp "/etc/credstore.encrypted/.seal-XXXXXX")" || fail "cannot create"\n'),
+     "/etc/credstore.encrypted/.seal-XXXXXX", "deploy/baremetal/tpm-lockout.sh"),
+    # cp / install write by ROLE (regalia-kms-r1s.7): -d/--directory write EVERY operand, -t names the destination
+    # (attached or combined), a value option may follow the operands, and a quoted option is still that option
+    ("shell install -d writes every operand (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -d /etc/regalia /tmp/other\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -t/ an attached target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -t/etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -at a combined target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -at /etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install -Dt a combined target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -Dt /etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with a value option after the operands (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall /tmp/x /etc/regalia/node.json -m 0644\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a quoted --target-directory= (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "--target-directory=/etc/regalia" /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv cp --target-directory= (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["cp", "--target-directory=/etc/regalia", "/tmp/x"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
+    # a copytree's destination is the SECOND positional argument (the last is a flag such as symlinks) (r1s.7)
+    ("python shutil.copytree with a third argument (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted():\n    import shutil\n    shutil.copytree("/tmp/src", "/etc/regalia", True)\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
+    # a multi-line double-quoted string: the line its closing quote is on may carry real code between two quoted
+    # regions, so quote pairing must not cross a line boundary (the write on that line is still code) (r1s.7)
+    ("shell a multi-line double-quoted string (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="line 1\nline 2"; echo a > /etc/regalia/node.json; echo "done"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a MOVE writes both its source and its destination (unlike a copy, which reads its source) (regalia-kms-r1s.7)
+    ("shell mv writes its source (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmv /etc/regalia/node.json /tmp/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("python shutil.move writes its source (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted():\n    import shutil\n    shutil.move("/etc/regalia/node.json", "/tmp/node.json")\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/node.py"),
+    # --root naming THIS host's own root in every spelling (regalia-kms-r1s.10): empty, a multiple-slash "/",
+    # the two-word form, and a value that is not known statically (a variable: not provably another tree, so it
+    # counts) all write this host's /etc/systemd/system
+    ("shell systemctl --root= (empty) is this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root= enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root=/// is this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/// enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root / (two words) is this host's own /etc (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root / enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv systemctl --root with a non-literal value (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run, target_root):\n    run(["systemctl", "--root", target_root, "enable", "x.service"])\n'),
+     "/etc/systemd/system", "deploy/baremetal/node.py"),
+    # an attached -t keeps its path's leading slash (regalia-kms-r1s.7): -t/etc/x names /etc/x, not etc/x
+    ("python argv cp -t/ an attached target (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["cp", "-t/etc/regalia", "/tmp/x"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
+    # a multi-line "$( ... )": each line of its body is its own command (regalia-kms-r1s.7), as df4f54e read it
+    ("shell a multi-line \"$( ... )\" (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(\n  echo hi\n  cp /tmp/a /etc/regalia/node.json\n)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a $( that does not close on its line: its body runs to the line's end, its last character kept (regalia-kms-r1s.7)
+    ("shell an unclosed $( keeps its last character (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=$(echo a > /etc/regalia/node.json\n  echo done)\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # install's -p, -s are FLAGS, not value options: the word after them is an operand (regalia-kms-r1s.7); a short
+    # cluster is read letter by letter (-dm 0755 is -d then -m 0755; -at/x and -t$D/x name their target)
+    ("shell install -d -p writes every operand (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -d -p /etc/regalia\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with -s before its destination (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall /tmp/a -s /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install -dm a combined -d cluster (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -dm 0755 /etc/regalia /tmp/other\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -at/ a combined attached target (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -at/etc/regalia /tmp/x\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -t$D an attached target through a variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia\ncp -t$D/node.json /tmp/x\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an option after an operand leaves the roles unsure (an abbreviated --mod takes a value): every operand counts
+    ("shell install with an abbreviated value option after the operands (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall /tmp/a /etc/regalia/node.json --mod 0644\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an UNBALANCED double quote is no quote: what follows it is code, a ';' in it a separator (regalia-kms-r1s.7)
+    ("shell an unbalanced double quote before a $(...) (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\necho \" ; cp /tmp/a /etc/regalia/node.json $(foo)\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a case pattern's ')' inside "$( ... )" does not close the substitution: its arms are code (regalia-kms-r1s.7)
+    ("shell a case inside \"$( ... )\" (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=\"$(case $a in foo) echo a; cp /tmp/a /etc/regalia/node.json;; esac)\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a backslash inside single quotes is a plain character, so x='\' closes its quote (POSIX); and a multi-line
+    # single-quoted string holding a " must not hide the lines after it: each line is also read on its own (r1s.7)
+    ("shell a backslash inside single quotes closes them (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=\'\\\' ; y="\na"; cp /tmp/a /etc/regalia/node.json; echo "b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a multi-line single-quoted string holding a double quote (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=\'line 1\nline 2 "\nline 3\'\ncp /tmp/a /etc/regalia/node.json\necho "done"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a shell's -c script and eval's words are RUN: quoted, they are still code (df4f54e read them so) (regalia-kms-r1s.7)
+    ("shell sh -c with a double-quoted redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh -c \"echo a > /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell chroot ... bash -c with a single-quoted cp (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nchroot / bash -c \'cp /tmp/a /etc/regalia/node.json\'\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell eval with a double-quoted redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\neval \"echo a > /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a leading VAR=val assignment (or wrapper) before eval: eval's words are still run as code (regalia-kms-r1s.7)
+    ("shell FOO=1 eval with a double-quoted redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nFOO=1 eval \"echo a > /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell FOO=1 eval with a double-quoted cp after a ; (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nFOO=1 eval \"echo a; cp /tmp/a /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # -- ends option parsing: every later word is an operand, a '-'-led source too (regalia-kms-r1s.7)
+    ("shell cp -- with a source that looks like -t (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -- -tmp /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp -- with a source that looks like -S (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp -- -S /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install -d -- with an operand that looks like -m (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -d -- -m /etc/regalia\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    # a short-flag cluster ending in c after a shell (-ec, -xc, -euc) is -c: its script is code (regalia-kms-r1s.7)
+    ("shell sh -ec with a double-quoted redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh -ec \"echo a > /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell bash -xc with a double-quoted cp after a ; (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nbash -xc \"echo a; cp /tmp/a /etc/regalia/node.json\"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a redirection is not a copy operand: strip unquoted redirections before choosing operands (regalia-kms-r1s.7)
+    ("shell cp with a trailing redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a /etc/regalia/node.json >/dev/null\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp with spaced redirection and 2>&1 (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a /etc/regalia/node.json > /dev/null 2>&1\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with a trailing stderr redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -m 0644 /tmp/a /etc/regalia/node.json 2>/dev/null\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # GNU long-option abbreviations (--target-dir, --target-dir=, --dir) are accepted by cp and install (regalia-kms-r1s.7)
+    ("shell cp with abbreviated --target-dir (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp --target-dir /etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp with abbreviated --target-dir= (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp --target-dir=/etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with abbreviated --target-dir (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall --target-dir /etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install with abbreviated --dir (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall --dir /etc/regalia /tmp/other\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv cp with abbreviated --target-dir (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["cp", "--target-dir", "/etc/regalia", "/tmp/a"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
+    # a -c script with escaped double quotes: the whole -c argument is read as shell code (regalia-kms-r1s.7)
+    ("shell sh -c with escaped double quotes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh -c "printf \\"%s\\" x; cp /tmp/a /etc/regalia/node.json"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell bash -c with escaped double quotes holding a semicolon (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nbash -c "printf \\"%s\\" \\"a; b\\"; echo x > /etc/regalia/node.json"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an unresolved --root value may be "/" at runtime: fail-safe, it counts as possibly this host's root (regalia-kms-r1s.10)
+    ("shell systemctl --root= with an unresolved variable (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root="$TARGET" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root (two words) with an unresolved variable (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root "$TARGET" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl --root=/mnt overridden by an unresolved --root= (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/mnt --root="$TARGET" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # assignments inside a child shell (sh -c, $( ), a subshell) do not change the parent's variables; eval does (r1s.7)
+    ("shell sh -c assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; sh -c \'D=/tmp/out\'; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell $(...) assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; x="$(D=/tmp/out; echo hi)"; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell subshell assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; ( echo hi; D=/tmp/out; echo bye ); printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell eval assignment persists in parent variable scope (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/out; eval \'D=/etc/regalia/node.json\'; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a command's redirection is opened before its body runs, so a body assignment cannot hide the redirection (r1s.7)
+    ("shell eval's redirection is opened before its body assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; eval \'D=/tmp/out\' > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell sh -c's redirection is opened before its body assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; sh -c \'D=/tmp/out\' > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell subshell's redirection is opened before its body assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; ( D=/tmp/out ) > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a redirection target with escaped whitespace is one word: strip it whole before choosing copy operands (r1s.7)
+    ("shell cp with a redirection target containing an escaped space (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a /etc/regalia/node.json >/tmp/log\\ file\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # a declaration's redirection is opened before the declaration changes the variable (r1s.7)
+    ("shell export's redirection is opened before export assigns (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; export D=/tmp/out > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # pipeline stages run in child shells, so assignments (including eval) do not reach the parent (r1s.7)
+    ("shell pipeline stage eval assignment does not overwrite parent variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; eval \'D=/tmp/out\' | cat; printf x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # an unquoted expansion splits on whitespace before systemctl reads its options (r1s.10)
+    ("shell systemctl with --root=/ in an unquoted multi-word variable (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nOPT=\'--root=/ --quiet\'; systemctl enable $OPT x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # an unresolved word before -- could be an option such as -t: every operand is a possible destination (r1s.7)
+    ("shell cp with an option in a variable (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nOPT=-t; cp "$OPT" /etc/regalia /tmp/a\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("python argv cp with a non-literal option (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run, opt):\n    run(["cp", opt, "/etc/regalia", "/tmp/a"])\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
+    # a quoted -c flag to a shell is still -c (r1s.7)
+    ("shell sh with a double-quoted -c flag (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh "-c" \'echo x > /etc/regalia/node.json\'\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell sh with a single-quoted -c flag (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh \'-c\' \'echo x > /etc/regalia/node.json\'\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # when shell nesting exceeds the scanner's limit, report the unscannable line rather than passing clean (r1s.7)
+    ("shell nesting past the scanner's limit is reported (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\n' + '( ' * 17 + 'echo x > /etc/regalia/node.json' + ' )' * 17 + '\n'),
+     "(nesting limit)", "deploy/baremetal/tpm-lockout.sh"),
+    # a starred argument shifts later positional indices: judge every candidate from the starred arg onward (r1s.7)
+    ("python shutil.copytree with a starred argument before dst (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted():\n    import shutil\n    shutil.copytree("/tmp/src", *(), "/etc/regalia")\n'),
+     "/etc/regalia", "deploy/baremetal/node.py"),
+    # an assignment-only command with no command word: POSIX lets the shell assign before opening its redirection (r1s.7)
+    ("shell assignment-only command assigns before opening its redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell assignment-only command overwrites variable before opening its redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/out; D=/etc/regalia/node.json > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # fail closed: unclosed quotes, unclosed substitutions, and unterminated heredocs are reported as unparsed (r1s.7)
+    ("shell unclosed double quote at EOF is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\necho "never closes\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unclosed single quote at EOF is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\necho 'never closes\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unclosed $( at end of logical line is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=$(echo never closes\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unclosed backtick at end of logical line is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=`echo never closes\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unterminated <<EOF heredoc is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncat <<EOF\nhello\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unterminated <<-EOF heredoc is reported as unparsed (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncat <<-EOF\n\thello\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # here-document bodies must still be scanned for /etc writes (r1s.7)
+    ('shell heredoc inside "$(...)" writing to /etc is reported (r1s.7)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="$(sh <<EOF\necho a > /etc/regalia/node.json\nEOF\n)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell heredoc with backslash-escaped delimiter writing to /etc is reported (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh <<\\EOF\necho a > /etc/regalia/node.json\nEOF\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell heredoc with hyphenated delimiter writing to /etc is reported (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsh <<END-OF-FILE\necho a > /etc/regalia/node.json\nEND-OF-FILE\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -156,6 +467,41 @@ NO_OPS = [
     ("python argv systemctl restart, a drop-in under /run (r1s.8)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _noop(run):\n    run(["systemctl", "restart", "regalia-sync.service"])\n'
         '    with open("/run/systemd/system/regalia-kms.service.d/x.conf", "w") as f:\n        f.write("x")\n')),
+    # a copy READS its source (regalia-kms-r1s.7): the destination is what it writes, the source is not
+    ("python shutil.copyfile reads its source, it writes its destination (r1s.7)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _noop():\n    import shutil\n    shutil.copyfile("/etc/regalia/node.json", "/tmp/x")\n')),
+    ("shell cp and install read their source, they write their destination (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /etc/regalia/node.json /tmp/node.json\ninstall -m 0644 /etc/regalia/node.json /tmp/node.json\n')),
+    ("shell a quoted operator is data, not a redirection (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nprintf \'%s\\n\' \'example > /etc/regalia/node.json\'\n')),
+    ("shell a quoted ; and | are data, not separators (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\necho "a; b | c > /etc/regalia/node.json"\n')),
+    ("shell a single-quoted ; and | are data, not separators (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nprintf \'%s\' \'a; b | c > /etc/regalia/node.json\'\n')),
+    ("shell a double-quoted string with no $ and no backtick is data (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx="echo a > /etc/regalia/node.json"\n')),
+    # --root=/mnt is ANOTHER tree (regalia-kms-r1s.10): its /etc/systemd/system is not this host's
+    ("shell systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl --root=/mnt enable x.service\n')),
+    ("shell systemctl --root= resolved to /mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nTARGET=/mnt; systemctl --root="$TARGET" enable x.service\n')),
+    ("python argv systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _noop(run):\n    run(["systemctl", "--root=/mnt", "enable", "x.service"])\n')),
+    # a systemctl option in a variable (regalia-kms-r1s.11): the option is read after the variable is expanded
+    ("shell a systemctl mode in a variable (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmode=--runtime; systemctl enable "$mode" x\n')),
+    ("shell a literal systemctl --runtime (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nsystemctl enable --runtime x.service\n')),
+    # closed multi-line single quotes and terminated heredocs stay clean (r1s.7)
+    ("shell closed multi-line single-quoted string passes (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nx='line 1\nline 2'\n")),
+    ("shell terminated <<EOF and <<-EOF heredocs pass (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\ncat <<EOF\nhello\nEOF\ncat <<-TAB\n\thello\n\tTAB\n")),
+    # a comment with an apostrophe or quote after a double-quoted $(...) whose inner double-quoted string holds an
+    # apostrophe (the recovery-key.sh:332/:392 shape) must not count toward quote balance (r1s.7)
+    ("shell comment with apostrophe after double-quoted command substitution passes (r1s.7)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA="$(ask "the installer\'s prompt")"\n# wipes a keyslot\'s key material\necho ok  # single " in comment\n')),
 ]
 
 
@@ -220,6 +566,43 @@ class EtcWrites(unittest.TestCase):
                          ("deploy/baremetal/authtime.py", "/etc/chrony/regalia.conf"), ("deploy/seal-hsm-pin.sh", "/etc/credstore.encrypted"),
                          ("deploy/seal-hsm-pin.sh", "/etc/credstore.encrypted/.seal-XXXXXX")]:
             self.assertIn(expected, found)
+
+    def test_redir_strip_double_quote_cannot_backtrack(self):
+        # CodeQL py/redos: inside _REDIR_STRIP's double-quoted alternative, `\\.`
+        # and the plain-character class must be disjoint on `\` so an unterminated
+        # quote like `<"\!\!...` cannot backtrack exponentially. Check structurally
+        # on the compiled pattern (no timing, no hang) and verify an unclosed
+        # escaped quote does not match by falling back to the plain-char branch.
+        pattern = etc_writes._REDIR_STRIP.pattern
+        classes = re.findall(r"\(\?:\\\\\.\|\[\^([^\]]+)\]\)", pattern)
+        self.assertTrue(classes, "expected a double-quoted escape loop in _REDIR_STRIP")
+        for negated in classes:
+            self.assertIn(r"\\", negated, "plain-char class %r must exclude backslash" % negated)
+        self.assertIsNone(etc_writes._REDIR_STRIP.search('<"\\"'))
+        match = etc_writes._REDIR_STRIP.search('> "a\\"b" /tmp/c')
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(0), '> "a\\"b"')
+
+    def test_unparsed_findings_name_their_reason(self):
+        cases = [
+            ('echo "never closes\n', "unclosed double quote"),
+            ("echo 'never closes\n", "unclosed single quote"),
+            ("x=$(echo never closes\n", "unclosed command substitution"),
+            ("x=`echo never closes\n", "unclosed backtick"),
+            ("cat <<EOF\nhello\n", "unterminated here-document"),
+            ("cat <<-EOF\n\thello\n", "unterminated here-document"),
+        ]
+        for snippet, expected_reason in cases:
+            with self.subTest(reason=expected_reason, snippet=snippet):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                unparsed = [f for f in found if f.path == "(unparsed)" and f.entry == "(unparsed)"]
+                self.assertTrue(unparsed, "expected (unparsed) finding for %r, got %r" % (snippet, found))
+                self.assertTrue(any(expected_reason in f.how for f in unparsed),
+                                "expected reason %r in %r" % (expected_reason, unparsed))
+
+    def test_python_syntax_error_fails_closed(self):
+        with self.assertRaises(AssertionError):
+            etc_writes.scan(overrides=mutate("deploy/baremetal/node.py", None, "\ndef _broken(:\n"))
 
 
 if __name__ == "__main__":
