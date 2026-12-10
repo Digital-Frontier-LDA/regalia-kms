@@ -1112,6 +1112,21 @@ MUTANTS = [
         'for v in $(printf x); do a=(/etc/regalia/node.json); v=${a[0]}; done\n'
         'echo x > "$v"\n'),
       "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # the remaining cap cuts of the same class: the scalar array fallback and the numeric array read's flattened
+    # span must keep the concrete path the partition moved (regalia-kms-wrsh.10, review)
+    ("shell an array assignment keeps the concrete path at the scalar cap (wrsh.10, review A)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor a in "$u" ' + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + '; do :; done\n'
+        'a=(/etc/regalia/node.json)\n'
+        'touch "$a"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a numeric array read keeps the concrete path the partition moved ahead (wrsh.10, review C)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=("$u" /etc/regalia/node.json ' + ' '.join('/tmp/p%03d' % i for i in range(1, 127)) + ')\n'
+        'A=(/tmp/p127)\n'
+        'B=("${A[i]}" /tmp/safe)\n'
+        'touch "${B[1]}"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
