@@ -1053,6 +1053,16 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nPOSIXLY_CORRECT=1 install -d /tmp/review --suf /etc/systemd/system/review.d\n'),
       "/etc/systemd/system/review.d", "deploy/baremetal/tpm-lockout.sh"),
+    # an assigned IFS (a plain IFS=... statement, not a temporary binding such as `IFS= read`) splits an unquoted
+    # for-list expansion on IFS: the loop variable may take a value no whitespace split produced (wrsh.5)
+    ("shell an assigned IFS does not drop a systemctl for-list write (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\nopt=--root=/\nIFS=:\nopts='--root=/mnt:--'\nfor opt in $opts; do systemctl \"$opt\" enable x.service; done\n"),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell an assigned IFS does not drop a for-list redirection write (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\neval 'D=/etc/regalia/node.json'\nIFS=:\npaths=/tmp/out:/etc/regalia/node.json\nfor D in $paths; do echo x > \"$D\"; done\n"),
+      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1192,6 +1202,11 @@ NO_OPS = [
     ("shell install -d with POSIXLY_CORRECT and an option after the operands, only /tmp, passes (wrsh.5)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nPOSIXLY_CORRECT=1 install -d /tmp/review --suf /tmp/other.d\n')),
+    # IFS as a temporary binding only (IFS= in front of a command) is not an assigned IFS, and the for-list writes
+    # only /tmp (wrsh.5)
+    ("shell IFS as a temporary binding only and a for-list writing only /tmp passes (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nwhile IFS= read -r line; do echo "$line"; done\nfor f in $FILES; do echo x > "/tmp/$f"; done\n')),
 ]
 
 
