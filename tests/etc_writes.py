@@ -1703,25 +1703,73 @@ def _scan_shell(text, name):
     return findings
 
 
-_ARRAY_ASSIGN_START = re.compile(
-    r"^\s*(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?[A-Za-z_][A-Za-z0-9_]*\+?=\("
-)
-_ARRAY_ASSIGN_HEAD = re.compile(
-    r"(?:^|[\s;])(?:export\s+|local\s+|readonly\s+|declare\s+(?:-[A-Za-z]+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)(\+?=)\("
-)
+_ARRAY_ASSIGN_AT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?=)\(")
 
 
-def _apply_array_assigns(text, spans, variables, assigned):
-    """Apply `arr=(...)` and `arr+=(...)` assignments in `text` to `variables`; return set of updated array names."""
-    updated = set()
-    for m in _ARRAY_ASSIGN_HEAD.finditer(text):
-        if _in_spans(spans, m.start()):
+def _next_word_end(text, i):
+    """Index just past the shell word starting at i (honoring quotes, escapes, and substitutions)."""
+    n = len(text)
+    while i < n and not text[i].isspace():
+        c = text[i]
+        if c == "\\":
+            i += 2
+        elif c == "'":
+            end = text.find("'", i + 1)
+            i = end + 1 if end >= 0 else n
+        elif c == '"':
+            end = _skip_double_quoted(text, i)
+            i = end if _double_quote_closed(text, i, end) else i + 1
+        elif c == "$" and i + 1 < n and text[i + 1] == "(":
+            i = _skip_substitution(text, i)
+        elif c == "`":
+            i = _skip_backticks(text, i)
+        else:
+            i += 1
+    return min(i, n)
+
+
+def _extract_array_assigns(text, spans):
+    """Extract leading `arr=(...)` / `arr+=(...)` assignments from a command, returning
+    ([(arr_name, op, inner), ...], remainder_text) with array assignment spans blanked out."""
+    assigns, remove_spans = [], []
+    i, n, in_decl = 0, len(text), False
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        m = _ARRAY_ASSIGN_AT.match(text, i)
+        if m and not _in_spans(spans, i):
+            arr_name, op = m.group(1), m.group(2)
+            paren_start = m.end() - 1
+            end = _skip_substitution(text, paren_start)
+            closed = end > paren_start + 1 and text[end - 1] == ")"
+            inner = text[paren_start + 1:end - 1 if closed else end]
+            assigns.append((arr_name, op, inner))
+            remove_spans.append((i, end))
+            i = end
             continue
-        arr_name, op = m.group(1), m.group(2)
-        paren_start = m.end() - 1
-        end = _skip_substitution(text, paren_start)
-        closed = end > paren_start + 1 and text[end - 1] == ")"
-        inner = text[paren_start + 1:end - 1 if closed else end]
+        w_end = _next_word_end(text, i)
+        word = text[i:w_end]
+        if word in DECLARATIONS:
+            in_decl = True
+            i = w_end
+            continue
+        if (in_decl and word.startswith("-")) or _ASSIGNMENT.fullmatch(word):
+            i = w_end
+            continue
+        break
+    if not remove_spans:
+        return [], text
+    chars = list(text)
+    for s, e in remove_spans:
+        chars[s:e] = [" "] * (e - s)
+    return assigns, "".join(chars)
+
+
+def _apply_array_assigns(assigns, variables, assigned):
+    """Apply extracted `arr=(...)` and `arr+=(...)` assignments to `variables`."""
+    for arr_name, op, inner in assigns:
         new_elems = []
         for raw in _split_words(inner):
             new_elems.extend(_expand_all(raw, variables, assigned))
@@ -1731,8 +1779,6 @@ def _apply_array_assigns(text, spans, variables, assigned):
             elems = new_elems[:32]
         variables[("array", arr_name)] = elems
         variables[arr_name] = elems[0] if elems else ("", True)
-        updated.add(arr_name)
-    return updated
 
 
 def _scan_code(text, number, name, variables, assigned, findings, depth=0, functions=None, call_stack=frozenset()):
@@ -1760,18 +1806,21 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
                 continue                      # a '>' in quoted data is data, not a redirection
             judge(m.group(1), "redirection")
         stripped = _strip_redirections(command, spans)
-        words = _split_words(stripped)
+        array_assigns, remainder = _extract_array_assigns(stripped, _quoted_spans(stripped))
+        words = _split_words(remainder)
         # an assignment persists only in a command that is nothing but assignments (export/local/... included):
         # DEST=/tmp/out cmd sets DEST for cmd alone, and its words and redirections expand the value before it
         # (#723 review); when no command word is present, POSIX lets the shell assign before or after opening
         # redirections (dash assigns first), so judge redirections both before and after applying assignments
         # (regalia-kms-r1s.7)
-        array_updated = _apply_array_assigns(stripped, _quoted_spans(stripped), variables, assigned) if _ARRAY_ASSIGN_START.match(stripped) else set()
-        applied = bool(array_updated)
-        if not array_updated and words and all(
+        applied = False
+        if (array_assigns or words) and all(
                 _ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
                 for w in words):
-            for m in ASSIGN.finditer(stripped):
+            if array_assigns:
+                _apply_array_assigns(array_assigns, variables, assigned)
+                applied = True
+            for m in ASSIGN.finditer(remainder):
                 vals = _expand_all(m.group(2), variables, assigned)
                 variables[m.group(1)] = vals[0] if len(vals) == 1 else vals
                 applied = True
@@ -1783,8 +1832,6 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
                 judge(m.group(1), "redirection")
                 if len(findings) > before and findings[-1] in findings[:before]:
                     findings.pop()
-        if array_updated:
-            continue
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
             words = words[1:]
         if len(words) >= 3 and words[0] == "for" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]) and words[2] == "in":
