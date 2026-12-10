@@ -646,6 +646,8 @@ def _expand_all(word, variables, assigned, _depth=0):
                     choices = [arr[idx]] if -len(arr) <= idx < len(arr) else [("", True)]
                 else:
                     choices = arr if arr else [("", False)]
+                if am.group(3) is not None and _depth < 8 and variables.get(("may_be_unset", arr_name)):
+                    choices = list(dict.fromkeys(choices + _expand_all(am.group(3), variables, assigned, _depth + 1)))[:32]
             elif am.group(3) is not None and arr_name not in assigned and _depth < 8:
                 choices = _expand_all(am.group(3), variables, assigned, _depth + 1)
             else:
@@ -667,7 +669,9 @@ def _expand_all(word, variables, assigned, _depth=0):
             if name in variables:
                 val = variables[name]
                 choices = list(val) if isinstance(val, list) else [val]
-                if colon == ":" and default is not None and _depth < 8 and any(t == "" for t, _ in choices):
+                if default is not None and _depth < 8 and (
+                        variables.get(("may_be_unset", name))
+                        or (colon == ":" and any(t == "" for t, _ in choices))):
                     choices = list(dict.fromkeys(choices + _expand_all(default, variables, assigned, _depth + 1)))[:32]
             elif default is not None and name not in assigned and not name.isdigit() and _depth < 8:
                 choices = _expand_all(default, variables, assigned, _depth + 1)   # ${VAR:-default}: the default, VAR unset
@@ -1781,6 +1785,7 @@ def _apply_array_assigns(assigns, variables, assigned):
             elems = new_elems[:32]
         variables[("array", arr_name)] = elems
         variables[arr_name] = elems[0] if elems else ("", True)
+        variables[("may_be_unset", arr_name)] = True
 
 
 def _scan_code(text, number, name, variables, assigned, findings, depth=0, functions=None, call_stack=frozenset()):
@@ -1825,6 +1830,7 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
             for m in ASSIGN.finditer(remainder):
                 vals = _expand_all(m.group(2), variables, assigned)
                 variables[m.group(1)] = vals[0] if len(vals) == 1 else vals
+                variables.pop(("may_be_unset", m.group(1)), None)
                 applied = True
         if applied:
             for m in REDIRECT.finditer(command):
@@ -1850,6 +1856,7 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
                 prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
                 merged = list(dict.fromkeys(prior_list + items))[:32]
                 variables[words[1]] = merged[0] if len(merged) == 1 else merged
+                variables[("may_be_unset", words[1])] = True
             continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "systemctl":
