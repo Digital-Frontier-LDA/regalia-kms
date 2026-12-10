@@ -634,6 +634,80 @@ MUTANTS = [
     ("shell unclosed array assignment fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(foo rm -f /etc/regalia/node.json\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # product and list caps must fail safe instead of silently dropping writing combinations (jm0l review 814-8e73617)
+    ("shell cp -t with for-loop destination past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor d in /tmp/safe /etc/regalia/node.json; do\n'
+        '  for a in 1 2 3 4 5 6 7 8; do\n'
+        '    for b in 1 2 3 4 5 6 7 8; do\n'
+        '      cp -t "$d" "$a" "$b"\n'
+        '    done\n'
+        '  done\n'
+        'done\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell install -d with multi-valued operands past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor x in /tmp/safe /etc/regalia; do\n'
+        '  for y in 1 2 3 4 5 6 7 8; do\n'
+        '    for z in 1 2 3 4 5 6 7 8; do\n'
+        '      install -d "$x" "$y" "$z"\n'
+        '    done\n'
+        '  done\n'
+        'done\n'),
+     "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp option-in-variable past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\narr=(-t -a)\na=(1 2 3 4 5 6 7 8)\nb=(1 2 3 4 5 6 7 8)\nd=(/etc/regalia/node.json)\n'
+        'opt="${arr[@]}"\nx="${a[@]}"\ny="${b[@]}"\ncp "$opt" "$x" "$y" "${d[0]}"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl with multi-valued args past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor verb in status enable; do\n'
+        '  for a in 1 2 3 4 5 6 7 8; do\n'
+        '    for b in 1 2 3 4 5 6 7 8; do\n'
+        '      systemctl "$verb" "$a" "$b"\n'
+        '    done\n'
+        '  done\n'
+        'done\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell python3 -c over >32 variable candidates fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor p in /tmp/safe /etc/regalia/node.json; do\n'
+        '  for a in 1 2 3 4 5 6; do\n'
+        '    for b in 1 2 3 4 5 6; do\n'
+        '      python3 -c "open(\'$p\', \'w\').write(\'$a$b\')"\n'
+        '    done\n'
+        '  done\n'
+        'done\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell array literal past 32 elements fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(' + ' '.join('/tmp/v%02d' % i for i in range(1, 33)) + ' /etc/regalia/node.json)\n'
+        'echo x > "${a[@]}"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell array snapshot cap past 32 reassignments fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\n' + '\n'.join('a=(/tmp/v%02d)' % i for i in range(1, 17))
+        + '\na=(/etc/regalia/node.json)\n'
+        + '\n'.join('a=(/tmp/v%02d)' % i for i in range(18, 35))
+        + '\necho x > "${a[0]}"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell for-loop past 32 items fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in ' + ' '.join('/tmp/v%02d' % i for i in range(1, 33)) + ' /etc/regalia/node.json; do\n'
+        '  echo x > "$f"\n'
+        'done\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell word expansion product past 32 choices fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor a in /tmp/a1 /tmp/a2 /tmp/a3 /tmp/a4 /tmp/a5 /etc/regalia; do\n'
+        '  for b in 1 2 3 4 5 6; do\n'
+        '    echo x > "$a/$b"\n'
+        '  done\n'
+        'done\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional scalar assignments past 32 values fail closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase "$1" in\n'
+        + ''.join('  c%02d) d=/tmp/v%02d ;;\n' % (i, i) for i in range(1, 33))
+        + '  c33) d=/etc/regalia/node.json ;;\n'
+        + 'esac\necho x > "$d"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell python3 -c expression product past cap fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\npython3 -c \'def f(): '
+        + '; '.join('a = "/tmp/a%d"' % i for i in range(1, 9))
+        + '; a = "/etc/regalia"; open(f"{a}/node.json", "w")\'\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
