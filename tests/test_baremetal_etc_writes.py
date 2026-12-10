@@ -955,6 +955,17 @@ MUTANTS = [
     ("shell piped for-loop with $(...) item list invalidates prior variable binding (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         "\nf=/tmp/safe\nprintf x | for f in $(find /etc/regalia -name '*.json'); do rm \"$f\"; done\n"),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # review-wrsh2-5b81c4c9 reproducers: MUST-A (cp on same line before for-$(...) or writer-named function),
+    # MUST-B (writer-named function with subshell body) (regalia-kms-wrsh.2)
+    ("shell cp before for-loop with $(...) item list still invalidates prior variable binding (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nf=/tmp/safe\ncp a b; for f in $(find /etc/regalia -name '*.json'); do rm \"$f\"; done\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp before writer-named function header still reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\ncp a b; mkdir () { echo /etc/regalia/node.json; }\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell function named like writer mkdir with subshell body reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nmkdir () ( echo /etc/regalia/node.json )\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
