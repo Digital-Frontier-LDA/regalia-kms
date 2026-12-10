@@ -1043,6 +1043,24 @@ def _match_case_pattern(line, pos):
                 return None
             j = end
             continue
+        if c == "$" and j + 1 < n and line[j + 1] == "(":
+            end, closed = _skip_substitution_checked(line, j)
+            if not closed:
+                return None
+            j = end
+            continue
+        if c in "<>" and j + 1 < n and line[j + 1] == "(":
+            end, closed = _skip_substitution_checked(line, j)
+            if not closed:
+                return None
+            j = end
+            continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(line, j)
+            if not closed:
+                return None
+            j = end
+            continue
         if c == ")":
             return j + 1 if j > pos else None
         if c == "|":
@@ -1054,14 +1072,11 @@ def _match_case_pattern(line, pos):
             k = j
             while k < n and line[k] in " \t":
                 k += 1
-            if k < n and line[k] == "|":
+            if k < n and line[k] in "|)":
                 j = k
                 continue
             return None
-        if c in ";\n&(<>$`":
-            if c == "$" and not (j + 1 < n and line[j + 1] == "("):
-                j += 1
-                continue
+        if c in ";\n&(<>":
             return None
         j += 1
     return None
