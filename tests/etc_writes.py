@@ -1746,7 +1746,9 @@ def _systemctl_capped_verbs(per_args):
     writing verb appearing in any argument choice unless every combination is guaranteed to pass --runtime,
     --image, or a non-root --root= before any -- and with no later --root option. Tracks whether a preceding
     bare --root/--image still expects its value (within a choice or at the next argument) so an option value
-    is never mistaken for --runtime/--image/--root (regalia-kms-wrsh.7)."""
+    is never mistaken for --runtime/--image/--root (regalia-kms-wrsh.7). A (None,) choice is an unquoted
+    expansion that may supply NO word (unset or empty), so a pending value also carries over it to the next
+    argument: the --runtime/--image flag there may be that value instead (regalia-kms-wrsh.9)."""
     def _before_dashdash(w):
         return w[:w.index("--")] if "--" in w else w
 
@@ -1793,7 +1795,7 @@ def _systemctl_capped_verbs(per_args):
             return []
         if _may_end_opts(per_word):
             break
-        states = {ns for w in per_word for ns in _advance_expect_val(w, states)}
+        states = {ns for w in per_word for ns in _advance_expect_val(w, states)} | (states if (None,) in per_word else set())
 
     def _choice_other_root(w, expect_val):
         root, seen, skip = None, False, expect_val
@@ -1833,7 +1835,7 @@ def _systemctl_capped_verbs(per_args):
             return []
         if _may_end_opts(per_word):
             break
-        states = {ns for w in per_word for ns in _advance_expect_val(w, states)}
+        states = {ns for w in per_word for ns in _advance_expect_val(w, states)} | (states if (None,) in per_word else set())
     return list(dict.fromkeys(
         tok for per_word in per_args for w in per_word for tok in w
         if tok in SYSTEMCTL_WRITES
