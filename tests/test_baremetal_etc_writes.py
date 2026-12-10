@@ -503,6 +503,22 @@ MUTANTS = [
     ("shell array assignment followed by writing command (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(foo) rm -f /etc/regalia/node.json\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # unparseable inline python3 -c must report (unparsed) instead of raising (jm0l review)
+    ('shell python3 -c with $1 reports unparsed (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\npython3 -c "x = $1"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell python3 -c with $@ reports unparsed (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\npython3 -c "print($@)"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell python3 -c import $X with path reports unparsed (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX=/etc/foo; python3 -c "import $X"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell python3 -c multi-line escaped-quote reports unparsed (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\npython3 -c "x=\\"a\\"\ny=1"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell python3 -c syntax error def f(): reports unparsed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\npython3 -c 'def f():'\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
