@@ -731,6 +731,36 @@ MUTANTS = [
         '  done\n'
         'done\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # _pop_for_loop must unconditionally union prior value on done even for literal-list loops (jm0l review 814-d07592f, MUST 1)
+    ("shell for-loop in multi-line if preserves prior for-loop binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in /etc/regalia/node.json; do :; done\n'
+        'if false; then\n'
+        '  for f in /tmp/safe; do :; done\n'
+        'fi\n'
+        'echo x > "$f"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell nested for-loop in multi-line if preserves outer for-loop binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in /etc/regalia/node.json; do\n'
+        '  if false; then\n'
+        '    for f in /tmp/safe; do :; done\n'
+        '  fi\n'
+        '  echo x > "$f"\n'
+        'done\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell for-loop in uncalled function preserves prior for-loop binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in /etc/regalia/node.json; do :; done\n'
+        'unused_fn() {\n'
+        '  for f in /tmp/safe; do :; done\n'
+        '}\n'
+        'echo x > "$f"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # _expand_all depth and array-index length caps must fail closed via _cap (jm0l review 814-d07592f, MUST 2)
+    ("shell default expansion nesting past depth 8 fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\necho x > "${u0:-${u1:-${u2:-${u3:-${u4:-${u5:-${u6:-${u7:-${u8:-/etc/regalia/node.json}}}}}}}}}"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell numeric array index past 10 chars fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(/etc/regalia/node.json)\necho x > "${a[00000000000]}"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -821,8 +851,8 @@ NO_OPS = [
     ("shell multi-line array literal passes (jm0l)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\na=(\n  /tmp/safe\n  /tmp/other\n)\n')),
-    # word expansion product past 32 choices with non-etc prefix passes cleanly (jm0l)
-    ("shell mv word expansion product past 32 choices with non-etc prefix passes (jm0l)", lambda: mutate(
+    # word expansion product of 36 choices (under 128-choice cap) with non-etc prefix passes cleanly (jm0l)
+    ("shell mv word expansion product of 36 choices under 128-choice cap passes (jm0l)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nfor x in /tmp/x1 /tmp/x2 /tmp/x3 /tmp/x4 /tmp/x5 /tmp/x6; do\n'
         '  for f in a b c d e f; do\n'
@@ -860,7 +890,7 @@ class EtcWrites(unittest.TestCase):
             'case "$1" in --out) OUT=/tmp/out ;; esac\n'
             + ''.join(
                 'for f in ' + ' '.join('g%d_f%02d' % (g, i) for i in range(1, 11)) + '; do :; done\n'
-                for g in range(1, 5)
+                for g in range(1, 8)
             )
             + 'for f in rootfs.tar rootfs-listing.txt usr.erofs usr.verity rootfs-build.json; do\n'
             '  mv "$W/stage/$f" "$OUT/$f"\n'
