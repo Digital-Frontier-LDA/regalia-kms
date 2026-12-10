@@ -756,11 +756,13 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                             choices = flat if flat else [("", True)]
                         else:
                             idx = int(idx_str)
-                            choices = _cap_word(list(dict.fromkeys(
-                                el
-                                for snap in arr
-                                for el in (snap[idx] if -len(snap) <= idx < len(snap) else (("", True),))
-                            ))) or [("", True)]
+                            picked = []
+                            for snap in arr:
+                                picked.extend(snap[idx] if -len(snap) <= idx < len(snap) else (("", True),))
+                                flat = [el for slot in snap for el in slot]
+                                if -len(flat) <= idx < len(flat):
+                                    picked.append(flat[idx])
+                            choices = _cap_word(list(dict.fromkeys(picked))) or [("", True)]
                     else:
                         if _cap is not None:
                             _cap.append("shell expansion cap")
