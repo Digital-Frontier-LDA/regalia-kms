@@ -623,6 +623,32 @@ def _expand_all(word, variables, assigned):
     results = [("", True)]
     i = 0
     while i < len(word):
+        am = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\](?::?-([^}]*))?\}", word[i:])
+        if am:
+            arr_name, idx_str = am.group(1), am.group(2)
+            arr = variables.get(("array", arr_name))
+            if arr is not None:
+                if idx_str in ("@", "*"):
+                    choices = arr if arr else [("", True)]
+                elif re.fullmatch(r"-?\d+", idx_str):
+                    idx = int(idx_str)
+                    choices = [arr[idx]] if -len(arr) <= idx < len(arr) else [("", True)]
+                else:
+                    choices = arr if arr else [("", False)]
+            elif am.group(3) is not None and arr_name not in assigned:
+                choices = _expand_all(am.group(3), variables, assigned)
+            else:
+                choices = [("", False)]
+            nxt = []
+            for prefix, complete in results:
+                if not complete:
+                    nxt.append((prefix, False))
+                else:
+                    for text, whole in choices:
+                        nxt.append((prefix + text, whole))
+            results = list(dict.fromkeys(nxt))[:32]
+            i += am.end()
+            continue
         m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[1-9])(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*|[1-9])", word[i:])
         if m:
             name = m.group(1) or m.group(3)
@@ -1557,6 +1583,38 @@ def _scan_shell(text, name):
     return findings
 
 
+_ARRAY_ASSIGN_START = re.compile(
+    r"^\s*(?:(?:export|local|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+)?[A-Za-z_][A-Za-z0-9_]*\+?=\("
+)
+_ARRAY_ASSIGN_HEAD = re.compile(
+    r"(?:^|[\s;])(?:export\s+|local\s+|readonly\s+|declare\s+(?:-[A-Za-z]+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)(\+?=)\("
+)
+
+
+def _apply_array_assigns(text, spans, variables, assigned):
+    """Apply `arr=(...)` and `arr+=(...)` assignments in `text` to `variables`; return set of updated array names."""
+    updated = set()
+    for m in _ARRAY_ASSIGN_HEAD.finditer(text):
+        if _in_spans(spans, m.start()):
+            continue
+        arr_name, op = m.group(1), m.group(2)
+        paren_start = m.end() - 1
+        end = _skip_substitution(text, paren_start)
+        closed = end > paren_start + 1 and text[end - 1] == ")"
+        inner = text[paren_start + 1:end - 1 if closed else end]
+        new_elems = []
+        for raw in _split_words(inner):
+            new_elems.extend(_expand_all(raw, variables, assigned))
+        if op == "+=":
+            elems = (list(variables.get(("array", arr_name), [])) + new_elems)[:32]
+        else:
+            elems = new_elems[:32]
+        variables[("array", arr_name)] = elems
+        variables[arr_name] = elems[0] if elems else ("", True)
+        updated.add(arr_name)
+    return updated
+
+
 def _scan_code(text, number, name, variables, assigned, findings, depth=0, functions=None, call_stack=frozenset()):
     """Scan a shell line or inline script command by command in `variables`; child shells (sh -c, $( ), subshells)
     run in a copy of `variables` so their assignments never overwrite the parent's (regalia-kms-r1s.7)."""
@@ -1588,21 +1646,25 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
         # (#723 review); when no command word is present, POSIX lets the shell assign before or after opening
         # redirections (dash assigns first), so judge redirections both before and after applying assignments
         # (regalia-kms-r1s.7)
-        if words and all(_ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
-                         for w in words):
-            applied = False
+        array_updated = _apply_array_assigns(stripped, _quoted_spans(stripped), variables, assigned) if _ARRAY_ASSIGN_START.match(stripped) else set()
+        applied = bool(array_updated)
+        if not array_updated and words and all(
+                _ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
+                for w in words):
             for m in ASSIGN.finditer(stripped):
                 vals = _expand_all(m.group(2), variables, assigned)
                 variables[m.group(1)] = vals[0] if len(vals) == 1 else vals
                 applied = True
-            if applied:
-                for m in REDIRECT.finditer(command):
-                    if _in_spans(spans, m.start()):
-                        continue
-                    before = len(findings)
-                    judge(m.group(1), "redirection")
-                    if len(findings) > before and findings[-1] in findings[:before]:
-                        findings.pop()
+        if applied:
+            for m in REDIRECT.finditer(command):
+                if _in_spans(spans, m.start()):
+                    continue
+                before = len(findings)
+                judge(m.group(1), "redirection")
+                if len(findings) > before and findings[-1] in findings[:before]:
+                    findings.pop()
+        if array_updated:
+            continue
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
             words = words[1:]
         if len(words) >= 3 and words[0] == "for" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]) and words[2] == "in":
@@ -1635,7 +1697,7 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
             _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1,
                        functions, call_stack)
         if functions and command_name in functions and command_name not in call_stack:
-            call_vars = {k: v for k, v in variables.items() if not k.isdigit()}
+            call_vars = {k: v for k, v in variables.items() if not (isinstance(k, str) and k.isdigit())}
             for idx, raw_arg in enumerate(words[1:10], 1):
                 vals = _expand_all(raw_arg, variables, assigned)
                 call_vars[str(idx)] = vals[0] if len(vals) == 1 else vals
