@@ -455,7 +455,7 @@ MUTANTS = [
     ("shell function body writing through $1 at call site (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nwrite_to() {\n    echo x > "$1"\n}\nwrite_to /etc/regalia/node.json\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell single-line function definition writing to /etc (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell single-line function definition body naming /etc write (uncalled, jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nput() { rm -f /etc/regalia/node.json; }\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
     ("shell array literal and indexed expansion (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
@@ -503,10 +503,10 @@ MUTANTS = [
     ("shell array assignment followed by scalar assignment (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(foo) b=/etc/regalia/node.json\necho x > "$b"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell local array assignment followed by scalar assignment (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell top-level local array and scalar assignment scanned conservatively (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nlocal a=(foo) b=/etc/regalia/node.json\necho x > "$b"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell array assignment followed by writing command (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell array-assignment prefix before writing command scanned conservatively (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(foo) rm -f /etc/regalia/node.json\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
     # unparseable inline python3 -c must report (unparsed) instead of raising (jm0l review)
@@ -653,7 +653,7 @@ MUTANTS = [
         '  done\n'
         'done\n'),
      "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell cp option-in-variable past 256-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell cp multi-valued operands past 256-combo cap over-report conservatively (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\narr=(-t -a)\na=(' + ' '.join(str(i) for i in range(1, 13)) + ')\nb=(' + ' '.join(str(i) for i in range(1, 13)) + ')\nd=(/etc/regalia/node.json)\n'
         'opt="${arr[@]}"\nx="${a[@]}"\ny="${b[@]}"\ncp "$opt" "$x" "$y" "${d[0]}"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
@@ -935,6 +935,26 @@ MUTANTS = [
     ('shell assignment from unquoted $(...) is unknown as systemctl argument (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nX=$(cmd); systemctl "$X" enable x.service\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # review-814-7b3e873 reproducers: MUST-1 (for/select inline scripts), MUST-2 (writer-named function header),
+    # SHOULD-1 (for-loop after | and with $(...) item list) (regalia-kms-wrsh.2)
+    ("shell for-in item list containing bash -c reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nfor x in bash -c 'rm -f /etc/regalia/node.json'; do :; done\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell select-in item list containing bash -c reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nselect x in bash -c 'rm -f /etc/regalia/node.json'; do :; done\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell function named like writer mkdir reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nmkdir () { echo /etc/regalia/node.json; }\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell for-loop downstream of pipe binds loop variable (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nprintf x | for f in /etc/regalia/node.json; do rm "$f"; done\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell for-loop with $(...) item list invalidates prior variable binding (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nf=/tmp/safe\nfor f in $(find /etc/regalia -name '*.json'); do rm \"$f\"; done\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell piped for-loop with $(...) item list invalidates prior variable binding (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nf=/tmp/safe\nprintf x | for f in $(find /etc/regalia -name '*.json'); do rm \"$f\"; done\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
