@@ -624,7 +624,7 @@ DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
 
 
-def _expand_all(word, variables, assigned):
+def _expand_all(word, variables, assigned, _depth=0):
     """List of (the known prefix, complete?) values of a shell word (multiple when a for-loop or array variable
     holds several values, regalia-kms-jm0l)."""
     if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
@@ -646,8 +646,8 @@ def _expand_all(word, variables, assigned):
                     choices = [arr[idx]] if -len(arr) <= idx < len(arr) else [("", True)]
                 else:
                     choices = arr if arr else [("", False)]
-            elif am.group(3) is not None and arr_name not in assigned:
-                choices = _expand_all(am.group(3), variables, assigned)
+            elif am.group(3) is not None and arr_name not in assigned and _depth < 8:
+                choices = _expand_all(am.group(3), variables, assigned, _depth + 1)
             else:
                 choices = [("", False)]
             nxt = []
@@ -660,14 +660,17 @@ def _expand_all(word, variables, assigned):
             results = list(dict.fromkeys(nxt))[:32]
             i += am.end()
             continue
-        m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[1-9])(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*|[1-9])", word[i:])
+        m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[1-9])(?:(:?)-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*|[1-9])", word[i:])
         if m:
-            name = m.group(1) or m.group(3)
+            name = m.group(1) or m.group(4)
+            colon, default = m.group(2), m.group(3)
             if name in variables:
                 val = variables[name]
-                choices = val if isinstance(val, list) else [val]
-            elif m.group(2) is not None and name not in assigned and not name.isdigit():
-                choices = _expand_all(m.group(2), variables, assigned)   # ${VAR:-default}: the default, VAR unset
+                choices = list(val) if isinstance(val, list) else [val]
+                if colon == ":" and default is not None and _depth < 8 and any(t == "" for t, _ in choices):
+                    choices = list(dict.fromkeys(choices + _expand_all(default, variables, assigned, _depth + 1)))[:32]
+            elif default is not None and name not in assigned and not name.isdigit() and _depth < 8:
+                choices = _expand_all(default, variables, assigned, _depth + 1)   # ${VAR:-default}: the default, VAR unset
             else:
                 choices = [("", False)]
             nxt = []
@@ -1793,8 +1796,11 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
                         items.extend((part, True) for part in text.split())
                     else:
                         items.append((text, complete))
-            items = list(dict.fromkeys(items))[:32]
-            variables[words[1]] = items[0] if len(items) == 1 else (items or [("", False)])
+            if items:
+                prior = variables.get(words[1])
+                prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
+                merged = list(dict.fromkeys(prior_list + items))[:32]
+                variables[words[1]] = merged[0] if len(merged) == 1 else merged
             continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "systemctl":
