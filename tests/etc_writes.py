@@ -1868,10 +1868,17 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
                        functions, call_stack)
         py_body = _inline_python(words, variables, assigned)
         if py_body is not None:
-            for f in scan_python_tree({name: py_body}):
-                adjusted = f._replace(line=number, how="python3 -c: " + f.how)
-                if adjusted not in findings:
-                    findings.append(adjusted)
+            try:
+                py_findings = scan_python_tree({name: py_body})
+            except (AssertionError, SyntaxError):
+                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed python3 -c")
+                if f not in findings:
+                    findings.append(f)
+            else:
+                for f in py_findings:
+                    adjusted = f._replace(line=number, how="python3 -c: " + f.how)
+                    if adjusted not in findings:
+                        findings.append(adjusted)
         if functions and command_name in functions and command_name not in call_stack:
             call_vars = {k: v for k, v in variables.items() if not (isinstance(k, str) and k.isdigit())}
             for idx, raw_arg in enumerate(words[1:10], 1):
