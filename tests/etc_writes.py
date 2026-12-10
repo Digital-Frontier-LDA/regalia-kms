@@ -1662,12 +1662,14 @@ def scan_shell(text, name):
     return list(_scan_shell_cached(text, name))
 
 
-def _scan_shell(text, name):
+def _scan_shell(text, name, depth=0):
     """FAIL-SAFE (regalia-kms-r1s.7): the text is read with here-document bodies and shell comments blanked
     (tracking nested quotes and $(...)) for fail-closed balance checks (unclosed quotes at EOF, unclosed $( or
     backticks at the end of a logical line, and unterminated here-documents) and multi-line string joining, then
     also line by line, and with every here-document body line restored for line-by-line write scanning (as ffb4fa2
     effectively did for bodies that leaked past shell_code). A write ANY reading finds is reported."""
+    if depth > 16:
+        return [Finding(name, 1, "(unparsed)", "(unparsed)", "heredoc nesting limit")]
     code, unterminated, body_lines, heredoc_blocks = _extract_heredocs(text)
     joined = _logical_lines(code)
     findings = _scan_lines(joined, name)
@@ -1696,7 +1698,7 @@ def _scan_shell(text, name):
                 findings.append(f)
     for prefix, body_start, body_text in heredoc_blocks:
         if _heredoc_is_shell(prefix):
-            for f in _scan_shell(body_text, name):
+            for f in _scan_shell(body_text, name, depth + 1):
                 adjusted = f._replace(line=body_start + f.line - 1)
                 if adjusted not in findings:
                     findings.append(adjusted)
