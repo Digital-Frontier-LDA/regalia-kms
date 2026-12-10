@@ -676,7 +676,7 @@ _REDIR_DANGLING = re.compile(
 )
 # a newline separates commands too: a multi-line string kept on one logical line (_logical_lines) may hold a multi-line
 # $( ... ) whose body is several commands (regalia-kms-r1s.7); a newline in QUOTED data is skipped with its span
-SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||(?<![<>])&(?!>)|\$\(|`|\n|\bthen\b|\bdo\b")
+SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\|&?|(?<![<>|])&(?!>)|\$\(|`|\n|\bthen\b|\bdo\b")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"}
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
@@ -1466,7 +1466,7 @@ def _commands(line):
         m = SEPARATOR.match(line, i)
         if m:
             sep = m.group(0)
-            is_pipe = sep == "|"
+            is_pipe = sep in ("|", "|&")
             is_bg = sep == "&"
             chunk = "".join(cur) + line[start:i]
             cur = []
@@ -1670,17 +1670,26 @@ def _expanded_choices(word, variables, assigned, _cap=None):
 def _systemctl_capped_verbs(per_args):
     """Fail-safe fallback when the RICH systemctl argv product exceeds its cap (regalia-kms-jm0l): return every
     writing verb appearing in any argument choice unless every combination is guaranteed to pass --runtime,
-    --image, or a non-root --root= with no later --root option."""
+    --image, or a non-root --root= before any -- and with no later --root option."""
+    def _before_dashdash(w):
+        return w[:w.index("--")] if "--" in w else w
+
+    def _may_end_opts(per_word):
+        return any("--" in w for w in per_word)
+
     for per_word in per_args:
         if all(any(tok in ("--runtime", "--image") or (tok is not None and tok.startswith("--image="))
-                   for tok in w) for w in per_word):
+                   for tok in _before_dashdash(w)) for w in per_word):
             return []
+        if _may_end_opts(per_word):
+            break
 
     def _choice_other_root(w):
         root, seen = None, False
-        for i, tok in enumerate(w):
+        head = _before_dashdash(w)
+        for i, tok in enumerate(head):
             if tok == "--root":
-                root = w[i + 1] if i + 1 < len(w) else ""
+                root = head[i + 1] if i + 1 < len(head) else ""
                 seen = True
             elif tok is not None and tok.startswith("--root="):
                 root = tok[len("--root="):]
@@ -1694,6 +1703,8 @@ def _systemctl_capped_verbs(per_args):
     for idx, per_word in enumerate(per_args):
         if all(_choice_other_root(w) for w in per_word) and not any(_may_set_root(pw) for pw in per_args[idx + 1:]):
             return []
+        if _may_end_opts(per_word):
+            break
     return list(dict.fromkeys(
         tok for per_word in per_args for w in per_word for tok in w
         if tok in SYSTEMCTL_WRITES
