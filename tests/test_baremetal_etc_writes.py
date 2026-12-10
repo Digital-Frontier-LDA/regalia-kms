@@ -1061,6 +1061,13 @@ MUTANTS = [
         '\nset +u; unset A B\n'
         'systemctl --root $A $B --runtime --root=/ enable x.service\n'),
       "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # unset unquoted words after two bare --root options both supply NO word, so both --runtime words become option
+    # values and the later --root=/ selects this host (regalia-kms-wrsh.9)
+    ("shell systemctl: unset words after two --root options supply no word (uncapped, wrsh.9)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nset +u; unset A B\n'
+        'systemctl --root $A --runtime --root $B --runtime --root=/ enable x.service\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
     # POSIXLY_CORRECT=1: GNU option parsing stops at the first operand, so a value option after the operands
     # (--suf, an abbreviated --suffix) and the word after it are both operands install -d creates (wrsh.5)
     ("shell install -d with POSIXLY_CORRECT and an option after the operands (wrsh.5)", lambda: mutate(
