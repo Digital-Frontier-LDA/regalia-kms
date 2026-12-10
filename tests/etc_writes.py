@@ -729,6 +729,16 @@ _ARGV_CAP = 256
 _PY_CANDIDATE_CAP = 128
 
 
+def _cap_keep_concrete(seq, cap):
+    """Cut a list of `(text, complete)` choices to `cap`, stably partitioning complete (`True`) items ahead of
+    incomplete ones so an unknown choice cannot evict a concrete path at the cap (regalia-kms-wrsh.10)."""
+    if len(seq) <= cap:
+        return seq
+    concrete = [item for item in seq if item[1]]
+    incomplete = [item for item in seq if not item[1]]
+    return (concrete + incomplete)[:cap]
+
+
 def _match_brace_param(word, start):
     """Index of the closing '}' matching '${' at `start`, or -1 if unclosed."""
     depth = 0
@@ -756,7 +766,7 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
         if len(seq) > _WORD_CAP:
             if _cap is not None:
                 _cap.append("shell expansion cap")
-            return seq[:_WORD_CAP]
+            return _cap_keep_concrete(seq, _WORD_CAP)
         return seq
 
     if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
@@ -2504,7 +2514,7 @@ def _pop_for_loop(loop_stack, rich_vars):
         post_unset = True
     if len(post_list) > _FOR_CAP:
         post_trunc = True
-        post_list = post_list[:_FOR_CAP]
+        post_list = _cap_keep_concrete(post_list, _FOR_CAP)
     if post_list:
         rich_vars[vname] = post_list[0] if len(post_list) == 1 else post_list
     else:
@@ -2633,7 +2643,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     vals = list(dict.fromkeys(vals_rich + vals_in))
                     if len(vals) > _WORD_CAP:
                         val_cap.append("shell expansion cap")
-                        vals = vals[:_WORD_CAP]
+                        vals = _cap_keep_concrete(vals, _WORD_CAP)
                     in_rich[vname] = vals[0] if len(vals) == 1 else vals
                     in_rich.pop(("may_be_unset", vname), None)
                     if val_cap:
@@ -2669,7 +2679,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         merged_all = list(dict.fromkeys(prior_list + cur_list))
                         if len(merged_all) > 32:
                             rich_vars[("truncated", vname)] = True
-                        merged = merged_all[:32]
+                        merged = _cap_keep_concrete(merged_all, 32)
                         if merged:
                             rich_vars[vname] = merged[0] if len(merged) == 1 else merged
                         if prior is None:
@@ -2723,7 +2733,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         items = list(dict.fromkeys(items))
         loop_trunc = has_cmdsubst or bool(loop_cap) or len(items) > _FOR_CAP or ifs_split
         if len(items) > _FOR_CAP:
-            items = items[:_FOR_CAP]
+            items = _cap_keep_concrete(items, _FOR_CAP)
         frame_items = list(items)
         if ifs_split and ("", False) not in items:
             # the unknown item is added only after the cap, so it can never evict a concrete item the cap kept;
@@ -2840,7 +2850,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     merged_all = list(dict.fromkeys(prior_list + vals))
                     if len(merged_all) > 32 or val_cap:
                         rich_vars[("truncated", vname)] = True
-                    merged = merged_all[:32]
+                    merged = _cap_keep_concrete(merged_all, 32)
                     rich_vars[vname] = merged[0] if len(merged) == 1 else merged
                     if prior is None:
                         rich_vars[("may_be_unset", vname)] = True
