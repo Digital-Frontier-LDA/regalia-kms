@@ -93,7 +93,46 @@ def systemctl_writes(words):
 
     --runtime writes to /run and --image= names another image, so neither writes here; but --root=/ is THIS host's
     own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system. Option parsing
-    stops at -- (regalia-kms-wrsh): words after -- are operands, never --runtime/--root/--image."""
+    stops at -- (regalia-kms-wrsh): words after -- are operands, never --runtime/--root/--image. A bare --root/--image
+    followed by a run of consecutive Nones (regalia-kms-wrsh.9) is judged in the original reading plus per-option
+    one-word and whole-run drops and one combined reading dropping every such run at once, because unquoted unset/empty
+    shell expansions may supply NO word so the following non-None word becomes the option's value (e.g. --runtime or
+    --root=/). No partial drops are needed: a partial drop that leaves at least one None after the option is judged
+    exactly like the original reading (the first remaining None is still the option's value, and any further None is
+    never an option, a value, or the verb), so it can add nothing. A None may instead be exactly one word (a quoted
+    unknown in shell, and every non-literal element in the Python-argv path), where the extra readings can only
+    over-report (fail-safe); any reading writing wins."""
+    readings, runs = [words], []
+    for i, w in enumerate(words):
+        if w in ("--root", "--image") and i + 1 < len(words) and words[i + 1] is None:
+            end = i + 1
+            while end < len(words) and words[end] is None:
+                end += 1
+            runs.append((i + 1, end))
+            readings.append(words[:i + 1] + words[i + 2:])    # one-word drop (legacy)
+            if end > i + 2:
+                readings.append(words[:i + 1] + words[end:])  # whole-run drop
+    if len(runs) > 1:
+        # runs are sorted and disjoint by construction (a run holds only Nones, so it never contains an option)
+        combined, pos = [], 0
+        for start, end in runs:
+            combined.extend(words[pos:start])
+            pos = end
+        combined.extend(words[pos:])
+        readings.append(combined)
+    for reading in readings:
+        verb = _systemctl_write_verb(reading)
+        if verb is not None:
+            return verb
+    return None
+
+
+def _systemctl_write_verb(words):
+    """The verb, when this reading of the words (a bare --root/--image's next word, a None value, kept as its value)
+    writes /etc/systemd/system: --runtime writes to /run and --image= names another image, so neither writes here;
+    but --root=/ is THIS host's own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's
+    /etc/systemd/system. Option parsing stops at -- (regalia-kms-wrsh): words after -- are operands, never
+    --runtime/--root/--image."""
     # the words with None kept: --root/--image pair with the word that FOLLOWS them, and a None value (a variable,
     # not known statically) is still that option's value -- it must not fall off so the option's value shifts onto
     # the verb's index (regalia-kms-r1s.10)
@@ -426,7 +465,7 @@ def _is_value_long_option(opt, prefixes):
     return "=" not in opt and any(opt.startswith(p) and full.startswith(opt) for p, full in prefixes)
 
 
-def _copy_written_pass(command, words, stop_at_amp=False):
+def _copy_written_pass(command, words, stop_at_amp=False, posix=False):
     value_options = INSTALL_VALUE_OPTIONS if command == "install" else CP_VALUE_OPTIONS
     value_long = INSTALL_VALUE_LONG if command == "install" else CP_VALUE_LONG
     short_values = INSTALL_SHORT_VALUES if command == "install" else CP_SHORT_VALUES
@@ -448,9 +487,13 @@ def _copy_written_pass(command, words, stop_at_amp=False):
         if w is None or w.startswith(("$", "`")) or any(ch in w for ch in "*?["):
             unsure = True                      # unresolved/glob word may expand to zero words or an option (regalia-kms-wrsh)
             operands.append(i)
+            if posix:
+                ended = True                   # POSIXLY_CORRECT: option parsing stops at the first operand (regalia-kms-wrsh.5)
             continue
         if ended or w == "-" or not w.startswith("-"):
             operands.append(i)
+            if posix:
+                ended = True                   # POSIXLY_CORRECT: option parsing stops at the first operand (regalia-kms-wrsh.5)
             continue
         if operands:
             unsure = True                      # an option after an operand
@@ -493,13 +536,18 @@ def _copy_written(command, words):
     EVERY operand (it makes each a directory). GNU coreutils forms: a short-option cluster is read letter by letter as
     getopt reads it (-dm 0755, -Dt /x, -at/x, -t$D/x: a -t with its path attached names it), and an option with a
     value may come after the operands (install x dst -m 0644). FAIL-SAFE: an option AFTER an operand leaves the roles
-    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts. When "&"
-    appears in words, union the pass without stopping at "&" and the pass stopping at "&" so a trailing background
-    operator cannot hide the destination and a quoted/argv "&" cannot drop later destinations (regalia-kms-wrsh)."""
-    indices = _copy_written_pass(command, words, stop_at_amp=False)
+    unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts. Under
+    POSIXLY_CORRECT, GNU option parsing stops at the first operand, so a value option after the operands (--suf) and
+    the word after it are both operands: union the pass where option parsing stops at the first operand, so such an
+    option cannot hide a destination (regalia-kms-wrsh.5). When "&" appears in words, union the pass without
+    stopping at "&" and the pass stopping at "&" so a trailing background operator cannot hide the destination and a
+    quoted/argv "&" cannot drop later destinations (regalia-kms-wrsh)."""
+    indices = set(_copy_written_pass(command, words, stop_at_amp=False))
+    indices |= set(_copy_written_pass(command, words, stop_at_amp=False, posix=True))
     if "&" in words:
-        indices = sorted(set(indices) | set(_copy_written_pass(command, words, stop_at_amp=True)))
-    return indices
+        indices |= set(_copy_written_pass(command, words, stop_at_amp=True))
+        indices |= set(_copy_written_pass(command, words, stop_at_amp=True, posix=True))
+    return sorted(indices)
 
 
 # a short-option cluster up to its -t, with the target's path attached after it (a "/" or a variable's "$")
@@ -700,6 +748,16 @@ _ARGV_CAP = 256
 _PY_CANDIDATE_CAP = 128
 
 
+def _cap_keep_concrete(seq, cap):
+    """Cut a list of `(text, complete)` choices to `cap`, stably partitioning complete (`True`) items ahead of
+    incomplete ones so an unknown choice cannot evict a concrete path at the cap (regalia-kms-wrsh.10)."""
+    if len(seq) <= cap:
+        return seq
+    concrete = [item for item in seq if item[1]]
+    incomplete = [item for item in seq if not item[1]]
+    return (concrete + incomplete)[:cap]
+
+
 def _match_brace_param(word, start):
     """Index of the closing '}' matching '${' at `start`, or -1 if unclosed."""
     depth = 0
@@ -727,7 +785,7 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
         if len(seq) > _WORD_CAP:
             if _cap is not None:
                 _cap.append("shell expansion cap")
-            return seq[:_WORD_CAP]
+            return _cap_keep_concrete(seq, _WORD_CAP)
         return seq
 
     if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
@@ -756,12 +814,22 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                             choices = _cap_word(list(dict.fromkeys((flat or []) + [("", True)])))
                         else:
                             idx = int(idx_str)
+                            slot_reordered = bool(variables.get(("truncated_array", arr_name)) or variables.get(("truncated", arr_name)))
                             picked = []
                             for snap in arr:
                                 picked.extend(snap[idx] if -len(snap) <= idx < len(snap) else (("", True),))
                                 flat = [el for slot in snap for el in slot]
                                 if -len(flat) <= idx < len(flat):
                                     picked.append(flat[idx])
+                                    if slot_reordered:
+                                        # a capped slot may hold its complete choices ahead of incomplete ones, so the
+                                        # original-order flat[idx..] span is not reproducible by position alone; union in
+                                        # every complete element of the flat so nothing the plain slice picked is lost
+                                        # (regalia-kms-wrsh.10)
+                                        picked.extend(el for el in flat if el[1])
+                                if idx >= 0:
+                                    extra = sum(max(0, len(slot) - 1) for slot in snap[:idx])
+                                    picked.extend(flat[idx:min(len(flat), idx + extra + 1)])
                             choices = _cap_word(list(dict.fromkeys(picked))) or [("", True)]
                     else:
                         if _cap is not None:
@@ -1096,6 +1164,74 @@ def _unclosed_substitutions(text):
             continue
         i += 1
     return list(dict.fromkeys(reasons))
+
+
+def _mask_cmdsubst(text):
+    """Replace closed $(...) and `...` command substitutions (outside single quotes) with `$?` so surrounding
+    commands keep words after the substitution and assignments record an unknown value rather than empty
+    (regalia-kms-wrsh.1)."""
+    out, i, n, in_double = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if in_double:
+            if c == '"':
+                in_double = False
+                out.append(c)
+                i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                # also masks $(( )) arithmetic to unknown (additive pass by design)
+                end, closed = _skip_substitution_checked(text, i)
+                if closed:
+                    out.append("$?")
+                    i = end
+                else:
+                    out.append(c)
+                    i += 1
+            elif c == "`":
+                end, closed = _skip_backticks_checked(text, i)
+                if closed:
+                    out.append("$?")
+                    i = end
+                else:
+                    out.append(c)
+                    i += 1
+            else:
+                out.append(c)
+                i += 1
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                out.append(text[i:])
+                break
+            out.append(text[i:end + 1])
+            i = end + 1
+            continue
+        if c == '"':
+            in_double = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            # also masks $(( )) arithmetic to unknown (additive pass by design)
+            end, closed = _skip_substitution_checked(text, i)
+            if closed:
+                out.append("$?")
+                i = end
+                continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            if closed:
+                out.append("$?")
+                i = end
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _in_spans(spans, position):
@@ -1676,28 +1812,84 @@ def _expanded_choices(word, variables, assigned, _cap=None):
 def _systemctl_capped_verbs(per_args):
     """Fail-safe fallback when the RICH systemctl argv product exceeds its cap (regalia-kms-jm0l): return every
     writing verb appearing in any argument choice unless every combination is guaranteed to pass --runtime,
-    --image, or a non-root --root= before any -- and with no later --root option."""
+    --image, or a non-root --root= before any -- and with no later --root option. Tracks whether a preceding
+    bare --root/--image still expects its value (within a choice or at the next argument) so an option value
+    is never mistaken for --runtime/--image/--root (regalia-kms-wrsh.7). A (None,) choice is any unresolved word
+    (regalia-kms-wrsh.9): an unquoted expansion that may supply NO word (unset or empty -- a set-but-empty unquoted
+    variable is the empty tuple (), not (None,)), so a pending value also carries over it to the next argument: the
+    --runtime/--image flag there may be that value instead; or a quoted unknown, which supplies exactly one word,
+    where the carry-over only over-reports (fail-safe)."""
     def _before_dashdash(w):
         return w[:w.index("--")] if "--" in w else w
 
     def _may_end_opts(per_word):
         return any("--" in w for w in per_word)
 
+    def _advance_expect_val(w, states):
+        cur = set(states)
+        for tok in _before_dashdash(w):
+            nxt = set()
+            if True in cur:
+                nxt.add(False)
+            if False in cur:
+                if tok in ("--root", "--image"):
+                    nxt.add(True)
+                elif tok is None:
+                    nxt.update((False, True))
+                else:
+                    nxt.add(False)
+            cur = nxt
+        return cur
+
+    def _choice_no_write(w, expect_val):
+        cur = {expect_val}
+        for tok in _before_dashdash(w):
+            if cur == {False} and (tok in ("--runtime", "--image") or (tok is not None and tok.startswith("--image="))):
+                return True
+            nxt = set()
+            if True in cur:
+                nxt.add(False)
+            if False in cur:
+                if tok in ("--root", "--image"):
+                    nxt.add(True)
+                elif tok is None:
+                    nxt.update((False, True))
+                else:
+                    nxt.add(False)
+            cur = nxt
+        return False
+
+    states = {False}
     for per_word in per_args:
-        if all(any(tok in ("--runtime", "--image") or (tok is not None and tok.startswith("--image="))
-                   for tok in _before_dashdash(w)) for w in per_word):
+        if all(_choice_no_write(w, ev) for ev in states for w in per_word):
             return []
         if _may_end_opts(per_word):
             break
+        states = {ns for w in per_word for ns in _advance_expect_val(w, states)} | (states if (None,) in per_word else set())
 
-    def _choice_other_root(w):
-        root, seen = None, False
+    def _choice_other_root(w, expect_val):
+        root, seen, skip = None, False, expect_val
         head = _before_dashdash(w)
         for i, tok in enumerate(head):
+            if skip:
+                skip = False
+                continue
+            if tok is None:
+                return False
             if tok == "--root":
-                root = head[i + 1] if i + 1 < len(head) else ""
+                val = head[i + 1] if i + 1 < len(head) else ""
+                if val == "--root" or (val is not None and val.startswith("--root=")):
+                    return False
+                root = val
                 seen = True
-            elif tok is not None and tok.startswith("--root="):
+                skip = True
+            elif tok == "--image":
+                if i + 1 < len(head):
+                    val = head[i + 1]
+                    if val == "--root" or (val is not None and val.startswith("--root=")):
+                        return False
+                skip = True
+            elif tok.startswith("--root="):
                 root = tok[len("--root="):]
                 seen = True
         return seen and not _is_this_host_root(root)
@@ -1706,11 +1898,14 @@ def _systemctl_capped_verbs(per_args):
         return any(any(tok == "--root" or (tok is not None and tok.startswith("--root=")) for tok in w)
                    for w in per_word)
 
+    states = {False}
     for idx, per_word in enumerate(per_args):
-        if all(_choice_other_root(w) for w in per_word) and not any(_may_set_root(pw) for pw in per_args[idx + 1:]):
+        if (all(_choice_other_root(w, ev) for ev in states for w in per_word)
+                and not any(_may_set_root(pw) for pw in per_args[idx + 1:])):
             return []
         if _may_end_opts(per_word):
             break
+        states = {ns for w in per_word for ns in _advance_expect_val(w, states)} | (states if (None,) in per_word else set())
     return list(dict.fromkeys(
         tok for per_word in per_args for w in per_word for tok in w
         if tok in SYSTEMCTL_WRITES
@@ -2121,6 +2316,10 @@ def _scan_shell(text, name, depth=0):
     for f in _scan_lines(_logical_lines(code, join_strings=False), name):
         if f not in findings:
             findings.append(f)
+    if any("$(" in line or "`" in line for _, line in joined):
+        for f in _scan_lines(joined, name, mask=True):
+            if f not in findings:
+                findings.append(f)
     if body_lines:
         code_lines = code.splitlines()
         total = max(len(code_lines), max(body_lines))
@@ -2260,12 +2459,13 @@ def _apply_array_assigns(assigns, variables, assigned):
         snaps = list(variables.get(("array", arr_name), []))
         if op == "+=":
             if snaps:
-                combined = list(snaps[-1]) + new_slots
-                if len(combined) > _ARRAY_ELEM_CAP:
-                    truncated = True
-                extended = tuple(combined[:_ARRAY_ELEM_CAP])
-                if extended not in snaps:
-                    snaps.append(extended)
+                for snap in list(snaps):
+                    combined = list(snap) + new_slots
+                    if len(combined) > _ARRAY_ELEM_CAP:
+                        truncated = True
+                    extended = tuple(combined[:_ARRAY_ELEM_CAP])
+                    if extended not in snaps:
+                        snaps.append(extended)
             else:
                 base_slots = []
                 if prior_list:
@@ -2292,15 +2492,23 @@ def _apply_array_assigns(assigns, variables, assigned):
         if pos_unknown:
             variables[("array_unindexed", arr_name)] = True
         if variables.get(("array_unindexed", arr_name)):
-            scalar_add = [el for slot in new_slots for el in slot] if new_slots else (
-                [el for slot in snaps[-1] for el in slot] if snaps and snaps[-1] else [("", True)]
-            )
+            if new_slots:
+                scalar_add = [el for slot in new_slots for el in slot]
+            else:
+                scalar_add = list(dict.fromkeys(el for snap in snaps for slot in snap for el in slot))
+                if not snaps or any(not snap for snap in snaps):
+                    scalar_add.append(("", True))
         else:
-            scalar_add = list(new_slots[0]) if new_slots else (list(snaps[-1][0]) if snaps and snaps[-1] else [("", True)])
+            if new_slots:
+                scalar_add = list(new_slots[0])
+            else:
+                scalar_add = list(dict.fromkeys(el for snap in snaps if snap for el in snap[0]))
+                if not snaps or any(not snap for snap in snaps):
+                    scalar_add.append(("", True))
         merged_all = list(dict.fromkeys(prior_list + scalar_add))
         if len(merged_all) > _ARRAY_ELEM_CAP:
             truncated = True
-        merged = merged_all[:_ARRAY_ELEM_CAP]
+        merged = _cap_keep_concrete(merged_all, _ARRAY_ELEM_CAP)
         variables[arr_name] = merged[0] if len(merged) == 1 else merged
         variables[("may_be_unset", arr_name)] = True
         if truncated or elem_cap:
@@ -2332,7 +2540,7 @@ def _pop_for_loop(loop_stack, rich_vars):
         post_unset = True
     if len(post_list) > _FOR_CAP:
         post_trunc = True
-        post_list = post_list[:_FOR_CAP]
+        post_list = _cap_keep_concrete(post_list, _FOR_CAP)
     if post_list:
         rich_vars[vname] = post_list[0] if len(post_list) == 1 else post_list
     else:
@@ -2348,7 +2556,31 @@ def _pop_for_loop(loop_stack, rich_vars):
     return True
 
 
-def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset(), loop_stack=None):
+def _command_span(text, command, pos):
+    """Locate `command` in `text` at or after `pos`, returning `(start, end)` or `(-1, -1)`.
+    Handles `<(...)` / `>(...)` chunks where `_commands` substituted `/dev/fd/0`."""
+    idx = text.find(command, pos)
+    if idx >= 0:
+        return idx, idx + len(command)
+    head, sep, _ = command.partition("/dev/fd/0")
+    if not sep:
+        return -1, -1
+    if head:
+        start = text.find(head, pos)
+    else:
+        cands = [p for p in (text.find("<(", pos), text.find(">(", pos)) if p >= 0]
+        start = min(cands) if cands else -1
+    if start < 0:
+        return -1, -1
+    tail_part = command.rsplit("/dev/fd/0", 1)[-1]
+    if tail_part:
+        t_idx = text.find(tail_part, start + len(head))
+        if t_idx >= 0:
+            return start, t_idx + len(tail_part)
+    return start, start + len(head)
+
+
+def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset(), loop_stack=None, mask=False):
     """Scan a shell line or inline script command by command under TWO variable environments (regalia-kms-jm0l):
     - FLOOR (`floor_vars`): exact 622a077 scalar semantics. Bindings from constructs added after 622a077
       (for-loop variables, array assignments `a=(...)`/`a+=(...)`, and function call-site `$1`..`$9` bindings)
@@ -2392,7 +2624,189 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             record(expanded, complete, how)
         record_cap(cap)
 
+    def judge_floor_unstripped(unstripped):
+        """FLOOR-only reading of a function-header chunk before `_FUNC_PREFIX` stripping (regalia-kms-wrsh.2)."""
+        u_spans = _quoted_spans(unstripped)
+        u_words = _split_words(_strip_redirections(unstripped, u_spans))
+        while u_words and (u_words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", u_words[0])):
+            u_words = u_words[1:]
+        u_cmd = os.path.basename(u_words[0].strip("\"'")) if u_words else None
+        if u_cmd == "systemctl":
+            verb = systemctl_writes([w.strip("\"'") for w in u_words[1:]])
+            if verb:
+                f = Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb)
+                if f not in findings:
+                    findings.append(f)
+        if u_cmd in SHELL_WRITERS:
+            u_args = u_words[1:]
+            for idx in _written_args(u_cmd, [w.strip("\"'") for w in u_args]):
+                judge_floor(_strip_path_prefix(u_args[idx]), u_cmd)
+        u_inline = _inline_script(u_words)
+        if u_inline:
+            u_script, _ = u_inline
+            _scan_code(u_script, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
+                       functions, call_stack, loop_stack=[])
+
+    def scan_inline(cmd_words, cmd_temp_assigns):
+        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
+        # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
+        # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
+        inline = _inline_script(cmd_words)
+        if inline:
+            script, child = inline
+            if mask:
+                script = _mask_cmdsubst(script)
+            if cmd_temp_assigns:
+                in_rich = dict(rich_vars)
+                temp_names = []
+                temp_arr_snaps = {}
+                for assign_word in cmd_temp_assigns:
+                    vname, _, raw_val = assign_word.partition("=")
+                    temp_names.append(vname)
+                    val_cap = []
+                    vals_rich = _expand_all(raw_val, rich_vars, assigned, _cap=val_cap)
+                    vals_in = _expand_all(raw_val, in_rich, assigned, _cap=val_cap)
+                    vals = list(dict.fromkeys(vals_rich + vals_in))
+                    if len(vals) > _WORD_CAP:
+                        val_cap.append("shell expansion cap")
+                        vals = _cap_keep_concrete(vals, _WORD_CAP)
+                    in_rich[vname] = vals[0] if len(vals) == 1 else vals
+                    in_rich.pop(("may_be_unset", vname), None)
+                    if val_cap:
+                        in_rich[("truncated", vname)] = True
+                    else:
+                        in_rich.pop(("truncated", vname), None)
+                    if ("array", vname) in rich_vars:
+                        orig_snaps = list(rich_vars[("array", vname)])
+                        new_slot0 = tuple(vals)
+                        snaps = list(dict.fromkeys(
+                            orig_snaps + [(new_slot0,) + snap[1:] for snap in orig_snaps]
+                        ))
+                        in_rich[("array", vname)] = snaps
+                        temp_arr_snaps[("array", vname)] = snaps
+                _scan_code(
+                    script, number, name,
+                    dict(floor_vars),
+                    in_rich,
+                    assigned, findings, depth + 1, functions, call_stack,
+                    loop_stack=[] if child else loop_stack,
+                    mask=mask,
+                )
+                if not child:
+                    for k, v in in_rich.items():
+                        # identity (not ==): skip only the untouched temp-binding list; an in-body mutation builds a new list
+                        if k not in temp_names and temp_arr_snaps.get(k) is not v:
+                            rich_vars[k] = v
+                    for vname in temp_names:
+                        prior = rich_vars.get(vname)
+                        prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
+                        cur = in_rich.get(vname)
+                        cur_list = list(cur) if isinstance(cur, list) else ([cur] if cur is not None else [])
+                        merged_all = list(dict.fromkeys(prior_list + cur_list))
+                        if len(merged_all) > 32:
+                            rich_vars[("truncated", vname)] = True
+                        merged = _cap_keep_concrete(merged_all, 32)
+                        if merged:
+                            rich_vars[vname] = merged[0] if len(merged) == 1 else merged
+                        if prior is None:
+                            rich_vars[("may_be_unset", vname)] = True
+            else:
+                _scan_code(
+                    script, number, name,
+                    dict(floor_vars),
+                    dict(rich_vars) if child else rich_vars,
+                    assigned, findings, depth + 1, functions, call_stack,
+                    loop_stack=[] if child else loop_stack,
+                    mask=mask,
+                )
+        py_bodies, py_capped = _inline_python(cmd_words, rich_vars, assigned)
+        if py_capped:
+            f = Finding(name, number, "(unparsed)", "(unparsed)", "python3 -c candidate cap")
+            if f not in findings:
+                findings.append(f)
+        for py_body in py_bodies:
+            try:
+                py_findings = scan_python_tree({name: py_body})
+            except (AssertionError, SyntaxError, ValueError):
+                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed python3 -c")
+                if f not in findings:
+                    findings.append(f)
+            else:
+                for f in py_findings:
+                    adjusted = f._replace(line=number, how="python3 -c: " + f.how)
+                    if adjusted not in findings:
+                        findings.append(adjusted)
+
+    def bind_for_loop(for_words, has_cmdsubst, keep_prior=False):
+        items = []
+        loop_cap = []
+        ifs_split = False
+        for raw in for_words[3:]:
+            unquoted = _has_unquoted_expansion(raw)
+            for item_text, complete in _expand_all(raw, rich_vars, assigned, _cap=loop_cap):
+                if complete and unquoted:
+                    items.extend((part, True) for part in item_text.split())
+                else:
+                    items.append((item_text, complete))
+            if unquoted and rich_vars.get(("ifs_assigned",)):
+                # under an assigned IFS an unquoted expansion in the for-list is split on IFS, which this
+                # scanner does not track: the loop variable may take a value the whitespace split above did not
+                # produce, so mark the loop truncated (any write it reaches reports (unparsed)); the
+                # whitespace-split words are kept, a union, never fewer (regalia-kms-wrsh.5)
+                ifs_split = True
+        if has_cmdsubst:
+            items.append(("", False))
+        items = list(dict.fromkeys(items))
+        loop_trunc = has_cmdsubst or bool(loop_cap) or len(items) > _FOR_CAP or ifs_split
+        if len(items) > _FOR_CAP:
+            items = _cap_keep_concrete(items, _FOR_CAP)
+        frame_items = list(items)
+        if ifs_split and ("", False) not in items:
+            # the unknown item is added only after the cap, so it can never evict a concrete item the cap kept;
+            # and it stays out of the loop frame, whose items union with the in-body values on `done`, so it can
+            # never evict an in-body value there either (regalia-kms-wrsh.5, review)
+            items.append(("", False))
+        vname = for_words[1]
+        has_prior = vname in rich_vars
+        prior_val = rich_vars.get(vname)
+        prior_unset = bool(rich_vars.get(("may_be_unset", vname)))
+        prior_trunc = bool(rich_vars.get(("truncated", vname)))
+        loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, frame_items, loop_trunc))
+        if items:
+            bound = items
+            bound_trunc = loop_trunc
+            if keep_prior and has_prior:
+                # the isolated loop's body (pipeline stage, $( ), ( ), <( )) is scanned with the parent's variables, so
+                # the variable's earlier value stays a candidate alongside the loop items (regalia-kms-wrsh.2)
+                prior_list = list(prior_val) if isinstance(prior_val, list) else [prior_val]
+                bound = list(dict.fromkeys(items + prior_list))
+                bound_trunc = bound_trunc or prior_trunc
+            rich_vars[vname] = bound[0] if len(bound) == 1 else list(bound)
+            rich_vars.pop(("may_be_unset", vname), None)
+            if bound_trunc:
+                rich_vars[("truncated", vname)] = True
+            else:
+                rich_vars.pop(("truncated", vname), None)
+        elif loop_trunc:
+            rich_vars[("truncated", vname)] = True
+
+    cmd_pos = 0
+    has_func_prefix = bool(_FUNC_PREFIX.search(text))
     for command, isolated, conditional in _commands(text):                           # >| is a redirection, not a pipe
+        cmd_start, cmd_end = _command_span(text, command, cmd_pos)
+        if cmd_start < 0 and cmd_pos > 0:
+            cmd_start, cmd_end = _command_span(text, command, 0)
+        if cmd_end >= 0:
+            cmd_pos = cmd_end
+        has_cmdsubst = cmd_end >= 0 and (text[cmd_end:cmd_end + 2] == "$(" or text[cmd_end:cmd_end + 1] == "`")
+        if (conditional or isolated) and has_func_prefix and cmd_start >= 0:
+            fn_prefix = None
+            for m in _FUNC_PREFIX.finditer(text, 0, cmd_start):
+                gap = text[m.end():cmd_start].strip(" \t")
+                if (conditional and gap == "") or (isolated and gap == "(" and not m.group(0).rstrip(" \t").endswith("{")):
+                    fn_prefix = text[m.start():cmd_start]
+            if fn_prefix is not None:
+                judge_floor_unstripped(fn_prefix + command)
         if isolated:
             iso_spans = _quoted_spans(command)
             iso_words = _split_words(_strip_redirections(command, iso_spans))
@@ -2406,10 +2820,19 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     if not _in_spans(iso_spans, m.start()):
                         judge(m.group(1), "redirection")
                 continue
-            if iso_words and iso_words[0] in ("for", "while", "until", "select") and not re.search(r"\bdone\b", command):
-                loop_stack.append(None)
             _scan_code(command, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
-                       functions, call_stack, loop_stack=[])
+                       functions, call_stack, loop_stack=[], mask=mask)
+            if not mask and ("$(" in command or "`" in command):
+                masked_cmd = _mask_cmdsubst(command)
+                if masked_cmd != command:
+                    _scan_code(masked_cmd, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
+                               functions, call_stack, loop_stack=[], mask=True)
+            if iso_words and iso_words[0] in ("for", "while", "until", "select") and not re.search(r"\bdone\b", command):
+                if (len(iso_words) >= 3 and iso_words[0] == "for"
+                        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", iso_words[1]) and iso_words[2] == "in"):
+                    bind_for_loop(iso_words, has_cmdsubst, keep_prior=True)
+                else:
+                    loop_stack.append(None)
             continue
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
@@ -2453,7 +2876,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     merged_all = list(dict.fromkeys(prior_list + vals))
                     if len(merged_all) > 32 or val_cap:
                         rich_vars[("truncated", vname)] = True
-                    merged = merged_all[:32]
+                    merged = _cap_keep_concrete(merged_all, 32)
                     rich_vars[vname] = merged[0] if len(merged) == 1 else merged
                     if prior is None:
                         rich_vars[("may_be_unset", vname)] = True
@@ -2464,6 +2887,10 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         rich_vars[("truncated", vname)] = True
                     else:
                         rich_vars.pop(("truncated", vname), None)
+                if vname == "IFS":
+                    # a plain IFS=... statement (a command that is nothing but assignments), not a temporary
+                    # binding such as `IFS= read`: from this command on, unquoted for-list expansions split on IFS
+                    rich_vars[("ifs_assigned",)] = True
                 applied = True
         if applied:
             for m in REDIRECT.finditer(command):
@@ -2484,38 +2911,13 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         judge(m.group(1), "redirection")
             continue
         if len(words) >= 3 and words[0] == "for" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]) and words[2] == "in":
-            items = []
-            loop_cap = []
-            for raw in words[3:]:
-                unquoted = _has_unquoted_expansion(raw)
-                for text, complete in _expand_all(raw, rich_vars, assigned, _cap=loop_cap):
-                    if complete and unquoted:
-                        items.extend((part, True) for part in text.split())
-                    else:
-                        items.append((text, complete))
-            items = list(dict.fromkeys(items))
-            loop_trunc = bool(loop_cap) or len(items) > _FOR_CAP
-            if len(items) > _FOR_CAP:
-                items = items[:_FOR_CAP]
-            vname = words[1]
-            has_prior = vname in rich_vars
-            prior_val = rich_vars.get(vname)
-            prior_unset = bool(rich_vars.get(("may_be_unset", vname)))
-            prior_trunc = bool(rich_vars.get(("truncated", vname)))
-            loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, list(items), loop_trunc))
-            if items:
-                rich_vars[vname] = items[0] if len(items) == 1 else list(items)
-                rich_vars.pop(("may_be_unset", vname), None)
-                if loop_trunc:
-                    rich_vars[("truncated", vname)] = True
-                else:
-                    rich_vars.pop(("truncated", vname), None)
-            elif loop_trunc:
-                rich_vars[("truncated", vname)] = True
+            scan_inline(words, temp_assigns)
+            bind_for_loop(words, has_cmdsubst)
             continue
         if words and words[0] in ("for", "select", "until"):
             loop_stack.append(None)
             if words[0] in ("for", "select"):
+                scan_inline(words, temp_assigns)
                 continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "unset":
@@ -2573,85 +2975,17 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if capped:
                     for per_word in per_args:
                         for w in per_word:
-                            for _, text, complete in w:
-                                record(_strip_path_prefix(text), complete, command_name)
+                            for _, arg_text, complete in w:
+                                record(_strip_path_prefix(arg_text), complete, command_name)
                 else:
                     for argv in arg_lists:
                         for i in _copy_written(command_name, [tok for tok, _, _ in argv]):
-                            _, text, complete = argv[i]
-                            record(_strip_path_prefix(text), complete, command_name)
+                            _, arg_text, complete = argv[i]
+                            record(_strip_path_prefix(arg_text), complete, command_name)
             else:
                 for i in _written_args(command_name, [w.strip("\"'") for w in args]):
                     judge(_strip_path_prefix(args[i]), command_name)
-        # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
-        # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
-        # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
-        inline = _inline_script(words)
-        if inline:
-            script, child = inline
-            if temp_assigns:
-                in_rich = dict(rich_vars)
-                temp_names = []
-                for assign_word in temp_assigns:
-                    vname, _, raw_val = assign_word.partition("=")
-                    temp_names.append(vname)
-                    val_cap = []
-                    vals = _expand_all(raw_val, rich_vars, assigned, _cap=val_cap)
-                    in_rich[vname] = vals[0] if len(vals) == 1 else vals
-                    in_rich.pop(("may_be_unset", vname), None)
-                    if val_cap:
-                        in_rich[("truncated", vname)] = True
-                    else:
-                        in_rich.pop(("truncated", vname), None)
-                _scan_code(
-                    script, number, name,
-                    dict(floor_vars),
-                    in_rich,
-                    assigned, findings, depth + 1, functions, call_stack,
-                    loop_stack=[] if child else loop_stack,
-                )
-                if not child:
-                    for k, v in in_rich.items():
-                        if k not in temp_names:
-                            rich_vars[k] = v
-                    for vname in temp_names:
-                        prior = rich_vars.get(vname)
-                        prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
-                        cur = in_rich.get(vname)
-                        cur_list = list(cur) if isinstance(cur, list) else ([cur] if cur is not None else [])
-                        merged_all = list(dict.fromkeys(prior_list + cur_list))
-                        if len(merged_all) > 32:
-                            rich_vars[("truncated", vname)] = True
-                        merged = merged_all[:32]
-                        if merged:
-                            rich_vars[vname] = merged[0] if len(merged) == 1 else merged
-                        if prior is None:
-                            rich_vars[("may_be_unset", vname)] = True
-            else:
-                _scan_code(
-                    script, number, name,
-                    dict(floor_vars),
-                    dict(rich_vars) if child else rich_vars,
-                    assigned, findings, depth + 1, functions, call_stack,
-                    loop_stack=[] if child else loop_stack,
-                )
-        py_bodies, py_capped = _inline_python(words, rich_vars, assigned)
-        if py_capped:
-            f = Finding(name, number, "(unparsed)", "(unparsed)", "python3 -c candidate cap")
-            if f not in findings:
-                findings.append(f)
-        for py_body in py_bodies:
-            try:
-                py_findings = scan_python_tree({name: py_body})
-            except (AssertionError, SyntaxError, ValueError):
-                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed python3 -c")
-                if f not in findings:
-                    findings.append(f)
-            else:
-                for f in py_findings:
-                    adjusted = f._replace(line=number, how="python3 -c: " + f.how)
-                    if adjusted not in findings:
-                        findings.append(adjusted)
+        scan_inline(words, temp_assigns)
         if functions and command_name in functions and command_name not in call_stack:
             call_floor = dict(floor_vars)
             call_rich = {
@@ -2669,10 +3003,12 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             call_loops = []
             for body_no, body_text in functions[command_name]:
                 _scan_code(body_text, body_no, name, call_floor, call_rich, assigned, findings, depth + 1,
-                           functions, next_stack, loop_stack=call_loops)
+                           functions, next_stack, loop_stack=call_loops, mask=mask)
 
 
-def _scan_lines(lines, name):
+def _scan_lines(lines, name, mask=False):
+    if mask:
+        lines = [(number, _mask_cmdsubst(line)) for number, line in lines]
     floor_vars, rich_vars, assigned, findings, loop_stack = {}, {}, set(), [], []
     functions = _extract_functions(lines)
     for _, line in lines:
@@ -2682,7 +3018,7 @@ def _scan_lines(lines, name):
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        _scan_code(line, number, name, floor_vars, rich_vars, assigned, findings, functions=functions, loop_stack=loop_stack)
+        _scan_code(line, number, name, floor_vars, rich_vars, assigned, findings, functions=functions, loop_stack=loop_stack, mask=mask)
     return findings
 
 
