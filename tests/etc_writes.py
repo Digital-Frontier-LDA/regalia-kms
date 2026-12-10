@@ -814,12 +814,19 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                             choices = _cap_word(list(dict.fromkeys((flat or []) + [("", True)])))
                         else:
                             idx = int(idx_str)
+                            slot_reordered = bool(variables.get(("truncated_array", arr_name)) or variables.get(("truncated", arr_name)))
                             picked = []
                             for snap in arr:
                                 picked.extend(snap[idx] if -len(snap) <= idx < len(snap) else (("", True),))
                                 flat = [el for slot in snap for el in slot]
                                 if -len(flat) <= idx < len(flat):
                                     picked.append(flat[idx])
+                                    if slot_reordered:
+                                        # a capped slot may hold its complete choices ahead of incomplete ones, so the
+                                        # original-order flat[idx..] span is not reproducible by position alone; union in
+                                        # every complete element of the flat so nothing the plain slice picked is lost
+                                        # (regalia-kms-wrsh.10)
+                                        picked.extend(el for el in flat if el[1])
                                 if idx >= 0:
                                     extra = sum(max(0, len(slot) - 1) for slot in snap[:idx])
                                     picked.extend(flat[idx:min(len(flat), idx + extra + 1)])
@@ -2501,7 +2508,7 @@ def _apply_array_assigns(assigns, variables, assigned):
         merged_all = list(dict.fromkeys(prior_list + scalar_add))
         if len(merged_all) > _ARRAY_ELEM_CAP:
             truncated = True
-        merged = merged_all[:_ARRAY_ELEM_CAP]
+        merged = _cap_keep_concrete(merged_all, _ARRAY_ELEM_CAP)
         variables[arr_name] = merged[0] if len(merged) == 1 else merged
         variables[("may_be_unset", arr_name)] = True
         if truncated or elem_cap:
