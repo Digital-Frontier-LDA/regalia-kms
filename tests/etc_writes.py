@@ -1085,15 +1085,16 @@ def _extract_functions(lines):
 
 def _commands(line):
     """The (chunk, isolated) command chunks in a line: the runs of code between the separators that are OUTSIDE
-    quotes. A command substitution ($( ... ) or `...`), a subshell (( ... )), or a pipeline stage (a | b) executes
-    in a child shell: each body is emitted with isolated=True so its assignments cannot overwrite the parent's
-    variables; a ';' or a '|' inside a QUOTED word is data, not a separator (regalia-kms-r1s.7). Each substitution's
-    or subshell's body is carved out at its own closing ')' / '`' so a stray ')' is not glued to its last word."""
+    quotes. A command substitution ($( ... ) or `...`), a process substitution (<(...)), a subshell (( ... )), or a
+    pipeline stage (a | b) executes in a child shell: each body is emitted with isolated=True so its assignments
+    cannot overwrite the parent's variables; a ';' or a '|' inside a QUOTED word is data, not a separator
+    (regalia-kms-r1s.7). Each substitution's or subshell's body is carved out at its own closing ')' / '`' so a
+    stray ')' is not glued to its last word."""
     spans = _quoted_spans(line)
-    parts, start, i, n = [], 0, 0, len(line)
+    parts, cur, start, i, n = [], [], 0, 0, len(line)
     in_pipe, stage_start = False, 0
     while i < n:
-        if i == start:
+        if i == start and not cur:
             while i < n and line[i] in " \t":
                 i += 1
             start = i
@@ -1121,11 +1122,22 @@ def _commands(line):
                     i = e
                     break
             continue
+        if c == "<" and i + 1 < n and line[i + 1] == "(":
+            if i > start:
+                cur.append(line[start:i])
+            cur.append("/dev/fd/0")
+            end = _skip_substitution(line, i)
+            closed = end - 1 >= i + 2 and line[end - 1] == ")"
+            parts.append((line[i + 2:end - 1 if closed else end], True))
+            start = i = end
+            continue
         if (c == "$" and i + 1 < n and line[i + 1] == "(") or c == "`":
             # the prefix before the substitution (an assignment, as in x="$(...)") stays its own part; then the body
             # is scanned in an isolated child scope so its assignments never overwrite the parent's
-            if i > start:
-                parts.append((line[start:i], in_pipe))
+            chunk = "".join(cur) + line[start:i]
+            cur = []
+            if chunk:
+                parts.append((chunk, in_pipe))
             open_len = 2 if c == "$" else 1
             end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
             # the body ends before its closing ')' / '`' only when it CLOSES: an unclosed one runs to the line's end,
@@ -1135,10 +1147,12 @@ def _commands(line):
             start = i = end
             continue
         if c == "(" and not (i + 1 < n and line[i + 1] == "("):
-            prefix = line[start:i].strip()
+            prefix = ("".join(cur) + line[start:i]).strip()
             if not prefix or prefix in WRAPPERS:
-                if i > start:
-                    parts.append((line[start:i], in_pipe))
+                chunk = "".join(cur) + line[start:i]
+                cur = []
+                if chunk:
+                    parts.append((chunk, in_pipe))
                 end = _skip_substitution(line, i)
                 closed = end - 1 >= i + 1 and line[end - 1] == ")"
                 parts.append((line[i + 1:end - 1 if closed else end], True))
@@ -1147,7 +1161,9 @@ def _commands(line):
         m = SEPARATOR.match(line, i)
         if m:
             is_pipe = m.group(0) == "|"
-            parts.append((line[start:i], in_pipe or is_pipe))
+            chunk = "".join(cur) + line[start:i]
+            cur = []
+            parts.append((chunk, in_pipe or is_pipe))
             if is_pipe:
                 for k in range(stage_start, len(parts)):
                     parts[k] = (parts[k][0], True)
@@ -1156,7 +1172,7 @@ def _commands(line):
             start = i = m.end()
             continue
         i += 1
-    parts.append((line[start:], in_pipe))
+    parts.append(("".join(cur) + line[start:], in_pipe))
     return [(p, iso) for p, iso in parts if p.strip()]
 
 
