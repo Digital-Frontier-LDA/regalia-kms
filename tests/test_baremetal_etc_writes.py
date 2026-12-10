@@ -896,6 +896,11 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nx=/tmp/a\ncase "$1" in a) x=/etc/regalia/node.json;; esac\nb=("$x" /tmp/s)\necho x > "${b[1]}"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # unindexed array numeric index may be out of range, leaving the prefix empty before a /etc suffix (wrsh)
+    ("shell unindexed array out-of-range slot keeps the suffix write (wrsh)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=/tmp/a\na=($x)\necho x > "${a[7]}/etc/regalia/node.json"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1141,6 +1146,7 @@ class EtcWrites(unittest.TestCase):
             ("array ${b[0]}", "b=(/etc/regalia/node.json /tmp/s)\n", 'echo x > "${b[0]}"\n', "b"),
             ("array ${b[1]} via $x", "x=/tmp/a\n", 'b=("$x" /etc/regalia/node.json)\necho x > "${b[1]}"\n', "x"),
             ("array ${b[1]}", "b=(/tmp/a /etc/regalia/node.json)\n", 'echo x > "${b[1]}"\n', "b"),
+            ("unindexed array ${a[7]} suffix", "x=/tmp/a\n", 'a=($x)\necho x > "${a[7]}/etc/regalia/node.json"\n', "x"),
             ("array scalar $b", "x=/etc/regalia/node.json\n", 'b=("$x")\necho x > "$b"\n', "x"),
             ("array ${b[@]}", "b=(/etc/regalia/node.json /tmp/s)\n", 'rm -f "${b[@]}"\n', "b"),
             ("for-loop over array", "b=(/tmp/s /etc/regalia/node.json)\n", 'for f in "${b[@]}"; do echo x > "$f"; done\n', "b"),
