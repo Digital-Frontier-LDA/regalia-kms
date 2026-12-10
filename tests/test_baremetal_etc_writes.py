@@ -716,6 +716,21 @@ MUTANTS = [
         '  done\n'
         'done\n'),
      "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
+    # word expansion product cap must fail closed even with a .. tail or unnormalized /etc// prefix (jm0l review 814-324ab25)
+    ("shell word expansion product past cap with .. tail fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor a in ' + ' '.join('/etc/a%02d' % i for i in range(1, 13)) + '; do\n'
+        '  for b in ' + ' '.join('x%02d' % i for i in range(1, 13)) + '; do\n'
+        '    echo x > "$a/$b/../../regalia/node.json"\n'
+        '  done\n'
+        'done\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell word expansion product past cap with unnormalized /etc//regalia prefix fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor a in ' + ' '.join('/etc/a%02d' % i for i in range(1, 12)) + ' /etc//regalia; do\n'
+        '  for b in ' + ' '.join('x%02d' % i for i in range(1, 13)) + '; do\n'
+        '    echo x > "$a/$b"\n'
+        '  done\n'
+        'done\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -813,6 +828,15 @@ NO_OPS = [
         '  for f in a b c d e f; do\n'
         '    mv "$x/$f" "/tmp/out/$f"\n'
         '  done\n'
+        'done\n')),
+    # two separate for-f loops each under the cap (union over it) writing only /tmp pass via loop scoping (jm0l)
+    ("shell two separate for-f loops under cap writing /tmp pass (jm0l)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in ' + ' '.join('/tmp/a%02d' % i for i in range(1, 21)) + '; do\n'
+        '  echo x > "$f"\n'
+        'done\n'
+        'for f in ' + ' '.join('/tmp/b%02d' % i for i in range(1, 21)) + '; do\n'
+        '  echo x > "$f"\n'
         'done\n')),
 ]
 
