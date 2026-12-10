@@ -1115,6 +1115,7 @@ def _mask_cmdsubst(text):
                 out.append(c)
                 i += 1
             elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                # also masks $(( )) arithmetic to unknown (additive pass by design)
                 end, closed = _skip_substitution_checked(text, i)
                 if closed:
                     out.append("$?")
@@ -1148,6 +1149,7 @@ def _mask_cmdsubst(text):
             i += 1
             continue
         if c == "$" and i + 1 < n and text[i + 1] == "(":
+            # also masks $(( )) arithmetic to unknown (additive pass by design)
             end, closed = _skip_substitution_checked(text, i)
             if closed:
                 out.append("$?")
@@ -2556,6 +2558,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 )
                 if not child:
                     for k, v in in_rich.items():
+                        # identity (not ==): skip only the untouched temp-binding list; an in-body mutation builds a new list
                         if k not in temp_names and temp_arr_snaps.get(k) is not v:
                             rich_vars[k] = v
                     for vname in temp_names:
