@@ -64,7 +64,10 @@ def signed_record(root):
 def site():
     return {"schema": sitecfg.SCHEMA, "site": "staging", "host_ipv4": "192.0.2.10", "kms_port": 8443, "ssh_port": 22,
             "client_cidrs": ["198.51.100.0/24"], "monitoring_cidrs": ["203.0.113.128/32"], "admin_cidrs": ["203.0.113.0/28"],
-            "outbound": [{"name": "audit", "cidr": "203.0.113.192/32", "proto": "tcp", "port": 6514}],
+            # the NTS servers are names: a resolver over udp and tcp port 53, as site.example.json (regalia-kms-r1s.14)
+            "outbound": [{"name": "audit", "cidr": "203.0.113.192/32", "proto": "tcp", "port": 6514},
+                         {"name": "dns", "cidr": "203.0.113.194/32", "proto": "udp", "port": 53},
+                         {"name": "dns-tcp", "cidr": "203.0.113.194/32", "proto": "tcp", "port": 53}],
             "time": {"nts": [{"name": "nts.netnod.se", "cidrs": ["194.58.200.0/24"]}, {"name": "ptbtime1.ptb.de", "cidrs": ["192.53.103.0/24"]}]},
             "boot_mesh": {"node_id": NODE, "interface": "wg-unlock", "listen_port": 51820, "address": "10.89.0.1", "unlock_port": 7443,
                           "nic_mac": "52:54:00:12:34:56", "prefix": 24, "gateway": "192.0.2.1", "peers": [],
@@ -282,6 +285,9 @@ class Outputs(Case):
         tampered("TEST-owner-recipients.txt", b"A" * 40 + b"\n", "TEST-owner-recipients.txt is not them")
         tampered("TEST-ownerauth-%s.value" % NODE, b"00" * 32 + b"\n", "not alder's")
         tampered("TEST-lockout.value", b"short\n", "16-32 printable")
+        # regalia-kms-r1s.14: a site enrol commit would refuse (NTS names, no resolver) is refused here too
+        dns_less = dict(site(), outbound=[o for o in site()["outbound"] if o["name"] not in ("dns", "dns-tcp")])
+        tampered("TEST-site.json", json.dumps(dns_less).encode(), r"TEST-site\.json: time\.nts names .* outbound has no 'dns' entry")
         testgenesis.verify_outputs(self.out, self.root, NODE)
 
     def test_the_root_private_key_is_nowhere_in_the_output(self):
@@ -411,6 +417,20 @@ class Guard(Case):
             read_key.assert_not_called()
         self.assertFalse(os.path.lexists(self.out))
         self.assertEqual(self.generate()["node_id"], NODE)
+
+    def test_a_site_whose_nts_names_cannot_be_resolved_is_refused_before_reading_the_root_key(self):
+        """regalia-kms-r1s.14: enrol commit refuses such a site on the staging host (sitecfg.resolver), so testgenesis refuses
+        it first, by name, before any key is read or any file written."""
+        dns_less = [o for o in site()["outbound"] if o["name"] != "dns"]
+        tcp_less = [o for o in site()["outbound"] if o["name"] != "dns-tcp"]
+        for label, outbound, why in (("no dns entry", dns_less, r"time\.nts names .* by host name and outbound has no 'dns' entry"),
+                                     ("no tcp/53", tcp_less, r"no tcp port 53 entry to the 'dns' server 203\.0\.113\.194/32")):
+            with self.subTest(label):
+                cfg = dict(site(), outbound=outbound)
+                with mock.patch.object(testgenesis, "read_root_private", wraps=testgenesis.read_root_private) as read_key:
+                    self.refused(why, self.generate, site=cfg)
+                    read_key.assert_not_called()
+                self.assertFalse(os.path.lexists(self.out))
 
     def test_generate_refuses_the_device_alias_too(self):
         with mock.patch.object(testgenesis, "read_root_private", wraps=testgenesis.read_root_private) as read_key:
@@ -637,7 +657,8 @@ class CommandLine(Case):
                 "--host-ipv4", "192.0.2.10", "--prefix", "24", "--gateway", "192.0.2.1", "--nic-mac", "52:54:00:12:34:56",
                 "--boot-address", "10.89.0.1", "--owner-underlay", "203.0.113.50", "--owner-address", "10.89.0.9",
                 "--client-cidr", "198.51.100.0/24", "--monitoring-cidr", "203.0.113.128/32", "--admin-cidr", "203.0.113.0/28",
-                "--audit", "203.0.113.192/32:tcp:6514", "--nts", "nts.netnod.se=194.58.200.0/24", "--nts", "ptbtime1.ptb.de=192.53.103.0/24",
+                "--audit", "203.0.113.192/32:tcp:6514", "--outbound", "dns=203.0.113.194/32:udp:53",
+                "--outbound", "dns-tcp=203.0.113.194/32:tcp:53", "--nts", "nts.netnod.se=194.58.200.0/24", "--nts", "ptbtime1.ptb.de=192.53.103.0/24",
                 "--uki", str(image), "--build-record", str(record), "--verified-record-sha256", uki.sha256(record_bytes),
                 "--pcrs", pcrs, "--tpm-firmware-version", "2019102300163636", "--device", DEVICE,
                 "--owner-recipient", TEST_RECIPIENTS[0], "--owner-recipient", TEST_RECIPIENTS[1]]

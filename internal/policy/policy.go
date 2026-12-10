@@ -22,6 +22,10 @@ var (
 	ErrReplay   = errors.New("request nonce already reserved")
 	ErrLimit    = errors.New("durable quota exceeded")
 	ErrSequence = errors.New("Cosmos account sequence is not the next expected value")
+	// ErrOrphanedSlot is the refusal for a slot a below-first-reservation re-anchor orphaned
+	// (regalia-kms-n4xu): the slot was signed before the re-anchor, it stays valid on chain, and
+	// it must never be signed again.
+	ErrOrphanedSlot = errors.New("Cosmos account sequence is an orphaned slot and must never be signed again")
 	// ErrEpoch is the stale-leader refusal (#428): a reservation whose fencing epoch is
 	// below the highest the journal has already recorded comes from a site that was
 	// promoted away from. The quota is a GLOBAL budget on one journal, so a leader that
@@ -475,6 +479,8 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 			return Decision{Code: CodeLimitExceeded, PolicyID: policy.policy.ID, Rule: "quota"}
 		case errors.Is(err, ErrEpoch):
 			return Decision{Code: CodeDenied, PolicyID: policy.policy.ID, Rule: "epoch"}
+		case errors.Is(err, ErrOrphanedSlot):
+			return Decision{Code: CodeDenied, PolicyID: policy.policy.ID, Rule: "orphaned-slot"}
 		case errors.Is(err, ErrSequence):
 			return Decision{Code: CodeDenied, PolicyID: policy.policy.ID, Rule: "sequence"}
 		default:

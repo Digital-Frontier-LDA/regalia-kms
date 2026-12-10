@@ -1035,6 +1035,9 @@ CONFIG_DIR = "/etc/regalia/"
 # profile for chronyd reads /etc/chrony/** and nothing else of /etc. A file of its own: Debian's chrony.conf, a package
 # conffile, is never touched.
 CHRONY_CONF = "/etc/chrony/regalia.conf"   # the same as authtime.CHRONY_CONF (held equal by a test)
+# the resolver for the NTS servers' names (regalia-kms-r1s.14): rendered from the site's outbound "dns" entry by
+# sitecfg.resolv_conf; the image has none (regalia-kms-r1s.6), and /etc/resolv.conf links to its /var name
+RESOLV_CONF = "/etc/resolv.conf"
 
 
 def _same(target, digest):
@@ -1049,9 +1052,9 @@ def _install(journal, step, path, data, prefix=""):
     appears meanwhile, is accepted only if it is byte-for-byte what this step writes (a resumed run); anything
     else is refused and left. Enrolment never overwrites a node's configuration (re-enrolment is #76). `path` is the
     file's /var name (stored, #61): /etc is made from the image at every boot, and its /etc name links there."""
-    config_dir, chrony_conf = stored(CONFIG_DIR.rstrip("/")) + "/", stored(CHRONY_CONF)
-    require((path.startswith(config_dir) or path == chrony_conf) and os.path.normpath(path) == path and "\0" not in path,
-            "%s is not under %s: enrolment writes configuration only there (and %s)" % (path, config_dir, chrony_conf))
+    config_dir, files = stored(CONFIG_DIR.rstrip("/")) + "/", (stored(CHRONY_CONF), stored(RESOLV_CONF))
+    require((path.startswith(config_dir) or path in files) and os.path.normpath(path) == path and "\0" not in path,
+            "%s is not under %s: enrolment writes configuration only there (and %s)" % (path, config_dir, ", ".join(files)))
     target = prefix + path
     digest = hashlib.sha256(data).hexdigest()
     facts = {k: v for k, v in journal.get(step).items() if k not in ("state", "at")}
@@ -1096,21 +1099,156 @@ def _install(journal, step, path, data, prefix=""):
     return digest
 
 
+def enrollable_site(site):
+    """(the validated site, its resolv.conf text or None) (regalia-kms-r1s.14): sitecfg.validate, then sitecfg.resolv_conf,
+    a site whose NTS names could not be resolved (no "dns" entry, or no TCP port 53 beside UDP port 53) REFUSED by name.
+    commit calls it before hold_restore_pending, its first persistent write, so such a site leaves nothing behind, the
+    marker included; install_config calls it again for its direct callers."""
+    from deploy.baremetal import sitecfg
+    validated = sitecfg.validate(site)
+    try:
+        resolv = sitecfg.resolv_conf(validated)
+    except sitecfg.InvalidSite as error:
+        raise Refused("the site configuration cannot be enrolled: %s. Nothing of the configuration was written" % error)
+    return validated, resolv
+
+
 def install_config(journal, node_id, root_key, example, site, prefix=""):
     """Phase 2's configuration: node.json and the site configuration, each where node.json says, and chrony.conf
     (#303), rendered from the site's time.nts by authtime.conf, at CHRONY_CONF, where the shipped chrony drop-in points chronyd (Debian's own
-    /etc/chrony/chrony.conf, a package conffile, is never touched). Each refused if something else is already
-    there. The measurements document is not configuration: commit puts it into the node's store by digest (#332)."""
-    from deploy.baremetal import authtime, sitecfg
-    validated = sitecfg.validate(site)
+    /etc/chrony/chrony.conf, a package conffile, is never touched), and resolv.conf (regalia-kms-r1s.14), rendered from the
+    site's outbound "dns" entry by sitecfg.resolv_conf, at RESOLV_CONF: chronyd resolves the NTS servers' names with it.
+    Each refused if something else is already there. A site whose NTS names could not be resolved (no "dns" entry, or no
+    TCP port 53 beside UDP port 53) is refused by name before any of them is written. The measurements document is not
+    configuration: commit puts it into the node's store by digest (#332)."""
+    from deploy.baremetal import authtime
+    validated, resolv = enrollable_site(site)
     config = node_config(node_id, root_key, example, validated)
     for key in ("site", "measurements"):
         require(config[key].startswith(CONFIG_DIR), "node.json puts %s at %s, outside %s" % (key, config[key], CONFIG_DIR))
     pretty = lambda doc: (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()        # noqa: E731
     _install(journal, "config", stored(config["site"]), pretty(site), prefix)
     _install(journal, "config", stored(CHRONY_CONF), authtime.conf(config["time_servers"]).encode(), prefix)
+    if resolv is not None:              # a site whose NTS servers are all addresses resolves nothing, and needs none
+        _install(journal, "config", stored(RESOLV_CONF), resolv.encode(), prefix)
     _install(journal, "config", stored(NODE_JSON), pretty(config), prefix)
     return config
+
+
+def _check_config_path(path):
+    config_dir, files = stored(CONFIG_DIR.rstrip("/")) + "/", (stored(CHRONY_CONF), stored(RESOLV_CONF))
+    require((path.startswith(config_dir) or path in files) and os.path.normpath(path) == path and "\0" not in path,
+            "%s is not under %s: enrolment writes configuration only there (and %s)" % (path, config_dir, ", ".join(files)))
+
+
+def _require_regular_if_present(target, path):
+    if os.path.lexists(target):
+        require(os.path.isfile(target) and not os.path.islink(target), "%s exists and is not a regular file" % path)
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def _replace_config(path, data, prefix="", chown=None):
+    """Atomically write `data` to `path` (0644, root:root when run as root), replacing any existing regular file.
+    `path` is the file's /var name (stored, #61), confined to CONFIG_DIR, CHRONY_CONF or RESOLV_CONF."""
+    _check_config_path(path)
+    target = prefix + path
+    _require_regular_if_present(target, path)
+    directory = os.path.dirname(target)
+    _ensure_trusted_dir(directory)
+    do_chown = (os.geteuid() == 0) if chown is None else chown
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix="." + os.path.basename(target) + ".rerender-")
+    try:
+        try:
+            _write_all(fd, data)
+            os.fchmod(fd, 0o644)
+            if do_chown:
+                os.fchown(fd, 0, 0)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _remove_config(path, prefix=""):
+    """Remove `path` if present (regular file only, never a symlink), fsyncing its trusted directory."""
+    _check_config_path(path)
+    target = prefix + path
+    if not os.path.lexists(target):
+        return False
+    _require_regular_if_present(target, path)
+    directory = os.path.dirname(target)
+    os.close(_open_trusted(directory))
+    os.unlink(target)
+    dfd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return True
+
+
+def rerender_site(site, prefix="", chown=None):
+    """Re-render the three files enrolment derives from the site configuration (regalia-kms-6beu):
+    chrony.conf (authtime.conf), resolv.conf (sitecfg.resolv_conf, or removed when the site names its NTS
+    servers by address only) and node.json's time_servers (every other node.json field preserved).
+
+    Validates `site` with enrollable_site (the same sitecfg checks as install_config) and validates both the
+    existing and updated node.json before writing or removing anything, so a refused site changes nothing.
+    Each file is written atomically at its /var name (stored, #61), 0644, root:root when run as root."""
+    from deploy.baremetal import authtime, node as node_module
+    validated, resolv = enrollable_site(site)
+    node_stored = stored(NODE_JSON)
+    chrony_stored = stored(CHRONY_CONF)
+    resolv_stored = stored(RESOLV_CONF)
+    node_target = prefix + node_stored
+    require(os.path.lexists(node_target),
+            "%s does not exist: enrol this host before re-rendering its site configuration" % node_stored)
+    for path in (chrony_stored, resolv_stored, node_stored):
+        _check_config_path(path)
+        os.close(_open_trusted(os.path.dirname(prefix + path)))
+    _require_regular_if_present(node_target, node_stored)
+    try:
+        fd = os.open(node_target, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise Refused("%s cannot be read (%s)" % (node_stored, error.strerror)) from None
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), "%s exists and is not a regular file" % node_stored)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as f:
+        current = node_module.validate(membership.load(f.read(node_module.MAX_BYTES + 1), node_module.MAX_BYTES))
+    updated = dict(current, time_servers=[server["name"] for server in validated["time"]["nts"]])
+    node_module.validate(updated)
+    chrony_data = authtime.conf(updated["time_servers"]).encode()
+    resolv_data = None if resolv is None else resolv.encode()
+    node_data = (json.dumps(updated, indent=2, sort_keys=True) + "\n").encode()
+    for path in (chrony_stored, resolv_stored, node_stored):
+        _check_config_path(path)
+        _require_regular_if_present(prefix + path, path)
+    _replace_config(chrony_stored, chrony_data, prefix=prefix, chown=chown)
+    if resolv_data is None:
+        _remove_config(resolv_stored, prefix=prefix)
+    else:
+        _replace_config(resolv_stored, resolv_data, prefix=prefix, chown=chown)
+    _replace_config(node_stored, node_data, prefix=prefix, chown=chown)
+    return {"site": validated["site"], "config": updated, "resolv": resolv}
 
 
 SYNC_USER = "regalia-sync"
@@ -2367,6 +2505,8 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     if boot is not None:                                            # checked before anything is written
         initrd_pub = approved_image(boot["image"], boot["record"], boot["initrd_pub"], boot["system_pub"],
                                     boot["secure_boot_cert"], document, journal.doc["node_id"], run)
+    # regalia-kms-r1s.14: a site whose NTS names cannot be resolved is refused here, before the first write below
+    enrollable_site(site)
     # regalia-kms-dx7.26: a single-node replacement's first persistent write, before node.json
     hold_restore_pending(manifest, prefix + stored(RESTORE_PENDING), prefix + stored(NODE_JSON), bootstrap, out)
     config = install_config(journal, journal.doc["node_id"], root_key, example, site, prefix)
@@ -2627,6 +2767,8 @@ def main(argv=None):
     v.add_argument("--record", required=True)
     v.add_argument("--manifest", required=True, help="the root-signed envelope, or the JSON list of envelopes from epoch 1")
     v.add_argument("--root-key", required=True, help="the membership root's public key, 64 hex")
+    r = sub.add_parser("rerender-site", help="re-render node.json time_servers, chrony.conf and resolv.conf from a new site file")
+    r.add_argument("--site", required=True, help="this host's new site configuration")
     x = sub.add_parser("_aks", help=argparse.SUPPRESS)
     x.add_argument("--config", required=True)
     a = sub.add_parser("_anchor", help=argparse.SUPPRESS)
@@ -2634,6 +2776,21 @@ def main(argv=None):
     a.add_argument("--chain", required=True, choices=["-"], help="always -: the chain comes on standard input")
     a.add_argument("--ownerauth-fd", type=int, help=argparse.SUPPRESS)     # commit's memfd (_owner_fd): commit verified it
     args = ap.parse_args(argv)
+    if args.command == "rerender-site":
+        if os.geteuid() != 0:
+            print("REFUSED: enrolment runs as root, at the host's console", file=sys.stderr)
+            return 2
+        try:
+            from deploy.baremetal import sitecfg
+            site = sitecfg.load(args.site)
+            result = rerender_site(site)
+        except (Refused, membership.Refused, OSError, ValueError, KeyError, TypeError) as error:
+            print("REFUSED: %s" % error, file=sys.stderr)
+            return 1
+        resolv_status = "removed" if result["resolv"] is None else "written"
+        print("RERENDERED from site %s: %s, %s, %s (%s)" % (
+            result["site"], stored(NODE_JSON), stored(CHRONY_CONF), stored(RESOLV_CONF), resolv_status))
+        return 0
     if args.command == "ownerauth":
         try:
             ownerauth.measured_once()             # the value stays off the TPM bus only on measured tools (#414)

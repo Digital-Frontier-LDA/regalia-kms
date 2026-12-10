@@ -114,6 +114,8 @@ func run() error {
 	flag.StringVar(&recoveryFlags.operator, "operator", "", "-recover-cosmos-sequence: the name of the operator running the recovery")
 	flag.StringVar(&recoveryFlags.failedRequestID, "failed-request-id", "", "-recover-cosmos-sequence: the request id of the signature that did not land")
 	flag.BoolVar(&recoveryFlags.acknowledgeOrphans, "acknowledge-orphaned-signatures", false, "-recover-cosmos-sequence: proceed although signatures were issued above the observed sequence; they stay live, and their intents must never be re-requested at another sequence")
+	flag.BoolVar(&recoveryFlags.acknowledgeBelowFirstReservation, "acknowledge-below-first-reservation", false, "-recover-cosmos-sequence: re-anchor the account below the first sequence this journal reserved for it, which is the case of an account whose first request carried a sequence above the chain's; give it only for that case, never for a stale or mistyped observation, which it does not make right; it moves the sequence only back and still requires -acknowledge-orphaned-signatures")
+	flag.BoolVar(&recoveryFlags.acknowledgeOrphanedSlotsExecuted, "acknowledge-orphaned-slots-executed", false, "-recover-cosmos-sequence: proceed although the observed sequence is ahead of the journal's, when every sequence it skips is one this journal signed before a below-first-reservation re-anchor, so those slots were spent on chain; it moves the account forward across the orphaned slots and across nothing else")
 	flag.Parse()
 
 	// AN AUDIT TRAIL NOBODY CAN CHECK IS TAMPER-EVIDENT ONLY IN PRINCIPLE.

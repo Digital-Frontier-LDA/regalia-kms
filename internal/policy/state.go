@@ -44,12 +44,14 @@ type FileState struct {
 	// site that lost its fence without losing its journal.
 	maxEpoch uint64
 	// The sequence recovery state (sequence_recovery.go): accounts recovered to sequence zero, the
-	// lowest and highest sequence ever reserved per account, and each account's last recovery.
+	// lowest and highest sequence ever reserved per account, each account's last recovery, and the
+	// slots a below-first-reservation re-anchor orphaned.
 	zeroAnchored       map[string]struct{}
 	sequenceFloors     map[string]uint64
 	sequenceCeilings   map[string]uint64
 	recoveries         map[string]recoveryMark
 	sequenceRecoveries uint64
+	orphanedSlots      map[string]OrphanedSlotRange
 	closed             bool
 	failed             bool
 	path               string
@@ -356,6 +358,14 @@ func (state *FileState) Reserve(ctx context.Context, reservation Reservation) er
 	}
 	if reservation.Sequence != nil {
 		key := reservation.SequenceKey
+		// THE ORPHANED SLOTS (regalia-kms-n4xu). A below-first-reservation re-anchor orphaned them:
+		// they were signed before the re-anchor, they stay valid on chain, and the journal must
+		// never sign them again. The refusal comes before the sequence rule, so the operator is
+		// told which invariant it is: this slot is spent, not merely out of order.
+		if orphan, orphaned := state.orphanedSlots[key]; orphaned && *reservation.Sequence >= orphan.First && *reservation.Sequence <= orphan.Last {
+			return fmt.Errorf("%w: sequence %d is one of the slots this journal signed before the below-first-reservation re-anchor (%d to %d): it stays valid on chain and must never be signed again",
+				ErrOrphanedSlot, *reservation.Sequence, orphan.First, orphan.Last)
+		}
 		if err := state.requireAnchoredSequence(key, *reservation.Sequence); err != nil {
 			return err
 		}

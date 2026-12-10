@@ -1,5 +1,6 @@
 """regalia-node enrol, phase 2's configuration (#190): node.json from the shipped example with this host's node
-ID and root key, and the site configuration, each refused if something else is already there. The measurements
+ID and root key, the site configuration, chrony.conf (#303) and resolv.conf (regalia-kms-r1s.14), each refused if
+something else is already there. The measurements
 document is not among them: it goes into the node's store by digest (#332, enrol.store_documents). Under a temporary prefix; no TPM."""
 import json
 import os
@@ -38,20 +39,22 @@ class Config(unittest.TestCase):
         args.update(kw)
         return enrol.install_config(self.journal, **args)
 
-    def test_the_three_files_are_written_and_node_json_loads(self):
+    def test_the_four_files_are_written_and_node_json_loads(self):
         config = self.install()
         loaded = node.load(self.prefix + enrol.stored(enrol.NODE_JSON))
         self.assertEqual((loaded["node_id"], loaded["root_key"]), ("a", self.root_key))
-        for path in (enrol.NODE_JSON, config["site"], enrol.CHRONY_CONF):
+        for path in (enrol.NODE_JSON, config["site"], enrol.CHRONY_CONF, enrol.RESOLV_CONF):
             st = os.stat(self.prefix + enrol.stored(path))
             self.assertEqual(stat.S_IMODE(st.st_mode), 0o644, path)
         self.assertFalse(os.path.exists(self.prefix + config["measurements"]), "#332: no single measurements file")
         # #61: on /var, at the /etc names' /var names (/etc is made from the image at every boot); nothing under /etc
         self.assertEqual(enrol.stored(enrol.NODE_JSON), "/var/lib/regalia-etc/regalia/node.json")
         self.assertEqual(enrol.stored(enrol.CHRONY_CONF), "/var/lib/regalia-etc/chrony/regalia.conf")
+        self.assertEqual(enrol.stored(enrol.RESOLV_CONF), "/var/lib/regalia-etc/resolv.conf")
         self.assertFalse(os.path.lexists(self.prefix + "/etc"), "enrolment wrote under /etc")
         recorded = self.journal.get("config")
-        self.assertEqual(set(recorded) - {"state", "at"}, {enrol.stored(p) for p in (enrol.NODE_JSON, config["site"], enrol.CHRONY_CONF)})
+        self.assertEqual(set(recorded) - {"state", "at"},
+                         {enrol.stored(p) for p in (enrol.NODE_JSON, config["site"], enrol.CHRONY_CONF, enrol.RESOLV_CONF)})
         # again, as a resumed run: the same bytes are accepted, nothing is rewritten
         before = os.stat(self.prefix + enrol.stored(enrol.NODE_JSON)).st_mtime_ns
         self.install()
@@ -72,6 +75,48 @@ class Config(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in conf.splitlines() if line.startswith("server ")], names)
         rules = firewall.render(sitecfg.validate(self.site))
         self.assertEqual(sorted({line.split('"time: ')[1].split(",")[0] for line in rules.splitlines() if '"time: ' in line}), sorted(names))
+
+    def test_resolv_conf_is_rendered_from_the_site_s_dns_entry(self):
+        """regalia-kms-r1s.14: one nameserver line, the address of the site's outbound "dns" entry, rendered as firewall.py
+        renders the ruleset (sitecfg.resolv_conf); the image has none, and /etc/resolv.conf links here."""
+        from deploy.baremetal import sitecfg
+        self.install()
+        with open(self.prefix + enrol.stored(enrol.RESOLV_CONF)) as f:
+            text = f.read()
+        self.assertEqual(text, sitecfg.resolv_conf(sitecfg.validate(self.site)))
+        self.assertIn("\nnameserver 203.0.113.194\n", "\n" + text)
+
+    def test_a_site_whose_names_cannot_be_resolved_is_refused_by_name_and_nothing_is_written(self):
+        """regalia-kms-r1s.14: NTS servers named by host name and no "dns" entry, or a "dns" server without TCP port 53 beside
+        UDP port 53: refused, naming what is missing, before any of the configuration is written."""
+        dns_less = [o for o in self.site["outbound"] if o["name"] != "dns"]
+        tcp_less = [o for o in self.site["outbound"] if o["name"] != "dns-tcp"]
+        for label, outbound, why in (("no dns entry", dns_less, r"time\.nts names .* by host name and outbound has no 'dns' entry"),
+                                     ("no tcp/53", tcp_less, r"no tcp port 53 entry to the 'dns' server 203\.0\.113\.194/32")):
+            with self.subTest(label):
+                self.site = dict(example("site.example.json"), outbound=outbound)
+                with self.assertRaisesRegex(enrol.Refused, why):
+                    self.install()
+                self.assertFalse(os.path.exists(self.prefix), "something was written before the refusal")
+
+    def test_a_site_whose_nts_servers_are_addresses_writes_no_resolv_conf(self):
+        import ipaddress
+        for server in self.site["time"]["nts"]:
+            server["name"] = str(ipaddress.ip_network(server["cidrs"][0])[1])
+        self.site["outbound"] = [o for o in self.site["outbound"] if o["port"] != 53]
+        self.install()
+        self.assertFalse(os.path.lexists(self.prefix + enrol.stored(enrol.RESOLV_CONF)))
+        self.assertTrue(os.path.isfile(self.prefix + enrol.stored(enrol.NODE_JSON)))
+
+    def test_a_resolv_conf_already_there_is_never_replaced(self):
+        target = self.prefix + enrol.stored(enrol.RESOLV_CONF)
+        os.makedirs(os.path.dirname(target))
+        with open(target, "w") as f:
+            f.write("nameserver 192.0.2.53\n")
+        with self.assertRaisesRegex(enrol.Refused, "/var/lib/regalia-etc/resolv.conf already exists with other content"):
+            self.install()
+        with open(target) as f:
+            self.assertEqual(f.read(), "nameserver 192.0.2.53\n")
 
     def test_a_chrony_conf_already_there_is_never_replaced(self):
         target = self.prefix + enrol.stored(enrol.CHRONY_CONF)

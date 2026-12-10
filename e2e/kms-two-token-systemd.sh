@@ -55,9 +55,14 @@ sudo -n true 2>/dev/null || die "needs sudo"
 MODULE=""; for c in /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so /usr/lib/opensc-pkcs11.so /usr/lib/x86_64-linux-gnu/pkcs11/opensc-pkcs11.so; do [ -f "$c" ] && MODULE="$c" && break; done
 [ -n "$MODULE" ] || die "opensc-pkcs11.so not found"
 ETC=/etc/regalia-kms; STATE=/var/lib/regalia-kms; UNITDIR=/etc/systemd/system; SVC=regalia-kms.service
-RULE=/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules
+RULE=/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules
+# where an earlier version of this script installed it: a file left there shadows the rule under test (polkit reads /etc
+# first, by name) and os_probe refuses it, so such a host is refused here, before anything is made; never written nor removed
+OLD_RULE=/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules
+{ ! sudo test -e "$OLD_RULE" && ! sudo test -L "$OLD_RULE"; } || die "this machine still has $OLD_RULE (an earlier install): it would shadow the rule under test; remove it by hand first"
 for existing in "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms "$RULE"; do
-  # asked as root: /etc/polkit-1/rules.d is not readable by an ordinary user
+  # asked as root: a polkit rules directory need not be readable by an ordinary user. The rule goes where the
+  # image has it (build-rootfs.sh, regalia-kms-r1s.9), where os_probe reads it
   { ! sudo test -e "$existing" && ! sudo test -L "$existing"; } || die "this machine already has $existing: somebody's installation, and the cleanup would delete it"
 done
 echo "kms-two-token-systemd: $(systemctl --version | head -1), kernel $(uname -r), pcscd $(dpkg-query -W -f='${Version}' pcscd 2>/dev/null || echo '?'), OpenSC $(dpkg-query -W -f='${Version}' opensc-pkcs11 2>/dev/null || echo '?'), AppArmor $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo absent)"

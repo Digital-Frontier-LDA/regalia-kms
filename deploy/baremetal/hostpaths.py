@@ -29,7 +29,7 @@ PER_HOST = {
     "/etc/nftables.d/regalia-kms.nft": "the host firewall's ruleset, rendered for this host",
     "/etc/default/prometheus-node-exporter": "node_exporter's ARGS, rendered from the site configuration",
     "/etc/resolv.conf": "the resolver: this site's DNS server (the site configuration's \"dns\" outbound entry), for the "
-                        "NTS servers' names",
+                        "NTS servers' names, rendered at enrolment (sitecfg.resolv_conf)",
 }
 
 
