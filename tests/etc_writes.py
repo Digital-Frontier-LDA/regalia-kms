@@ -258,7 +258,7 @@ OWN_WRITERS = {"_install", "_write_private", "_atomic_json", "_atomic_write", "a
                "_ensure_trusted_dir", "_safe_directory", "write"}
 WRITING_FLAGS = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"}
 SHELL_WRITERS = {"cp", "mv", "install", "ln", "mkdir", "mktemp", "tee", "touch", "rm", "chmod", "chown", "truncate",
-                 "systemd-creds", "ssh-keygen", "rsync", "dd", "sed"}
+                 "systemd-creds", "ssh-keygen", "rsync", "dd", "sed", "find"}
 # a copy READS its source and writes its destination (regalia-kms-r1s.7); a move writes both
 COPY_COMMANDS = {"cp", "install"}
 
@@ -355,6 +355,17 @@ def _written_args(command, words):
     if command == "sed":                    # only in place
         return [i for i, w in enumerate(words) if w is None or not w.startswith("-")] if any(
             w and (w == "-i" or w.startswith("-i") or w == "--in-place") for w in words) else []
+    if command == "find":                   # only -delete writes, on its starting-point paths (regalia-kms-jm0l)
+        if "-delete" not in words:
+            return []
+        paths = []
+        for i, w in enumerate(words):
+            if not paths and w in ("-H", "-L", "-P"):
+                continue
+            if w is not None and (w.startswith("-") or w in ("(", ")", "!", ",")):
+                break
+            paths.append(i)
+        return paths
     if command in COPY_COMMANDS:            # a copy READS its source: it writes its destination (regalia-kms-r1s.7)
         return _copy_written(command, words)
     return [i for i, w in enumerate(words) if w is None or not w.startswith("-") or "/" in w]
@@ -1177,6 +1188,7 @@ def _commands(line):
 
 
 SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
+PYTHONS = {"python", "python3"}
 
 
 def _double_quote_closed(text, k, end):
@@ -1262,6 +1274,33 @@ def _inline_script(words):
         rest = rest[1:]
     if rest and rest[0] == "eval":
         return " ".join(unquote(w) for w in rest[1:]), False
+    return None
+
+
+def _inline_python(words, variables, assigned):
+    """Inline Python source from `python3 ... -c 'code'`, or None (regalia-kms-jm0l)."""
+    for i, w in enumerate(words[:-1]):
+        if re.fullmatch(r"-[A-Za-z]*c", w.strip("\"'")) and any(
+                os.path.basename(x.strip("\"'")) in PYTHONS for x in words[:i]):
+            raw = words[i + 1]
+            if raw and raw[0] in "\"'" and (len(raw) < 2 or raw[-1] != raw[0]):
+                return None
+            if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+                return raw[1:-1]
+            if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+                body = re.sub(r'\\(["\\$`])', r"\1", raw[1:-1])
+
+                def _sub_var(m):
+                    vname = m.group(1) or m.group(2)
+                    if vname and vname in variables:
+                        val = variables[vname]
+                        t, ok = val[0] if isinstance(val, list) else val
+                        if ok:
+                            return t
+                    return "_shell_var"
+
+                return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\{[^}]*\}", _sub_var, body)
+            return raw
     return None
 
 
@@ -1712,6 +1751,12 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
             script, child = inline
             _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1,
                        functions, call_stack)
+        py_body = _inline_python(words, variables, assigned)
+        if py_body is not None:
+            for f in scan_python_tree({name: py_body}):
+                adjusted = f._replace(line=number, how="python3 -c: " + f.how)
+                if adjusted not in findings:
+                    findings.append(adjusted)
         if functions and command_name in functions and command_name not in call_stack:
             call_vars = {k: v for k, v in variables.items() if not (isinstance(k, str) and k.isdigit())}
             for idx, raw_arg in enumerate(words[1:10], 1):
