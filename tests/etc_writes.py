@@ -2332,22 +2332,13 @@ def _apply_array_assigns(assigns, variables, assigned):
         snaps = list(variables.get(("array", arr_name), []))
         if op == "+=":
             if snaps:
-                orig_last = snaps[-1]
-                temp_base = variables.get(("temp_array_base", arr_name))
-                if temp_base is not None and temp_base != orig_last:
-                    t_combined = list(temp_base) + new_slots
-                    if len(t_combined) > _ARRAY_ELEM_CAP:
+                for snap in list(snaps):
+                    combined = list(snap) + new_slots
+                    if len(combined) > _ARRAY_ELEM_CAP:
                         truncated = True
-                    t_extended = tuple(t_combined[:_ARRAY_ELEM_CAP])
-                    if t_extended not in snaps:
-                        snaps.append(t_extended)
-                    variables[("temp_array_base", arr_name)] = t_extended
-                combined = list(orig_last) + new_slots
-                if len(combined) > _ARRAY_ELEM_CAP:
-                    truncated = True
-                extended = tuple(combined[:_ARRAY_ELEM_CAP])
-                if extended not in snaps:
-                    snaps.append(extended)
+                    extended = tuple(combined[:_ARRAY_ELEM_CAP])
+                    if extended not in snaps:
+                        snaps.append(extended)
             else:
                 base_slots = []
                 if prior_list:
@@ -2364,7 +2355,6 @@ def _apply_array_assigns(assigns, variables, assigned):
                 if extended not in snaps:
                     snaps.append(extended)
         else:
-            variables.pop(("temp_array_base", arr_name), None)
             snap = tuple(new_slots)
             if snap not in snaps:
                 snaps.append(snap)
@@ -2375,11 +2365,19 @@ def _apply_array_assigns(assigns, variables, assigned):
         if pos_unknown:
             variables[("array_unindexed", arr_name)] = True
         if variables.get(("array_unindexed", arr_name)):
-            scalar_add = [el for slot in new_slots for el in slot] if new_slots else (
-                [el for slot in snaps[-1] for el in slot] if snaps and snaps[-1] else [("", True)]
-            )
+            if new_slots:
+                scalar_add = [el for slot in new_slots for el in slot]
+            else:
+                scalar_add = list(dict.fromkeys(el for snap in snaps for slot in snap for el in slot))
+                if not snaps or any(not snap for snap in snaps):
+                    scalar_add.append(("", True))
         else:
-            scalar_add = list(new_slots[0]) if new_slots else (list(snaps[-1][0]) if snaps and snaps[-1] else [("", True)])
+            if new_slots:
+                scalar_add = list(new_slots[0])
+            else:
+                scalar_add = list(dict.fromkeys(el for snap in snaps if snap for el in snap[0]))
+                if not snaps or any(not snap for snap in snaps):
+                    scalar_add.append(("", True))
         merged_all = list(dict.fromkeys(prior_list + scalar_add))
         if len(merged_all) > _ARRAY_ELEM_CAP:
             truncated = True
@@ -2554,17 +2552,11 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     if ("array", vname) in rich_vars:
                         orig_snaps = list(rich_vars[("array", vname)])
                         new_slot0 = tuple(vals)
-                        # the temporary slot-0 variants come FIRST and the originals LAST, and the last
-                        # variant is recorded under ("temp_array_base", vname) so an in-body a+=(...)
-                        # extends BOTH the last original and its temporary slot-0 variant (regalia-kms-wrsh.4)
-                        variants = [(new_slot0,) + snap[1:] for snap in orig_snaps]
                         snaps = list(dict.fromkeys(
-                            [v for v in variants if v not in orig_snaps] + orig_snaps
+                            orig_snaps + [(new_slot0,) + snap[1:] for snap in orig_snaps]
                         ))
                         in_rich[("array", vname)] = snaps
                         temp_arr_snaps[("array", vname)] = snaps
-                        if variants:
-                            in_rich[("temp_array_base", vname)] = variants[-1]
                 _scan_code(
                     script, number, name,
                     dict(floor_vars),
@@ -2574,8 +2566,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     mask=mask,
                 )
                 if not child:
-                    for vname in temp_names:
-                        in_rich.pop(("temp_array_base", vname), None)
                     for k, v in in_rich.items():
                         # identity (not ==): skip only the untouched temp-binding list; an in-body mutation builds a new list
                         if k not in temp_names and temp_arr_snaps.get(k) is not v:
