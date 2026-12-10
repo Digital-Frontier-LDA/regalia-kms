@@ -891,6 +891,11 @@ MUTANTS = [
     ("shell conditional unset array does not shift subsequent array slot write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(/tmp/a)\nif false; then unset a; fi\nb=("${a[0]}" /etc/regalia/node.json)\necho x > "${b[1]}"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # review-815-938ffa04 reproducer: MUST-1 (indexed read must also retain old flattened-position reports)
+    ("shell indexed array read retains flattened-position report from multi-choice prior slot (wrsh)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=/tmp/a\ncase "$1" in a) x=/etc/regalia/node.json;; esac\nb=("$x" /tmp/s)\necho x > "${b[1]}"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1128,6 +1133,28 @@ class EtcWrites(unittest.TestCase):
                 self.assertTrue(unparsed, "expected (unparsed) finding for %r, got %r" % (snippet, found))
                 self.assertTrue(any(expected_reason in f.how for f in unparsed),
                                 "expected reason %r in %r" % (expected_reason, unparsed))
+
+    def test_conditional_unset_never_removes_a_finding(self):
+        cases = [
+            ("scalar $x", "x=/etc/regalia/node.json\n", 'echo x > "$x"\n', "x"),
+            ("array ${b[0]} via $x", "x=/etc/regalia/node.json\n", 'b=("$x")\necho x > "${b[0]}"\n', "x"),
+            ("array ${b[0]}", "b=(/etc/regalia/node.json /tmp/s)\n", 'echo x > "${b[0]}"\n', "b"),
+            ("array ${b[1]} via $x", "x=/tmp/a\n", 'b=("$x" /etc/regalia/node.json)\necho x > "${b[1]}"\n', "x"),
+            ("array ${b[1]}", "b=(/tmp/a /etc/regalia/node.json)\n", 'echo x > "${b[1]}"\n', "b"),
+            ("array scalar $b", "x=/etc/regalia/node.json\n", 'b=("$x")\necho x > "$b"\n', "x"),
+            ("array ${b[@]}", "b=(/etc/regalia/node.json /tmp/s)\n", 'rm -f "${b[@]}"\n', "b"),
+            ("for-loop over array", "b=(/tmp/s /etc/regalia/node.json)\n", 'for f in "${b[@]}"; do echo x > "$f"; done\n', "b"),
+            ("cp destination", "d=/etc/regalia/node.json\n", 'cp /tmp/a "$d"\n', "d"),
+            ("systemctl verb", "v=enable\n", 'systemctl "$v" x.service\n', "v"),
+        ]
+        for label, prefix, suffix, var in cases:
+            with self.subTest(case=label):
+                base = {(f.path, f.entry, f.how) for f in etc_writes.scan_shell(prefix + suffix, "test.sh")}
+                self.assertTrue(base, "baseline %r produced no finding" % label)
+                with_unset = {(f.path, f.entry, f.how) for f in etc_writes.scan_shell(
+                    prefix + "if false; then unset %s; fi\n" % var + suffix, "test.sh")}
+                self.assertTrue(base <= with_unset,
+                                "conditional unset of %s dropped findings for %r: %r -> %r" % (var, label, base, with_unset))
 
     def test_python_syntax_error_fails_closed(self):
         with self.assertRaises(AssertionError):
