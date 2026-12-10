@@ -1098,6 +1098,72 @@ def _unclosed_substitutions(text):
     return list(dict.fromkeys(reasons))
 
 
+def _mask_cmdsubst(text):
+    """Replace closed $(...) and `...` command substitutions (outside single quotes) with `$?` so surrounding
+    commands keep words after the substitution and assignments record an unknown value rather than empty
+    (regalia-kms-wrsh.1)."""
+    out, i, n, in_double = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if in_double:
+            if c == '"':
+                in_double = False
+                out.append(c)
+                i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                end, closed = _skip_substitution_checked(text, i)
+                if closed:
+                    out.append("$?")
+                    i = end
+                else:
+                    out.append(c)
+                    i += 1
+            elif c == "`":
+                end, closed = _skip_backticks_checked(text, i)
+                if closed:
+                    out.append("$?")
+                    i = end
+                else:
+                    out.append(c)
+                    i += 1
+            else:
+                out.append(c)
+                i += 1
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                out.append(text[i:])
+                break
+            out.append(text[i:end + 1])
+            i = end + 1
+            continue
+        if c == '"':
+            in_double = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end, closed = _skip_substitution_checked(text, i)
+            if closed:
+                out.append("$?")
+                i = end
+                continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            if closed:
+                out.append("$?")
+                i = end
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def _in_spans(spans, position):
     """Whether a position is inside one of the spans."""
     return any(start <= position < end for start, end in spans)
@@ -2121,6 +2187,10 @@ def _scan_shell(text, name, depth=0):
     for f in _scan_lines(_logical_lines(code, join_strings=False), name):
         if f not in findings:
             findings.append(f)
+    if any("$(" in line or "`" in line for _, line in joined):
+        for f in _scan_lines(joined, name, mask=True):
+            if f not in findings:
+                findings.append(f)
     if body_lines:
         code_lines = code.splitlines()
         total = max(len(code_lines), max(body_lines))
@@ -2348,7 +2418,7 @@ def _pop_for_loop(loop_stack, rich_vars):
     return True
 
 
-def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset(), loop_stack=None):
+def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset(), loop_stack=None, mask=False):
     """Scan a shell line or inline script command by command under TWO variable environments (regalia-kms-jm0l):
     - FLOOR (`floor_vars`): exact 622a077 scalar semantics. Bindings from constructs added after 622a077
       (for-loop variables, array assignments `a=(...)`/`a+=(...)`, and function call-site `$1`..`$9` bindings)
@@ -2409,7 +2479,12 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if iso_words and iso_words[0] in ("for", "while", "until", "select") and not re.search(r"\bdone\b", command):
                 loop_stack.append(None)
             _scan_code(command, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
-                       functions, call_stack, loop_stack=[])
+                       functions, call_stack, loop_stack=[], mask=mask)
+            if not mask and ("$(" in command or "`" in command):
+                masked_cmd = _mask_cmdsubst(command)
+                if masked_cmd != command:
+                    _scan_code(masked_cmd, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
+                               functions, call_stack, loop_stack=[], mask=True)
             continue
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
@@ -2589,6 +2664,8 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         inline = _inline_script(words)
         if inline:
             script, child = inline
+            if mask:
+                script = _mask_cmdsubst(script)
             if temp_assigns:
                 in_rich = dict(rich_vars)
                 temp_names = []
@@ -2609,6 +2686,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     in_rich,
                     assigned, findings, depth + 1, functions, call_stack,
                     loop_stack=[] if child else loop_stack,
+                    mask=mask,
                 )
                 if not child:
                     for k, v in in_rich.items():
@@ -2634,6 +2712,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     dict(rich_vars) if child else rich_vars,
                     assigned, findings, depth + 1, functions, call_stack,
                     loop_stack=[] if child else loop_stack,
+                    mask=mask,
                 )
         py_bodies, py_capped = _inline_python(words, rich_vars, assigned)
         if py_capped:
@@ -2669,10 +2748,12 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             call_loops = []
             for body_no, body_text in functions[command_name]:
                 _scan_code(body_text, body_no, name, call_floor, call_rich, assigned, findings, depth + 1,
-                           functions, next_stack, loop_stack=call_loops)
+                           functions, next_stack, loop_stack=call_loops, mask=mask)
 
 
-def _scan_lines(lines, name):
+def _scan_lines(lines, name, mask=False):
+    if mask:
+        lines = [(number, _mask_cmdsubst(line)) for number, line in lines]
     floor_vars, rich_vars, assigned, findings, loop_stack = {}, {}, set(), [], []
     functions = _extract_functions(lines)
     for _, line in lines:
@@ -2682,7 +2763,7 @@ def _scan_lines(lines, name):
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        _scan_code(line, number, name, floor_vars, rich_vars, assigned, findings, functions=functions, loop_stack=loop_stack)
+        _scan_code(line, number, name, floor_vars, rich_vars, assigned, findings, functions=functions, loop_stack=loop_stack, mask=mask)
     return findings
 
 
