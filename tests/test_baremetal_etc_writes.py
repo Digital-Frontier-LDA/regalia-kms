@@ -812,12 +812,8 @@ MUTANTS = [
     ("shell cp with mixed-quote command-substitution redirection target (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ncp /tmp/a /etc/regalia/node.json > /tmp/foo"$(echo bar)"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell background AND-list assignment does not overwrite parent variable (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\nD=/etc/regalia/node.json\nD=/tmp/out && true &\necho x > "$D"\n'),
-     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell background brace-group assignment does not overwrite parent variable (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\nD=/etc/regalia/node.json\n{ D=/tmp/out; } &\necho x > "$D"\n'),
-     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # background-list isolation mutants (`D=/tmp/out && true &`, `{ D=/tmp/out; } &`, and
+    # `D=/etc/regalia/node.json; { D=/tmp/x; } & echo x > "$D"`) move to the second wrsh slice (background-list scope)
     ("shell unset array before ${a[@]} in systemctl for-loop (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(--runtime)\nunset a\nfor cmd in enable; do\n  systemctl "$cmd" ${a[@]} x.service\ndone\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
@@ -856,8 +852,21 @@ MUTANTS = [
     ("shell redirected brace-group closes before foreground assignment and & (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\n{ true; } >/dev/null; D=/etc/regalia/node.json; sleep 1 &\necho x > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell background brace-group on same line does not overwrite parent variable (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\nD=/etc/regalia/node.json; { D=/tmp/x; } & echo x > "$D"\n'),
+    # review-wrsh-28fb4d2 reproducers: MUST 1 (done ... &), MUST 2 (brace group &), MUST 3 (non-background &)
+    ("shell done && cp ... & scans commands after done (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in a; do\n  :\ndone && cp /tmp/a /etc/regalia/node.json &\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell done | tee ... & scans pipeline stages after done (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in a; do\n  :\ndone | tee /etc/regalia/node.json &\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell background command inside brace group preserves earlier foreground assignment (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\n{ D=/etc/regalia/node.json; sleep 1 & }\necho x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell bitwise & inside arithmetic (( ... )) does not isolate earlier assignment (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json && if (( 1 & 1 )); then echo x > "$D"; fi\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell & inside ${X//&/-} parameter expansion does not isolate earlier assignment (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json && Y=${X//&/-} && echo x > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
