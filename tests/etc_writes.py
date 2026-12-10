@@ -771,6 +771,9 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                                 flat = [el for slot in snap for el in slot]
                                 if -len(flat) <= idx < len(flat):
                                     picked.append(flat[idx])
+                                if idx >= 0:
+                                    extra = sum(max(0, len(slot) - 1) for slot in snap[:idx])
+                                    picked.extend(flat[idx:min(len(flat), idx + extra + 1)])
                             choices = _cap_word(list(dict.fromkeys(picked))) or [("", True)]
                     else:
                         if _cap is not None:
