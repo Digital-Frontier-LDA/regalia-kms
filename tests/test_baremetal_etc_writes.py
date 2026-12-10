@@ -483,6 +483,16 @@ MUTANTS = [
     ('shell case pattern "$(...)" command substitution (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ncase "$1" in\n    "$(rm -f /etc/regalia/node.json)") echo ok ;;\nesac\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # for-loop binding must union with prior values, ignore empty item lists, and keep :- defaults on empty items (jm0l review)
+    ("shell for-loop unions with prior variable binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nf=/etc/regalia/node.json\nif false; then for f in /tmp/safe; do :; done; fi\necho x > "$f"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell empty for-loop does not clobber prior variable binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nf=/etc/regalia/node.json\nfor f in ; do :; done\necho x > "$f"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell for-loop empty item still evaluates :- default (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in ""; do echo x > "${f:-/etc/regalia/node.json}"; done\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
