@@ -530,6 +530,16 @@ MUTANTS = [
         "\n" + "\n".join("sh <<'E%d'" % i for i in range(17)) + "\necho ok\n"
         + "\n".join("E%d" % i for i in range(16, -1, -1)) + "\n"),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # for-loop and array bindings must preserve unset/empty default expansion (jm0l review 2, finding 1)
+    ("shell conditional for-loop preserves :- default (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nif false; then for f in /tmp/safe; do :; done; fi\necho x > "${f:-/etc/regalia/node.json}"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell for-loop empty item preserves - default (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in ""; do echo x > "${f-/etc/regalia/node.json}"; done\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional array append preserves :- default (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nif false; then a+=(/tmp/safe); fi; echo x > "${a:-/etc/regalia/node.json}"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
