@@ -747,21 +747,26 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
             arr = variables.get(("array", arr_name))
             if arr is not None:
                 if idx_str in ("@", "*"):
-                    flat = _cap_word(list(dict.fromkeys(el for snap in arr for el in snap)))
+                    flat = _cap_word(list(dict.fromkeys(el for snap in arr for slot in snap for el in slot)))
                     choices = flat if flat else [("", True)]
                 elif re.fullmatch(r"-?\d+", idx_str):
                     if len(idx_str) <= 10:
-                        idx = int(idx_str)
-                        choices = _cap_word(list(dict.fromkeys(
-                            snap[idx] if -len(snap) <= idx < len(snap) else ("", True)
-                            for snap in arr
-                        ))) or [("", True)]
+                        if variables.get(("array_unindexed", arr_name)):
+                            flat = _cap_word(list(dict.fromkeys(el for snap in arr for slot in snap for el in slot)))
+                            choices = flat if flat else [("", True)]
+                        else:
+                            idx = int(idx_str)
+                            choices = _cap_word(list(dict.fromkeys(
+                                el
+                                for snap in arr
+                                for el in (snap[idx] if -len(snap) <= idx < len(snap) else (("", True),))
+                            ))) or [("", True)]
                     else:
                         if _cap is not None:
                             _cap.append("shell expansion cap")
                         choices = [("", False)]
                 else:
-                    flat = _cap_word(list(dict.fromkeys(el for snap in arr for el in snap)))
+                    flat = _cap_word(list(dict.fromkeys(el for snap in arr for slot in snap for el in slot)))
                     choices = flat if flat else [("", False)]
                 if am.group(3) is not None and variables.get(("may_be_unset", arr_name)):
                     if _depth < 8:
@@ -769,7 +774,7 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                     elif _cap is not None:
                         _cap.append("shell expansion cap")
                 elif am.group(3) is None and variables.get(("may_be_unset", arr_name)):
-                    choices = _cap_word(list(dict.fromkeys([("", False)] + choices)))
+                    choices = _cap_word(list(dict.fromkeys(choices + [("", False)])))
             elif am.group(3) is not None and arr_name not in assigned:
                 if _depth < 8:
                     choices = _expand_all(am.group(3), variables, assigned, _depth + 1, _cap)
@@ -811,7 +816,7 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                     elif _cap is not None:
                         _cap.append("shell expansion cap")
                 elif default is None and variables.get(("may_be_unset", name)):
-                    choices = _cap_word(list(dict.fromkeys([("", False)] + choices)))
+                    choices = _cap_word(list(dict.fromkeys(choices + [("", False)])))
             elif default is not None and name not in assigned and not name.isdigit():
                 if _depth < 8:
                     choices = _expand_all(default, variables, assigned, _depth + 1, _cap)   # ${VAR:-default}: the default, VAR unset
@@ -2193,52 +2198,103 @@ def _extract_array_assigns(text, spans):
     return assigns, "".join(chars)
 
 
+_ARRAY_AT_EXP = re.compile(r"\$\{(?:[A-Za-z_][A-Za-z0-9_]*\[[@*]\][^}]*|[@*])\}|\$[@*]")
+
+
+def _array_word_pos_unknown(raw):
+    """True when a word in an array literal `arr=(...)` may expand to 0 or >1 elements (unquoted expansion/glob
+    or quoted `${arr[@]}` / `$@`), so element indices at or after it cannot be statically trusted."""
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(raw):
+            i += 2
+            continue
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+                i += 1
+                continue
+            if ch == "$" and _ARRAY_AT_EXP.match(raw, i):
+                return True
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch in "$`*?[":
+            return True
+        i += 1
+    return False
+
+
 def _apply_array_assigns(assigns, variables, assigned):
     """Apply extracted `arr=(...)` and `arr+=(...)` assignments to `variables`.
-    Stores historical array snapshots under `("array", arr_name)` so indexed expansions `${arr[i]}` see every
-    historical value at index `i`, not just the first assignment's slot (regalia-kms-jm0l)."""
+    Stores historical array snapshots under `("array", arr_name)` as tuples of per-slot choice tuples so
+    indexed expansions `${arr[i]}` preserve element positions and see every historical value at index `i`
+    (regalia-kms-jm0l, regalia-kms-wrsh)."""
     for arr_name, op, inner in assigns:
-        new_elems = []
+        new_slots = []
         elem_cap = []
         truncated = False
+        pos_unknown = False
         for raw in _split_words(inner):
-            new_elems.extend(_expand_all(raw, variables, assigned, _cap=elem_cap))
-        if len(new_elems) > _ARRAY_ELEM_CAP:
+            new_slots.append(tuple(_expand_all(raw, variables, assigned, _cap=elem_cap)))
+            if _array_word_pos_unknown(raw):
+                pos_unknown = True
+        if len(new_slots) > _ARRAY_ELEM_CAP:
             truncated = True
-            new_elems = new_elems[:_ARRAY_ELEM_CAP]
+            new_slots = new_slots[:_ARRAY_ELEM_CAP]
         prior = variables.get(arr_name)
         prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
         snaps = list(variables.get(("array", arr_name), []))
         if op == "+=":
             if snaps:
-                combined = list(snaps[-1]) + new_elems
+                combined = list(snaps[-1]) + new_slots
                 if len(combined) > _ARRAY_ELEM_CAP:
                     truncated = True
                 extended = tuple(combined[:_ARRAY_ELEM_CAP])
                 if extended not in snaps:
                     snaps.append(extended)
             else:
+                base_slots = []
                 if prior_list:
                     if len(prior_list) > _ARRAY_ELEM_CAP:
                         truncated = True
-                    base_snap = tuple(prior_list[:_ARRAY_ELEM_CAP])
+                    base_slots = [tuple(prior_list[:_ARRAY_ELEM_CAP])]
+                    base_snap = tuple(base_slots)
                     if base_snap not in snaps:
                         snaps.append(base_snap)
-                combined = prior_list + new_elems
+                combined = base_slots + new_slots
                 if len(combined) > _ARRAY_ELEM_CAP:
                     truncated = True
                 extended = tuple(combined[:_ARRAY_ELEM_CAP])
                 if extended not in snaps:
                     snaps.append(extended)
         else:
-            snap = tuple(new_elems)
+            snap = tuple(new_slots)
             if snap not in snaps:
                 snaps.append(snap)
         if len(snaps) > 32:
             truncated = True
             snaps = snaps[:16] + snaps[-16:]
         variables[("array", arr_name)] = snaps
-        scalar_add = [new_elems[0]] if new_elems else ([snaps[-1][0]] if snaps and snaps[-1] else [("", True)])
+        if pos_unknown:
+            variables[("array_unindexed", arr_name)] = True
+        if variables.get(("array_unindexed", arr_name)):
+            scalar_add = [el for slot in new_slots for el in slot] if new_slots else (
+                [el for slot in snaps[-1] for el in slot] if snaps and snaps[-1] else [("", True)]
+            )
+        else:
+            scalar_add = list(new_slots[0]) if new_slots else (list(snaps[-1][0]) if snaps and snaps[-1] else [("", True)])
         merged_all = list(dict.fromkeys(prior_list + scalar_add))
         if len(merged_all) > _ARRAY_ELEM_CAP:
             truncated = True
