@@ -2679,6 +2679,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
     def bind_for_loop(for_words, has_cmdsubst, keep_prior=False):
         items = []
         loop_cap = []
+        ifs_split = False
         for raw in for_words[3:]:
             unquoted = _has_unquoted_expansion(raw)
             for item_text, complete in _expand_all(raw, rich_vars, assigned, _cap=loop_cap):
@@ -2686,18 +2687,30 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     items.extend((part, True) for part in item_text.split())
                 else:
                     items.append((item_text, complete))
+            if unquoted and rich_vars.get(("ifs_assigned",)):
+                # under an assigned IFS an unquoted expansion in the for-list is split on IFS, which this
+                # scanner does not track: the loop variable may take a value the whitespace split above did not
+                # produce, so mark the loop truncated (any write it reaches reports (unparsed)); the
+                # whitespace-split words are kept, a union, never fewer (regalia-kms-wrsh.5)
+                ifs_split = True
         if has_cmdsubst:
             items.append(("", False))
         items = list(dict.fromkeys(items))
-        loop_trunc = has_cmdsubst or bool(loop_cap) or len(items) > _FOR_CAP
+        loop_trunc = has_cmdsubst or bool(loop_cap) or len(items) > _FOR_CAP or ifs_split
         if len(items) > _FOR_CAP:
             items = items[:_FOR_CAP]
+        frame_items = list(items)
+        if ifs_split and ("", False) not in items:
+            # the unknown item is added only after the cap, so it can never evict a concrete item the cap kept;
+            # and it stays out of the loop frame, whose items union with the in-body values on `done`, so it can
+            # never evict an in-body value there either (regalia-kms-wrsh.5, review)
+            items.append(("", False))
         vname = for_words[1]
         has_prior = vname in rich_vars
         prior_val = rich_vars.get(vname)
         prior_unset = bool(rich_vars.get(("may_be_unset", vname)))
         prior_trunc = bool(rich_vars.get(("truncated", vname)))
-        loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, list(items), loop_trunc))
+        loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, frame_items, loop_trunc))
         if items:
             bound = items
             bound_trunc = loop_trunc
@@ -2813,6 +2826,10 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         rich_vars[("truncated", vname)] = True
                     else:
                         rich_vars.pop(("truncated", vname), None)
+                if vname == "IFS":
+                    # a plain IFS=... statement (a command that is nothing but assignments), not a temporary
+                    # binding such as `IFS= read`: from this command on, unquoted for-list expansions split on IFS
+                    rich_vars[("ifs_assigned",)] = True
                 applied = True
         if applied:
             for m in REDIRECT.finditer(command):
