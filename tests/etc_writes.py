@@ -1520,6 +1520,24 @@ def _expanded_choices(word, variables, assigned):
     return choices or [(None,)]
 
 
+def _copy_arg_choices(word, variables, assigned):
+    """Alternative (token, text, complete) word tuples for a single shell argument to a copy command under RICH
+    (regalia-kms-jm0l): `token` is passed to `_copy_written` (None when unresolved and possibly an option or
+    multi-word expansion, keeping `_copy_written` fail-safe); `(text, complete)` is judged if selected."""
+    choices = []
+    unquoted = _has_unquoted_expansion(word)
+    for text, complete in _expand_all(word, variables, assigned):
+        if complete:
+            w = tuple((p, p, True) for p in text.split()) if unquoted else ((text, text, True),)
+        elif not unquoted and text and not text.startswith("-"):
+            w = ((text, text, False),)
+        else:
+            w = ((None, text, False),)
+        if w not in choices:
+            choices.append(w)
+    return choices or [((None, "", False),)]
+
+
 def _heredoc_is_shell(prefix):
     """Whether the command prefix before `<<` invokes a shell (sh, bash, ...), including inside `$(...)`."""
     chunks = _commands(prefix)
@@ -2040,15 +2058,22 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             findings.append(f)
         return
 
+    def record(expanded, complete, how):
+        entry = per_host(expanded, complete)
+        if entry:
+            f = Finding(name, number, expanded + ("" if complete else "..."), entry, how)
+            if f not in findings:
+                findings.append(f)
+
+    def judge_floor(word, how):
+        expanded, complete = _expand_floor(word, floor_vars, assigned)
+        record(expanded, complete, how)
+
     def judge(word, how):
         candidates = [_expand_floor(word, floor_vars, assigned)]
         candidates.extend(_expand_all(word, rich_vars, assigned))
         for expanded, complete in dict.fromkeys(candidates):
-            entry = per_host(expanded, complete)
-            if entry:
-                f = Finding(name, number, expanded + ("" if complete else "..."), entry, how)
-                if f not in findings:
-                    findings.append(f)
+            record(expanded, complete, how)
 
     for command, isolated, conditional in _commands(text):                           # >| is a redirection, not a pipe
         if isolated:
@@ -2140,8 +2165,20 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         findings.append(f)
         if command_name in SHELL_WRITERS:
             args = words[1:]
-            for i in _written_args(command_name, [w.strip("\"'") for w in args]):
-                judge(_strip_path_prefix(args[i]), command_name)
+            if command_name in COPY_COMMANDS:
+                for i in _written_args(command_name, [w.strip("\"'") for w in args]):
+                    judge_floor(_strip_path_prefix(args[i]), command_name)
+                arg_lists = [[]]
+                for raw in args:
+                    per_word = _copy_arg_choices(raw, rich_vars, assigned)
+                    arg_lists = [prefix + list(w) for prefix in arg_lists for w in per_word][:64]
+                for argv in arg_lists:
+                    for i in _copy_written(command_name, [tok for tok, _, _ in argv]):
+                        _, text, complete = argv[i]
+                        record(_strip_path_prefix(text), complete, command_name)
+            else:
+                for i in _written_args(command_name, [w.strip("\"'") for w in args]):
+                    judge(_strip_path_prefix(args[i]), command_name)
         # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
         # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
         # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
