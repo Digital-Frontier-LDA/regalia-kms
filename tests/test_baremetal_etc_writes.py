@@ -495,6 +495,11 @@ NO_OPS = [
         "\nx='line 1\nline 2'\n")),
     ("shell terminated <<EOF and <<-EOF heredocs pass (r1s.7)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         "\ncat <<EOF\nhello\nEOF\ncat <<-TAB\n\thello\n\tTAB\n")),
+    # a comment with an apostrophe or quote after a double-quoted $(...) whose inner double-quoted string holds an
+    # apostrophe (the recovery-key.sh:332/:392 shape) must not count toward quote balance (r1s.7)
+    ("shell comment with apostrophe after double-quoted command substitution passes (r1s.7)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA="$(ask "the installer\'s prompt")"\n# wipes a keyslot\'s key material\necho ok  # single " in comment\n')),
 ]
 
 
