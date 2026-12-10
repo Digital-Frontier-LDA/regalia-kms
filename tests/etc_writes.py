@@ -569,14 +569,16 @@ def _parse(text):
     return ast.parse(text)          # read only below: one parse per distinct text, for the mutants' many scans
 
 
+def _parse_file(rel, text):
+    try:
+        return _parse(text)
+    except SyntaxError as e:
+        raise AssertionError("%s does not parse: %s" % (rel, e)) from e
+
+
 def scan_python_tree(texts, focus=None):
     """{relative path: text} of every deploy module -> findings; in `focus` only (None: all), the constants of all."""
-    trees = {}
-    for rel, text in texts.items():
-        try:
-            trees[rel] = _parse(text)
-        except SyntaxError as e:
-            raise AssertionError("%s does not parse: %s" % (rel, e))
+    trees = {rel: _parse_file(rel, text) for rel, text in texts.items()}
     modules = {}
     resolver = Resolver(modules)
     for _ in range(3):                                # constants that name another module's, to a fixed point
@@ -1488,7 +1490,7 @@ def scan(root=ROOT, overrides=None):
         # a mutant's scan: the files it changed, and every module that imports a changed module (its constants), in
         # full; the rest are the tree as it is, which the clean scan covers
         changed = {Path(rel).stem for rel in overrides if rel.endswith(".py")}
-        focus = set(overrides) | {rel for rel in texts if changed & set(_aliases(_parse(texts[rel])).values())}
+        focus = set(overrides) | {rel for rel in texts if changed & set(_aliases(_parse_file(rel, texts[rel])).values())}
     findings = scan_python_tree(texts, focus)
     for rel, kind in sorted(files.items()):
         if focus is not None and rel not in focus:
