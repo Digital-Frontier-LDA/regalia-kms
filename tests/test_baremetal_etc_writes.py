@@ -708,6 +708,14 @@ MUTANTS = [
         + '; '.join('a = "/tmp/a%d"' % i for i in range(1, 9))
         + '; a = "/etc/regalia"; open(f"{a}/node.json", "w")\'\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # word expansion product past 32 choices must still refuse a dropped /etc/regalia first-expansion choice (jm0l)
+    ("shell mv word expansion product with /etc/regalia past 32-choice cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor x in /tmp/x1 /tmp/x2 /tmp/x3 /tmp/x4 /tmp/x5 /etc/regalia; do\n'
+        '  for f in a b c d e f; do\n'
+        '    mv "$x/$f" "/tmp/out/$f"\n'
+        '  done\n'
+        'done\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -798,6 +806,14 @@ NO_OPS = [
     ("shell multi-line array literal passes (jm0l)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\na=(\n  /tmp/safe\n  /tmp/other\n)\n')),
+    # word expansion product past 32 choices with non-etc prefix passes cleanly (jm0l)
+    ("shell mv word expansion product past 32 choices with non-etc prefix passes (jm0l)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor x in /tmp/x1 /tmp/x2 /tmp/x3 /tmp/x4 /tmp/x5 /tmp/x6; do\n'
+        '  for f in a b c d e f; do\n'
+        '    mv "$x/$f" "/tmp/out/$f"\n'
+        '  done\n'
+        'done\n')),
 ]
 
 
