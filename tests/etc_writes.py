@@ -93,7 +93,27 @@ def systemctl_writes(words):
 
     --runtime writes to /run and --image= names another image, so neither writes here; but --root=/ is THIS host's
     own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system. Option parsing
-    stops at -- (regalia-kms-wrsh): words after -- are operands, never --runtime/--root/--image."""
+    stops at -- (regalia-kms-wrsh): words after -- are operands, never --runtime/--root/--image. A bare --root/--image
+    whose next word is None (regalia-kms-wrsh.9) is judged in BOTH readings: the None is the option's value, or the
+    unquoted expansion supplied NO word (an unset or empty variable), so the FOLLOWING word is the value -- it may
+    itself be --runtime or --root=/; either reading writing wins, so the first reading is never the only one judged."""
+    readings = [words]
+    for i, w in enumerate(words):
+        if w in ("--root", "--image") and i + 1 < len(words) and words[i + 1] is None:
+            readings.append(words[:i + 1] + words[i + 2:])    # the following word is the option's value
+    for reading in readings:
+        verb = _systemctl_write_verb(reading)
+        if verb is not None:
+            return verb
+    return None
+
+
+def _systemctl_write_verb(words):
+    """The verb, when this reading of the words (a bare --root/--image's next word, a None value, kept as its value)
+    writes /etc/systemd/system: --runtime writes to /run and --image= names another image, so neither writes here;
+    but --root=/ is THIS host's own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's
+    /etc/systemd/system. Option parsing stops at -- (regalia-kms-wrsh): words after -- are operands, never
+    --runtime/--root/--image."""
     # the words with None kept: --root/--image pair with the word that FOLLOWS them, and a None value (a variable,
     # not known statically) is still that option's value -- it must not fall off so the option's value shifts onto
     # the verb's index (regalia-kms-r1s.10)
@@ -1758,9 +1778,11 @@ def _systemctl_capped_verbs(per_args):
     writing verb appearing in any argument choice unless every combination is guaranteed to pass --runtime,
     --image, or a non-root --root= before any -- and with no later --root option. Tracks whether a preceding
     bare --root/--image still expects its value (within a choice or at the next argument) so an option value
-    is never mistaken for --runtime/--image/--root (regalia-kms-wrsh.7). A (None,) choice is an unquoted
-    expansion that may supply NO word (unset or empty), so a pending value also carries over it to the next
-    argument: the --runtime/--image flag there may be that value instead (regalia-kms-wrsh.9)."""
+    is never mistaken for --runtime/--image/--root (regalia-kms-wrsh.7). A (None,) choice is any unresolved word
+    (regalia-kms-wrsh.9): an unquoted expansion that may supply NO word (unset or empty -- a set-but-empty unquoted
+    variable is the empty tuple (), not (None,)), so a pending value also carries over it to the next argument: the
+    --runtime/--image flag there may be that value instead; or a quoted unknown, which supplies exactly one word,
+    where the carry-over only over-reports (fail-safe)."""
     def _before_dashdash(w):
         return w[:w.index("--")] if "--" in w else w
 
