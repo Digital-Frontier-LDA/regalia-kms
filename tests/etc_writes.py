@@ -1779,12 +1779,17 @@ def _apply_array_assigns(assigns, variables, assigned):
         new_elems = []
         for raw in _split_words(inner):
             new_elems.extend(_expand_all(raw, variables, assigned))
+        prior = variables.get(arr_name)
+        prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
         if op == "+=":
-            elems = (list(variables.get(("array", arr_name), [])) + new_elems)[:32]
+            base = list(variables[("array", arr_name)]) if ("array", arr_name) in variables else prior_list
+            elems = (base + new_elems)[:32]
         else:
             elems = new_elems[:32]
         variables[("array", arr_name)] = elems
-        variables[arr_name] = elems[0] if elems else ("", True)
+        scalar_add = [elems[0]] if elems else [("", True)]
+        merged = list(dict.fromkeys(prior_list + scalar_add))[:32]
+        variables[arr_name] = merged[0] if len(merged) == 1 else merged
         variables[("may_be_unset", arr_name)] = True
 
 
