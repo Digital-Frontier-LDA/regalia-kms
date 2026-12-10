@@ -1040,6 +1040,13 @@ MUTANTS = [
         'CMD=enable\n'
         'systemctl --root --runtime --root=/ "$CMD" x.service "${a[@]}" "${b[@]}"\n'),
       "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # an unset unquoted --root value may supply NO word, so --runtime may be that value (regalia-kms-wrsh.9)
+    ("shell systemctl capped argv: an unset unquoted --root value supplies no word (wrsh.9)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nset +u; unset ROOT_VALUE; CMD=enable\n'
+        'A=(regalia-admission.service); A=(regalia-authtime.service); A=(regalia-sync.service)\n'
+        'systemctl --root $ROOT_VALUE --runtime --root=/ "$CMD" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}"\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
