@@ -966,6 +966,28 @@ MUTANTS = [
     ("shell function named like writer mkdir with subshell body reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         "\nmkdir () ( echo /etc/regalia/node.json )\n"),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # case arm first command pinning mutants (regalia-kms-1ry4)
+    ("shell top-level one-line case arm cp (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in a) cp /tmp/a /etc/regalia/node.json;; esac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell multi-line case arm a|b) install (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase "$1" in\n  a|b) install -m 0644 /tmp/a /etc/regalia/node.json ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case arm with optional leading paren (a) systemctl (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in (a) systemctl enable foo.service;; esac\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell two case arms on one line first arm mv (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in a) mv /tmp/a /etc/regalia/x;; b) cp /tmp/b /etc/regalia/y;; esac\n'),
+     "/etc/regalia/x", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell two case arms on one line second arm cp (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in a) mv /tmp/a /etc/regalia/x;; b) cp /tmp/b /etc/regalia/y;; esac\n'),
+     "/etc/regalia/y", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case arm inside multi-line function body (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nf() {\n  case x in a) cp /tmp/a /etc/regalia/node.json;; esac\n}\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case arm inside single-line function body (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nf() { case x in a) cp /tmp/a /etc/regalia/node.json;; esac; }\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
