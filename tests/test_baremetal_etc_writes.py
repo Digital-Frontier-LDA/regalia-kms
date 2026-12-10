@@ -827,6 +827,22 @@ MUTANTS = [
     ("shell unset inside conditional branch does not drop prior write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/etc/regalia/node.json\nif false; then\n  unset D\nfi\necho x > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # review-wrsh-50bb637 reproducers: MUST 1 and MUST 2 (regalia-kms-wrsh)
+    ("shell |& pipe stage assignment does not overwrite parent variable (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json\ntrue |& D=/tmp/out\necho x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl capped argv stops --runtime option parsing at -- (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'b=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'CMD=enable\n'
+        'systemctl "$CMD" "${a[@]}" "${b[@]}" -- --runtime x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell systemctl capped argv stops --root= option parsing at -- (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'b=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'CMD=enable\n'
+        'systemctl "$CMD" "${a[@]}" "${b[@]}" -- --root=/mnt x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -933,6 +949,10 @@ NO_OPS = [
         'for f in ' + ' '.join('/tmp/b%03d' % i for i in range(1, 81)) + '; do\n'
         '  echo x > "$f"\n'
         'done\n')),
+    # |& pipeline with no /etc write stays clean (regalia-kms-wrsh)
+    ("shell |& pipeline writing only to /tmp passes (wrsh)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\ncmd |& tee /tmp/log\n')),
 ]
 
 
