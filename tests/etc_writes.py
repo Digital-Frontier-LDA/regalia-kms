@@ -94,13 +94,22 @@ def systemctl_writes(words):
     --runtime writes to /run and --image= names another image, so neither writes here; but --root=/ is THIS host's
     own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system. Option parsing
     stops at -- (regalia-kms-wrsh): words after -- are operands, never --runtime/--root/--image. A bare --root/--image
-    whose next word is None (regalia-kms-wrsh.9) is judged in BOTH readings: the None is the option's value, or the
-    unquoted expansion supplied NO word (an unset or empty variable), so the FOLLOWING word is the value -- it may
-    itself be --runtime or --root=/; either reading writing wins, so the first reading is never the only one judged."""
+    followed by a run of k consecutive Nones (regalia-kms-wrsh.9) is judged in the original reading plus readings that
+    drop 1..k of them (up to 8, plus dropping the whole run when k > 8), because unquoted unset/empty shell expansions
+    may supply NO word so the following non-None word becomes the option's value (e.g. --runtime or --root=/). A None
+    may instead be exactly one word (a quoted unknown in shell, and every non-literal element in the Python-argv path),
+    where the extra readings can only over-report (fail-safe); any reading writing wins."""
     readings = [words]
     for i, w in enumerate(words):
         if w in ("--root", "--image") and i + 1 < len(words) and words[i + 1] is None:
-            readings.append(words[:i + 1] + words[i + 2:])    # the following word is the option's value
+            end = i + 1
+            while end < len(words) and words[end] is None:
+                end += 1
+            run = end - (i + 1)
+            for drop in range(1, min(run, 8) + 1):
+                readings.append(words[:i + 1] + words[i + 1 + drop:])
+            if run > 8:
+                readings.append(words[:i + 1] + words[end:])
     for reading in readings:
         verb = _systemctl_write_verb(reading)
         if verb is not None:
