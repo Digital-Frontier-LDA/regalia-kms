@@ -647,7 +647,7 @@ def _expand_all(word, variables, assigned, _depth=0):
                 else:
                     choices = arr if arr else [("", False)]
                 if am.group(3) is not None and _depth < 8 and variables.get(("may_be_unset", arr_name)):
-                    choices = list(dict.fromkeys(choices + _expand_all(am.group(3), variables, assigned, _depth + 1)))[:32]
+                    choices = list(dict.fromkeys(_expand_all(am.group(3), variables, assigned, _depth + 1) + choices))[:32]
             elif am.group(3) is not None and arr_name not in assigned and _depth < 8:
                 choices = _expand_all(am.group(3), variables, assigned, _depth + 1)
             else:
@@ -672,7 +672,7 @@ def _expand_all(word, variables, assigned, _depth=0):
                 if default is not None and _depth < 8 and (
                         variables.get(("may_be_unset", name))
                         or (colon == ":" and any(t == "" for t, _ in choices))):
-                    choices = list(dict.fromkeys(choices + _expand_all(default, variables, assigned, _depth + 1)))[:32]
+                    choices = list(dict.fromkeys(_expand_all(default, variables, assigned, _depth + 1) + choices))[:32]
             elif default is not None and name not in assigned and not name.isdigit() and _depth < 8:
                 choices = _expand_all(default, variables, assigned, _depth + 1)   # ${VAR:-default}: the default, VAR unset
             else:
@@ -701,6 +701,46 @@ def _expand_all(word, variables, assigned, _depth=0):
         results = [(p + ch, True) if c else (p, False) for p, c in results]
         i += 1
     return results
+
+
+def _expand_floor(word, floor_vars, assigned):
+    """622a077's exact scalar word expansion for the FLOOR environment: (the known prefix, complete?).
+    Never expands array subscripts, positional parameters, or multi-valued for-loop/array bindings."""
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
+        if word[0] == "'":
+            return word[1:-1], True
+        word = word[1:-1]
+    out, complete, i = [], True, 0
+    while i < len(word):
+        m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)", word[i:])
+        if m:
+            name = m.group(1) or m.group(3)
+            if name in floor_vars:
+                text, whole = floor_vars[name]
+                out.append(text)
+                if not whole:
+                    return "".join(out), False
+            elif m.group(2) is not None and name not in assigned:
+                text, whole = _expand_floor(m.group(2), floor_vars, assigned)   # ${VAR:-default}: the default, VAR unset
+                out.append(text)
+                if not whole:
+                    return "".join(out), False
+            else:
+                return "".join(out), False
+            i += m.end()
+            continue
+        if word[i] in "$`*?[":
+            return "".join(out), False
+        if word[i] == "\\" and i + 1 < len(word):
+            out.append(word[i + 1])
+            i += 2
+            continue
+        if word[i] in "\"'":
+            i += 1
+            continue
+        out.append(word[i])
+        i += 1
+    return "".join(out), complete
 
 
 def _expand(word, variables, assigned):
@@ -1400,6 +1440,19 @@ def _has_unquoted_expansion(word):
     return False
 
 
+def _expanded_floor(word, floor_vars, assigned):
+    """622a077's exact word expansion for systemctl under the FLOOR environment."""
+    text, complete = _expand_floor(word, floor_vars, assigned)
+    unquoted = _has_unquoted_expansion(word)
+    if complete:
+        return text.split() if unquoted else [text]
+    if text.startswith("--root="):
+        return ["--root="]
+    if text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
+        return ["--image="]
+    return [None]
+
+
 def _expanded(word, variables, assigned):
     """The shell word(s) after variable expansion: a list of known words (an unquoted expansion splits on
     whitespace, as the shell does), or [None] when unresolved (so an unresolved --root value counts as possibly
@@ -1681,7 +1734,10 @@ def _scan_shell(text, name, depth=0):
     (tracking nested quotes and $(...)) for fail-closed balance checks (unclosed quotes at EOF, unclosed $( or
     backticks at the end of a logical line, and unterminated here-documents) and multi-line string joining, then
     also line by line, and with every here-document body line restored for line-by-line write scanning (as ffb4fa2
-    effectively did for bodies that leaked past shell_code). A write ANY reading finds is reported."""
+    effectively did for bodies that leaked past shell_code).
+    Within each pass, `_scan_code` maintains both the FLOOR (622a077 scalar semantics) and RICH (for-loop, array,
+    and function call-site `$1`..`$9`) variable environments and reports the de-duplicated union of their findings.
+    A write ANY reading or environment finds is reported."""
     if depth > 16:
         return [Finding(name, 1, "(unparsed)", "(unparsed)", "heredoc nesting limit")]
     code, unterminated, body_lines, heredoc_blocks = _extract_heredocs(text)
@@ -1795,23 +1851,36 @@ def _apply_array_assigns(assigns, variables, assigned):
             base = list(variables[("array", arr_name)]) if ("array", arr_name) in variables else prior_list
             elems = (base + new_elems)[:32]
         else:
-            elems = new_elems[:32]
+            base = list(variables[("array", arr_name)]) if ("array", arr_name) in variables else []
+            elems = list(dict.fromkeys(base + new_elems))[:32]
         variables[("array", arr_name)] = elems
-        scalar_add = [elems[0]] if elems else [("", True)]
+        scalar_add = [new_elems[0]] if new_elems else ([elems[0]] if elems else [("", True)])
         merged = list(dict.fromkeys(prior_list + scalar_add))[:32]
         variables[arr_name] = merged[0] if len(merged) == 1 else merged
         variables[("may_be_unset", arr_name)] = True
 
 
-def _scan_code(text, number, name, variables, assigned, findings, depth=0, functions=None, call_stack=frozenset()):
-    """Scan a shell line or inline script command by command in `variables`; child shells (sh -c, $( ), subshells)
-    run in a copy of `variables` so their assignments never overwrite the parent's (regalia-kms-r1s.7)."""
+def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset()):
+    """Scan a shell line or inline script command by command under TWO variable environments (regalia-kms-jm0l):
+    - FLOOR (`floor_vars`): exact 622a077 scalar semantics. Bindings from constructs added after 622a077
+      (for-loop variables, array assignments `a=(...)`/`a+=(...)`, and function call-site `$1`..`$9` bindings)
+      are NOT applied here; every other assignment is applied exactly as 622a077 applied it.
+    - RICH (`rich_vars`): full semantics including for-loop variables, arrays, and function call-site `$1`..`$9`.
+    Every redirection, writing command, and `systemctl` invocation is judged under BOTH environments and the
+    de-duplicated union of findings is reported, so the 622a077 floor holds by construction (mirroring the
+    'read twice, report either' design in `_scan_shell`).
+    Child shells (sh -c, $( ), subshells) run in copies of both environments so their assignments never
+    overwrite the parent's (regalia-kms-r1s.7)."""
     if depth > 16:
-        findings.append(Finding(name, number, "(nesting limit)", "(nesting limit)", "shell nesting limit"))
+        f = Finding(name, number, "(nesting limit)", "(nesting limit)", "shell nesting limit")
+        if f not in findings:
+            findings.append(f)
         return
 
     def judge(word, how):
-        for expanded, complete in _expand_all(word, variables, assigned):
+        candidates = [_expand_floor(word, floor_vars, assigned)]
+        candidates.extend(_expand_all(word, rich_vars, assigned))
+        for expanded, complete in dict.fromkeys(candidates):
             entry = per_host(expanded, complete)
             if entry:
                 f = Finding(name, number, expanded + ("" if complete else "..."), entry, how)
@@ -1820,7 +1889,8 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
 
     for command, isolated in _commands(text):                                        # >| is a redirection, not a pipe
         if isolated:
-            _scan_code(command, number, name, dict(variables), assigned, findings, depth + 1, functions, call_stack)
+            _scan_code(command, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
+                       functions, call_stack)
             continue
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
@@ -1840,44 +1910,47 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
                 _ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
                 for w in words):
             if array_assigns:
-                _apply_array_assigns(array_assigns, variables, assigned)
+                _apply_array_assigns(array_assigns, rich_vars, assigned)
                 applied = True
             for m in ASSIGN.finditer(remainder):
-                vals = _expand_all(m.group(2), variables, assigned)
-                variables[m.group(1)] = vals[0] if len(vals) == 1 else vals
-                variables.pop(("may_be_unset", m.group(1)), None)
+                floor_vars[m.group(1)] = _expand_floor(m.group(2), floor_vars, assigned)
+                vals = _expand_all(m.group(2), rich_vars, assigned)
+                rich_vars[m.group(1)] = vals[0] if len(vals) == 1 else vals
+                rich_vars.pop(("may_be_unset", m.group(1)), None)
                 applied = True
         if applied:
             for m in REDIRECT.finditer(command):
                 if _in_spans(spans, m.start()):
                     continue
-                before = len(findings)
                 judge(m.group(1), "redirection")
-                if len(findings) > before and findings[-1] in findings[:before]:
-                    findings.pop()
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
             words = words[1:]
         if len(words) >= 3 and words[0] == "for" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]) and words[2] == "in":
             items = []
             for raw in words[3:]:
                 unquoted = _has_unquoted_expansion(raw)
-                for text, complete in _expand_all(raw, variables, assigned):
+                for text, complete in _expand_all(raw, rich_vars, assigned):
                     if complete and unquoted:
                         items.extend((part, True) for part in text.split())
                     else:
                         items.append((text, complete))
             if items:
-                prior = variables.get(words[1])
+                prior = rich_vars.get(words[1])
                 prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
                 merged = list(dict.fromkeys(prior_list + items))[:32]
-                variables[words[1]] = merged[0] if len(merged) == 1 else merged
-                variables[("may_be_unset", words[1])] = True
+                rich_vars[words[1]] = merged[0] if len(merged) == 1 else merged
+                rich_vars[("may_be_unset", words[1])] = True
             continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "systemctl":
-            verb = systemctl_writes([w for raw in words[1:] for w in _expanded(raw, variables, assigned)])
-            if verb:
-                findings.append(Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb))
+            for verb in (
+                systemctl_writes([w for raw in words[1:] for w in _expanded_floor(raw, floor_vars, assigned)]),
+                systemctl_writes([w for raw in words[1:] for w in _expanded(raw, rich_vars, assigned)]),
+            ):
+                if verb:
+                    f = Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb)
+                    if f not in findings:
+                        findings.append(f)
         if command_name in SHELL_WRITERS:
             args = words[1:]
             for i in _written_args(command_name, [w.strip("\"'") for w in args]):
@@ -1888,9 +1961,13 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
         inline = _inline_script(words)
         if inline:
             script, child = inline
-            _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1,
-                       functions, call_stack)
-        py_body = _inline_python(words, variables, assigned)
+            _scan_code(
+                script, number, name,
+                dict(floor_vars) if child else floor_vars,
+                dict(rich_vars) if child else rich_vars,
+                assigned, findings, depth + 1, functions, call_stack,
+            )
+        py_body = _inline_python(words, rich_vars, assigned)
         if py_body is not None:
             try:
                 py_findings = scan_python_tree({name: py_body})
@@ -1904,17 +1981,18 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
                     if adjusted not in findings:
                         findings.append(adjusted)
         if functions and command_name in functions and command_name not in call_stack:
-            call_vars = {k: v for k, v in variables.items() if not (isinstance(k, str) and k.isdigit())}
+            call_floor = dict(floor_vars)
+            call_rich = {k: v for k, v in rich_vars.items() if not (isinstance(k, str) and k.isdigit())}
             for idx, raw_arg in enumerate(words[1:10], 1):
-                vals = _expand_all(raw_arg, variables, assigned)
-                call_vars[str(idx)] = vals[0] if len(vals) == 1 else vals
+                vals = _expand_all(raw_arg, rich_vars, assigned)
+                call_rich[str(idx)] = vals[0] if len(vals) == 1 else vals
             next_stack = call_stack | {command_name}
             for body_no, body_text in functions[command_name]:
-                _scan_code(body_text, body_no, name, call_vars, assigned, findings, depth + 1, functions, next_stack)
+                _scan_code(body_text, body_no, name, call_floor, call_rich, assigned, findings, depth + 1, functions, next_stack)
 
 
 def _scan_lines(lines, name):
-    variables, assigned, findings = {}, set(), []
+    floor_vars, rich_vars, assigned, findings = {}, {}, set(), []
     functions = _extract_functions(lines)
     for _, line in lines:
         for m in ASSIGN.finditer(line):
@@ -1923,7 +2001,7 @@ def _scan_lines(lines, name):
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        _scan_code(line, number, name, variables, assigned, findings, functions=functions)
+        _scan_code(line, number, name, floor_vars, rich_vars, assigned, findings, functions=functions)
     return findings
 
 
