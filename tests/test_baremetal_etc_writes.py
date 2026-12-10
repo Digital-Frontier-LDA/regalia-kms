@@ -635,48 +635,48 @@ MUTANTS = [
         '\na=(foo rm -f /etc/regalia/node.json\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
     # product and list caps must fail safe instead of silently dropping writing combinations (jm0l review 814-8e73617)
-    ("shell cp -t with for-loop destination past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell cp -t with for-loop destination past 256-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfor d in /tmp/safe /etc/regalia/node.json; do\n'
-        '  for a in 1 2 3 4 5 6 7 8; do\n'
-        '    for b in 1 2 3 4 5 6 7 8; do\n'
+        '  for a in ' + ' '.join(str(i) for i in range(1, 13)) + '; do\n'
+        '    for b in ' + ' '.join(str(i) for i in range(1, 13)) + '; do\n'
         '      cp -t "$d" "$a" "$b"\n'
         '    done\n'
         '  done\n'
         'done\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell install -d with multi-valued operands past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell install -d with multi-valued operands past 256-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfor x in /tmp/safe /etc/regalia; do\n'
-        '  for y in 1 2 3 4 5 6 7 8; do\n'
-        '    for z in 1 2 3 4 5 6 7 8; do\n'
+        '  for y in ' + ' '.join(str(i) for i in range(1, 13)) + '; do\n'
+        '    for z in ' + ' '.join(str(i) for i in range(1, 13)) + '; do\n'
         '      install -d "$x" "$y" "$z"\n'
         '    done\n'
         '  done\n'
         'done\n'),
      "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell cp option-in-variable past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\narr=(-t -a)\na=(1 2 3 4 5 6 7 8)\nb=(1 2 3 4 5 6 7 8)\nd=(/etc/regalia/node.json)\n'
+    ("shell cp option-in-variable past 256-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\narr=(-t -a)\na=(' + ' '.join(str(i) for i in range(1, 13)) + ')\nb=(' + ' '.join(str(i) for i in range(1, 13)) + ')\nd=(/etc/regalia/node.json)\n'
         'opt="${arr[@]}"\nx="${a[@]}"\ny="${b[@]}"\ncp "$opt" "$x" "$y" "${d[0]}"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell systemctl with multi-valued args past 64-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell systemctl with multi-valued args past 256-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfor verb in status enable; do\n'
-        '  for a in 1 2 3 4 5 6 7 8; do\n'
-        '    for b in 1 2 3 4 5 6 7 8; do\n'
+        '  for a in ' + ' '.join(str(i) for i in range(1, 13)) + '; do\n'
+        '    for b in ' + ' '.join(str(i) for i in range(1, 13)) + '; do\n'
         '      systemctl "$verb" "$a" "$b"\n'
         '    done\n'
         '  done\n'
         'done\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell python3 -c over >32 variable candidates fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell python3 -c over >128 variable candidates fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfor p in /tmp/safe /etc/regalia/node.json; do\n'
-        '  for a in 1 2 3 4 5 6; do\n'
-        '    for b in 1 2 3 4 5 6; do\n'
+        '  for a in ' + ' '.join(str(i) for i in range(1, 10)) + '; do\n'
+        '    for b in ' + ' '.join(str(i) for i in range(1, 10)) + '; do\n'
         '      python3 -c "open(\'$p\', \'w\').write(\'$a$b\')"\n'
         '    done\n'
         '  done\n'
         'done\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell array literal past 32 elements fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\na=(' + ' '.join('/tmp/v%02d' % i for i in range(1, 33)) + ' /etc/regalia/node.json)\n'
+    ("shell array literal past 128 elements fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(' + ' '.join('/tmp/v%03d' % i for i in range(1, 129)) + ' /etc/regalia/node.json)\n'
         'echo x > "${a[@]}"\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
     ("shell array snapshot cap past 32 reassignments fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
@@ -685,18 +685,18 @@ MUTANTS = [
         + '\n'.join('a=(/tmp/v%02d)' % i for i in range(18, 35))
         + '\necho x > "${a[0]}"\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell for-loop past 32 items fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\nfor f in ' + ' '.join('/tmp/v%02d' % i for i in range(1, 33)) + ' /etc/regalia/node.json; do\n'
+    ("shell for-loop past 128 items fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor f in ' + ' '.join('/tmp/v%03d' % i for i in range(1, 129)) + ' /etc/regalia/node.json; do\n'
         '  echo x > "$f"\n'
         'done\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell word expansion product past 32 choices fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\nfor a in /tmp/a1 /tmp/a2 /tmp/a3 /tmp/a4 /tmp/a5 /etc/regalia; do\n'
-        '  for b in 1 2 3 4 5 6; do\n'
+    ("shell word expansion product past 128 choices fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor a in ' + ' '.join('/tmp/a%02d' % i for i in range(1, 12)) + ' /etc/regalia; do\n'
+        '  for b in ' + ' '.join(str(i) for i in range(1, 13)) + '; do\n'
         '    echo x > "$a/$b"\n'
         '  done\n'
         'done\n'),
-     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
     ("shell conditional scalar assignments past 32 values fail closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ncase "$1" in\n'
         + ''.join('  c%02d) d=/tmp/v%02d ;;\n' % (i, i) for i in range(1, 33))
@@ -708,14 +708,14 @@ MUTANTS = [
         + '; '.join('a = "/tmp/a%d"' % i for i in range(1, 9))
         + '; a = "/etc/regalia"; open(f"{a}/node.json", "w")\'\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
-    # word expansion product past 32 choices must still refuse a dropped /etc/regalia first-expansion choice (jm0l)
-    ("shell mv word expansion product with /etc/regalia past 32-choice cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\nfor x in /tmp/x1 /tmp/x2 /tmp/x3 /tmp/x4 /tmp/x5 /etc/regalia; do\n'
-        '  for f in a b c d e f; do\n'
+    # word expansion product past 128 choices must still refuse a dropped /etc/regalia first-expansion choice (jm0l)
+    ("shell mv word expansion product with /etc/regalia past 128-choice cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor x in ' + ' '.join('/tmp/x%02d' % i for i in range(1, 12)) + ' /etc/regalia; do\n'
+        '  for f in ' + ' '.join('f%02d' % i for i in range(1, 13)) + '; do\n'
         '    mv "$x/$f" "/tmp/out/$f"\n'
         '  done\n'
         'done\n'),
-     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
     # word expansion product cap must fail closed even with a .. tail or unnormalized /etc// prefix (jm0l review 814-324ab25)
     ("shell word expansion product past cap with .. tail fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfor a in ' + ' '.join('/etc/a%02d' % i for i in range(1, 13)) + '; do\n'
@@ -832,10 +832,10 @@ NO_OPS = [
     # two separate for-f loops each under the cap (union over it) writing only /tmp pass via loop scoping (jm0l)
     ("shell two separate for-f loops under cap writing /tmp pass (jm0l)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
-        '\nfor f in ' + ' '.join('/tmp/a%02d' % i for i in range(1, 21)) + '; do\n'
+        '\nfor f in ' + ' '.join('/tmp/a%03d' % i for i in range(1, 81)) + '; do\n'
         '  echo x > "$f"\n'
         'done\n'
-        'for f in ' + ' '.join('/tmp/b%02d' % i for i in range(1, 21)) + '; do\n'
+        'for f in ' + ' '.join('/tmp/b%03d' % i for i in range(1, 81)) + '; do\n'
         '  echo x > "$f"\n'
         'done\n')),
 ]

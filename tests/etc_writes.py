@@ -651,62 +651,22 @@ DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
 
 
-def _may_be_etc(text, complete):
-    """Whether `text` (complete or a prefix) is under /etc, contains '..', or could become an /etc path when more of
-    the word is appended."""
-    if text.startswith("/etc") or ".." in text:
-        return True
-    return complete and "/etc/".startswith(text)
+_WORD_CAP = 128
+_FOR_CAP = 128
+_ARRAY_ELEM_CAP = 128
+_ARGV_CAP = 256
+_PY_CANDIDATE_CAP = 128
 
 
-def _prefix_decides_per_host(results, choices):
-    """Whether collapsing `results` to `(p, False)` is sound for per-host path judging: every complete prefix is
-    already decided (cannot become /etc, is already caught by per_host(p, False), or is strictly inside a non-per-host
-    /etc/<dir>/ directory) and no choice contains '..'."""
-    if any(".." in text for text, _ in choices):
-        return False
-    entries = tuple(hostpaths.PER_HOST) + (SYSTEMD_ETC,)
-    for p, complete in results:
-        if not complete:
-            continue
-        if not _may_be_etc(p, True):
-            continue
-        if per_host(p, False):
-            continue
-        if p.startswith("/etc/") and not any(e.startswith(p) for e in entries):
-            continue
-        return False
-    return True
-
-
-def _expand_all(word, variables, assigned, _depth=0, _cap=None, _for_path=False):
+def _expand_all(word, variables, assigned, _depth=0, _cap=None):
     """List of (the known prefix, complete?) values of a shell word (multiple when a for-loop or array variable
     holds several values, regalia-kms-jm0l)."""
-    def _cap32(seq):
-        if len(seq) > 32:
+    def _cap_word(seq):
+        if len(seq) > _WORD_CAP:
             if _cap is not None:
                 _cap.append("shell expansion cap")
-            return seq[:32]
+            return seq[:_WORD_CAP]
         return seq
-
-    def _combine(cur, choices):
-        nxt = []
-        for prefix, complete in cur:
-            if not complete:
-                nxt.append((prefix, False))
-            else:
-                for text, whole in choices:
-                    nxt.append((prefix + text, whole))
-        dedup = list(dict.fromkeys(nxt))
-        if len(dedup) <= 32:
-            return dedup
-        if _for_path:
-            etc_nxt = [(t, c) for t, c in dedup if _may_be_etc(t, c)]
-            if len(etc_nxt) <= 32:
-                return etc_nxt or [("", False)]
-            if _prefix_decides_per_host(cur, choices):
-                return list(dict.fromkeys((p, False) for p, _ in cur))
-        return _cap32(dedup)
 
     if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
         if word[0] == "'":
@@ -723,27 +683,34 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None, _for_path=False)
                 if _cap is not None and (variables.get(("truncated_array", arr_name)) or variables.get(("truncated", arr_name))):
                     _cap.append("shell array cap")
                 if idx_str in ("@", "*"):
-                    flat = _cap32(list(dict.fromkeys(el for snap in arr for el in snap)))
+                    flat = _cap_word(list(dict.fromkeys(el for snap in arr for el in snap)))
                     choices = flat if flat else [("", True)]
                 elif re.fullmatch(r"-?\d+", idx_str):
                     if len(idx_str) <= 10:
                         idx = int(idx_str)
-                        choices = _cap32(list(dict.fromkeys(
+                        choices = _cap_word(list(dict.fromkeys(
                             snap[idx] if -len(snap) <= idx < len(snap) else ("", True)
                             for snap in arr
                         ))) or [("", True)]
                     else:
                         choices = [("", True)]
                 else:
-                    flat = _cap32(list(dict.fromkeys(el for snap in arr for el in snap)))
+                    flat = _cap_word(list(dict.fromkeys(el for snap in arr for el in snap)))
                     choices = flat if flat else [("", False)]
                 if am.group(3) is not None and _depth < 8 and variables.get(("may_be_unset", arr_name)):
-                    choices = _cap32(list(dict.fromkeys(_expand_all(am.group(3), variables, assigned, _depth + 1, _cap) + choices)))
+                    choices = _cap_word(list(dict.fromkeys(_expand_all(am.group(3), variables, assigned, _depth + 1, _cap) + choices)))
             elif am.group(3) is not None and arr_name not in assigned and _depth < 8:
                 choices = _expand_all(am.group(3), variables, assigned, _depth + 1, _cap)
             else:
                 choices = [("", False)]
-            results = _combine(results, choices)
+            nxt = []
+            for prefix, complete in results:
+                if not complete:
+                    nxt.append((prefix, False))
+                else:
+                    for text, whole in choices:
+                        nxt.append((prefix + text, whole))
+            results = _cap_word(list(dict.fromkeys(nxt)))
             i += am.end()
             continue
         m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[1-9])(?:(:?)-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*|[1-9])", word[i:])
@@ -758,18 +725,25 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None, _for_path=False)
                 if default is not None and _depth < 8 and (
                         variables.get(("may_be_unset", name))
                         or (colon == ":" and any(t == "" for t, _ in choices))):
-                    choices = _cap32(list(dict.fromkeys(_expand_all(default, variables, assigned, _depth + 1, _cap) + choices)))
+                    choices = _cap_word(list(dict.fromkeys(_expand_all(default, variables, assigned, _depth + 1, _cap) + choices)))
                 elif default is None and variables.get(("may_be_unset", name)):
-                    choices = list(dict.fromkeys([("", False)] + choices))
+                    choices = _cap_word(list(dict.fromkeys([("", False)] + choices)))
             elif default is not None and name not in assigned and not name.isdigit() and _depth < 8:
                 choices = _expand_all(default, variables, assigned, _depth + 1, _cap)   # ${VAR:-default}: the default, VAR unset
             else:
                 choices = [("", False)]
-            results = _combine(results, choices)
+            nxt = []
+            for prefix, complete in results:
+                if not complete:
+                    nxt.append((prefix, False))
+                else:
+                    for text, whole in choices:
+                        nxt.append((prefix + text, whole))
+            results = _cap_word(list(dict.fromkeys(nxt)))
             i += m.end()
             continue
         if word[i] in "$`*?[":
-            return _cap32(list(dict.fromkeys((p, False) for p, _ in results)))
+            return _cap_word(list(dict.fromkeys((p, False) for p, _ in results)))
         if word[i] == "\\" and i + 1 < len(word):
             ch = word[i + 1]
             results = [(p + ch, True) if c else (p, False) for p, c in results]
@@ -1507,7 +1481,7 @@ def _inline_python(words, variables, assigned):
     """Inline Python source candidate(s) from `python3 ... -c 'code'`, or ([], False) (regalia-kms-jm0l).
     For double-quoted bodies, verifies the closing quote is unescaped (so the line-by-line pass does not
     misparse an open multi-line double quote ending in `\\"`) and returns (candidates, capped), where
-    `capped` is True when any referenced variable was truncated or the combination product exceeds 32."""
+    `capped` is True when any referenced variable was truncated or the combination product exceeds _PY_CANDIDATE_CAP."""
     for i, w in enumerate(words[:-1]):
         if re.fullmatch(r"-[A-Za-z]*c", w.strip("\"'")) and any(
                 os.path.basename(x.strip("\"'")) in PYTHONS for x in words[:i]):
@@ -1534,9 +1508,9 @@ def _inline_python(words, variables, assigned):
                         repls = list(dict.fromkeys(t if ok else "_shell_var" for t, ok in vals)) or ["_shell_var"]
                     else:
                         repls = ["_shell_var"]
-                    if len(envs) * len(repls) > 32:
+                    if len(envs) * len(repls) > _PY_CANDIDATE_CAP:
                         capped = True
-                    envs = [{**env, vname: r} for env in envs for r in repls][:32]
+                    envs = [{**env, vname: r} for env in envs for r in repls][:_PY_CANDIDATE_CAP]
                 return [
                     _PY_SHELL_VAR.sub(lambda m, e=env: e.get(m.group(1) or m.group(2), "_shell_var"), body)
                     for env in envs
@@ -1557,6 +1531,26 @@ def _has_unquoted_expansion(word):
             i += 1
             continue
         if word[i] in "$`":
+            return True
+        i += 1
+    return False
+
+
+_HAS_ARRAY_ALL = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\[[@*]\]")
+
+
+def _has_unquoted_glob(word):
+    """Whether a shell word contains an unquoted glob metacharacter (*, ?, [) outside quotes."""
+    spans = _quoted_spans(word)
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] == "\\":
+            i += 2
+            continue
+        if _in_spans(spans, i):
+            i += 1
+            continue
+        if word[i] in "*?[":
             return True
         i += 1
     return False
@@ -2122,31 +2116,31 @@ def _apply_array_assigns(assigns, variables, assigned):
         truncated = False
         for raw in _split_words(inner):
             new_elems.extend(_expand_all(raw, variables, assigned, _cap=elem_cap))
-        if len(new_elems) > 32:
+        if len(new_elems) > _ARRAY_ELEM_CAP:
             truncated = True
-            new_elems = new_elems[:32]
+            new_elems = new_elems[:_ARRAY_ELEM_CAP]
         prior = variables.get(arr_name)
         prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
         snaps = list(variables.get(("array", arr_name), []))
         if op == "+=":
             if snaps:
                 combined = list(snaps[-1]) + new_elems
-                if len(combined) > 32:
+                if len(combined) > _ARRAY_ELEM_CAP:
                     truncated = True
-                extended = tuple(combined[:32])
+                extended = tuple(combined[:_ARRAY_ELEM_CAP])
                 if extended not in snaps:
                     snaps.append(extended)
             else:
                 if prior_list:
-                    if len(prior_list) > 32:
+                    if len(prior_list) > _ARRAY_ELEM_CAP:
                         truncated = True
-                    base_snap = tuple(prior_list[:32])
+                    base_snap = tuple(prior_list[:_ARRAY_ELEM_CAP])
                     if base_snap not in snaps:
                         snaps.append(base_snap)
                 combined = prior_list + new_elems
-                if len(combined) > 32:
+                if len(combined) > _ARRAY_ELEM_CAP:
                     truncated = True
-                extended = tuple(combined[:32])
+                extended = tuple(combined[:_ARRAY_ELEM_CAP])
                 if extended not in snaps:
                     snaps.append(extended)
         else:
@@ -2159,9 +2153,9 @@ def _apply_array_assigns(assigns, variables, assigned):
         variables[("array", arr_name)] = snaps
         scalar_add = [new_elems[0]] if new_elems else ([snaps[-1][0]] if snaps and snaps[-1] else [("", True)])
         merged_all = list(dict.fromkeys(prior_list + scalar_add))
-        if len(merged_all) > 32:
+        if len(merged_all) > _ARRAY_ELEM_CAP:
             truncated = True
-        merged = merged_all[:32]
+        merged = merged_all[:_ARRAY_ELEM_CAP]
         variables[arr_name] = merged[0] if len(merged) == 1 else merged
         variables[("may_be_unset", arr_name)] = True
         if truncated or elem_cap:
@@ -2169,7 +2163,48 @@ def _apply_array_assigns(assigns, variables, assigned):
             variables[("truncated", arr_name)] = True
 
 
-def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset()):
+def _pop_for_loop(loop_stack, rich_vars):
+    """Pop one loop frame on `done`. If it was a scoped `for v in ...` loop, update `rich_vars[v]` to the
+    conservative post-loop value: the loop's items unioned with any in-body reassignments, and also unioned
+    with `v`'s prior value (or marked may-be-unset) when the loop list may be empty (regalia-kms-jm0l)."""
+    if not loop_stack:
+        return False
+    frame = loop_stack.pop()
+    if frame is None:
+        return False
+    vname, has_prior, prior_val, prior_unset, prior_trunc, items, loop_trunc, may_be_empty = frame
+    cur = rich_vars.get(vname)
+    cur_list = list(cur) if isinstance(cur, list) else ([cur] if cur is not None else [])
+    post_list = list(dict.fromkeys(items + cur_list))
+    post_trunc = loop_trunc or bool(rich_vars.get(("truncated", vname)))
+    post_unset = bool(rich_vars.get(("may_be_unset", vname)))
+    if may_be_empty:
+        if has_prior:
+            prior_list = list(prior_val) if isinstance(prior_val, list) else [prior_val]
+            post_list = list(dict.fromkeys(prior_list + post_list))
+            post_trunc = post_trunc or prior_trunc
+            post_unset = post_unset or prior_unset
+        else:
+            post_unset = True
+    if len(post_list) > _FOR_CAP:
+        post_trunc = True
+        post_list = post_list[:_FOR_CAP]
+    if post_list:
+        rich_vars[vname] = post_list[0] if len(post_list) == 1 else post_list
+    else:
+        rich_vars.pop(vname, None)
+    if post_unset:
+        rich_vars[("may_be_unset", vname)] = True
+    else:
+        rich_vars.pop(("may_be_unset", vname), None)
+    if post_trunc:
+        rich_vars[("truncated", vname)] = True
+    else:
+        rich_vars.pop(("truncated", vname), None)
+    return True
+
+
+def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset(), loop_stack=None):
     """Scan a shell line or inline script command by command under TWO variable environments (regalia-kms-jm0l):
     - FLOOR (`floor_vars`): exact 622a077 scalar semantics. Bindings from constructs added after 622a077
       (for-loop variables, array assignments `a=(...)`/`a+=(...)`, and function call-site `$1`..`$9` bindings)
@@ -2185,6 +2220,8 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         if f not in findings:
             findings.append(f)
         return
+    if loop_stack is None:
+        loop_stack = []
 
     def record(expanded, complete, how):
         entry = per_host(expanded, complete)
@@ -2206,15 +2243,29 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
     def judge(word, how):
         candidates = [_expand_floor(word, floor_vars, assigned)]
         cap = []
-        candidates.extend(_expand_all(word, rich_vars, assigned, _cap=cap, _for_path=True))
+        candidates.extend(_expand_all(word, rich_vars, assigned, _cap=cap))
         for expanded, complete in dict.fromkeys(candidates):
             record(expanded, complete, how)
         record_cap(cap)
 
     for command, isolated, conditional in _commands(text):                           # >| is a redirection, not a pipe
         if isolated:
+            iso_spans = _quoted_spans(command)
+            iso_words = _split_words(_strip_redirections(command, iso_spans))
+            while iso_words and (iso_words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", iso_words[0])):
+                if iso_words[0] == "while":
+                    break
+                iso_words = iso_words[1:]
+            if iso_words and iso_words[0] == "done" and loop_stack:
+                _pop_for_loop(loop_stack, rich_vars)
+                for m in REDIRECT.finditer(command):
+                    if not _in_spans(iso_spans, m.start()):
+                        judge(m.group(1), "redirection")
+                continue
+            if iso_words and iso_words[0] in ("for", "while", "until", "select") and not re.search(r"\bdone\b", command):
+                loop_stack.append(None)
             _scan_code(command, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
-                       functions, call_stack)
+                       functions, call_stack, loop_stack=[])
             continue
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
@@ -2275,30 +2326,57 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if _in_spans(spans, m.start()):
                     continue
                 judge(m.group(1), "redirection")
+        had_cond_wrapper = conditional
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
+            if words[0] in ("then", "else"):
+                had_cond_wrapper = True
+            elif words[0] == "while":
+                loop_stack.append(None)
             words = words[1:]
+        if words and words[0] == "done":
+            if _pop_for_loop(loop_stack, rich_vars):
+                for m in REDIRECT.finditer(command):
+                    if not _in_spans(spans, m.start()):
+                        judge(m.group(1), "redirection")
+            continue
         if len(words) >= 3 and words[0] == "for" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]) and words[2] == "in":
             items = []
             loop_cap = []
+            guaranteed_non_empty = False
             for raw in words[3:]:
                 unquoted = _has_unquoted_expansion(raw)
+                if not unquoted and not _has_unquoted_glob(raw) and not _HAS_ARRAY_ALL.search(raw):
+                    guaranteed_non_empty = True
                 for text, complete in _expand_all(raw, rich_vars, assigned, _cap=loop_cap):
                     if complete and unquoted:
                         items.extend((part, True) for part in text.split())
                     else:
                         items.append((text, complete))
+            items = list(dict.fromkeys(items))
+            loop_trunc = bool(loop_cap) or len(items) > _FOR_CAP
+            if len(items) > _FOR_CAP:
+                items = items[:_FOR_CAP]
+            may_be_empty = had_cond_wrapper or not guaranteed_non_empty or not items
+            vname = words[1]
+            has_prior = vname in rich_vars
+            prior_val = rich_vars.get(vname)
+            prior_unset = bool(rich_vars.get(("may_be_unset", vname)))
+            prior_trunc = bool(rich_vars.get(("truncated", vname)))
+            loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, list(items), loop_trunc, may_be_empty))
             if items:
-                prior = rich_vars.get(words[1])
-                prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
-                merged_all = list(dict.fromkeys(prior_list + items))
-                if len(merged_all) > 32 or loop_cap:
-                    rich_vars[("truncated", words[1])] = True
-                merged = merged_all[:32]
-                rich_vars[words[1]] = merged[0] if len(merged) == 1 else merged
-                rich_vars[("may_be_unset", words[1])] = True
-            elif loop_cap:
-                rich_vars[("truncated", words[1])] = True
+                rich_vars[vname] = items[0] if len(items) == 1 else list(items)
+                rich_vars.pop(("may_be_unset", vname), None)
+                if loop_trunc:
+                    rich_vars[("truncated", vname)] = True
+                else:
+                    rich_vars.pop(("truncated", vname), None)
+            elif loop_trunc:
+                rich_vars[("truncated", vname)] = True
             continue
+        if words and words[0] in ("for", "select", "until"):
+            loop_stack.append(None)
+            if words[0] in ("for", "select"):
+                continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "systemctl":
             verbs = [systemctl_writes([w for raw in words[1:] for w in _expanded_floor(raw, floor_vars, assigned)])]
@@ -2308,7 +2386,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             arg_lists = [[]]
             capped = False
             for per_word in per_args:
-                if len(arg_lists) * len(per_word) > 64:
+                if len(arg_lists) * len(per_word) > _ARGV_CAP:
                     capped = True
                     break
                 arg_lists = [prefix + list(w) for prefix in arg_lists for w in per_word]
@@ -2333,7 +2411,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 arg_lists = [[]]
                 capped = False
                 for per_word in per_args:
-                    if len(arg_lists) * len(per_word) > 64:
+                    if len(arg_lists) * len(per_word) > _ARGV_CAP:
                         capped = True
                         break
                     arg_lists = [prefix + list(w) for prefix in arg_lists for w in per_word]
@@ -2361,6 +2439,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 dict(floor_vars) if child else floor_vars,
                 dict(rich_vars) if child else rich_vars,
                 assigned, findings, depth + 1, functions, call_stack,
+                loop_stack=[] if child else loop_stack,
             )
         py_bodies, py_capped = _inline_python(words, rich_vars, assigned)
         if py_capped:
@@ -2393,12 +2472,14 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if arg_cap:
                     call_rich[("truncated", str(idx))] = True
             next_stack = call_stack | {command_name}
+            call_loops = []
             for body_no, body_text in functions[command_name]:
-                _scan_code(body_text, body_no, name, call_floor, call_rich, assigned, findings, depth + 1, functions, next_stack)
+                _scan_code(body_text, body_no, name, call_floor, call_rich, assigned, findings, depth + 1,
+                           functions, next_stack, loop_stack=call_loops)
 
 
 def _scan_lines(lines, name):
-    floor_vars, rich_vars, assigned, findings = {}, {}, set(), []
+    floor_vars, rich_vars, assigned, findings, loop_stack = {}, {}, set(), [], []
     functions = _extract_functions(lines)
     for _, line in lines:
         for m in ASSIGN.finditer(line):
@@ -2407,7 +2488,7 @@ def _scan_lines(lines, name):
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        _scan_code(line, number, name, floor_vars, rich_vars, assigned, findings, functions=functions)
+        _scan_code(line, number, name, floor_vars, rich_vars, assigned, findings, functions=functions, loop_stack=loop_stack)
     return findings
 
 
