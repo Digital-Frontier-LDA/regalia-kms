@@ -2543,8 +2543,12 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     if ("array", vname) in rich_vars:
                         orig_snaps = list(rich_vars[("array", vname)])
                         new_slot0 = tuple(vals)
+                        # the temporary slot-0 variants come FIRST and the originals LAST, so an in-body a+=(...)
+                        # extends an ORIGINAL snapshot (the last) and the temp binding's slot 0 stays a candidate
+                        # (regalia-kms-wrsh.4)
+                        variants = [(new_slot0,) + snap[1:] for snap in orig_snaps]
                         snaps = list(dict.fromkeys(
-                            orig_snaps + [(new_slot0,) + snap[1:] for snap in orig_snaps]
+                            [v for v in variants if v not in orig_snaps] + orig_snaps
                         ))
                         in_rich[("array", vname)] = snaps
                         temp_arr_snaps[("array", vname)] = snaps
@@ -2601,7 +2605,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     if adjusted not in findings:
                         findings.append(adjusted)
 
-    def bind_for_loop(for_words, has_cmdsubst):
+    def bind_for_loop(for_words, has_cmdsubst, keep_prior=False):
         items = []
         loop_cap = []
         for raw in for_words[3:]:
@@ -2624,7 +2628,13 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         prior_trunc = bool(rich_vars.get(("truncated", vname)))
         loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, list(items), loop_trunc))
         if items:
-            rich_vars[vname] = items[0] if len(items) == 1 else list(items)
+            bound = items
+            if keep_prior and has_prior:
+                # the piped loop's body is scanned with the parent's variables, so the variable's earlier value
+                # stays a candidate alongside the loop items (regalia-kms-wrsh.2); unknown loop items stay untruncated
+                prior_list = list(prior_val) if isinstance(prior_val, list) else [prior_val]
+                bound = list(dict.fromkeys(items + prior_list))
+            rich_vars[vname] = bound[0] if len(bound) == 1 else list(bound)
             rich_vars.pop(("may_be_unset", vname), None)
             if loop_trunc:
                 rich_vars[("truncated", vname)] = True
@@ -2673,7 +2683,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if iso_words and iso_words[0] in ("for", "while", "until", "select") and not re.search(r"\bdone\b", command):
                 if (len(iso_words) >= 3 and iso_words[0] == "for"
                         and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", iso_words[1]) and iso_words[2] == "in"):
-                    bind_for_loop(iso_words, has_cmdsubst)
+                    bind_for_loop(iso_words, has_cmdsubst, keep_prior=True)
                 else:
                     loop_stack.append(None)
             continue
