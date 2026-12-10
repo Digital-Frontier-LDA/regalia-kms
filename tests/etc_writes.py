@@ -1894,7 +1894,7 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0, funct
         if py_body is not None:
             try:
                 py_findings = scan_python_tree({name: py_body})
-            except (AssertionError, SyntaxError):
+            except (AssertionError, SyntaxError, ValueError):
                 f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed python3 -c")
                 if f not in findings:
                     findings.append(f)
