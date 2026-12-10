@@ -1032,6 +1032,14 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nA=(); A=/tmp/safe eval \'A+=(/tmp/step)\'; A+=(/etc/regalia/node.json); touch "${A[2]}"\n'),
       "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # capped systemctl fallback skips option values of --root/--image (regalia-kms-wrsh.7)
+    ("shell systemctl capped argv: --root's value --runtime is not a flag (wrsh.7)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'b=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'CMD=enable\n'
+        'systemctl --root --runtime --root=/ "$CMD" x.service "${a[@]}" "${b[@]}"\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1159,6 +1167,13 @@ NO_OPS = [
         '\nD=/tmp/old\nD=/tmp/new E=$D bash -c \'echo x > "$E"\'\n'
         'A=(/tmp/safe)\nA=/tmp/other bash -c \'echo x > "${A[0]}"\'\n'
         'B=(/tmp/safe)\nB=/etc/regalia/node.json bash -c \'echo x > /tmp/ok\'\necho x > "${B[0]}"\n')),
+    # capped systemctl fallback still honors a real --runtime flag after a --root value (regalia-kms-wrsh.7)
+    ("shell systemctl capped argv with real --runtime after --root value passes (wrsh.7)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'b=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'CMD=enable\n'
+        'systemctl --root / --runtime --root=/ "$CMD" x.service "${a[@]}" "${b[@]}"\n')),
 ]
 
 
