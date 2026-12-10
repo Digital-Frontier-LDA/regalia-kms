@@ -1214,15 +1214,17 @@ def _extract_functions(lines):
 
 
 def _commands(line):
-    """The (chunk, isolated) command chunks in a line: the runs of code between the separators that are OUTSIDE
-    quotes. A command substitution ($( ... ) or `...`), a process substitution (<(...)), a subshell (( ... )), or a
-    pipeline stage (a | b) executes in a child shell: each body is emitted with isolated=True so its assignments
+    """The (chunk, isolated, conditional) command chunks in a line: the runs of code between the separators that are
+    OUTSIDE quotes. A command substitution ($( ... ) or `...`), a process substitution (<(...)), a subshell (( ... )),
+    or a pipeline stage (a | b) executes in a child shell: each body is emitted with isolated=True so its assignments
     cannot overwrite the parent's variables; a ';' or a '|' inside a QUOTED word is data, not a separator
     (regalia-kms-r1s.7). Each substitution's or subshell's body is carved out at its own closing ')' / '`' so a
-    stray ')' is not glued to its last word."""
+    stray ')' is not glued to its last word. `conditional` is True when a leading function header, `case ... in`,
+    or case arm pattern was stripped from the chunk so FLOOR ignores its assignments (matching main) and RICH unions
+    them with prior bindings (regalia-kms-jm0l)."""
     spans = _quoted_spans(line)
     parts, cur, start, i, n = [], [], 0, 0, len(line)
-    in_pipe, stage_start = False, 0
+    in_pipe, stage_start, conditional = False, 0, False
     while i < n:
         if i == start and not cur:
             while i < n and line[i] in " \t":
@@ -1232,16 +1234,19 @@ def _commands(line):
                 break
             fn_m = _FUNC_PREFIX.match(line, i)
             if fn_m:
+                conditional = True
                 start = i = fn_m.end()
                 continue
             case_end = _match_case_in(line, i)
             if case_end is not None:
-                parts.extend(_extract_substitutions(line[i:case_end]))
+                parts.extend((b, iso, False) for b, iso in _extract_substitutions(line[i:case_end]))
+                conditional = True
                 start = i = case_end
                 continue
             pat_end = _match_case_pattern(line, i)
             if pat_end is not None:
-                parts.extend(_extract_substitutions(line[i:pat_end]))
+                parts.extend((b, iso, False) for b, iso in _extract_substitutions(line[i:pat_end]))
+                conditional = True
                 start = i = pat_end
                 continue
         c = line[i]
@@ -1260,7 +1265,7 @@ def _commands(line):
             cur.append("/dev/fd/0")
             end = _skip_substitution(line, i)
             closed = end - 1 >= i + 2 and line[end - 1] == ")"
-            parts.append((line[i + 2:end - 1 if closed else end], True))
+            parts.append((line[i + 2:end - 1 if closed else end], True, False))
             start = i = end
             continue
         if (c == "$" and i + 1 < n and line[i + 1] == "(") or c == "`":
@@ -1269,13 +1274,14 @@ def _commands(line):
             chunk = "".join(cur) + line[start:i]
             cur = []
             if chunk:
-                parts.append((chunk, in_pipe))
+                parts.append((chunk, in_pipe, conditional))
+            conditional = False
             open_len = 2 if c == "$" else 1
             end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
             # the body ends before its closing ')' / '`' only when it CLOSES: an unclosed one runs to the line's end,
             # and its last character is the body's own (a path's, regalia-kms-r1s.7)
             closed = end - 1 >= i + open_len and line[end - 1] == (")" if c == "$" else "`")
-            parts.append((line[i + open_len:end - 1 if closed else end], True))
+            parts.append((line[i + open_len:end - 1 if closed else end], True, False))
             start = i = end
             continue
         if c == "(" and not (i + 1 < n and line[i + 1] == "("):
@@ -1284,10 +1290,11 @@ def _commands(line):
                 chunk = "".join(cur) + line[start:i]
                 cur = []
                 if chunk:
-                    parts.append((chunk, in_pipe))
+                    parts.append((chunk, in_pipe, conditional))
+                conditional = False
                 end = _skip_substitution(line, i)
                 closed = end - 1 >= i + 1 and line[end - 1] == ")"
-                parts.append((line[i + 1:end - 1 if closed else end], True))
+                parts.append((line[i + 1:end - 1 if closed else end], True, False))
                 start = i = end
                 continue
         m = SEPARATOR.match(line, i)
@@ -1295,17 +1302,18 @@ def _commands(line):
             is_pipe = m.group(0) == "|"
             chunk = "".join(cur) + line[start:i]
             cur = []
-            parts.append((chunk, in_pipe or is_pipe))
+            parts.append((chunk, in_pipe or is_pipe, conditional))
+            conditional = False
             if is_pipe:
                 for k in range(stage_start, len(parts)):
-                    parts[k] = (parts[k][0], True)
+                    parts[k] = (parts[k][0], True, parts[k][2])
             in_pipe = is_pipe
             stage_start = len(parts)
             start = i = m.end()
             continue
         i += 1
-    parts.append(("".join(cur) + line[start:], in_pipe))
-    return [(p, iso) for p, iso in parts if p.strip()]
+    parts.append(("".join(cur) + line[start:], in_pipe, conditional))
+    return [(p, iso, cond) for p, iso, cond in parts if p.strip()]
 
 
 SHELLS = {"sh", "bash", "dash", "ash", "ksh", "zsh"}
@@ -1891,7 +1899,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if f not in findings:
                     findings.append(f)
 
-    for command, isolated in _commands(text):                                        # >| is a redirection, not a pipe
+    for command, isolated, conditional in _commands(text):                           # >| is a redirection, not a pipe
         if isolated:
             _scan_code(command, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
                        functions, call_stack)
@@ -1911,14 +1919,17 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         # redirections (dash assigns first), so judge redirections both before and after applying assignments
         # (regalia-kms-r1s.7)
         applied = False
-        # FLOOR: exact 622a077 assignment-only test and update on `stripped`, independent of array extraction
-        if floor_words and all(
+        # FLOOR: exact 622a077 assignment-only test and update on `stripped`, independent of array extraction.
+        # Skip chunks whose leading function header or case pattern was stripped (in 622a077 that prefix stayed
+        # words[0], so the assignment-only check did not fire, regalia-kms-jm0l).
+        if not conditional and floor_words and all(
                 _ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and floor_words[0] in DECLARATIONS)
                 for w in floor_words):
             for m in ASSIGN.finditer(stripped):
                 floor_vars[m.group(1)] = _expand_floor(m.group(2), floor_vars, assigned)
                 applied = True
-        # RICH: array assignments + scalar assignments from `remainder`
+        # RICH: array assignments + scalar assignments from `remainder`; when `conditional` (stripped case arm
+        # or single-line function header), union with prior bindings instead of overwriting them.
         if (array_assigns or words) and all(
                 _ASSIGNMENT.fullmatch(w) or w in DECLARATIONS or (w.startswith("-") and words[0] in DECLARATIONS)
                 for w in words):
@@ -1926,9 +1937,18 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 _apply_array_assigns(array_assigns, rich_vars, assigned)
                 applied = True
             for m in ASSIGN.finditer(remainder):
+                vname = m.group(1)
                 vals = _expand_all(m.group(2), rich_vars, assigned)
-                rich_vars[m.group(1)] = vals[0] if len(vals) == 1 else vals
-                rich_vars.pop(("may_be_unset", m.group(1)), None)
+                if conditional:
+                    prior = rich_vars.get(vname)
+                    prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
+                    merged = list(dict.fromkeys(prior_list + vals))[:32]
+                    rich_vars[vname] = merged[0] if len(merged) == 1 else merged
+                    if prior is None:
+                        rich_vars[("may_be_unset", vname)] = True
+                else:
+                    rich_vars[vname] = vals[0] if len(vals) == 1 else vals
+                    rich_vars.pop(("may_be_unset", vname), None)
                 applied = True
         if applied:
             for m in REDIRECT.finditer(command):
