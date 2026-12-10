@@ -753,7 +753,7 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                     if len(idx_str) <= 10:
                         if variables.get(("array_unindexed", arr_name)):
                             flat = _cap_word(list(dict.fromkeys(el for snap in arr for slot in snap for el in slot)))
-                            choices = flat if flat else [("", True)]
+                            choices = _cap_word(list(dict.fromkeys((flat or []) + [("", True)])))
                         else:
                             idx = int(idx_str)
                             picked = []
