@@ -554,6 +554,10 @@ MUTANTS = [
     ("shell case header >(...) process substitution (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ncase >(tee /etc/regalia/node.json) in\n    *) ;;\nesac\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # python3 -c body with NUL byte raises ValueError in ast.parse and must report (unparsed) (jm0l review 2, nit 4)
+    ("shell python3 -c with NUL byte reports unparsed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\npython3 -c 'x = \"\x00\"'\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
