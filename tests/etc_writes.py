@@ -1058,12 +1058,12 @@ def _expanded(word, variables, assigned):
 
 
 def _extract_heredocs(text):
-    """Strip here-document bodies (preserving line numbers) and return
+    """Strip here-document bodies and shell comments (preserving line numbers) and return
     (stripped, [(start_line, delimiter), ...], {line_no: body_line, ...}):
     the stripped text for fail-closed quote/substitution balance checks, any here-document that never terminates
     before EOF, and every here-document body line so it is still scanned for writes line by line (regalia-kms-r1s.7).
     Tracks quotes and $(...) nesting so heredocs declared inside "$(...)" (such as "$(python3 - <<'PY' ... PY\n)")
-    are recognized and stripped cleanly without leaking their body text into quote pairing."""
+    and comments following nested quotes inside "$(...)" are stripped cleanly without leaking into quote pairing."""
     output, heredocs, stack, body_lines = [], [], [], {}
     for line_no, line in enumerate(text.splitlines(keepends=True), 1):
         if heredocs:
@@ -1122,6 +1122,7 @@ def _extract_heredocs(text):
                 at_word_start = False
                 continue
             if c == "#" and at_word_start:
+                clean_spans.append((i, n - 1 if line.endswith("\n") else n))
                 break
             if c == "'":
                 stack.append("'")
@@ -1285,13 +1286,12 @@ def scan_shell(text, name):
 
 
 def _scan_shell(text, name):
-    """FAIL-SAFE (regalia-kms-r1s.7): the text is read with here-document bodies blanked for fail-closed balance
-    checks (unclosed quotes at EOF, unclosed $( or backticks at the end of a logical line, and unterminated
-    here-documents) and multi-line string joining, then also line by line, and with every here-document body line
-    restored for line-by-line write scanning (as ffb4fa2 effectively did for bodies that leaked past shell_code).
-    A write ANY reading finds is reported."""
-    stripped, unterminated, body_lines = _extract_heredocs(text)
-    code = shell_code(stripped)
+    """FAIL-SAFE (regalia-kms-r1s.7): the text is read with here-document bodies and shell comments blanked
+    (tracking nested quotes and $(...)) for fail-closed balance checks (unclosed quotes at EOF, unclosed $( or
+    backticks at the end of a logical line, and unterminated here-documents) and multi-line string joining, then
+    also line by line, and with every here-document body line restored for line-by-line write scanning (as ffb4fa2
+    effectively did for bodies that leaked past shell_code). A write ANY reading finds is reported."""
+    code, unterminated, body_lines = _extract_heredocs(text)
     joined = _logical_lines(code)
     findings = _scan_lines(joined, name)
     for line_no, delimiter in unterminated:
