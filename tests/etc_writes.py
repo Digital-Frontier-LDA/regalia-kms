@@ -959,6 +959,8 @@ def _match_case_in(line, pos):
             j = end
         elif c == "$" and j + 1 < n and line[j + 1] == "(":
             j = _skip_substitution(line, j)
+        elif c in "<>" and j + 1 < n and line[j + 1] == "(":
+            j = _skip_substitution(line, j)
         elif c == "`":
             j = _skip_backticks(line, j)
         else:
@@ -1016,7 +1018,7 @@ def _match_case_pattern(line, pos):
 
 
 def _extract_substitutions(text):
-    """Extract top-level $(...) and `...` command substitution bodies (outside single quotes) as isolated chunks."""
+    """Extract top-level $(...), `...`, <(...), and >(...) substitution bodies (outside single quotes) as isolated chunks."""
     out, i, n, in_double = [], 0, len(text), False
     while i < n:
         c = text[i]
@@ -1056,6 +1058,14 @@ def _extract_substitutions(text):
             i += 1
             continue
         if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end = _skip_substitution(text, i)
+            closed = end - 1 >= i + 2 and text[end - 1] == ")"
+            body = text[i + 2:end - 1 if closed else end]
+            if body.strip():
+                out.append((body, True))
+            i = end
+            continue
+        if c in "<>" and i + 1 < n and text[i + 1] == "(":
             end = _skip_substitution(text, i)
             closed = end - 1 >= i + 2 and text[end - 1] == ")"
             body = text[i + 2:end - 1 if closed else end]
@@ -1202,7 +1212,7 @@ def _commands(line):
                     i = e
                     break
             continue
-        if c == "<" and i + 1 < n and line[i + 1] == "(":
+        if c in "<>" and i + 1 < n and line[i + 1] == "(":
             if i > start:
                 cur.append(line[start:i])
             cur.append("/dev/fd/0")
