@@ -761,6 +761,19 @@ MUTANTS = [
     ("shell numeric array index past 10 chars fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(/etc/regalia/node.json)\necho x > "${a[00000000000]}"\n'),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # truncated flags must be checked even when the variable or array binding is absent (jm0l review 814-504278f, MUST 1)
+    ("shell unquoted capped for-loop yielding empty fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(/etc/regalia/node.json)\nfor f in ${a[00000000000]}; do\n  echo x > "$f"\ndone\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell truncated empty prior for-loop survives following for-loop (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(/etc/regalia/node.json)\nfor f in ${a[00000000000]}; do :; done\nif false; then\n  for f in /tmp/safe; do :; done\nfi\necho x > "$f"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell truncated empty-string array for-loop survives following for-loop (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(' + '"" ' * 129 + '/etc/regalia/node.json)\nfor f in ${a[@]}; do :; done\nif false; then\n  for f in /tmp/safe; do :; done\nfi\necho x > "$f"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell subscript on truncated non-array scalar fails closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nb=(/etc/regalia/node.json)\na="${b[00000000000]}"\necho x > "${a[0]}"\n'),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
