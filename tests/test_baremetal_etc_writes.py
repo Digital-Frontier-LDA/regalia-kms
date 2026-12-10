@@ -519,6 +519,11 @@ MUTANTS = [
     ("shell python3 -c syntax error def f(): reports unparsed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         "\npython3 -c 'def f():'\n"),
      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # nested shell heredocs past the depth cap must report (unparsed) (jm0l review)
+    ("shell heredoc nesting past the depth cap reports unparsed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\n" + "\n".join("sh <<'E%d'" % i for i in range(17)) + "\necho ok\n"
+        + "\n".join("E%d" % i for i in range(16, -1, -1)) + "\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
