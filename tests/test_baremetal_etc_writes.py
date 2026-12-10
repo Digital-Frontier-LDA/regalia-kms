@@ -988,6 +988,15 @@ MUTANTS = [
     ("shell case arm inside single-line function body (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nf() { case x in a) cp /tmp/a /etc/regalia/node.json;; esac; }\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # temporary-binding RHS expansion and array slot-0 override before inline scripts (regalia-kms-wrsh.4)
+    ("shell temporary binding expands left-to-right before bash -c (wrsh.4)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/old\nD=/etc/regalia/node.json E=$D bash -c \'echo x > "$E"\'\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell scalar temporary binding replaces array slot 0 before bash -c (wrsh.4)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=(/tmp/safe)\nD=/etc/regalia/node.json bash -c \'echo x > "${D[0]}"\'\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1109,6 +1118,12 @@ NO_OPS = [
     ('shell cp with $(...) and backtick sources to /tmp passes (wrsh.1)', lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\ncp "$(cat /tmp/src)" /tmp/dst\ncp "`cat /tmp/src`" /tmp/dst\n')),
+    # temporary bindings before bash -c writing only to /tmp stay clean (regalia-kms-wrsh.4)
+    ("shell temporary bindings before bash -c writing only to /tmp pass (wrsh.4)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/old\nD=/tmp/new E=$D bash -c \'echo x > "$E"\'\n'
+        'A=(/tmp/safe)\nA=/tmp/other bash -c \'echo x > "${A[0]}"\'\n'
+        'B=(/tmp/safe)\nB=/etc/regalia/node.json bash -c \'echo x > /tmp/ok\'\necho x > "${B[0]}"\n')),
 ]
 
 
