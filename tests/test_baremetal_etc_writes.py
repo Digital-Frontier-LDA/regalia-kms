@@ -996,7 +996,17 @@ MUTANTS = [
     ("shell scalar temporary binding replaces array slot 0 before bash -c (wrsh.4)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nD=(/tmp/safe)\nD=/etc/regalia/node.json bash -c \'echo x > "${D[0]}"\'\n'),
-     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # #816 review reproducers: a temporary binding's array snapshot stays the base an in-body a+=(...) extends
+    # (regalia-kms-wrsh.4), and a piped for-loop's earlier value stays visible in the body (regalia-kms-wrsh.2)
+    ("shell temporary-bound array append reports the appended slot 0 before bash -c (wrsh, #816 review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=()\nA=/tmp/safe bash -c \'unset A; A+=(/etc/regalia/node.json); touch "${A[0]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell piped for-loop keeps the loop variable's earlier value in the body (wrsh, #816 review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nf=(/etc/regalia/node.json)\nprintf x | for f in "$1"; do touch "$f"; done\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
