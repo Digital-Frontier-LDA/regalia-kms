@@ -1008,6 +1008,66 @@ def _match_case_pattern(line, pos):
     return None
 
 
+def _extract_substitutions(text):
+    """Extract top-level $(...) and `...` command substitution bodies (outside single quotes) as isolated chunks."""
+    out, i, n, in_double = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_double:
+            if c == '"':
+                in_double = False
+                i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "(":
+                end = _skip_substitution(text, i)
+                closed = end - 1 >= i + 2 and text[end - 1] == ")"
+                body = text[i + 2:end - 1 if closed else end]
+                if body.strip():
+                    out.append((body, True))
+                i = end
+            elif c == "`":
+                end = _skip_backticks(text, i)
+                closed = end - 1 >= i + 1 and text[end - 1] == "`"
+                body = text[i + 1:end - 1 if closed else end]
+                if body.strip():
+                    out.append((body, True))
+                i = end
+            else:
+                i += 1
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                i += 1
+            else:
+                i = end + 1
+            continue
+        if c == '"':
+            in_double = True
+            i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end = _skip_substitution(text, i)
+            closed = end - 1 >= i + 2 and text[end - 1] == ")"
+            body = text[i + 2:end - 1 if closed else end]
+            if body.strip():
+                out.append((body, True))
+            i = end
+            continue
+        if c == "`":
+            end = _skip_backticks(text, i)
+            closed = end - 1 >= i + 1 and text[end - 1] == "`"
+            body = text[i + 1:end - 1 if closed else end]
+            if body.strip():
+                out.append((body, True))
+            i = end
+            continue
+        i += 1
+    return out
+
+
 _FUNC_PREFIX = re.compile(
     r"(?:function\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\(\s*\))?|[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\))\s*\{?"
 )
@@ -1117,10 +1177,12 @@ def _commands(line):
                 continue
             case_end = _match_case_in(line, i)
             if case_end is not None:
+                parts.extend(_extract_substitutions(line[i:case_end]))
                 start = i = case_end
                 continue
             pat_end = _match_case_pattern(line, i)
             if pat_end is not None:
+                parts.extend(_extract_substitutions(line[i:pat_end]))
                 start = i = pat_end
                 continue
         c = line[i]
