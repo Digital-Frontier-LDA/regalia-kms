@@ -878,6 +878,19 @@ MUTANTS = [
     ('python argv cp with literal "&" element reports destination (wrsh)', lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _planted(run):\n    run(["cp", "/tmp/a", "&", "/etc/regalia/node.json"])\n'),
      "/etc/regalia/node.json", "deploy/baremetal/node.py"),
+    # review-815-2313c66 reproducers: MUST 1 (may_be_unset must not shift or clobber array slots)
+    ("shell conditional unset does not clobber array slot 0 write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=/etc/regalia/node.json\nif false; then unset x; fi\nb=("$x")\necho x > "${b[0]}"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional unset does not clobber array scalar write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=/etc/regalia/node.json\nif false; then unset x; fi\nb=("$x")\necho x > "$b"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional unset does not shift subsequent array slot write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nx=/tmp/a\nif false; then unset x; fi\nb=("$x" /etc/regalia/node.json)\necho x > "${b[1]}"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional unset array does not shift subsequent array slot write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(/tmp/a)\nif false; then unset a; fi\nb=("${a[0]}" /etc/regalia/node.json)\necho x > "${b[1]}"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
