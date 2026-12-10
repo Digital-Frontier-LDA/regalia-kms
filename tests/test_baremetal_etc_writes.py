@@ -901,6 +901,40 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nx=/tmp/a\na=($x)\necho x > "${a[7]}/etc/regalia/node.json"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # command substitutions: words after $(...)/backticks stay attached, and assigned values are unknown (regalia-kms-wrsh.1)
+    ('shell cp with double-quoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "$(cat src)" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell install with double-quoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -m 0644 "$(cat src)" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell mv with double-quoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmv "$(cat src)" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell cp with backtick source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "`cat src`" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell cp with unquoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp $(cat src) /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell mv with unquoted backtick source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmv `cat src` /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from double-quoted $(...) is unknown in /etc prefix redirection (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(cat f)"; echo x > "/etc/regalia/$X"\n'),
+     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from double-quoted $(...) is unknown before .. in /etc path (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(cat f)"; echo x > "/etc/regalia/$X/../x"\n'),
+     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from double-quoted $(...) is unknown as cp argument (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(cmd)"; cp "$X" /etc/regalia/node.json /tmp/safe\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from backticks is unknown as cp argument (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX=`cmd`; cp "$X" /etc/regalia/node.json /tmp/safe\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from unquoted $(...) is unknown as systemctl argument (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX=$(cmd); systemctl "$X" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1015,6 +1049,13 @@ NO_OPS = [
     ("shell background list writing only to /tmp passes (wrsh)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/tmp/a && echo x > "$D" &\n{ D=/tmp/b; echo x > "$D"; } &\n{ for f in /tmp/c; do echo x > "$f"; done; } &\n')),
+    # command substitutions writing only to /tmp or mktemp stay clean (regalia-kms-wrsh.1)
+    ('shell assignment from $(mktemp) writing to its path passes (wrsh.1)', lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(mktemp)"; echo x > "$X"\n')),
+    ('shell cp with $(...) and backtick sources to /tmp passes (wrsh.1)', lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "$(cat /tmp/src)" /tmp/dst\ncp "`cat /tmp/src`" /tmp/dst\n')),
 ]
 
 
