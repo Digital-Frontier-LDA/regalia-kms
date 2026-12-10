@@ -1003,6 +1003,10 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nA=()\nA=/tmp/safe bash -c \'unset A; A+=(/etc/regalia/node.json); touch "${A[0]}"\'\n'),
       "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append keeps the appended slot 1 (wrsh, #816 review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=()\nA=/tmp/safe bash -c \'A+=(/etc/regalia/node.json); touch "${A[1]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
     ("shell piped for-loop keeps the loop variable's earlier value in the body (wrsh, #816 review)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nf=(/etc/regalia/node.json)\nprintf x | for f in "$1"; do touch "$f"; done\n'),
