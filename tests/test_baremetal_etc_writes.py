@@ -1089,6 +1089,15 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nA=(/tmp/x /tmp/y); A=(/tmp/z); A+=(/tmp/new); B=("${A[2]}" /etc/regalia/node.json); touch "${B[2]}"\n'),
       "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # choice-list caps keep concrete (complete) values ahead of incomplete ones so an unknown item cannot evict
+    # a concrete path at the cap (regalia-kms-wrsh.10)
+    ("shell a command-substitution for-list keeps the in-body value at the cap (wrsh.10)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\np='" + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + "'\n"
+        'for v in $p; do :; done\n'
+        'for v in $(printf x); do a=(/etc/regalia/node.json); v=${a[0]}; done\n'
+        'echo x > "$v"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
