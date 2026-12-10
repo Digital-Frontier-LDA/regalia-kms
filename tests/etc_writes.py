@@ -613,43 +613,55 @@ DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
 
 
-def _expand(word, variables, assigned):
-    """(the known prefix, complete?) of a shell word."""
+def _expand_all(word, variables, assigned):
+    """List of (the known prefix, complete?) values of a shell word (multiple when a for-loop or array variable
+    holds several values, regalia-kms-jm0l)."""
     if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
         if word[0] == "'":
-            return word[1:-1], True
+            return [(word[1:-1], True)]
         word = word[1:-1]
-    out, complete, i = [], True, 0
+    results = [("", True)]
+    i = 0
     while i < len(word):
         m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)", word[i:])
         if m:
             name = m.group(1) or m.group(3)
             if name in variables:
-                text, whole = variables[name]
-                out.append(text)
-                if not whole:
-                    return "".join(out), False
+                val = variables[name]
+                choices = val if isinstance(val, list) else [val]
             elif m.group(2) is not None and name not in assigned:
-                text, whole = _expand(m.group(2), variables, assigned)   # ${VAR:-default}: the default, VAR unset
-                out.append(text)
-                if not whole:
-                    return "".join(out), False
+                choices = _expand_all(m.group(2), variables, assigned)   # ${VAR:-default}: the default, VAR unset
             else:
-                return "".join(out), False
+                choices = [("", False)]
+            nxt = []
+            for prefix, complete in results:
+                if not complete:
+                    nxt.append((prefix, False))
+                else:
+                    for text, whole in choices:
+                        nxt.append((prefix + text, whole))
+            results = list(dict.fromkeys(nxt))[:32]
             i += m.end()
             continue
         if word[i] in "$`*?[":
-            return "".join(out), False
+            return list(dict.fromkeys((p, False) for p, _ in results))[:32]
         if word[i] == "\\" and i + 1 < len(word):
-            out.append(word[i + 1])
+            ch = word[i + 1]
+            results = [(p + ch, True) if c else (p, False) for p, c in results]
             i += 2
             continue
         if word[i] in "\"'":
             i += 1
             continue
-        out.append(word[i])
+        ch = word[i]
+        results = [(p + ch, True) if c else (p, False) for p, c in results]
         i += 1
-    return "".join(out), complete
+    return results
+
+
+def _expand(word, variables, assigned):
+    """(the known prefix, complete?) of a shell word."""
+    return _expand_all(word, variables, assigned)[0]
 
 
 def _quoted_spans(text):
@@ -1143,15 +1155,18 @@ def _expanded(word, variables, assigned):
     whitespace, as the shell does), or [None] when unresolved (so an unresolved --root value counts as possibly
     this host's root, regalia-kms-r1s.10). An attached --root=/--image= with an unresolved value keeps its
     option prefix with an empty (unknown) value."""
-    text, complete = _expand(word, variables, assigned)
+    out = []
     unquoted = _has_unquoted_expansion(word)
-    if complete:
-        return text.split() if unquoted else [text]
-    if text.startswith("--root="):
-        return ["--root="]
-    if text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
-        return ["--image="]
-    return [None]
+    for text, complete in _expand_all(word, variables, assigned):
+        if complete:
+            out.extend(text.split() if unquoted else [text])
+        elif text.startswith("--root="):
+            out.append("--root=")
+        elif text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
+            out.append("--image=")
+        else:
+            out.append(None)
+    return out or [None]
 
 
 def _heredoc_is_shell(prefix):
@@ -1460,10 +1475,12 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
         return
 
     def judge(word, how):
-        expanded, complete = _expand(word, variables, assigned)
-        entry = per_host(expanded, complete)
-        if entry:
-            findings.append(Finding(name, number, expanded + ("" if complete else "..."), entry, how))
+        for expanded, complete in _expand_all(word, variables, assigned):
+            entry = per_host(expanded, complete)
+            if entry:
+                f = Finding(name, number, expanded + ("" if complete else "..."), entry, how)
+                if f not in findings:
+                    findings.append(f)
 
     for command, isolated in _commands(text):                                        # >| is a redirection, not a pipe
         if isolated:
@@ -1485,7 +1502,8 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
                          for w in words):
             applied = False
             for m in ASSIGN.finditer(stripped):
-                variables[m.group(1)] = _expand(m.group(2), variables, assigned)
+                vals = _expand_all(m.group(2), variables, assigned)
+                variables[m.group(1)] = vals[0] if len(vals) == 1 else vals
                 applied = True
             if applied:
                 for m in REDIRECT.finditer(command):
@@ -1497,6 +1515,18 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
                         findings.pop()
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
             words = words[1:]
+        if len(words) >= 3 and words[0] == "for" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", words[1]) and words[2] == "in":
+            items = []
+            for raw in words[3:]:
+                unquoted = _has_unquoted_expansion(raw)
+                for text, complete in _expand_all(raw, variables, assigned):
+                    if complete and unquoted:
+                        items.extend((part, True) for part in text.split())
+                    else:
+                        items.append((text, complete))
+            items = list(dict.fromkeys(items))[:32]
+            variables[words[1]] = items[0] if len(items) == 1 else (items or [("", False)])
+            continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "systemctl":
             verb = systemctl_writes([w for raw in words[1:] for w in _expanded(raw, variables, assigned)])
