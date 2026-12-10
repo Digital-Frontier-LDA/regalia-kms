@@ -2521,17 +2521,31 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if cmd_temp_assigns:
                 in_rich = dict(rich_vars)
                 temp_names = []
+                temp_arr_snaps = {}
                 for assign_word in cmd_temp_assigns:
                     vname, _, raw_val = assign_word.partition("=")
                     temp_names.append(vname)
                     val_cap = []
-                    vals = _expand_all(raw_val, rich_vars, assigned, _cap=val_cap)
+                    vals_rich = _expand_all(raw_val, rich_vars, assigned, _cap=val_cap)
+                    vals_in = _expand_all(raw_val, in_rich, assigned, _cap=val_cap)
+                    vals = list(dict.fromkeys(vals_rich + vals_in))
+                    if len(vals) > _WORD_CAP:
+                        val_cap.append("shell expansion cap")
+                        vals = vals[:_WORD_CAP]
                     in_rich[vname] = vals[0] if len(vals) == 1 else vals
                     in_rich.pop(("may_be_unset", vname), None)
                     if val_cap:
                         in_rich[("truncated", vname)] = True
                     else:
                         in_rich.pop(("truncated", vname), None)
+                    if ("array", vname) in rich_vars:
+                        orig_snaps = list(rich_vars[("array", vname)])
+                        new_slot0 = tuple(vals)
+                        snaps = list(dict.fromkeys(
+                            orig_snaps + [(new_slot0,) + snap[1:] for snap in orig_snaps]
+                        ))
+                        in_rich[("array", vname)] = snaps
+                        temp_arr_snaps[("array", vname)] = snaps
                 _scan_code(
                     script, number, name,
                     dict(floor_vars),
@@ -2542,7 +2556,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 )
                 if not child:
                     for k, v in in_rich.items():
-                        if k not in temp_names:
+                        if k not in temp_names and temp_arr_snaps.get(k) is not v:
                             rich_vars[k] = v
                     for vname in temp_names:
                         prior = rich_vars.get(vname)
