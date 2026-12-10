@@ -878,6 +878,87 @@ def _strip_redirections(command, spans):
     return "".join(out)
 
 
+def _match_case_in(line, pos):
+    """If line[pos:] starts with `case <word> in` (followed by whitespace, ';', or EOF), return index after `in`."""
+    m = re.match(r"case(?=\s)", line[pos:])
+    if not m:
+        return None
+    j, n = pos + m.end(), len(line)
+    while j < n and line[j] in " \t":
+        j += 1
+    word_start = j
+    while j < n and not line[j].isspace() and line[j] not in ";&|":
+        c = line[j]
+        if c == "\\":
+            j += 2
+        elif c == "'":
+            end = line.find("'", j + 1)
+            if end < 0:
+                return None
+            j = end + 1
+        elif c == '"':
+            end = _skip_double_quoted(line, j)
+            if not _double_quote_closed(line, j, end):
+                return None
+            j = end
+        elif c == "$" and j + 1 < n and line[j + 1] == "(":
+            j = _skip_substitution(line, j)
+        elif c == "`":
+            j = _skip_backticks(line, j)
+        else:
+            j += 1
+    if j == word_start:
+        return None
+    while j < n and line[j] in " \t":
+        j += 1
+    m_in = re.match(r"in(?=$|[\s;])", line[j:])
+    return j + m_in.end() if m_in else None
+
+
+def _match_case_pattern(line, pos):
+    """If line[pos:] starts with a case arm pattern `pat)` or `pat1|pat2)`, return index after `)` (regalia-kms-1ry4)."""
+    j, n = pos, len(line)
+    while j < n:
+        c = line[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "'":
+            end = line.find("'", j + 1)
+            if end < 0:
+                return None
+            j = end + 1
+            continue
+        if c == '"':
+            end = _skip_double_quoted(line, j)
+            if not _double_quote_closed(line, j, end):
+                return None
+            j = end
+            continue
+        if c == ")":
+            return j + 1 if j > pos else None
+        if c == "|":
+            j += 1
+            while j < n and line[j] in " \t":
+                j += 1
+            continue
+        if c in " \t":
+            k = j
+            while k < n and line[k] in " \t":
+                k += 1
+            if k < n and line[k] == "|":
+                j = k
+                continue
+            return None
+        if c in ";\n&(<>$`":
+            if c == "$" and not (j + 1 < n and line[j + 1] == "("):
+                j += 1
+                continue
+            return None
+        j += 1
+    return None
+
+
 def _commands(line):
     """The (chunk, isolated) command chunks in a line: the runs of code between the separators that are OUTSIDE
     quotes. A command substitution ($( ... ) or `...`), a subshell (( ... )), or a pipeline stage (a | b) executes
@@ -888,6 +969,20 @@ def _commands(line):
     parts, start, i, n = [], 0, 0, len(line)
     in_pipe, stage_start = False, 0
     while i < n:
+        if i == start:
+            while i < n and line[i] in " \t":
+                i += 1
+            start = i
+            if i >= n:
+                break
+            case_end = _match_case_in(line, i)
+            if case_end is not None:
+                start = i = case_end
+                continue
+            pat_end = _match_case_pattern(line, i)
+            if pat_end is not None:
+                start = i = pat_end
+                continue
         c = line[i]
         if c == "\\":
             i += 2
