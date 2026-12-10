@@ -2625,10 +2625,11 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         if cmd_end >= 0:
             cmd_pos = cmd_end
         has_cmdsubst = cmd_end >= 0 and (text[cmd_end:cmd_end + 2] == "$(" or text[cmd_end:cmd_end + 1] == "`")
-        if conditional and has_func_prefix and cmd_start >= 0:
+        if (conditional or isolated) and has_func_prefix and cmd_start >= 0:
             fn_prefix = None
             for m in _FUNC_PREFIX.finditer(text, 0, cmd_start):
-                if text[m.end():cmd_start].strip(" \t") == "":
+                gap = text[m.end():cmd_start].strip(" \t")
+                if (conditional and gap == "") or (isolated and gap == "(" and not m.group(0).rstrip(" \t").endswith("{")):
                     fn_prefix = text[m.start():cmd_start]
             if fn_prefix is not None:
                 judge_floor_unstripped(fn_prefix + command)
@@ -2796,13 +2797,13 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if capped:
                     for per_word in per_args:
                         for w in per_word:
-                            for _, text, complete in w:
-                                record(_strip_path_prefix(text), complete, command_name)
+                            for _, arg_text, complete in w:
+                                record(_strip_path_prefix(arg_text), complete, command_name)
                 else:
                     for argv in arg_lists:
                         for i in _copy_written(command_name, [tok for tok, _, _ in argv]):
-                            _, text, complete = argv[i]
-                            record(_strip_path_prefix(text), complete, command_name)
+                            _, arg_text, complete = argv[i]
+                            record(_strip_path_prefix(arg_text), complete, command_name)
             else:
                 for i in _written_args(command_name, [w.strip("\"'") for w in args]):
                     judge(_strip_path_prefix(args[i]), command_name)
