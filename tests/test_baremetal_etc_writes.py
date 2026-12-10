@@ -802,6 +802,31 @@ MUTANTS = [
     ("shell systemctl option parsing stops at -- (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nU=--runtime\nsystemctl enable -- "$U" x.service\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # review-wrsh-45c0d04 reproducers: MUST 1-5 and SHOULD 1 (regalia-kms-wrsh)
+    ("shell unknown IFS does not drop systemctl variable verb (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nIFS="$UNKNOWN"\nCMD=enable\nsystemctl $CMD x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp with double-quoted command-substitution redirection target (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a /etc/regalia/node.json > "/tmp/$(echo out)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp with mixed-quote command-substitution redirection target (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a /etc/regalia/node.json > /tmp/foo"$(echo bar)"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell background AND-list assignment does not overwrite parent variable (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json\nD=/tmp/out && true &\necho x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell background brace-group assignment does not overwrite parent variable (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json\n{ D=/tmp/out; } &\necho x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unset array before ${a[@]} in systemctl for-loop (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(--runtime)\nunset a\nfor cmd in enable; do\n  systemctl "$cmd" ${a[@]} x.service\ndone\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell truncated for-IFS loop does not drop systemctl write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\na=(" + "'' " * 129 + "':')\nfor IFS in ${a[@]}; do\n  OPT='Description=foo --runtime'\n  systemctl set-property x.service $OPT\ndone\n"),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell unset inside conditional branch does not drop prior write (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json\nif false; then\n  unset D\nfi\necho x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -844,9 +869,8 @@ NO_OPS = [
         '\nTARGET=/mnt; systemctl --root="$TARGET" enable x.service\n')),
     ("python argv systemctl --root=/mnt is another tree (r1s.10)", lambda: mutate("deploy/baremetal/node.py", None,
         '\n\ndef _noop(run):\n    run(["systemctl", "--root=/mnt", "enable", "x.service"])\n')),
-    # a systemctl option in a variable (regalia-kms-r1s.11): the option is read after the variable is expanded
-    ("shell a systemctl mode in a variable (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
-        '\nmode=--runtime; systemctl enable "$mode" x\n')),
+    # FLOOR judges systemctl words unexpanded, as main df4f54ef does, so a --runtime arriving through a variable
+    # (formerly `mode=--runtime; systemctl enable "$mode" x` from r1s.11) is reported conservatively (regalia-kms-wrsh)
     ("shell a literal systemctl --runtime (r1s.11)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nsystemctl enable --runtime x.service\n')),
     # closed multi-line single quotes and terminated heredocs stay clean (r1s.7)
