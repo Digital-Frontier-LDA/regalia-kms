@@ -1711,9 +1711,9 @@ def _logical_lines(code, join_strings=True):
             current += line[:-1] + " "      # a trailing backslash continues the line (not inside a multi-line string)
             continue
         current += line
-        if join_strings and _open_quote(current):
-            # a double or single quote is still OPEN at the end: a multi-line string, kept with the lines until it
-            # closes, so its closing quote is not paired with a quote on a later line (regalia-kms-r1s.7)
+        if join_strings and (_open_quote(current) or _has_open_array_assign(current)):
+            # a double/single quote or array assignment `arr=(` is still OPEN at the end: kept with the lines until it
+            # closes, so its closing delimiter is not paired with a later line (regalia-kms-r1s.7, regalia-kms-jm0l)
             current += "\n"
             continue
         lines.append((start, current))
@@ -1768,6 +1768,104 @@ def _open_quote(text):
     return None
 
 
+_ARRAY_ASSIGN_AT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?=)\(")
+
+
+def _skip_array_paren_checked(text, j):
+    """From the '(' of an array assignment `arr=(...)` at j, return (index just past matching ')', closed?).
+    Honors quotes, backslash escapes, and nested $(...) / `...` substitutions."""
+    n, k = len(text), j + 1
+    while k < n:
+        c = text[k]
+        if c == "\\":
+            k += 2
+            continue
+        if c == "'":
+            end = text.find("'", k + 1)
+            if end < 0:
+                return n, False
+            k = end + 1
+            continue
+        if c == '"':
+            end = _skip_double_quoted(text, k)
+            if not _double_quote_closed(text, k, end):
+                return n, False
+            k = end
+            continue
+        if c == "$" and k + 1 < n and text[k + 1] == "(":
+            k, ok = _skip_substitution_checked(text, k)
+            if not ok:
+                return n, False
+            continue
+        if c == "`":
+            k, ok = _skip_backticks_checked(text, k)
+            if not ok:
+                return n, False
+            continue
+        if c == ")":
+            return k + 1, True
+        k += 1
+    return n, False
+
+
+def _has_open_array_assign(text):
+    """Whether `text` has an unquoted `arr=(` / `arr+=(` array assignment whose `(` is still open at EOF."""
+    i, n, at_word_start = 0, len(text), True
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            at_word_start = False
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                return False
+            i = end + 1
+            at_word_start = False
+            continue
+        if c == '"':
+            end = _skip_double_quoted(text, i)
+            if not _double_quote_closed(text, i, end):
+                return False
+            i = end
+            at_word_start = False
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "(":
+            end, closed = _skip_substitution_checked(text, i)
+            if not closed:
+                return False
+            i = end
+            at_word_start = False
+            continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            if not closed:
+                return False
+            i = end
+            at_word_start = False
+            continue
+        if c in "<>" and i + 1 < n and text[i + 1] == "(":
+            end, closed = _skip_substitution_checked(text, i)
+            if not closed:
+                return False
+            i = end
+            at_word_start = False
+            continue
+        if at_word_start:
+            m = _ARRAY_ASSIGN_AT.match(text, i)
+            if m:
+                end, closed = _skip_array_paren_checked(text, m.end() - 1)
+                if not closed:
+                    return True
+                i = end
+                at_word_start = False
+                continue
+        at_word_start = c.isspace() or c in ";|&(){}"
+        i += 1
+    return False
+
+
 @functools.lru_cache(maxsize=None)
 def _scan_shell_cached(text, name):
     return tuple(_scan_shell(text, name))
@@ -1800,6 +1898,8 @@ def _scan_shell(text, name, depth=0):
             findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed double quote"))
         elif unclosed == "'":
             findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed single quote"))
+        elif _has_open_array_assign(last_text):
+            findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed array assignment"))
     for line_no, line_text in joined:
         for reason in _unclosed_substitutions(line_text):
             findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", reason))
@@ -1821,9 +1921,6 @@ def _scan_shell(text, name, depth=0):
                 if adjusted not in findings:
                     findings.append(adjusted)
     return findings
-
-
-_ARRAY_ASSIGN_AT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?=)\(")
 
 
 def _next_word_end(text, i):
@@ -1862,9 +1959,10 @@ def _extract_array_assigns(text, spans):
         if m and not _in_spans(spans, i):
             arr_name, op = m.group(1), m.group(2)
             paren_start = m.end() - 1
-            end = _skip_substitution(text, paren_start)
-            closed = end > paren_start + 1 and text[end - 1] == ")"
-            inner = text[paren_start + 1:end - 1 if closed else end]
+            end, closed = _skip_array_paren_checked(text, paren_start)
+            if not closed:
+                break
+            inner = text[paren_start + 1:end - 1]
             assigns.append((arr_name, op, inner))
             remove_spans.append((i, end))
             i = end
