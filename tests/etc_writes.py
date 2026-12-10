@@ -97,8 +97,11 @@ def systemctl_writes(words):
     followed by a run of consecutive Nones (regalia-kms-wrsh.9) is judged in the original reading plus per-option
     one-word and whole-run drops and one combined reading dropping every such run at once, because unquoted unset/empty
     shell expansions may supply NO word so the following non-None word becomes the option's value (e.g. --runtime or
-    --root=/). A None may instead be exactly one word (a quoted unknown in shell, and every non-literal element in the
-    Python-argv path), where the extra readings can only over-report (fail-safe); any reading writing wins."""
+    --root=/). No partial drops are needed: a partial drop that leaves at least one None after the option is judged
+    exactly like the original reading (the first remaining None is still the option's value, and any further None is
+    never an option, a value, or the verb), so it can add nothing. A None may instead be exactly one word (a quoted
+    unknown in shell, and every non-literal element in the Python-argv path), where the extra readings can only
+    over-report (fail-safe); any reading writing wins."""
     readings, runs = [words], []
     for i, w in enumerate(words):
         if w in ("--root", "--image") and i + 1 < len(words) and words[i + 1] is None:
@@ -110,6 +113,7 @@ def systemctl_writes(words):
             if end > i + 2:
                 readings.append(words[:i + 1] + words[end:])  # whole-run drop
     if len(runs) > 1:
+        # runs are sorted and disjoint by construction (a run holds only Nones, so it never contains an option)
         combined, pos = [], 0
         for start, end in runs:
             combined.extend(words[pos:start])
