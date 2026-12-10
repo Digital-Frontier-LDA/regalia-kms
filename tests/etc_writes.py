@@ -1429,31 +1429,44 @@ def _inline_script(words):
     return None
 
 
+_PY_SHELL_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\{[^}]*\}")
+
+
 def _inline_python(words, variables, assigned):
-    """Inline Python source from `python3 ... -c 'code'`, or None (regalia-kms-jm0l)."""
+    """Inline Python source candidate(s) from `python3 ... -c 'code'`, or [] (regalia-kms-jm0l).
+    For double-quoted bodies, verifies the closing quote is unescaped (so the line-by-line pass does not
+    misparse an open multi-line double quote ending in `\\"`) and returns one candidate per value combination
+    of referenced multi-valued variables (capped at 32)."""
     for i, w in enumerate(words[:-1]):
         if re.fullmatch(r"-[A-Za-z]*c", w.strip("\"'")) and any(
                 os.path.basename(x.strip("\"'")) in PYTHONS for x in words[:i]):
             raw = words[i + 1]
-            if raw and raw[0] in "\"'" and (len(raw) < 2 or raw[-1] != raw[0]):
-                return None
-            if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
-                return raw[1:-1]
-            if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+            if raw and raw[0] == "'":
+                if len(raw) < 2 or raw[-1] != "'":
+                    return []
+                return [raw[1:-1]]
+            if raw and raw[0] == '"':
+                if _skip_double_quoted(raw, 0) != len(raw) or not _double_quote_closed(raw, 0, len(raw)):
+                    return []
                 body = re.sub(r'\\(["\\$`])', r"\1", raw[1:-1])
-
-                def _sub_var(m):
-                    vname = m.group(1) or m.group(2)
-                    if vname and vname in variables:
+                referenced = list(dict.fromkeys(
+                    m.group(1) or m.group(2) for m in _PY_SHELL_VAR.finditer(body) if m.group(1) or m.group(2)
+                ))
+                envs = [{}]
+                for vname in referenced:
+                    if vname in variables:
                         val = variables[vname]
-                        t, ok = val[0] if isinstance(val, list) else val
-                        if ok:
-                            return t
-                    return "_shell_var"
-
-                return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\{[^}]*\}", _sub_var, body)
-            return raw
-    return None
+                        vals = list(val) if isinstance(val, list) else [val]
+                        repls = list(dict.fromkeys(t if ok else "_shell_var" for t, ok in vals)) or ["_shell_var"]
+                    else:
+                        repls = ["_shell_var"]
+                    envs = [{**env, vname: r} for env in envs for r in repls][:32]
+                return [
+                    _PY_SHELL_VAR.sub(lambda m, e=env: e.get(m.group(1) or m.group(2), "_shell_var"), body)
+                    for env in envs
+                ]
+            return [raw]
+    return []
 
 
 def _has_unquoted_expansion(word):
@@ -2043,8 +2056,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 dict(rich_vars) if child else rich_vars,
                 assigned, findings, depth + 1, functions, call_stack,
             )
-        py_body = _inline_python(words, rich_vars, assigned)
-        if py_body is not None:
+        for py_body in _inline_python(words, rich_vars, assigned):
             try:
                 py_findings = scan_python_tree({name: py_body})
             except (AssertionError, SyntaxError, ValueError):
