@@ -1390,7 +1390,17 @@ def _commands(line):
     them with prior bindings (regalia-kms-jm0l)."""
     spans = _quoted_spans(line)
     parts, cur, start, i, n = [], [], 0, 0, len(line)
-    in_pipe, stage_start, list_start, brace_depth, conditional = False, 0, 0, 0, False
+    in_pipe, stage_start, list_start, list_char_start, brace_depth, conditional = False, 0, 0, 0, 0, False
+
+    def _update_brace(text):
+        nonlocal brace_depth
+        s = _strip_redirections(text, _quoted_spans(text)).strip()
+        while s == "{" or s.startswith(("{ ", "{\t")):
+            brace_depth += 1
+            s = s[1:].lstrip(" \t")
+        if s == "}" or s.endswith((" }", "\t}")):
+            brace_depth = max(0, brace_depth - 1)
+
     while i < n:
         if i == start and not cur:
             while i < n and line[i] in " \t":
@@ -1402,18 +1412,28 @@ def _commands(line):
             if fn_m:
                 conditional = True
                 start = i = fn_m.end()
+                if len(parts) == list_start:
+                    list_char_start = i
                 continue
             case_end = _match_case_in(line, i)
             if case_end is not None:
+                at_list_start = len(parts) == list_start
                 parts.extend((b, iso, False) for b, iso in _extract_substitutions(line[i:case_end]))
                 conditional = True
                 start = i = case_end
+                if at_list_start:
+                    list_start = len(parts)
+                    list_char_start = i
                 continue
             pat_end = _match_case_pattern(line, i)
             if pat_end is not None:
+                at_list_start = len(parts) == list_start
                 parts.extend((b, iso, False) for b, iso in _extract_substitutions(line[i:pat_end]))
                 conditional = True
                 start = i = pat_end
+                if at_list_start:
+                    list_start = len(parts)
+                    list_char_start = i
                 continue
         c = line[i]
         if c == "\\":
@@ -1441,6 +1461,7 @@ def _commands(line):
             cur = []
             if chunk:
                 parts.append((chunk, in_pipe, conditional))
+                _update_brace(chunk)
             conditional = False
             open_len = 2 if c == "$" else 1
             end = _skip_substitution(line, i) if c == "$" else _skip_backticks(line, i)
@@ -1457,6 +1478,7 @@ def _commands(line):
                 cur = []
                 if chunk:
                     parts.append((chunk, in_pipe, conditional))
+                    _update_brace(chunk)
                 conditional = False
                 end = _skip_substitution(line, i)
                 closed = end - 1 >= i + 1 and line[end - 1] == ")"
@@ -1470,23 +1492,20 @@ def _commands(line):
             is_bg = sep == "&"
             chunk = "".join(cur) + line[start:i]
             cur = []
-            parts.append((chunk, in_pipe or is_pipe or is_bg, conditional))
+            parts.append((chunk, in_pipe or is_pipe, conditional))
             conditional = False
-            s = chunk.strip()
-            if s == "{" or s.startswith(("{ ", "{\t")):
-                brace_depth += 1
-            if s == "}" or s.endswith((" }", "\t}")):
-                brace_depth = max(0, brace_depth - 1)
+            _update_brace(chunk)
             if is_pipe:
                 for k in range(stage_start, len(parts)):
                     parts[k] = (parts[k][0], True, parts[k][2])
             if is_bg:
-                for k in range(list_start, len(parts)):
-                    parts[k] = (parts[k][0], True, parts[k][2])
+                # the entire backgrounded list runs in ONE child subshell so its parts share one scope
+                parts[list_start:] = [(line[list_char_start:i], True, False)]
             in_pipe = is_pipe
             stage_start = len(parts)
             if not is_pipe and sep not in ("&&", "||") and brace_depth == 0:
                 list_start = len(parts)
+                list_char_start = m.end()
             start = i = m.end()
             continue
         i += 1
