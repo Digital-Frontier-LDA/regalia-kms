@@ -623,13 +623,13 @@ def _expand_all(word, variables, assigned):
     results = [("", True)]
     i = 0
     while i < len(word):
-        m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)", word[i:])
+        m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[1-9])(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*|[1-9])", word[i:])
         if m:
             name = m.group(1) or m.group(3)
             if name in variables:
                 val = variables[name]
                 choices = val if isinstance(val, list) else [val]
-            elif m.group(2) is not None and name not in assigned:
+            elif m.group(2) is not None and name not in assigned and not name.isdigit():
                 choices = _expand_all(m.group(2), variables, assigned)   # ${VAR:-default}: the default, VAR unset
             else:
                 choices = [("", False)]
@@ -971,6 +971,92 @@ def _match_case_pattern(line, pos):
     return None
 
 
+_FUNC_PREFIX = re.compile(
+    r"(?:function\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\(\s*\))?|[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\))\s*\{?"
+)
+_FUNC_HEADER = re.compile(
+    r"^\s*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))\s*(\{)?(.*)$"
+)
+
+
+def _brace_delta(text):
+    """Net change in unquoted `{` / `}` depth across a line of shell code."""
+    delta, i, n = 0, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            end = text.find("'", i + 1)
+            i = end + 1 if end >= 0 else n
+            continue
+        if c == '"':
+            i = _skip_double_quoted(text, i)
+            continue
+        if c == "{":
+            delta += 1
+        elif c == "}":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _extract_functions(lines):
+    """{fn_name: [(line_no, body_text), ...]} for shell function definitions in logical lines (regalia-kms-jm0l)."""
+    functions = {}
+    current_name, depth, body, awaiting_brace = None, 0, [], None
+    for number, line in lines:
+        if awaiting_brace is not None:
+            stripped = line.lstrip()
+            if stripped.startswith("{"):
+                current_name = awaiting_brace
+                awaiting_brace = None
+                rest = stripped[1:]
+                depth = 1 + _brace_delta(rest)
+                body = [(number, rest)] if rest.strip() else []
+                if depth <= 0:
+                    if body:
+                        last_no, last_txt = body[-1]
+                        idx = last_txt.rfind("}")
+                        if idx >= 0:
+                            body[-1] = (last_no, last_txt[:idx])
+                    functions[current_name] = body
+                    current_name, depth, body = None, 0, []
+                continue
+            awaiting_brace = None
+        if current_name is not None:
+            depth += _brace_delta(line)
+            if depth <= 0:
+                idx = line.rfind("}")
+                head = line[:idx] if idx >= 0 else line
+                if head.strip():
+                    body.append((number, head))
+                functions[current_name] = body
+                current_name, depth, body = None, 0, []
+            else:
+                body.append((number, line))
+            continue
+        m = _FUNC_HEADER.match(line)
+        if m:
+            fn_name = m.group(1) or m.group(2)
+            has_brace, rest = m.group(3), m.group(4)
+            if not has_brace:
+                if not rest.strip():
+                    awaiting_brace = fn_name
+                continue
+            depth = 1 + _brace_delta(rest)
+            if depth <= 0:
+                idx = rest.rfind("}")
+                head = rest[:idx] if idx >= 0 else rest
+                functions[fn_name] = [(number, head)] if head.strip() else []
+                depth = 0
+            else:
+                current_name = fn_name
+                body = [(number, rest)] if rest.strip() else []
+    return functions
+
+
 def _commands(line):
     """The (chunk, isolated) command chunks in a line: the runs of code between the separators that are OUTSIDE
     quotes. A command substitution ($( ... ) or `...`), a subshell (( ... )), or a pipeline stage (a | b) executes
@@ -987,6 +1073,10 @@ def _commands(line):
             start = i
             if i >= n:
                 break
+            fn_m = _FUNC_PREFIX.match(line, i)
+            if fn_m:
+                start = i = fn_m.end()
+                continue
             case_end = _match_case_in(line, i)
             if case_end is not None:
                 start = i = case_end
@@ -1467,7 +1557,7 @@ def _scan_shell(text, name):
     return findings
 
 
-def _scan_code(text, number, name, variables, assigned, findings, depth=0):
+def _scan_code(text, number, name, variables, assigned, findings, depth=0, functions=None, call_stack=frozenset()):
     """Scan a shell line or inline script command by command in `variables`; child shells (sh -c, $( ), subshells)
     run in a copy of `variables` so their assignments never overwrite the parent's (regalia-kms-r1s.7)."""
     if depth > 16:
@@ -1484,7 +1574,7 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
 
     for command, isolated in _commands(text):                                        # >| is a redirection, not a pipe
         if isolated:
-            _scan_code(command, number, name, dict(variables), assigned, findings, depth + 1)
+            _scan_code(command, number, name, dict(variables), assigned, findings, depth + 1, functions, call_stack)
             continue
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
@@ -1542,11 +1632,21 @@ def _scan_code(text, number, name, variables, assigned, findings, depth=0):
         inline = _inline_script(words)
         if inline:
             script, child = inline
-            _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1)
+            _scan_code(script, number, name, dict(variables) if child else variables, assigned, findings, depth + 1,
+                       functions, call_stack)
+        if functions and command_name in functions and command_name not in call_stack:
+            call_vars = {k: v for k, v in variables.items() if not k.isdigit()}
+            for idx, raw_arg in enumerate(words[1:10], 1):
+                vals = _expand_all(raw_arg, variables, assigned)
+                call_vars[str(idx)] = vals[0] if len(vals) == 1 else vals
+            next_stack = call_stack | {command_name}
+            for body_no, body_text in functions[command_name]:
+                _scan_code(body_text, body_no, name, call_vars, assigned, findings, depth + 1, functions, next_stack)
 
 
 def _scan_lines(lines, name):
     variables, assigned, findings = {}, set(), []
+    functions = _extract_functions(lines)
     for _, line in lines:
         for m in ASSIGN.finditer(line):
             assigned.add(m.group(1))
@@ -1554,7 +1654,7 @@ def _scan_lines(lines, name):
         # command by command, in the order the shell runs them: an assignment counts from its own command on, so
         # DEST=/etc/x; echo > "$DEST"; DEST=/tmp/out writes /etc/x (#723 review: all of a line's assignments were applied
         # before any of its commands)
-        _scan_code(line, number, name, variables, assigned, findings)
+        _scan_code(line, number, name, variables, assigned, findings, functions=functions)
     return findings
 
 
