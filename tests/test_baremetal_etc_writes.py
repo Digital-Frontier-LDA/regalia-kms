@@ -868,6 +868,16 @@ MUTANTS = [
     ("shell & inside ${X//&/-} parameter expansion does not isolate earlier assignment (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/etc/regalia/node.json && Y=${X//&/-} && echo x > "$D"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # review-wrsh-f3a18b4 reproducers: MUST 1 (quoted '&', quoted "&", and Python argv "&" in copy operands)
+    ("shell cp with single-quoted '&' operand reports destination (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\ncp /tmp/a '&' /etc/regalia/node.json\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell cp with double-quoted "&" operand reports destination (wrsh)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp /tmp/a "&" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('python argv cp with literal "&" element reports destination (wrsh)', lambda: mutate("deploy/baremetal/node.py", None,
+        '\n\ndef _planted(run):\n    run(["cp", "/tmp/a", "&", "/etc/regalia/node.json"])\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/node.py"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
