@@ -1011,6 +1011,27 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nf=(/etc/regalia/node.json)\nprintf x | for f in "$1"; do touch "$f"; done\n'),
       "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # #816 round-3 review reproducers: += extends every current array snapshot instead of picking one base
+    ("shell temporary-bound array append preserves earlier multi-slot snapshot (wrsh, #816 review r3: dedup last)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(/tmp/old /tmp/tail); A=(/tmp/safe); A=/tmp/safe bash -c \'A+=(/etc/regalia/node.json); touch "${A[2]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append preserves base after duplicate assign (wrsh, #816 review r3: duplicate assign)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(); A=/tmp/safe bash -c \'A=(/tmp/safe); A+=(/etc/regalia/node.json); touch "${A[1]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append tracks all bases across repeated appends (wrsh, #816 review r3: repeated append)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(/tmp/step); A=(); A=/tmp/safe bash -c \'A+=(/tmp/step); unset A; A+=(/etc/regalia/node.json); touch "${A[0]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append preserves baseline through nested shells (wrsh, #816 review r3: nested shells)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\n' r"""A=(); A=/tmp/safe bash -c 'A+=(/tmp/step); A=/tmp/next bash -c "A+=(/etc/regalia/node.json); touch \"\${A[2]}\""'""" '\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append preserves caller base after eval (wrsh, #816 review r3: eval caller)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(); A=/tmp/safe eval \'A+=(/tmp/step)\'; A+=(/etc/regalia/node.json); touch "${A[2]}"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
