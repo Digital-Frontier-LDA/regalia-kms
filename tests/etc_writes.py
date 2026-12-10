@@ -1455,23 +1455,25 @@ def _expanded_floor(word, floor_vars, assigned):
     return [None]
 
 
-def _expanded(word, variables, assigned):
-    """The shell word(s) after variable expansion: a list of known words (an unquoted expansion splits on
-    whitespace, as the shell does), or [None] when unresolved (so an unresolved --root value counts as possibly
-    this host's root, regalia-kms-r1s.10). An attached --root=/--image= with an unresolved value keeps its
-    option prefix with an empty (unknown) value."""
-    out = []
+def _expanded_choices(word, variables, assigned):
+    """Alternative word tuples for a single shell word under RICH, one per `_expand_all` choice (an unquoted
+    expansion splits on whitespace, as the shell does; an unresolved word yields `(None,)` so an unresolved --root
+    value counts as possibly this host's root, regalia-kms-r1s.10). Keeping choices separate prevents a conditional
+    `--runtime` or `--root=/mnt` choice from cancelling another choice's systemctl write (regalia-kms-jm0l)."""
+    choices = []
     unquoted = _has_unquoted_expansion(word)
     for text, complete in _expand_all(word, variables, assigned):
         if complete:
-            out.extend(text.split() if unquoted else [text])
+            w = tuple(text.split() if unquoted else [text])
         elif text.startswith("--root="):
-            out.append("--root=")
+            w = ("--root=",)
         elif text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
-            out.append("--image=")
+            w = ("--image=",)
         else:
-            out.append(None)
-    return out or [None]
+            w = (None,)
+        if w not in choices:
+            choices.append(w)
+    return choices or [(None,)]
 
 
 def _heredoc_is_shell(prefix):
@@ -1953,10 +1955,14 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "systemctl":
-            for verb in (
-                systemctl_writes([w for raw in words[1:] for w in _expanded_floor(raw, floor_vars, assigned)]),
-                systemctl_writes([w for raw in words[1:] for w in _expanded(raw, rich_vars, assigned)]),
-            ):
+            verbs = [systemctl_writes([w for raw in words[1:] for w in _expanded_floor(raw, floor_vars, assigned)])]
+            arg_lists = [[]]
+            for raw in words[1:]:
+                per_word = _expanded_choices(raw, rich_vars, assigned)
+                arg_lists = [prefix + list(w) for prefix in arg_lists for w in per_word][:64]
+            for argv in arg_lists:
+                verbs.append(systemctl_writes(argv))
+            for verb in verbs:
                 if verb:
                     f = Finding(name, number, SYSTEMD_ETC, SYSTEMD_ETC, "systemctl " + verb)
                     if f not in findings:
