@@ -843,6 +843,22 @@ MUTANTS = [
         'CMD=enable\n'
         'systemctl "$CMD" "${a[@]}" "${b[@]}" -- --root=/mnt x.service\n'),
      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # review-wrsh-24161a5 reproducers: MUST 1 (shared background list scope) and MUST 2 (} <redir> closes brace group)
+    ("shell background AND-list shares variable scope across its parts (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json && echo x > "$D" &\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell background brace-group shares variable scope across its parts (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\n{ D=/etc/regalia/node.json; echo x > "$D"; } &\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell background brace-group for-loop shares loop variable scope (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\n{ for f in /etc/regalia/node.json; do echo x > "$f"; done; } &\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell redirected brace-group closes before foreground assignment and & (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\n{ true; } >/dev/null; D=/etc/regalia/node.json; sleep 1 &\necho x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell background brace-group on same line does not overwrite parent variable (wrsh)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/etc/regalia/node.json; { D=/tmp/x; } & echo x > "$D"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -953,6 +969,10 @@ NO_OPS = [
     ("shell |& pipeline writing only to /tmp passes (wrsh)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\ncmd |& tee /tmp/log\n')),
+    # background list writing only to /tmp stays clean (regalia-kms-wrsh)
+    ("shell background list writing only to /tmp passes (wrsh)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/a && echo x > "$D" &\n{ D=/tmp/b; echo x > "$D"; } &\n{ for f in /tmp/c; do echo x > "$f"; done; } &\n')),
 ]
 
 
