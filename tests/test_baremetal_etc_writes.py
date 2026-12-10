@@ -470,6 +470,19 @@ MUTANTS = [
     ("shell find -delete writing to /etc (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nfind /etc/regalia -name node.json -delete\n'),
      "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
+    # case header/pattern command substitutions must still be carved out and scanned (jm0l review)
+    ('shell case header "$(...)" command substitution (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase "$(rm -f /etc/regalia/node.json)" in\n    *) ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case header $(...) command substitution (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase $(rm -f /etc/regalia/node.json) in\n    *) ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case header backtick command substitution (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase `rm -f /etc/regalia/node.json` in\n    *) ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell case pattern "$(...)" command substitution (jm0l)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase "$1" in\n    "$(rm -f /etc/regalia/node.json)") echo ok ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
