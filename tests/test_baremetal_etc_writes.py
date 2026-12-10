@@ -1047,6 +1047,12 @@ MUTANTS = [
         'A=(regalia-admission.service); A=(regalia-authtime.service); A=(regalia-sync.service)\n'
         'systemctl --root $ROOT_VALUE --runtime --root=/ "$CMD" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}"\n'),
       "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # POSIXLY_CORRECT=1: GNU option parsing stops at the first operand, so a value option after the operands
+    # (--suf, an abbreviated --suffix) and the word after it are both operands install -d creates (wrsh.5)
+    ("shell install -d with POSIXLY_CORRECT and an option after the operands (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nPOSIXLY_CORRECT=1 install -d /tmp/review --suf /etc/systemd/system/review.d\n'),
+      "/etc/systemd/system/review.d", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1181,6 +1187,11 @@ NO_OPS = [
         'b=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
         'CMD=enable\n'
         'systemctl --root / --runtime --root=/ "$CMD" x.service "${a[@]}" "${b[@]}"\n')),
+    # POSIXLY_CORRECT=1 with only /tmp operands: the option after the operands and the word after it count as
+    # operands too, but neither is under /etc (wrsh.5)
+    ("shell install -d with POSIXLY_CORRECT and an option after the operands, only /tmp, passes (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nPOSIXLY_CORRECT=1 install -d /tmp/review --suf /tmp/other.d\n')),
 ]
 
 
