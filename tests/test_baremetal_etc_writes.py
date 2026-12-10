@@ -846,6 +846,31 @@ class EtcWrites(unittest.TestCase):
         found = etc_writes.scan()
         self.assertEqual(found, [], "\n" + "\n".join(etc_writes.describe(f) for f in found))
 
+    def test_shipped_build_rootfs_scans_clean(self):
+        rel = "deploy/baremetal/image/build-rootfs.sh"
+        found = etc_writes.scan(overrides={rel: text(rel)})
+        self.assertEqual([f for f in found if f.path == "(unparsed)"], [],
+                         "\n" + "\n".join(etc_writes.describe(f) for f in found))
+        self.assertEqual(found, [], "\n" + "\n".join(etc_writes.describe(f) for f in found))
+
+    def test_build_rootfs_632_shape_fixture_scans_clean(self):
+        script = (
+            'W=/tmp/work\n'
+            'OUT=""\n'
+            'case "$1" in --out) OUT=/tmp/out ;; esac\n'
+            + ''.join(
+                'for f in ' + ' '.join('g%d_f%02d' % (g, i) for i in range(1, 11)) + '; do :; done\n'
+                for g in range(1, 5)
+            )
+            + 'for f in rootfs.tar rootfs-listing.txt usr.erofs usr.verity rootfs-build.json; do\n'
+            '  mv "$W/stage/$f" "$OUT/$f"\n'
+            'done\n'
+        )
+        found = etc_writes.scan_shell(script, "build-rootfs-632-fixture.sh")
+        self.assertEqual([f for f in found if f.path == "(unparsed)"], [],
+                         "\n" + "\n".join(etc_writes.describe(f) for f in found))
+        self.assertEqual(found, [], "\n" + "\n".join(etc_writes.describe(f) for f in found))
+
     def test_the_scan_reads_every_kind_of_file(self):
         """A scan that read nothing would pass: it must see the deploy package, the scripts, the units and tmpfiles."""
         kinds = {}
