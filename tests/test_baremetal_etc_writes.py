@@ -696,7 +696,7 @@ MUTANTS = [
         '    echo x > "$a/$b"\n'
         '  done\n'
         'done\n'),
-     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
     ("shell conditional scalar assignments past 32 values fail closed (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\ncase "$1" in\n'
         + ''.join('  c%02d) d=/tmp/v%02d ;;\n' % (i, i) for i in range(1, 33))
@@ -715,7 +715,7 @@ MUTANTS = [
         '    mv "$x/$f" "/tmp/out/$f"\n'
         '  done\n'
         'done\n'),
-     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host

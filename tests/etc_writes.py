@@ -651,7 +651,35 @@ DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
 
 
-def _expand_all(word, variables, assigned, _depth=0, _cap=None):
+def _may_be_etc(text, complete):
+    """Whether `text` (complete or a prefix) is under /etc, contains '..', or could become an /etc path when more of
+    the word is appended."""
+    if text.startswith("/etc") or ".." in text:
+        return True
+    return complete and "/etc/".startswith(text)
+
+
+def _prefix_decides_per_host(results, choices):
+    """Whether collapsing `results` to `(p, False)` is sound for per-host path judging: every complete prefix is
+    already decided (cannot become /etc, is already caught by per_host(p, False), or is strictly inside a non-per-host
+    /etc/<dir>/ directory) and no choice contains '..'."""
+    if any(".." in text for text, _ in choices):
+        return False
+    entries = tuple(hostpaths.PER_HOST) + (SYSTEMD_ETC,)
+    for p, complete in results:
+        if not complete:
+            continue
+        if not _may_be_etc(p, True):
+            continue
+        if per_host(p, False):
+            continue
+        if p.startswith("/etc/") and not any(e.startswith(p) for e in entries):
+            continue
+        return False
+    return True
+
+
+def _expand_all(word, variables, assigned, _depth=0, _cap=None, _for_path=False):
     """List of (the known prefix, complete?) values of a shell word (multiple when a for-loop or array variable
     holds several values, regalia-kms-jm0l)."""
     def _cap32(seq):
@@ -660,6 +688,25 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                 _cap.append("shell expansion cap")
             return seq[:32]
         return seq
+
+    def _combine(cur, choices):
+        nxt = []
+        for prefix, complete in cur:
+            if not complete:
+                nxt.append((prefix, False))
+            else:
+                for text, whole in choices:
+                    nxt.append((prefix + text, whole))
+        dedup = list(dict.fromkeys(nxt))
+        if len(dedup) <= 32:
+            return dedup
+        if _for_path:
+            etc_nxt = [(t, c) for t, c in dedup if _may_be_etc(t, c)]
+            if len(etc_nxt) <= 32:
+                return etc_nxt or [("", False)]
+            if _prefix_decides_per_host(cur, choices):
+                return list(dict.fromkeys((p, False) for p, _ in cur))
+        return _cap32(dedup)
 
     if len(word) >= 2 and word[0] == word[-1] and word[0] in "\"'":
         if word[0] == "'":
@@ -696,14 +743,7 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                 choices = _expand_all(am.group(3), variables, assigned, _depth + 1, _cap)
             else:
                 choices = [("", False)]
-            nxt = []
-            for prefix, complete in results:
-                if not complete:
-                    nxt.append((prefix, False))
-                else:
-                    for text, whole in choices:
-                        nxt.append((prefix + text, whole))
-            results = _cap32(list(dict.fromkeys(nxt)))
+            results = _combine(results, choices)
             i += am.end()
             continue
         m = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*|[1-9])(?:(:?)-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*|[1-9])", word[i:])
@@ -720,19 +760,12 @@ def _expand_all(word, variables, assigned, _depth=0, _cap=None):
                         or (colon == ":" and any(t == "" for t, _ in choices))):
                     choices = _cap32(list(dict.fromkeys(_expand_all(default, variables, assigned, _depth + 1, _cap) + choices)))
                 elif default is None and variables.get(("may_be_unset", name)):
-                    choices = _cap32(list(dict.fromkeys([("", False)] + choices)))
+                    choices = list(dict.fromkeys([("", False)] + choices))
             elif default is not None and name not in assigned and not name.isdigit() and _depth < 8:
                 choices = _expand_all(default, variables, assigned, _depth + 1, _cap)   # ${VAR:-default}: the default, VAR unset
             else:
                 choices = [("", False)]
-            nxt = []
-            for prefix, complete in results:
-                if not complete:
-                    nxt.append((prefix, False))
-                else:
-                    for text, whole in choices:
-                        nxt.append((prefix + text, whole))
-            results = _cap32(list(dict.fromkeys(nxt)))
+            results = _combine(results, choices)
             i += m.end()
             continue
         if word[i] in "$`*?[":
@@ -2173,7 +2206,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
     def judge(word, how):
         candidates = [_expand_floor(word, floor_vars, assigned)]
         cap = []
-        candidates.extend(_expand_all(word, rich_vars, assigned, _cap=cap))
+        candidates.extend(_expand_all(word, rich_vars, assigned, _cap=cap, _for_path=True))
         for expanded, complete in dict.fromkeys(candidates):
             record(expanded, complete, how)
         record_cap(cap)
