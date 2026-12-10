@@ -2332,7 +2332,17 @@ def _apply_array_assigns(assigns, variables, assigned):
         snaps = list(variables.get(("array", arr_name), []))
         if op == "+=":
             if snaps:
-                combined = list(snaps[-1]) + new_slots
+                orig_last = snaps[-1]
+                temp_base = variables.get(("temp_array_base", arr_name))
+                if temp_base is not None and temp_base != orig_last:
+                    t_combined = list(temp_base) + new_slots
+                    if len(t_combined) > _ARRAY_ELEM_CAP:
+                        truncated = True
+                    t_extended = tuple(t_combined[:_ARRAY_ELEM_CAP])
+                    if t_extended not in snaps:
+                        snaps.append(t_extended)
+                    variables[("temp_array_base", arr_name)] = t_extended
+                combined = list(orig_last) + new_slots
                 if len(combined) > _ARRAY_ELEM_CAP:
                     truncated = True
                 extended = tuple(combined[:_ARRAY_ELEM_CAP])
@@ -2354,6 +2364,7 @@ def _apply_array_assigns(assigns, variables, assigned):
                 if extended not in snaps:
                     snaps.append(extended)
         else:
+            variables.pop(("temp_array_base", arr_name), None)
             snap = tuple(new_slots)
             if snap not in snaps:
                 snaps.append(snap)
@@ -2543,15 +2554,17 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     if ("array", vname) in rich_vars:
                         orig_snaps = list(rich_vars[("array", vname)])
                         new_slot0 = tuple(vals)
-                        # the temporary slot-0 variants come FIRST and the originals LAST, so an in-body a+=(...)
-                        # extends an ORIGINAL snapshot (the last) and the temp binding's slot 0 stays a candidate
-                        # (regalia-kms-wrsh.4)
+                        # the temporary slot-0 variants come FIRST and the originals LAST, and the last
+                        # variant is recorded under ("temp_array_base", vname) so an in-body a+=(...)
+                        # extends BOTH the last original and its temporary slot-0 variant (regalia-kms-wrsh.4)
                         variants = [(new_slot0,) + snap[1:] for snap in orig_snaps]
                         snaps = list(dict.fromkeys(
                             [v for v in variants if v not in orig_snaps] + orig_snaps
                         ))
                         in_rich[("array", vname)] = snaps
                         temp_arr_snaps[("array", vname)] = snaps
+                        if variants:
+                            in_rich[("temp_array_base", vname)] = variants[-1]
                 _scan_code(
                     script, number, name,
                     dict(floor_vars),
@@ -2561,6 +2574,8 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     mask=mask,
                 )
                 if not child:
+                    for vname in temp_names:
+                        in_rich.pop(("temp_array_base", vname), None)
                     for k, v in in_rich.items():
                         # identity (not ==): skip only the untouched temp-binding list; an in-body mutation builds a new list
                         if k not in temp_names and temp_arr_snaps.get(k) is not v:
@@ -2629,14 +2644,16 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         loop_stack.append((vname, has_prior, prior_val, prior_unset, prior_trunc, list(items), loop_trunc))
         if items:
             bound = items
+            bound_trunc = loop_trunc
             if keep_prior and has_prior:
-                # the piped loop's body is scanned with the parent's variables, so the variable's earlier value
-                # stays a candidate alongside the loop items (regalia-kms-wrsh.2); unknown loop items stay untruncated
+                # the isolated loop's body (pipeline stage, $( ), ( ), <( )) is scanned with the parent's variables, so
+                # the variable's earlier value stays a candidate alongside the loop items (regalia-kms-wrsh.2)
                 prior_list = list(prior_val) if isinstance(prior_val, list) else [prior_val]
                 bound = list(dict.fromkeys(items + prior_list))
+                bound_trunc = bound_trunc or prior_trunc
             rich_vars[vname] = bound[0] if len(bound) == 1 else list(bound)
             rich_vars.pop(("may_be_unset", vname), None)
-            if loop_trunc:
+            if bound_trunc:
                 rich_vars[("truncated", vname)] = True
             else:
                 rich_vars.pop(("truncated", vname), None)
