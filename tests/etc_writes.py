@@ -92,14 +92,23 @@ def systemctl_writes(words):
     """The verb, when a systemctl command line (its arguments, literal words or None) writes /etc/systemd/system.
 
     --runtime writes to /run and --image= names another image, so neither writes here; but --root=/ is THIS host's
-    own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system."""
+    own root (regalia-kms-r1s.10), so a systemctl with it writes THIS host's /etc/systemd/system. Option parsing
+    stops at -- (regalia-kms-wrsh): words after -- are operands, never --runtime/--root/--image."""
     # the words with None kept: --root/--image pair with the word that FOLLOWS them, and a None value (a variable,
     # not known statically) is still that option's value -- it must not fall off so the option's value shifts onto
     # the verb's index (regalia-kms-r1s.10)
-    if any(w == "--runtime" for w in words if w is not None):
-        return None
     root, seen, values = None, False, set()
+    ended = False
     for i, w in enumerate(words):
+        if i in values:
+            continue
+        if not ended and w == "--":
+            ended = True
+            continue
+        if ended:
+            continue
+        if w == "--runtime":
+            return None
         if w in ("--root", "--image"):
             if i + 1 < len(words):
                 values.add(i + 1)                     # the option's value is not the verb
@@ -114,7 +123,16 @@ def systemctl_writes(words):
             return None
     if seen and not _is_this_host_root(root):
         return None                                  # another tree (--root=/mnt): not this host's /etc/systemd/system
-    verb = next((w for i, w in enumerate(words) if i not in values and w is not None and not w.startswith("-")), None)
+    verb = None
+    for i, w in enumerate(words):
+        if i in values or w is None:
+            continue
+        if w == "--":
+            verb = next((x for x in words[i + 1:] if x is not None), None)
+            break
+        if not w.startswith("-"):
+            verb = w
+            break
     return verb if verb in SYSTEMCTL_WRITES else None
 
 
@@ -394,6 +412,9 @@ def _written_args(command, words):
 # -D, -C, -v, -b and cp's --strip-trailing-slashes are FLAGS: the word after one is an operand (regalia-kms-r1s.7)
 INSTALL_VALUE_OPTIONS = frozenset(("-m", "--mode", "-g", "--group", "-o", "--owner", "-S", "--suffix", "--strip-program"))
 CP_VALUE_OPTIONS = frozenset(("-S", "--suffix", "--sparse", "--no-preserve"))
+# unambiguous GNU long-option (min_prefix, full_option) pairs taking a separate value (regalia-kms-wrsh)
+INSTALL_VALUE_LONG = (("--m", "--mode"), ("--g", "--group"), ("--o", "--owner"), ("--su", "--suffix"), ("--strip-", "--strip-program"))
+CP_VALUE_LONG = (("--su", "--suffix"), ("--sp", "--sparse"), ("--no-p", "--no-preserve"))
 # the short options whose value is the rest of the cluster or the next word (-t is read on its own: it names the target)
 INSTALL_SHORT_VALUES, CP_SHORT_VALUES = "mgoS", "S"
 
@@ -404,6 +425,11 @@ def _is_target_directory_option(opt):
     return len(opt) >= 3 and "--target-directory".startswith(opt)
 
 
+def _is_value_long_option(opt, prefixes):
+    """Whether opt is an exact or unambiguous abbreviated GNU long option taking a separate value (regalia-kms-wrsh)."""
+    return "=" not in opt and any(opt.startswith(p) and full.startswith(opt) for p, full in prefixes)
+
+
 def _copy_written(command, words):
     """The indices of the arguments a copy writes: its destination, never its source (regalia-kms-r1s.7). A copy
     writes its destination (the last operand, or the -t/--target-directory it names); install -d/--directory writes
@@ -412,6 +438,7 @@ def _copy_written(command, words):
     value may come after the operands (install x dst -m 0644). FAIL-SAFE: an option AFTER an operand leaves the roles
     unsure (an abbreviated --mod takes a value, an unknown option may too), so then every operand counts."""
     value_options = INSTALL_VALUE_OPTIONS if command == "install" else CP_VALUE_OPTIONS
+    value_long = INSTALL_VALUE_LONG if command == "install" else CP_VALUE_LONG
     short_values = INSTALL_SHORT_VALUES if command == "install" else CP_SHORT_VALUES
     directory = False
     target = []
@@ -426,8 +453,8 @@ def _copy_written(command, words):
         if not ended and w == "--":
             ended = True                       # -- ends the options: every later word is an operand
             continue
-        if not ended and (w is None or w.startswith(("$", "`"))):
-            unsure = True                      # an unresolved word before -- could be an option such as -t or -d
+        if w is None or w.startswith(("$", "`")) or any(ch in w for ch in "*?["):
+            unsure = True                      # unresolved, expansion, or glob: could be an option or expand to 0 words
             operands.append(i)
             continue
         if ended or w == "-" or not w.startswith("-"):
@@ -443,7 +470,7 @@ def _copy_written(command, words):
             target.append(i)                   # the path is attached to the option
         elif command == "install" and len(w) >= 4 and "--directory".startswith(w):
             directory = True
-        elif w in value_options:
+        elif w in value_options or _is_value_long_option(w, value_long):
             skip = True                        # its value follows; neither is an operand
         elif not w.startswith("--"):
             for k in range(1, len(w)):         # a short-option cluster, letter by letter
@@ -643,9 +670,15 @@ _REDIR_STRIP = re.compile(
     r"|>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
     r"\s*(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|\\.|[^\s;&|<>()\"'\\])+"
 )
+# a trailing redirection operator whose target was carved out by _commands (e.g. `cp a /etc/x > $(...)`, regalia-kms-wrsh)
+_REDIR_DANGLING = re.compile(
+    r"(?:(?:^|(?<=[\s;&|<>()]))\d+(?:>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)"
+    r"|&>>?"
+    r"|>>|>&|>\|?|<<<|<<-|<<|<&|<>|<)\s*\"?\s*$"
+)
 # a newline separates commands too: a multi-line string kept on one logical line (_logical_lines) may hold a multi-line
 # $( ... ) whose body is several commands (regalia-kms-r1s.7); a newline in QUOTED data is skipped with its span
-SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||\$\(|`|\n|\bthen\b|\bdo\b")
+SEPARATOR = re.compile(r"&&|\|\||;|(?<!>)\||(?<![<>&|])&(?![&>])|\$\(|`|\n|\bthen\b|\bdo\b")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
 DECLARATIONS = {"export", "local", "readonly", "declare", "typeset", "else", "{"}
 WRAPPERS = {"sudo", "env", "command", "exec", "nice", "nohup", "time", "!", "then", "do", "else", "if", "while", "{", "("}
@@ -1068,10 +1101,16 @@ def _strip_redirections(command, spans):
         out.append(command[last:m.start()])
         out.append(" ")
         last = m.end()
-    if last == 0:
-        return command
-    out.append(command[last:])
-    return "".join(out)
+    result = command if last == 0 else "".join(out) + command[last:]
+    tail = _REDIR_DANGLING.search(command)
+    if tail and tail.start() >= last and not _in_spans(spans, tail.start()):
+        bs, p = 0, tail.start() - 1
+        while p >= 0 and command[p] == "\\":
+            bs += 1
+            p -= 1
+        if bs % 2 == 0:
+            result = result[:len(result) - (len(command) - tail.start())] + " "
+    return result
 
 
 def _match_case_in(line, pos):
@@ -1412,12 +1451,14 @@ def _commands(line):
                 continue
         m = SEPARATOR.match(line, i)
         if m:
-            is_pipe = m.group(0) == "|"
+            tok = m.group(0)
+            is_pipe = tok == "|"
+            is_bg = tok == "&"
             chunk = "".join(cur) + line[start:i]
             cur = []
-            parts.append((chunk, in_pipe or is_pipe, conditional))
+            parts.append((chunk, in_pipe or is_pipe or is_bg, conditional))
             conditional = False
-            if is_pipe:
+            if is_pipe or is_bg:
                 for k in range(stage_start, len(parts)):
                     parts[k] = (parts[k][0], True, parts[k][2])
             in_pipe = is_pipe
@@ -1581,12 +1622,52 @@ def _has_unquoted_expansion(word):
     return False
 
 
+def _has_unquoted_glob(word):
+    """Whether a shell word contains an unquoted glob metacharacter (*, ?, [) (regalia-kms-wrsh)."""
+    spans = _quoted_spans(word)
+    i, n = 0, len(word)
+    while i < n:
+        if word[i] == "\\":
+            i += 2
+            continue
+        if _in_spans(spans, i):
+            i += 1
+            continue
+        if word[i] in "*?[":
+            return True
+        i += 1
+    return False
+
+
+def _split_ifs(text, ifs):
+    """Split `text` according to shell `IFS` (regalia-kms-wrsh)."""
+    if not text:
+        return []
+    if ifs == "":
+        return [text]
+    ws = "".join(c for c in ifs if c in " \t\n")
+    non_ws = "".join(c for c in ifs if c not in " \t\n")
+    if not non_ws:
+        return [p for p in re.split("[" + re.escape(ws) + "]+", text.strip(ws)) if p]
+    ws_re = "[" + re.escape(ws) + "]*" if ws else ""
+    sep = ws_re + "[" + re.escape(non_ws) + "]" + ws_re
+    if ws:
+        sep = sep + "|[" + re.escape(ws) + "]+"
+    trimmed = text.strip(ws) if ws else text
+    return re.split(sep, trimmed) if trimmed else []
+
+
 def _expanded_floor(word, floor_vars, assigned):
-    """622a077's exact word expansion for systemctl under the FLOOR environment."""
+    """622a077's exact word expansion for systemctl under the FLOOR environment (respecting IFS, regalia-kms-wrsh)."""
     text, complete = _expand_floor(word, floor_vars, assigned)
     unquoted = _has_unquoted_expansion(word)
     if complete:
-        return text.split() if unquoted else [text]
+        if not unquoted:
+            return [text]
+        if "IFS" in floor_vars:
+            ifs_text, ifs_complete = floor_vars["IFS"]
+            return _split_ifs(text, ifs_text) if ifs_complete else [None]
+        return text.split()
     if text.startswith("--root="):
         return ["--root="]
     if text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
@@ -1596,39 +1677,62 @@ def _expanded_floor(word, floor_vars, assigned):
 
 def _expanded_choices(word, variables, assigned, _cap=None):
     """Alternative word tuples for a single shell word under RICH, one per `_expand_all` choice (an unquoted
-    expansion splits on whitespace, as the shell does; an unresolved word yields `(None,)` so an unresolved --root
+    expansion splits on IFS/whitespace, as the shell does; an unresolved word yields `(None,)` so an unresolved --root
     value counts as possibly this host's root, regalia-kms-r1s.10). Keeping choices separate prevents a conditional
     `--runtime` or `--root=/mnt` choice from cancelling another choice's systemctl write (regalia-kms-jm0l)."""
     choices = []
     unquoted = _has_unquoted_expansion(word)
+    ifs_options = None
+    if unquoted and "IFS" in variables:
+        raw_ifs = variables["IFS"]
+        ifs_options = list(raw_ifs) if isinstance(raw_ifs, list) else [raw_ifs]
+        if variables.get(("may_be_unset", "IFS")):
+            ifs_options = ifs_options + [(" \t\n", True)]
+        if _cap is not None and variables.get(("truncated", "IFS")):
+            _cap.append("shell variable cap")
     for text, complete in _expand_all(word, variables, assigned, _cap=_cap):
         if complete:
-            w = tuple(text.split() if unquoted else [text])
+            if not unquoted:
+                cand = [(text,)]
+            elif ifs_options is not None:
+                cand = [tuple(_split_ifs(text, it)) if ic else (None,) for it, ic in ifs_options]
+            else:
+                cand = [tuple(text.split())]
         elif text.startswith("--root="):
-            w = ("--root=",)
+            cand = [("--root=",)]
         elif text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
-            w = ("--image=",)
+            cand = [("--image=",)]
         else:
-            w = (None,)
-        if w not in choices:
-            choices.append(w)
+            cand = [(None,)]
+        for w in cand:
+            if w not in choices:
+                choices.append(w)
     return choices or [(None,)]
 
 
 def _systemctl_capped_verbs(per_args):
     """Fail-safe fallback when the RICH systemctl argv product exceeds its cap (regalia-kms-jm0l): return every
     writing verb appearing in any argument choice unless every combination is guaranteed to pass --runtime,
-    --image, or a non-root --root= with no later --root option."""
-    for per_word in per_args:
+    --image, or a non-root --root= before any -- and with no later --root option."""
+    def _before_dashdash(w):
+        return w[:w.index("--")] if "--" in w else w
+
+    def _may_end_opts(per_word):
+        return any("--" in w for w in per_word)
+
+    for idx, per_word in enumerate(per_args):
+        if any(_may_end_opts(pw) for pw in per_args[:idx]):
+            break
         if all(any(tok in ("--runtime", "--image") or (tok is not None and tok.startswith("--image="))
-                   for tok in w) for w in per_word):
+                   for tok in _before_dashdash(w)) for w in per_word):
             return []
 
     def _choice_other_root(w):
         root, seen = None, False
-        for i, tok in enumerate(w):
+        head = _before_dashdash(w)
+        for i, tok in enumerate(head):
             if tok == "--root":
-                root = w[i + 1] if i + 1 < len(w) else ""
+                root = head[i + 1] if i + 1 < len(head) else ""
                 seen = True
             elif tok is not None and tok.startswith("--root="):
                 root = tok[len("--root="):]
@@ -1640,6 +1744,8 @@ def _systemctl_capped_verbs(per_args):
                    for w in per_word)
 
     for idx, per_word in enumerate(per_args):
+        if any(_may_end_opts(pw) for pw in per_args[:idx]):
+            break
         if all(_choice_other_root(w) for w in per_word) and not any(_may_set_root(pw) for pw in per_args[idx + 1:]):
             return []
     return list(dict.fromkeys(
@@ -1650,14 +1756,15 @@ def _systemctl_capped_verbs(per_args):
 
 def _copy_arg_choices(word, variables, assigned, _cap=None):
     """Alternative (token, text, complete) word tuples for a single shell argument to a copy command under RICH
-    (regalia-kms-jm0l): `token` is passed to `_copy_written` (None when unresolved and possibly an option or
+    (regalia-kms-jm0l): `token` is passed to `_copy_written` (None when unresolved and possibly an option, glob, or
     multi-word expansion, keeping `_copy_written` fail-safe); `(text, complete)` is judged if selected."""
     choices = []
     unquoted = _has_unquoted_expansion(word)
+    globbed = _has_unquoted_glob(word)
     for text, complete in _expand_all(word, variables, assigned, _cap=_cap):
         if complete:
             w = tuple((p, p, True) for p in text.split()) if unquoted else ((text, text, True),)
-        elif not unquoted and text and not text.startswith("-"):
+        elif not unquoted and not globbed and text and not text.startswith("-"):
             w = ((text, text, False),)
         else:
             w = ((None, text, False),)
@@ -2350,9 +2457,12 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if _in_spans(spans, m.start()):
                     continue
                 judge(m.group(1), "redirection")
+        temp_assigns = []
         while words and (words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0])):
             if words[0] == "while":
                 loop_stack.append(None)
+            elif _ASSIGNMENT.fullmatch(words[0]):
+                temp_assigns.append(words[0])
             words = words[1:]
         if words and words[0] == "done":
             if _pop_for_loop(loop_stack, rich_vars):
@@ -2395,6 +2505,22 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if words[0] in ("for", "select"):
                 continue
         command_name = os.path.basename(words[0].strip("\"'")) if words else None
+        if command_name == "unset":
+            unset_func = False
+            for raw_arg in words[1:]:
+                tok = raw_arg.strip("\"'")
+                if tok == "--":
+                    continue
+                if tok.startswith("-"):
+                    if "f" in tok[1:]:
+                        unset_func = True
+                    continue
+                if unset_func:
+                    continue
+                vname = tok.split("[", 1)[0]
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", vname):
+                    floor_vars.pop(vname, None)
+                    rich_vars[("may_be_unset", vname)] = True
         if command_name == "systemctl":
             verbs = [systemctl_writes([w for raw in words[1:] for w in _expanded_floor(raw, floor_vars, assigned)])]
             cap = []
@@ -2451,13 +2577,61 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         inline = _inline_script(words)
         if inline:
             script, child = inline
-            _scan_code(
-                script, number, name,
-                dict(floor_vars) if child else floor_vars,
-                dict(rich_vars) if child else rich_vars,
-                assigned, findings, depth + 1, functions, call_stack,
-                loop_stack=[] if child else loop_stack,
-            )
+            if child:
+                _scan_code(
+                    script, number, name,
+                    dict(floor_vars), dict(rich_vars),
+                    assigned, findings, depth + 1, functions, call_stack,
+                    loop_stack=[],
+                )
+            elif temp_assigns:
+                eval_floor = dict(floor_vars)
+                eval_rich = dict(rich_vars)
+                temp_names = []
+                for assign_word in temp_assigns:
+                    vname, _, raw_val = assign_word.partition("=")
+                    temp_names.append(vname)
+                    eval_floor[vname] = _expand_floor(raw_val, floor_vars, assigned)
+                    val_cap = []
+                    vals = _expand_all(raw_val, rich_vars, assigned, _cap=val_cap)
+                    eval_rich[vname] = vals[0] if len(vals) == 1 else vals
+                    eval_rich.pop(("may_be_unset", vname), None)
+                    if val_cap:
+                        eval_rich[("truncated", vname)] = True
+                    else:
+                        eval_rich.pop(("truncated", vname), None)
+                _scan_code(
+                    script, number, name,
+                    eval_floor, eval_rich,
+                    assigned, findings, depth + 1, functions, call_stack,
+                    loop_stack=loop_stack,
+                )
+                for k, v in eval_floor.items():
+                    if k not in temp_names:
+                        floor_vars[k] = v
+                for k, v in eval_rich.items():
+                    if k not in temp_names:
+                        rich_vars[k] = v
+                for vname in temp_names:
+                    prior = rich_vars.get(vname)
+                    prior_list = list(prior) if isinstance(prior, list) else ([prior] if prior is not None else [])
+                    cur = eval_rich.get(vname)
+                    cur_list = list(cur) if isinstance(cur, list) else ([cur] if cur is not None else [])
+                    merged_all = list(dict.fromkeys(prior_list + cur_list))
+                    if len(merged_all) > 32 or eval_rich.get(("truncated", vname)):
+                        rich_vars[("truncated", vname)] = True
+                    merged = merged_all[:32]
+                    if merged:
+                        rich_vars[vname] = merged[0] if len(merged) == 1 else merged
+                    if prior is None:
+                        rich_vars[("may_be_unset", vname)] = True
+            else:
+                _scan_code(
+                    script, number, name,
+                    floor_vars, rich_vars,
+                    assigned, findings, depth + 1, functions, call_stack,
+                    loop_stack=loop_stack,
+                )
         py_bodies, py_capped = _inline_python(words, rich_vars, assigned)
         if py_capped:
             f = Finding(name, number, "(unparsed)", "(unparsed)", "python3 -c candidate cap")
