@@ -540,6 +540,13 @@ MUTANTS = [
     ("shell conditional array append preserves :- default (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nif false; then a+=(/tmp/safe); fi; echo x > "${a:-/etc/regalia/node.json}"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # array append and array assignment must union into scalar view, never clobbering prior scalar bindings (jm0l review 2, finding 2)
+    ("shell array append preserves prior scalar binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=/etc/regalia/node.json\na+=(/tmp/safe)\necho x > "$a"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell conditional multi-word array assignment preserves prior scalar binding (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\na=/etc/regalia/node.json\nif false; then a=(/tmp/safe /tmp/other); fi\necho x > "$a"\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
