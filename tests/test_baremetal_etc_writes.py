@@ -1077,6 +1077,10 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         "\np='" + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + "'\nIFS=:\n"
         'for v in $p; do a=(/etc/regalia/node.json); v=${a[0]}; done\necho x > "$v"\n'),
+    # numeric read of a derived array spans shifted flattened positions (regalia-kms-wrsh.8)
+    ("shell numeric read of a derived array spans the shifted flattened positions (wrsh.8)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(/tmp/x /tmp/y); A=(/tmp/z); A+=(/tmp/new); B=("${A[2]}" /etc/regalia/node.json); touch "${B[2]}"\n'),
       "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
