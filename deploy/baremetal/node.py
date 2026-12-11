@@ -420,6 +420,12 @@ def site_advance(node, esp, site_path, lock_path=ESP_LOCK, record=None):
         name = os.path.basename(SITE_ON_ESP)
         spelled = next((k for k in files if k.casefold() == name.casefold()), None)
         require(spelled is not None, "the ESP holds no %s: cannot preserve the root volume LUKS2 UUID" % SITE_ON_ESP)
+        # Coordinated UKI/credential cutover (regalia-kms-dc7): site-advance preserves the existing
+        # regalia.site.cred device and strictly validates it as /dev/disk/by-uuid/<lowercase uuid>.
+        # It does NOT migrate a legacy PARTLABEL credential (bootcreds.read_site refuses it), and the
+        # new UKI (PCR 11) refuses a legacy PARTLABEL credential (PCR 12) with no label fallback.
+        # Moving an existing host requires changing the UKI (PCR 11) and regalia.site.cred (PCR 12)
+        # together under an approved measurement set (see deploy/baremetal/README.md).
         _, device = bootcreds.read_site(files[spelled])
         document = bootcreds.site_document(new, device)
         predicted = espcreds.pcr12(dict(files, **{spelled: document}))
