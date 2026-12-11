@@ -15,6 +15,7 @@ class _DummyTest(unittest.TestCase):
 class SwtpmSocketTests(unittest.TestCase):
     def test_short_path_bound_and_removed_on_cleanup(self):
         dummy = _DummyTest()
+        self.addCleanup(dummy.doCleanups)
         long_tmpdir = "/tmp/" + "x" * 120
         with mock.patch.dict(os.environ, {"TMPDIR": long_tmpdir}):
             sock = swtpm_socket(dummy)
