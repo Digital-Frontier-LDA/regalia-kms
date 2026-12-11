@@ -456,6 +456,9 @@ ROOT_KEY_MARK = "=root-key"
 BOUND = {UNLOCK_BINARIES[0]: COMPILED, ROOT_KEY_PATH: ROOT_KEY_MARK}
 # the client, a password agent beside systemd-cryptsetup (#70): enabled under cryptsetup.target
 UNLOCK_ENABLED = {"etc/systemd/system/cryptsetup.target.wants/regalia-unlock.service": "/usr/lib/systemd/system/regalia-unlock.service"}
+# the initrd cryptsetup generator (regalia-kms-dc7 Option C): symlink to the multi-call regalia-unlock binary,
+# writing systemd-cryptsetup@root.service into generator.early from PCR-12-measured regalia.site.cred.
+UNLOCK_GENERATORS = {"usr/lib/systemd/system-generators/regalia-cryptsetup-generator": "/usr/bin/regalia-unlock"}
 # the module's drop-in (module-setup.sh writes exactly these bytes): the credential reset on every unit that
 # takes credentials by name
 RESET_DROPIN = ("99-regalia-no-credentials.conf", b"[Service]\nImportCredential=\nLoadCredential=\nLoadCredentialEncrypted=\n")
@@ -868,6 +871,7 @@ def ours():
         with open(os.path.join(INITRD_DIR, name), "rb") as f:
             pinned[path] = ("file", sha256(f.read()))
     pinned.update({link: ("link", target) for link, target in UNLOCK_ENABLED.items()})
+    pinned.update({link: ("link", target) for link, target in UNLOCK_GENERATORS.items()})
     for path, body in (FIREWALL_MODULES_LOAD, FILESYSTEM_MODULES_LOAD):
         pinned[path] = ("file", sha256(body))
     return pinned

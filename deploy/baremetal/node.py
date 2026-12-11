@@ -263,9 +263,9 @@ def read_published(path):
 # ---- the ESP advance (#66 B3) ----
 
 ESP_LOCK = "/run/regalia-esp-advance/highwater.lock"     # its RuntimeDirectory: the anchor's one run-time writer
-# the render is tried as a check (what the initrd will render); the device is only what the rendered unlock
-# configuration names, and nothing rendered is written
-ESP_RENDER_DEVICE = "/dev/disk/by-partlabel/regalia-root"
+# the render is tried as a dry-run check (what the initrd will render); nothing rendered is written, so a
+# syntactic canonical UUID placeholder satisfies bootcreds.render without hardcoding a host partlabel.
+ESP_RENDER_DEVICE = "/dev/disk/by-uuid/00000000-0000-0000-0000-000000000000"
 
 
 ESP_TRAIL = "esp-advances"                                 # trails.TRAILS: each run before the anchor moves, each refusal
@@ -402,7 +402,6 @@ def site_advance(node, esp, site_path, lock_path=ESP_LOCK, record=None):
     require(new["boot_mesh"] is not None and new["boot_mesh"]["node_id"] == node.node_id,
             "the site configuration %s is not this node's (%s): its boot_mesh names %s" % (
                 site_path, node.node_id, (new["boot_mesh"] or {}).get("node_id")))
-    document = bootcreds.site_document(new, ESP_RENDER_DEVICE)
     with _one_run(lock_path):
         envelopes = read_published(node.path(PUBLISHED))
         require(isinstance(envelopes, list) and envelopes, "the membership chain must be a non-empty list of envelopes")
@@ -419,7 +418,10 @@ def site_advance(node, esp, site_path, lock_path=ESP_LOCK, record=None):
         # rename onto an existing name may keep the old spelling on vfat. So the document is written under the spelling
         # the ESP holds now (credential_files refuses two that FAT would take for one), and predicted with it.
         name = os.path.basename(SITE_ON_ESP)
-        spelled = next((k for k in files if k.casefold() == name.casefold()), name)
+        spelled = next((k for k in files if k.casefold() == name.casefold()), None)
+        require(spelled is not None, "the ESP holds no %s: cannot preserve the root volume LUKS2 UUID" % SITE_ON_ESP)
+        _, device = bootcreds.read_site(files[spelled])
+        document = bootcreds.site_document(new, device)
         predicted = espcreds.pcr12(dict(files, **{spelled: document}))
         try:
             label = siteadvance.target(sets, booted[0], predicted)

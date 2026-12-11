@@ -145,10 +145,15 @@ ENROLMENT_KEYS = ("schema", "target", "peer", "path_epoch", "ciphertext")
 TOKEN_TYPE = "regalia-peer-unlock"
 TOKEN_KEYS = ("type", "keyslots", "version", "target", "peer", "path_epoch", "local")
 LOCAL_NAME = "regalia.unlock-local"
-# The root volume's request for its passphrase, as systemd-cryptsetup names it in the ask-password protocol
-# ("cryptsetup:" and crypttab's source device): the one request the pre-root client answers (#70,
-# cmd/regalia-unlock/askpass.RootID; a test holds the two equal).
-ROOT_REQUEST = "cryptsetup:/dev/disk/by-partlabel/regalia-root"
+# The root volume's device path (regalia-kms-dc7 C1): strictly /dev/disk/by-uuid/<canonical lowercase 8-4-4-4-12 uuid>.
+ROOT_DEVICE_RE = re.compile(r"/dev/disk/by-uuid/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def root_request(device):
+    """The root volume's ask-password Id=, derived from its validated LUKS2 UUID device path (C1)."""
+    require(isinstance(device, str) and ROOT_DEVICE_RE.fullmatch(device) is not None,
+            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
+    return "cryptsetup:" + device
 SECRET_BYTES = 32
 KEY_BITS = 3072
 BOOT_SCHEMA = "regalia.unlock-boot/v1"
@@ -676,7 +681,8 @@ def validate_boot_config(config):
     require(single or config["schema"] == BOOT_SCHEMA, "schema must be %s or %s" % (BOOT_SCHEMA, BOOT_SINGLE_SCHEMA))
     target = node_id(config["node_id"], "node_id")
     require(target != OWNER, "node_id %s is the owner's name, not a node's" % OWNER)
-    require(isinstance(config["device"], str) and re.fullmatch(r"[A-Za-z0-9/_.:=-]{1,255}", config["device"]) is not None, "device must be a plain path")
+    require(isinstance(config["device"], str) and ROOT_DEVICE_RE.fullmatch(config["device"]) is not None,
+            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
     pcrs = config["pcrs"]
     require(isinstance(pcrs, list) and pcrs and all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i <= 23 for i in pcrs)
             and pcrs == sorted(set(pcrs)), "pcrs must be an ascending list of PCR indices 0-23")

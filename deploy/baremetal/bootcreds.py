@@ -71,8 +71,8 @@ def read_site(raw):
     require(membership.canonical(document) == raw, "regalia.site is not in canonical form")
     membership.exact(document, SITE_KEYS, "regalia.site")
     require(document["schema"] == SITE_SCHEMA, "regalia.site: schema must be %s" % SITE_SCHEMA)
-    require(isinstance(document["device"], str) and re.fullmatch(r"[A-Za-z0-9/_.:=-]{1,255}", document["device"]) is not None,
-            "regalia.site: device must be a plain path")
+    require(isinstance(document["device"], str) and unlock.ROOT_DEVICE_RE.fullmatch(document["device"]) is not None,
+            "regalia.site: device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
     try:
         host = sitecfg._address(document["host_ipv4"], "host_ipv4")
         context = {"host_ipv4": host, "kms_port": None, "ssh_port": None, "client_cidrs": [], "monitoring_cidrs": [],

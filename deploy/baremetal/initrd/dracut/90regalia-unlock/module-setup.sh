@@ -98,6 +98,11 @@ install() {
     # (in place of any other: dracut's crypt modules copy the build machine's in hostonly mode)
     rm -f -- "${initdir:?}/etc/crypttab"
     inst_simple "${moddir:?}/crypttab" /etc/crypttab
+    # Option C (regalia-kms-dc7): early systemd generator reading /.extra/global_credentials/regalia.site.cred
+    # to emit systemd-cryptsetup@root.service in generator.early (strict /dev/disk/by-uuid/<luks_uuid>, or
+    # pre-genesis LABEL=regalia-root gated by -pregenesis-check).
+    mkdir -p "${initdir:?}${systemdutildir:?}/system-generators"
+    ln -sf /usr/bin/regalia-unlock "${initdir:?}${systemdutildir:?}/system-generators/regalia-cryptsetup-generator"
     # Nothing in the initrd acts on a credential by name. The image's command line already stops systemd
     # importing any (systemd.import_credentials=no); this is the second layer, for an image built without
     # it: no unit or drop-in from a credential (the generator that makes them is left out), and no unit

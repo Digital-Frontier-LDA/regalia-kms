@@ -1658,7 +1658,31 @@ def store_documents(state, document, chown=True):
 
 # ---- design steps 6 and 7: the peers' AKs, and this node's LUKS path from each peer (#190) ----
 
-ROOT_DEVICE = "/dev/disk/by-partlabel/regalia-root"      # the root volume, as the image's crypttab names it
+def detect_root_device(run=subprocess.run):
+    """Discover this host's /var LUKS2 volume as /dev/disk/by-uuid/<canonical lowercase uuid> from the live
+    /dev/mapper/root mapping (cryptsetup status root -> cryptsetup luksUUID). Never guesses a partlabel (C1)."""
+    from deploy.baremetal import unlock
+    status = run(["cryptsetup", "status", "root"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    require(status.returncode == 0, "cannot inspect /dev/mapper/root with cryptsetup status: pass --device /dev/disk/by-uuid/<luks_uuid>")
+    match = re.search(r"^\s*device:\s*(\S+)\s*$", status.stdout, re.M)
+    require(match is not None, "cryptsetup status root reported no backing device: pass --device /dev/disk/by-uuid/<luks_uuid>")
+    backing = match.group(1)
+    done = run(["cryptsetup", "luksUUID", backing], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    require(done.returncode == 0, "cryptsetup luksUUID %s failed: pass --device /dev/disk/by-uuid/<luks_uuid>" % backing)
+    device = "/dev/disk/by-uuid/" + done.stdout.strip().lower()
+    require(unlock.ROOT_DEVICE_RE.fullmatch(device) is not None,
+            "unexpected LUKS2 UUID from %s: %r" % (backing, done.stdout.strip()))
+    return device
+
+
+def _site_device_from_esp(esp):
+    """Read the host's validated LUKS2 UUID device from ESP/loader/credentials/regalia.site.cred."""
+    from deploy.baremetal import bootcreds
+    path = os.path.join(esp, bootcreds.CREDENTIALS_DIR, "regalia.site.cred")
+    with open(path, "rb") as f:
+        raw = f.read(bootcreds.SITE_MAX_BYTES + 1)
+    _, device = bootcreds.read_site(raw)
+    return device
 
 
 def _ask_for(node, manifest, peer):
@@ -1737,7 +1761,7 @@ def owner_exchange(directory, out=sys.stdout, typed=None):
     return exchange
 
 
-def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run, aks=None, out=sys.stdout, config_path=None, owner=None):
+def enrol_paths(directory, esp, recovery, device=None, run=subprocess.run, aks=None, out=sys.stdout, config_path=None, owner=None):
     """Design steps 6 and 7 of #190, after `commit` (resumable, run again until it finishes):
       1. the AKs both ways, as regalia-sync (`aks`, default run_aks_as_sync);
       2. as root, this node's LUKS path from every peer that may authorize (enrolpeer.request_path), each
@@ -1751,6 +1775,9 @@ def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run
     the owner's machine through `owner` (owner_exchange by default; enrolpeer.request_owner_path).
     Returns the peers still without a path."""
     from deploy.baremetal import enrolpeer, node as node_module, unlock
+    device = device if device is not None else _site_device_from_esp(esp)
+    require(isinstance(device, str) and unlock.ROOT_DEVICE_RE.fullmatch(device) is not None,
+            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
     node_id = _bundle(directory)["node_id"]
     journal = Journal(directory, node_id)
     require(journal.state("seal") == "done", "the boot credentials are not sealed yet: run `enrol commit` first")
@@ -2388,7 +2415,7 @@ class EspChain:
         return self.rewritten
 
 
-def render_credentials(journal, esp, site, chain, root_key, anchor, device=None):
+def render_credentials(journal, esp, site, chain, root_key, anchor, device=None, run=subprocess.run):
     """The ESP files rendered from the anchored chain and the site (bootcreds.esp_files, #271: the ONE call enrol and
     the update path make; what it returns depends on #66's B3 stage, so its paths are taken as they come, confined
     to RENDERED_DIRS). {path: bytes} is written, replacing what is there (public, re-derivable: a resumed enrolment
@@ -2396,9 +2423,12 @@ def render_credentials(journal, esp, site, chain, root_key, anchor, device=None)
     peers no longer expect). Each is journalled. Then the record of EVERY credential the stub will measure
     (espcreds.record over loader/credentials as uki reads it): the PCR 12 the peers must expect, journalled as
     "espcreds". A chain the TPM did not anchor is refused by esp_files before anything is written."""
-    from deploy.baremetal import bootcreds, uki
+    from deploy.baremetal import bootcreds, uki, unlock
     envelopes = chain if isinstance(chain, list) else [chain]
-    files = bootcreds.esp_files(site, envelopes, root_key, device or ROOT_DEVICE, anchor)
+    resolved = device if device is not None else detect_root_device(run)
+    require(isinstance(resolved, str) and unlock.ROOT_DEVICE_RE.fullmatch(resolved) is not None,
+            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
+    files = bootcreds.esp_files(site, envelopes, root_key, resolved, anchor)
     planned = sorted((_rendered_path(path), data) for path, data in files.items())
     require(all(data is None or isinstance(data, bytes) for _, data in planned), "bootcreds gave something that is neither bytes nor None")
     journal.started("render")
@@ -2557,7 +2587,7 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
             "%s (sha256 %s, %d bytes)" % (f, v["sha256"][:16], v["size"]) for f, v in sorted(files.items())), file=out)
         from deploy.baremetal import node as node_module
         anchor = node_module.Node(node_module.load(prefix + stored(NODE_JSON)), run).anchor()
-        record = render_credentials(journal, boot["esp"], site, chain, root_key, anchor)
+        record = render_credentials(journal, boot["esp"], site, chain, root_key, anchor, device=boot.get("device"), run=run)
         print("RENDERED the boot credentials onto the ESP; PCR 12 the peers must expect: %s (from %s)" % (
             record["pcr12"], ", ".join(c["file"] for c in record["credentials"])), file=out)
         print("NOT FINISHED: the local contribution stays in %s until the peers' LUKS paths are enrolled: run "
@@ -2749,6 +2779,7 @@ def main(argv=None):
     k.add_argument("--system-pub", required=True, help="the system-phase PCR key's public half")
     k.add_argument("--secure-boot-cert", required=True, help="the Secure Boot certificate the record names")
     k.add_argument("--esp", required=True, help="the ESP's mount point: the sealed credentials go to ESP/loader/credentials")
+    k.add_argument("--device", default=None, help="root LUKS2 device (/dev/disk/by-uuid/<luks_uuid>; default: detected from /dev/mapper/root)")
     k.add_argument("--enrol-dir", default=ENROL_DIR)
     k.add_argument("--replace", metavar="OLD_NODE_ID", help="this host replaces that node (#76): the manifest must say so")
     ownerauth.add_arguments(k)
@@ -2761,7 +2792,7 @@ def main(argv=None):
     h.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)  # #419: fetch only; commit verifies and defines
     q = sub.add_parser("paths", help="the peers' AKs and this node's LUKS path from each peer; then local.bin goes")
     q.add_argument("--esp", required=True, help="the ESP's mount point (the sealed unlock-local credential is read from it)")
-    q.add_argument("--device", default=ROOT_DEVICE)
+    q.add_argument("--device", default=None, help="root LUKS2 device (/dev/disk/by-uuid/<luks_uuid>; default: read from ESP regalia.site.cred)")
     q.add_argument("--enrol-dir", default=ENROL_DIR)
     v = sub.add_parser("verify-record", help="check an enrolment record against the root-signed chain (no TPM needed)")
     v.add_argument("--record", required=True)
@@ -2892,7 +2923,7 @@ def main(argv=None):
                 require(sys.stdin.isatty(), "the root key's fingerprint is typed at the console; standard input is not a terminal")
                 typed = input(prompt)
             boot = {"image": args.image, "record": args.image_record, "initrd_pub": args.initrd_pub, "system_pub": args.system_pub,
-                    "secure_boot_cert": args.secure_boot_cert, "esp": args.esp}
+                    "secure_boot_cert": args.secure_boot_cert, "esp": args.esp, "device": args.device}
             commit(args.enrol_dir, chain, args.root_key, typed, loaded["measurements"], loaded["site"], loaded["example"], boot,
                    replace=args.replace, bootstrap=args.bootstrap, ownerauth_given=given)
         except (Refused, membership.Refused, attest.Refused, OSError, ValueError, EOFError, KeyError, TypeError) as error:

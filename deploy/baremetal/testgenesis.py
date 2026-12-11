@@ -109,7 +109,7 @@ import stat
 import types
 
 from deploy.baremetal import (attest, bootcreds, cardrecord, enrol, espcreds, manifest, measurements, membership,
-                              ownerauth, sitecfg, uki)
+                              ownerauth, sitecfg, uki, unlock)
 
 Refused, require = membership.Refused, membership.require
 
@@ -523,7 +523,8 @@ def generate(root, root_pk8, out, node_id, site, build_record, pcrs, tpm_firmwar
     require(isinstance(node_id, str) and enrol.NODE_ID.fullmatch(node_id) is not None,
             "--node-id %r is not an enrolment node ID: start with a lowercase letter" % (node_id,))
     require(node_id != membership.OWNER, "--node-id %r is reserved for the owner party" % (node_id,))
-    require(device == enrol.ROOT_DEVICE, "--device must match the enrolment renderer: %s" % enrol.ROOT_DEVICE)
+    require(isinstance(device, str) and unlock.ROOT_DEVICE_RE.fullmatch(device) is not None,
+            "--device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
     # the inputs judged before any key is read or any file written
     try:
         cfg = sitecfg.validate(site)
@@ -959,8 +960,8 @@ def main(argv=None):
     parser.add_argument("--verified-record-sha256", required=True, help="SHA-256 of the exact build record checked by uki verify")
     parser.add_argument("--pcrs", required=True, help="a JSON file of the host's PCR 0-7 survey (only the initrd's host PCR is used)")
     parser.add_argument("--tpm-firmware-version", required=True, help="16 hex")
-    parser.add_argument("--device", required=True, choices=(enrol.ROOT_DEVICE,),
-                        help="the staging root volume, spelled exactly as enrol commit renders it")
+    parser.add_argument("--device", required=True,
+                        help="the staging root volume (/dev/disk/by-uuid/<luks_uuid> from install-host.sh)")
     parser.add_argument("--label", help="the measurement set's label (default: the build record's name)")
     parser.add_argument("--owner-recipient", action="append", required=True, metavar="PRIMARY:SUBKEY",
                         help="both usable TEST OpenPGP pairs (owner-main, then owner-backup)")
