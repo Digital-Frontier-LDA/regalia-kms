@@ -109,8 +109,6 @@ def softhsm_only(text):
 ALLOWED_LINES = {
     ("kms-two-token-systemd.sh", "sudo sh -c 'for f in \"$1\"/*.pin; do [ -f \"$f\" ] && shred -u \"$f\"; done' sh \"$ETC\" 2>/dev/null"):
         "shreds the PIN files this drill wrote under /etc: a fixed literal, its only input the directory as $1",
-    ("kms-two-token-systemd.sh", "if sudo sh -c 'ls /etc/polkit-1/rules.d/ /usr/share/polkit-1/rules.d/ 2>/dev/null' | grep -q qubes; then"):
-        "lists two fixed polkit directories as root: a fixed literal, no input",
     ("nitrokey-pin-import-drill.sh", "| grep -oE 'SW1=0x63, SW2=0xC[0-9A-F]' | tail -1 | sed 's/.*0xC//' | xargs -I{} printf '%d' 0x{}; }"):
         "xargs turns the counter's one hex digit, as grep matched it, into decimal through printf's fixed format (#688)",
 }
@@ -1274,9 +1272,9 @@ class TheCheckItself(unittest.TestCase):
             with self.subTest(fine):
                 self.assertEqual(self.problems(fine), [])
         # an allow-listed line passes only in its own script
-        line = "sudo sh -c 'ls /etc/polkit-1/rules.d/ /usr/share/polkit-1/rules.d/ 2>/dev/null' | grep -q qubes\n"
+        line = "sudo sh -c 'for f in \"$1\"/*.pin; do [ -f \"$f\" ] && shred -u \"$f\"; done' sh \"$ETC\" 2>/dev/null\n"
         self.assertTrue(self.problems(line))
-        self.assertEqual(self.problems("if " + line.rstrip("\n") + "; then\n", "kms-two-token-systemd.sh"), [])
+        self.assertEqual(self.problems(line, "kms-two-token-systemd.sh"), [])
 
     def test_a_secret_in_any_variable_before_a_command_is_a_pin_line(self):
         for line in ('NK_PIN="$P" go test ./x', "PIN=1234 ./cmd", 'MY_SO_PIN="$S" ./tool --x', "pin=1 ./cmd",

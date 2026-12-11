@@ -68,22 +68,22 @@ and the host's kernel settings and its users (#61 K61V-6, regalia-kms-r1s.5):
                               process holds the other's primary group, as its gid or as a supplementary group.
                               Both must be running
 
-and that the daemon, and only the daemon, may talk to pcscd (regalia#541):
+and that the daemon, and only the daemon, may talk to pcscd (regalia#541, regalia-kms-r1s.20):
 
-  kms_pcscd_access_rule       /usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules is the shipped rule
-                              (deploy/polkit/; the image's, build-rootfs.sh installs it under the verity
-                              /usr): pcscd's two polkit actions are granted to the KMS user
-                              and root and refused to everyone else. Debian's pcscd lets in only users
-                              with an active session, so without the grant the daemon reaches no token;
-                              without the refusal any user with a console session reaches them all. The
-                              file is compared byte for byte and must be readable by polkitd; the only
-                              other rules files allowed are the distribution's, known by path and digest;
-                              and pkcheck must say polkit admits the running daemon. That a user WITH a
-                              console session is refused is not measured: it follows from the rule
+  kms_pcscd_access_rule       polkit is dropped from pcscd's authorization path: polkitd is absent,
+                              pcscd.service runs with --disable-polkit by socket activation only
+                              (not enabled directly), pcscd.socket is active with SocketUser=root,
+                              SocketGroup=regalia-pcscd, SocketMode=0660, DirectoryMode=0750, and
+                              the live /run/pcscd (0750) and /run/pcscd/pcscd.comm (0660) match
+                              root:regalia-pcscd after pcscd has started (C1). Membership uses
+                              SupplementaryGroups=regalia-pcscd on regalia-kms.service only, with
+                              /etc/group listing no members, /etc/gshadow locked with no password,
+                              and no user holding regalia-pcscd as primary GID (C2). Every USB
+                              device node under /dev/bus/usb is not writable by any non-root user
+                              or group (C3)
 
 Standard library only.
 """
-import hashlib
 import json
 import os
 import re
@@ -627,99 +627,146 @@ def opensc_leaves_piv_cards(host):
     return True, f"{conf}: ignored_readers {matching[0]!r} keeps OpenSC off the YubiKey"
 
 
-# The image's (regalia-kms-r1s.9): build-rootfs.sh installs it under the verity /usr. /etc is a tmpfs made from the
-# image at every boot, and a file of this name under /etc would shadow it, so one there fails the control below.
-PCSCD_RULE_PATH = "/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
-POLKIT_RULE_DIRECTORIES = ("/etc/polkit-1/rules.d", "/run/polkit-1/rules.d", "/usr/local/share/polkit-1/rules.d", "/usr/share/polkit-1/rules.d")
-# sha256 of deploy/polkit/50-regalia-kms-pcscd.rules, and of the same file with ONLY_THE_KMS = false.
-# tests/test_baremetal_os_probe.py holds these to the file. The file is compared byte for byte: what a
-# JavaScript file does cannot be decided by reading it line by line.
-PCSCD_RULE_SHA256 = "9a6f457125c7c1776ebb216f10f973160936dd868672b3fec6ee7096bd5db2d5"
-PCSCD_RULE_BENCH_SHA256 = "5578734c4a238e67c79ec25e796a56ee3e885f5a130187df80ee11f3ed99b221"
-PCSCD_ACTIONS = ("org.debian.pcsc-lite.access_pcsc", "org.debian.pcsc-lite.access_card")
-# THE ONLY OTHER RULES FILES A KMS HOST MAY CARRY: the distribution's own, known by path and sha256
-# (measured on Debian 13: polkitd 126-2, systemd 257.13, network-manager 1.52.1). Every rules file runs
-# in one JavaScript context with the KMS rule and can grant before it or rewrite polkit's objects under
-# it, and what a program does cannot be decided by reading it: a list of suspicious words was tried and
-# an independent read found a dozen ways round it. So any other file fails the control, by name. A
-# distribution update that changes one of these files fails it too, until the digest here is renewed.
-KNOWN_RULES_FILES = {
-    "/usr/share/polkit-1/rules.d/50-default.rules": "29f073ed9a8a6996b62f718e2bec962d5c84d311d23bb874830b4f9887eeabbf",
-    "/usr/share/polkit-1/rules.d/org.freedesktop.NetworkManager.rules": "c9c419a58f716c4de1f469a362dbb00745c0d35ae3077857b03168bdd9b06ee0",
-    "/usr/share/polkit-1/rules.d/systemd-networkd.rules": "f199e386a9297858331b00df07ed0b0ee5fcf4bea67f6c0bccc8a92b7e310bbd",
-}
+PCSCD_SERVICE = "pcscd.service"
+PCSCD_SOCKET_UNIT = "pcscd.socket"
+PCSCD_DIR = "/run/pcscd"
+PCSCD_GROUP = "regalia-pcscd"
+POLKIT_SERVICE = "polkit.service"
+POLKITD_PATH = "/usr/lib/polkit-1/polkitd"
+USB_BUS_DIR = "/dev/bus/usb"
 
 
-def rules_files(host, directory):
-    """The *.rules file names in a polkit rules directory, or None when it exists and cannot be listed."""
-    rc, _ = host.run(["test", "-d", directory])
-    if rc != 0:
-        return []
-    # -H: a directory that is a symlink is followed, as polkitd's opendir follows it
-    rc, out = host.run(["find", "-H", directory, "-mindepth", "1", "-maxdepth", "1", "-name", "*.rules", "-printf", "%f\\n"])
-    if rc != 0:
-        return None
-    return sorted(line for line in out.splitlines() if line)
+def _stat_path(host, path, expected_type, expected_gid, expected_mode):
+    """Check `path` is `expected_type` (e.g. 'directory', 'socket'), owned by 0:expected_gid, with exact octal mode."""
+    rc, out = host.run(["stat", "-c", "%F %u %g %a", path])
+    fields = out.strip().split()
+    mode = int(fields[3], 8) if rc == 0 and len(fields) == 4 and re.fullmatch(r"[0-7]{3,4}", fields[3]) else None
+    if mode is None or fields[0] != expected_type or fields[1] != "0" or fields[2] != expected_gid or mode != expected_mode:
+        return False, (f"{path} is not a root:{PCSCD_GROUP} (0:{expected_gid}) {expected_mode:04o} {expected_type} "
+                       f"(got: {out.strip() or 'unreadable'})")
+    return True, ""
 
 
 def pcscd_access_rule(host):
-    """pcscd lets in the KMS user and root, and nobody else, by the shipped polkit rule; nothing on the host
-    is seen to undo that; and polkit, asked about the running daemon, says yes.
+    """pcscd runs with --disable-polkit by socket activation only, polkitd is absent, kernel unix-socket DAC
+    restricts /run/pcscd (0750) and /run/pcscd/pcscd.comm (0660) to root:regalia-pcscd (C1), membership is
+    SupplementaryGroups=regalia-pcscd on regalia-kms.service only with no /etc/group members and no /etc/gshadow
+    password (C2), and /dev/bus/usb/... nodes are not writable by any non-root user or group (C3)."""
+    # polkitd must be absent
+    if host.which("polkitd") is not None:
+        return False, "polkitd is present on this host (found in PATH): pcscd must use socket DAC, not polkit"
+    rc, _ = host.run(["test", "-e", POLKITD_PATH])
+    if rc == 0:
+        return False, f"{POLKITD_PATH} is present on this host: pcscd must use socket DAC, not polkit"
+    _, polkit_props = unit_properties(host, "LoadState", service=POLKIT_SERVICE)
+    if polkit_props.get("LoadState") == "loaded":
+        return False, f"{POLKIT_SERVICE} is loaded: polkitd must be absent"
 
-    What it cannot measure: that a user with an active console session is refused. That follows from the
-    rule and from no other file deciding first, which is checked here by reading the other files; a check
-    by reading cannot be complete for a program, so the list of what it refuses is deliberately wide."""
-    raw = host.read_bytes(PCSCD_RULE_PATH)
-    if raw is None:
-        return False, (f"{PCSCD_RULE_PATH} is missing or unreadable: pcscd admits only users with an active session, "
-                       "so the KMS service user reaches no token (the image installs deploy/polkit/50-regalia-kms-pcscd.rules there: build-rootfs.sh)")
-    digest = hashlib.sha256(raw).hexdigest()
-    if digest == PCSCD_RULE_BENCH_SHA256:
-        return False, f"{PCSCD_RULE_PATH} grants the KMS user and refuses nobody (ONLY_THE_KMS = false): a bench setting, not a KMS host's"
-    if digest != PCSCD_RULE_SHA256:
-        return False, f"{PCSCD_RULE_PATH} is not, byte for byte, the shipped rule (deploy/polkit/50-regalia-kms-pcscd.rules)"
-    rc, out = host.run(["stat", "-c", "%u %a", PCSCD_RULE_PATH])
-    fields = out.split()
-    mode = int(fields[1], 8) if rc == 0 and len(fields) == 2 and re.fullmatch(r"[0-7]{3,4}", fields[1]) else None
-    if mode is None or fields[0] != "0" or mode & 0o022:
-        return False, f"{PCSCD_RULE_PATH} is not root's alone to change (owner and mode: {out.strip() or 'unreadable'})"
-    if not mode & 0o004:
-        return False, f"{PCSCD_RULE_PATH} is not readable by others (mode {fields[1]}): polkitd reads it as its own user and would not load it"
-    for directory in POLKIT_RULE_DIRECTORIES:
-        names = rules_files(host, directory)
-        if names is None:
-            return False, f"{directory} cannot be listed: what it grants is unknown"
-        # Every directory polkitd reads, empty or not, and its parent: whoever can write either can add
-        # a rules file, or rename one in, and polkitd loads it at once.
-        rc, _ = host.run(["test", "-e", directory])
-        for place in ((directory, os.path.dirname(directory)) if rc == 0 else ()):
-            rc, out = host.run(["stat", "-L", "-c", "%u %a", place])
-            fields = out.split()
-            if rc != 0 or len(fields) != 2 or fields[0] != "0" or not re.fullmatch(r"[0-7]{3,4}", fields[1]) or int(fields[1], 8) & 0o022:
-                return False, f"{place} is not root's alone to change (owner and mode: {out.strip() or 'unreadable'})"
-        for name in names:
-            path = f"{directory}/{name}"
-            if path == PCSCD_RULE_PATH:
-                continue
-            if path not in KNOWN_RULES_FILES:
-                return False, (f"{path} is a polkit rules file this host is not known to need: it runs beside the KMS rule and could "
-                               "grant pcscd before it or rewrite polkit under it. A KMS host carries only the distribution's rules files and the KMS rule")
-            other = host.read_bytes(path)
-            if other is None:
-                return False, f"{path} cannot be read: what it grants is unknown"
-            if hashlib.sha256(other).hexdigest() != KNOWN_RULES_FILES[path]:
-                return False, f"{path} is not the distribution's file as known (its digest differs): what it grants is unknown"
-    # The effect, asked of polkit itself: the running daemon is admitted to both actions.
-    rc, out = host.run(["systemctl", "show", SERVICE, "-p", "MainPID", "--value"])
-    pid = out.strip()
-    if rc != 0 or not pid.isdigit() or pid == "0":
-        return False, f"{SERVICE} is not running: polkit cannot be asked whether it admits the daemon"
-    for action in PCSCD_ACTIONS:
-        rc, _ = host.run(["pkcheck", "--action-id", action, "--process", pid])
+    # C1: pcscd.service carries --disable-polkit (single ExecStart), starts only by socket activation, and has started
+    _, svc = unit_properties(host, "ExecStart", "LoadState", "UnitFileState", "ExecMainStartTimestampMonotonic",
+                             service=PCSCD_SERVICE)
+    if svc.get("LoadState") != "loaded":
+        return False, f"{PCSCD_SERVICE} is not loaded"
+    if svc.get("UnitFileState") == "enabled":
+        return False, f"{PCSCD_SERVICE} is enabled directly (UnitFileState=enabled): pcscd must start only by socket activation"
+    argvs = [m.split() for m in re.findall(r"argv\[\]=(.*?) ;", svc.get("ExecStart", ""))]
+    if len(argvs) != 1 or "--disable-polkit" not in argvs[0]:
+        return False, f"{PCSCD_SERVICE} ExecStart does not carry --disable-polkit (ExecStart: {svc.get('ExecStart') or 'unreadable'})"
+    started = svc.get("ExecMainStartTimestampMonotonic", "").strip()
+    if not started.isdigit() or int(started) == 0:
+        return False, (f"{PCSCD_SERVICE} has not started yet (ExecMainStartTimestampMonotonic={started or 'unreadable'}): "
+                       "live socket and directory modes must be checked after pcscd has started")
+
+    # C1: pcscd.socket is active and configured for root:regalia-pcscd 0660 / 0750
+    _, sock = unit_properties(host, "ActiveState", "LoadState", "SocketUser", "SocketGroup", "SocketMode", "DirectoryMode",
+                              service=PCSCD_SOCKET_UNIT)
+    if sock.get("LoadState") != "loaded":
+        return False, f"{PCSCD_SOCKET_UNIT} is not loaded"
+    if sock.get("ActiveState") != "active":
+        return False, f"{PCSCD_SOCKET_UNIT} is not active (ActiveState={sock.get('ActiveState') or 'unreadable'})"
+    if sock.get("SocketUser") != "root" or sock.get("SocketGroup") != PCSCD_GROUP:
+        return False, (f"{PCSCD_SOCKET_UNIT} owner/group is {sock.get('SocketUser')}:{sock.get('SocketGroup')}, "
+                       f"not root:{PCSCD_GROUP}")
+    if sock.get("SocketMode") != "0660" or sock.get("DirectoryMode") != "0750":
+        return False, (f"{PCSCD_SOCKET_UNIT} modes are SocketMode={sock.get('SocketMode')} "
+                       f"DirectoryMode={sock.get('DirectoryMode')}, not 0660/0750")
+
+    # C2: group hygiene — single membership mechanism (SupplementaryGroups=regalia-pcscd on regalia-kms.service only),
+    # /etc/group lists NO members, /etc/gshadow has no password, and no user has regalia-pcscd as primary GID
+    rc, group_out = host.run(["getent", "group", PCSCD_GROUP])
+    gfields = group_out.strip().split(":") if rc == 0 else []
+    if len(gfields) < 4 or not gfields[2].isdigit() or gfields[2] == "0":
+        return False, f"group {PCSCD_GROUP!r} is missing or invalid ({group_out.strip() or 'unreadable'})"
+    gid = gfields[2]
+    if gfields[3].strip():
+        return False, (f"getent group {PCSCD_GROUP} lists members ({gfields[3].strip()}): "
+                       f"membership must come only from SupplementaryGroups={PCSCD_GROUP} on {SERVICE}")
+
+    etc_group = host.read("/etc/group")
+    if etc_group is None:
+        return False, "/etc/group cannot be read"
+    group_lines = [line for line in etc_group.splitlines() if line.startswith(f"{PCSCD_GROUP}:")]
+    if len(group_lines) != 1:
+        return False, f"/etc/group has no entry for {PCSCD_GROUP}"
+    ef = group_lines[0].split(":")
+    if len(ef) < 4 or ef[2] != gid or ef[3].strip():
+        return False, f"/etc/group entry for {PCSCD_GROUP} is invalid or lists members ({group_lines[0]!r}): /etc/group must list no members"
+
+    etc_gshadow = host.read("/etc/gshadow")
+    if etc_gshadow is None:
+        return False, "/etc/gshadow cannot be read"
+    gshadow_lines = [line for line in etc_gshadow.splitlines() if line.startswith(f"{PCSCD_GROUP}:")]
+    if len(gshadow_lines) != 1:
+        return False, f"/etc/gshadow has no entry for {PCSCD_GROUP}"
+    gsf = gshadow_lines[0].split(":")
+    if len(gsf) < 4 or gsf[1] not in ("!", "*", "!*"):
+        return False, f"/etc/gshadow has a password or unlocked entry for {PCSCD_GROUP}: gshadow must have no password"
+    if gsf[2].strip() or gsf[3].strip():
+        return False, f"/etc/gshadow lists admins or members for {PCSCD_GROUP}: must be empty"
+
+    rc, passwd_out = host.run(["getent", "passwd"])
+    if rc != 0 or not passwd_out.strip():
+        return False, "cannot read passwd entries (getent passwd failed)"
+    for line in passwd_out.splitlines():
+        pf = line.split(":")
+        if len(pf) >= 4 and pf[3] == gid:
+            return False, f"user {pf[0]!r} has {PCSCD_GROUP} (gid {gid}) as primary GID"
+
+    _, kms = unit_properties(host, "SupplementaryGroups", "LoadState", service=SERVICE)
+    if kms.get("LoadState") != "loaded":
+        return False, f"{SERVICE} is not loaded"
+    if PCSCD_GROUP not in kms.get("SupplementaryGroups", "").split():
+        return False, f"{SERVICE} does not set SupplementaryGroups={PCSCD_GROUP} (got {kms.get('SupplementaryGroups')!r})"
+
+    # C1: live directory and socket ownership and modes
+    ok, why = _stat_path(host, PCSCD_DIR, "directory", gid, 0o750)
+    if not ok:
+        return False, why
+    ok, why = _stat_path(host, PCSCD_SOCKET, "socket", gid, 0o660)
+    if not ok:
+        return False, why
+
+    # C3: reader USB nodes (/dev/bus/usb/...) are not writable by any non-root user or group
+    rc, _ = host.run(["test", "-d", USB_BUS_DIR])
+    if rc == 0:
+        rc, usb_out = host.run(["find", USB_BUS_DIR, "-type", "c", "-printf", "%U %G %m %p\\n"])
         if rc != 0:
-            return False, f"polkit does not authorize the running KMS (pid {pid}) for {action}"
-    return True, (f"{PCSCD_RULE_PATH}: the shipped rule; the only other rules files are the distribution's, known by digest; "
-                  f"polkit authorizes the running KMS (pid {pid}) for pcscd")
+            return False, f"cannot inspect USB device nodes under {USB_BUS_DIR}"
+        for line in usb_out.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split(None, 3)
+            if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit() or not re.fullmatch(r"[0-7]{3,4}", parts[2]):
+                return False, f"unparseable USB node entry under {USB_BUS_DIR}: {line!r}"
+            u_uid, u_gid, u_mode_str, u_path = parts
+            u_mode = int(u_mode_str, 8)
+            if u_uid != "0" or (u_mode & 0o002) or (u_gid != "0" and (u_mode & 0o020)):
+                return False, (f"USB device node {u_path} is writable by a non-root user or group "
+                               f"(uid={u_uid} gid={u_gid} mode={u_mode_str})")
+
+    return True, (f"{PCSCD_SOCKET_UNIT} active, {PCSCD_SERVICE} --disable-polkit, polkitd absent; "
+                  f"{PCSCD_DIR} 0750 and {PCSCD_SOCKET} 0660 (root:{PCSCD_GROUP}); "
+                  f"/etc/group and /etc/gshadow clean; {USB_BUS_DIR} nodes root-only writable")
 
 
 def pcscd_clients(host):

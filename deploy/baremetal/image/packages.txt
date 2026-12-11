@@ -53,7 +53,7 @@ lz4 | lz4 | uki.verify also accepts LZ4-compressed initrds, so enrolling an appr
 opensc | pkcs11-tool | enrol's HSM token checks (Nitrokey HSM 2)
 yubikey-manager | ykman | enrol's YubiKey checks
 efibootmgr | /usr/bin/efibootmgr | bootnext and update: BootNext, BootOrder (#75, #61's first finding)
-pcscd | - | PC/SC for the -tags piv daemon's YubiKey and OpenPGP backends (#72 G2)
+pcscd | /usr/sbin/pcscd | PC/SC for the -tags piv daemon's YubiKey and OpenPGP backends (#72 G2); units/pcscd.service.d/regalia.conf
 libpcsclite1 | - | the -tags piv daemon's cgo link
 apparmor | - | the daemon's profile (AppArmorProfile=regalia-kms, deploy/baremetal/apparmor/usr.sbin.regalia-kms)
 prometheus-node-exporter | - | node metrics (units/prometheus-node-exporter.service.d/regalia.conf)
@@ -76,7 +76,6 @@ keyctl | uki.py purges systemd-measure's cached PIN on the laptop
 gpgv | debverify: the initrd builder's archive check
 dpkg-deb | bootpins: the builder extracts the kernel and EFI stub from verified packages
 tar | bootpins: the builder extracts the pinned boot payloads
-pkcheck | os_probe only looks for polkit, which the image does not ship (absence is the expected answer)
 
 [not-on-host]
 # Deploy modules the host neither runs nor imports.

@@ -15,21 +15,25 @@
 # The PINs come from the environment only; they are never put on a command line.
 #
 # It INSTALLS on this machine, and removes at the end: the binary at /usr/sbin/regalia-kms, a
-# regalia-kms system user, /etc/regalia-kms, /var/lib/regalia-kms, the unit and its drop-ins, and the
-# polkit rule that lets that user reach pcscd. It is refused unless REGALIA_BENCH_HOST_OK=1 says the
-# machine is a bench host that may carry that for a few minutes.
+# regalia-kms system user, a regalia-pcscd system group, /etc/regalia-kms, /var/lib/regalia-kms, the
+# unit and its drop-ins, and the pcscd.service / pcscd.socket drop-ins (--disable-polkit + socket DAC).
+# It is refused unless REGALIA_BENCH_HOST_OK=1 says the machine is a bench host that may carry that
+# for a few minutes.
 #
 # ON THE TOKENS: one throwaway P-256 key pair is generated on the HSM (id e2, label below) and DELETED
 # at the end, with a listing to show it is gone. The YubiKey is only read and signed with (slot 9c,
 # which must hold a P-256 key with PIN policy once and touch policy never).
 #
-#   1  the service user cannot reach pcscd without the polkit rule: the daemon is not ready
-#   2  with the shipped rule's grant: systemd starts the shipped unit; the daemon is ready, as regalia-kms
+#   1  with pcscd --disable-polkit and socket DAC (root:regalia-pcscd 0660, dir 0750): a non-member
+#      service account (nobody) gets EACCES on connect() and sees no token; regalia-kms (with
+#      SupplementaryGroups=regalia-pcscd) connects and sees the HSM
+#   2  systemd starts the shipped unit (SupplementaryGroups=regalia-pcscd); the daemon is ready, as regalia-kms
 #   3  it signs through the HSM (PKCS#11, OpenSC) and through the YubiKey (PIV); openssl verifies both
 #   4  the hardening and the OpenSC setting, measured on that process (os_probe)
 #   5  without /etc/regalia-kms/opensc.conf the unit does not stay up, and the journal names the setting
-#   6  the shipped polkit rule as it is (the KMS user and root only): the daemon still signs, another
-#      user is refused by pcscd, and the host probe reads the rule (kms_pcscd_access_rule)
+#   6  after pcscd has started, stopped/auto-exited and restarted by socket activation: the daemon still
+#      signs, nobody still gets EACCES on connect(), live /run/pcscd (0750) and /run/pcscd/pcscd.comm
+#      (0660) remain root:regalia-pcscd, and kms_pcscd_access_rule measures the host
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 pass=0; fail=0
@@ -38,7 +42,7 @@ F(){ printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 hdr(){ printf '\n\033[1m### %s\033[0m\n' "$1"; }
 die(){ printf 'kms-two-token-systemd: %s\n' "$*" >&2; exit 2; }
 if [ "${REGALIA_BENCH_HOST_OK:-}" != 1 ]; then
-  echo "kms-two-token-systemd: refused: this installs a binary, a system user, a unit and a polkit rule on this machine,"
+  echo "kms-two-token-systemd: refused: this installs a binary, a system user/group, a unit and pcscd drop-ins on this machine,"
   echo "  starts the unit on its system manager, and generates (then deletes) a key on the HSM. REGALIA_BENCH_HOST_OK=1 on a bench host."
   exit 2
 fi
@@ -50,19 +54,14 @@ HSM_SERIAL="${REGALIA_TWO_TOKEN_HSM_SERIAL:-}"; YK_SERIAL="${REGALIA_TWO_TOKEN_Y
 # Each token tool that needs one is handed it as P_ for that one command.
 HSM_PIN="$REGALIA_TWO_TOKEN_HSM_PIN"; YK_PIN="$REGALIA_TWO_TOKEN_YK_PIN"
 export -n REGALIA_TWO_TOKEN_HSM_PIN REGALIA_TWO_TOKEN_YK_PIN; unset REGALIA_TWO_TOKEN_HSM_PIN REGALIA_TWO_TOKEN_YK_PIN
-for t in go pkcs11-tool ykman openssl python3 curl systemctl pkcheck; do command -v "$t" >/dev/null || die "$t is required"; done
+for t in go pkcs11-tool ykman openssl python3 curl systemctl; do command -v "$t" >/dev/null || die "$t is required"; done
 sudo -n true 2>/dev/null || die "needs sudo"
 MODULE=""; for c in /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so /usr/lib/opensc-pkcs11.so /usr/lib/x86_64-linux-gnu/pkcs11/opensc-pkcs11.so; do [ -f "$c" ] && MODULE="$c" && break; done
 [ -n "$MODULE" ] || die "opensc-pkcs11.so not found"
 ETC=/etc/regalia-kms; STATE=/var/lib/regalia-kms; UNITDIR=/etc/systemd/system; SVC=regalia-kms.service
-RULE=/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules
-# where an earlier version of this script installed it: a file left there shadows the rule under test (polkit reads /etc
-# first, by name) and os_probe refuses it, so such a host is refused here, before anything is made; never written nor removed
-OLD_RULE=/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules
-{ ! sudo test -e "$OLD_RULE" && ! sudo test -L "$OLD_RULE"; } || die "this machine still has $OLD_RULE (an earlier install): it would shadow the rule under test; remove it by hand first"
-for existing in "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms "$RULE"; do
-  # asked as root: a polkit rules directory need not be readable by an ordinary user. The rule goes where the
-  # image has it (build-rootfs.sh, regalia-kms-r1s.9), where os_probe reads it
+PCSCD_SVC_DROPIN="$UNITDIR/pcscd.service.d/regalia.conf"
+PCSCD_SOCK_DROPIN="$UNITDIR/pcscd.socket.d/regalia.conf"
+for existing in "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms "$PCSCD_SVC_DROPIN" "$PCSCD_SOCK_DROPIN"; do
   { ! sudo test -e "$existing" && ! sudo test -L "$existing"; } || die "this machine already has $existing: somebody's installation, and the cleanup would delete it"
 done
 echo "kms-two-token-systemd: $(systemctl --version | head -1), kernel $(uname -r), pcscd $(dpkg-query -W -f='${Version}' pcscd 2>/dev/null || echo '?'), OpenSC $(dpkg-query -W -f='${Version}' opensc-pkcs11 2>/dev/null || echo '?'), AppArmor $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo absent)"
@@ -70,8 +69,10 @@ echo "kms-two-token-systemd: $(systemctl --version | head -1), kernel $(uname -r
 PORT=18443; SINK=18444; SITE=bench-site; HSM_DEVICE=hsm-bench; YK_DEVICE=yubikey-bench
 HSM_OBJECT=two-token-hsm-key; YK_OBJECT=two-token-piv-key; PRINCIPAL=spiffe://regalia/workload/e2e
 KEY_ID=e2; KEY_LABEL=regalia-two-token-e2e
-IGNORE="$HERE/deploy/opensc/ignore-yubikey.conf"; SHIPPED_RULE="$HERE/deploy/polkit/50-regalia-kms-pcscd.rules"
-W="$(mktemp -d)"; collector=""; made_user=0; made_key=0
+IGNORE="$HERE/deploy/opensc/ignore-yubikey.conf"
+SHIPPED_PCSCD_SVC="$HERE/deploy/baremetal/units/pcscd.service.d/regalia.conf"
+SHIPPED_PCSCD_SOCK="$HERE/deploy/baremetal/units/pcscd.socket.d/regalia.conf"
+W="$(mktemp -d)"; collector=""; made_user=0; made_group=0; made_key=0
 # This user's own token tools run with OpenSC told to leave the YubiKey alone, as the daemon's does.
 # By slot, found by serial: SmartCard-HSMs often share a label, and --token-label takes the first match.
 hsm(){ pkcs11-tool --module "$MODULE" --slot "$HSM_SLOT" "$@"; }
@@ -93,12 +94,16 @@ delete_key(){
 cleanup(){
   sudo systemctl stop "$SVC" 2>/dev/null
   [ -n "$collector" ] && kill "$collector" 2>/dev/null
-  sudo rm -f "$RULE"; sleep 2      # polkit rereads its rules; this user's own token calls below need pcscd again
+  sudo systemctl stop pcscd.service pcscd.socket 2>/dev/null
+  sudo rm -f "$PCSCD_SVC_DROPIN" "$PCSCD_SOCK_DROPIN"
+  sudo rmdir "$UNITDIR/pcscd.service.d" "$UNITDIR/pcscd.socket.d" 2>/dev/null
   sudo sh -c 'for f in "$1"/*.pin; do [ -f "$f" ] && shred -u "$f"; done' sh "$ETC" 2>/dev/null
   sudo rm -rf "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms
   sudo systemctl daemon-reload 2>/dev/null
   sudo systemctl reset-failed "$SVC" 2>/dev/null
+  sudo systemctl restart pcscd.socket 2>/dev/null
   [ "$made_user" = 1 ] && sudo userdel regalia-kms 2>/dev/null
+  [ "$made_group" = 1 ] && sudo groupdel regalia-pcscd 2>/dev/null
   delete_key
   rm -rf "$W" "${BENCH_DIR:-/nonexistent}"
 }
@@ -147,6 +152,9 @@ go -C "$HERE" build -o "$W/regalia-audit-collector" ./cmd/regalia-audit-collecto
 sudo install -m 0755 "$W/regalia-kms" /usr/sbin/regalia-kms || die "cannot install the binary"
 if ! id regalia-kms >/dev/null 2>&1; then
   sudo useradd --system --no-create-home --shell /usr/sbin/nologin regalia-kms || die "cannot create the regalia-kms user"; made_user=1
+fi
+if ! getent group regalia-pcscd >/dev/null 2>&1; then
+  sudo groupadd --system regalia-pcscd || die "cannot create the regalia-pcscd group"; made_group=1
 fi
 sudo install -d -m 0750 -o root -g regalia-kms "$ETC" || die "cannot create $ETC"
 sudo install -d -m 0700 -o regalia-kms -g regalia-kms "$STATE" || die "cannot create $STATE"
@@ -271,29 +279,40 @@ sign_both(){ # label
     || { F "$1: sign through the YubiKey: HTTP $status: $(head -c 300 "$W/response")"; journal 12; }
 }
 
-hdr "1  without a polkit rule, the service user cannot reach pcscd"
-STARTED="$(date '+%F %T')"
-# Every start hands the HSM PIN to the daemon (which then finds its card by serial through the shipped
-# configuration): only while the HSM is where this script isolated it.
-bench_gate "$HSM_SERIAL" "$HSM_SLOT" || die "the HSM is not where it was: not starting the daemon with its PIN"
-sudo systemctl start "$SVC"; code="$(wait_ready 25)"
-status="$(sign "$HSM_OBJECT" "e2e-nonce-$(openssl rand -hex 12)")"; status_yk="$(sign "$YK_OBJECT" "e2e-nonce-$(openssl rand -hex 12)")"
-refused="$(sudo journalctl -u pcscd --no-pager --since "$STARTED" 2>/dev/null | grep -c "user: $(id -u regalia-kms)) is NOT authorized")"
-if [ "$status" != 200 ] && [ "$status_yk" != 200 ] && [ "$refused" -ge 1 ]; then
-  P "no key is served (ready: HTTP ${code:-none}; sign HSM $status, YubiKey $status_yk), and pcscd logged that polkit did not authorize regalia-kms ($refused time(s))"
+hdr "1  pcscd --disable-polkit + socket DAC: non-member gets EACCES, regalia-kms gets access"
+[ -f "$SHIPPED_PCSCD_SVC" ] || die "missing $SHIPPED_PCSCD_SVC"
+[ -f "$SHIPPED_PCSCD_SOCK" ] || die "missing $SHIPPED_PCSCD_SOCK"
+sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SVC" "$PCSCD_SVC_DROPIN"
+sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SOCK" "$PCSCD_SOCK_DROPIN"
+sudo systemctl daemon-reload
+sudo systemctl stop pcscd.service pcscd.socket 2>/dev/null
+sudo rm -rf /run/pcscd
+sudo systemctl start pcscd.socket || die "cannot start pcscd.socket"
+nobody_conn="$(sudo systemd-run --quiet --wait --pipe --collect -p User=nobody python3 -I -c 'import errno, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("/run/pcscd/pcscd.comm")
+    print("OK")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+finally:
+    s.close()')"
+kms_conn="$(sudo systemd-run --quiet --wait --pipe --collect -p User=regalia-kms -p SupplementaryGroups=regalia-pcscd python3 -I -c 'import errno, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("/run/pcscd/pcscd.comm")
+    print("OK")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+finally:
+    s.close()')"
+if [ "$nobody_conn" = EACCES ] && [ "$kms_conn" = OK ]; then
+  P "connect(/run/pcscd/pcscd.comm): non-member service account (nobody) got EACCES, regalia-kms (SupplementaryGroups=regalia-pcscd) got OK"
 else
-  F "with no polkit rule: HSM $status, YubiKey $status_yk, pcscd refusals of regalia-kms logged: $refused (both must be refused, and pcscd must say why)"
+  F "connect(/run/pcscd/pcscd.comm): nobody=$nobody_conn (want EACCES), regalia-kms=$kms_conn (want OK)"
 fi
-echo "  what the daemon said:"; journal 8 | sed 's/^/    /'
-sudo systemctl stop "$SVC"
 
-hdr "2  with the shipped rule's grant, systemd starts the shipped unit"
-[ -f "$SHIPPED_RULE" ] || die "the shipped polkit rule $SHIPPED_RULE is missing"
-# The shipped rule also REFUSES every other user. On a bench that would cut this user's own tools off
-# pcscd, so the grant alone is installed here; the rule as shipped is step 6.
-sed 's/^    var ONLY_THE_KMS = true;$/    var ONLY_THE_KMS = false;/' "$SHIPPED_RULE" > "$W/grant.rules"
-cmp -s "$SHIPPED_RULE" "$W/grant.rules" && die "the shipped rule has no '    var ONLY_THE_KMS = true;' line to switch"
-sudo install -m 0644 -o root -g root "$W/grant.rules" "$RULE"; sleep 2
+hdr "2  with --disable-polkit and socket DAC, systemd starts the shipped unit"
 STARTED="$(date '+%F %T')"
 bench_gate "$HSM_SERIAL" "$HSM_SLOT" || die "the HSM is not where it was: not starting the daemon with its PIN"
 sudo systemctl start "$SVC"; rc=$?
@@ -365,43 +384,54 @@ code="$(ready)"; result="$(systemctl show "$SVC" -p Result --value)"
 sudo systemctl stop "$SVC" 2>/dev/null; sudo systemctl reset-failed "$SVC" 2>/dev/null
 sudo mv "$ETC/opensc.conf.aside" "$ETC/opensc.conf"
 
-hdr "6  the polkit rule as shipped: the KMS user and root only"
-sudo install -m 0644 -o root -g root "$SHIPPED_RULE" "$RULE"; sleep 2
+hdr "6  pcscd socket DAC after start, auto-exit/stop and socket-activated restart (C1, C4)"
+# Stop pcscd.service (simulating --auto-exit) and verify socket-activated restart keeps /run/pcscd 0750
+# and /run/pcscd/pcscd.comm 0660 owned by root:regalia-pcscd, with EACCES for non-members.
+sudo systemctl stop pcscd.service
 STARTED="$(date '+%F %T')"
 bench_gate "$HSM_SERIAL" "$HSM_SLOT" || die "the HSM is not where it was: not starting the daemon with its PIN"
 sudo systemctl start "$SVC"; code="$(wait_ready 60)"
-[ "$code" = 200 ] && P "the daemon is ready under the shipped rule" || { F "not ready under the shipped rule (HTTP ${code:-none})"; journal; }
-sign_both "under the shipped rule"
-# Another user, in a transient unit, against the KMS user in the same kind of unit as the positive
-# control: same tool, same pcscd, only the user differs. What this does NOT show is the rule's own NO:
-# a user with no session is refused by Debian's default policy as well. The refusal of a user WITH an
-# active console session is not measured on this bench (see below).
-seen_as(){ sudo systemd-run --quiet --wait --pipe --collect -p User="$1" -E OPENSC_CONF="$OPENSC_CONF" \
-  pkcs11-tool --module "$MODULE" --list-token-slots 2>/dev/null | grep -c "$HSM_SERIAL"; }
-kms_sees="$(seen_as regalia-kms)"; nobody_sees="$(seen_as nobody)"
-[ "$kms_sees" -ge 1 ] && [ "$nobody_sees" = 0 ] \
-  && P "regalia-kms in a unit of its own sees the HSM, and nobody in the same kind of unit does not" \
-  || F "positive control and refusal: regalia-kms sees the HSM $kms_sees time(s), nobody $nobody_sees"
-mine="$(pkcs11-tool --module "$MODULE" --list-token-slots 2>/dev/null | grep -c "$HSM_SERIAL")"
-if id -nG | tr ' ' '\n' | grep -qx qubes; then
-  echo "  (this user, $(id -un), is in the qubes group, which a Qubes polkit rule allows everything: it sees $mine line(s) for the HSM, and that says nothing about the shipped rule)"
-else
-  [ "$mine" = 0 ] && P "this user ($(id -un)), with an active session, is refused too" || F "this user ($(id -un)) still sees the HSM under the shipped rule ($mine)"
-fi
-# The host probe's reading of the rule, on this machine as it is.
+[ "$code" = 200 ] && P "the daemon is ready after pcscd stop and socket-activated restart" || { F "not ready after pcscd restart (HTTP ${code:-none})"; journal; }
+sign_both "after pcscd restart"
+dir_stat="$(stat -c '%U:%G:%a' /run/pcscd 2>/dev/null || echo absent)"
+comm_stat="$(stat -c '%U:%G:%a' /run/pcscd/pcscd.comm 2>/dev/null || echo absent)"
+[ "$dir_stat" = "root:regalia-pcscd:750" ] && [ "$comm_stat" = "root:regalia-pcscd:660" ] \
+  && P "live modes after pcscd restart: /run/pcscd ($dir_stat), /run/pcscd/pcscd.comm ($comm_stat)" \
+  || F "live modes after pcscd restart: /run/pcscd=$dir_stat, /run/pcscd/pcscd.comm=$comm_stat"
+nobody_conn2="$(sudo systemd-run --quiet --wait --pipe --collect -p User=nobody python3 -I -c 'import errno, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("/run/pcscd/pcscd.comm")
+    print("OK")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+finally:
+    s.close()')"
+kms_sees="$(sudo systemd-run --quiet --wait --pipe --collect -p User=regalia-kms -p SupplementaryGroups=regalia-pcscd -E OPENSC_CONF="$OPENSC_CONF" \
+  pkcs11-tool --module "$MODULE" --list-token-slots 2>/dev/null | grep -c "$HSM_SERIAL")"
+nobody_sees="$(sudo systemd-run --quiet --wait --pipe --collect -p User=nobody -E OPENSC_CONF="$OPENSC_CONF" \
+  pkcs11-tool --module "$MODULE" --list-token-slots 2>/dev/null | grep -c "$HSM_SERIAL")"
+[ "$nobody_conn2" = EACCES ] && [ "$kms_sees" -ge 1 ] && [ "$nobody_sees" = 0 ] \
+  && P "after pcscd restart: nobody gets EACCES ($nobody_sees slots), regalia-kms sees the HSM ($kms_sees line(s))" \
+  || F "after pcscd restart: nobody_conn=$nobody_conn2, nobody_sees=$nobody_sees, kms_sees=$kms_sees"
+# The host probe's reading of pcscd socket DAC on this machine as it is.
 IFS=$'\t' read -r value why < <(sudo env PYTHONPATH="$HERE" python3 -BPs -c '
 from deploy.baremetal import os_probe
 ok, why = os_probe.PROBES["kms_pcscd_access_rule"](os_probe.Host())
 print("%s\t%s" % ("true" if ok else "false", why))')
-if sudo sh -c 'ls /etc/polkit-1/rules.d/ /usr/share/polkit-1/rules.d/ 2>/dev/null' | grep -q qubes; then
-  [ "${value:-}" = false ] && grep -q "00-qubes-allow-all.rules is a polkit rules file this host is not known to need" <<< "$why" \
-    && P "kms_pcscd_access_rule is false here, for the right reason: $why" || F "kms_pcscd_access_rule is ${value:-not measured} beside Qubes' allow-everything rule: ${why:-}"
+if [ -e /usr/lib/polkit-1/polkitd ] || command -v polkitd >/dev/null 2>&1; then
+  [ "${value:-}" = false ] && grep -q "polkitd" <<< "$why" \
+    && P "kms_pcscd_access_rule is false on this desktop bench because polkitd is installed: $why" \
+    || F "kms_pcscd_access_rule is ${value:-not measured} with polkitd present: ${why:-}"
 else
   [ "${value:-}" = true ] && P "kms_pcscd_access_rule: $why" || F "kms_pcscd_access_rule is ${value:-not measured}: ${why:-}"
 fi
 sudo systemctl stop "$SVC"
-# no rule at all again, so that the cleanup's own token calls (deleting the key) are not refused
-sudo rm -f "$RULE"; sleep 2
+# restore pcscd before cleanup's delete_key runs as this user
+sudo systemctl stop pcscd.service pcscd.socket 2>/dev/null
+sudo rm -f "$PCSCD_SVC_DROPIN" "$PCSCD_SOCK_DROPIN"
+sudo systemctl daemon-reload
+sudo systemctl restart pcscd.socket
 
 echo; echo "kms-two-token-systemd: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
