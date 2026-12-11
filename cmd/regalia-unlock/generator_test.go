@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -80,6 +81,26 @@ func testGeneratorSite(device string) []byte {
 	return out
 }
 
+const testBakedCmdline = "quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot root=tmpfs systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid"
+
+func newTestGeneratorEnv(t *testing.T, stubDir string, stderr io.Writer) generatorEnv {
+	t.Helper()
+	dir := t.TempDir()
+	bakedPath := filepath.Join(dir, "baked-cmdline")
+	procPath := filepath.Join(dir, "proc-cmdline")
+	if err := os.WriteFile(bakedPath, []byte(testBakedCmdline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(procPath, []byte(testBakedCmdline+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := realGeneratorEnv(stubDir, stderr)
+	env.cmdlinePath = procPath
+	env.bakedCmdlinePath = bakedPath
+	env.fstabPath = filepath.Join(dir, "fstab") // absent by default, matching shipped initrd (etc/fstab.empty)
+	return env
+}
+
 func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 	root := t.TempDir()
 	stubDir := filepath.Join(root, "global_credentials")
@@ -99,7 +120,7 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 		}
 	}
 	var errBuf bytes.Buffer
-	env := realGeneratorEnv(stubDir, &errBuf)
+	env := newTestGeneratorEnv(t, stubDir, &errBuf)
 	if err := generateCryptsetup(earlyDir, env); err != nil {
 		t.Fatalf("generateCryptsetup failed: %v (%s)", err, errBuf.String())
 	}
@@ -205,74 +226,202 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 	}
 }
 
-func TestGeneratorVerifyUnitBindsQuotedCmdlineMountsG1(t *testing.T) {
-	root := t.TempDir()
-	stubDir := filepath.Join(root, "global_credentials")
-	earlyDir := filepath.Join(root, "generator.early")
-	_ = os.MkdirAll(stubDir, 0o700)
-	_ = os.MkdirAll(earlyDir, 0o755)
-	_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite(testRootDevice), 0o600)
-
-	cmdlinePath := filepath.Join(root, "cmdline")
-	cmdline := strings.Join([]string{
-		"root=tmpfs",
-		`systemd.mount-extra=/dev/mapper/root:/mnt/unquoted:ext4:x-initrd.mount`,
-		`"systemd.mount-extra=/dev/mapper/root:/mnt/quoted-whole:ext4:x-initrd.mount"`,
-		`systemd.mount-extra="/dev/mapper/root:/mnt/quoted-val:ext4:x-initrd.mount"`,
-		`systemd.mount-extra='/dev/mapper/root:/mnt/single-quoted:ext4:x-initrd.mount'`,
-		`systemd.mount_extra="/dev/mapper/root:/mnt/underscore:ext4"`,
-		`systemd.mount-extra="/dev/mapper/root:/mnt/my dir:ext4:x-initrd.mount"`,
-		`root="/dev/mapper/root"`,
-		`mount.usr="/dev/mapper/root"`,
-	}, " ") + "\n"
-	if err := os.WriteFile(cmdlinePath, []byte(cmdline), 0o644); err != nil {
-		t.Fatal(err)
+func TestGeneratorCmdlineAndFstabByConstructionG1(t *testing.T) {
+	realEnv := realGeneratorEnv(stubCredentials, ioDiscardWriter{})
+	if realEnv.cmdlinePath != "/proc/cmdline" || realEnv.bakedCmdlinePath != "/usr/lib/regalia/cmdline" || realEnv.fstabPath != "/etc/fstab" {
+		t.Fatalf("unexpected realGeneratorEnv paths: cmdline=%q baked=%q fstab=%q",
+			realEnv.cmdlinePath, realEnv.bakedCmdlinePath, realEnv.fstabPath)
 	}
 
-	env := realGeneratorEnv(stubDir, ioDiscardWriter{})
-	env.cmdlinePath = cmdlinePath
-	if err := generateCryptsetup(earlyDir, env); err != nil {
-		t.Fatalf("generateCryptsetup failed: %v", err)
-	}
-
-	verifyRaw, err := os.ReadFile(filepath.Join(earlyDir, verifyRootUnitName))
-	if err != nil {
-		t.Fatalf("missing verify unit: %v", err)
-	}
-	verifyUnit := string(verifyRaw)
-	wantMounts := []string{
-		"sysroot-var.mount",
-		"var.mount",
-		"sysroot-mnt-unquoted.mount",
-		"mnt-unquoted.mount",
-		`sysroot-mnt-quoted\x2dwhole.mount`,
-		`mnt-quoted\x2dwhole.mount`,
-		`sysroot-mnt-quoted\x2dval.mount`,
-		`mnt-quoted\x2dval.mount`,
-		`sysroot-mnt-single\x2dquoted.mount`,
-		`mnt-single\x2dquoted.mount`,
-		"sysroot-mnt-underscore.mount",
-		"mnt-underscore.mount",
-		`sysroot-mnt-my\x20dir.mount`,
-		`mnt-my\x20dir.mount`,
-		"sysroot.mount",
-		"sysusr-usr.mount",
-		"usr.mount",
-	}
-	for _, mountUnit := range wantMounts {
-		if !strings.Contains(verifyUnit, mountUnit) {
-			t.Errorf("verify unit missing Before= target %s:\n%s", mountUnit, verifyUnit)
-		}
-		dropin, err := os.ReadFile(filepath.Join(earlyDir, mountUnit+".d", "50-regalia-root-verify.conf"))
+	assertRefusedBeforeAttach := func(t *testing.T, earlyDir, wantReasonArg string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(earlyDir, cryptsetupRootUnitName))
 		if err != nil {
-			t.Errorf("missing verify drop-in for %s: %v", mountUnit, err)
-			continue
+			t.Fatalf("missing refusing unit in early-dir: %v", err)
 		}
-		for _, want := range []string{"Requires=" + verifyRootUnitName, "After=" + verifyRootUnitName} {
-			if !strings.Contains(string(dropin), want) {
-				t.Errorf("%s drop-in missing %q:\n%s", mountUnit, want, string(dropin))
+		unit := string(raw)
+		for _, want := range []string{
+			"OnFailure=emergency.target",
+			"Before=cryptsetup-pre.target",
+			"ExecStart=/usr/bin/regalia-unlock -cryptsetup-refuse " + wantReasonArg,
+		} {
+			if !strings.Contains(unit, want) {
+				t.Errorf("refusing unit missing %q:\n%s", want, unit)
 			}
 		}
+		if strings.Contains(unit, "systemd-cryptsetup attach") || strings.Contains(unit, "-cryptsetup-attach") {
+			t.Errorf("G1 violation: refused boot still invokes attach:\n%s", unit)
+		}
+		for _, absent := range []string{pinRootDeviceUnitName, verifyRootUnitName} {
+			if _, err := os.Stat(filepath.Join(earlyDir, absent)); !os.IsNotExist(err) {
+				t.Errorf("G1 violation: refused boot still wrote %s (err=%v)", absent, err)
+			}
+		}
+	}
+
+	setupEnrolled := func(t *testing.T) (string, string, generatorEnv) {
+		t.Helper()
+		root := t.TempDir()
+		stubDir := filepath.Join(root, "global_credentials")
+		earlyDir := filepath.Join(root, "generator.early")
+		_ = os.MkdirAll(stubDir, 0o700)
+		_ = os.MkdirAll(earlyDir, 0o755)
+		_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite(testRootDevice), 0o600)
+		return root, earlyDir, newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
+	}
+
+	t.Run("byte-identical cmdline with single trailing newline passes", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generateCryptsetup failed: %v", err)
+		}
+		verifyRaw, err := os.ReadFile(filepath.Join(earlyDir, verifyRootUnitName))
+		if err != nil {
+			t.Fatalf("missing verify unit: %v", err)
+		}
+		if !strings.Contains(string(verifyRaw), "Before=cryptsetup.target blockdev@dev-mapper-root.target sysroot-var.mount var.mount\n") {
+			t.Fatalf("unexpected verify unit Before= line:\n%s", string(verifyRaw))
+		}
+		for _, mountUnit := range []string{"sysroot-var.mount", "var.mount"} {
+			if _, err := os.Stat(filepath.Join(earlyDir, mountUnit+".d", "50-regalia-root-verify.conf")); err != nil {
+				t.Errorf("missing verify drop-in for %s: %v", mountUnit, err)
+			}
+		}
+	})
+
+	t.Run("byte-identical cmdline without trailing newline passes", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		if err := os.WriteFile(env.cmdlinePath, []byte(testBakedCmdline), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generateCryptsetup failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(earlyDir, verifyRootUnitName)); err != nil {
+			t.Fatalf("expected attach/verify units on exact cmdline match: %v", err)
+		}
+	})
+
+	t.Run("comment-only fstab passes", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		if err := os.WriteFile(env.fstabPath, []byte("# comment\n\n  # indented comment\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generateCryptsetup failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(earlyDir, verifyRootUnitName)); err != nil {
+			t.Fatalf("expected attach/verify units on comment-only fstab: %v", err)
+		}
+	})
+
+	t.Run("SMBIOS extra systemd.mount-extra refuses before attach", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		extra := testBakedCmdline + " systemd.mount-extra=/dev/mapper/root:/mnt/extra:ext4:x-initrd.mount\n"
+		if err := os.WriteFile(env.cmdlinePath, []byte(extra), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generator must emit refusing unit, got err: %v", err)
+		}
+		assertRefusedBeforeAttach(t, earlyDir, "cmdline-mismatch")
+	})
+
+	t.Run("double trailing newline refuses before attach", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		if err := os.WriteFile(env.cmdlinePath, []byte(testBakedCmdline+"\n\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generator must emit refusing unit, got err: %v", err)
+		}
+		assertRefusedBeforeAttach(t, earlyDir, "cmdline-mismatch")
+	})
+
+	t.Run("missing baked cmdline refuses before attach", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		_ = os.Remove(env.bakedCmdlinePath)
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generator must emit refusing unit, got err: %v", err)
+		}
+		assertRefusedBeforeAttach(t, earlyDir, "cmdline-mismatch")
+	})
+
+	t.Run("symlink baked cmdline refuses before attach", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		_ = os.Remove(env.bakedCmdlinePath)
+		if err := os.Symlink(env.cmdlinePath, env.bakedCmdlinePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generator must emit refusing unit, got err: %v", err)
+		}
+		assertRefusedBeforeAttach(t, earlyDir, "cmdline-mismatch")
+	})
+
+	t.Run("empty baked cmdline refuses before attach", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		if err := os.WriteFile(env.bakedCmdlinePath, []byte("\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(env.cmdlinePath, []byte("\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generator must emit refusing unit, got err: %v", err)
+		}
+		assertRefusedBeforeAttach(t, earlyDir, "cmdline-mismatch")
+	})
+
+	t.Run("non-empty fstab refuses before attach", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		if err := os.WriteFile(env.fstabPath, []byte("# comment\n/dev/mapper/root /mnt ext4 defaults 0 0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generator must emit refusing unit, got err: %v", err)
+		}
+		assertRefusedBeforeAttach(t, earlyDir, "non-empty-fstab")
+	})
+
+	t.Run("symlink fstab refuses before attach", func(t *testing.T) {
+		_, earlyDir, env := setupEnrolled(t)
+		if err := os.Symlink("/nonexistent", env.fstabPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := generateCryptsetup(earlyDir, env); err != nil {
+			t.Fatalf("generator must emit refusing unit, got err: %v", err)
+		}
+		assertRefusedBeforeAttach(t, earlyDir, "non-empty-fstab")
+	})
+}
+
+func TestRefuseAndMappingStatusLogsInInitrd(t *testing.T) {
+	var diag bytes.Buffer
+	if code := runCryptsetupRefuse([]string{"-cryptsetup-refuse", "cmdline-mismatch"}, &diag); code != 1 {
+		t.Fatalf("runCryptsetupRefuse cmdline-mismatch code = %d, want 1", code)
+	}
+	if !strings.Contains(diag.String(), "kernel command line mismatch") || !strings.Contains(diag.String(), "regalia-unlock: root mapping /dev/mapper/root=") {
+		t.Fatalf("unexpected cmdline-mismatch diagnostics: %q", diag.String())
+	}
+
+	diag.Reset()
+	if code := runCryptsetupRefuse([]string{"-cryptsetup-refuse", "non-empty-fstab"}, &diag); code != 1 {
+		t.Fatalf("runCryptsetupRefuse non-empty-fstab code = %d, want 1", code)
+	}
+	if !strings.Contains(diag.String(), "non-empty /etc/fstab") || !strings.Contains(diag.String(), "regalia-unlock: root mapping /dev/mapper/root=") {
+		t.Fatalf("unexpected non-empty-fstab diagnostics: %q", diag.String())
+	}
+
+	diag.Reset()
+	logRootMappingStatusWith("/dev/mapper/root", func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }, &diag)
+	if got := strings.TrimSpace(diag.String()); got != "regalia-unlock: root mapping /dev/mapper/root=absent" {
+		t.Fatalf("logRootMappingStatusWith absent = %q", got)
+	}
+	diag.Reset()
+	logRootMappingStatusWith("/dev/mapper/root", func(string) (os.FileInfo, error) { return staticFileInfo{name: "root"}, nil }, &diag)
+	if got := strings.TrimSpace(diag.String()); got != "regalia-unlock: root mapping /dev/mapper/root=present" {
+		t.Fatalf("logRootMappingStatusWith present = %q", got)
 	}
 }
 
@@ -285,43 +434,50 @@ func TestGeneratorPresentInvalidOrUnreadableSiteRefusesNoFallbackC3(t *testing.T
 			name: "invalid json",
 			setup: func(t *testing.T, stubDir string) generatorEnv {
 				_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), []byte("{"), 0o600)
-				return realGeneratorEnv(stubDir, ioDiscardWriter{})
+				return newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
 			},
 		},
 		{
 			name: "partlabel device",
 			setup: func(t *testing.T, stubDir string) generatorEnv {
 				_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite("/dev/disk/by-partlabel/regalia-root"), 0o600)
-				return realGeneratorEnv(stubDir, ioDiscardWriter{})
+				return newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
 			},
 		},
 		{
 			name: "label device",
 			setup: func(t *testing.T, stubDir string) generatorEnv {
 				_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite("/dev/disk/by-label/regalia-root"), 0o600)
-				return realGeneratorEnv(stubDir, ioDiscardWriter{})
+				return newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
 			},
 		},
 		{
 			name: "uppercase uuid",
 			setup: func(t *testing.T, stubDir string) generatorEnv {
 				_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite("/dev/disk/by-uuid/"+strings.ToUpper(testRootUUID)), 0o600)
-				return realGeneratorEnv(stubDir, ioDiscardWriter{})
+				return newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
 			},
 		},
 		{
 			name: "symlink site.cred",
 			setup: func(t *testing.T, stubDir string) generatorEnv {
 				_ = os.Symlink("/nonexistent", filepath.Join(stubDir, "regalia.site.cred"))
-				return realGeneratorEnv(stubDir, ioDiscardWriter{})
+				return newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
 			},
 		},
 		{
 			name: "unreadable site.cred",
 			setup: func(t *testing.T, stubDir string) generatorEnv {
-				_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite(testRootDevice), 0o600)
-				env := realGeneratorEnv(stubDir, ioDiscardWriter{})
-				env.readFile = func(string) ([]byte, error) { return nil, errors.New("EIO") }
+				sitePath := filepath.Join(stubDir, "regalia.site.cred")
+				_ = os.WriteFile(sitePath, testGeneratorSite(testRootDevice), 0o600)
+				env := newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
+				origRead := env.readFile
+				env.readFile = func(p string) ([]byte, error) {
+					if p == sitePath {
+						return nil, errors.New("EIO")
+					}
+					return origRead(p)
+				}
 				return env
 			},
 		},
@@ -329,7 +485,7 @@ func TestGeneratorPresentInvalidOrUnreadableSiteRefusesNoFallbackC3(t *testing.T
 			name: "missing site.cred but other stub credential present",
 			setup: func(t *testing.T, stubDir string) generatorEnv {
 				_ = os.WriteFile(filepath.Join(stubDir, "regalia.unlock-local.cred"), []byte("sealed"), 0o600)
-				return realGeneratorEnv(stubDir, ioDiscardWriter{})
+				return newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
 			},
 		},
 	}
@@ -367,7 +523,7 @@ func TestGeneratorPreGenesisFallbackRequiresProvenMarkerC3(t *testing.T) {
 	_ = os.MkdirAll(earlyDir, 0o755)
 
 	var errBuf bytes.Buffer
-	env := realGeneratorEnv(stubDir, &errBuf)
+	env := newTestGeneratorEnv(t, stubDir, &errBuf)
 	if err := generateCryptsetup(earlyDir, env); err != nil {
 		t.Fatalf("generateCryptsetup pre-genesis failed: %v", err)
 	}
@@ -418,7 +574,7 @@ func TestGeneratorAttachFailureCleansUpPartialUnit(t *testing.T) {
 	_ = os.MkdirAll(earlyDir, 0o755)
 	_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite(testRootDevice), 0o600)
 
-	env := realGeneratorEnv(stubDir, ioDiscardWriter{})
+	env := newTestGeneratorEnv(t, stubDir, ioDiscardWriter{})
 	origWrite := env.writeFile
 	env.writeFile = func(name string, data []byte, perm os.FileMode) error {
 		if strings.HasSuffix(name, "50-job-timeout-sec-0.conf") {

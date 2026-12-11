@@ -754,6 +754,25 @@ class Build(Case):
         failing = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, b"", b"boom") if argv[0] == "ukify" else self.tools(argv, **kw)
         self.refused("ukify build failed: boom", self.build, run=failing)
 
+    def test_build_bakes_cmdline_copy_into_initrd(self):
+        """regalia-kms-dc7 G1: uki build prepends a deterministic cpio carrying .cmdline at /usr/lib/regalia/cmdline."""
+        record = self.build()
+        image = uki.read(os.path.join(self.out, "image-7.unsigned.efi"))
+        parts = uki.measured(image)
+        prefix = uki.cmdline_initrd_prefix(parts["cmdline"])
+        self.assertTrue(parts["initrd"].startswith(prefix))
+        self.assertEqual(parts["initrd"][len(prefix):], uki.read(self.inputs["initrd"]))
+        files = uki.initrd_files(parts["initrd"])
+        self.assertIn(uki.CMDLINE_PATH, files)
+        self.assertEqual(files[uki.CMDLINE_PATH][1], parts["cmdline"])
+        self.assertEqual(files[uki.CMDLINE_PATH][0], 0o100644)
+        # a base initrd that tries to smuggle usr/lib/regalia/cmdline is refused by initrd review
+        smuggled = unlock_initrd({uki.CMDLINE_PATH: (0o100644, b"smuggled")})
+        review = uki.review_initrd_data(smuggled, inventory=write_inventory(smuggled, self.d),
+                                        client_sha256=hashlib.sha256(CLIENT).hexdigest(), root_key_sha256=uki.sha256(ROOT_KEY))
+        self.assertFalse(review["passed"])
+        self.assertTrue(any(uki.CMDLINE_PATH in f for f in review["findings"]), review["findings"])
+
 
 class Sign(Case):
     def test_a_signed_image_carries_one_signature_per_phase_by_two_keys_and_verifies(self):
@@ -985,6 +1004,33 @@ class Verify(Case):
         edited_review = dict(self.record["initrd_review"], root_key=uki.sha256(b"different TEST root"))
         edited_record = dict(self.record, initrd_review=edited_review)
         self.refused("the image's initrd does not pass the review its record states", self.check, record=edited_record)
+
+    def test_verify_refuses_initrd_without_baked_cmdline_prefix(self):
+        """regalia-kms-dc7 G1: verify refuses a UKI whose .initrd lacks the exact baked .cmdline prefix."""
+        self.check()
+        parts = uki.measured(uki.read(self.image))
+        prefix = uki.cmdline_initrd_prefix(parts["cmdline"])
+        self.assertTrue(parts["initrd"].startswith(prefix))
+        raw_base = parts["initrd"][len(prefix):]
+        # Replace .initrd with raw_base (missing the baked cmdline prefix) and re-sign record/pcr11 to reach verify's prefix check.
+        orig_sections = [(n, raw_base if n == ".initrd" else c) for n, c in uki.sections(uki.read(self.image)) if n != ".pcrsig"]
+        new_parts = dict(parts, initrd=raw_base)
+        new_pcr11 = {phase: predicted(new_parts, path) for phase, path in uki.PHASE_PATHS.items()}
+        pcrsig_entries = []
+        for phase in attest.PHASES:
+            pol = uki.policy_digest(new_pcr11[phase])
+            sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key(phase, "key")],
+                                 input=bytes.fromhex(pol), capture_output=True, check=True).stdout
+            pcrsig_entries.append({"pcrs": [11], "pkfp": self.record["signed"]["pcr_signatures"][phase]["pkfp"],
+                                   "pol": pol, "sig": base64.b64encode(sig).decode()})
+        tampered = pe(orig_sections + [(".pcrsig", json.dumps({"sha256": pcrsig_entries}).encode())]) + TRAILER
+        rec = json.loads(json.dumps(self.record))
+        rec["sections"][".initrd"] = uki.sha256(raw_base)
+        rec["pcr11"] = new_pcr11
+        rec["signed"]["image_sha256"] = uki.sha256(tampered)
+        for phase in attest.PHASES:
+            rec["signed"]["pcr_signatures"][phase]["pol"] = uki.policy_digest(new_pcr11[phase])
+        self.refused("baked command line", self.check, image=self.write("no-baked-cmdline.efi", tampered), record=rec)
 
     def test_verify_reports_the_digest_of_the_record_bytes_it_verified(self):
         raw = json.dumps(self.record, indent=2).encode() + b"\n"

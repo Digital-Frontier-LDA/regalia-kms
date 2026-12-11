@@ -342,6 +342,18 @@ def pinned_root_device(said):
     return {"device": found.group(1), "realpath": found.group(2), "rdev": found.group(3)}
 
 
+def in_initrd_root_mapping(said):
+    """Parse the live initrd mapper state emitted at the refusal point, strictly BEFORE any
+    test-harness timeout/kill marker (regalia-kms-dc7 Boot 7b)."""
+    live = re.split(r"\[the test(?:'s time limit| stopped the guest)", said, maxsplit=1)[0]
+    found = re.findall(r"regalia-unlock: root mapping /dev/mapper/root=(absent|present)\b", live)
+    if not found:
+        return None
+    if "present" in found:
+        return "present"
+    return "absent"
+
+
 class VerityReport(unittest.TestCase):
     """The parsers of the verity boots' report lines, on lines as e2e-report writes them (no guest needed)."""
     SAID = ("REGALIA-E2E-VERITY usr=/dev/mapper/usr:erofs root=tmpfs:tmpfs var=/dev/mapper/root:ext4 status=verified roothash=" + "ab" * 32 + "\n"
@@ -421,6 +433,11 @@ class VerityReport(unittest.TestCase):
         self.assertEqual(root_slaves(line), {"dm": "dm-0", "slaves": [("vda6", "254:6")]})
         self.assertIsNone(root_pin("REGALIA-E2E-ROOT-PIN absent\n"))
         self.assertEqual(root_slaves("REGALIA-E2E-ROOT-SLAVES dm=none slaves=none\n"), {"dm": "none", "slaves": []})
+        self.assertEqual(in_initrd_root_mapping("regalia-unlock: root mapping /dev/mapper/root=absent\n"), "absent")
+        self.assertEqual(in_initrd_root_mapping("regalia-unlock: root mapping /dev/mapper/root=present\n"), "present")
+        self.assertIsNone(in_initrd_root_mapping(
+            "[the test's time limit of 90 s was reached: the guest was killed]\n"
+            "regalia-unlock: root mapping /dev/mapper/root=absent\n"))
 
     def test_the_exporter_state_and_probes(self):
         """regalia-kms-r1s.17: the exporter's lines, as e2e-report writes them. The skipped line is a unit whose
@@ -897,7 +914,7 @@ class OnQemu(tub.OnSwtpm):
         return files
 
     def boot(self, label, credentials=None, enrol_disk=None, recovery=False, timeout=None, smbios=None, smbios_strings=(), image="e2e",
-             watch=None, nvram=None, recovery_delay=1, extra_disks=()):
+             watch=None, nvram=None, recovery_delay=1, extra_disks=(), stop_when=None):
         """One boot of the guest under OVMF, to power-off, with `credentials` and `image` on its ESP. Returns what its
         console said. With `recovery`, the recovery key is typed whenever the console asks for a passphrase; when it is
         a function of (console so far, seconds since start), only once that says so (and what it returns, when that is
@@ -968,9 +985,13 @@ class OnQemu(tub.OnSwtpm):
                     if prompts and self.prompted_after is None:
                         self.prompted_after = time.monotonic() - started
                     elapsed = time.monotonic() - started
-                    text = said.decode(errors="replace") if watch or callable(recovery) else ""   # what boot() returns
+                    text = said.decode(errors="replace") if watch or callable(recovery) or stop_when else ""   # what boot() returns
                     if watch and watch(text, elapsed):
                         self.watched.append(elapsed)
+                    if stop_when and stop_when(text, elapsed):
+                        qemu.terminate()
+                        said += b"\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+                        break
                     typed = recovery and prompts > answered and (recovery is True or recovery(text, elapsed))
                     if typed:
                         answered = prompts
@@ -1353,13 +1374,11 @@ class OnQemu(tub.OnSwtpm):
                 print("planted %s: refused (%s)" % (name, refusals[0]), file=sys.stderr)
 
         # boot 7, A COMMAND LINE FROM SMBIOS: systemd-stub reads io.systemd.stub.kernel-cmdline-extra from SMBIOS type 11
-        # and, where it honours it, appends it to the command line and measures it into PCR 12. Here it would switch
-        # credential import back on, with an extra unit passed beside it. Either the stub ignores it (the command line
-        # and PCR 12 are unchanged, systemd still imports nothing, and the unlock goes on), or it is appended (PCR 12
-        # moves and every peer refuses). In neither case does anything planted run: even with import switched back on,
-        # the second layer (no debug generator, every credential import reset, #219) keeps the extra unit from being
-        # made, so import=yes is not harmless by itself, the two layers are. The local half alone opens nothing (it is
-        # sealed to PCR 7 and the signed PCR 11, which this does not change).
+        # and, where it honours it, appends it to the command line and measures it into PCR 12. With G1 by construction
+        # (regalia-kms-dc7), whenever the stub appends any SMBIOS extra, /proc/cmdline no longer equals the baked
+        # /usr/lib/regalia/cmdline copy and the initrd refuses the boot before root attach (emergency reboot). Where the
+        # stub ignores it, the command line and PCR 12 are unchanged and the unlock goes on. In neither case does
+        # anything planted run.
         since = len(self.events)
         extra_unit = {"systemd.extra-unit.regalia-planted.service":
                       b"[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo \"<2>REGALIA-E2E-PLANTED-RAN\" > /dev/kmsg'\n",
@@ -1367,20 +1386,41 @@ class OnQemu(tub.OnSwtpm):
         said = self.boot("7-cmdline-extra", credentials, recovery=after_attempt(1), smbios=extra_unit,
                          smbios_strings=["io.systemd.stub.kernel-cmdline-extra=systemd.import_credentials=yes"])
         self.assertNotIn("REGALIA-E2E-PLANTED-RAN", said)
-        cmdline = re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1)
-        shown = booted_pcrs(said).groups()
         allowed = ("unlock", "ALLOW") in {(e["event"], e["outcome"]) for e in self.events[since:]}
-        if "systemd.import_credentials=yes" in cmdline.split():
-            self.assertNotEqual(shown[2].lower(), expected["pcr12"])             # appended: measured, and refused
+        if "regalia-unlock: root volume unlock refused: kernel command line mismatch" in said:
+            self.assertEqual(in_initrd_root_mapping(said), "absent")
+            self.assertNotIn("regalia-unlock: attaching root from", said)
+            self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
             self.assertFalse(allowed)
-            self.assertRegex(said, PROMPT.pattern.decode())
-            print("boot 7: the stub appended the SMBIOS command line; PCR 12 moved and the peers refused", file=sys.stderr)
+            no_shell(self, said)
+            print("boot 7: the stub appended the SMBIOS command line; the initrd refused before attach (G1)", file=sys.stderr)
         else:
-            self.assertEqual(shown[2].lower(), expected["pcr12"])                # ignored: nothing changed, and still no import
-            self.assertIn("REGALIA-E2E-IMPORT credentials-imported=no", said)
-            self.assertTrue(allowed)                                             # nothing changed: the unlock goes on
-            print("boot 7: the stub ignored the SMBIOS command line; the unlock went on (%s)" % ("allowed" if allowed else "refused"),
-                  file=sys.stderr)
+            cmdline = re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1)
+            shown = booted_pcrs(said).groups()
+            if "systemd.import_credentials=yes" in cmdline.split():
+                self.assertNotEqual(shown[2].lower(), expected["pcr12"])             # appended: measured, and refused
+                self.assertFalse(allowed)
+                self.assertRegex(said, PROMPT.pattern.decode())
+                print("boot 7: the stub appended the SMBIOS command line; PCR 12 moved and the peers refused", file=sys.stderr)
+            else:
+                self.assertEqual(shown[2].lower(), expected["pcr12"])                # ignored: nothing changed, and still no import
+                self.assertIn("REGALIA-E2E-IMPORT credentials-imported=no", said)
+                self.assertTrue(allowed)                                             # nothing changed: the unlock goes on
+                print("boot 7: the stub ignored the SMBIOS command line; the unlock went on (%s)" % ("allowed" if allowed else "refused"),
+                      file=sys.stderr)
+
+        # boot 7a (regalia-kms-dc7, G1 by construction): an SMBIOS io.systemd.stub.kernel-cmdline-extra carrying
+        # systemd.mount-extra MUST make the initrd refuse the boot BEFORE root attach (emergency reboot, no attach).
+        since = len(self.events)
+        said = self.boot("7a-cmdline-mount-extra", credentials, recovery=False, timeout=120,
+                         smbios_strings=["io.systemd.stub.kernel-cmdline-extra=systemd.mount-extra=/dev/mapper/root:/mnt/extra:ext4:x-initrd.mount"])
+        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        self.assertIn("regalia-unlock: root volume unlock refused: kernel command line mismatch", said)
+        self.assertEqual(in_initrd_root_mapping(said), "absent")
+        self.assertNotIn("regalia-unlock: attaching root from", said)
+        self.assertNotIn("regalia-unlock: gave the key", said)
+        self.assertNotIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
+        no_shell(self, said)
 
         # boot 7b (regalia-kms-dc7, C2): LIVE simultaneous LUKS2 UUID collision. Both the guest's real root
         # partition (vda6) and the second LUKS2 disk (vdb, attacker passphrase, no peer tokens) carry the
@@ -1388,8 +1428,8 @@ class OnQemu(tub.OnSwtpm):
         # metadata (systemctl show of the attach unit via REGALIA-E2E-ATTACH, /sys/block/dm-*/slaves via
         # REGALIA-E2E-ROOT-SLAVES, and /run/regalia-root-device via REGALIA-E2E-ROOT-PIN), not from a
         # hard-coded wrapper log: whichever disk udev picked, either the real disk unlocks (with live pin
-        # and dm slave matching the real disk, never vdb) or the plant refuses, and an answer NEVER reaches
-        # the plant.
+        # and dm slave matching the real disk, never vdb) or the plant refuses with live in-initrd mapper
+        # evidence before any bounded wait expires, and an answer NEVER reaches the plant.
         planted = self.d + "/planted-same-uuid.img"
         with open(planted, "wb") as f:
             f.truncate(32 * 1024 * 1024)
@@ -1398,7 +1438,14 @@ class OnQemu(tub.OnSwtpm):
             input=b"attacker-passphrase", check=True, capture_output=True)
         self.reference = reference(expected["pcr12"])
         since = len(self.events)
-        said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,))
+        refusal_line = "the disk stays locked: it has no path from any peer of the boot configuration; the console asks for the recovery key"
+        def planted_refusal_recorded(text, _elapsed):
+            return (refusal_line in text
+                    and in_initrd_root_mapping(text) == "absent"
+                    and pinned_root_device(text) is not None
+                    and PROMPT.search(text.encode(errors="replace")) is not None)
+        said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,),
+                         stop_when=planted_refusal_recorded)
         if "REGALIA-E2E-ROOT-UP root=yes" in said:
             # udev picked the real disk: live metadata must prove which disk was pinned (the pin file),
             # the mapping's slave maj:min, the post-attach verify unit, and that all equal the real disk.
@@ -1412,16 +1459,17 @@ class OnQemu(tub.OnSwtpm):
             self.assertEqual(root_verify(said), {"mapper": "/dev/mapper/root", "rdev": real_pin["rdev"]})
             self.assertIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
         else:
-            # udev picked the planted disk: live evidence must prove which disk was selected (the planted
-            # disk, not the real disk), that no /dev/mapper/root mapping exists, and no answer reached it.
+            # udev picked the planted disk: live in-initrd evidence (recorded BEFORE the guest was stopped)
+            # must prove which disk was selected (the planted disk, not the real disk), that no
+            # /dev/mapper/root mapping exists, and no answer reached it.
             pinned = pinned_root_device(said)
             self.assertIsNotNone(pinned, "missing live pinned root device line on refusal")
             self.assertEqual(pinned["device"], device)
             self.assertNotEqual(pinned["realpath"], real_pin["realpath"])
             self.assertNotEqual(pinned["rdev"], real_pin["rdev"])
-            self.assertIn("regalia-unlock: root mapping /dev/mapper/root=absent", said)
-            self.assertNotIn("regalia-unlock: root mapping /dev/mapper/root=present", said)
-            self.assertIn("regalia-unlock: the disk stays locked: it has no path from any peer of the boot configuration; the console asks for the recovery key", said)
+            self.assertEqual(in_initrd_root_mapping(said), "absent",
+                             "missing live in-initrd root mapping=absent evidence before guest stop/timeout")
+            self.assertIn(refusal_line, said)
             self.assertRegex(said, PROMPT.pattern.decode())
             self.assertNotIn("regalia-unlock: gave the key", said)
             self.assertEqual(self.events[since:], [])
