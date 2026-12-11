@@ -294,6 +294,38 @@ class CloseKeepsBoth(unittest.TestCase):
         deaths.assert_not_called()
         self.assertIn("fixture tpm2-abrmd deaths in this scenario", out.getvalue())                        # the report still ran, last
 
+    def test_close_writes_the_deaths_marker_when_a_log_read_fails(self):
+        """regalia-kms-257p: a log that cannot be read (a keep failure) must not skip keep_deaths: the marker is
+        written on its own path and still lands — a recovered death is not left green and marker-less — and the
+        failed keep is said on stderr exactly as before."""
+        import contextlib
+        import io
+        import types
+        c = types.SimpleNamespace(
+            members=lambda: [],
+            audit=False,
+            single=False,
+            loops={},
+            work=types.SimpleNamespace(name="three-node-keepfail"),
+            stop_threads=False,
+            nodes={},
+            abrmd_evidence=[{"node": "b", "death": "b's tpm2-abrmd died while its TPM ran", "pid": 42,
+                             "returncode": -6, "seen_utc": "2026-12-11T00:00:00Z", "tpm_log_bytes": 1234}],
+            abrmd_given_up=[],
+        )
+        c.abrmd_report = types.MethodType(threenode.Cluster.abrmd_report, c)
+        c._abrmd_deaths_of = types.MethodType(threenode.Cluster._abrmd_deaths_of, c)
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(threenode, "sh"), \
+                mock.patch.object(threenode.tpmdiag, "keep", side_effect=OSError("cannot read b/swtpm.log: input/output error")), \
+                mock.patch.object(threenode.tpmdiag, "keep_deaths") as deaths, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            threenode.Cluster.close(c)
+        deaths.assert_called_once_with(c.abrmd_evidence, "three-node-keepfail")                            # the marker was written
+        self.assertIn("evidence not kept: cannot read b/swtpm.log: input/output error", err.getvalue())
+        self.assertIn("fixture tpm2-abrmd deaths in this scenario", out.getvalue())                        # the report still ran, last
+
 
 if __name__ == "__main__":
     unittest.main()

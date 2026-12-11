@@ -3089,10 +3089,13 @@ class Cluster:
         try:
             tpmdiag.keep({"%s/%s" % (n.name, log): str(n.dir / log) for n in self.members() for log in KEPT_LOGS},
                          self.work.name)
-            if self.__dict__.get("abrmd_evidence"):   # regalia-q84 (F2): a recorded death keeps those logs on a green run too
-                tpmdiag.keep_deaths(self.abrmd_evidence, self.work.name)
         except (OSError, RuntimeError) as error:      # regalia-kms-257p: a refusal or a failed keep is said on stderr and
             print("evidence not kept: %s" % error, file=sys.stderr, flush=True)   # never stops the teardown or hides the report
+        if self.__dict__.get("abrmd_evidence"):       # regalia-q84 (F2): a recorded death keeps those logs on a green run too,
+            try:                                     # on its own (regalia-kms-257p): a failed log keep must not skip the
+                tpmdiag.keep_deaths(self.abrmd_evidence, self.work.name)           # marker, which is written where the log read may not reach
+            except (OSError, RuntimeError) as error:
+                print("evidence not kept: %s" % error, file=sys.stderr, flush=True)
         if self.single:
             self.owner.in_ns("ip", "link", "del", "wg-boot", check=False)
             sh("ip", "netns", "del", self.owner.ns, check=False)
