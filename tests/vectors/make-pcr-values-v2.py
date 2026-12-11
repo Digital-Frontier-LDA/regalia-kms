@@ -16,11 +16,12 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from deploy.baremetal import attest  # noqa: E402
+from tests.swtpm_socket import swtpm_socket_ctx  # noqa: E402
 
-with tempfile.TemporaryDirectory() as d:
-    tcti = "swtpm:path=%s/tpm.sock" % d
-    tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + d, "--server", "type=unixio,path=%s/tpm.sock" % d,
-                            "--ctrl", "type=unixio,path=%s/tpm.sock.ctrl" % d, "--flags", "not-need-init,startup-clear"],
+with tempfile.TemporaryDirectory() as d, swtpm_socket_ctx() as sock:
+    tcti = "swtpm:path=" + sock
+    tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + d, "--server", "type=unixio,path=" + sock,
+                            "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         env = dict(os.environ, TPM2TOOLS_TCTI=tcti)

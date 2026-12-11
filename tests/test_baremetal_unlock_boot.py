@@ -857,7 +857,7 @@ class OnQemu(tub.OnSwtpm):
             shutil.copyfile(OVMF + "/OVMF_VARS_4M.fd", variables)
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
         timeout = timeout or (600 if kvm else 2400)
-        ctrl = self.d + "/a.ctrl"
+        ctrl = os.path.join(os.path.dirname(self.socks["a"]), "a.ctrl")
         if os.path.exists(ctrl):
             os.unlink(ctrl)
         # regalia-a0y's cause was in this swtpm's log at level 20 (an answered PCR_Extend, then CMD_CANCEL_TPM_CMD): written in
@@ -1427,7 +1427,7 @@ class OnQemu(tub.OnSwtpm):
     def anchor_guest(self, envelopes, initial=False):
         """The guest's TPM anchor moved to the tip of `envelopes` while the guest is off (what regalia-esp-advance
         does on a running host, after the ESP holds the chain: node.esp_advance)."""
-        sock = self.d + "/a-off.sock"
+        sock = os.path.join(os.path.dirname(self.socks["a"]), "a-off.sock")
         tpm_log = self.d + "/swtpm-anchor.log"
         tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=%s/tpm-a" % self.d, "--server", "type=unixio,path=" + sock,
                                 "--ctrl", "type=unixio,path=%s.ctrl" % sock, "--flags", "not-need-init,startup-clear",

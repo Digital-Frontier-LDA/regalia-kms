@@ -27,6 +27,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease, replacement, unlock
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_convergence as ct
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
@@ -1091,6 +1092,7 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs root (systemd-creds seals to a TPM only as root), swtpm, tpm2-tools, systemd-creds and cryptsetup")
         self.d = tempfile.mkdtemp(dir="/tmp")
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "b", "c")}
         self.pids, self.tcti, self.names = {}, {}, {}
         self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids.values()])
         for name in ("a", "b", "c"):
@@ -1137,7 +1139,7 @@ class OnSwtpm(unittest.TestCase):
 
     # -- the TPMs --
     def start(self, name):
-        state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+        state, sock = "%s/tpm-%s" % (self.d, name), self.socks[name]
         os.makedirs(state, exist_ok=True)
         for leftover in (sock, sock + ".ctrl"):
             if os.path.exists(leftover):
@@ -1467,6 +1469,7 @@ class OnSwtpm(unittest.TestCase):
         units, source = "/run/systemd/system", os.path.join(REPO, "deploy", "baremetal", "initrd")
         binary = "/usr/local/bin/regalia-unlock-e2e-%d" % os.getpid()
         inside = "/run/regalia-e2e-%d" % os.getpid()                  # where the unit sees the test's directory
+        sock_dir, sock_name = os.path.split(self.socks["a"])
         request = "cryptsetup:" + self.device                         # systemd-cryptsetup's Id= for this source device
         # (with a stand-in for the render unit the client requires, #66 B3: this test gives the client its configuration
         # directly, as the render would have rendered it)
@@ -1481,6 +1484,8 @@ class OnSwtpm(unittest.TestCase):
         # The unit writes this boot's session into /run/regalia. On a machine that HAS one (a KMS host, a bench
         # host with the lease service) that would replace a live record: refused, before anything is installed.
         self.assertFalse(os.path.exists("/run/regalia"), "/run/regalia exists: this test must not run on a host that uses it")
+        sock_inside = tempfile.mkdtemp(dir="/run", prefix="regalia-e2e-tpm-")  # mountpoint for a's socket (PrivateTmp=yes hides /tmp)
+        self.addCleanup(os.rmdir, sock_inside)
         self.addCleanup(remove)
         shutil.copy(self.client, binary)
         os.chmod(binary, 0o700)
@@ -1492,9 +1497,11 @@ class OnSwtpm(unittest.TestCase):
         config, local = self.d + "/unlock.json", self.d + "/local"
         with open(installed[2] + "/e2e.conf", "w") as f:
             f.write("[Service]\nExecCondition=\nExecCondition=%s -consumer-check unlock\n"
-                    "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/a.sock -request %s -volume /dev/mapper/%s\n"
-                    "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\nBindReadOnlyPaths=%s:%s\n"
-                    % (binary, binary, inside, inside, request, self.name, unlock.LOCAL_NAME, local, self.d, inside))
+                    "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/%s -request %s -volume /dev/mapper/%s\n"
+                    "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\n"
+                    "BindReadOnlyPaths=%s:%s\nBindReadOnlyPaths=%s:%s\n"
+                    % (binary, binary, inside, sock_inside, sock_name, request, self.name,
+                       unlock.LOCAL_NAME, local, self.d, inside, sock_dir, sock_inside))
         self.assertEqual(run(["systemctl", "daemon-reload"], capture_output=True).returncode, 0)
 
         def state(what):

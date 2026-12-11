@@ -15,6 +15,7 @@ import unittest
 import unittest.mock
 
 from deploy.baremetal import membership, signkey
+from tests.swtpm_socket import swtpm_socket
 
 NO_SLOT = "WARNING:esys:...: Esys_StartAuthSession(0x903) - tpm:warn(2.0): out of memory for session contexts"
 SESSION_MEMORY = "out of memory for session contexts"
@@ -95,7 +96,7 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs swtpm and tpm2-tools")
         self.d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/tmp"))
         self.addCleanup(shutil.rmtree, self.d, True)
-        state, self.sock = self.d + "/tpm", self.d + "/tpm.sock"
+        state, self.sock = self.d + "/tpm", swtpm_socket(self)
         os.mkdir(state)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + self.sock,
                         "--ctrl", "type=unixio,path=" + self.sock + ".ctrl", "--flags", "not-need-init,startup-clear",

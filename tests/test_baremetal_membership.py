@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.baremetal import membership as m
 from deploy.baremetal import replacement
+from tests.swtpm_socket import swtpm_socket
 from tests.test_baremetal_heartbeat import FakeTpm
 
 
@@ -382,9 +383,9 @@ class _Swtpm(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        # Unix sockets in the test's own directory. With TCP the control port was the server's + 1, which
+        # Unix sockets in a short /tmp dir. With TCP the control port was the server's + 1, which
         # nothing reserved: on a busy runner five tries in a row found it taken (CI on #146).
-        sock = self.d + "/swtpm.sock"
+        sock = swtpm_socket(self)
         r = subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock,
                             "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
                             "--pid", "file=%s/pid" % self.d], capture_output=True)

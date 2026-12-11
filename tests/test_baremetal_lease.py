@@ -19,6 +19,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_heartbeat as hbt   # FakeTpm, beat, pub, REVOKE: the heartbeat fixtures
 
 T0 = hbt.T0
@@ -1031,6 +1032,7 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs swtpm, tpm2-tools and openssl")
         self.d = tempfile.mkdtemp(dir="/tmp")            # short: unix socket paths
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "b")}
         self.pids = {}
         self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids.values()])
         self.tcti = {name: self.boot(name) for name in ("a", "b")}
@@ -1082,7 +1084,7 @@ class OnSwtpm(unittest.TestCase):
         if name in self.pids:
             os.kill(self.pids.pop(name), 15)
             time.sleep(0.3)
-        state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+        state, sock = "%s/tpm-%s" % (self.d, name), self.socks[name]
         os.makedirs(state, exist_ok=True)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
                         "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
