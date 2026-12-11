@@ -113,6 +113,7 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 		"BindsTo=" + testRootDeviceUnit,
 		"Requires=" + pinRootDeviceUnitName,
 		"After=" + testRootDeviceUnit + " " + pinRootDeviceUnitName,
+		"OnFailure=emergency.target",
 		"ExecStart=/usr/bin/regalia-unlock -cryptsetup-attach '" + testRootDevice + "'",
 		"ExecStop=/usr/lib/systemd/systemd-cryptsetup detach 'root'",
 	} {
@@ -165,6 +166,113 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 	target, err := os.Readlink(filepath.Join(earlyDir, "cryptsetup.target.requires", "systemd-cryptsetup@root.service"))
 	if err != nil || target != "../systemd-cryptsetup@root.service" {
 		t.Errorf("cryptsetup.target.requires link = %q, %v", target, err)
+	}
+	// Post-attach verification unit (G1 & G2): runs after cryptsetup attach, fails to emergency.target,
+	// and is required by every mount of /dev/mapper/root.
+	verifyRaw, err := os.ReadFile(filepath.Join(earlyDir, verifyRootUnitName))
+	if err != nil {
+		t.Fatalf("missing root verify unit in early-dir: %v", err)
+	}
+	verifyUnit := string(verifyRaw)
+	for _, want := range []string{
+		"Requires=" + cryptsetupRootUnitName,
+		"After=" + cryptsetupRootUnitName,
+		"Before=cryptsetup.target blockdev@dev-mapper-root.target sysroot-var.mount var.mount",
+		"OnFailure=emergency.target",
+		"ExecStart=/usr/bin/regalia-unlock -verify-root-device '" + testRootDevice + "'",
+	} {
+		if !strings.Contains(verifyUnit, want) {
+			t.Errorf("verify unit missing %q:\n%s", want, verifyUnit)
+		}
+	}
+	verifyLink, err := os.Readlink(filepath.Join(earlyDir, "cryptsetup.target.requires", verifyRootUnitName))
+	if err != nil || verifyLink != "../"+verifyRootUnitName {
+		t.Errorf("cryptsetup.target.requires verify link = %q, %v", verifyLink, err)
+	}
+	for _, mountUnit := range []string{"sysroot-var.mount", "var.mount"} {
+		mountDropin, err := os.ReadFile(filepath.Join(earlyDir, mountUnit+".d", "50-regalia-root-verify.conf"))
+		if err != nil {
+			t.Fatalf("missing verify drop-in for %s: %v", mountUnit, err)
+		}
+		for _, want := range []string{
+			"Requires=" + verifyRootUnitName,
+			"After=" + verifyRootUnitName,
+		} {
+			if !strings.Contains(string(mountDropin), want) {
+				t.Errorf("%s drop-in missing %q:\n%s", mountUnit, want, string(mountDropin))
+			}
+		}
+	}
+}
+
+func TestGeneratorVerifyUnitBindsQuotedCmdlineMountsG1(t *testing.T) {
+	root := t.TempDir()
+	stubDir := filepath.Join(root, "global_credentials")
+	earlyDir := filepath.Join(root, "generator.early")
+	_ = os.MkdirAll(stubDir, 0o700)
+	_ = os.MkdirAll(earlyDir, 0o755)
+	_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite(testRootDevice), 0o600)
+
+	cmdlinePath := filepath.Join(root, "cmdline")
+	cmdline := strings.Join([]string{
+		"root=tmpfs",
+		`systemd.mount-extra=/dev/mapper/root:/mnt/unquoted:ext4:x-initrd.mount`,
+		`"systemd.mount-extra=/dev/mapper/root:/mnt/quoted-whole:ext4:x-initrd.mount"`,
+		`systemd.mount-extra="/dev/mapper/root:/mnt/quoted-val:ext4:x-initrd.mount"`,
+		`systemd.mount-extra='/dev/mapper/root:/mnt/single-quoted:ext4:x-initrd.mount'`,
+		`systemd.mount_extra="/dev/mapper/root:/mnt/underscore:ext4"`,
+		`systemd.mount-extra="/dev/mapper/root:/mnt/my dir:ext4:x-initrd.mount"`,
+		`root="/dev/mapper/root"`,
+		`mount.usr="/dev/mapper/root"`,
+	}, " ") + "\n"
+	if err := os.WriteFile(cmdlinePath, []byte(cmdline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := realGeneratorEnv(stubDir, ioDiscardWriter{})
+	env.cmdlinePath = cmdlinePath
+	if err := generateCryptsetup(earlyDir, env); err != nil {
+		t.Fatalf("generateCryptsetup failed: %v", err)
+	}
+
+	verifyRaw, err := os.ReadFile(filepath.Join(earlyDir, verifyRootUnitName))
+	if err != nil {
+		t.Fatalf("missing verify unit: %v", err)
+	}
+	verifyUnit := string(verifyRaw)
+	wantMounts := []string{
+		"sysroot-var.mount",
+		"var.mount",
+		"sysroot-mnt-unquoted.mount",
+		"mnt-unquoted.mount",
+		`sysroot-mnt-quoted\x2dwhole.mount`,
+		`mnt-quoted\x2dwhole.mount`,
+		`sysroot-mnt-quoted\x2dval.mount`,
+		`mnt-quoted\x2dval.mount`,
+		`sysroot-mnt-single\x2dquoted.mount`,
+		`mnt-single\x2dquoted.mount`,
+		"sysroot-mnt-underscore.mount",
+		"mnt-underscore.mount",
+		`sysroot-mnt-my\x20dir.mount`,
+		`mnt-my\x20dir.mount`,
+		"sysroot.mount",
+		"sysusr-usr.mount",
+		"usr.mount",
+	}
+	for _, mountUnit := range wantMounts {
+		if !strings.Contains(verifyUnit, mountUnit) {
+			t.Errorf("verify unit missing Before= target %s:\n%s", mountUnit, verifyUnit)
+		}
+		dropin, err := os.ReadFile(filepath.Join(earlyDir, mountUnit+".d", "50-regalia-root-verify.conf"))
+		if err != nil {
+			t.Errorf("missing verify drop-in for %s: %v", mountUnit, err)
+			continue
+		}
+		for _, want := range []string{"Requires=" + verifyRootUnitName, "After=" + verifyRootUnitName} {
+			if !strings.Contains(string(dropin), want) {
+				t.Errorf("%s drop-in missing %q:\n%s", mountUnit, want, string(dropin))
+			}
+		}
 	}
 }
 
@@ -621,6 +729,190 @@ func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *test
 	if len(cmds) != 2 || cmds[0][1] != "attach" || cmds[1][1] != "detach" || cmds[1][2] != "root" {
 		t.Fatalf("expected attach then detach root on check-to-attach race, got %v", cmds)
 	}
+}
+
+func TestAttachAndVerifyFatalDetachOnFailure(t *testing.T) {
+	root := t.TempDir()
+	pinPath := filepath.Join(root, "regalia-root-device")
+	sysfsRoot := filepath.Join(root, "sys")
+	wrongSlaveDir := filepath.Join(sysfsRoot, "block", "dm-0", "slaves", "vdb")
+	if err := os.MkdirAll(wrongSlaveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wrongSlaveDir, "dev"), []byte("254:16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	realNode := filepath.Join(root, "vda6.node")
+	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
+
+	var out, diag bytes.Buffer
+	env := realPinEnv(pinPath, &out, &diag)
+	env.sysfsRoot = sysfsRoot
+	env.evalSymlinks = func(path string) (string, error) {
+		switch path {
+		case testRootDevice:
+			return "/dev/vda6", nil
+		case "/dev/mapper/root":
+			return "/dev/dm-0", nil
+		default:
+			return "", errors.New("unexpected evalSymlinks: " + path)
+		}
+	}
+	env.stat = func(path string) (os.FileInfo, error) {
+		if path == "/dev/vda6" || path == "/dev/block/254:6" {
+			return realBlockInfo, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	env.open = func(path string) (*os.File, error) {
+		if path == "/dev/block/254:6" {
+			return os.Open(realNode)
+		}
+		return nil, os.ErrNotExist
+	}
+	env.statFD = func(*os.File) (os.FileInfo, error) { return realBlockInfo, nil }
+	if _, err := pinRootDevice(testRootDevice, env); err != nil {
+		t.Fatalf("pinRootDevice failed: %v", err)
+	}
+
+	env.runCmd = func(name string, args ...string) error {
+		if len(args) >= 1 && args[0] == "detach" {
+			return errors.New("EBUSY")
+		}
+		return nil
+	}
+	err := attachPinnedRootDevice(testRootDevice, env)
+	if err == nil {
+		t.Fatal("expected error on slave mismatch + failed detach")
+	}
+	if !strings.Contains(err.Error(), "FATAL") || !strings.Contains(err.Error(), "EBUSY") || !strings.Contains(err.Error(), "254:16") {
+		t.Fatalf("attachPinnedRootDevice discarded or obscured detach failure: %v", err)
+	}
+
+	err = verifyPinnedRootDevice(testRootDevice, env)
+	if err == nil {
+		t.Fatal("expected error from verifyPinnedRootDevice on slave mismatch + failed detach")
+	}
+	if !strings.Contains(err.Error(), "FATAL") || !strings.Contains(err.Error(), "EBUSY") || !strings.Contains(err.Error(), "254:16") {
+		t.Fatalf("verifyPinnedRootDevice discarded or obscured detach failure: %v", err)
+	}
+}
+
+func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *testing.T) {
+	setupEnv := func(t *testing.T) (string, pinEnv, *[][]string) {
+		t.Helper()
+		root := t.TempDir()
+		pinPath := filepath.Join(root, "regalia-root-device")
+		sysfsRoot := filepath.Join(root, "sys")
+		slaveDir := filepath.Join(sysfsRoot, "block", "dm-0", "slaves", "vda6")
+		if err := os.MkdirAll(slaveDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(slaveDir, "dev"), []byte("254:6\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
+		var out, diag bytes.Buffer
+		env := realPinEnv(pinPath, &out, &diag)
+		env.sysfsRoot = sysfsRoot
+		env.evalSymlinks = func(path string) (string, error) {
+			switch path {
+			case testRootDevice:
+				return "/dev/vda6", nil
+			case "/dev/mapper/root":
+				return "/dev/dm-0", nil
+			default:
+				return "", errors.New("unexpected evalSymlinks: " + path)
+			}
+		}
+		env.stat = func(path string) (os.FileInfo, error) {
+			if path == "/dev/vda6" || path == "/dev/block/254:6" {
+				return realBlockInfo, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		if _, err := pinRootDevice(testRootDevice, env); err != nil {
+			t.Fatalf("pinRootDevice failed: %v", err)
+		}
+		var cmds [][]string
+		env.runCmd = func(name string, args ...string) error {
+			cmds = append(cmds, append([]string{name}, args...))
+			return nil
+		}
+		return pinPath, env, &cmds
+	}
+
+	t.Run("matching pin and slave succeeds", func(t *testing.T) {
+		_, env, cmds := setupEnv(t)
+		if err := verifyPinnedRootDevice(testRootDevice, env); err != nil {
+			t.Fatalf("verifyPinnedRootDevice failed on matching pin and slave: %v", err)
+		}
+		if len(*cmds) != 0 {
+			t.Fatalf("expected no detach on matching slave, got %v", *cmds)
+		}
+	})
+
+	t.Run("missing pin detaches and refuses", func(t *testing.T) {
+		pinPath, env, cmds := setupEnv(t)
+		if err := os.Remove(pinPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyPinnedRootDevice(testRootDevice, env); err == nil {
+			t.Fatal("G2 violation: verifyPinnedRootDevice succeeded with missing pin")
+		}
+		if len(*cmds) != 1 || (*cmds)[0][0] != cryptsetupBinary || (*cmds)[0][1] != "detach" || (*cmds)[0][2] != "root" {
+			t.Fatalf("G2 violation: missing pin skipped detach, cmds=%v", *cmds)
+		}
+	})
+
+	t.Run("unreadable pin detaches and refuses", func(t *testing.T) {
+		_, env, cmds := setupEnv(t)
+		env.readFile = func(path string) ([]byte, error) {
+			if path == env.pinPath {
+				return nil, errors.New("EACCES")
+			}
+			return os.ReadFile(path)
+		}
+		if err := verifyPinnedRootDevice(testRootDevice, env); err == nil {
+			t.Fatal("G2 violation: verifyPinnedRootDevice succeeded with unreadable pin")
+		}
+		if len(*cmds) != 1 || (*cmds)[0][0] != cryptsetupBinary || (*cmds)[0][1] != "detach" || (*cmds)[0][2] != "root" {
+			t.Fatalf("G2 violation: unreadable pin skipped detach, cmds=%v", *cmds)
+		}
+	})
+
+	t.Run("malformed pin detaches and refuses", func(t *testing.T) {
+		pinPath, env, cmds := setupEnv(t)
+		if err := os.WriteFile(pinPath, []byte("garbage\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyPinnedRootDevice(testRootDevice, env); err == nil {
+			t.Fatal("G2 violation: verifyPinnedRootDevice succeeded with malformed pin")
+		}
+		if len(*cmds) != 1 || (*cmds)[0][0] != cryptsetupBinary || (*cmds)[0][1] != "detach" || (*cmds)[0][2] != "root" {
+			t.Fatalf("G2 violation: malformed pin skipped detach, cmds=%v", *cmds)
+		}
+	})
+
+	t.Run("unreadable pin with failed detach is FATAL", func(t *testing.T) {
+		_, env, _ := setupEnv(t)
+		env.readFile = func(path string) ([]byte, error) {
+			if path == env.pinPath {
+				return nil, errors.New("EIO")
+			}
+			return os.ReadFile(path)
+		}
+		env.runCmd = func(name string, args ...string) error {
+			return errors.New("EBUSY")
+		}
+		err := verifyPinnedRootDevice(testRootDevice, env)
+		if err == nil || !strings.Contains(err.Error(), "FATAL") || !strings.Contains(err.Error(), "EIO") || !strings.Contains(err.Error(), "EBUSY") {
+			t.Fatalf("expected FATAL error wrapping both pin read and detach errors, got %v", err)
+		}
+	})
 }
 
 type blockFileInfo struct {

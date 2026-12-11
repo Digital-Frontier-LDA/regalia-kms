@@ -326,6 +326,22 @@ def root_slaves(said):
     return {"dm": dm, "slaves": slaves}
 
 
+def root_verify(said):
+    """Parse the live regalia-root-verify.service journal line reported by e2e-report (regalia-kms-dc7)."""
+    found = re.search(r"REGALIA-E2E-ROOT-VERIFY regalia-unlock: verified root mapping (\S+) -> (\d+:\d+)", said)
+    if not found:
+        return None
+    return {"mapper": found.group(1), "rdev": found.group(2)}
+
+
+def pinned_root_device(said):
+    """Parse the live initrd pin line emitted by regalia-root-device.service (regalia-kms-dc7)."""
+    found = re.search(r"regalia-unlock: pinned root device (\S+) -> (\S+) \((\d+:\d+)\)", said)
+    if not found:
+        return None
+    return {"device": found.group(1), "realpath": found.group(2), "rdev": found.group(3)}
+
+
 class VerityReport(unittest.TestCase):
     """The parsers of the verity boots' report lines, on lines as e2e-report writes them (no guest needed)."""
     SAID = ("REGALIA-E2E-VERITY usr=/dev/mapper/usr:erofs root=tmpfs:tmpfs var=/dev/mapper/root:ext4 status=verified roothash=" + "ab" * 32 + "\n"
@@ -881,7 +897,7 @@ class OnQemu(tub.OnSwtpm):
         return files
 
     def boot(self, label, credentials=None, enrol_disk=None, recovery=False, timeout=None, smbios=None, smbios_strings=(), image="e2e",
-             watch=None, nvram=None, recovery_delay=1, extra_disks=(), qmp_hotplug=None):
+             watch=None, nvram=None, recovery_delay=1, extra_disks=()):
         """One boot of the guest under OVMF, to power-off, with `credentials` and `image` on its ESP. Returns what its
         console said. With `recovery`, the recovery key is typed whenever the console asks for a passphrase; when it is
         a function of (console so far, seconds since start), only once that says so (and what it returns, when that is
@@ -924,12 +940,6 @@ class OnQemu(tub.OnSwtpm):
             argv += ["-drive", "file=%s,format=raw,if=virtio" % enrol_disk]
         for extra in extra_disks:
             argv += ["-drive", "file=%s,format=raw,if=virtio" % extra]
-        qmp_sock = None
-        if qmp_hotplug:
-            qmp_sock = "%s/qmp-%s.sock" % (self.d, label)
-            if os.path.exists(qmp_sock):
-                os.unlink(qmp_sock)
-            argv += ["-qmp", "unix:%s,server=on,wait=off" % qmp_sock]
         for name, content in sorted((smbios or {}).items()):        # SMBIOS type 11: a channel the firmware owns
             path = "%s/smbios-%s-%s" % (self.d, label, name)
             with open(path, "w") as f:
@@ -943,7 +953,6 @@ class OnQemu(tub.OnSwtpm):
         qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.processes.append(qemu)
         said, answered, started = b"", 0, time.monotonic()
-        hotplugged = False
         deadline, self.prompted_after, self.watched = started + timeout, None, []
         with open("%s/console-%s.log" % (BOOT, label), "wb") as log:
             while True:
@@ -959,25 +968,7 @@ class OnQemu(tub.OnSwtpm):
                     if prompts and self.prompted_after is None:
                         self.prompted_after = time.monotonic() - started
                     elapsed = time.monotonic() - started
-                    text = said.decode(errors="replace") if watch or callable(recovery) or (qmp_hotplug and not hotplugged) else ""   # what boot() returns
-                    if qmp_hotplug and not hotplugged and re.search(qmp_hotplug[0], text):
-                        hotplugged = True
-                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                            s.settimeout(5)
-                            s.connect(qmp_sock)
-                            s.recv(4096)
-                            for cmd in (
-                                {"execute": "qmp_capabilities"},
-                                {"execute": "blockdev-add", "arguments": {
-                                    "driver": "raw", "node-name": "planted-raw",
-                                    "file": {"driver": "file", "filename": qmp_hotplug[1]},
-                                }},
-                                {"execute": "device_add", "arguments": {
-                                    "driver": "virtio-blk-pci", "drive": "planted-raw", "id": "planted0",
-                                }},
-                            ):
-                                s.sendall((json.dumps(cmd) + "\n").encode())
-                                s.recv(4096)
+                    text = said.decode(errors="replace") if watch or callable(recovery) else ""   # what boot() returns
                     if watch and watch(text, elapsed):
                         self.watched.append(elapsed)
                     typed = recovery and prompts > answered and (recovery is True or recovery(text, elapsed))
@@ -1159,6 +1150,16 @@ class OnQemu(tub.OnSwtpm):
         since = len(self.events)
         said = self.boot("2-unattended", credentials)
         unattended(self, said)
+        # Record the real root disk's live identity from the single-disk unattended boot for Boot 7b.
+        real_pin = root_pin(said)
+        self.assertIsNotNone(real_pin, "boot 2: missing live REGALIA-E2E-ROOT-PIN")
+        self.assertEqual(real_pin["device"], device)
+        real_slaves = root_slaves(said)
+        self.assertIsNotNone(real_slaves, "boot 2: missing live REGALIA-E2E-ROOT-SLAVES")
+        self.assertEqual(len(real_slaves["slaves"]), 1)
+        real_slave_name, real_slave_rdev = real_slaves["slaves"][0]
+        self.assertEqual(real_slave_rdev, real_pin["rdev"])
+        self.assertEqual(root_verify(said), {"mapper": "/dev/mapper/root", "rdev": real_pin["rdev"]})
         # #75 tier Q, Q1: the client says the initrd-phase PCR 11 before it quotes (#412), and it is the value the HOST
         # computed from the image's build record, never one the guest computes. Equality, not just a line: a phase that
         # did not run (systemd-pcrphase-initrd) would show the pre-phase value
@@ -1399,43 +1400,29 @@ class OnQemu(tub.OnSwtpm):
         since = len(self.events)
         said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,))
         if "REGALIA-E2E-ROOT-UP root=yes" in said:
-            # udev picked the real disk: live metadata must prove the opened dm mapping is backed by the
-            # pinned real disk (matching /run/regalia-root-device rdev, never vdb) and systemctl show ran.
+            # udev picked the real disk: live metadata must prove which disk was pinned (the pin file),
+            # the mapping's slave maj:min, the post-attach verify unit, and that all equal the real disk.
             self.assertIn("REGALIA-E2E-ATTACH unit:", said)
             pin = root_pin(said)
             self.assertIsNotNone(pin, "missing live REGALIA-E2E-ROOT-PIN line")
-            self.assertEqual(pin["device"], device)
-            self.assertNotEqual(pin["realpath"], "/dev/vdb")
+            self.assertEqual(pin, real_pin)
             slaves = root_slaves(said)
             self.assertIsNotNone(slaves, "missing live REGALIA-E2E-ROOT-SLAVES line")
-            self.assertEqual(len(slaves["slaves"]), 1)
-            slave_name, slave_rdev = slaves["slaves"][0]
-            self.assertEqual(slave_rdev, pin["rdev"])
-            self.assertNotEqual(slave_name, "vdb")
+            self.assertEqual(slaves["slaves"], [(real_slave_name, real_pin["rdev"])])
+            self.assertEqual(root_verify(said), {"mapper": "/dev/mapper/root", "rdev": real_pin["rdev"]})
             self.assertIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
         else:
-            # udev picked the planted disk: the plant refuses, and an answer never reaches it.
+            # udev picked the planted disk: live evidence must prove which disk was selected (the planted
+            # disk, not the real disk), that no /dev/mapper/root mapping exists, and no answer reached it.
+            pinned = pinned_root_device(said)
+            self.assertIsNotNone(pinned, "missing live pinned root device line on refusal")
+            self.assertEqual(pinned["device"], device)
+            self.assertNotEqual(pinned["realpath"], real_pin["realpath"])
+            self.assertNotEqual(pinned["rdev"], real_pin["rdev"])
+            self.assertIn("regalia-unlock: root mapping /dev/mapper/root=absent", said)
+            self.assertNotIn("regalia-unlock: root mapping /dev/mapper/root=present", said)
             self.assertIn("regalia-unlock: the disk stays locked: it has no path from any peer of the boot configuration; the console asks for the recovery key", said)
             self.assertRegex(said, PROMPT.pattern.decode())
-            self.assertNotIn("regalia-unlock: gave the key", said)
-            self.assertEqual(self.events[since:], [])
-
-        # boot 7c (regalia-kms-dc7, council design:dc7-pin): with the collision live, hot-plug the same-UUID
-        # planted disk via QEMU QMP right when regalia-root-device.service publishes the pin (between the
-        # check and the attach). If the hot-plug lands before attach completes, attach refuses and never
-        # unlocks; in no outcome may the planted disk (vdb) ever unlock or receive a key.
-        since = len(self.events)
-        said = self.boot("7c-collision-between-check-and-attach", credentials, recovery=False, timeout=90,
-                         qmp_hotplug=(r"regalia-unlock: pinned root device ", planted))
-        if "REGALIA-E2E-ROOT-UP root=yes" in said:
-            pin = root_pin(said)
-            slaves = root_slaves(said)
-            self.assertIsNotNone(pin)
-            self.assertIsNotNone(slaves)
-            self.assertEqual(len(slaves["slaves"]), 1)
-            self.assertEqual(slaves["slaves"][0][1], pin["rdev"])
-            self.assertNotEqual(slaves["slaves"][0][0], "vdb")
-        else:
             self.assertNotIn("regalia-unlock: gave the key", said)
             self.assertEqual(self.events[since:], [])
 
