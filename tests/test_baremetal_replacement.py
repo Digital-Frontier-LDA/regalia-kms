@@ -16,6 +16,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease, replacement
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
 
@@ -397,6 +398,7 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs swtpm, tpm2-tools and openssl")
         self.d = tempfile.mkdtemp(dir="/tmp")
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "a2", "b")}
         self.pids, self.tcti, self.names = [], {}, {}
         self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids])
         for i, name in enumerate(("a", "a2", "b")):
@@ -417,7 +419,7 @@ class OnSwtpm(unittest.TestCase):
         self.measured = {"tpm_firmware_version": firmware, "pcrs": {"7": "00" * 32}}
 
     def boot(self, name):
-        state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+        state, sock = "%s/tpm-%s" % (self.d, name), self.socks[name]
         os.makedirs(state)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
                         "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",

@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from deploy.baremetal import attest, membership, signkey, uki
+from tests.swtpm_socket import swtpm_socket
 
 Refused = membership.Refused
 
@@ -105,7 +106,7 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs swtpm, tpm2-tools and openssl")
         self.d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/tmp"))
         self.addCleanup(shutil.rmtree, self.d, True)
-        state, sock = self.d + "/tpm", self.d + "/tpm.sock"
+        state, sock = self.d + "/tpm", swtpm_socket(self)
         os.mkdir(state)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
                         "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear",

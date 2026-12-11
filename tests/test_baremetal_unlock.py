@@ -27,6 +27,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease, replacement, unlock
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_convergence as ct
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
@@ -1091,6 +1092,7 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs root (systemd-creds seals to a TPM only as root), swtpm, tpm2-tools, systemd-creds and cryptsetup")
         self.d = tempfile.mkdtemp(dir="/tmp")
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "b", "c")}
         self.pids, self.tcti, self.names = {}, {}, {}
         self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids.values()])
         for name in ("a", "b", "c"):
@@ -1137,7 +1139,7 @@ class OnSwtpm(unittest.TestCase):
 
     # -- the TPMs --
     def start(self, name):
-        state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+        state, sock = "%s/tpm-%s" % (self.d, name), self.socks[name]
         os.makedirs(state, exist_ok=True)
         for leftover in (sock, sock + ".ctrl"):
             if os.path.exists(leftover):

@@ -16,6 +16,7 @@ import unittest.mock
 from deploy.baremetal import convergence, lease, replacement
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
 import tests.test_baremetal_replacement as rt
@@ -688,7 +689,7 @@ class OnSwtpm(unittest.TestCase):
         clock = lambda: (self.now, True)
         self.stores, self.fresh = {}, {}
         for name in ("b", "c"):
-            state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+            state, sock = "%s/tpm-%s" % (self.d, name), swtpm_socket(self, "%s.sock" % name)
             os.makedirs(state)
             subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
                             "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",

@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 
 T0 = 1790000000   # 2026-09-21T13:33:20Z
 ROOT, REVOKE, OTHER = (Ed25519PrivateKey.generate() for _ in range(3))
@@ -1012,7 +1013,7 @@ class OnSwtpm(unittest.TestCase):
         self.d = tempfile.mkdtemp(dir="/tmp")   # short: a unix socket path is at most 107 bytes
         self.addCleanup(shutil.rmtree, self.d, True)
         os.mkdir(self.d + "/tpm")
-        sock = self.d + "/s"
+        sock = swtpm_socket(self)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d + "/tpm", "--server", "type=unixio,path=" + sock,
                         "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
                         "--pid", "file=" + self.d + "/pid"], check=True, capture_output=True)

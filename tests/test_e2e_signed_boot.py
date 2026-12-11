@@ -20,6 +20,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
 import signed_boot as sb                       # noqa: E402
 from deploy.baremetal import uki               # noqa: E402
+from tests.swtpm_socket import swtpm_socket    # noqa: E402
 
 MEASURE = shutil.which("systemd-measure") or ("/usr/lib/systemd/systemd-measure" if os.path.exists("/usr/lib/systemd/systemd-measure") else None)
 SLOT = "0x1500050"
@@ -37,7 +38,7 @@ class SignedBoot(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        sock = self.d + "/swtpm.sock"
+        sock = swtpm_socket(self)
         r = subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock,
                             "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
                             "--pid", "file=%s/pid" % self.d], capture_output=True)

@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from deploy.baremetal import attest, enrolpeer, sync, unlock
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_lease as lt
 import tests.test_baremetal_sync as st
 
@@ -291,7 +292,7 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs swtpm and tpm2-tools")
         self.d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/tmp"))
         self.addCleanup(shutil.rmtree, self.d, True)
-        state, sock = self.d + "/tpm", self.d + "/tpm.sock"
+        state, sock = self.d + "/tpm", swtpm_socket(self)
         os.mkdir(state)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
                         "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear",
