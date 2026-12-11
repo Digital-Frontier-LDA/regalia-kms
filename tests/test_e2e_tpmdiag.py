@@ -240,7 +240,7 @@ class CloseKeepsBoth(unittest.TestCase):
             work=types.SimpleNamespace(name="three-node-evidence"),
             stop_threads=False,
             nodes={},
-            abrmd_evidence=None,
+            abrmd_evidence=[],
             abrmd_given_up=[("b", None, "death 3 is past the bound of 2 restarts per node per scenario: not restarted")],
         )
         c.abrmd_report = types.MethodType(threenode.Cluster.abrmd_report, c)
