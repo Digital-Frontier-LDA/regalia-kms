@@ -1469,6 +1469,7 @@ class OnSwtpm(unittest.TestCase):
         units, source = "/run/systemd/system", os.path.join(REPO, "deploy", "baremetal", "initrd")
         binary = "/usr/local/bin/regalia-unlock-e2e-%d" % os.getpid()
         inside = "/run/regalia-e2e-%d" % os.getpid()                  # where the unit sees the test's directory
+        sock_dir, sock_name = os.path.split(self.socks["a"])
         request = "cryptsetup:" + self.device                         # systemd-cryptsetup's Id= for this source device
         # (with a stand-in for the render unit the client requires, #66 B3: this test gives the client its configuration
         # directly, as the render would have rendered it)
@@ -1483,6 +1484,8 @@ class OnSwtpm(unittest.TestCase):
         # The unit writes this boot's session into /run/regalia. On a machine that HAS one (a KMS host, a bench
         # host with the lease service) that would replace a live record: refused, before anything is installed.
         self.assertFalse(os.path.exists("/run/regalia"), "/run/regalia exists: this test must not run on a host that uses it")
+        sock_inside = tempfile.mkdtemp(dir="/run", prefix="regalia-e2e-tpm-")  # mountpoint for a's socket (PrivateTmp=yes hides /tmp)
+        self.addCleanup(os.rmdir, sock_inside)
         self.addCleanup(remove)
         shutil.copy(self.client, binary)
         os.chmod(binary, 0o700)
@@ -1494,9 +1497,11 @@ class OnSwtpm(unittest.TestCase):
         config, local = self.d + "/unlock.json", self.d + "/local"
         with open(installed[2] + "/e2e.conf", "w") as f:
             f.write("[Service]\nExecCondition=\nExecCondition=%s -consumer-check unlock\n"
-                    "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/a.sock -request %s -volume /dev/mapper/%s\n"
-                    "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\nBindReadOnlyPaths=%s:%s\n"
-                    % (binary, binary, inside, inside, request, self.name, unlock.LOCAL_NAME, local, self.d, inside))
+                    "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/%s -request %s -volume /dev/mapper/%s\n"
+                    "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\n"
+                    "BindReadOnlyPaths=%s:%s\nBindReadOnlyPaths=%s:%s\n"
+                    % (binary, binary, inside, sock_inside, sock_name, request, self.name,
+                       unlock.LOCAL_NAME, local, self.d, inside, sock_dir, sock_inside))
         self.assertEqual(run(["systemctl", "daemon-reload"], capture_output=True).returncode, 0)
 
         def state(what):
