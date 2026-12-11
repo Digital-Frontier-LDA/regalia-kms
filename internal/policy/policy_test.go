@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -561,6 +562,36 @@ func TestFeeAndMovedCoinsInSameDenomSumAgainstDailyCap(t *testing.T) {
 		exact.Cosmos.Fee[0].Amount = 10_000 // sum 590_000 == remaining
 		if decision := engine.Evaluate(context.Background(), exact); !decision.Allowed {
 			t.Fatalf("exact remaining budget (580000 + 10000) was refused: %#v", decision)
+		}
+	})
+
+	t.Run("merge overflow refuses without reserving", func(t *testing.T) {
+		state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = state.Close() })
+		configured := basePolicy()
+		configured.Cosmos.MaxPerTransaction["uatom"] = math.MaxUint64
+		configured.Cosmos.MaxFee["uatom"] = 10_000
+		configured.Cosmos.MaxPerDay["uatom"] = math.MaxUint64
+		engine, err := New([]Policy{configured}, state, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := baseRequest(now)
+		req.Cosmos.Messages[0].Amounts[0].Amount = math.MaxUint64
+		req.Cosmos.Fee[0].Amount = 1
+		decision := engine.Evaluate(context.Background(), req)
+		if decision.Allowed || decision.Code != CodeLimitExceeded || decision.Rule != "quota" {
+			t.Fatalf("DEFECT: MaxUint64 moved + 1 fee produced %#v; want LIMIT_EXCEEDED/quota", decision)
+		}
+		if got := engine.QuotaRejections(); got != 1 {
+			t.Fatalf("QuotaRejections = %d, want 1", got)
+		}
+		if len(state.totals) != 0 || state.sequence != 0 {
+			t.Fatalf("DEFECT: overflow refusal mutated state: totals=%v sequence=%d", state.totals, state.sequence)
 		}
 	})
 }

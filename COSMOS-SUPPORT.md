@@ -178,7 +178,8 @@ do, so authority cannot be granted past the day's cap across many transactions. 
 also count toward the durable daily cap (`max_per_day`), summed with moved coins and granted
 authority in the same denomination, so zero-value messages stop signing once fees exhaust the day's
 cap. The per-transaction message cap (`max_per_transaction`) and per-transaction fee cap (`max_fee`)
-remain separate and unchanged (regalia-kms-t71i).
+remain separate and unchanged (regalia-kms-t71i). Fees of reservations written before this change
+were not recorded, so on the day of the upgrade that day's recorded usage excludes them.
 
 `MsgExec` is evaluated one level deep: each executed message must be a type listed in the exec
 rule's `inner_types`, is judged by its own rule for counterparties, scopes and sources of funds, adds

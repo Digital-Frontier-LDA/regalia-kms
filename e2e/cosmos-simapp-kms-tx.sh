@@ -308,16 +308,16 @@ kms_refuses "a SignDoc truncated by one byte" "$STATE/tx9b" signdoc
 say "ARM 9 PASS: a memo and a truncated SignDoc are refused by the parser, before policy"
 
 # ---- arm 10: the daily quota -------------------------------------------------------------------
-spent=$(( AMOUNT + 3000 ))                 # what the KMS has signed for today: arms 1 and 8
-excess=$(( MAX_PER_DAY - spent + 1 ))      # one more than what is left
+spent=$(( AMOUNT + 1 + 3000 + 1 ))         # what the KMS has signed for today: arms 1 and 8 (amounts + fees)
+excess=$(( MAX_PER_DAY - spent ))          # with tx10a's fee of 1, one more than what is left (fits without fee accounting)
 [ "$excess" -le "$MAX_PER_TX" ] || fail "harness: the over-quota send would trip the per-transaction cap instead"
 build --to "$NODE0" --amount "$excess" --out "$STATE/tx10a" >/dev/null
-kms_refuses "a send of $excess with $((MAX_PER_DAY - spent)) left of the daily $MAX_PER_DAY" "$STATE/tx10a" quota
+kms_refuses "a send of $excess (+ 1 fee) with $((MAX_PER_DAY - spent)) left of the daily $MAX_PER_DAY" "$STATE/tx10a" quota
 fits=$(( excess - 1000 ))
 build --to "$NODE0" --amount "$fits" --out "$STATE/tx10b" >/dev/null
 kms_sign "$STATE/tx10b" || fail "the KMS did not sign a send that fits the daily quota (the refusal burned the sequence?)"
 node_commits "a send of $fits at the same sequence $NEXT" "$STATE/tx10b" "$fits"
-NEXT=$((NEXT + 1)); spent=$(( spent + fits ))
+NEXT=$((NEXT + 1)); spent=$(( spent + fits + 1 ))
 say "ARM 10 PASS: the daily quota refuses the send that would cross it, and the refusal costs no sequence"
 
 # ---- arm 11: active/passive promotion ----------------------------------------------------------
