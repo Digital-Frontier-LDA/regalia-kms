@@ -84,9 +84,9 @@ func TestHTTPToCoordinatorToConcretePKCS11(t *testing.T) {
 	manifest := fmt.Sprintf(`{
       "schema_version":1,"manifest_id":"e2e-manifest","generated_at":"2026-09-03T12:00:00Z",
       "objects":[{"id":"e2e-signing-key","name":"E2E","kind":"asymmetric-key","classification":"restricted","environment":"development",
-      "owner":"security","purpose":"e2e-signing","custody":"direct-hardware","algorithm":"secp256k1",
+      "owner":"security","purpose":"e2e-signing","custody":"direct-hardware","algorithm":"p384",
       "operations":["sign"],"policy_id":"e2e-policy","bindings":[{"site":"e2e-site","backend":"nitrokey-pkcs11",
-      "device_id":"hsm-e2e","device_serial":%q,"devaut_fingerprint":%q,"object_id":"01",
+      "device_id":"hsm-e2e","device_serial":%q,"devaut_fingerprint":%q,"object_id":"0b",
       "public_fingerprint":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","state":"active"}],
       "recovery":{},"rotation":{},"migration":{},"verification":{"status":"verified"}}]}`, serial, devAuth)
 	router, err := registry.Load(bytes.NewBufferString(manifest), "e2e-site", hardware)
@@ -102,10 +102,13 @@ func TestHTTPToCoordinatorToConcretePKCS11(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer state.Close()
+	// A P-384 digest-signing key (e2e/softhsm-pkcs11.sh id 0b), not the secp256k1 wallet key (01): a
+	// secp256k1 key is a chain key and signs only under a Cosmos section (regalia-kms-bze.2), so a
+	// digest policy for it no longer loads. TestCosmosPolicyToConcretePKCS11 covers key 01.
 	engine, err := policy.New([]policy.Policy{{
 		ID: "e2e-policy", ObjectID: "e2e-signing-key", Purpose: "e2e-signing", Environment: "development",
-		Operation: "sign", Algorithm: "secp256k1", ContentTypes: []string{"application/vnd.regalia.digest"},
-		MaxPayloadBytes: 32, MaxFuture: time.Minute,
+		Operation: "sign", Algorithm: "p384", ContentTypes: []string{"application/vnd.regalia.digest"},
+		MaxPayloadBytes: 48, MaxFuture: time.Minute,
 	}}, state, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +126,7 @@ func TestHTTPToCoordinatorToConcretePKCS11(t *testing.T) {
 	handler := auth.NewAuthenticator("spiffe://regalia/", nil, func() time.Time { return now }, time.Second).Middleware(api.NewHandler(coordinator))
 
 	body := fmt.Sprintf(`{"object_id":"e2e-signing-key","context":{"environment":"development","purpose":"e2e-signing","expires_at":%q,"nonce":"1234567890abcdef"},"content_type":"application/vnd.regalia.digest","payload_base64":%q}`,
-		now.Add(30*time.Second).Format(time.RFC3339Nano), base64.StdEncoding.EncodeToString(make([]byte, 32)))
+		now.Add(30*time.Second).Format(time.RFC3339Nano), base64.StdEncoding.EncodeToString(make([]byte, 48)))
 	request := httptest.NewRequest(http.MethodPost, "/v1/operations/sign", bytes.NewBufferString(body))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-Request-ID", "12345678-1234-4234-8234-123456789abc")
@@ -142,7 +145,7 @@ func TestHTTPToCoordinatorToConcretePKCS11(t *testing.T) {
 	var result struct {
 		Result []byte `json:"result_base64"`
 	}
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || len(result.Result) != 64 {
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || len(result.Result) != 96 {
 		t.Fatalf("signature length=%d err=%v body=%s", len(result.Result), err, response.Body.String())
 	}
 	if len(sink.events) != 2 || sink.events[0].Outcome != "authorized" || sink.events[1].Outcome != "success" {

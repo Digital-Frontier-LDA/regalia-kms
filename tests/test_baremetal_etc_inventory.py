@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import etc_writes  # noqa: E402
 from source_lexing import python_code, shell_code  # noqa: E402
-from deploy.baremetal import enrol, hostpaths  # noqa: E402
+from deploy.baremetal import enrol, hostpaths, os_probe  # noqa: E402
 
 ROOT = etc_writes.ROOT
 INVENTORY = ROOT / "deploy" / "baremetal" / "image" / "etc-inventory.txt"
@@ -313,6 +313,96 @@ class BuildIdentity(unittest.TestCase):
         # confined readers check the /var name the link resolves to
         chronyd = (ROOT / "deploy" / "baremetal" / "apparmor" / "local" / "usr.sbin.chronyd").read_text()
         self.assertIn("/var/lib/regalia-etc/resolv.conf r,", chronyd.splitlines())
+
+    def test_a_site_move_replaces_the_resolver_file(self):
+        """CodeRabbit on #811 (regalia-kms-r1s.14), regalia-kms-6beu: enrol commit writes resolv.conf, chrony.conf
+        and node.json's time_servers once from the site it enrolled (_install never overwrites), so the README's
+        recovery after a move uses `enrol rerender-site --site "$SITE"` to refresh all three atomically at their
+        /var names (removing resolv.conf for an address-only site) and restarts chrony, regalia-authtime and the
+        site units."""
+        readme = (ROOT / "deploy" / "baremetal" / "README.md").read_text()
+        start = readme.index("**Recovering a refused node**")
+        recovery = readme[start:readme.index("tests/test_baremetal_site_check.py", start)]
+        for needed in ('python3 -Es -m deploy.baremetal.enrol rerender-site --site "$SITE"',
+                       "resolv.conf", "chrony.conf", "node.json",
+                       "systemctl restart chrony regalia-authtime regalia-site-check regalia-wg-apply"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, recovery)
+        self.assertNotIn("resolv.conf.new", recovery,
+                         "the manual python one-liner must be replaced by enrol rerender-site")
+
+
+class ImagePolkitRule(unittest.TestCase):
+    """regalia-kms-r1s.9: the pcscd polkit rule is the same on every host, so it is the IMAGE's. build-rootfs.sh installs
+    deploy/polkit/50-regalia-kms-pcscd.rules under /usr/share/polkit-1/rules.d, where dm-verity covers it; nothing writes
+    it under /etc (a tmpfs, empty at every boot), and no operator step installs it. Its content is checked on the built
+    tree by e2e/etc-factory.sh (rootfs-reproducible.sh) and on the verity boot by e2e-report's REGALIA-E2E-POLKIT line
+    (tests/test_baremetal_unlock_boot.py, OnQemuVerity)."""
+
+    SCRIPT = ROOT / "deploy" / "baremetal" / "image" / "build-rootfs.sh"
+    SHIPPED = "/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
+    ETC_RULE = "/etc/polkit-1/rules.d/50-regalia-kms-pcscd.rules"
+    INSTALL = 'install -D -m 0644 "$SRC/deploy/polkit/50-regalia-kms-pcscd.rules" "$ROOT/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules"'
+
+    def test_the_build_installs_it_under_usr_before_the_factory_copy(self):
+        script = shell_code(self.SCRIPT.read_text())
+        copy = script.index('cp -a "$ROOT/etc/." "$ROOT/usr/share/factory/etc/"')
+        self.assertEqual(script.count(self.INSTALL), 1, "build-rootfs.sh does not install the pcscd rule under /usr/share/polkit-1/rules.d")
+        self.assertLess(script.index(self.INSTALL), copy)
+        self.assertNotIn("$ROOT/etc/polkit-1", script, "build-rootfs.sh writes a polkit rule under /etc")
+
+    def test_os_probe_reads_it_where_the_image_has_it(self):
+        self.assertEqual(os_probe.PCSCD_RULE_PATH, self.SHIPPED)
+        self.assertIn(os.path.dirname(self.SHIPPED), os_probe.POLKIT_RULE_DIRECTORIES)
+        self.assertIn("/etc/polkit-1/rules.d", os_probe.POLKIT_RULE_DIRECTORIES, "a rules file under /etc must still be seen (and refused)")
+
+    def test_no_open_row_and_no_operator_step(self):
+        inv = parse(INVENTORY.read_text())
+        self.assertEqual([row for row in inv["open"] if "polkit" in " ".join(row).lower()], [], "the polkit rule's [open] row is closed")
+        image = {row[0]: row[1] for row in inv["image"]}
+        self.assertIn("/etc/polkit-1/rules.d", image)
+        self.assertNotIn("[open]", image["/etc/polkit-1/rules.d"])
+        self.assertIn("/usr/share/polkit-1/rules.d", image["/etc/polkit-1/rules.d"])
+        # nothing tells anyone to install it under /etc any more: the README's step, the rule's own header, the bench e2e
+        # (the bench e2e names it once, to refuse a host that still has it: test_the_bench_e2e_refuses_a_left_etc_rule)
+        for rel in ("deploy/baremetal/README.md", "deploy/polkit/50-regalia-kms-pcscd.rules", "deploy/baremetal/os_probe.py",
+                    "deploy/baremetal/image/etc-inventory.txt"):
+            with self.subTest(file=rel):
+                self.assertNotIn(self.ETC_RULE, (ROOT / rel).read_text())
+        self.assertIn("\nRULE=" + self.SHIPPED + "\n", (ROOT / "e2e" / "kms-two-token-systemd.sh").read_text())
+
+    def test_the_bench_e2e_refuses_a_left_etc_rule(self):
+        """A bench host that still has the rule an earlier version installed under /etc (of the same name, it shadows the
+        one under test, and os_probe refuses it) is refused before anything is set up; the script installs and removes
+        only the /usr/share rule, never the /etc one (CodeRabbit on #811)."""
+        script = (ROOT / "e2e" / "kms-two-token-systemd.sh").read_text()
+        self.assertIn("\nOLD_RULE=" + self.ETC_RULE + "\n", script)
+        self.assertEqual(script.count(self.ETC_RULE), 1, "the /etc path is named once, by OLD_RULE")
+        guard = '{ ! sudo test -e "$OLD_RULE" && ! sudo test -L "$OLD_RULE"; } || die '
+        self.assertEqual(script.count('"$OLD_RULE"'), 2, "OLD_RULE is read by the preflight guard alone")
+        self.assertIn(guard, script)
+        # before the first thing the script makes on the host or the token
+        self.assertLess(script.index(guard), script.index('W="$(mktemp -d)"'))
+        for line in shell_code(script).splitlines():
+            if re.search(r"\bsudo\s+(rm|install|cp|mv|ln)\b", line) and "RULE" in line:
+                with self.subTest(line=line):
+                    self.assertNotIn("OLD_RULE", line)
+                    self.assertIn('"$RULE"', line)
+
+    def test_the_image_content_is_checked_on_the_build_and_on_the_boot(self):
+        factory = (ROOT / "e2e" / "etc-factory.sh").read_text()
+        self.assertIn('RULE_IMG="$IMG' + self.SHIPPED + '"', factory)
+        self.assertIn('cmp -s "$RULE_IMG" deploy/polkit/50-regalia-kms-pcscd.rules', factory)
+        self.assertIn('[ "$(stat -c \'%u:%g:%a\' "$RULE_IMG")" != 0:0:644 ]', factory)
+        self.assertIn('for tree in "$IMG/etc" "$F"; do', factory)
+        self.assertIn('find "$tree/polkit-1" -name \'*.rules\'', factory)
+        # a rules directory that is a link would be listed as empty by find: refused instead (an absent one stays valid)
+        self.assertIn('if [ -L "$tree/polkit-1" ] || [ -L "$tree/polkit-1/rules.d" ]; then bad ', factory)
+        report = (ROOT / "e2e" / "lib" / "boot-guest" / "e2e-report").read_text()
+        self.assertIn("rule=" + self.SHIPPED + "\n", report)
+        self.assertIn('echo "REGALIA-E2E-POLKIT sha256=$rulesum owner-mode=$rulemode etc-rules=', report)
+        # counted through a rules.d that is a link (-H: the start path only); a missing one still counts 0
+        self.assertIn("etc-rules=$(find -H /etc/polkit-1/rules.d -name '*.rules' 2>/dev/null | wc -l)", report)
 
 
 class Paths(unittest.TestCase):

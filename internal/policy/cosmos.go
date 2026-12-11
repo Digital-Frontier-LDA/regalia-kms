@@ -26,9 +26,9 @@ var ErrCosmosSignDoc = errors.New("malformed canonical Cosmos SignDoc")
 //	  uint64 account_number  = 4;
 //	}
 //
-// TxBody.messages are length-delimited google.protobuf.Any; only
-// /cosmos.bank.v1beta1.MsgSend is decoded today, and only enough of the Any
-// envelope is read to confirm the type_url and lift the inner message bytes.
+// TxBody.messages are length-delimited google.protobuf.Any. Each is decoded by its type_url
+// (decodeCosmosMessage, cosmos_msgs.go): MsgSend, MsgDelegate and the console funding-wallet set
+// (regalia-kms-bze.1). Any other type is refused.
 // A REPEATED SIGNDOC FIELD IS REFUSED, AND FIELD 1 IS WHY.
 //
 // Every field here was last-wins in silence. body_bytes twice means the signature covers bytes
@@ -91,10 +91,11 @@ func parseSignDoc(input []byte) (*CosmosTransaction, error) {
 			if wire != 2 {
 				return fmt.Errorf("%w: auth_info_bytes wire %d not allowed", ErrCosmosSignDoc, wire)
 			}
-			// auth_info_bytes is required by the schema. The KMS does not
-			// extract anything from it today because policy uses
-			// account_number from field 4, but a missing field must still
-			// fail closed so a partial SignDoc cannot pass.
+			// auth_info_bytes is required by the schema and decoded by
+			// parseAuthInfo for signer sequence, sign mode (parseSignerInfo
+			// requires a mode_info and parseModeInfo accepts only
+			// SIGN_MODE_DIRECT), signer public key, fee, and gas limit; a
+			// missing or empty AuthInfo fails closed.
 			if seenAuth {
 				return fmt.Errorf("%w: auth_info_bytes appears twice", ErrCosmosSignDoc)
 			}
@@ -169,8 +170,11 @@ func parseSignDoc(input []byte) (*CosmosTransaction, error) {
 	// cannot have checked; refusing makes the request bytes the canonical bytes by construction, so
 	// the coordinator's sha256 over request.Data is the digest a verifier computes. One comparison
 	// covers every non-canonical shape: field order, non-minimal tags, lengths and varints, an
-	// explicit account_number 0, and a present-but-empty field. body and auth_info are the chain's
-	// own bytes (TxRaw carries them verbatim), so only this outer layer decides verifiability.
+	// explicit account_number 0, and a present-but-empty chain_id. The other present-but-empty
+	// shapes are refused before this comparison, each with its own diagnosis: an empty auth_info by
+	// parseAuthInfo (as missing a signer or a fee) and an empty body by the body parser
+	// (which names the missing messages). body and auth_info are the chain's own bytes (TxRaw
+	// carries them verbatim), so only this outer layer decides verifiability.
 	if !bytes.Equal(input, canonicalSignDocBytes(bodyBytes, authBytes, chainID, accountNumber)) {
 		return nil, fmt.Errorf("%w: non-canonical SignDoc encoding", ErrCosmosSignDoc)
 	}
@@ -197,13 +201,27 @@ func canonicalSignDocBytes(body, authInfo []byte, chainID string, accountNumber 
 	return out
 }
 
+// parseAuthInfo decodes AuthInfo and requires both a single SignerInfo and a Fee.
+// An AuthInfo that is empty, or that lacks a SignerInfo or a Fee, is refused HERE,
+// by the signer/fee check below, as "AuthInfo missing signer or fee". The refusal
+// is a disjunction: it says the AuthInfo lacks a signer or a fee, not which one.
+// An empty AuthInfo used to pass through this function without an error and was
+// refused later, by the canonicality comparison, with the less specific
+// "non-canonical SignDoc encoding" -- a diagnosis that points an operator at the
+// encoder's field order and varints rather than at the AuthInfo that carries
+// neither a signer nor a fee (regalia-kms-1bga).
+//
+// WHAT THIS CHECK COVERS, AND WHAT IT DOES NOT: the signer/fee check requires only
+// that a SignerInfo and a Fee are PRESENT; it reads neither. Their contents are
+// checked after it: parseSignerInfo requires a mode_info and passes it to
+// parseModeInfo, which reads the sign mode and refuses every mode but
+// SIGN_MODE_DIRECT; parseFee then reads the Fee.
+//
+// ORDER: the signer/fee check runs before parseSignerInfo. An AuthInfo with no Fee
+// and a SignerInfo whose sign mode is not DIRECT is therefore refused as
+// "AuthInfo missing signer or fee", not as an unsupported sign mode: the sign mode
+// is read only once both a SignerInfo and a Fee are present.
 func parseAuthInfo(input []byte) (uint64, []Coin, uint64, *CosmosPublicKey, error) {
-	// Empty AuthInfo is wire-valid protobuf but not spendable. Keep parsing it so
-	// callers receive the canonical envelope's other diagnostics; policy rejects
-	// the zero sequence/gas shape before hardware use.
-	if len(input) == 0 {
-		return 0, nil, 0, nil, nil
-	}
 	var signerInfo, feeBytes []byte
 	var seenSigner, seenFee bool
 	err := walkFields(input, func(tag, wire uint64, value []byte) error {
@@ -317,6 +335,9 @@ func parseSignerInfo(input []byte) (uint64, *CosmosPublicKey, error) {
 			if seenMode {
 				return fmt.Errorf("%w: SignerInfo.mode_info appears twice", ErrCosmosSignDoc)
 			}
+			if err := parseModeInfo(value); err != nil {
+				return err
+			}
 			seenMode = true
 		case 3:
 			if wire != 0 {
@@ -346,6 +367,80 @@ func parseSignerInfo(input []byte) (uint64, *CosmosPublicKey, error) {
 		return 0, nil, fmt.Errorf("%w: SignerInfo missing mode_info", ErrCosmosSignDoc)
 	}
 	return sequence, signerKey, nil
+}
+
+// signModeDirect is the ONE sign mode the KMS signs: SIGN_MODE_DIRECT, the SHA-256 digest of the
+// canonical SignDoc (docs/design/chain-signing-dispatch.md). Every other ModeInfo names a document
+// the KMS has no signing path for — the direct-aux mode, an amino mode, a future mode — and
+// signing it would spend the account sequence on a transaction the chain refuses.
+// SIGN_MODE_LEGACY_AMINO_JSON (127) is refused deliberately: the KMS signs the SHA-256 of the
+// protobuf SignDoc, not the amino-JSON bytes an amino-mode signer would sign, so its signatures
+// could never verify. The authinfo-parser spec's accepted list is being amended
+// to name only SIGN_MODE_DIRECT (regalia #661, regalia-kms-0ekz).
+const signModeDirect = 1
+
+// parseModeInfo decodes a SignerInfo.mode_info and refuses anything that is not the direct sign
+// mode. ModeInfo is a oneof over the signing modes; the KMS reads exactly the single arm and
+// nothing else. An arm it does not read (the multi arm or an unknown field) is an unsupported
+// sign mode, an empty or missing single arm is one, and a sign mode other than SIGN_MODE_DIRECT
+// is one. This runs before the SignDoc is returned, so the refusal is before policy, before
+// any sequence reservation, and before the token — the same boundary as the rest of the parser.
+func parseModeInfo(input []byte) error {
+	var seenSingle bool
+	var mode uint64
+	var haveMode bool
+	err := walkFields(input, func(tag, wire uint64, value []byte) error {
+		// The single arm is ModeInfo field 1 (wire 2), the only one a direct sign mode occupies.
+		if tag != 1 || wire != 2 {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		if seenSingle {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		parsed, present, err := parseSingleSignMode(value)
+		if err != nil {
+			return err
+		}
+		seenSingle, mode, haveMode = true, parsed, present
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !seenSingle || !haveMode || mode != signModeDirect {
+		return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+	}
+	return nil
+}
+
+// parseSingleSignMode reads the single oneof arm of a ModeInfo and returns the sign mode it
+// carries. The arm is a message (Single) with a single SignMode varint in field 1; every other
+// field in it is refused, and a mode field appearing twice is refused like any other repeated
+// field. An arm with no mode (an empty Single, or a mode the encoder left as the unset 0) is
+// reported as absent, not parsed, so the caller can distinguish "no mode" from "a mode the KMS
+// does not sign".
+func parseSingleSignMode(input []byte) (mode uint64, present bool, err error) {
+	var seenModeField bool
+	err = walkFields(input, func(tag, wire uint64, value []byte) error {
+		if tag != 1 || wire != 0 {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		if seenModeField {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		seenModeField = true
+		parsed, _, err := decodeVarint(value)
+		if err != nil {
+			return fmt.Errorf("%w: SignerInfo.mode_info: unsupported sign mode", ErrCosmosSignDoc)
+		}
+		if parsed == 0 {
+			// SIGN_MODE_UNSPECIFIED: the arm is present but names no mode.
+			return nil
+		}
+		mode, present = parsed, true
+		return nil
+	})
+	return mode, present, err
 }
 
 func parseFee(input []byte) ([]Coin, uint64, error) {
@@ -399,8 +494,8 @@ func parseFee(input []byte) ([]Coin, uint64, error) {
 }
 
 // parseTxBodyMessages decodes the TxBody envelope and lifts the inner message
-// payloads out of each google.protobuf.Any. Only the message types that policy
-// can meaningfully check (currently /cosmos.bank.v1beta1.MsgSend) are decoded.
+// payloads out of each google.protobuf.Any. Only the message types policy can
+// check are decoded (decodeCosmosMessage); any other type is refused.
 func parseTxBodyMessages(input []byte) ([]CosmosMessage, error) {
 	var messages []CosmosMessage
 	err := walkFields(input, func(tag, wire uint64, value []byte) error {
@@ -411,22 +506,11 @@ func parseTxBodyMessages(input []byte) ([]CosmosMessage, error) {
 		if err != nil {
 			return err
 		}
-		switch typeURL {
-		case "/cosmos.bank.v1beta1.MsgSend":
-			source, destination, amounts, err := decodeMsgSend(inner)
-			if err != nil {
-				return err
-			}
-			messages = append(messages, CosmosMessage{Type: typeURL, Source: source, Destination: destination, Amounts: amounts})
-		case "/cosmos.staking.v1beta1.MsgDelegate":
-			source, destination, amounts, err := decodeMsgDelegate(inner)
-			if err != nil {
-				return err
-			}
-			messages = append(messages, CosmosMessage{Type: typeURL, Source: source, Destination: destination, Amounts: amounts})
-		default:
-			return fmt.Errorf("%w: unsupported message type %q", ErrCosmosSignDoc, typeURL)
+		message, err := decodeCosmosMessage(typeURL, inner, false)
+		if err != nil {
+			return err
 		}
+		messages = append(messages, message)
 		return nil
 	})
 	if err != nil {
@@ -498,11 +582,20 @@ func decodeAny(input []byte) (string, []byte, error) {
 		seenVal bool
 	)
 	err := walkLengthDelimited(input, func(tag uint64, field []byte) error {
+		// A REPEATED type_url OR value IS REFUSED (regalia-kms-bze.1), not resolved last-wins: two
+		// type_urls are two claims about what the bytes are, and the one this parser dispatched on
+		// need not be the one another reader acts on.
 		switch tag {
 		case 1:
+			if seenURL {
+				return fmt.Errorf("%w: Any.type_url appears twice", ErrCosmosSignDoc)
+			}
 			typeURL = string(field)
 			seenURL = true
 		case 2:
+			if seenVal {
+				return fmt.Errorf("%w: Any.value appears twice", ErrCosmosSignDoc)
+			}
 			value = append([]byte(nil), field...)
 			seenVal = true
 		default:
@@ -614,19 +707,19 @@ func decodeCoinAmount(text string) (uint64, error) {
 		if text[index] < '0' || text[index] > '9' {
 			// No sign, no decimal point, no exponent. Cosmos Int is a non-negative integer string;
 			// anything else is a document no conforming encoder produces.
-			return 0, fmt.Errorf("%w: Coin.amount %q is not a decimal integer", ErrCosmosSignDoc, text)
+			return 0, fmt.Errorf("%w: Coin.amount %s is not a decimal integer", ErrCosmosSignDoc, quoted(text))
 		}
 	}
 	if len(text) > 1 && text[0] == '0' {
 		// Canonicality, for the same reason duplicate scalars are refused: two spellings of one
 		// value are two documents that hash differently and mean the same thing, and only one of
 		// them is what an encoder emits.
-		return 0, fmt.Errorf("%w: Coin.amount %q has a leading zero", ErrCosmosSignDoc, text)
+		return 0, fmt.Errorf("%w: Coin.amount %s has a leading zero", ErrCosmosSignDoc, quoted(text))
 	}
 	amount, err := strconv.ParseUint(text, 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%w: Coin.amount %q exceeds the largest expressible per-transaction cap",
-			ErrCosmosSignDoc, text)
+		return 0, fmt.Errorf("%w: Coin.amount %s exceeds the largest expressible per-transaction cap",
+			ErrCosmosSignDoc, quoted(text))
 	}
 	return amount, nil
 }
@@ -689,5 +782,33 @@ func decodeCoin(input []byte) (string, uint64, error) {
 	if denom == "" || !seenAmt {
 		return "", 0, fmt.Errorf("%w: Coin missing denom or amount", ErrCosmosSignDoc)
 	}
+	if !validDenom(denom) {
+		return "", 0, fmt.Errorf("%w: Coin.denom %s is not a denomination the chain accepts", ErrCosmosSignDoc, quoted(denom))
+	}
 	return denom, amount, nil
+}
+
+// validDenom is the Cosmos SDK's ValidateDenom rule, [a-zA-Z][a-zA-Z0-9/:._-]{2,127} (types/coin.go),
+// checked by byte so it is ASCII too (the #806 review, C2). Policy refuses an unknown denom only
+// where it reads one; a coin it never reads (a zero deprecated spend_limit, dropped at parse) would
+// otherwise be signed, and the chain refuses such a coin at DeliverTx, after the fee and sequence
+// are spent.
+func validDenom(denom string) bool {
+	if len(denom) < 3 || len(denom) > 128 {
+		return false
+	}
+	for index := 0; index < len(denom); index++ {
+		c := denom[index]
+		letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if index == 0 {
+			if !letter {
+				return false
+			}
+			continue
+		}
+		if !letter && !(c >= '0' && c <= '9') && c != '/' && c != ':' && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }

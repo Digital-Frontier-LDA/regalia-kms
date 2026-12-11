@@ -515,8 +515,15 @@ def site_check(node, esp):
     on the ESP (what the initrd booted with, measured into PCR 12 and attested to the peers). After a node moves, its
     site-advance writes only the ESP's document; a rootfs file left from the old site would bring up the old site's
     tunnels. So the two must agree on every key both hold (site_compared), and a document that is missing or cannot be
-    read is a refusal, never a pass. Returns the keys compared."""
+    read is a refusal, never a pass. A site whose NTS names cannot be resolved (sitecfg.resolver, regalia-kms-r1s.14) is
+    refused too, by name. Returns the keys compared."""
     from deploy.baremetal import bootcreds
+    # regalia-kms-r1s.14: the NTS servers are names, resolved through this site's outbound "dns" entry (enrolment renders
+    # resolv.conf from it). A site with no such entry, or none for TCP port 53 beside UDP, never authenticates time
+    try:
+        sitecfg.resolver(node.site)
+    except sitecfg.InvalidSite as error:
+        raise Refused("the site configuration %s is refused: %s" % (node.cfg["site"], error))
     path = os.path.join(esp, SITE_ON_ESP)
     raw = _read_regular(path, bootcreds.SITE_MAX_BYTES + 1)
     require(raw is not None, "the measured site document %s is not there: the site configuration cannot be checked against it" % path)

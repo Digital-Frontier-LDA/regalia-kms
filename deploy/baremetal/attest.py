@@ -103,9 +103,10 @@ TPM_GENERATED = 0xFF544347
 ST_ATTEST_QUOTE = 0x8018
 ALG_SHA256, ALG_NULL, ALG_ECDSA, ALG_ECC, CURVE_P256 = 0x000B, 0x0010, 0x0018, 0x0023, 0x0003
 RH_ENDORSEMENT = 0x4000000B
-# fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | restricted | sign, and nothing else:
-# no decrypt (a key that also decrypts is not an attestation key), not duplicable, made in the TPM
+# fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | restricted | sign.
+# Fresh enrolments additionally set noDA. Both templates are sign-only and TPM-bound.
 AK_ATTRIBUTES = 0x00050072
+AK_NODA_ATTRIBUTES = AK_ATTRIBUTES | 0x00000400
 P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 EK_HANDLE, AK_HANDLE = "0x81010001", "0x81010002"
 SIGNING_HANDLE = "0x81010003"           # the node's v4 signing key (signkey.py, #199)
@@ -158,7 +159,7 @@ def public_area(blob, label):
     return area
 
 
-def ak_identity(ak_public):
+def ak_identity(ak_public, *, require_noda=False):
     """An AK's Name and PEM public key, both computed from its public area and never taken on the node's
     word. Refuses anything that is not a restricted, TPM-made, sign-only ECDSA P-256/SHA-256 key."""
     area = public_area(ak_public, "the AK public area")
@@ -166,8 +167,10 @@ def ak_identity(ak_public):
     require(r.u("H") == ALG_ECC, "the AK must be an ECC key")
     require(r.u("H") == ALG_SHA256, "the AK's name algorithm must be SHA-256")
     attributes = r.u("I")
-    require(attributes == AK_ATTRIBUTES, "the AK must be a restricted, sign-only, fixedTPM key made in the TPM "
-            "(attributes 0x%08x, not 0x%08x)" % (attributes, AK_ATTRIBUTES))
+    require(attributes in (AK_ATTRIBUTES, AK_NODA_ATTRIBUTES),
+            "the AK must be a restricted, sign-only, fixedTPM key made in the TPM (attributes 0x%08x)" % attributes)
+    if require_noda:
+        require(attributes == AK_NODA_ATTRIBUTES, "the AK must have noDA for PIN import certification")
     require(r.sized() == b"", "the AK must not carry an auth policy")
     require(r.u("H") == ALG_NULL, "a restricted signing key has no symmetric algorithm")
     require((r.u("H"), r.u("H")) == (ALG_ECDSA, ALG_SHA256), "the AK's scheme must be ECDSA with SHA-256")
@@ -685,13 +688,37 @@ def tpm2(*args, run=subprocess.run):
     require(done.returncode == 0, "tpm2_%s failed: %s" % (args[0], done.stderr.strip()[-300:]))
 
 
+@contextlib.contextmanager
+def _ek_policy(directory, run):
+    session = os.path.join(directory, "session.ctx")
+    tpm2("startauthsession", "--policy-session", "-S", session, run=run)
+    try:
+        tpm2("policysecret", "-S", session, "-c", "e", run=run)
+        yield "session:" + session
+    finally:
+        run(["tpm2_flushcontext", session], capture_output=True)
+
+
+def create_ak(context, public, run=subprocess.run):
+    """Create and load a restricted P-256 AK under the EK with noDA for zero lockout increments."""
+    # tpm2_createak in tpm2-tools 5.7 hard-codes the template without noDA.
+    # Create and Load each authorize the EK through its endorsement policy.
+    with tempfile.TemporaryDirectory(prefix="attest-ak-") as directory:
+        private = os.path.join(directory, "ak.priv")
+        with _ek_policy(directory, run) as policy:
+            tpm2("create", "-C", EK_HANDLE, "-P", policy, "-g", "sha256", "-G", "ecc256:ecdsa-sha256:null",
+                 "-a", hex(AK_NODA_ATTRIBUTES), "-u", public, "-r", private, run=run)
+        with _ek_policy(directory, run) as policy:
+            tpm2("load", "-C", EK_HANDLE, "-P", policy, "-u", public, "-r", private, "-c", context, run=run)
+
+
 def node_init(out_dir, run=subprocess.run):
-    """Create the EK and a restricted ECDSA P-256 AK under it, both persistent; export their public areas."""
+    """Create the EK and a restricted ECDSA P-256 noDA AK under it, both persistent; export their public areas."""
     ek, ak = os.path.join(out_dir, "ek.pub"), os.path.join(out_dir, "ak.pub")
     with tempfile.TemporaryDirectory(prefix="attest-") as d:
         ctx = os.path.join(d, "ak.ctx")
         tpm2("createek", "-c", EK_HANDLE, "-G", "rsa", "-u", ek, run=run)
-        tpm2("createak", "-C", EK_HANDLE, "-c", ctx, "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", ak, run=run)
+        create_ak(ctx, ak, run=run)
         tpm2("evictcontrol", "-C", "o", "-c", ctx, AK_HANDLE, run=run)
         # Production goes through the kernel resource manager (/dev/tpmrm0), which cleans up after each
         # connection; flushing every transient object (-t) there would break the TPM's other users. Only a
@@ -708,25 +735,19 @@ def node_activate(credential_path, secret_path, run=subprocess.run):
     session's context when it ends and loads it in the next. Behind the kernel's resource manager
     (/dev/tpmrm0, a host's TCTI) that holds: tests/test_baremetal_attest_kernel_rm.py activates through
     it (measured 2026-10-03, Linux 6.18, tpm2-tools 5.7). tpm2-abrmd would pass for another reason."""
-    with tempfile.TemporaryDirectory(prefix="attest-") as d:
-        session = os.path.join(d, "session.ctx")
-        tpm2("startauthsession", "--policy-session", "-S", session, run=run)
+    with tempfile.TemporaryDirectory(prefix="attest-") as d, _ek_policy(d, run) as policy:
+        fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        activated = False
         try:
-            tpm2("policysecret", "-S", session, "-c", "e", run=run)
-            fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.close(fd)
-            activated = False
-            try:
-                done = run(["tpm2_activatecredential", "-c", AK_HANDLE, "-C", EK_HANDLE, "-i", credential_path,
-                            "-o", secret_path, "-P", "session:" + session], capture_output=True, text=True)
-                activated = done.returncode == 0
-            finally:
-                if not activated:
-                    os.unlink(secret_path)   # the file this attempt made, so the same path can be retried
-            require(activated, "tpm2_activatecredential failed: this TPM does not hold the EK and AK "
-                    "the credential was made for")
+            done = run(["tpm2_activatecredential", "-c", AK_HANDLE, "-C", EK_HANDLE, "-i", credential_path,
+                        "-o", secret_path, "-P", policy], capture_output=True, text=True)
+            activated = done.returncode == 0
         finally:
-            run(["tpm2_flushcontext", session], capture_output=True)
+            if not activated:
+                os.unlink(secret_path)   # the file this attempt made, so the same path can be retried
+        require(activated, "tpm2_activatecredential failed: this TPM does not hold the EK and AK "
+                "the credential was made for")
 
 
 RECORD_LABEL = b"regalia-enrol/v1/record"

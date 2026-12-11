@@ -13,7 +13,8 @@ class OneNodeTodos(unittest.TestCase):
     def gate(self, *lines):
         text = WORKFLOW.read_text()
         start = text.index("\n", text.index("# dx7.10.2: no step is said as TODO any more"))
-        end = text.index("      - name: Keep the software TPMs", start)
+        # the gate's script ends at the next step: the diagnostics, or (regalia-q84) the recorded-death step before them
+        end = min(i for i in (text.find("      - name: A recorded tpm2-abrmd death", start), text.index("      - name: Keep the software TPMs", start)) if i >= 0)
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "one.log").write_text("".join(line + "\n" for line in lines))
             return subprocess.run(["bash", "-e", "-c", text[start:end]], capture_output=True,

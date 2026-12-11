@@ -20,15 +20,15 @@ concurrency:
 jobs:
   build-test:
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30 # regalia-kms-qj2a: split testgenesis/swtpm into its own job
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
 
-      - name: Install PC/SC dev headers (the -tags piv / OpenPGP cgo build needs libpcsclite)
-        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev
+      - name: Install PC/SC headers and Python cryptography
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev python3-cryptography
 
       - name: gofmt (formatting is not optional)
         run: |
@@ -48,6 +48,18 @@ jobs:
         run: |
           go build ./...
           go build -tags piv ./...
+
+      - name: Check sidecar build version stamps
+        shell: bash
+        run: |
+          sidecar="$RUNNER_TEMP/regalia-sops-kms"
+          default_version="git-$(git rev-parse --verify HEAD)"
+          env -u REGALIA_VERSION tools/build-regalia-sops-kms.sh "$sidecar"
+          v="$("$sidecar" --version)"
+          test "$v" = "$default_version"
+          REGALIA_VERSION=v0.1.0-rc.1+ci tools/build-regalia-sops-kms.sh "$sidecar"
+          v="$("$sidecar" --version)"
+          test "$v" = "v0.1.0-rc.1+ci"
 
       # umask 002, not the runner's 022: t.TempDir() and checked-out files take their mode from
       # the umask, and every loader here refuses group-writable input. Fixtures that only pass
@@ -79,6 +91,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends swtpm swtpm-tools tpm2-tools opensc
           bash e2e/pin-import-swtpm.sh
+
+      - name: the PIN import key certified by the EK-bound AK, against software TPMs (swtpm; #702)
+        # --init-import-key opens the verifier's credential, makes the key and has the AK certify it; importkey.py
+        # verify accepts that with no TPM, and refuses by name a software key with a matching fingerprint, another
+        # TPM's certification, a certification of another object, a missing one and a replay with a fresh answer.
+        # The mutants disable each check in a copy of the tree and require its case to fail. swtpm is installed above.
+        run: |
+          bash e2e/import-key-certify-swtpm.sh
+          bash e2e/import-key-certify-mutants.sh
 
       - name: signed PCR 11 policy for the PIN, against a software TPM (swtpm; stub card)
         # seal-hsm-pin.sh --tpm2-public-key/--tpm2-public-key-pcrs 11 (#57): sealed under PCR 7 plus a
@@ -895,6 +916,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # regalia-kms-bze.1: the console funding-wallet fixtures (internal/policy/testdata/cosmos-msgs) are the bytes
+      # the chain's own generated bindings write -- the Akash fork of the Cosmos SDK and pkg.akt.dev/go, pinned in
+      # tools/cosmosmsgfixtures/go.mod -- never an encoder in this repository. That module has no go.sum: every module
+      # this resolves is checked against the Go checksum database. A mismatch prints both encodings.
+      - name: The console message fixtures are what the upstream bindings generate
+        working-directory: tools/cosmosmsgfixtures
+        run: GOFLAGS=-mod=mod go run . -check ../../internal/policy/testdata/cosmos-msgs
+
       - name: Restore simd built from the pinned commit
         id: simd-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -989,8 +1018,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 mmdebstrap debian-archive-keyring \
             swtpm swtpm-tools tpm2-tools cryptsetup-bin wireguard-tools nftables iproute2 cpio e2fsprogs ovmf dosfstools openssl
-      - name: Build the KMS host image (build-rootfs.sh) at the boot's snapshot
-        run: sudo bash deploy/baremetal/image/build-rootfs.sh --snapshot 20261023T210712Z --go "$(command -v go)" --out "$RUNNER_TEMP/image"
+      - name: Build the KMS image and check the explicit daemon version
+        shell: bash
+        run: |
+          version=v0.1.0-rc.1+ci
+          # The builder checks the installed daemon's version before writing the record.
+          sudo bash deploy/baremetal/image/build-rootfs.sh --snapshot 20261023T210712Z \
+            --go "$(command -v go)" --out "$RUNNER_TEMP/image" --version "$version"
+          jq -e --arg version "$version" '.version == $version' "$RUNNER_TEMP/image/rootfs-build.json"
       - name: The verity /usr boots (install-host.sh's disk, usrhash=, dm-verity, /var in the initrd, A/B, the factory /etc)
         run: sudo REGALIA_DIAG_DIR="$RUNNER_TEMP/unlock-diag" REGALIA_EXPECT_KVM=1 REGALIA_GO="$(command -v go)" REGALIA_BOOT_CASES=verity REGALIA_BOOT_IMAGE="$RUNNER_TEMP/image" REGALIA_BOOT_MIRROR=https://snapshot.debian.org/archive/debian/20261023T210712Z/ REGALIA_BOOT_SECURITY_MIRROR=https://snapshot.debian.org/archive/debian-security/20261023T210712Z/ bash e2e/unlock-boot-qemu.sh
       - name: Keep the software TPM's logs and the consoles
@@ -1223,41 +1258,57 @@ jobs:
       - name: Install the image tools, the software token and the software TPM
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends systemd systemd-ukify systemd-boot-efi sbsigntool openssl softhsm2 \
-            libengine-pkcs11-openssl swtpm swtpm-tools tpm2-tools python3 python3-cryptography cpio dracut-core kmod
-      - name: Fetch Debian's kernel package, unpacked and not installed (the image's .linux)
+          apt-get install -y -qq --no-install-recommends systemd systemd-ukify sbsigntool openssl softhsm2 \
+            libengine-pkcs11-openssl swtpm swtpm-tools tpm2-tools python3 python3-cryptography cpio dracut-core kmod zstd
+      - name: Check boot pin refusals and boot wiring
+        id: boot-guards
         run: |
-          mkdir -p /tmp/kernel && cd /tmp/kernel
-          pkg="$(apt-cache depends linux-image-amd64 | awk '/Depends: linux-image-/{print $2; exit}')"
-          apt-get download "$pkg"
-          sha256sum ./*.deb
-          dpkg -x ./*.deb root
-          ls root/boot/
+          python3 -BEs -m unittest -v \
+            tests.test_baremetal_uki.Build \
+            tests.test_baremetal_uki.InitrdBuildRecord \
+            tests.test_baremetal_uki.Records.test_legacy_rejects_pin_claims_and_v2_requires_matching_claims_for_every_role \
+            tests.test_baremetal_uki.BootPinFile.test_malformed_https_authority_is_rejected_when_loading_the_pin \
+            tests.test_baremetal_rootfs_packages.TheHostsPackages \
+            tests.test_verity_slot_diagnostics.SlotBJournalCommandLine
+      - name: Fetch and verify the pinned boot packages
+        id: boot-packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/boot-inputs
+          python3 -BEs -m deploy.baremetal.bootpins fetch linux /tmp/boot-inputs/linux.deb
+          python3 -BEs -m deploy.baremetal.bootpins fetch stub /tmp/boot-inputs/stub.deb
+          python3 -BEs -m deploy.baremetal.bootpins fetch microcode /tmp/boot-inputs/microcode.pkg.tar.zst
+          python3 -BEs -m deploy.baremetal.bootpins unpack linux /tmp/boot-inputs/linux.deb /tmp/boot-inputs/vmlinuz
+          python3 -BEs -m deploy.baremetal.bootpins unpack stub /tmp/boot-inputs/stub.deb /tmp/boot-inputs/stub
+          python3 -BEs -m deploy.baremetal.bootpins unpack microcode /tmp/boot-inputs/microcode.pkg.tar.zst /tmp/boot-inputs/microcode.img
+          dpkg -x /tmp/boot-inputs/linux.deb /tmp/boot-inputs/kernel
       - name: Build, sign and replay the image on a software TPM
+        id: replay
         shell: bash
         run: |
-          set -o pipefail
-          set -- /tmp/kernel/root/boot/vmlinuz-*
-          LINUX="$1" bash e2e/uki-build.sh | tee "$RUNNER_TEMP/uki.log"
-          grep -q '^uki-build: 42 passed, 0 failed$' "$RUNNER_TEMP/uki.log"
+          set -euo pipefail
+          LINUX=/tmp/boot-inputs/vmlinuz LINUX_PACKAGE=/tmp/boot-inputs/linux.deb \
+            STUB=/tmp/boot-inputs/stub STUB_PACKAGE=/tmp/boot-inputs/stub.deb \
+            MICROCODE=/tmp/boot-inputs/microcode.img MICROCODE_PACKAGE=/tmp/boot-inputs/microcode.pkg.tar.zst \
+            EXPECTED_ASSERTIONS=43 bash e2e/uki-build.sh | tee "$RUNNER_TEMP/uki.log"
+          grep -q '^uki-build: 43 passed, 0 failed$' "$RUNNER_TEMP/uki.log"
           grep '^uki-build: image ' "$RUNNER_TEMP/uki.log" >> "$GITHUB_STEP_SUMMARY"
-      # A MEASUREMENT, NOT A GATE: two runs gave identical bytes and one did not (regalia-kms#57, run
-      # 37080073972), so the answer so far is "not reliably". The step reports, and on a difference names
-      # the first cpio member that differs; it does not fail a PR that touches nothing in the image.
-      - name: Is a dracut initrd reproducible? (a measurement for the build design, regalia-kms#57; does not gate)
-        continue-on-error: true
+      - name: Compare two dracut builds against the pinned kernel
+        id: dracut
         shell: bash
         run: |
-          set -- /tmp/kernel/root/boot/vmlinuz-*
-          kver="${1##*/vmlinuz-}"
-          kmod="/tmp/kernel/root/usr/lib/modules/$kver"
-          [ -d "$kmod" ] || kmod="/tmp/kernel/root/lib/modules/$kver"
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH=1 DRACUT_NO_MKNOD=1
+          kver="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
+          kmod="/tmp/boot-inputs/kernel/usr/lib/modules/$kver"
+          [ -d "$kmod" ] || kmod="/tmp/boot-inputs/kernel/lib/modules/$kver"
           [ -d "$kmod" ] || { echo "no modules directory for $kver in the kernel package"; exit 1; }
           depmod -b "${kmod%/lib/modules/*}" "$kver"
           for n in 1 2; do
-            dracut --force --no-hostonly --no-hostonly-cmdline --reproducible --kver "$kver" --kmoddir "$kmod" "/tmp/initrd-$n.img" > "/tmp/dracut-$n.log" 2>&1 \
+            dracut --force --no-hostonly --no-hostonly-cmdline --reproducible --nohardlink --kver "$kver" --kmoddir "$kmod" "/tmp/initrd-$n.img" > "/tmp/dracut-$n.log" 2>&1 \
               || { tail -30 "/tmp/dracut-$n.log"; exit 1; }
-            sleep 2
+            test -s "/tmp/initrd-$n.img"
           done
           sha256sum /tmp/initrd-1.img /tmp/initrd-2.img | tee -a "$GITHUB_STEP_SUMMARY"
           if cmp -s /tmp/initrd-1.img /tmp/initrd-2.img; then echo "dracut: the two builds are identical" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
@@ -1271,6 +1322,17 @@ jobs:
           done
           { echo "dracut: the two builds DIFFER; first differing members:"; diff /tmp/members-1.txt /tmp/members-2.txt | head -20; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit 1
+      - name: Require extraction, replay and dracut comparison to have run
+        if: ${{ always() }}
+        env:
+          GUARDS_OUTCOME: ${{ steps.boot-guards.outcome }}
+          PACKAGES_OUTCOME: ${{ steps.boot-packages.outcome }}
+          REPLAY_OUTCOME: ${{ steps.replay.outcome }}
+          DRACUT_OUTCOME: ${{ steps.dracut.outcome }}
+        run: |
+          printf 'extraction=%s replay=%s dracut=%s\n' "$PACKAGES_OUTCOME" "$REPLAY_OUTCOME" "$DRACUT_OUTCOME"
+          test "$PACKAGES_OUTCOME/$REPLAY_OUTCOME/$DRACUT_OUTCOME" = success/success/success
+          test "$GUARDS_OUTCOME" = success
 
   # The one check that stands for the whole run: it passes only when every job above succeeded, on a push or on a
   # pull request that is NOT a draft. On a draft it always fails (the heavy jobs did not run), so a draft can never

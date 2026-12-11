@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "policies": [
+    {
+      "id": "console-funding-wallet",
+      "object_id": "console-funding-wallet",
+      "purpose": "cosmos-transaction",
+      "environment": "staging",
+      "operation": "sign",
+      "algorithm": "secp256k1",
+      "content_types": [
+        "application/vnd.cosmos.tx+protobuf"
+      ],
+      "max_payload_bytes": 100000,
+      "max_future_seconds": 300,
+      "required_approvals": 0,
+      "approvers": [],
+      "cosmos": {
+        "chain_ids": [
+          "akashnet-2"
+        ],
+        "account_numbers": [
+          42
+        ],
+        "message_types": [
+          "/cosmos.authz.v1beta1.MsgGrant",
+          "/cosmos.feegrant.v1beta1.MsgGrantAllowance",
+          "/akash.bme.v1.MsgMintACT",
+          "/akash.escrow.v1.MsgAccountDeposit",
+          "/akash.deployment.v1beta4.MsgCreateDeployment",
+          "/cosmos.authz.v1beta1.MsgExec",
+          "/cosmos.authz.v1beta1.MsgRevoke",
+          "/cosmos.feegrant.v1beta1.MsgRevokeAllowance",
+          "/akash.deployment.v1beta4.MsgCloseDeployment",
+          "/akash.deployment.v1beta4.MsgUpdateDeployment",
+          "/akash.market.v1beta5.MsgCreateLease",
+          "/akash.cert.v1.MsgCreateCertificate"
+        ],
+        "sources": [
+          "akash1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+        ],
+        "max_gas_limit": 200000,
+        "max_fee": {
+          "uakt": 5000
+        },
+        "max_per_transaction": {
+          "uakt": 1000000,
+          "uact": 5000000
+        },
+        "max_per_day": {
+          "uakt": 10000000,
+          "uact": 50000000
+        },
+        "message_rules": {
+          "/cosmos.authz.v1beta1.MsgGrant": {
+            "counterparties": [
+              "akash1vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+            ],
+            "authorizations": [
+              "/akash.escrow.v1.DepositAuthorization"
+            ],
+            "scopes": [
+              "deployment"
+            ]
+          },
+          "/cosmos.feegrant.v1beta1.MsgGrantAllowance": {
+            "counterparties": [
+              "akash1vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+            ],
+            "authorizations": [
+              "/cosmos.feegrant.v1beta1.BasicAllowance"
+            ]
+          },
+          "/akash.bme.v1.MsgMintACT": {
+            "counterparties": [
+              "akash1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+            ]
+          },
+          "/akash.escrow.v1.MsgAccountDeposit": {
+            "counterparties": [
+              "akash1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+              "akash1vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+            ],
+            "scopes": [
+              "deployment"
+            ],
+            "deposit_sources": [
+              "grant"
+            ]
+          },
+          "/akash.deployment.v1beta4.MsgCreateDeployment": {
+            "deposit_sources": [
+              "grant"
+            ]
+          },
+          "/cosmos.authz.v1beta1.MsgExec": {
+            "counterparties": [
+              "akash1vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+            ],
+            "inner_types": [
+              "/akash.escrow.v1.MsgAccountDeposit"
+            ]
+          },
+          "/cosmos.authz.v1beta1.MsgRevoke": {
+            "counterparties": [
+              "akash1vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+            ],
+            "authorizations": [
+              "/akash.escrow.v1.MsgAccountDeposit"
+            ],
+            "zero_value": true
+          },
+          "/cosmos.feegrant.v1beta1.MsgRevokeAllowance": {
+            "counterparties": [
+              "akash1vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+            ],
+            "zero_value": true
+          },
+          "/akash.deployment.v1beta4.MsgCloseDeployment": {
+            "zero_value": true
+          },
+          "/akash.deployment.v1beta4.MsgUpdateDeployment": {
+            "zero_value": true
+          },
+          "/akash.market.v1beta5.MsgCreateLease": {
+            "counterparties": [
+              "akash1pppppppppppppppppppppppppppppppppppppp"
+            ],
+            "zero_value": true
+          },
+          "/akash.cert.v1.MsgCreateCertificate": {
+            "zero_value": true
+          }
+        }
+      }
+    }
+  ]
+}

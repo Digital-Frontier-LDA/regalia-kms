@@ -104,6 +104,7 @@ CURRENT LIMITATIONS (stated, not hidden; the cross-cutting list is LIMITATIONS.m
     production hardware yet (#297)."""
 import argparse
 import base64
+import contextlib
 import datetime
 import getpass
 import hashlib
@@ -111,6 +112,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import sys
 import time
 
@@ -529,49 +531,97 @@ def _write_all(fd, data):
         view = view[os.write(fd, view):]
 
 
-def _write_new(path, data, mode=0o644):
-    """A new file, never an existing one replaced, flushed to disk. A write that fails part way (a full disk)
-    removes the file, so no truncated envelope is left that a later run could not replace (regalia-kms-48)."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, mode)
+@contextlib.contextmanager
+def _new_output_parent(path):
+    """Hold the operator-selected output directory through the no-clobber write."""
+    parent, name = os.path.split(path)
+    require(name, "%s does not name a new output file" % path)
+    directory = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise Refused("%s exists: nothing is overwritten" % path)
+        yield directory, name
+    finally:
+        os.close(directory)
+
+
+def _write_new(path, data, mode=0o644, *, dir_fd=None):
+    """Write and flush a new file without replacing an existing one. On failure, remove the partial file
+    or report that cleanup failed (regalia-kms-48)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
     try:
         _write_all(fd, data)
         os.fsync(fd)
+        if dir_fd is not None:
+            os.fsync(dir_fd)
     except BaseException:
-        os.close(fd)
-        os.unlink(path)
+        try:
+            os.unlink(path, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup:
+            print("regalia-manifest: INCOMPLETE output %s could not be removed (%s)" % (path, cleanup), file=sys.stderr)
         raise
-    os.close(fd)
-
-
-def _append_record(state_dir, line):
-    fd = os.open(os.path.join(state_dir, RECORD), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-    try:
-        _write_all(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
-        os.fsync(fd)
     finally:
         os.close(fd)
 
 
+@contextlib.contextmanager
+def _open_record(state):
+    directory = contextlib.nullcontext(state) if isinstance(state, int) else state_dir(state)
+    with directory as parent:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(RECORD, flags, 0o600, dir_fd=parent)
+        try:
+            held = os.fstat(fd)
+            require(stat.S_ISREG(held.st_mode) and held.st_uid == os.geteuid() and held.st_mode & 0o077 == 0,
+                    "the signing record must be a regular file of this user's, mode 0600")
+            # A newly created directory entry must survive a crash before this key is used.
+            os.fsync(parent)
+            yield fd
+        finally:
+            os.close(fd)
+
+
+def _append_record(fd, line):
+    _write_all(fd, (json.dumps(line, sort_keys=True) + "\n").encode())
+    os.fsync(fd)
+    require(os.fstat(fd).st_nlink > 0,
+            "the signing record was unlinked while signing epoch %d (%s): no envelope was written. "
+            "Record this signature by hand in the ceremony log" % (line["epoch"], line["digest"]))
+
+
+@contextlib.contextmanager
 def state_dir(path):
-    """The operator's directory for the signing record and the PIN latch: this user's, 0700."""
-    info = os.stat(path)
-    require(os.path.isdir(path) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
-            "--state-dir %s must be a directory of this user's, mode 0700" % path)
-    return path
+    """Open and hold the operator's private directory for the signing record and PIN latch."""
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(directory)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
+                "--state-dir %s must be a directory of this user's, mode 0700" % path)
+        yield directory
+    finally:
+        os.close(directory)
 
 
+@contextlib.contextmanager
 def signing_state(path, root):
-    """state_dir, and the marker saying whose root's signing record it holds (cardrecord.SIGNING_STATE, #403, agreed with
-    regalia-kms-51 and d9): checked before anything is signed, never written here. The card ceremony, which runs first,
-    writes it (regalia-ceremony offline-keys --first-card-record); `propose --genesis` already needs its card record
-    there. So a directory with NO marker is refused, and so is one naming another root: a second, separate log of the
-    root's uses would each look gapless (d9: there is no legitimate sequence that starts one here). The genesis root is
-    one key (D28): a pin naming several (a rollover) is refused, a stated limitation."""
-    state_dir(path)
+    """Hold the directory whose marker names the pinned root (#403) through the signature and its audit append."""
+    with state_dir(path) as directory:
+        _check_state_marker(directory, path, root)
+        yield directory
+
+
+def _check_state_marker(directory, path, root):
+    """The card ceremony creates the marker. Only one root's pinned signing history is accepted."""
     entries = membership.root_entries(root)
     require(len(entries) == 1, "a signing state directory is one root's: the pinned root names %d keys (a root rollover is not "
             "modelled)" % len(entries))
-    held = cardrecord._read_own(path, cardrecord.SIGNING_STATE, 4096, "the state directory's marker %s" % cardrecord.SIGNING_STATE)
+    held = cardrecord._read_own(directory, cardrecord.SIGNING_STATE, 4096, "the state directory's marker %s" % cardrecord.SIGNING_STATE)
     require(held is not None, "--state-dir %s has no %s: it is not the root's signing state (the card ceremony makes it; wrong "
             "--state-dir?), and nothing is signed" % (path, cardrecord.SIGNING_STATE))
     try:
@@ -582,17 +632,16 @@ def signing_state(path, root):
     membership.exact(state, ("schema", "root"), "the state directory's marker")
     require(state["schema"] == cardrecord.SIGNING_STATE_SCHEMA, "the state directory's marker is not a %s" % cardrecord.SIGNING_STATE_SCHEMA)
     require(state["root"] == entries[0][1], "--state-dir %s is another root's signing state: nothing is signed" % path)
-    return path
 
 
-def token_signer(uri, module, opensc_conf, pin, latch_path, pkcs11=None):
+def token_signer(uri, module, opensc_conf, pin, latch_path, pkcs11=None, *, latch_dir_fd=None):
     """The token the URI names, opened through p11sign.Pkcs11Signer (#262) with the operator's opt-ins."""
     from deploy.baremetal import p11sign
     attributes = p11uri.parse(uri, "--key")
     require(module.startswith("/"), "--module must be an absolute path")
     return p11sign.Pkcs11Signer(module, attributes["serial"], p11uri.key_id(attributes), None, opensc_conf=opensc_conf,
                                   pkcs11=pkcs11, latch_path=latch_path, label=attributes["token"], only_token=True,
-                                  key_label=attributes.get("object"), pin=pin)
+                                  key_label=attributes.get("object"), pin=pin, latch_dir_fd=latch_dir_fd)
 
 
 class OfflineSigner:
@@ -668,9 +717,37 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
         membership.transition(current, candidate, signer_role)
         require(candidate["epoch"] == current["epoch"] + 1, "the proposal is epoch %d, already in the chain" % candidate["epoch"])
         judged = measurement_step(current, candidate, step)                                     # 2a
-    for path in (out,) + ((chain_out,) if chain_out else ()):
-        require(not os.path.lexists(path), "%s exists: nothing is overwritten" % path)
     require(not offline or signer_role == "root", "--key-fd is the offline root's: a revocation key signs on its token")
+    with contextlib.ExitStack() as opened:
+        out_dir, out_name = opened.enter_context(_new_output_parent(out))
+        if chain_out:
+            chain_dir, chain_name = opened.enter_context(_new_output_parent(chain_out))
+        record = opened.enter_context(_open_record(state))
+        envelope = _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis)
+        payload = membership.canonical(envelope) + b"\n"
+        try:
+            _write_new(out_name, payload, dir_fd=out_dir)
+        except (OSError, Refused, KeyboardInterrupt) as error:
+            # Only the verified public manifest, signer public key and signature are in the envelope.
+            print("-----BEGIN REGALIA MANIFEST ENVELOPE-----\n" + payload.decode("ascii")
+                  + "-----END REGALIA MANIFEST ENVELOPE-----", file=sys.stderr, flush=True)
+            raise Refused("the signature for epoch %d was recorded in the audit (manifest digest %s). The signed envelope %s "
+                          "could not be written (%s). Preserve the audit record, proposal and any input chain for the ceremony owner. "
+                          "Save the signed envelope printed to stderr and verify it against the audit digest. Stop the ceremony and "
+                          "do not sign this epoch again" % (candidate["epoch"], membership.digest(candidate), out,
+                                                           str(error) or type(error).__name__)) from None
+        if chain_out:
+            try:
+                _write_new(chain_name, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n", dir_fd=chain_dir)
+            except (OSError, Refused, KeyboardInterrupt) as error:
+                raise Refused("the signed envelope %s was written and its signature recorded. --chain-out %s could not be "
+                              "written (%s). To recover, append the envelope to the verified input chain by hand and do not sign this "
+                              "epoch again" % (out, chain_out, str(error) or type(error).__name__)) from None
+    say("signed epoch %d: %s" % (candidate["epoch"], out))
+    return envelope
+
+
+def _sign_and_record(current, root, candidate, signer_role, open_signer, confirm, record, say, pin_source, judged, genesis):
     signer = open_signer()                                                                     # 3, 4
     public = signer.public()
     check_signer_key(current, root, signer_role, public, getattr(signer, "alg", "ecdsa-p256"))
@@ -690,6 +767,7 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
             "approved image)" % ", ".join(judged["locked_out"]) if judged["locked_out"] else ""))
     typed = confirm("type the new epoch and the first 8 hex digits of the digest (e.g. %d abcd1234): " % candidate["epoch"]).split()
     require(typed == [str(candidate["epoch"]), digest[:8]], "the confirmation does not match: nothing was signed")
+    require(os.fstat(record).st_nlink > 0, "the signing record was unlinked before signing: nothing was signed")
     message = membership.DOMAIN + membership.canonical(candidate)                              # 6
     signature = signer.sign(message)
     envelope = {"manifest": candidate, "signature": {"signer": signer_role, "key": public, "sig": signature.hex()}}
@@ -713,19 +791,14 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
             line["provenance"] = signer.provenance                 # "offline-keys session <ID>": the ceremony's record names it too
         if genesis:
             line["genesis"] = True
-        _append_record(state, line)
-    except OSError as unrecorded:
+        _append_record(record, line)
+    except (OSError, Refused) as unrecorded:
         if failed is not None:            # both: say both (regalia-kms-95)
             raise Refused("the token's signature did not verify (%s) AND it could not be recorded (%s): nothing was written; "
                           "note this signature by hand in the ceremony log" % (reason, unrecorded)) from None
         raise
     if failed is not None:
         raise failed
-    data = membership.canonical(envelope) + b"\n"
-    _write_new(out, data)
-    if chain_out:
-        _write_new(chain_out, json.dumps(chain + [envelope], sort_keys=True).encode() + b"\n")
-    say("signed epoch %d: %s" % (candidate["epoch"], out))
     return envelope
 
 
@@ -924,9 +997,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "clear-pin-latch":
-            path = os.path.join(state_dir(args.state_dir), LATCH)
-            require(os.path.exists(path), "no PIN latch in %s" % args.state_dir)
-            os.unlink(path)
+            with state_dir(args.state_dir) as directory:
+                try:
+                    os.unlink(LATCH, dir_fd=directory)
+                except FileNotFoundError:
+                    raise Refused("no PIN latch in %s" % args.state_dir) from None
+                os.fsync(directory)
             print("PIN latch cleared; the token's counter may still be low: one correct login resets it")
             return 0
         root = root_key(args.root_key)
@@ -945,9 +1021,9 @@ def main(argv=None):
                     and args.opensc_conf is None, "--genesis is signed by the offline root: --key-fd and --offline-session only")
             require(not (args.old or args.new or args.state or args.emergency or args.locked_out), "--genesis takes no measurements step")
             provenance = keyfd.session(args.offline_session)
-            sign([], root, None, read_json(args.proposal, membership.MAX_BYTES), args.signer, lambda: OfflineSigner(args.key_fd, provenance),
-                 keyfd.tty_line, args.out, signing_state(args.state_dir, root), args.chain_out, pin_source="none (offline key)", offline=True,
-                 genesis=True)
+            with signing_state(args.state_dir, root) as state:
+                sign([], root, None, read_json(args.proposal, membership.MAX_BYTES), args.signer, lambda: OfflineSigner(args.key_fd, provenance),
+                     keyfd.tty_line, args.out, state, args.chain_out, pin_source="none (offline key)", offline=True, genesis=True)
             return 0
         if args.command == "sign":
             require(args.chain is not None and args.expected_epoch is not None, "give --chain and --expected-epoch (or --genesis)")
@@ -974,20 +1050,20 @@ def main(argv=None):
         if args.command == "diff":
             print("\n".join(diff(current, candidate)))
             return 0
-        state = signing_state(args.state_dir, root)
-        if args.key_fd is not None:                      # the offline root: no token, no PIN; the descriptor and the session
-            require(args.key is None and args.module is None and args.pin_env is None and args.opensc_conf is None,
-                    "--key-fd is not given with --key, --module, --pin-env or --opensc-conf")
-            provenance = keyfd.session(args.offline_session)
-            sign(chain_doc, root, args.expected_epoch, candidate, args.signer, lambda: OfflineSigner(args.key_fd, provenance),
-                 keyfd.tty_line, args.out, state, args.chain_out, pin_source="none (offline key)", step=_step(args), offline=True)
-            return 0
-        require(args.key and args.module and args.offline_session is None, "give --key and --module (a token), or --key-fd and "
-                "--offline-session (the offline root)")
-        pin = _pin_reader(args.pin_env)                  # before any token is opened
-        sign(chain_doc, root, args.expected_epoch, candidate, args.signer,
-             lambda: token_signer(args.key, args.module, args.opensc_conf, pin, os.path.join(state, LATCH)),
-             input, args.out, state, args.chain_out, pin_source="env (test)" if args.pin_env else "terminal", step=_step(args))
+        with signing_state(args.state_dir, root) as state:
+            if args.key_fd is not None:                  # the offline root: no token, no PIN; the descriptor and the session
+                require(args.key is None and args.module is None and args.pin_env is None and args.opensc_conf is None,
+                        "--key-fd is not given with --key, --module, --pin-env or --opensc-conf")
+                provenance = keyfd.session(args.offline_session)
+                sign(chain_doc, root, args.expected_epoch, candidate, args.signer, lambda: OfflineSigner(args.key_fd, provenance),
+                     keyfd.tty_line, args.out, state, args.chain_out, pin_source="none (offline key)", step=_step(args), offline=True)
+                return 0
+            require(args.key and args.module and args.offline_session is None, "give --key and --module (a token), or --key-fd and "
+                    "--offline-session (the offline root)")
+            pin = _pin_reader(args.pin_env)              # before any token is opened
+            sign(chain_doc, root, args.expected_epoch, candidate, args.signer,
+                 lambda: token_signer(args.key, args.module, args.opensc_conf, pin, LATCH, latch_dir_fd=state),
+                 input, args.out, state, args.chain_out, pin_source="env (test)" if args.pin_env else "terminal", step=_step(args))
         return 0
     except (Refused, attest.Refused, OSError, ValueError) as error:
         print("regalia-manifest: refused: %s" % error, file=sys.stderr)

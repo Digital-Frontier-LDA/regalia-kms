@@ -666,10 +666,13 @@ func policyOperandRows() []operandLeaf {
 			},
 		},
 		{
-			file:      "policy.go",
-			guard:     "if _, ok := policy.messages[message.Type]; !ok || len(message.Amounts) == 0 {",
-			operand:   "len(message.Amounts) == 0",
-			direction: "(false && len(message.Amounts) == 0)",
+			// regalia-kms-bze.2 moved this operand out of validateCosmos into messageShapeAllowed, which
+			// judges every message type's shape; for MsgSend and MsgDelegate it is the same refusal, now
+			// written as the positive form in an && chain, so its narrowing direction is (true || ...).
+			file:      "cosmos_message_rules.go",
+			guard:     "return len(message.Amounts) != 0 && message.Authorization == \"\" && len(message.Scopes) == 0 &&",
+			operand:   "len(message.Amounts) != 0",
+			direction: "(true || len(message.Amounts) != 0)",
 			verdict:   verdictCovered,
 			why: "The message-type sibling is covered by TestCosmosPolicyRejectsEveryControlledDimension; " +
 				"a message of an allowed type carrying no coins was never presented. Such a message " +

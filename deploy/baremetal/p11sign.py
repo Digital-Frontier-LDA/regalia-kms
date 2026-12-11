@@ -7,7 +7,8 @@ import hashlib
 import json
 import os
 import re
-import tempfile
+import secrets
+import stat
 import time
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -75,7 +76,7 @@ class Pkcs11Signer:
     PIN_LOW = ("CKF_USER_PIN_COUNT_LOW", "CKF_USER_PIN_FINAL_TRY", "CKF_USER_PIN_LOCKED")
 
     def __init__(self, module, serial, key_id, pin_credential, opensc_conf=None, credentials=None, pkcs11=None, latch_path=None,
-                 label=None, only_token=False, key_label=None, pin=None, alg="ecdsa-p256"):
+                 label=None, only_token=False, key_label=None, pin=None, alg="ecdsa-p256", *, latch_dir_fd=None):
         if pkcs11 is None:
             import PyKCS11 as pkcs11
         require(alg in self.ALGS, "the key's algorithm is one of %s" % ", ".join(self.ALGS))
@@ -86,8 +87,12 @@ class Pkcs11Signer:
         self.label, self.only_token, self.key_label, self.pin_source = label, only_token, key_label, pin
         self.credentials = credentials or os.environ.get("CREDENTIALS_DIRECTORY")
         self.pin_credential = pin_credential
-        self.latch_path, self.on_latch = latch_path, None
-        self.latched = _read_latch(latch_path)
+        if latch_dir_fd is not None:
+            require(latch_path and latch_path == os.path.basename(latch_path) and latch_path not in (".", ".."),
+                    "the descriptor-relative PIN latch must have a single file name")
+        # A caller supplying a directory descriptor keeps it open for the signer's lifetime.
+        self.latch_path, self.latch_dir_fd, self.on_latch = latch_path, latch_dir_fd, None
+        self.latched = _read_latch(latch_path, dir_fd=latch_dir_fd)
         if opensc_conf:
             os.environ["OPENSC_CONF"] = opensc_conf         # read by OpenSC when the module loads, below
         self.lib = pkcs11.PyKCS11Lib()
@@ -180,7 +185,7 @@ class Pkcs11Signer:
     def _latch(self, reason):
         self.latched = {"reason": reason, "serial": self.serial, "at": int(time.time())}
         if self.latch_path:
-            _write_latch(self.latch_path, self.latched)
+            _write_latch(self.latch_path, self.latched, dir_fd=self.latch_dir_fd)
         if self.on_latch:
             self.on_latch(self.latched)
 
@@ -234,33 +239,55 @@ WAY_OUT = ("fix the credential, reset the token's counter with one correct login
            "right PIN), then the tool's `clear-pin-latch`, and try again")
 
 
-def _read_latch(path):
+def _read_latch(path, *, dir_fd=None):
     """The persisted PIN latch, or None. One that cannot be read as a latch is treated as one: a damaged
     file never re-opens the way to the PIN."""
     if not path:
         return None
     try:
-        with open(path, "rb") as f:
-            latch = json.loads(f.read(4096))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = os.open(path, flags, dir_fd=dir_fd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return {"reason": "an unreadable pin-latch.json"}
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                raw = f.read(4097)
+            if len(raw) > 4096:
+                return {"reason": "an unreadable pin-latch.json"}
+            latch = json.loads(raw)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
         return {"reason": "an unreadable pin-latch.json"}
-    return latch if isinstance(latch, dict) else {"reason": "an unreadable pin-latch.json"}
+    return latch if isinstance(latch, dict) and latch else {"reason": "an unreadable pin-latch.json"}
 
 
-def _write_latch(path, latch):
-    directory = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".pin-latch-")
+def _write_latch(path, latch, *, dir_fd=None):
+    """Make and replace the latch atomically inside one open directory."""
+    if dir_fd is None:
+        parent, name = os.path.split(os.path.abspath(path))
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            _write_latch(name, latch, dir_fd=directory)
+        finally:
+            os.close(directory)
+        return
+    data = json.dumps(latch, sort_keys=True).encode()
+    tmp = ".pin-latch-" + secrets.token_hex(16)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(tmp, flags, 0o600, dir_fd=dir_fd)
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, json.dumps(latch, sort_keys=True).encode())
-        os.fsync(fd)
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     finally:
-        os.close(fd)
-    os.rename(tmp, path)
-    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+    os.fsync(dir_fd)

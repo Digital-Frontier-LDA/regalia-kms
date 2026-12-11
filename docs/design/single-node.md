@@ -206,7 +206,8 @@ The ones that decide the design:
     - The owner's tool issues each restore epoch once, so restoring one snapshot twice gives two different epochs. Only one of the two nodes can be the cluster's live node (4.1).
   - The collector's spend audit (`spendaudit.py`) then detects a re-spent approval. It does not prevent one.
   - **Boot guard** (regalia-kms-dx7.26): a host with no live etcd history (a replacement disk, or a lost-disk restore under way) holds both `regalia-etcd` and `regalia-kms` skipped at every boot while `/etc/regalia/restore-pending` exists. Otherwise etcd (`initial-cluster-state: new`) would form an empty cluster and the daemon would serve it at state epoch 0.
-    - `enrol commit` writes the marker under `single-node` unless `--bootstrap` (genesis) is given. `restore.py run` writes it with no live store, and `restore.py mark-pending` writes it by hand.
+    - `enrol commit` writes the marker under `single-node` for a replacement past epoch 1. `restore.py run` writes it with no live store, and `restore.py mark-pending` writes it by hand.
+    - Epoch-1 single-node lost-disk re-enrolment is refused. Revocation and replacement (#76) is the intended path. On a surviving TPM it requires a retire/re-anchor step that is not yet proven (regalia-kms-s6fu).
     - The restore's `/run` drop-in lifts it for etcd on staging. Only the restore's exchange removes it (`deploy/baremetal/ETCD.md`).
     - Recovery (dx7.7) never removes it. Monitoring (dx7.9) should alert while it exists.
 

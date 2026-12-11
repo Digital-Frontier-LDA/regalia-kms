@@ -73,6 +73,10 @@ type fileCosmosPolicy struct {
 	MaxFee            map[string]uint64 `json:"max_fee"`
 	MaxPerTransaction map[string]uint64 `json:"max_per_transaction"`
 	MaxPerDay         map[string]uint64 `json:"max_per_day"`
+	// message_rules (regalia-kms-bze.2): one entry per listed type other than MsgSend and MsgDelegate.
+	// DisallowUnknownFields reaches into each rule, so a misspelt dimension refuses to load rather than
+	// loading as an empty one.
+	MessageRules map[string]CosmosMessageRule `json:"message_rules,omitempty"`
 }
 
 func Load(reader io.Reader) ([]Policy, string, error) {
@@ -119,6 +123,7 @@ func Load(reader io.Reader) ([]Policy, string, error) {
 				Sources:     input.Cosmos.Sources,
 				MaxGasLimit: input.Cosmos.MaxGasLimit, MaxFee: input.Cosmos.MaxFee,
 				MaxPerTransaction: input.Cosmos.MaxPerTransaction, MaxPerDay: input.Cosmos.MaxPerDay,
+				MessageRules: input.Cosmos.MessageRules,
 			}
 		}
 		policies = append(policies, output)

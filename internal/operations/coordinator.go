@@ -398,12 +398,21 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		Environment: request.Context.Environment, Nonce: request.Context.Nonce,
 		ExpiresAt: request.Context.ExpiresAt, Payload: approvalPayload(request), Signer: coordinator.nodeID,
 	})
-	if contentType == policy.CosmosSignDocContentType {
-		parsed, err := policy.ParseCosmosSignDoc(request.Data)
+	// THE CONTENT TYPE SELECTS THE CHAIN (docs/design/chain-signing-dispatch.md, regalia-kms-bze.8).
+	// A chain payload is parsed in full before policy; a chain this build cannot parse is refused here,
+	// before anything is reserved or signed. The Cosmos row is exactly ParseCosmosSignDoc, with the
+	// same refusal outcome as before.
+	if _, chain := policy.ChainContentFor(contentType); chain {
+		transaction, err := policy.ParseChainTransaction(contentType, request.Data)
+		if errors.Is(err, policy.ErrChainUnsupported) {
+			coordinator.recordOrCount(ctx, request, route, "deny", "policy-chain-unsupported", started, false, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("INVALID_ARGUMENT", http.StatusBadRequest, false)
+		}
 		if err != nil {
 			coordinator.recordOrCount(ctx, request, route, "deny", "policy-cosmos-malformed", started, false, policyRequest.VerifiedApprovers)
 			return api.Result{}, failure("INVALID_ARGUMENT", http.StatusBadRequest, false)
 		}
+		parsed := transaction.Cosmos
 		policyRequest.Cosmos = parsed
 		// A SIGNATURE ONLY COUNTS IF IT CAN BE CHECKED AGAINST A KEY THE TOKEN DOES NOT CHOOSE
 		// (regalia-kms-35b AC4): the SignDoc's own signer key, or the binding's pin. With neither,
@@ -448,18 +457,24 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		}
 		var backendErr error
 		data := request.Data
-		cosmos := contentType == "application/vnd.cosmos.tx+protobuf"
-		if cosmos {
-			// THE DIGEST A VERIFIER RECOMPUTES. ParseCosmosSignDoc refused every encoding but the
-			// canonical one, so request.Data is the canonical SignDoc and sha256 of it is what a
-			// chain checks the signature against. The token signs it with pre-hashed ECDSA
-			// (CKM_ECDSA), which hashes nothing further (regalia-kms-35b).
-			digest := sha256.Sum256(data)
-			data = digest[:]
+		content, chain := policy.ChainContentFor(contentType)
+		if chain {
+			// WHAT THE TOKEN SIGNS IS DERIVED HERE, NEVER CHOSEN BY THE CALLER. For a Cosmos SignDoc it
+			// is the digest a verifier recomputes: ParseChainTransaction refused every encoding but the
+			// canonical one, so request.Data is the canonical SignDoc and sha256 of it is what a chain
+			// checks the signature against. The token signs it with pre-hashed ECDSA (CKM_ECDSA), which
+			// hashes nothing further (regalia-kms-35b). A raw-message chain (Ed25519) is handed the
+			// payload itself.
+			data = content.SigningBytes(data)
 		}
 		output, outputType, backendErr = coordinator.hardware.Execute(operationCtx, route, request.Operation, request.Format, contentType, data, request.EnvelopeAAD)
-		if backendErr != nil || !cosmos {
+		if backendErr != nil || !chain {
 			return backendErr
+		}
+		// A CHAIN SIGNATURE WITH NO VERIFIER IS NEVER SUCCESS. Only Cosmos has one in this build, and
+		// every other chain is refused before policy; this is the second lock should that change.
+		if content.Chain != policy.ChainCosmos || policyRequest.Cosmos == nil {
+			return errCosmosSignatureUnverified
 		}
 		// A COSMOS SIGNATURE IS VERIFIED BEFORE IT COUNTS (regalia-kms-35b): see verifyCosmosSignature.
 		// The key is read inside the same run, from the same route, so it is the key of the binding

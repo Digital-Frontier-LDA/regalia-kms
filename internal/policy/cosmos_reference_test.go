@@ -252,7 +252,7 @@ func TestAnInvalidUTF8AmountIsRefusedAndShownRaw(t *testing.T) {
 // enough to catch that, which is precisely why it would have surfaced later, in whichever fixture
 // first crossed the boundary, as an unexplained decode failure.
 func TestACoinWithALongFieldIsStillFramedCorrectly(t *testing.T) {
-	long := strings.Repeat("d", 200)
+	long := strings.Repeat("d", 128) // a 128-byte length needs a two-byte varint; 128 is the longest valid denom
 	denom, amount, err := decodeCoin(coinBytes(long, "1000000"))
 	if err != nil {
 		t.Fatalf("DEFECT: a Coin whose denom exceeds 127 bytes did not decode (%v) — its length "+

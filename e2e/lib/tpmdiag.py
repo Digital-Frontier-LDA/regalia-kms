@@ -10,12 +10,16 @@ the harnesses keep in their failures, and every refusal ends with the TPM's own 
 (0x903) is read from there. Redirecting it to a file would hide it.
 The CI jobs upload these on failure (.github/actions/tpm-diagnostics). Test TPMs only: no production key passes here.
 """
+import json
 import os
 import shutil
 import subprocess
 
 LOG_LEVEL = 20
 KEEP_DIR = "/tmp/regalia-tpm-diagnostics"   # outlives a harness that removes its work directory; the CI action reads /tmp
+# regalia-q84 (review F2 on #800): written beside the kept logs when a fixture tpm2-abrmd died, even on a run that passed;
+# the jobs' "A recorded tpm2-abrmd death" step finds it (at most two levels under KEEP_DIR) and runs the diagnostics step
+DEATHS = "abrmd-deaths.json"
 
 
 def log_arg(path):
@@ -38,6 +42,19 @@ def keep(files, label, root=KEEP_DIR, environ=None):
             shutil.copyfile(path, target)
             kept.append(target)
     return kept
+
+
+def keep_deaths(evidence, label, root=KEEP_DIR, environ=None):
+    """regalia-q84: the fixture's tpm2-abrmd deaths (Cluster.abrmd_evidence) as root/label/DEATHS, under keep()'s rule (CI
+    or REGALIA_KEEP_TPM_LOGS=1 only), so a job keeps the TPM logs of a run whose death recovered. Returns its path or None."""
+    environ = os.environ if environ is None else environ
+    if not evidence or not (environ.get("RUNNER_ENVIRONMENT") or environ.get("REGALIA_KEEP_TPM_LOGS") == "1"):
+        return None
+    target = os.path.join(root, label, DEATHS)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w") as f:
+        json.dump(evidence, f, indent=1, sort_keys=True)
+    return target
 
 
 def _first_line(argv):

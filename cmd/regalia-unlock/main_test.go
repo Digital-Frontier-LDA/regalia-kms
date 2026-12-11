@@ -647,6 +647,9 @@ func TestOnlyARestrictedP256AttestationKeyIsAccepted(t *testing.T) {
 		copy(out[offset:], value)
 		return sized(out)
 	}
+	if name, key, err := akIdentity(patched(4, 0x00, 0x05, 0x04, 0x72)); err != nil || len(name) != 34 || key == nil {
+		t.Fatalf("rejected a noDA attestation key: %v", err)
+	}
 	for reason, public := range map[string][]byte{
 		"a decrypting key (attributes)":      patched(4, 0x00, 0x06, 0x00, 0x72),
 		"not restricted":                     patched(4, 0x00, 0x04, 0x00, 0x72),

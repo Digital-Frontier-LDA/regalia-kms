@@ -70,10 +70,12 @@ func TestAnEngineWithNoPoliciesIsNeverReady(t *testing.T) {
 // so a reporter keyed on the object alone would name the wrong one — and it would name it
 // confidently, which is worse than saying nothing.
 func TestGoverningPolicyIDResolvesByObjectAndOperationTogether(t *testing.T) {
+	// Wrap and unwrap carry opaque key material, not SignDocs: since regalia-kms-bze.2 a policy listing
+	// the SignDoc content type with no Cosmos section refuses to load (no blind Cosmos signing).
 	wrap := basePolicy()
-	wrap.ID, wrap.Operation, wrap.Cosmos = "wrap-policy", "wrap", nil
+	wrap.ID, wrap.Operation, wrap.Cosmos, wrap.ContentTypes = "wrap-policy", "wrap", nil, []string{"application/octet-stream"}
 	unwrap := basePolicy()
-	unwrap.ID, unwrap.Operation, unwrap.Cosmos = "unwrap-policy", "unwrap", nil
+	unwrap.ID, unwrap.Operation, unwrap.Cosmos, unwrap.ContentTypes = "unwrap-policy", "unwrap", nil, []string{"application/octet-stream"}
 
 	engine, err := New([]Policy{wrap, unwrap}, &reportingState{ready: true}, func() time.Time { return time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC) })
 	if err != nil {
