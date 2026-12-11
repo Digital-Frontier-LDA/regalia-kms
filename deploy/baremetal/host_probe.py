@@ -1425,20 +1425,28 @@ def firewall(host):
         return False, "the table inet regalia_kms is not loaded (nft -f the firewall.py output)"
     try:
         items = json.loads(out).get("nftables", [])
-        chains = {c["chain"].get("hook"): c["chain"] for c in items if "chain" in c}
-        flags = [t["table"].get("flags") for t in items if "table" in t]
+        all_chains = [c["chain"] for c in items if isinstance(c, dict) and isinstance(c.get("chain"), dict)]
+        flags = [t["table"].get("flags") for t in items if isinstance(t, dict) and isinstance(t.get("table"), dict)]
     except (ValueError, AttributeError):
         return False, "cannot parse nft -j output"
     # A dormant table still lists its chains, but they are detached from the hooks and filter nothing.
     if any(f and "dormant" in (f if isinstance(f, list) else [f]) for f in flags):
         return False, "inet regalia_kms is loaded but DORMANT: its chains filter nothing (nft add table inet regalia_kms '{ flags ; }')"
-    bad = [h for h in ("input", "output", "forward") if (chains.get(h) or {}).get("policy") != "drop"]
+    # Identify base chains by their HOOK (type filter hook <h>), not by literal chain name.
+    bad = []
+    for h in ("input", "output", "forward"):
+        h_chains = [c for c in all_chains if c.get("hook") == h]
+        if not h_chains or any(c.get("policy") != "drop" for c in h_chains):
+            bad.append(h)
     if bad:
         return False, "inet regalia_kms is loaded, but %s %s not on policy drop" % (", ".join(bad), "is" if len(bad) == 1 else "are")
+    output_chains = {c.get("name") for c in all_chains if c.get("hook") == "output" and c.get("name")}
     # q-20 (#791 independent review, MUST 5): a host enrolled before q-20 keeps its old "ssh: admin only" rule, in the
     # kernel and in the fragment on /var that every boot reloads, until the fragment is re-rendered. Neither may admit
-    # TCP :22: the loaded rules are read from nft -j, the persisted fragment from /var.
-    live = [r["rule"] for r in items if isinstance(r, dict) and isinstance(r.get("rule"), dict) and _admits_ssh(r["rule"])]
+    # inbound TCP :22 (output-hook chains are checked against site.json egress policy below, so an explicitly declared
+    # outbound TCP 22 destination passes).
+    live = [r["rule"] for r in items if isinstance(r, dict) and isinstance(r.get("rule"), dict)
+            and r["rule"].get("chain") not in output_chains and _admits_ssh(r["rule"])]
     if live:
         return False, "the loaded inet regalia_kms still admits TCP :%d (%s): re-render, load and persist the fragment (q-20 rollout, README)" % (
             SSH_PORT, "; ".join("%s chain, handle %s%s" % (r.get("chain"), r.get("handle"), ", %r" % r["comment"] if r.get("comment") else "")
@@ -1446,27 +1454,28 @@ def firewall(host):
     persisted = host.read(PERSISTED_FIREWALL)
     if persisted is None:
         return False, "the persisted ruleset %s cannot be read: the next boot's firewall is unknown" % PERSISTED_FIREWALL
-    lacking = _persisted_default_deny(persisted)
+    parsed = _parse_persisted_ruleset(persisted)
+    lacking = _persisted_default_deny(parsed)
     if lacking:
         return False, ("the persisted ruleset %s does not keep the next boot default-deny: %s (every boot flushes the "
                        "ruleset and loads this file; re-render it from firewall.py)" % (PERSISTED_FIREWALL, lacking))
-    stale = [rule for rule in _logical_rules(persisted) if _text_admits_ssh(rule)]
+    stale = [rule for rule in _persisted_non_output_rules(parsed) if _text_admits_ssh(rule)]
     if stale:
         return False, "the persisted ruleset %s still admits TCP :%d (%s): the next boot would load it back (q-20 rollout, README)" % (
             PERSISTED_FIREWALL, SSH_PORT, "; ".join(stale))
     # q-20 rescope (C4 & C5, regalia-kms-r1s.12): egress is limited to the rendered site.json outbound entries
     # (plus time.nts, loopback, established/related, path MTU ICMP, and service_mesh if configured), checked
-    # semantically (order-independently) against both the loaded nft -j output chain and the persisted fragment.
+    # semantically against both every loaded output-hook chain and the persisted output-hook chains, including
+    # rule placement relative to the interface and IPv6 drops.
     policy, err = _egress_policy(host)
     if policy is None:
         return False, err
-    bad_live_egress = [r["rule"] for r in items if isinstance(r, dict) and isinstance(r.get("rule"), dict)
-                       and r["rule"].get("chain") == "output" and not _loaded_egress_allowed(r["rule"], policy)]
+    bad_live_egress = _loaded_egress_violations(items, output_chains, policy)
     if bad_live_egress:
         return False, "the loaded inet regalia_kms output chain admits egress outside %s (%s)" % (
             SITE_CONFIG, "; ".join("handle %s%s" % (r.get("handle"), ", %r" % r["comment"] if r.get("comment") else "")
                                    for r in bad_live_egress))
-    bad_persisted_egress = _persisted_egress_violations(persisted, policy)
+    bad_persisted_egress = _persisted_egress_violations(parsed, policy)
     if bad_persisted_egress:
         return False, "the persisted ruleset %s output chain admits egress outside %s (%s)" % (
             PERSISTED_FIREWALL, SITE_CONFIG, "; ".join(bad_persisted_egress))
@@ -1531,24 +1540,223 @@ def _split_statements(line):
     return [p for p in parts if p] or [""]
 
 
-def _persisted_default_deny(text):
-    """Why the fragment every boot loads (the boot flushes the ruleset and includes it, README "Host firewall") does
-    not keep the table inet regalia_kms with the input, output and forward chains on policy drop, as the loaded check
-    requires of the kernel, or None (#791 CodeRabbit: an empty or table-less fragment would leave the next boot without
-    its filter, whatever the kernel holds now)."""
-    bodies = []
-    for match in re.finditer(r"table\s+inet\s+regalia_kms\s*\{", text):
-        end = _brace_end(text, match.end() - 1)
-        if end is None:
-            return "its table inet regalia_kms block is not closed: the next boot cannot load it"
-        bodies.append(text[match.end():end - 1])
-    if not bodies:
+def _strip_comments_and_join(text):
+    """Strip nft '#' comments outside double-quoted strings and join trailing-backslash continuations."""
+    out, pending = [], ""
+    for raw in text.splitlines():
+        line = pending + _strip_comment(raw)
+        pending = ""
+        if line.rstrip().endswith("\\"):
+            pending = line.rstrip()[:-1] + " "
+            continue
+        out.append(line)
+    if pending:
+        out.append(pending)
+    return "\n".join(out)
+
+
+def _top_level_statements(clean_text):
+    """Split comment-stripped nft text into top-level statements, keeping '{ ... }' blocks intact."""
+    stmts, cur, depth, quoted = [], [], 0, False
+    for ch in clean_text:
+        if quoted:
+            cur.append(ch)
+            if ch == '"':
+                quoted = False
+        elif ch == '"':
+            quoted = True
+            cur.append(ch)
+        elif ch == "{":
+            depth += 1
+            cur.append(ch)
+        elif ch == "}":
+            depth -= 1
+            cur.append(ch)
+            if depth < 0:
+                raise ValueError("unmatched '}'")
+        elif depth == 0 and ch in ("\n", ";"):
+            s = "".join(cur).strip()
+            if s:
+                stmts.append(s)
+            cur = []
+        else:
+            cur.append(ch)
+    if depth != 0:
+        raise ValueError("unclosed '{'")
+    s = "".join(cur).strip()
+    if s:
+        stmts.append(s)
+    return stmts
+
+
+def _parse_chain_block(body, chain):
+    """Merge statements from a 'chain <name> { ... }' body into a chain dict."""
+    for stmt in _logical_rules(body):
+        s = stmt.strip()
+        if not s:
+            continue
+        m_hook = re.match(r"^type\s+(\S+)\s+hook\s+(\S+)\b", s)
+        if m_hook:
+            chain["type"] = m_hook.group(1)
+            chain["hook"] = m_hook.group(2)
+            m_pol = re.search(r"\bpolicy\s+(drop|accept)\b", s)
+            if m_pol:
+                chain["policy"] = m_pol.group(1)
+            continue
+        m_pol = re.fullmatch(r"policy\s+(drop|accept)", s)
+        if m_pol:
+            chain["policy"] = m_pol.group(1)
+            continue
+        chain["rules"].append(s)
+
+
+def _parse_table_body(body, state):
+    """Parse statements inside 'table inet regalia_kms { ... }' into state."""
+    queue = list(_top_level_statements(body))
+    while queue:
+        stmt = queue.pop(0)
+        if re.search(r"\bflags\b.*\bdormant\b", stmt):
+            state["dormant"] = True
+            continue
+        m_chain = re.match(r"^(?:add\s+)?chain\s+([^\s{]+)\s*\{", stmt)
+        if m_chain:
+            end = _brace_end(stmt, m_chain.end() - 1)
+            if end is None:
+                state["error"] = "unclosed chain block"
+                return
+            name = m_chain.group(1)
+            chain = state["chains"].setdefault(name, {"type": None, "hook": None, "policy": None, "rules": []})
+            _parse_chain_block(stmt[m_chain.end():end - 1], chain)
+            rest = stmt[end:].strip()
+            if rest:
+                queue.insert(0, rest)
+
+
+def _parse_persisted_ruleset(text):
+    """Sequentially parse the persisted nftables fragment, tracking table/chain hooks, rules added outside
+    chain blocks (add/insert/replace rule), and later flush/delete statements."""
+    state = {
+        "error": None,
+        "table_exists": False,
+        "dormant": False,
+        "chains": {},
+        "flushed_after": [],
+        "outside_rules": [],
+    }
+    clean = _strip_comments_and_join(text)
+    try:
+        queue = list(_top_level_statements(clean))
+    except ValueError as err:
+        state["error"] = str(err)
+        return state
+    while queue:
+        stmt = queue.pop(0)
+        if re.fullmatch(r"flush\s+ruleset", stmt):
+            state["table_exists"] = False
+            state["dormant"] = False
+            state["chains"].clear()
+            state["flushed_after"].clear()
+            continue
+        if re.fullmatch(r"(?:delete|destroy)\s+table\s+inet\s+regalia_kms", stmt):
+            state["table_exists"] = False
+            state["dormant"] = False
+            state["chains"].clear()
+            state["flushed_after"].clear()
+            continue
+        if re.fullmatch(r"flush\s+table\s+inet\s+regalia_kms", stmt):
+            for c in state["chains"].values():
+                c["rules"].clear()
+            if state["table_exists"]:
+                state["flushed_after"].append("table inet regalia_kms")
+            continue
+        m_del_chain = re.fullmatch(r"(?:delete|destroy)\s+chain\s+inet\s+regalia_kms\s+(\S+)", stmt)
+        if m_del_chain:
+            state["chains"].pop(m_del_chain.group(1), None)
+            continue
+        m_flush_chain = re.fullmatch(r"flush\s+chain\s+inet\s+regalia_kms\s+(\S+)", stmt)
+        if m_flush_chain:
+            cname = m_flush_chain.group(1)
+            if cname in state["chains"]:
+                state["chains"][cname]["rules"].clear()
+            if state["table_exists"]:
+                state["flushed_after"].append("chain " + cname)
+            continue
+        m_table = re.match(r"^(?:add\s+)?table\s+inet\s+regalia_kms\s*\{", stmt)
+        if m_table:
+            end = _brace_end(stmt, m_table.end() - 1)
+            if end is None:
+                state["error"] = "unclosed table block"
+                return state
+            state["table_exists"] = True
+            _parse_table_body(stmt[m_table.end():end - 1], state)
+            if state["error"]:
+                return state
+            rest = stmt[end:].strip()
+            if rest:
+                queue.insert(0, rest)
+            continue
+        if re.fullmatch(r"(?:add\s+)?table\s+inet\s+regalia_kms", stmt):
+            state["table_exists"] = True
+            continue
+        m_chain = re.match(r"^(?:add\s+)?chain\s+inet\s+regalia_kms\s+([^\s{]+)\s*\{", stmt)
+        if m_chain:
+            end = _brace_end(stmt, m_chain.end() - 1)
+            if end is None:
+                state["error"] = "unclosed chain block"
+                return state
+            cname = m_chain.group(1)
+            chain = state["chains"].setdefault(cname, {"type": None, "hook": None, "policy": None, "rules": []})
+            _parse_chain_block(stmt[m_chain.end():end - 1], chain)
+            rest = stmt[end:].strip()
+            if rest:
+                queue.insert(0, rest)
+            continue
+        m_rule = re.match(r"^(?:(add|insert|replace)\s+)?rule\s+inet\s+regalia_kms\s+(\S+)\s+(.+)$", stmt)
+        if m_rule:
+            verb, cname, rule_text = m_rule.group(1) or "add", m_rule.group(2), m_rule.group(3).strip()
+            rule_text = re.sub(r"^(?:handle|position|index)\s+\d+\s+", "", rule_text)
+            if cname in state["chains"]:
+                if verb == "insert":
+                    state["chains"][cname]["rules"].insert(0, rule_text)
+                else:
+                    state["chains"][cname]["rules"].append(rule_text)
+            else:
+                state["outside_rules"].append(rule_text)
+            continue
+        m_other_rule = re.match(r"^(?:add|insert|replace)\s+rule\s+\S+\s+\S+\s+\S+\s+(.+)$", stmt)
+        if m_other_rule:
+            state["outside_rules"].append(m_other_rule.group(1).strip())
+    return state
+
+
+def _persisted_default_deny(parsed):
+    """Why the fragment every boot loads does not keep table inet regalia_kms with input, output and forward
+    hook chains on policy drop, or None (#791 CodeRabbit & q-20 review)."""
+    if parsed["error"]:
+        return "its table inet regalia_kms block is not closed: the next boot cannot load it"
+    if not parsed["table_exists"] or not parsed["chains"]:
         return "it declares no table inet regalia_kms with chains: the next boot's flush would leave no filter"
-    missing = [h for h in ("input", "output", "forward")
-               if not any(_chain_on_drop_policy(body, h) for body in bodies)]
+    if parsed["dormant"]:
+        return "its table inet regalia_kms is marked dormant: its chains would filter nothing"
+    if parsed["flushed_after"]:
+        return "it flushes %s after declaring it" % ", ".join(parsed["flushed_after"])
+    missing = []
+    for h in ("input", "output", "forward"):
+        h_chains = [c for c in parsed["chains"].values() if c["type"] == "filter" and c["hook"] == h]
+        if not h_chains or any(c["policy"] != "drop" for c in h_chains):
+            missing.append(h)
     if missing:
         return "its table inet regalia_kms leaves %s off policy drop" % ", ".join(missing)
     return None
+
+
+def _persisted_non_output_rules(parsed):
+    """All rules in non-output chains (input, forward, subchains) plus any rules targeting unknown chains."""
+    rules = list(parsed["outside_rules"])
+    for chain in parsed["chains"].values():
+        if chain["hook"] != "output":
+            rules.extend(chain["rules"])
+    return rules
 
 
 def _brace_end(text, start):
@@ -1570,18 +1778,6 @@ def _brace_end(text, start):
                 return i + 1
         i += 1
     return None
-
-
-def _chain_on_drop_policy(table_body, hook):
-    """Whether the table body's 'chain <hook> { ... }' block puts the hook on policy drop: the chain's statements are
-    read whole, as the rules are."""
-    match = re.search(r"(?:^|[\s;])chain\s+%s\s*\{" % re.escape(hook), table_body)
-    if not match:
-        return False
-    end = _brace_end(table_body, match.end() - 1)
-    if end is None:
-        return False
-    return "policy drop" in [s.strip() for s in _logical_rules(table_body[match.end():end - 1])]
 
 
 def _text_operand(text):
@@ -1808,8 +2004,39 @@ def _networks_allowed(nets, proto, ports, policy):
     return True
 
 
-def _loaded_egress_allowed(rule, policy):
-    """Whether one nft -j rule in chain output is permitted by site.json egress policy (C4, fail closed)."""
+def _is_loaded_svc_drop(rule, svc):
+    """Whether one nft -j rule is an unconditional 'oifname "<svc_if>" drop'."""
+    if not svc:
+        return False
+    exprs = [e for e in rule.get("expr") or [] if isinstance(e, dict)]
+    if not any("drop" in e for e in exprs) or any(not set(e) <= set(INERT_EXPRS) for e in exprs):
+        return False
+    matches = [e["match"] for e in exprs if isinstance(e.get("match"), dict)]
+    if len(matches) != 1:
+        return False
+    m = matches[0]
+    return ((m.get("op") or "==") in ("==", "in")
+            and (m.get("left") or {}).get("meta", {}).get("key") == "oifname"
+            and m.get("right") == svc["interface"])
+
+
+def _is_loaded_ipv6_drop(rule):
+    """Whether one nft -j rule is an unconditional 'meta nfproto ipv6 drop'."""
+    exprs = [e for e in rule.get("expr") or [] if isinstance(e, dict)]
+    if not any("drop" in e for e in exprs) or any(not set(e) <= set(INERT_EXPRS) for e in exprs):
+        return False
+    matches = [e["match"] for e in exprs if isinstance(e.get("match"), dict)]
+    if len(matches) != 1:
+        return False
+    m = matches[0]
+    return ((m.get("op") or "==") in ("==", "in")
+            and (m.get("left") or {}).get("meta", {}).get("key") == "nfproto"
+            and m.get("right") == "ipv6")
+
+
+def _loaded_egress_allowed(rule, policy, seen_svc_drop=False, seen_ipv6_drop=False):
+    """Whether one nft -j rule in an output-hook chain is permitted by site.json egress policy and sits in the
+    same position relative to the interface and IPv6 drops as firewall.render() emits (C4, fail closed)."""
     exprs = [e for e in rule.get("expr") or [] if isinstance(e, dict)]
     admits = any(any(v in e for v in ADMITTING_VERDICTS) or not set(e) <= set(INERT_EXPRS) for e in exprs)
     if not admits:
@@ -1819,39 +2046,49 @@ def _loaded_egress_allowed(rule, policy):
         return False
     matches = [e["match"] for e in exprs if isinstance(e.get("match"), dict)]
     pos = [m for m in matches if (m.get("op") or "==") in ("==", "in")]
-    # 1. loopback
+    svc = policy["service_mesh"]
+    # 1. loopback: before interface drop (if service_mesh) and before IPv6 drop
     if any((m.get("left") or {}).get("meta", {}).get("key") in ("oif", "oifname") and m.get("right") == "lo" for m in pos):
-        return True
-    # 2. established / related
+        return not seen_svc_drop and not seen_ipv6_drop
+    # 2. established / related: after IPv6 drop and (when service_mesh is configured) after interface drop
     for m in pos:
         if (m.get("left") or {}).get("ct", {}).get("key") == "state":
             states = _literals(m.get("right"), str)
             if states is not None and set(states) <= SAFE_CT_STATES:
-                return True
-    # 3. path MTU discovery ICMP
+                if seen_ipv6_drop and (not svc or seen_svc_drop):
+                    return True
+    # 3. path MTU discovery ICMP: after IPv6 drop and (when service_mesh is configured) after interface drop
     for m in pos:
         p = (m.get("left") or {}).get("payload") or {}
         if p.get("protocol") == "icmp" and p.get("field") == "type":
             types = _literals(m.get("right"), str)
             if types is not None and set(types) <= PMTU_ICMP_TYPES:
-                return True
-    # 4. service mesh IPv6 sync (when configured)
-    svc = policy["service_mesh"]
-    if svc:
+                return seen_ipv6_drop and (not svc or seen_svc_drop)
+    # 4. service mesh IPv6 sync (when configured): before interface and IPv6 drops;
+    #    tcp dport == sync_port OR (tcp sport == sync_port AND ct state == established only)
+    if svc and not seen_svc_drop and not seen_ipv6_drop:
         has_oif = any((m.get("left") or {}).get("meta", {}).get("key") == "oifname" and m.get("right") == svc["interface"]
                       for m in pos)
         s6 = [_nft_networks(m.get("right"), 6) for m in pos
               if ((m.get("left") or {}).get("payload") or {}) == {"protocol": "ip6", "field": "saddr"}]
         d6 = [_nft_networks(m.get("right"), 6) for m in pos
               if ((m.get("left") or {}).get("payload") or {}) == {"protocol": "ip6", "field": "daddr"}]
-        sp = [_literals(m.get("right"), int) for m in pos
-              if (m.get("left") or {}).get("payload", {}).get("protocol") == "tcp"
-              and (m.get("left") or {}).get("payload", {}).get("field") in ("dport", "sport")]
+        dports_mesh = [_literals(m.get("right"), int) for m in pos
+                       if (m.get("left") or {}).get("payload") == {"protocol": "tcp", "field": "dport"}]
+        sports_mesh = [_literals(m.get("right"), int) for m in pos
+                       if (m.get("left") or {}).get("payload") == {"protocol": "tcp", "field": "sport"}]
+        ct_est_only = any((m.get("left") or {}).get("ct", {}).get("key") == "state"
+                          and _literals(m.get("right"), str) == ["established"]
+                          for m in pos)
+        port_ok = (any(ps == [svc["sync_port"]] for ps in dports_mesh)
+                   or (ct_est_only and any(ps == [svc["sync_port"]] for ps in sports_mesh)))
         if (has_oif and any(ns and all(n.subnet_of(svc["prefix"]) for n in ns) for ns in s6)
                 and any(ns and all(n.subnet_of(svc["prefix"]) for n in ns) for ns in d6)
-                and any(ps == [svc["sync_port"]] for ps in sp)):
+                and port_ok):
             return True
     # 5. site.json outbound / time.nts / service_mesh WireGuard
+    if svc and not seen_svc_drop:
+        return False
     daddrs = [_nft_networks(m.get("right"), 4) for m in pos
               if ((m.get("left") or {}).get("payload") or {}) == {"protocol": "ip", "field": "daddr"}]
     dports = [((m.get("left") or {}).get("payload", {}).get("protocol"), _literals(m.get("right"), int))
@@ -1867,15 +2104,61 @@ def _loaded_egress_allowed(rule, policy):
     return False
 
 
+def _loaded_egress_violations(items, output_chains, policy):
+    """Any admitting rule across all loaded output-hook chains that violates site.json egress or drop placement."""
+    svc = policy["service_mesh"]
+    by_chain = {name: [] for name in output_chains}
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("rule"), dict):
+            cname = item["rule"].get("chain")
+            if cname in by_chain:
+                by_chain[cname].append(item["rule"])
+    violations = []
+    for cname in sorted(by_chain):
+        seen_svc_drop = False
+        seen_ipv6_drop = False
+        for rule in by_chain[cname]:
+            if _is_loaded_svc_drop(rule, svc):
+                seen_svc_drop = True
+                continue
+            if _is_loaded_ipv6_drop(rule):
+                seen_ipv6_drop = True
+                continue
+            if not _loaded_egress_allowed(rule, policy, seen_svc_drop, seen_ipv6_drop):
+                violations.append(rule)
+    return violations
+
+
 TEXT_OIF_LO = re.compile(r'(^|\s)(?:oif|oifname)\s+' + _EQ + r'"?lo"?(?=\s|;|$)')
 TEXT_CT_SAFE = re.compile(
     r'(^|\s)ct\s+state\s+' + _EQ + r'(?:\{\s*)?(?:established|related)(?:\s*,\s*(?:established|related))*(?:\s*\})?(?!\s*,)(?=\s|;|$)')
+TEXT_CT_ESTABLISHED_ONLY = re.compile(
+    r'(^|\s)ct\s+state\s+' + _EQ + r'(?:\{\s*)?established(?:\s*\})?(?!\s*,)(?=\s|;|$)')
 TEXT_PMTU_ICMP = re.compile(
     r'(^|\s)icmp\s+type\s+' + _EQ + r'(?:\{\s*)?(?:destination-unreachable|time-exceeded)'
     r'(?:\s*,\s*(?:destination-unreachable|time-exceeded))*(?:\s*\})?(?!\s*,)(?=\s|;|$)')
 TEXT_IP_DADDR = re.compile(r'(^|\s)ip\s+daddr\s+' + _EQ + r'(\{[^}]*\}|[^\s;]+)')
 TEXT_L4_DPORT = re.compile(r'(^|\s)(tcp|udp)\s+dport\s+' + _EQ + r'(\{[^}]*\}|\d+)(?!\s*,)(?=\s|;|$)')
 TEXT_NON_ACCEPT = re.compile(r'(^|\s)(jump|goto|vmap|queue)(\s|;|$)')
+
+
+def _strip_rule_decorations(body):
+    """Strip optional trailing 'comment "..."' and 'counter' tokens for exact drop-rule matching."""
+    s = re.sub(r'\s+comment\s+"[^"]*"\s*$', "", body.strip())
+    s = re.sub(r"\bcounter\b", "", s)
+    return " ".join(s.split())
+
+
+def _is_persisted_svc_drop(body, svc):
+    if not svc:
+        return False
+    core = _strip_rule_decorations(body)
+    return bool(re.fullmatch(r'oifname\s+' + _EQ + r'"?' + re.escape(svc["interface"]) + r'"?\s+drop', core))
+
+
+def _is_persisted_ipv6_drop(body):
+    core = _strip_rule_decorations(body)
+    return bool(re.fullmatch(r'meta\s+nfproto\s+' + _EQ + r'ipv6\s+drop', core))
 
 
 def _parse_text_networks(operand, version=4):
@@ -1908,22 +2191,39 @@ def _parse_text_ports(operand):
     return ports if ports else None
 
 
-def _persisted_output_allowed(rule, policy):
+def _persisted_output_allowed(rule, policy, seen_svc_drop=False, seen_ipv6_drop=False):
     body = TEXT_STRING.sub(lambda s: s.group(0) if TEXT_BARE_WORD.fullmatch(s.group(1)) else '"_"', rule)
     if not TEXT_MAY_ADMIT.search(body):
         return True
     if TEXT_NON_ACCEPT.search(body):
         return False
-    if TEXT_OIF_LO.search(body) or TEXT_CT_SAFE.search(body) or TEXT_PMTU_ICMP.search(body):
-        return True
     svc = policy["service_mesh"]
-    if svc:
+    # 1. loopback: before interface drop (if service_mesh) and before IPv6 drop
+    if TEXT_OIF_LO.search(body):
+        return not seen_svc_drop and not seen_ipv6_drop
+    # 2. established / related: after IPv6 drop and (when service_mesh is configured) after interface drop
+    if TEXT_CT_SAFE.search(body) and seen_ipv6_drop and (not svc or seen_svc_drop):
+        return True
+    # 3. path MTU discovery ICMP: after IPv6 drop and (when service_mesh is configured) after interface drop
+    if TEXT_PMTU_ICMP.search(body):
+        return seen_ipv6_drop and (not svc or seen_svc_drop)
+    # 4. service mesh IPv6 sync: before interface and IPv6 drops;
+    #    tcp dport == sync_port OR (tcp sport == sync_port AND ct state established only)
+    if svc and not seen_svc_drop and not seen_ipv6_drop:
         prefix_s = str(svc["prefix"])
-        if (re.search(r'(^|\s)oifname\s+' + _EQ + r'"?' + re.escape(svc["interface"]) + r'"?(?=\s|;|$)', body)
-                and re.search(r'(^|\s)ip6\s+saddr\s+' + _EQ + re.escape(prefix_s) + r'(?=\s|;|$)', body)
-                and re.search(r'(^|\s)ip6\s+daddr\s+' + _EQ + re.escape(prefix_s) + r'(?=\s|;|$)', body)
-                and re.search(r'(^|\s)tcp\s+(?:dport|sport)\s+' + _EQ + str(svc["sync_port"]) + r'(?=\s|;|$)', body)):
-            return True
+        has_mesh_base = (
+            re.search(r'(^|\s)oifname\s+' + _EQ + r'"?' + re.escape(svc["interface"]) + r'"?(?=\s|;|$)', body)
+            and re.search(r'(^|\s)ip6\s+saddr\s+' + _EQ + re.escape(prefix_s) + r'(?=\s|;|$)', body)
+            and re.search(r'(^|\s)ip6\s+daddr\s+' + _EQ + re.escape(prefix_s) + r'(?=\s|;|$)', body)
+        )
+        if has_mesh_base:
+            has_dport = re.search(r'(^|\s)tcp\s+dport\s+' + _EQ + str(svc["sync_port"]) + r'(?=\s|;|$)', body)
+            has_sport = re.search(r'(^|\s)tcp\s+sport\s+' + _EQ + str(svc["sync_port"]) + r'(?=\s|;|$)', body)
+            if has_dport or (has_sport and TEXT_CT_ESTABLISHED_ONLY.search(body)):
+                return True
+    # 5. site.json outbound / time.nts / service_mesh WireGuard
+    if svc and not seen_svc_drop:
+        return False
     daddr_m = TEXT_IP_DADDR.search(body)
     dport_m = TEXT_L4_DPORT.search(body)
     if daddr_m and dport_m:
@@ -1934,23 +2234,25 @@ def _persisted_output_allowed(rule, policy):
     return False
 
 
-def _persisted_egress_violations(text, policy):
-    """Any admitting rule in the persisted fragment's output chain that is not permitted by site.json (C4 & C5)."""
+def _persisted_egress_violations(parsed, policy):
+    """Any admitting rule across all persisted output-hook chains that violates site.json egress or drop placement."""
+    svc = policy["service_mesh"]
     violations = []
-    for match in re.finditer(r"table\s+inet\s+regalia_kms\s*\{", text):
-        end = _brace_end(text, match.end() - 1)
-        if end is None:
+    for cname, chain in sorted(parsed["chains"].items()):
+        if chain["hook"] != "output":
             continue
-        table_body = text[match.end():end - 1]
-        for cmatch in re.finditer(r"(?:^|[\s;])chain\s+output\s*\{", table_body):
-            cend = _brace_end(table_body, cmatch.end() - 1)
-            if cend is None:
+        seen_svc_drop = False
+        seen_ipv6_drop = False
+        for rule in chain["rules"]:
+            body = TEXT_STRING.sub(lambda s: s.group(0) if TEXT_BARE_WORD.fullmatch(s.group(1)) else '"_"', rule)
+            if _is_persisted_svc_drop(body, svc):
+                seen_svc_drop = True
                 continue
-            for rule in _logical_rules(table_body[cmatch.end():cend - 1]):
-                if not rule or rule.startswith(("type ", "policy ")):
-                    continue
-                if not _persisted_output_allowed(rule, policy):
-                    violations.append(rule)
+            if _is_persisted_ipv6_drop(body):
+                seen_ipv6_drop = True
+                continue
+            if not _persisted_output_allowed(rule, policy, seen_svc_drop, seen_ipv6_drop):
+                violations.append(rule)
     return violations
 
 
