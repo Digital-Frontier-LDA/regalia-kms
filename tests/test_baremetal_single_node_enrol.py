@@ -443,14 +443,14 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                 return installing(*args, **kw)
 
             with patch.object(enrol, "install_config", install_config):
-                self.assertEqual(commit("b"), (tip["epoch"], membership.digest(tip)))
+                self.assertEqual(commit("b"), (2 if one_step else 3, membership.digest(tip)))
             with open(etc + "restore-pending") as f:
                 self.assertEqual(json.load(f)["schema"], "regalia.restore-pending/v1")
             self.assertIn("RESTORE-PENDING:", out.getvalue())
             self.assertEqual(handed, [None], "the policy-writing sync step receives no owner authorization")
             here = node.Node(node.load(etc + "node.json"))
             self.assertEqual(here.store().load(), tip)
-            self.assertEqual(here.anchor().record(), (tip["epoch"], membership.digest(tip)))
+            self.assertEqual(here.anchor().record(), (2 if one_step else 3, membership.digest(tip)))
             first_counter = enrol.Journal(self.dir, "a").get("heartbeat_first")
             self.assertEqual((first_counter["sequence"], first_counter["bootstrap"], first_counter["replacement"]), (0, False, True))
             self.assertIn("FIRST HEARTBEAT: sole-node replacement: the counter starts at 0; the node signs heartbeat 1 itself",
@@ -466,7 +466,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             proposer = beat.Proposer("a", lambda: tip, freshness, lambda: (now, True), signer,
                                      lambda *asked: self.fail("no other node is asked to co-sign"), trail.append)
             envelope = proposer.propose(tip, now)
-            self.assertEqual((envelope["heartbeat"]["epoch"], envelope["heartbeat"]["sequence"]), (tip["epoch"], 1))
+            self.assertEqual((envelope["heartbeat"]["epoch"], envelope["heartbeat"]["sequence"]), (2 if one_step else 3, 1))
             self.assertEqual([s["party"] for s in envelope["signatures"]], ["a"])
             self.assertEqual(heartbeat.verify(envelope, tip)["sequence"], 1)
             self.assertEqual((beat.held_sequence(freshness, tip), freshness.counter.value(), signer.signed()), (1, 1, 1))

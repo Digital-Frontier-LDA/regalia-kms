@@ -952,10 +952,12 @@ def check_manifest(directory, chain, root_key, typed, document, replace=None):
     node = nodes[node_id]
     require(membership.CAPABILITIES[node["state"]] & {"request", "serve"},
             "the manifest names %s %s: a node in that state is not enrolled" % (node_id, node["state"]))
-    # a single-node node enrols at its genesis, or as the replacement the root enrols right after the owner revoked the
-    # only node (regalia-kms-dx7.19): it is then the only signer of its epoch's heartbeat, and its counter starts at 0
-    # (define_first_counter). Any other later one would have no source for its first heartbeat, and commit would stop
-    # after installing (CodeRabbit on #734): refused here, before anything is written.
+    # a single-node node enrols at its genesis (epoch 1), or as a sole-node replacement in one of two forms: the root's
+    # enrolment of a replacement right after the owner's REVOKED_STOLEN of the only node (regalia-kms-dx7.19), or the
+    # root's one-step replacement moving the old node to RETIRED (or another terminal state) and enrolling the new node
+    # ACTIVE in the same epoch (regalia-kms-0ws). In both forms it is the only signer of its epoch's heartbeat, and its
+    # counter starts at 0 (define_first_counter). Everything else after epoch 1 would have no source for its first
+    # heartbeat, and commit would stop after installing (CodeRabbit on #734): refused here, before anything is written.
     require(manifest.get("topology", {}).get("profile") != membership.SINGLE_NODE or manifest["epoch"] == 1 or sole is not None,
             "a single-node manifest enrols its node at epoch 1, or as the replacement that follows the owner's revocation of "
             "its only node, not at epoch %d: its first heartbeat would have no source (regalia-kms-dx7.19). Nothing was written"
