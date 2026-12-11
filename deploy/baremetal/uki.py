@@ -138,7 +138,11 @@ CMDLINE_REFUSED = (r"(rd\.)?luks(\.[a-z0-9_.-]+)?(=.*)?", r"rd\.?break(=.*)?", r
                    r"(rd\.)?roothash=.*", r"(rd\.)?systemd\.verity=.*", r"(rd\.)?systemd\.verity[-_]root[-_](data|hash|options)=.*",
                    r"(rd\.)?systemd\.verity[-_]usr[-_](data|hash)=.*", r"(rd\.)?mount\.usr(fstype|flags)?=.*",
                    # root=tmpfs is a writable tmpfs (#722 review): another filesystem type for it, or a read-only mount option
-                   r"rootfstype=.*", r"rootflags=(.*,)?ro(,.*)?")
+                   r"rootfstype=.*", r"rootflags=(.*,)?ro(,.*)?",
+                   # regalia-kms-dc7 G1: systemd.setenv= (and direct SYSTEMD_*= PID 1 env assignments) can feed
+                   # SYSTEMD_EFI_OPTIONS to fstab-generator (systemd v257.13 src/core/manager.c#L3792-L3806;
+                   # src/basic/proc-cmdline.c#L191-L224)
+                   r"(rd\.)?systemd\.setenv(=.*)?", r"SYSTEMD_[A-Za-z0-9_]*=.*")
 # ... except the forms that turn a shell OFF, which a KMS host's image should carry (rd.shell=0).
 CMDLINE_HARDENING = r"(rd\.shell|(rd\.)?systemd\.debug[-_]shell)=(0|no|false|off)"
 # Words the command line MUST carry. systemd.import_credentials=no: systemd in the initrd would otherwise
