@@ -49,6 +49,7 @@ func TestVerifyStateReportsAnIntactJournal(t *testing.T) {
 // lifetime, so if verification took one too, an operator could only check a journal by stopping the
 // service that writes it — and the moment you most want to verify is the moment you least want to
 // stop it.
+// spec: policy-state-journal/verifystate-runs-against-a-live-journal
 func TestVerifyStateWorksWhileTheDaemonHoldsTheJournal(t *testing.T) {
 	path := journalWith(t, 2)
 	holder, err := OpenFileState(path)
@@ -57,12 +58,33 @@ func TestVerifyStateWorksWhileTheDaemonHoldsTheJournal(t *testing.T) {
 	}
 	defer holder.Close()
 
+	live := reservation("nonce_000000000002", "2026-09-04", 10, 1_000)
+	live.Epoch = 5
+	if err := holder.Reserve(context.Background(), live); err != nil {
+		t.Fatalf("live reserve while holding journal: %v", err)
+	}
+
+	wantSeq, wantHash := holder.Head()
+	wantEpoch := holder.maxEpoch
+	if wantSeq != 3 || !strings.HasPrefix(wantHash, "sha256:") || wantEpoch != 5 {
+		t.Fatalf("unexpected live journal head: seq=%d hash=%q epoch=%d", wantSeq, wantHash, wantEpoch)
+	}
+
 	summary, err := VerifyState(path)
 	if err != nil {
 		t.Fatalf("verification failed while the journal was open by a writer: %v", err)
 	}
-	if summary.Reservations != 2 {
-		t.Fatalf("expected 2 reservations, got %+v", summary)
+	if summary.Reservations != 3 {
+		t.Fatalf("reservations = %d, want 3 (summary=%+v)", summary.Reservations, summary)
+	}
+	if summary.HeadSequence != wantSeq {
+		t.Fatalf("head sequence = %d, want %d", summary.HeadSequence, wantSeq)
+	}
+	if summary.HeadHash != wantHash {
+		t.Fatalf("head hash = %q, want %q", summary.HeadHash, wantHash)
+	}
+	if summary.HeadEpoch != wantEpoch {
+		t.Fatalf("head epoch = %d, want %d", summary.HeadEpoch, wantEpoch)
 	}
 }
 

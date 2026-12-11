@@ -19,6 +19,7 @@ import (
 //
 // The eleven-byte case was already refused; the tenth byte was not, and it is the one an encoder
 // actually produces for a value just past the range.
+// spec: cosmos-authinfo-parser/oversized-varint-is-refused
 func TestAVarintTooLargeForItsTypeIsRefusedRatherThanTruncated(t *testing.T) {
 	for _, oversized := range []struct {
 		what  string
@@ -38,6 +39,9 @@ func TestAVarintTooLargeForItsTypeIsRefusedRatherThanTruncated(t *testing.T) {
 			}
 			if !errors.Is(err, ErrCosmosSignDoc) {
 				t.Fatalf("error %v does not wrap ErrCosmosSignDoc, so callers cannot classify it", err)
+			}
+			if !strings.Contains(err.Error(), "varint exceeds 64 bits") {
+				t.Fatalf("refused %s with %q, want %q", oversized.what, err, "varint exceeds 64 bits")
 			}
 		})
 	}

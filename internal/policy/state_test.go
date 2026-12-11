@@ -68,6 +68,24 @@ func TestFileStateRejectsCorruptJournal(t *testing.T) {
 	}
 }
 
+// spec: policy-state-journal/broken-hash-chain-is-refused-at-open
+func TestFileStateRejectsBrokenHashChainAtOpen(t *testing.T) {
+	first := chained(1, stateGenesisHash, "nonce_000000000001")
+	// Correct sequence and self-consistent hash, but PreviousHash points at genesis rather than
+	// at the first record — so only the previous-hash link is broken.
+	second := chained(2, stateGenesisHash, "nonce_000000000002")
+	path := forgedJournal(t, first, second)
+
+	reopened, err := OpenFileState(path)
+	if err == nil {
+		_ = reopened.Close()
+		t.Fatal("a journal with a broken previous-hash link opened")
+	}
+	if !strings.Contains(err.Error(), "policy state integrity check failed") {
+		t.Fatalf("error does not report integrity failure: %v", err)
+	}
+}
+
 // spec: cosmos-fee-policy/daily-cap-reached
 func TestFileStateSerializesConcurrentQuotaReservations(t *testing.T) {
 	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
