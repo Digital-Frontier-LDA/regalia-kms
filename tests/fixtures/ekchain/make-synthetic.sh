@@ -8,11 +8,11 @@
 # (what the EK's AIA URL serves today). Beside it, the things intake must refuse: a root with the right name and
 # the wrong key, and a CA with CA 029's name and another key.
 #
-#   root.pem          synthetic root, 2013-07-26 .. 2043-07-25
-#   root-other.pem    the same subject as root.pem, another key (the "wrong root")
-#   ica-2017.pem      the CA as issued 2017-08-21 .. 2037-08-21, key K
-#   ica-2023.pem      the CA re-issued 2023-02-08 .. 2043-02-08, the same key K and subject
-#   ica-other.pem     the CA's subject, another key, issued by root.pem (the "swapped CA")
+#   synthetic-root.crt        synthetic root, 2013-07-26 .. 2043-07-25
+#   synthetic-root-other.crt  the same subject as synthetic-root.crt, another key (the "wrong root")
+#   ica-2017.pem              the CA as issued 2017-08-21 .. 2037-08-21, key K
+#   ica-2023.pem              the CA re-issued 2023-02-08 .. 2043-02-08, the same key K and subject
+#   ica-other.pem             the CA's subject, another key, issued by synthetic-root.crt (the "swapped CA")
 #   ek.pem            an EK-shaped leaf (empty subject, critical SAN), 2017-10-07 .. 2032-10-07, signed by K,
 #                     for the public key of swtpm's default-template RSA EK (swtpm-ek-rsa.pem)
 #   ek-other.pem      the same leaf shape for the same key, signed by the other CA key
@@ -46,11 +46,11 @@ key root; key root-other; key ica; key ica-other
 for r in root root-other; do
   openssl req -new -key "$k/$r.key" -subj "$root_dn" -out "$k/$r.csr"
   openssl x509 -req -in "$k/$r.csr" -key "$k/$r.key" -sha256 -not_before 20130726000000Z -not_after 20430725235959Z \
-    -extfile "$k/ca.ext" -set_serial 1 -out "$r.pem" 2>/dev/null
+    -extfile "$k/ca.ext" -set_serial 1 -out "synthetic-$r.crt" 2>/dev/null
 done
 ica() {  # name key not_before not_after serial
   openssl req -new -key "$k/$2.key" -subj "$ica_dn" -out "$k/$1.csr"
-  openssl x509 -req -in "$k/$1.csr" -CA root.pem -CAkey "$k/root.key" -sha256 -not_before "$3" -not_after "$4" \
+  openssl x509 -req -in "$k/$1.csr" -CA synthetic-root.crt -CAkey "$k/root.key" -sha256 -not_before "$3" -not_after "$4" \
     -set_serial "$5" -extfile "$k/ica.ext" -out "$1.pem" 2>/dev/null
 }
 ica ica-2017 ica 20170821124921Z 20370821124921Z 4371
