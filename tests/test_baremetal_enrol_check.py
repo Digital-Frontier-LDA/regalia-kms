@@ -182,6 +182,75 @@ class Check(unittest.TestCase):
                 with self.assertRaisesRegex(enrol.Refused, reason):
                     self.check_replace(self.sole_chain(change=change), "b")
 
+    def one_step_sole_chain(self, after=False, change=None, sign_replacement=None):
+        """regalia-kms-0ws: a single-node chain's one-step root replacement (docs/design/single-node.md 4.1). Epoch 1: b
+        alone. Epoch 2, root-signed (unless `sign_replacement` signs it otherwise): b RETIRED, this host (d) ACTIVE.
+        `after`: a root-signed epoch after it; `change(manifest)`: edits the replacement."""
+        from tests import test_baremetal_membership_v5 as v5
+        self.document = dict(document(), nodes={n: document()["nodes"]["a"] for n in "bd"})
+        pv = measurements.version(self.document)
+        mine = dict(v5.one("d", i=3), ek_name=self.bundle["ek_name"], ak_name=self.bundle["ak_name"],
+                    wg_service_pub=bytes(range(32)).hex(), wg_boot_pub=bytes(range(32, 64)).hex(),
+                    hsm_serials=self.bundle["hsm_serials"], ssh_host_pub=self.bundle["ssh_host_pub"])
+        with open(self.d + "/bundle.json", "w") as f:
+            json.dump(dict(self.bundle, node_id="d", signing_key=mine["signing_key"]["key"]), f)
+        first = v5.single5(1, "", [v5.one("b", i=1)], nid="b", policy_version=pv)
+        second = v5.single5(2, m.digest(first), [v5.one("b", "RETIRED", i=1), mine], nid="d", policy_version=pv)
+        if change:
+            change(second)
+        chain = [self.envelope(first), (sign_replacement or self.envelope)(second)]
+        if after:
+            later = dict(copy.deepcopy(second), epoch=3, prev_digest=m.digest(second), issued_at="2026-10-06T09:00:00Z")
+            chain.append(self.envelope(later))
+        return chain
+
+    def test_a_one_step_root_replacement_of_the_sole_node_is_enrolled_as_the_replacement_typed(self):
+        """regalia-kms-0ws: the root retires the only node (b) and enrols this host (d) in one step (docs/design/single-node.md
+        4.1). It enrols only with --replace b: without it, or with another ID, it is refused before anything is written."""
+        chain = self.one_step_sole_chain()
+        self.assertEqual(self.check_replace(chain, "b"), chain[-1]["manifest"])
+        self.assertEqual(enrol.sole_node_replacement(chain, self.root, "d"), "b")
+        with self.assertRaisesRegex(enrol.Refused, "retires b: it is a replacement, enrolled only with `commit --replace b`"):
+            self.check_replace(chain, None)
+        with self.assertRaisesRegex(enrol.Refused, "does not replace a \\(it retires b\\): not the replacement typed"):
+            self.check_replace(chain, "a")
+
+    def test_a_one_step_sole_node_replacement_refuses_later_tips_non_root_signers_and_extra_changes(self):
+        """regalia-kms-0ws: a single-node tip after epoch 1 that is neither replacement form (a later tip past the one-step
+        replacement, or a plain epoch-2 tip), a one-step replacement not signed by the root, and one that changes another
+        root field all stay refused before anything is written."""
+        from tests import test_baremetal_membership_v4 as v4
+        from tests import test_baremetal_membership_v5 as v5
+        later = self.one_step_sole_chain(after=True)
+        self.assertIsNone(enrol.sole_node_replacement(later, self.root, "d"))
+        with self.assertRaisesRegex(enrol.Refused, "a single-node manifest enrols its node at epoch 1, or as the replacement"):
+            self.check_replace(later, "b")
+        with self.assertRaisesRegex(enrol.Refused, "retires b: it is a replacement, enrolled only with `commit --replace b`"):
+            self.check_replace(later, None)
+
+        # a plain epoch-2 single-node tip (neither replacement form) stays refused
+        doc_d = dict(document(), nodes={"d": document()["nodes"]["a"]})
+        first_d = v5.single5(1, "", [later[1]["manifest"]["nodes"][1]], nid="d", policy_version=measurements.version(doc_d))
+        plain = [self.envelope(first_d),
+                 self.envelope(dict(copy.deepcopy(first_d), epoch=2, prev_digest=m.digest(first_d), issued_at="2026-10-05T09:00:00Z"))]
+        self.assertIsNone(enrol.sole_node_replacement(plain, self.root, "d"))
+        with self.assertRaisesRegex(enrol.Refused, "a single-node manifest enrols its node at epoch 1, or as the replacement"):
+            enrol.check_manifest(self.d, plain, self.root, enrol.fingerprint(self.root), doc_d, None)
+
+        # a one-step replacement not signed by the root (owner quorum, or an unknown key) is refused
+        for label, signer in (("owner quorum", lambda man: v4.quorum(man, v5.O1)),
+                              ("non-root key", lambda man: self.envelope(man, key=hbt.OTHER))):
+            with self.subTest(signer=label):
+                with self.assertRaisesRegex(enrol.Refused, "manifest chain is refused"):
+                    self.check_replace(self.one_step_sole_chain(sign_replacement=signer), "b")
+
+        # a one-step replacement that changes another root field is refused by replacement._check_replacement
+        def change_owner_wg(manifest):
+            manifest["owner_wg_pub"] = "1e" * 32
+
+        with self.assertRaisesRegex(enrol.Refused, "the replacement of b by d is refused: a replacement does not change owner_wg_pub"):
+            self.check_replace(self.one_step_sole_chain(change=change_owner_wg), "b")
+
     def test_a_signing_key_a_manifest_before_v4_does_not_name_is_said(self):
         """51's read of #358: a host with a signing key checked against a v3 (or older) manifest passes, and is told its key
         waits for v4."""
