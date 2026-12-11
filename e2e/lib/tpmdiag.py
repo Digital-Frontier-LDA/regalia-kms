@@ -27,34 +27,106 @@ def log_arg(path):
     return "file=%s,level=%d" % (path, LOG_LEVEL)
 
 
+def _mkdirs(path):
+    """Create the missing levels of `path` 0o700, shallowest first (tolerating a level that appeared in between)."""
+    missing = []
+    current = path
+    while True:
+        try:
+            os.stat(current)
+            break
+        except FileNotFoundError:
+            missing.append(current)
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    for level in reversed(missing):
+        try:
+            os.mkdir(level, 0o700)
+        except FileExistsError:
+            pass
+
+
+def _evidence_dir(path):
+    """regalia-kms-257p: hold the evidence directory `path` by fd, so a write under it can never be redirected. It is
+    created 0o700 (tolerating that it is already there), opened without following a pre-planted symlink, and fstat
+    proves it is owned by us and not group- or other-writable, refusing (raising) otherwise. The caller closes the fd."""
+    _mkdirs(os.path.dirname(path))
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise RuntimeError("refusing the evidence directory %s: %s" % (path, error)) from error
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        os.close(fd)
+        raise RuntimeError("refusing the evidence directory %s: owned by uid %d, mode %#o" % (path, info.st_uid, info.st_mode & 0o7777))
+    return fd
+
+
+def _fresh_file(directory, dir_fd, base):
+    """regalia-kms-257p: create `base` — then base.1, base.2, ... — in the held directory: O_EXCL never overwrites a
+    taken name, O_NOFOLLOW never follows a pre-planted symlink (refusing, raising). Returns (fd, name); the fd is the
+    caller's to close."""
+    for attempt in range(100):
+        name = base if attempt == 0 else "%s.%d" % (base, attempt)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise RuntimeError("refusing the evidence file %s/%s: %s" % (directory, name, error)) from error
+        return fd, name
+    raise RuntimeError("no fresh name for %s under %s" % (base, directory))
+
+
 def keep(files, label, root=KEEP_DIR, environ=None):
     """Copy {relative name: path} under root/label, so a harness that removes its work directory (the three-node
     scripts do, in their `finally`) still leaves its TPM logs for the CI action. Only in CI (RUNNER_ENVIRONMENT, which
-    the jobs' sudo preserves) or with REGALIA_KEEP_TPM_LOGS=1: a laptop run leaves nothing behind. Returns what it kept."""
+    the jobs' sudo preserves) or with REGALIA_KEEP_TPM_LOGS=1: a laptop run leaves nothing behind. Returns what it kept.
+    regalia-kms-257p: the evidence directory is held by fd and proven ours by fstat, and every file is created
+    O_EXCL | O_NOFOLLOW inside it — a pre-planted symlink in the shared /tmp is refused, a taken name a fresh suffix."""
     environ = os.environ if environ is None else environ
     if not (environ.get("RUNNER_ENVIRONMENT") or environ.get("REGALIA_KEEP_TPM_LOGS") == "1"):
         return []
     kept = []
     for name, path in sorted(files.items()):
         if os.path.isfile(path):
-            target = os.path.join(root, label, name)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            shutil.copyfile(path, target)
-            kept.append(target)
+            directory, base = os.path.split(os.path.join(root, label, name))
+            with open(path, "rb") as source:
+                data = source.read()
+            fd = _evidence_dir(directory)
+            try:
+                file_fd, created = _fresh_file(directory, fd, base)
+            finally:
+                os.close(fd)
+            with os.fdopen(file_fd, "wb") as kept_file:
+                kept_file.write(data)
+            kept.append(os.path.join(directory, created))
     return kept
 
 
 def keep_deaths(evidence, label, root=KEEP_DIR, environ=None):
     """regalia-q84: the fixture's tpm2-abrmd deaths (Cluster.abrmd_evidence) as root/label/DEATHS, under keep()'s rule (CI
-    or REGALIA_KEEP_TPM_LOGS=1 only), so a job keeps the TPM logs of a run whose death recovered. Returns its path or None."""
+    or REGALIA_KEEP_TPM_LOGS=1 only), so a job keeps the TPM logs of a run whose death recovered. Returns its path or
+    None; regalia-kms-257p's held-directory, O_EXCL | O_NOFOLLOW creation applies here too."""
     environ = os.environ if environ is None else environ
     if not evidence or not (environ.get("RUNNER_ENVIRONMENT") or environ.get("REGALIA_KEEP_TPM_LOGS") == "1"):
         return None
-    target = os.path.join(root, label, DEATHS)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    with open(target, "w") as f:
-        json.dump(evidence, f, indent=1, sort_keys=True)
-    return target
+    directory = os.path.join(root, label)
+    data = json.dumps(evidence, indent=1, sort_keys=True).encode()
+    fd = _evidence_dir(directory)
+    try:
+        file_fd, created = _fresh_file(directory, fd, DEATHS)
+    finally:
+        os.close(fd)
+    with os.fdopen(file_fd, "wb") as kept_file:
+        kept_file.write(data)
+    return os.path.join(directory, created)
 
 
 def _first_line(argv):
