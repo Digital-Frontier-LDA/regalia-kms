@@ -1,6 +1,7 @@
 """deploy/baremetal/os_probe.py: the KMS host's OS-hardening probes (core dumps, hibernation, swap, an
 unprivileged service) and the pcscd client check, against a fake host. Moved here with the probes from
 the Proxmox guest probe, since removed (ADR-0002 D22, #55)."""
+import base64
 import configparser
 import hashlib
 import json
@@ -143,6 +144,40 @@ SITE_JSON_CLEAN = (ROOT / "deploy/baremetal/site.example.json").read_text(encodi
 LISTENERS = ("ss", "-Hltnu")
 LISTENERS_LTNU = LISTENERS
 ROOT_NETNS = "net:[4026531840]"
+ROOT_PIDNS = "pid:[4026531836]"
+NODE_JSON_CLEAN = json.dumps({
+    "schema": "regalia.node/v1",
+    "node_id": "alder",
+    "state_dir": "/var/lib/regalia-sync",
+})
+
+
+def _measurements_fixture(*usr_hashes, node_id="alder"):
+    doc = {
+        "schema": "regalia.measurements/v1",
+        "name": "2026.12-test",
+        "nodes": {
+            node_id: {
+                "accepted": [
+                    {
+                        "label": f"regalia-img-{i}",
+                        "tpm_firmware_version": "0" * 16,
+                        "pcrs": {"7": "1" * 64},
+                        "usr_roothash": h,
+                    }
+                    for i, h in enumerate(usr_hashes)
+                ],
+            },
+        },
+    }
+    raw = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    digest = hashlib.sha256(raw.encode("ascii")).hexdigest()
+    version = "m1-" + base64.urlsafe_b64encode(bytes.fromhex(digest)).decode("ascii")[:29]
+    chain = json.dumps([{"manifest": {"schema": "regalia.membership/v5", "epoch": 1, "policy_version": version}}])
+    return raw, digest, version, chain
+
+
+MEASUREMENTS_RAW_CLEAN, MEASUREMENTS_DIGEST_CLEAN, MEASUREMENTS_VERSION_CLEAN, CHAIN_JSON_CLEAN = _measurements_fixture(USR_HASH)
 PROC_TCP_HEAD = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 # the same listeners as NO_SSH_LISTENING, as /proc/net/tcp holds them (192.0.2.10 is 0A0200C0 little-endian; 8443 is 20FB)
 PROC_TCP = (PROC_TCP_HEAD + "   0: 0A0200C0:20FB 00000000:0000 0A 00000000:00000000 00:00000000 00000000   995        0 101 1\n"
@@ -174,6 +209,9 @@ class FakeHost:
             "/proc/self/mountinfo": MOUNTINFO_CLEAN,
             "/usr/lib/sysimage/dpkg/status": DPKG_STATUS_CLEAN,
             "/etc/regalia/site.json": SITE_JSON_CLEAN,
+            "/etc/regalia/node.json": NODE_JSON_CLEAN,
+            "/var/lib/regalia-sync/chain.json": CHAIN_JSON_CLEAN,
+            f"/var/lib/regalia-sync/measurements/{MEASUREMENTS_DIGEST_CLEAN}.json": MEASUREMENTS_RAW_CLEAN,
             "/proc/swaps": "Filename\tType\tSize\tUsed\tPriority\n",
             "/sys/module/apparmor/parameters/enabled": "Y\n",
             "/proc/20/status": proc_status(),
@@ -194,7 +232,8 @@ class FakeHost:
         self.dirs = {"/etc/polkit-1/rules.d": [], "/usr/share/polkit-1/rules.d": ["50-default.rules", "50-regalia-kms-pcscd.rules"],
                      "/run/polkit-1/rules.d": [], "/usr/local/share/polkit-1/rules.d": [],
                      "/proc/sys/net/ipv4/conf": list(INTERFACES), "/proc/sys/net/ipv6/conf": list(INTERFACES),
-                     "/proc": ["1", "20", "40", "self"]}
+                     "/proc": ["1", "20", "40", "self"],
+                     "/var/lib/regalia-sync/measurements": [f"{MEASUREMENTS_DIGEST_CLEAN}.json"]}
         self.unlistable = set()
         self.commands = {
             ("systemctl", "show", os_probe.SERVICE, "-p", "LimitCORE,LoadState"): "LimitCORE=0\nLoadState=loaded\n",
@@ -234,7 +273,9 @@ class FakeHost:
             self.commands[("stat", "-L", "-c", "%u %a", directory)] = "0 755\n"
             self.commands[("stat", "-L", "-c", "%u %a", os.path.dirname(directory))] = "0 755\n"
         self.links = {"/proc/20/exe": "/usr/sbin/regalia-kms", "/proc/10/exe": "/usr/sbin/pcscd",
-                      "/proc/1/ns/net": ROOT_NETNS, "/proc/20/ns/net": ROOT_NETNS, "/proc/40/ns/net": ROOT_NETNS}
+                      "/proc/1/ns/net": ROOT_NETNS, "/proc/self/ns/net": ROOT_NETNS,
+                      "/proc/20/ns/net": ROOT_NETNS, "/proc/40/ns/net": ROOT_NETNS,
+                      "/proc/1/ns/pid": ROOT_PIDNS, "/proc/self/ns/pid": ROOT_PIDNS}
         for target in os_probe.HIBERNATING_TARGETS:
             self.commands[("systemctl", "is-enabled", target)] = "masked\n"
         self.installed = set()
@@ -888,7 +929,7 @@ class SshdAbsentRescope(unittest.TestCase):
         for name in ("shellinaboxd", "in.telnetd", "telnetd", "in.rshd", "in.rlogind", "rshd", "rlogind", "in.rexecd"):
             with self.subTest(binary=name):
                 host = _rescoped_host()
-                host.on_path[name] = f"/usr/sbin/{name}"
+                host.installed.add(name)
                 ok, why = os_probe.sshd_absent(host)
                 self.assertFalse(ok, why)
                 self.assertIn(name, why)
@@ -1066,6 +1107,69 @@ class SshdAbsentRescope(unittest.TestCase):
                 ok, why = os_probe.sshd_absent(host)
                 self.assertFalse(ok, why)
                 self.assertIn("unallowlisted TCP listener", why)
+
+    def test_c2_running_usrhash_must_match_ceremony_approved_measurements(self):
+        """design:791-q20-scope (1): running /usr usrhash must equal a ceremony-approved usr_roothash
+        from the measurements document committed to by chain.json; mismatch or missing record fails closed."""
+        # Approved rollout with two sets (CURRENT + NEXT) passes when running matches either
+        raw, digest, _, chain = _measurements_fixture("c" * 64, USR_HASH)
+        host = _rescoped_host()
+        host.files["/var/lib/regalia-sync/chain.json"] = chain
+        host.files[f"/var/lib/regalia-sync/measurements/{digest}.json"] = raw
+        host.dirs["/var/lib/regalia-sync/measurements"] = [f"{digest}.json"]
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+        # Mismatch against approved usr_roothash fails
+        raw, digest, _, chain = _measurements_fixture("b" * 64)
+        host = _rescoped_host()
+        host.files["/var/lib/regalia-sync/chain.json"] = chain
+        host.files[f"/var/lib/regalia-sync/measurements/{digest}.json"] = raw
+        host.dirs["/var/lib/regalia-sync/measurements"] = [f"{digest}.json"]
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("approved", why)
+        # Missing node.json, chain.json, or measurements document fails closed
+        for label, path in (
+            ("missing node.json", "/etc/regalia/node.json"),
+            ("missing chain.json", "/var/lib/regalia-sync/chain.json"),
+            ("missing measurements doc", f"/var/lib/regalia-sync/measurements/{MEASUREMENTS_DIGEST_CLEAN}.json"),
+        ):
+            with self.subTest(label):
+                host = _rescoped_host()
+                host.files.pop(path)
+                if "measurements/" in path:
+                    host.dirs["/var/lib/regalia-sync/measurements"] = []
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+        # Tampered measurements file whose content digest disagrees with its filename fails closed
+        host = _rescoped_host()
+        host.files[f"/var/lib/regalia-sync/measurements/{MEASUREMENTS_DIGEST_CLEAN}.json"] = MEASUREMENTS_RAW_CLEAN + " "
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("digest", why)
+
+    def test_c3_probe_must_run_in_pid1_net_and_pid_namespaces(self):
+        """design:791-q20-scope (2): /proc/self/ns/net and /proc/self/ns/pid must equal /proc/1/ns/*."""
+        for label, mutate in (
+            ("different net ns", lambda h: h.links.__setitem__("/proc/self/ns/net", "net:[4026539999]")),
+            ("unreadable self net ns", lambda h: h.links.pop("/proc/self/ns/net")),
+            ("different pid ns", lambda h: h.links.__setitem__("/proc/self/ns/pid", "pid:[4026539999]")),
+            ("unreadable self pid ns", lambda h: h.links.pop("/proc/self/ns/pid")),
+            ("unreadable pid 1 pid ns", lambda h: h.links.pop("/proc/1/ns/pid")),
+        ):
+            with self.subTest(label):
+                host = _rescoped_host()
+                mutate(host)
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+                self.assertIn("namespace", why)
+
+    def test_ssh_md_states_supply_chain_and_point_in_time_scope(self):
+        """design:791-q20-scope (3): SSH.md documents the supply-chain control for renamed /usr daemons
+        and the point-in-time / runtime-root boundary."""
+        ssh_md = (ROOT / "deploy/baremetal/SSH.md").read_text(encoding="utf-8")
+        for needle in ("reproducible build", "usrhash", "point-in-time", "runtime root"):
+            self.assertIn(needle, ssh_md)
 
 
 class ShippedHardening(unittest.TestCase):
