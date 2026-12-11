@@ -867,7 +867,8 @@ class AbrmdSupervision(unittest.TestCase):
         return c
 
     def test_close_fails_the_run_when_a_daemon_was_given_up(self):
-        """Review F4 on #800: close() itself reports, last, and raises: the logs are kept first."""
+        """Review F4 on #800: close() itself reports, last, and raises: the logs are kept first. Both evidence
+        keeps are mocked (keep and keep_deaths alike), so nothing is ever written under /tmp."""
         c = self.close_cluster()
         c.abrmd_given_up = [("b", None, "death 3 is past the bound of 2 restarts per node per scenario: not restarted")]
         with unittest.mock.patch.object(threenode, "sh"), unittest.mock.patch.object(threenode.tpmdiag, "keep") as keep, \

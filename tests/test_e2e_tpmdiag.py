@@ -1,8 +1,10 @@
 """e2e/lib/tpmdiag.py (regalia-zga): what a software-TPM run keeps. The log level each harness passes to swtpm, and
 the versions line, which says what is absent rather than failing where a tool is not installed.
-regalia-kms-257p: the evidence writes go through a held, fstat-proven directory and O_EXCL | O_NOFOLLOW files, so a
-pre-planted symlink in the shared /tmp is refused, a taken name a fresh suffix, and close() keeps both the logs and
-the deaths."""
+regalia-kms-257p: the evidence writes walk the path one component at a time from a trusted root, holding each level
+by fd, so a pre-planted symlink anywhere in the chain — base, intermediate or leaf — is refused, a taken name is
+refused as well (the per-run directory is fresh; the CI scans keep the exact names, so a suffix would be kept
+nowhere), and close() keeps both the logs and the deaths, saying "evidence not kept" on stderr and finishing the
+teardown when it cannot."""
 import os
 import sys
 import unittest
@@ -46,7 +48,9 @@ class TpmDiag(unittest.TestCase):
             self.assertEqual(f.read(), "swtpm level 20\n")
 
     def test_keep_refuses_a_planted_symlink_at_the_evidence_path(self):
-        """regalia-kms-257p: a pre-planted symlink at the evidence path is refused, never followed or written through."""
+        """regalia-kms-257p: a pre-planted symlink at the evidence path is refused, never followed or written
+        through; the planted target is left exactly as it was (on Linux the O_NOFOLLOW open reports it as a taken
+        name — EEXIST — and a taken name is refused, never suffixed)."""
         import tempfile
         d = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, d, True)
@@ -63,6 +67,8 @@ class TpmDiag(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ={"RUNNER_ENVIRONMENT": "github-hosted"})
         self.assertFalse(os.path.exists(os.path.join(outside, "served.log")), "the write went through the planted symlink")
+        self.assertTrue(os.path.islink(planted), "the planted symlink was replaced instead of refused")
+        self.assertEqual(os.listdir(os.path.dirname(planted)), ["tpm.log"])                                # nothing beside it, either
 
     def test_keep_refuses_a_planted_symlinked_evidence_directory(self):
         import tempfile
@@ -79,6 +85,50 @@ class TpmDiag(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ={"RUNNER_ENVIRONMENT": "github-hosted"})
         self.assertEqual(os.listdir(outside), [])                                                          # nothing created through the link
+        self.assertTrue(os.path.islink(os.path.join(root, "run1")))                                        # the plant is refused, not replaced
+
+    def test_keep_refuses_a_planted_symlinked_base_directory(self):
+        """regalia-kms-257p: the walk is one component at a time from a trusted root, so a symlink at the BASE — an
+        ancestor component, not the evidence directory itself — is refused before anything is created or written
+        under it (an O_NOFOLLOW check of the leaf alone would open the target and create the rest in it)."""
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        outside = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, outside, True)
+        log = os.path.join(d, "tpm.log")
+        with open(log, "w") as f:
+            f.write("swtpm level 20\n")
+        root = d + "/kept-link"
+        os.symlink(outside, root)                                                                          # the base itself is planted
+        with self.assertRaises(RuntimeError):
+            tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ={"RUNNER_ENVIRONMENT": "github-hosted"})
+        self.assertEqual(os.listdir(outside), [])                                                          # nothing created through the link
+        self.assertTrue(os.path.islink(root))                                                              # the plant is refused, not replaced
+
+    def test_keep_refuses_a_group_writable_or_foreign_owned_intermediate_directory(self):
+        """regalia-kms-257p: the refusal walks EVERY component, so an untrusted INTERMEDIATE — group-writable, or
+        owned by someone other than us — is refused before anything is created under it (an fstat of the evidence
+        directory alone would see only the last, fresh level)."""
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        log = os.path.join(d, "tpm.log")
+        with open(log, "w") as f:
+            f.write("swtpm level 20\n")
+        intermediate = d + "/kept"
+        os.makedirs(intermediate)
+        os.chmod(intermediate, 0o702)                                                                      # group-writable: not proven ours
+        with self.assertRaises(RuntimeError):
+            tpmdiag.keep({"tpm.log": log}, "run1", root=intermediate, environ={"RUNNER_ENVIRONMENT": "github-hosted"})
+        self.assertFalse(os.path.exists(os.path.join(intermediate, "run1")))                               # nothing created past the refusal
+        if os.geteuid() != 0:
+            return                                                                                         # an external uid is unprovable without root
+        os.chmod(intermediate, 0o700)
+        os.chown(intermediate, 1, 1)                                                                       # foreign-owned: not us, not root
+        with self.assertRaises(RuntimeError):
+            tpmdiag.keep({"tpm.log": log}, "run1", root=intermediate, environ={"RUNNER_ENVIRONMENT": "github-hosted"})
+        self.assertFalse(os.path.exists(os.path.join(intermediate, "run1")))
 
     def test_keep_refuses_a_directory_that_group_or_other_could_write(self):
         import tempfile
@@ -93,7 +143,10 @@ class TpmDiag(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tpmdiag.keep({"tpm.log": log}, "run1", root=d + "/kept", environ={"RUNNER_ENVIRONMENT": "github-hosted"})
 
-    def test_keep_with_the_same_name_picks_a_fresh_name_rather_than_overwriting(self):
+    def test_keep_refuses_a_taken_name_and_leaves_the_existing_target_untouched(self):
+        """regalia-kms-257p: the evidence directory is per-run and fresh, so a taken name — any, symlink or not —
+        is REFUSED, never a .1/.2 suffix: a reused or tampered directory must not be written into, and the CI
+        scans keep the exact names (tpm.log, abrmd-deaths.json), so a suffixed file would be kept nowhere."""
         import tempfile
         d = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, d, True)
@@ -106,12 +159,11 @@ class TpmDiag(unittest.TestCase):
             f.write("second\n")
         kept1 = tpmdiag.keep({"tpm.log": first}, "run1", root=root, environ=ci)
         self.assertEqual(kept1, [root + "/run1/tpm.log"])
-        kept2 = tpmdiag.keep({"tpm.log": second}, "run1", root=root, environ=ci)
-        self.assertEqual(kept2, [root + "/run1/tpm.log.1"])                                                # a fresh name, never an overwrite
-        with open(kept1[0]) as f:
-            self.assertEqual(f.read(), "first\n")                                                          # the first is untouched
-        with open(kept2[0]) as f:
-            self.assertEqual(f.read(), "second\n")
+        with self.assertRaises(RuntimeError):                                                              # the name is taken: refused, no fresh suffix
+            tpmdiag.keep({"tpm.log": second}, "run1", root=root, environ=ci)
+        with open(root + "/run1/tpm.log") as f:
+            self.assertEqual(f.read(), "first\n")                                                          # the existing target is untouched
+        self.assertEqual(os.listdir(root + "/run1"), ["tpm.log"])
 
     def test_keep_deaths_refuses_a_planted_symlink_at_the_deaths_path(self):
         import tempfile
@@ -142,8 +194,8 @@ class TpmDiag(unittest.TestCase):
 
 
 class CloseKeepsBoth(unittest.TestCase):
-    """regalia-kms-257p: the close() test patches keep_deaths as well as keep, so a test can never let a real
-    keep_deaths write through it. (test_threenode_abrmd.py's close test patches keep only; this one holds both.)"""
+    """regalia-kms-257p: every close() test here patches keep_deaths as well as keep, so none can ever let a real
+    evidence write through it; test_threenode_abrmd.py's close tests hold both now, too."""
 
     def test_close_keeps_the_logs_and_the_deaths_before_it_fails(self):
         import contextlib
@@ -173,6 +225,41 @@ class CloseKeepsBoth(unittest.TestCase):
         keep.assert_called_once()
         deaths.assert_called_once_with(c.abrmd_evidence, "three-node-close")
         self.assertIn("fixture tpm2-abrmd deaths in this scenario", out.getvalue())
+
+    def test_close_lets_the_teardown_continue_when_the_evidence_cannot_be_kept(self):
+        """regalia-kms-257p: an evidence refusal is said on stderr as "evidence not kept: ..." and never fails the run:
+        the namespace and loop cleanup still runs, and the abrmd failure report still raises exactly as before."""
+        import contextlib
+        import io
+        import types
+        c = types.SimpleNamespace(
+            members=lambda: [],
+            audit=False,
+            single=False,
+            loops={"tpm0": "/dev/loop7"},
+            work=types.SimpleNamespace(name="three-node-evidence"),
+            stop_threads=False,
+            nodes={},
+            abrmd_evidence=None,
+            abrmd_given_up=[("b", None, "death 3 is past the bound of 2 restarts per node per scenario: not restarted")],
+        )
+        c.abrmd_report = types.MethodType(threenode.Cluster.abrmd_report, c)
+        c._abrmd_deaths_of = types.MethodType(threenode.Cluster._abrmd_deaths_of, c)
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(threenode, "sh") as sh, \
+                mock.patch.object(threenode.tpmdiag, "keep", side_effect=RuntimeError(
+                    "refusing the evidence directory /tmp/regalia-tpm-diagnostics/three-node-evidence: owned by uid 1, mode 0o775")), \
+                mock.patch.object(threenode.tpmdiag, "keep_deaths") as deaths, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaisesRegex(RuntimeError, "fixture tpm2-abrmd supervision failed .*b: death 3 is past the bound"):
+                threenode.Cluster.close(c)
+        self.assertIn("evidence not kept: refusing the evidence directory /tmp/regalia-tpm-diagnostics/three-node-evidence",
+                      err.getvalue())
+        sh.assert_any_call("ip", "netns", "del", threenode.SWITCH, check=False)                              # the teardown did not stop
+        sh.assert_any_call("losetup", "-d", "/dev/loop7", check=False)
+        deaths.assert_not_called()
+        self.assertIn("fixture tpm2-abrmd deaths in this scenario", out.getvalue())                        # the report still ran, last
 
 
 if __name__ == "__main__":
