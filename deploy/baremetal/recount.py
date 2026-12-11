@@ -308,14 +308,17 @@ def main(argv=None, ask=None, run=None):
             from deploy.baremetal import recover
             try:
                 node = node_module.Node(cfg, run)
-                with open("/proc/sys/kernel/random/boot_id") as f:
-                    boot_id = f.read().strip()
+                try:
+                    with open("/proc/sys/kernel/random/boot_id") as f:
+                        boot_id = f.read().strip()
+                except OSError as exc:
+                    raise Refused("cannot read /proc/sys/kernel/random/boot_id: %s" % exc) from exc
                 seconds = heartbeat.authenticated_now(node.clock(), node.tpm_clock(), None)[0]
                 session = recover.held_session(os.path.join(cfg["run_dir"], recover.SESSION_FILE), boot_id, now=lambda: seconds)
                 recover.verify_owner(manifest, owner_statement, "recount", cfg["node_id"],
                                      recover.session_id(session), seconds,
                                      single_node=membership.profile(manifest) == membership.SINGLE_NODE)
-            except (Refused, OSError) as refusal:
+            except Refused as refusal:
                 record({"event": "recount", "outcome": "DENY", "reason": str(refusal)[:240],
                         "index": index, "phase": "owner-statement"})
                 raise

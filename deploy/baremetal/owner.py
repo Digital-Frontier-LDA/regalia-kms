@@ -172,8 +172,11 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
         # witness must be for this sole node's own sync stream (site-<node>.sync), never another stream
         require(witnesses, "under single-node the audit collector is mandatory (docs/design/single-node.md 4.7, decision Q4): "
                 "give a --witness (the collector's export and receipt) for this node's sync stream")
-        sole = tip["nodes"][0]["node_id"]
-        want_stream = "site-%s.sync" % sole
+        live = [n["node_id"] for n in tip["nodes"] if n["state"] not in membership.TERMINAL]
+        require(len(live) == 1,
+                "under single-node the tip must have exactly one live node (not RETIRED or REVOKED_STOLEN), found %d"
+                % len(live))
+        want_stream = "site-%s.sync" % live[0]
         for w in witnesses:
             stream = w[4] if len(w) > 4 else None
             require(stream == want_stream,
