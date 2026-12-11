@@ -903,6 +903,7 @@ class EnrolPaths(unittest.TestCase):
     header. The header and the owner exchange are stood in for (tests/test_baremetal_enrol_paths.py's fixture)."""
 
     setUp = ept.Paths.setUp
+    TEST_DEVICE = ept.Paths.TEST_DEVICE
     path, recovery, state, local = ept.Paths.path, ept.Paths.recovery, ept.Paths.state, ept.Paths.local
 
     def test_a_single_node_host_enrols_one_owner_path_and_no_ak(self):
@@ -921,10 +922,10 @@ class EnrolPaths(unittest.TestCase):
         with unittest.mock.patch.object(ept.FakeNode, "manifest", lambda node: single5(1, "")), \
                 unittest.mock.patch.object(enrolpeer, "request_owner_path", owner_path), \
                 unittest.mock.patch.object(enrolpeer, "request_path", lambda *a, **k: self.fail("a node peer was asked")):
-            missing = enrol.enrol_paths(self.dir, self.esp, self.recovery, aks=lambda config: self.fail("the AK step ran"), out=io.StringIO(),
+            missing = enrol.enrol_paths(self.dir, self.esp, self.recovery, device=self.TEST_DEVICE, aks=lambda config: self.fail("the AK step ran"), out=io.StringIO(),
                                         config_path="/etc/regalia/node.json", owner=exchange)
         self.assertEqual(missing, [])
-        self.assertEqual(asked, [(1, "a", exchange, bytes.fromhex("0123"), self.sealed_local, enrol.ROOT_DEVICE, b"recovery key")])
+        self.assertEqual(asked, [(1, "a", exchange, bytes.fromhex("0123"), self.sealed_local, self.TEST_DEVICE, b"recovery key")])
         self.assertEqual(self.records, [["owner"]])
         self.assertFalse(os.path.exists(self.local()), "local.bin goes once the owner's path is in the header")
         self.assertEqual(self.state("paths"), "done")

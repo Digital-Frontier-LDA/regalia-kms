@@ -11,6 +11,9 @@ import unittest.mock
 from deploy.baremetal import bootcreds, enrol, espcreds
 
 
+TEST_DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
+
+
 class Render(unittest.TestCase):
     def setUp(self):
         self.addCleanup(os.umask, os.umask(0o022))
@@ -33,11 +36,11 @@ class Render(unittest.TestCase):
 
     def render(self):
         with unittest.mock.patch.object(bootcreds, "esp_files", self.esp_files):
-            return enrol.render_credentials(self.journal, self.esp, {"site": 1}, {"envelope": 1}, "ab" * 32, "ANCHOR")
+            return enrol.render_credentials(self.journal, self.esp, {"site": 1}, {"envelope": 1}, "ab" * 32, "ANCHOR", device=TEST_DEVICE)
 
     def test_the_rendered_files_are_published_and_pcr12_covers_every_credential(self):
         record = self.render()
-        self.assertEqual(self.calls, [({"site": 1}, [{"envelope": 1}], "ab" * 32, "/dev/disk/by-partlabel/regalia-root", "ANCHOR")])
+        self.assertEqual(self.calls, [({"site": 1}, [{"envelope": 1}], "ab" * 32, TEST_DEVICE, "ANCHOR")])
         on_esp = {}
         for name in sorted(os.listdir(self.esp + "/loader/credentials")):
             with open(self.esp + "/loader/credentials/" + name, "rb") as f:
@@ -115,7 +118,7 @@ class WithTheRealRenderer(unittest.TestCase):
         os.makedirs(self.esp + "/loader/credentials")
         with open(self.esp + "/loader/credentials/regalia.wg-boot-conf.cred", "wb") as f:
             f.write(b"[Interface]\n")                                          # left by the earlier stage
-        record = enrol.render_credentials(self.journal, self.esp, self.site, self.envelopes, self.root, self.anchor)
+        record = enrol.render_credentials(self.journal, self.esp, self.site, self.envelopes, self.root, self.anchor, device=TEST_DEVICE)
         self.assertEqual(sorted(c["file"] for c in record["credentials"]), ["regalia.site.cred"])
         self.assertFalse(os.path.exists(self.esp + "/loader/credentials/regalia.wg-boot-conf.cred"))
         with open(self.esp + "/EFI/regalia/membership.json", "rb") as f:
@@ -123,7 +126,7 @@ class WithTheRealRenderer(unittest.TestCase):
 
     def test_a_stale_chain_writes_nothing(self):
         with self.assertRaisesRegex(Exception, "ROLLBACK|below"):
-            enrol.render_credentials(self.journal, self.esp, self.site, self.envelopes[:1], self.root, self.anchor)
+            enrol.render_credentials(self.journal, self.esp, self.site, self.envelopes[:1], self.root, self.anchor, device=TEST_DEVICE)
         self.assertFalse(os.path.exists(self.esp))
         self.assertIsNone(enrol.Journal(self.dir, "a").state("espcreds"))
         self.assertIsNone(enrol.Journal(self.dir, "a").state("render"))

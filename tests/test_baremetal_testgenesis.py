@@ -36,7 +36,7 @@ CMDLINE = ("quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 r
            % (USRHASH, VAR_MOUNT))
 PCRS = {str(i): ("%02x" % (0x10 + i)) * 32 for i in range(8)}
 NODE = "alder"
-DEVICE = "/dev/disk/by-partlabel/regalia-root"
+DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
 TEST_UKI = b"TEST UKI bytes"
 TEST_RECIPIENTS = ("A" * 40 + ":" + "B" * 40, "C" * 40 + ":" + "D" * 40)
 
@@ -636,11 +636,10 @@ class CommandLine(Case):
         argv = self.argv()
         argv[argv.index("--device") + 1] = "/dev/mapper/root"
         err = io.StringIO()
-        with mock.patch.object(testgenesis, "read_root_private") as read_key, redirect_stderr(err), self.assertRaises(SystemExit) as caught:
-            testgenesis.main(argv)
-        self.assertEqual(caught.exception.code, 2)
-        self.assertIn("invalid choice", err.getvalue())
-        self.assertIn(enrol.ROOT_DEVICE, err.getvalue())
+        with mock.patch.object(testgenesis, "read_root_private") as read_key, redirect_stderr(err):
+            rc = testgenesis.main(argv)
+        self.assertEqual(rc, 1)
+        self.assertIn("/dev/disk/by-uuid/", err.getvalue())
         read_key.assert_not_called()
         self.assertFalse(os.path.exists(self.out))
 
@@ -816,7 +815,7 @@ class StagingRunbook(unittest.TestCase):
     def test_testgenesis_command_uses_the_enrolment_device(self):
         readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
         example = readme.split("### Generate the TEST bundle\n\n", 1)[1].split("\n\n", 1)[0]
-        self.assertEqual(re.findall(r"\s--device\s+(\S+)", example), [enrol.ROOT_DEVICE])
+        self.assertEqual(re.findall(r"\s--device\s+(\S+)", example), ['"/dev/disk/by-uuid/$LUKS_UUID"'])
 
 
 class EnrolledMeasurements(Case):
@@ -844,7 +843,7 @@ class EnrolledMeasurements(Case):
         (self.credential_dir / "regalia.wg-boot-key.cred").write_bytes(b"TEST sealed boot key")
         anchor = mock.Mock(MAX_JUMP=1)
         anchor.value.return_value = anchor.verify.return_value = 1
-        esp_record = enrol.render_credentials(mock.Mock(), self.esp, sitecfg.validate(site()), self.chain, self.root, anchor)
+        esp_record = enrol.render_credentials(mock.Mock(), self.esp, sitecfg.validate(site()), self.chain, self.root, anchor, device=DEVICE)
         self.credentials = uki.credential_files(self.esp)
         self.assertEqual(self.credentials["regalia.site.cred"], self.site_cred)
         self.entry = dict(

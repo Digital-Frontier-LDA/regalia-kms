@@ -368,7 +368,7 @@ class Exchange(Case):
         self.refused("the manifest leaves a no peer with an address", unlock.boot_config, self.m1, "a", "/dev/sda3", [7], {})
         self.refused("x is not in the manifest", unlock.boot_config, self.m1, "x", "/dev/sda3", [7], {"b": "192.0.2.2:1"})
         for change, reason in ((dict(extra=1), "boot configuration fields mismatch"), (dict(schema="v0"), "schema must be"),
-                               (dict(device="/dev/sda3; rm"), "device must be a plain path"), (dict(pcrs=[11, 7]), "pcrs must be an ascending list"),
+                               (dict(device="/dev/sda3; rm"), "device must be /dev/disk/by-uuid/"), (dict(pcrs=[11, 7]), "pcrs must be an ascending list"),
                                (dict(pcrs=[]), "pcrs must be an ascending list"), (dict(pcrs=[24]), "pcrs must be an ascending list"),
                                (dict(peers=[]), "peers must list 1 to 8 peers"), (dict(peers=config["peers"][:1] * 2), "peer b is listed twice"),
                                (dict(node_id="b"), "is listed twice, or is the node itself"),
@@ -896,10 +896,11 @@ class Units(unittest.TestCase):
             name, source, key_file, options = [l.split() for l in f if l.strip() and not l.startswith("#")][0]
         self.assertEqual((name, source, key_file), ("root", "PARTLABEL=regalia-root", "none"))
         self.assertEqual(options.split(","), ["luks", "x-initrd.attach", "tries=0", "timeout=0", "x-systemd.device-timeout=0"])
-        # systemd's generator resolves PARTLABEL= to the by-partlabel path, and cryptsetup's Id is "cryptsetup:" and it
-        self.assertEqual(unlock.ROOT_REQUEST, "cryptsetup:/dev/disk/by-partlabel/" + source.split("=", 1)[1])
+        # Option C (regalia-kms-dc7, C1): ask-password Id= derives dynamically from the validated LUKS2 UUID device
+        sample = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
+        self.assertEqual(unlock.root_request(sample), "cryptsetup:" + sample)
         with open(os.path.join(REPO, "cmd/regalia-unlock/askpass/askpass.go")) as f:
-            self.assertIn('RootID       = "%s"' % unlock.ROOT_REQUEST, f.read())
+            self.assertIn('RequestPrefix = "cryptsetup:"', f.read())
         for gone in ("regalia-unlock.socket", "regalia-unlock-relay.service", "regalia-unlock-core.socket"):
             self.assertFalse(os.path.exists(os.path.join(REPO, "deploy/baremetal/initrd", gone)), gone)
 

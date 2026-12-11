@@ -246,6 +246,8 @@ def unlock_initrd(change=None, drop=()):
         files["usr/lib/systemd/system/" + unit] = (0o100644, mine(unit))
     for link, target in uki.UNLOCK_ENABLED.items():
         files[link] = (0o120777, target.encode())
+    for link, target in uki.UNLOCK_GENERATORS.items():
+        files[link] = (0o120777, target.encode())
     files.update(change or {})
     return newc([(n, mode, data) for n, (mode, data) in sorted(files.items()) if n not in drop])
 

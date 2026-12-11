@@ -1577,7 +1577,7 @@ TPM_FIRMWARE_VERSION=$(jq -er '.tpm_firmware_version | select(test("^[0-9a-f]{16
         --owner-underlay ... --owner-address ... --client-cidr ... --monitoring-cidr ... --admin-cidr ... \
         --audit CIDR:tcp:PORT --outbound dns=ADDR/32:udp:53 --outbound dns-tcp=ADDR/32:tcp:53 --nts NAME=CIDR --nts NAME=CIDR \
         --uki "$UKI" --build-record "$RECORD" --verified-record-sha256 "$VERIFIED_RECORD_SHA256" \
-        --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device /dev/disk/by-partlabel/regalia-root \
+        --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device "/dev/disk/by-uuid/$LUKS_UUID" \
         --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
 
 Use the device path exactly as shown. `enrol commit` renders that literal into `regalia.site.cred`, so another
@@ -1797,7 +1797,7 @@ On the node:
 
 ```bash
 (cd /usr/lib/regalia-kms &&
-    sudo python3 -Es -m deploy.baremetal.enrol paths --esp "$ESP" --device /dev/disk/by-partlabel/regalia-root)
+    sudo python3 -Es -m deploy.baremetal.enrol paths --esp "$ESP")
 ```
 
 In the second console, set `NODE_XFER` to the same private directory used in Node identity.
