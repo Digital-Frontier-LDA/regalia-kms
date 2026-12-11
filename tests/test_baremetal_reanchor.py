@@ -1350,7 +1350,12 @@ class OwnerChainReanchor(Case):
             json.dump(single_site(), f)
         with open(os.path.join(os.path.dirname(reanchor.__file__), "node.example.json")) as f:
             cfg = json.load(f)
-        cfg.update(root_key=ROOT_PUB, tcti="device:/dev/tpmrm0", state_dir=self.d, run_dir=self.d,
+        # node.validate refuses unless state_dir, admission_dir, run_dir and admission_log_dir are four
+        # directories, so state and run each get their own here.
+        for sub in ("state-direct", "run-direct"):
+            os.makedirs(os.path.join(self.d, sub), exist_ok=True)
+        cfg.update(root_key=ROOT_PUB, tcti="device:/dev/tpmrm0",
+                   state_dir=os.path.join(self.d, "state-direct"), run_dir=os.path.join(self.d, "run-direct"),
                    node_id="a", site=site_path,
                    nv_epoch="0x01500016", nv_heartbeat="0x01500018", nv_signing="0x0150001c")
         node_json = os.path.join(self.d, "node-direct.json")
