@@ -27,69 +27,62 @@ def log_arg(path):
     return "file=%s,level=%d" % (path, LOG_LEVEL)
 
 
-def _mkdirs(path):
-    """Create the missing levels of `path` 0o700, shallowest first (tolerating a level that appeared in between)."""
-    missing = []
-    current = path
-    while True:
-        try:
-            os.stat(current)
-            break
-        except FileNotFoundError:
-            missing.append(current)
-            parent = os.path.dirname(current)
-            if parent == current:
-                break
-            current = parent
-    for level in reversed(missing):
-        try:
-            os.mkdir(level, 0o700)
-        except FileExistsError:
-            pass
-
-
 def _evidence_dir(path):
-    """regalia-kms-257p: hold the evidence directory `path` by fd, so a write under it can never be redirected. It is
-    created 0o700 (tolerating that it is already there), opened without following a pre-planted symlink, and fstat
-    proves it is owned by us and not group- or other-writable, refusing (raising) otherwise. The caller closes the fd."""
-    _mkdirs(os.path.dirname(path))
+    """regalia-kms-257p: walk `path` one component at a time from "/" (the only trusted directory), holding each
+    level by fd and descending through it, so a planted symlink anywhere in the chain — base or intermediate — is
+    refused, never followed: an O_NOFOLLOW open of the leaf alone would let a symlinked ancestor redirect the
+    mkdirs and the writes. Each level is created 0o700 (tolerating that it is already there), opened without
+    following symlinks, and fstat-proven owned by us (or by root) and not group- or other-writable unless it is
+    sticky like /tmp itself, refusing (raising) otherwise. Every fd is closed on every error path. Returns the
+    held fd of the evidence directory; the caller closes it."""
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.mkdir(path, 0o700)
-    except FileExistsError:
-        pass
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as error:
-        raise RuntimeError("refusing the evidence directory %s: %s" % (path, error)) from error
-    info = os.fstat(fd)
-    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        here = ""
+        for name in [c for c in path.split("/") if c]:
+            here = here + "/" + name
+            try:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as error:
+                raise RuntimeError("refusing the evidence directory %s: %s" % (here, error)) from error
+            info = os.fstat(child)
+            if not ((info.st_uid == os.geteuid() or info.st_uid == 0) and (info.st_mode & 0o022 == 0 or info.st_mode & 0o1000)):
+                os.close(child)
+                raise RuntimeError("refusing the evidence directory %s: owned by uid %d, mode %#o" % (here, info.st_uid, info.st_mode & 0o7777))
+            os.close(fd)
+            fd = child
+        return fd
+    except:
         os.close(fd)
-        raise RuntimeError("refusing the evidence directory %s: owned by uid %d, mode %#o" % (path, info.st_uid, info.st_mode & 0o7777))
-    return fd
+        raise
 
 
 def _fresh_file(directory, dir_fd, base):
-    """regalia-kms-257p: create `base` — then base.1, base.2, ... — in the held directory: O_EXCL never overwrites a
-    taken name, O_NOFOLLOW never follows a pre-planted symlink (refusing, raising). Returns (fd, name); the fd is the
-    caller's to close."""
-    for attempt in range(100):
-        name = base if attempt == 0 else "%s.%d" % (base, attempt)
-        try:
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
-        except FileExistsError:
-            continue
-        except OSError as error:
-            raise RuntimeError("refusing the evidence file %s/%s: %s" % (directory, name, error)) from error
-        return fd, name
-    raise RuntimeError("no fresh name for %s under %s" % (base, directory))
+    """regalia-kms-257p: create `base` in the held directory: O_EXCL never overwrites a taken name, O_NOFOLLOW never
+    follows a pre-planted symlink (on Linux a planted file symlink reports itself as a taken name, EEXIST). The
+    evidence directory is per-run and fresh, so a taken name — any, symlink or not — is refused (raising) as itself
+    a sign of tampering or a reused directory: a .1/.2 suffix would be kept nowhere, the CI scans looking for the
+    exact name. Returns (fd, name); the fd is the caller's to close."""
+    try:
+        fd = os.open(base, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    except FileExistsError:
+        raise RuntimeError("refusing the evidence file %s/%s: the name is already taken (the evidence directory is per-run and fresh)" % (directory, base)) from None
+    except OSError as error:
+        raise RuntimeError("refusing the evidence file %s/%s: %s" % (directory, base, error)) from error
+    return fd, base
 
 
 def keep(files, label, root=KEEP_DIR, environ=None):
     """Copy {relative name: path} under root/label, so a harness that removes its work directory (the three-node
     scripts do, in their `finally`) still leaves its TPM logs for the CI action. Only in CI (RUNNER_ENVIRONMENT, which
     the jobs' sudo preserves) or with REGALIA_KEEP_TPM_LOGS=1: a laptop run leaves nothing behind. Returns what it kept.
-    regalia-kms-257p: the evidence directory is held by fd and proven ours by fstat, and every file is created
-    O_EXCL | O_NOFOLLOW inside it — a pre-planted symlink in the shared /tmp is refused, a taken name a fresh suffix."""
+    regalia-kms-257p: the path is walked one component at a time from a trusted root, every level held by fd and
+    proven ours by fstat, and every file is created O_EXCL | O_NOFOLLOW inside it — a pre-planted symlink anywhere in
+    the chain is refused, and a taken name is refused as well (the per-run directory is fresh; the CI scans keep the
+    exact names, so a suffix would be kept nowhere)."""
     environ = os.environ if environ is None else environ
     if not (environ.get("RUNNER_ENVIRONMENT") or environ.get("REGALIA_KEEP_TPM_LOGS") == "1"):
         return []
