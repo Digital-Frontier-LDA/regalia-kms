@@ -870,7 +870,8 @@ class AbrmdSupervision(unittest.TestCase):
         """Review F4 on #800: close() itself reports, last, and raises: the logs are kept first."""
         c = self.close_cluster()
         c.abrmd_given_up = [("b", None, "death 3 is past the bound of 2 restarts per node per scenario: not restarted")]
-        with unittest.mock.patch.object(threenode, "sh"), unittest.mock.patch.object(threenode.tpmdiag, "keep") as keep:
+        with unittest.mock.patch.object(threenode, "sh"), unittest.mock.patch.object(threenode.tpmdiag, "keep") as keep, \
+                unittest.mock.patch.object(threenode.tpmdiag, "keep_deaths"):  # regalia-kms-257p: no real evidence write under /tmp
             with self.assertRaisesRegex(RuntimeError, "fixture tpm2-abrmd supervision failed .*b: death 3 is past the bound"):
                 self.said(c.close)
         keep.assert_called_once()
