@@ -2763,4 +2763,101 @@ class FirewallAfterQ20(unittest.TestCase):
         self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
 
 
+class FirewallEgress(unittest.TestCase):
+    """Council rescope (design:791-q20, C4 & C5, regalia-kms-r1s.12):
+    - Egress is limited to the rendered /etc/regalia/site.json outbound + NTS (+ service_mesh) entries,
+      both loaded (nft -j) and persisted (/var/lib/regalia-etc/nftables.d/regalia-kms.nft), so a reverse
+      tunnel to an undeclared host/port fails.
+    - Ordering-independent: reordering equivalent outbound or time.nts entries in /etc/regalia/site.json
+      never fails a semantically valid firewall (resolving round-2 MUST host_probe.py:1448)."""
+
+    def _site(self):
+        example = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "site.example.json"
+        return json.loads(example.read_text(encoding="utf-8"))
+
+    def _nft_output(self, *rules):
+        d = json.loads(NFT_JSON)
+        d["nftables"] += [{"rule": dict({"family": "inet", "table": "regalia_kms", "chain": "output", "handle": 20 + i}, **r)}
+                          for i, r in enumerate(rules)]
+        return 0, json.dumps(d)
+
+    @staticmethod
+    def _egress_rule(daddr, proto, port):
+        return {"expr": [
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": daddr}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": proto, "field": "dport"}}, "right": port}},
+            {"accept": None},
+        ]}
+
+    def test_loaded_egress_outside_site_json_fails(self):
+        site = self._site()
+        # declared audit destination passes
+        h = FakeHost()
+        h.files["/etc/regalia/site.json"] = json.dumps(site)
+        h.runs[NFT_LIST] = self._nft_output(self._egress_rule("203.0.113.192", "tcp", 6514))
+        ok, why = host_probe.firewall(h)
+        self.assertTrue(ok, why)
+        # undeclared reverse-tunnel destination, wrong port, wrong proto, or broad CIDR fails
+        for label, rule in (
+            ("undeclared host", self._egress_rule("198.51.100.99", "tcp", 443)),
+            ("wrong port on audit host", self._egress_rule("203.0.113.192", "tcp", 443)),
+            ("wrong proto on audit host", self._egress_rule("203.0.113.192", "udp", 6514)),
+            ("0.0.0.0/0", self._egress_rule({"prefix": {"addr": "0.0.0.0", "len": 0}}, "tcp", 6514)),
+            ("jump in output", {"expr": [{"jump": {"target": "tunnel"}}]}),
+        ):
+            with self.subTest(label):
+                h = FakeHost()
+                h.files["/etc/regalia/site.json"] = json.dumps(site)
+                h.runs[NFT_LIST] = self._nft_output(rule)
+                ok, why = host_probe.firewall(h)
+                self.assertFalse(ok, why)
+                self.assertIn("egress", why)
+
+    def test_persisted_egress_outside_site_json_fails(self):
+        from deploy.baremetal import firewall, sitecfg
+        site = self._site()
+        rendered = firewall.render(sitecfg.validate(site))
+        for label, extra in (
+            ("reverse tunnel", "ip daddr 198.51.100.99/32 tcp dport 443 accept"),
+            ("wrong port", "ip daddr 203.0.113.192/32 tcp dport 443 accept"),
+            ("broad outbound", "tcp dport 443 accept"),
+            ("jump", "ip daddr 203.0.113.192/32 tcp dport 6514 jump tunnel"),
+        ):
+            with self.subTest(label):
+                h = FakeHost()
+                h.files["/etc/regalia/site.json"] = json.dumps(site)
+                h.files[host_probe.PERSISTED_FIREWALL] = rendered.replace("  }\n}\n", f"    {extra}\n  }}\n}}\n")
+                ok, why = host_probe.firewall(h)
+                self.assertFalse(ok, why)
+                self.assertIn("egress", why)
+
+    def test_reordered_site_json_entries_still_pass(self):
+        """Round-2 MUST host_probe.py:1448: reordering equivalent outbound or time.nts entries in
+        /etc/regalia/site.json after firewall installation must not fail a correct host."""
+        from deploy.baremetal import firewall, sitecfg
+        original = self._site()
+        rendered = firewall.render(sitecfg.validate(original))
+        reordered = json.loads(json.dumps(original))
+        reordered["outbound"] = list(reversed(reordered["outbound"]))
+        reordered["time"]["nts"] = list(reversed(reordered["time"]["nts"]))
+        h = FakeHost()
+        h.files["/etc/regalia/site.json"] = json.dumps(reordered)
+        h.files[host_probe.PERSISTED_FIREWALL] = rendered
+        h.runs[NFT_LIST] = self._nft_output(
+            self._egress_rule("203.0.113.192", "tcp", 6514),
+            self._egress_rule("203.0.113.194", "udp", 53),
+            self._egress_rule("203.0.113.194", "tcp", 53),
+            self._egress_rule({"set": [{"prefix": {"addr": "194.58.200.0", "len": 24}}]}, "tcp", 4460),
+        )
+        ok, why = host_probe.firewall(h)
+        self.assertTrue(ok, why)
+
+    def test_missing_site_json_fails_closed(self):
+        h = FakeHost()
+        h.files.pop("/etc/regalia/site.json", None)
+        ok, why = host_probe.firewall(h)
+        self.assertFalse(ok, why)
+        self.assertIn("/etc/regalia/site.json", why)
+
+
 NFT_LIST = ("nft", "-j", "list", "table", "inet", "regalia_kms")

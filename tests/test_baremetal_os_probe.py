@@ -1117,6 +1117,211 @@ class SshdAbsent(unittest.TestCase):
         self.assertIn("sshd_absent", ssh_md)
 
 
+USR_HASH = "a" * 64
+VERITY_STATUS = (
+    "/dev/mapper/usr is active and is in use.\n"
+    "  type:        VERITY\n"
+    "  status:      verified\n"
+    "  hash type:   1\n"
+    "  data block:  4096\n"
+    "  hash block:  4096\n"
+    "  hash name:   sha256\n"
+    "  mode:        readonly\n"
+    f"  root hash:   {USR_HASH}\n"
+)
+MOUNTINFO_CLEAN = (
+    "22 1 0:20 / / rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
+    "23 22 254:0 / /usr ro,relatime - erofs /dev/mapper/usr ro\n"
+    "24 22 254:1 / /var rw,noexec,nosuid,nodev - ext4 /dev/mapper/regalia-root rw\n"
+    "25 22 0:21 / /run rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
+    "26 22 0:22 / /tmp rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
+    "27 22 0:23 / /home rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
+    "28 22 0:5 / /dev rw,nosuid - devtmpfs udev rw\n"
+    "29 22 0:24 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+    "30 22 0:25 / /sys rw,nosuid,nodev,noexec - sysfs sysfs rw\n"
+)
+DPKG_STATUS_CLEAN = (
+    "Package: python3\nStatus: install ok installed\nVersion: 3.13.5-1\n\n"
+    "Package: nftables\nStatus: install ok installed\nVersion: 1.1.3-1\n"
+)
+SITE_JSON_CLEAN = (ROOT / "deploy/baremetal/site.example.json").read_text(encoding="utf-8")
+LISTENERS_LTNU = ("ss", "-Hltnu")
+NO_SSH_LISTENING_LTNU = (
+    "tcp   LISTEN 0      4096   192.0.2.10:8443   0.0.0.0:*\n"
+    "tcp   LISTEN 0      4096   192.0.2.10:9100   0.0.0.0:*\n"
+    "tcp   LISTEN 0      4096   127.0.0.1:2379    0.0.0.0:*\n"
+)
+ROOT_NETNS = "net:[4026531840]"
+
+
+def _rescoped_host():
+    host = FakeHost()
+    host.files["/proc/cmdline"] = f"BOOT_IMAGE=/vmlinuz root=tmpfs usrhash={USR_HASH} ro quiet\n"
+    host.files["/proc/self/mountinfo"] = MOUNTINFO_CLEAN
+    host.files["/usr/lib/sysimage/dpkg/status"] = DPKG_STATUS_CLEAN
+    host.files["/etc/regalia/site.json"] = SITE_JSON_CLEAN
+    host.commands[("veritysetup", "status", "usr")] = VERITY_STATUS
+    host.commands[LISTENERS_LTNU] = NO_SSH_LISTENING_LTNU
+    host.commands[("ip", "netns", "list")] = ""
+    host.dirs["/proc"] = ["1", "20", "40", "self"]
+    host.links["/proc/1/ns/net"] = ROOT_NETNS
+    host.links["/proc/20/ns/net"] = ROOT_NETNS
+    host.links["/proc/40/ns/net"] = ROOT_NETNS
+    return host
+
+
+class SshdAbsentRescope(unittest.TestCase):
+    """Council rescope (design:791-q20, PASS-design-COND, regalia-kms-r1s.12):
+    C1 SBOM/package set (packages.txt + dpkg on host) & binaries;
+    C2 /usr verity-protected (usrhash verified) + every writable mount noexec;
+    C3 ss -ltnu (TCP & UDP, v4+v6) allowlisted listeners + single netns (or every netns checked)."""
+
+    def test_c1_packages_txt_has_no_remote_shell_server(self):
+        packages = (ROOT / "deploy/baremetal/image/packages.txt").read_text(encoding="utf-8")
+        section, listed = None, set()
+        for raw in packages.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == "packages":
+                listed.add(line.split("|", 1)[0].strip())
+        for pkg in ("openssh-server", "dropbear", "dropbear-bin", "dropbear-run", "tinysshd", "tinyssh", "lsh-server"):
+            self.assertNotIn(pkg, listed)
+
+    def test_c1_dpkg_remote_shell_package_fails_and_unreadable_fails_closed(self):
+        for pkg in ("openssh-server", "dropbear", "dropbear-bin", "tinysshd", "tinyssh", "lsh-server"):
+            with self.subTest(package=pkg):
+                host = _rescoped_host()
+                host.files["/usr/lib/sysimage/dpkg/status"] = (
+                    DPKG_STATUS_CLEAN + f"\nPackage: {pkg}\nStatus: install ok installed\nVersion: 1.0\n"
+                )
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+                self.assertIn(pkg, why)
+        # /var/lib/dpkg/status checked too if present
+        host = _rescoped_host()
+        host.files["/var/lib/dpkg/status"] = "Package: dropbear\nStatus: install ok installed\nVersion: 1.0\n"
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("dropbear", why)
+        # unreadable or empty dpkg status fails closed
+        for bad in (None, "", "not a dpkg stanza\n"):
+            with self.subTest(bad=bad):
+                host = _rescoped_host()
+                if bad is None:
+                    host.files.pop("/usr/lib/sysimage/dpkg/status")
+                else:
+                    host.files["/usr/lib/sysimage/dpkg/status"] = bad
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+                self.assertIn("/usr/lib/sysimage/dpkg/status", why)
+
+    def test_c2_usr_verity_verified_and_writable_mounts_noexec(self):
+        ok, why = os_probe.sshd_absent(_rescoped_host())
+        self.assertTrue(ok, why)
+        # missing usrhash= on cmdline fails
+        host = _rescoped_host()
+        host.files["/proc/cmdline"] = "BOOT_IMAGE=/vmlinuz root=tmpfs ro quiet\n"
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("usrhash", why)
+        # veritysetup status mismatch or unverified fails
+        host = _rescoped_host()
+        host.commands[("veritysetup", "status", "usr")] = VERITY_STATUS.replace(USR_HASH, "b" * 64)
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("root hash", why)
+        host = _rescoped_host()
+        host.commands[("veritysetup", "status", "usr")] = VERITY_STATUS.replace("verified", "corrupted")
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("verified", why)
+        # /usr mounted rw fails
+        host = _rescoped_host()
+        host.files["/proc/self/mountinfo"] = MOUNTINFO_CLEAN.replace(
+            "23 22 254:0 / /usr ro,relatime - erofs /dev/mapper/usr ro",
+            "23 22 254:0 / /usr rw,relatime - ext4 /dev/sda2 rw",
+        )
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("/usr", why)
+        # any writable mount (/var, /etc overlay, /run, /tmp, /home) without noexec fails
+        for label, line in (
+            ("/var", "24 22 254:1 / /var rw,nosuid,nodev - ext4 /dev/mapper/regalia-root rw"),
+            ("/etc overlay", "31 22 0:30 / /etc rw,relatime - overlay overlay rw"),
+            ("/run", "25 22 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw"),
+            ("/tmp", "26 22 0:22 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw"),
+            ("/home", "27 22 0:23 / /home rw,nosuid,nodev - tmpfs tmpfs rw"),
+        ):
+            with self.subTest(mount=label):
+                host = _rescoped_host()
+                if label == "/etc overlay":
+                    host.files["/proc/self/mountinfo"] = MOUNTINFO_CLEAN + line + "\n"
+                else:
+                    target = label
+                    host.files["/proc/self/mountinfo"] = "\n".join(
+                        line if f" {target} " in row else row for row in MOUNTINFO_CLEAN.splitlines()
+                    ) + "\n"
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+                self.assertIn("noexec", why)
+
+    def test_c3_ss_ltnu_allowlist_and_single_netns(self):
+        # unexpected TCP or UDP listener (v4 or v6) fails
+        for row in (
+            "tcp   LISTEN 0      128   0.0.0.0:22     0.0.0.0:*\n",
+            "tcp   LISTEN 0      128   0.0.0.0:2222   0.0.0.0:*\n",
+            "tcp   LISTEN 0      128   [::]:8080      [::]:*\n",
+            "udp   UNCONN 0      0     0.0.0.0:5353   0.0.0.0:*\n",
+            "udp   UNCONN 0      0     [::]:2222      [::]:*\n",
+        ):
+            with self.subTest(listener=row.strip()):
+                host = _rescoped_host()
+                host.commands[LISTENERS_LTNU] = NO_SSH_LISTENING_LTNU + row
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+                self.assertIn("unallowlisted", why)
+        # mesh listeners allowed when configured in site.json
+        host = _rescoped_host()
+        site = json.loads(SITE_JSON_CLEAN)
+        site["boot_mesh"] = {
+            "node_id": "site-a", "interface": "wg-unlock", "listen_port": 51820,
+            "address": "10.200.0.1", "unlock_port": 7443, "nic_mac": "aa:bb:cc:dd:ee:ff",
+            "prefix": 24, "gateway": "192.0.2.1",
+            "peers": [{"node_id": "site-b", "address": "10.200.0.2", "underlay": "198.51.100.2"}],
+        }
+        site["service_mesh"] = {"interface": "wg-svc", "listen_port": 51821, "sync_port": 7444}
+        host.files["/etc/regalia/site.json"] = json.dumps(site)
+        host.commands[LISTENERS_LTNU] = (
+            NO_SSH_LISTENING_LTNU
+            + "tcp   LISTEN 0      4096  10.200.0.1:7443  0.0.0.0:*\n"
+            + "tcp   LISTEN 0      4096  [fd00::1]:7444   [::]:*\n"
+            + "udp   UNCONN 0      0     0.0.0.0:51820    0.0.0.0:*\n"
+            + "udp   UNCONN 0      0     [::]:51821       [::]:*\n"
+        )
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+        # named netns fails
+        host = _rescoped_host()
+        host.commands[("ip", "netns", "list")] = "hidden-ssh\n"
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("network namespace", why)
+        # process in extra netns with a listener fails; PrivateNetwork=yes with no listeners passes
+        host = _rescoped_host()
+        host.dirs["/proc"].append("99")
+        host.links["/proc/99/ns/net"] = "net:[4026532999]"
+        host.commands[("nsenter", "--net=/proc/99/ns/net", "ss", "-Hltnu")] = "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n"
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("network namespace", why)
+        host.commands[("nsenter", "--net=/proc/99/ns/net", "ss", "-Hltnu")] = ""
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+
+
 class ShippedHardening(unittest.TestCase):
     """What the image ships for the sysctl baseline and the users is what os_probe measures (regalia-kms-r1s.5)."""
 
