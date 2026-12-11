@@ -141,7 +141,7 @@ jobs:
           # p11sign signs on a token in process (PyKCS11), tested against SoftHSM:
           # installed below, so a missing one is a failure here, not a skip (#262).
           REGALIA_EXPECT_PYKCS11: "1"
-          # swtpm is installed below, so a missing one is a failure here, not a skip (regalia-kms-ejyf).
+          # swtpm is installed above (the PIN delivery step), so a missing one is a failure here, not a skip (regalia-kms-ejyf).
           REGALIA_EXPECT_SWTPM: "1"
         run: |
           sudo apt-get install -y -qq --no-install-recommends locales softhsm2 opensc python3-pykcs11 >/dev/null
