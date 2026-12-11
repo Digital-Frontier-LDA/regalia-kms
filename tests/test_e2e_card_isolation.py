@@ -1019,6 +1019,13 @@ class TheCheckItself(unittest.TestCase):
 
     def test_starting_a_service_is_a_pin_use(self):
         self.assertEqual(self.ungated("true\nsudo systemctl start kms.service\n"), ["sudo systemctl start kms.service"])
+        self.assertEqual(self.ungated("true\nsudo systemctl start pcscd.socket kms.service\n"),
+                         ["sudo systemctl start pcscd.socket kms.service"])
+        for ok in ("sudo systemctl start pcscd.socket || die x",
+                   "sudo systemctl restart pcscd.socket 2>/dev/null",
+                   "sudo systemctl start pcscd.service 2>/dev/null"):
+            with self.subTest(ok=ok):
+                self.assertEqual(self.ungated("true\n" + ok + "\n"), [])
 
     def test_a_helper_that_calls_a_gated_helper_is_gated(self):
         script = 'g(){ bench_gate "$1" || exit 1; }\nw(){ g "$1"; sc-hsm-tool --initialize; }\n' + "true\n" * 6 + "w S\n"

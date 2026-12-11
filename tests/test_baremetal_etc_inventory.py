@@ -333,37 +333,68 @@ class BuildIdentity(unittest.TestCase):
 
 
 class ImagePcscdSocketDac(unittest.TestCase):
-    """regalia-kms-r1s.20: polkit is dropped from pcscd's authorization path on the verity image; pcscd runs with
-    --disable-polkit via socket activation only (C1), kernel unix-socket DAC restricts /run/pcscd (0750) and
-    /run/pcscd/pcscd.comm (0660) to root:regalia-pcscd, membership is ONLY SupplementaryGroups=regalia-pcscd on
-    regalia-kms.service with no /etc/group members (C2), e2e/kms-two-token-systemd.sh tests --disable-polkit and
-    EACCES for non-members (C4), and the polkit rule, CI job and polkit tests are deleted together with the probe (C5)."""
+    """regalia-kms-r1s.20: polkit plays no part in pcscd's authorization or activation on the verity image;
+    pcscd.service is a complete replacement unit with --disable-polkit, RefuseManualStart=yes, Requires=pcscd.socket,
+    and no polkit dependency, /etc/init.d/pcscd is removed, polkit.service is masked, /run/pcscd is root:regalia-pcscd
+    0750 by construction (tmpfiles.d + socket ExecStartPre), membership is ONLY SupplementaryGroups=regalia-pcscd on
+    the image-only drop-in regalia-kms.service.d/pcscd.conf with no /etc/group members (C2), CCID uaccess is neutralised
+    by a udev rule (C3), e2e/kms-two-token-systemd.sh observes a real auto-exit and re-activation and runs bench_gate as
+    regalia-kms (C4), and the polkit rule, CI job and polkit tests are deleted together with the probe (C5)."""
 
     SCRIPT = ROOT / "deploy" / "baremetal" / "image" / "build-rootfs.sh"
+    PCSCD_SVC = UNITS / "pcscd.service"
     PCSCD_SVC_DROPIN = UNITS / "pcscd.service.d" / "regalia.conf"
     PCSCD_SOCK_DROPIN = UNITS / "pcscd.socket.d" / "regalia.conf"
     KMS_UNIT = ROOT / "deploy" / "systemd" / "regalia-kms.service"
+    KMS_PCSCD_DROPIN = UNITS / "regalia-kms.service.d" / "pcscd.conf"
+    TMPFILES = UNITS / "regalia.tmpfiles.conf"
+    UDEV_RULE = ROOT / "deploy" / "baremetal" / "udev" / "71-regalia-no-ccid-uaccess.rules"
     SYSUSERS = UNITS / "regalia.sysusers.conf"
 
-    def test_c1_pcscd_dropins_reset_execstart_and_use_socket_activation_only(self):
-        self.assertTrue(self.PCSCD_SVC_DROPIN.is_file(), "missing pcscd.service.d/regalia.conf")
-        svc_lines = [line.strip() for line in self.PCSCD_SVC_DROPIN.read_text().splitlines()
-                     if line.strip() and not line.lstrip().startswith(("#", ";"))]
-        exec_lines = [line for line in svc_lines if line.startswith("ExecStart=")]
-        self.assertEqual(exec_lines, ["ExecStart=", "ExecStart=/usr/sbin/pcscd --foreground --auto-exit --disable-polkit"],
-                         "C1: pcscd.service drop-in must reset ExecStart= before the new ExecStart with --disable-polkit")
+    def test_c1_pcscd_replacement_unit_drops_polkit_and_enforces_socket_only_start(self):
+        self.assertTrue(self.PCSCD_SVC.is_file(), "missing complete replacement deploy/baremetal/units/pcscd.service")
+        self.assertFalse(self.PCSCD_SVC_DROPIN.exists(),
+                         "pcscd.service.d/regalia.conf must be replaced by complete unit pcscd.service (a drop-in cannot remove Requires=polkit.service)")
+        svc_text = self.PCSCD_SVC.read_text()
+        svc = unit(self.PCSCD_SVC)
+        self.assertEqual(svc.get("ExecStart"), ["/usr/sbin/pcscd --foreground --auto-exit --disable-polkit"],
+                         "C1: pcscd.service must run pcscd with --foreground --auto-exit --disable-polkit")
+        self.assertEqual(svc.get("RefuseManualStart"), ["yes"],
+                         "C1: pcscd.service must set RefuseManualStart=yes so direct systemd starts are refused")
+        self.assertIn("pcscd.socket", " ".join(svc.get("Requires", [])).split(),
+                      "C1: pcscd.service must require pcscd.socket")
+        self.assertNotIn("[Install]", svc_text,
+                         "C1: pcscd.service must have no [Install] section so it cannot be enabled directly")
+        for key in ("Requires", "Wants", "Requisite", "BindsTo", "PartOf", "After"):
+            self.assertNotIn("polkit.service", " ".join(svc.get(key, [])).split(),
+                             f"MUST 1: pcscd.service {key}= must not reference polkit.service")
+        enabled = (ROOT / "deploy" / "baremetal" / "image" / "units-enabled.txt").read_text()
+        self.assertRegex(enabled, r"(?m)^sockets\.target \| pcscd\.socket \|")
+        self.assertNotRegex(enabled, r"(?m)^[^#\n]*\| pcscd\.service \|",
+                            "C1: pcscd must start only by socket activation, never enabled directly")
+        self.assertRegex(enabled, r"(?m)^polkit\.service \|",
+                         "MUST 1: polkit.service must be masked in units-enabled.txt")
+        build = shell_code(self.SCRIPT.read_text())
+        self.assertIn("/etc/init.d/pcscd", build,
+                      "C1: build-rootfs.sh must remove Debian's retained /etc/init.d/pcscd init script")
+        inv = parse(INVENTORY.read_text())
+        self.assertIn("/etc/init.d/pcscd", {row[0] for row in inv["not-on-image"]})
+
+    def test_c1_pcscd_socket_and_tmpfiles_make_run_pcscd_group_owned_by_construction(self):
         self.assertTrue(self.PCSCD_SOCK_DROPIN.is_file(), "missing pcscd.socket.d/regalia.conf")
         sock = unit(self.PCSCD_SOCK_DROPIN)
         self.assertEqual(sock.get("SocketUser"), ["root"])
         self.assertEqual(sock.get("SocketGroup"), [os_probe.PCSCD_GROUP])
         self.assertEqual(sock.get("SocketMode"), ["0660"])
         self.assertEqual(sock.get("DirectoryMode"), ["0750"])
-        enabled = (ROOT / "deploy" / "baremetal" / "image" / "units-enabled.txt").read_text()
-        self.assertRegex(enabled, r"(?m)^sockets\.target \| pcscd\.socket \|")
-        self.assertNotRegex(enabled, r"(?m)^[^#\n]*\| pcscd\.service \|",
-                            "C1: pcscd must start only by socket activation, never enabled directly")
+        self.assertIn("systemd-tmpfiles-setup.service", " ".join(sock.get("After", [])).split(),
+                      "MUST 2: pcscd.socket must order After=systemd-tmpfiles-setup.service")
+        self.assertIn("/usr/bin/systemd-tmpfiles --create --prefix=/run/pcscd", sock.get("ExecStartPre", []),
+                      "MUST 2: pcscd.socket must ensure /run/pcscd ownership before binding")
+        self.assertIn("d /run/pcscd 0750 root regalia-pcscd -", self.TMPFILES.read_text(),
+                      "MUST 2: regalia.tmpfiles.conf must create /run/pcscd as root:regalia-pcscd 0750 by construction")
 
-    def test_c2_single_membership_mechanism_supplementary_groups_on_kms_only(self):
+    def test_c2_single_membership_mechanism_on_image_dropin_only_not_shared_unit(self):
         sysusers = self.SYSUSERS.read_text()
         self.assertRegex(sysusers, r"(?m)^g regalia-pcscd -\s*$")
         # No sysusers file may add any user as a static /etc/group member of regalia-pcscd
@@ -373,25 +404,57 @@ class ImagePcscdSocketDac(unittest.TestCase):
                 if stripped and not stripped.startswith("#"):
                     self.assertFalse(stripped.startswith("m ") and "regalia-pcscd" in stripped.split(),
                                      f"C2: {p} must not add /etc/group members to regalia-pcscd: {stripped!r}")
-        kms = unit(self.KMS_UNIT)
-        self.assertIn("regalia-pcscd", " ".join(kms.get("SupplementaryGroups", [])).split(),
-                      "C2: regalia-kms.service must set SupplementaryGroups=regalia-pcscd")
-        # No other unit or drop-in may join regalia-pcscd
+        # MUST 8: deploy/systemd/regalia-kms.service is shared with CI runners that do not create regalia-pcscd;
+        # SupplementaryGroups=regalia-pcscd lives in the image-only drop-in regalia-kms.service.d/pcscd.conf.
+        shared_kms = unit(self.KMS_UNIT)
+        self.assertNotIn("regalia-pcscd", " ".join(shared_kms.get("SupplementaryGroups", [])).split(),
+                         "MUST 8: shared deploy/systemd/regalia-kms.service must not require regalia-pcscd")
+        self.assertTrue(self.KMS_PCSCD_DROPIN.is_file(), "missing deploy/baremetal/units/regalia-kms.service.d/pcscd.conf")
+        dropin_kms = unit(self.KMS_PCSCD_DROPIN)
+        self.assertIn("regalia-pcscd", " ".join(dropin_kms.get("SupplementaryGroups", [])).split(),
+                      "C2: image drop-in regalia-kms.service.d/pcscd.conf must set SupplementaryGroups=regalia-pcscd")
+        # No other unit or drop-in may join regalia-pcscd (or a numeric GID)
         unit_files = [p for d in (UNITS, ROOT / "deploy" / "systemd") for p in d.rglob("*")
                       if p.is_file() and p.suffix in (".service", ".conf", ".socket", ".timer", ".path")
                       and not p.name.endswith((".sysusers.conf", ".tmpfiles.conf"))]
         holders = [p.relative_to(ROOT).as_posix() for p in unit_files
-                   if any("regalia-pcscd" in v.split() for v in unit(p).get("SupplementaryGroups", []))]
-        self.assertEqual(holders, ["deploy/systemd/regalia-kms.service"],
-                         "C2: SupplementaryGroups=regalia-pcscd must be on regalia-kms.service only")
+                   if any("regalia-pcscd" in v.split() for v in unit(p).get("SupplementaryGroups", []) + unit(p).get("Group", []))]
+        self.assertEqual(holders, ["deploy/baremetal/units/regalia-kms.service.d/pcscd.conf"],
+                         "C2: SupplementaryGroups=regalia-pcscd must be on regalia-kms.service.d/pcscd.conf only")
+        for p in unit_files:
+            parsed = unit(p)
+            for key in ("Group", "SupplementaryGroups"):
+                for v in parsed.get(key, []):
+                    for tok in v.split():
+                        self.assertFalse(tok.isdigit(), f"C2: {p} sets numeric GID {tok!r} in {key}=")
 
-    def test_c4_bench_script_uses_disable_polkit_and_checks_eacces(self):
+    def test_c3_udev_rule_neutralises_ccid_uaccess_in_image(self):
+        self.assertTrue(self.UDEV_RULE.is_file(), "missing deploy/baremetal/udev/71-regalia-no-ccid-uaccess.rules")
+        rule = self.UDEV_RULE.read_text()
+        self.assertIn('TAG-="uaccess"', rule)
+        self.assertIn("ID_SMARTCARD_READER", rule)
+        self.assertIn("0b", rule)
+        build = shell_code(self.SCRIPT.read_text())
+        self.assertIn("71-regalia-no-ccid-uaccess.rules", build)
+
+    def test_c4_bench_script_observes_real_auto_exit_and_runs_bench_gate_as_kms(self):
         script = (ROOT / "e2e" / "kms-two-token-systemd.sh").read_text()
-        self.assertIn("pcscd.service.d/regalia.conf", script)
+        self.assertIn("deploy/baremetal/units/pcscd.service", script)
         self.assertIn("pcscd.socket.d/regalia.conf", script)
+        self.assertIn("regalia-kms.service.d/pcscd.conf", script)
         self.assertIn("EACCES", script)
+        self.assertIn("BENCH_GATE_USER=regalia-kms", script)
+        self.assertIn("BENCH_GATE_SUPPLEMENTARY_GROUP=regalia-pcscd", script)
         self.assertNotIn("50-regalia-kms-pcscd.rules", script)
         self.assertNotIn("pkcheck", script)
+        # MUST 4: Step 6 must wait for a real --auto-exit, not force-stop pcscd.service
+        step6 = script[script.index('hdr "6'):]
+        self.assertNotIn("systemctl stop pcscd.service\n", step6,
+                         "MUST 4: Step 6 must observe a real auto-exit, not force systemctl stop pcscd.service")
+        self.assertIn("ExecMainExitTimestampMonotonic", step6)
+        bench_lib = (ROOT / "e2e" / "lib" / "bench_cards.sh").read_text()
+        self.assertIn("BENCH_GATE_USER", bench_lib)
+        self.assertIn("BENCH_GATE_SUPPLEMENTARY_GROUP", bench_lib)
 
     def test_c5_polkit_rule_ci_job_and_polkit_tests_removed(self):
         self.assertFalse((ROOT / "deploy" / "polkit" / "50-regalia-kms-pcscd.rules").exists(),
@@ -409,8 +472,12 @@ class ImagePcscdSocketDac(unittest.TestCase):
 
     def test_the_image_content_is_checked_on_the_build_and_on_the_boot(self):
         factory = (ROOT / "e2e" / "etc-factory.sh").read_text()
-        self.assertIn("pcscd.service.d/regalia.conf", factory)
+        self.assertIn("pcscd.service", factory)
         self.assertIn("pcscd.socket.d/regalia.conf", factory)
+        self.assertIn("regalia-kms.service.d/pcscd.conf", factory)
+        self.assertIn("71-regalia-no-ccid-uaccess.rules", factory)
+        self.assertIn("/etc/init.d/pcscd", factory)
+        self.assertIn("polkit.service", factory)
         self.assertIn("regalia-pcscd", factory)
         self.assertNotIn("50-regalia-kms-pcscd.rules", factory)
         report = (ROOT / "e2e" / "lib" / "boot-guest" / "e2e-report").read_text()

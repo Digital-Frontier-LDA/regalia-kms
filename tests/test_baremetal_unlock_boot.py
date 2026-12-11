@@ -222,11 +222,11 @@ def firewall_state(said):
 
 
 def pcscd_dac(said):
-    """The REGALIA-E2E-PCSCD line (regalia-kms-r1s.20) as {"socket", "exec", "dir", "comm", "polkitd", "members"}, or None:
+    """The REGALIA-E2E-PCSCD line (regalia-kms-r1s.20) as {"socket", "exec", "dir", "comm", "polkit", "members"}, or None:
     pcscd.socket active, pcscd.service running with --disable-polkit, /run/pcscd 0750 and /run/pcscd/pcscd.comm 0660
-    owned by root:regalia-pcscd, polkitd absent, and /etc/group listing no members for regalia-pcscd."""
-    found = re.search(r"REGALIA-E2E-PCSCD socket=(\S+) exec=(\S+) dir=(\S+) comm=(\S+) polkitd=(\S+) members=(\S+)", said)
-    return dict(zip(("socket", "exec", "dir", "comm", "polkitd", "members"), found.groups())) if found else None
+    owned by root:regalia-pcscd, polkit.service masked/inactive, and /etc/group listing no members for regalia-pcscd."""
+    found = re.search(r"REGALIA-E2E-PCSCD socket=(\S+) exec=(\S+) dir=(\S+) comm=(\S+) polkit=(\S+) members=(\S+)", said)
+    return dict(zip(("socket", "exec", "dir", "comm", "polkit", "members"), found.groups())) if found else None
 
 
 def kms_unit(said):
@@ -332,11 +332,11 @@ class VerityReport(unittest.TestCase):
 
     def test_pcscd_dac(self):
         said = ("REGALIA-E2E-PCSCD socket=active exec=disable-polkit dir=root:regalia-pcscd:750 "
-                "comm=root:regalia-pcscd:660 polkitd=absent members=none\r\n")
+                "comm=root:regalia-pcscd:660 polkit=masked/inactive members=none\r\n")
         self.assertEqual(pcscd_dac(said), {"socket": "active", "exec": "disable-polkit", "dir": "root:regalia-pcscd:750",
-                                           "comm": "root:regalia-pcscd:660", "polkitd": "absent", "members": "none"})
-        self.assertEqual(pcscd_dac("REGALIA-E2E-PCSCD socket=inactive exec=other dir=absent comm=absent polkitd=present members=regalia-kms\n"),
-                         {"socket": "inactive", "exec": "other", "dir": "absent", "comm": "absent", "polkitd": "present", "members": "regalia-kms"})
+                                           "comm": "root:regalia-pcscd:660", "polkit": "masked/inactive", "members": "none"})
+        self.assertEqual(pcscd_dac("REGALIA-E2E-PCSCD socket=inactive exec=other dir=absent comm=absent polkit=loaded/active members=regalia-kms\n"),
+                         {"socket": "inactive", "exec": "other", "dir": "absent", "comm": "absent", "polkit": "loaded/active", "members": "regalia-kms"})
         self.assertIsNone(pcscd_dac("nothing"))
 
     def test_the_machine_and_the_entry(self):
@@ -1486,6 +1486,7 @@ class OnQemuVerity(OnQemu):
     KMS_DROPINS = ("/usr/lib/systemd/system/regalia-kms.service.d/10-restore-pending.conf",
                    "/usr/lib/systemd/system/regalia-kms.service.d/apparmor.conf", "/usr/lib/systemd/system/regalia-kms.service.d/firewall.conf",
                    "/usr/lib/systemd/system/regalia-kms.service.d/hardening.conf", "/usr/lib/systemd/system/regalia-kms.service.d/memlock.conf",
+                   "/usr/lib/systemd/system/regalia-kms.service.d/pcscd.conf",
                    "/run/systemd/generator/regalia-kms.service.d/50-regalia-credentials.conf")
 
     def per_host_files(self):
@@ -1743,9 +1744,9 @@ class OnQemuVerity(OnQemu):
         # chronyd confined by its profile in enforce mode while it reads /etc/chrony/regalia.conf through the link to /var
         self.assertRegex(said, r"REGALIA-E2E-CHRONYD confined=\S*chronyd\S* \(enforce\)")
         # pcscd socket DAC (regalia-kms-r1s.20): pcscd.socket active, --disable-polkit, root:regalia-pcscd 0750/0660,
-        # polkitd absent, and /etc/group lists no members for regalia-pcscd
+        # polkit.service masked/inactive, and /etc/group lists no members for regalia-pcscd
         self.assertEqual(pcscd_dac(said), {"socket": "active", "exec": "disable-polkit", "dir": "root:regalia-pcscd:750",
-                                           "comm": "root:regalia-pcscd:660", "polkitd": "absent", "members": "none"},
+                                           "comm": "root:regalia-pcscd:660", "polkit": "masked/inactive", "members": "none"},
                          "pcscd socket DAC, as the verity boot reads it")
 
     def exporter_skipped(self, said, units=None):

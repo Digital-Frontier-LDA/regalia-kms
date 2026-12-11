@@ -5,6 +5,7 @@ import configparser
 import json
 import os
 import pathlib
+import struct
 import unittest
 from pathlib import Path
 
@@ -38,17 +39,26 @@ LEASE_USER = ("getent", "passwd", "regalia-admission")
 
 
 PCSCD_SVC_SHOW = ("systemctl", "show", "pcscd.service", "-p",
-                  "ExecStart,LoadState,UnitFileState,ExecMainStartTimestampMonotonic")
+                  "ExecStart,LoadState,UnitFileState,RefuseManualStart,Requires,Wants,Requisite,BindsTo,After,ExecMainStartTimestampMonotonic")
 PCSCD_SOCK_SHOW = ("systemctl", "show", "pcscd.socket", "-p",
                    "ActiveState,LoadState,SocketUser,SocketGroup,SocketMode,DirectoryMode")
-POLKIT_SVC_SHOW = ("systemctl", "show", "polkit.service", "-p", "LoadState")
-KMS_GROUPS_SHOW = ("systemctl", "show", os_probe.SERVICE, "-p", "SupplementaryGroups,LoadState")
+POLKIT_SVC_SHOW = ("systemctl", "show", "polkit.service", "-p", "LoadState,ActiveState")
+PCSCD_JOURNAL = ("journalctl", "-b", "-u", "pcscd.service", "--no-pager", "-o", "cat")
+ALL_UNITS_GROUPS = ("systemctl", "show", "--all", "-p", "Id,Group,SupplementaryGroups", "*.service", "*.socket")
 PCSCD_DIR_STAT = ("stat", "-c", "%F %u %g %a", "/run/pcscd")
 PCSCD_SOCK_STAT = ("stat", "-c", "%F %u %g %a", os_probe.PCSCD_SOCKET)
 PCSCD_GROUP_GETENT = ("getent", "group", "regalia-pcscd")
+ALL_GROUPS_GETENT = ("getent", "group")
 PASSWD_GETENT = ("getent", "passwd")
 USB_TEST = ("test", "-d", "/dev/bus/usb")
 USB_FIND = ("find", "/dev/bus/usb", "-type", "c", "-printf", "%U %G %m %p\\n")
+USB_UDEV_1 = ("udevadm", "info", "--query=property", "--name", "/dev/bus/usb/001/001")
+USB_UDEV_2 = ("udevadm", "info", "--query=property", "--name", "/dev/bus/usb/001/002")
+
+
+def posix_acl_xattr(*entries):
+    """Build a Linux system.posix_acl_access xattr payload from (tag, perm, id) tuples."""
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, eid) for tag, perm, eid in entries)
 
 
 def pcscd_exec_start(args="--foreground --auto-exit --disable-polkit"):
@@ -147,20 +157,29 @@ class FakeHost:
             SANDBOX_SHOW: hardened_sandbox(),
             CAPS_SHOW: show(CapabilityBoundingSet="", AmbientCapabilities="", LoadState="loaded"),
             PID_SHOW: "MainPID=20\n",
-            PCSCD_SVC_SHOW: show(ExecStart=pcscd_exec_start(), LoadState="loaded", UnitFileState="indirect",
-                                 ExecMainStartTimestampMonotonic="12345678"),
+            PCSCD_SVC_SHOW: show(ExecStart=pcscd_exec_start(), LoadState="loaded", UnitFileState="static",
+                                 RefuseManualStart="yes", Requires="pcscd.socket", Wants="", Requisite="",
+                                 BindsTo="", After="pcscd.socket", ExecMainStartTimestampMonotonic="23456789"),
             PCSCD_SOCK_SHOW: show(ActiveState="active", LoadState="loaded", SocketUser="root",
                                   SocketGroup="regalia-pcscd", SocketMode="0660", DirectoryMode="0750"),
-            POLKIT_SVC_SHOW: show(LoadState="not-found"),
-            KMS_GROUPS_SHOW: show(SupplementaryGroups="regalia-pcscd", LoadState="loaded"),
+            POLKIT_SVC_SHOW: show(LoadState="masked", ActiveState="inactive"),
+            PCSCD_JOURNAL: ("Started pcscd.service - PC/SC Smart Card Daemon.\n"
+                            "pcscd.service: Deactivated successfully.\n"
+                            "Started pcscd.service - PC/SC Smart Card Daemon.\n"),
+            ALL_UNITS_GROUPS: (f"Id={os_probe.SERVICE}\nGroup=regalia-kms\nSupplementaryGroups=regalia-pcscd\n\n"
+                               "Id=pcscd.service\nGroup=\nSupplementaryGroups=\n\n"
+                               "Id=chrony.service\nGroup=_chrony\nSupplementaryGroups=\n"),
             PCSCD_DIR_STAT: "directory 0 994 750\n",
             PCSCD_SOCK_STAT: "socket 0 994 660\n",
             PCSCD_GROUP_GETENT: "regalia-pcscd:x:994:\n",
+            ALL_GROUPS_GETENT: "root:x:0:\nregalia-kms:x:995:\nregalia-pcscd:x:994:\n",
             PASSWD_GETENT: ("root:x:0:0:root:/root:/bin/bash\n"
                             "regalia-kms:x:995:995:Regalia KMS daemon:/var/lib/regalia-kms:/usr/sbin/nologin\n"
                             "regalia-sync:x:990:990:Regalia KMS three-site transport:/var/lib/regalia-sync:/usr/sbin/nologin\n"),
             USB_TEST: "",
             USB_FIND: "0 0 664 /dev/bus/usb/001/001\n0 0 600 /dev/bus/usb/001/002\n",
+            USB_UDEV_1: "DEVNAME=/dev/bus/usb/001/001\nTAGS=:seat:\nCURRENT_TAGS=:seat:\n",
+            USB_UDEV_2: "DEVNAME=/dev/bus/usb/001/002\nID_SMARTCARD_READER=1\nTAGS=:\nCURRENT_TAGS=:\n",
             EXEC_SHOW: exec_start(),
             LEASE_SHOW: show(User="regalia-admission", NoNewPrivileges="yes", CapabilityBoundingSet="", MainPID="30", LoadState="loaded"),
             LEASE_USER: "regalia-admission:x:991:991:Regalia KMS runtime admission:/var/lib/regalia-admission:/usr/sbin/nologin\n",
@@ -179,6 +198,10 @@ class FakeHost:
         for target in os_probe.HIBERNATING_TARGETS:
             self.commands[("systemctl", "is-enabled", target)] = "masked\n"
         self.installed = set()
+        self.xattrs = {}
+
+    def getxattr(self, path, name):
+        return self.xattrs.get((path, name))
 
     def read(self, path):
         return self.files.get(path)
@@ -820,11 +843,12 @@ class OpenSCLeavesThePIVCards(unittest.TestCase):
 
 
 class OnlyTheKMSReachesPcscd(unittest.TestCase):
-    """kms_pcscd_access_rule (regalia-kms-r1s.20): polkit is dropped; pcscd runs with --disable-polkit via
-    socket activation only (C1), kernel unix-socket DAC restricts /run/pcscd (0750) and /run/pcscd/pcscd.comm
-    (0660) to root:regalia-pcscd, membership is ONLY SupplementaryGroups=regalia-pcscd on regalia-kms.service
-    with /etc/group listing no members and /etc/gshadow locked with no password (C2), and /dev/bus/usb/...
-    reader nodes are not writable by any non-root user or group (C3)."""
+    """kms_pcscd_access_rule (regalia-kms-r1s.20): polkit plays no part in pcscd authorization or activation
+    (polkit.service masked/inactive, pcscd.service has no polkit dependency and runs --disable-polkit --auto-exit),
+    pcscd starts only by socket activation (RefuseManualStart=yes, Requires=pcscd.socket, /etc/init.d/pcscd absent,
+    boot journal proves a real auto-exit and re-activation), kernel unix-socket DAC restricts /run/pcscd (0750) and
+    /run/pcscd/pcscd.comm (0660) to root:regalia-pcscd (C1), no other user, group alias or unit carries regalia-pcscd's
+    numeric GID (C2), and /dev/bus/usb/... nodes have no non-root write mode, udev uaccess tag, or write POSIX ACL (C3)."""
 
     control = "kms_pcscd_access_rule"
 
@@ -837,8 +861,17 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
         self.assertTrue(value, why)
         self.assertIn("pcscd.socket active", why)
         self.assertIn("--disable-polkit", why)
-        self.assertIn("polkitd absent", why)
+        self.assertIn("polkit disabled", why)
         self.assertIn("root:regalia-pcscd", why)
+
+    def test_polkitd_binary_on_disk_still_passes_when_polkit_service_masked(self):
+        """Debian trixie's pcscd depends on polkitd, so the binary remains installed on the image; the probe
+        passes as long as polkit.service is masked/inactive and pcscd.service drops polkit."""
+        host = FakeHost()
+        host.installed.add("polkitd")
+        host.commands[("test", "-e", "/usr/lib/polkit-1/polkitd")] = ""
+        value, why = self.verdict(host)
+        self.assertTrue(value, why)
 
     def test_usb_bus_absent_passes(self):
         host = FakeHost()
@@ -847,10 +880,18 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
         value, why = self.verdict(host)
         self.assertTrue(value, why)
 
+    def test_readonly_posix_acl_on_usb_node_passes(self):
+        host = FakeHost()
+        # ACL_USER (0x02) uid=1000 read-only (0x04)
+        host.xattrs[("/dev/bus/usb/001/002", "system.posix_acl_access")] = posix_acl_xattr((0x02, 0x04, 1000))
+        value, why = self.verdict(host)
+        self.assertTrue(value, why)
+
     def test_what_fails_it(self):
         def pcscd_svc(**changed):
-            props = dict(ExecStart=pcscd_exec_start(), LoadState="loaded", UnitFileState="indirect",
-                         ExecMainStartTimestampMonotonic="12345678")
+            props = dict(ExecStart=pcscd_exec_start(), LoadState="loaded", UnitFileState="static",
+                         RefuseManualStart="yes", Requires="pcscd.socket", Wants="", Requisite="",
+                         BindsTo="", After="pcscd.socket", ExecMainStartTimestampMonotonic="23456789")
             props.update(changed)
             return lambda h: h.commands.__setitem__(PCSCD_SVC_SHOW, show(**props))
 
@@ -861,30 +902,70 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             return lambda h: h.commands.__setitem__(PCSCD_SOCK_SHOW, show(**props))
 
         cases = {
-            # polkitd absent
-            "polkitd binary in PATH": (lambda h: h.installed.add("polkitd"), "polkitd is present"),
-            "polkitd at /usr/lib/polkit-1/polkitd": (
-                lambda h: h.commands.__setitem__(("test", "-e", "/usr/lib/polkit-1/polkitd"), ""),
-                "/usr/lib/polkit-1/polkitd is present"),
+            # MUST 1: polkit plays no part in pcscd authorization or activation
             "polkit.service loaded": (
-                lambda h: h.commands.__setitem__(POLKIT_SVC_SHOW, show(LoadState="loaded")),
-                "polkit.service is loaded"),
-            # C1: pcscd.service ExecStart and socket-activation only
+                lambda h: h.commands.__setitem__(POLKIT_SVC_SHOW, show(LoadState="loaded", ActiveState="inactive")),
+                "polkit.service"),
+            "polkit.service active": (
+                lambda h: h.commands.__setitem__(POLKIT_SVC_SHOW, show(LoadState="masked", ActiveState="active")),
+                "polkit.service"),
+            "pcscd.service Requires=polkit.service": (
+                pcscd_svc(Requires="pcscd.socket polkit.service"),
+                "polkit.service"),
+            "pcscd.service Wants=polkit.service": (
+                pcscd_svc(Wants="polkit.service"),
+                "polkit.service"),
+            # MUST 3 / C1: pcscd.service ExecStart and socket-activation only
             "pcscd.service not loaded": (pcscd_svc(LoadState="not-found"), "pcscd.service is not loaded"),
             "pcscd.service enabled directly": (pcscd_svc(UnitFileState="enabled"), "enabled directly"),
+            "pcscd.service allows manual start": (
+                pcscd_svc(RefuseManualStart="no"),
+                "RefuseManualStart=yes"),
+            "pcscd.service missing Requires=pcscd.socket": (
+                pcscd_svc(Requires=""),
+                "Requires=pcscd.socket"),
+            "/etc/init.d/pcscd init script present": (
+                lambda h: h.commands.__setitem__(("test", "-e", "/etc/init.d/pcscd"), ""),
+                "/etc/init.d/pcscd"),
             "pcscd.service without --disable-polkit": (
                 pcscd_svc(ExecStart=pcscd_exec_start("--foreground --auto-exit")),
                 "--disable-polkit"),
-            "pcscd.service has two ExecStart lines (missing ExecStart= reset)": (
+            "pcscd.service without --auto-exit": (
+                pcscd_svc(ExecStart=pcscd_exec_start("--foreground --disable-polkit")),
+                "--auto-exit"),
+            "pcscd.service has two ExecStart lines": (
                 lambda h: h.commands.__setitem__(
                     PCSCD_SVC_SHOW,
                     f"ExecStart={pcscd_exec_start('--foreground --auto-exit')}\n"
                     f"ExecStart={pcscd_exec_start()}\n"
-                    "LoadState=loaded\nUnitFileState=indirect\nExecMainStartTimestampMonotonic=12345678\n"),
+                    "LoadState=loaded\nUnitFileState=static\nRefuseManualStart=yes\n"
+                    "Requires=pcscd.socket\nWants=\nRequisite=\nBindsTo=\nAfter=pcscd.socket\n"
+                    "ExecMainStartTimestampMonotonic=23456789\n"),
                 "--disable-polkit"),
             "pcscd.service has never started": (
                 pcscd_svc(ExecMainStartTimestampMonotonic="0"),
                 "has not started yet"),
+            # MUST 4 / C1: real auto-exit and re-activation observed in boot journal
+            "pcscd.service only started once (never auto-exited)": (
+                lambda h: h.commands.__setitem__(PCSCD_JOURNAL, "Started pcscd.service - PC/SC Smart Card Daemon.\n"),
+                "auto-exit"),
+            "pcscd.service stopped manually rather than auto-exited": (
+                lambda h: h.commands.__setitem__(
+                    PCSCD_JOURNAL,
+                    "Started pcscd.service - PC/SC Smart Card Daemon.\n"
+                    "Stopping pcscd.service - PC/SC Smart Card Daemon...\n"
+                    "pcscd.service: Deactivated successfully.\n"
+                    "Started pcscd.service - PC/SC Smart Card Daemon.\n"),
+                "auto-exit"),
+            "pcscd.service auto-exited but has not restarted yet": (
+                lambda h: h.commands.__setitem__(
+                    PCSCD_JOURNAL,
+                    "Started pcscd.service - PC/SC Smart Card Daemon.\n"
+                    "pcscd.service: Deactivated successfully.\n"),
+                "auto-exit"),
+            "pcscd.service journal unreadable": (
+                lambda h: h.commands.pop(PCSCD_JOURNAL),
+                "journal"),
             # C1: pcscd.socket active and configured for root:regalia-pcscd 0660 / 0750
             "pcscd.socket not loaded": (pcscd_sock(LoadState="not-found"), "pcscd.socket is not loaded"),
             "pcscd.socket not active": (pcscd_sock(ActiveState="inactive"), "pcscd.socket is not active"),
@@ -892,11 +973,11 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "pcscd.socket wrong SocketUser": (pcscd_sock(SocketUser="pcscd"), "not root:regalia-pcscd"),
             "pcscd.socket wrong SocketMode": (pcscd_sock(SocketMode="0666"), "not 0660/0750"),
             "pcscd.socket wrong DirectoryMode": (pcscd_sock(DirectoryMode="0755"), "not 0660/0750"),
-            # C1: live socket and directory modes
+            # C1 / MUST 2: live socket and directory modes
             "/run/pcscd wrong mode 0755": (
                 lambda h: h.commands.__setitem__(PCSCD_DIR_STAT, "directory 0 994 755\n"),
                 "/run/pcscd is not a root:regalia-pcscd"),
-            "/run/pcscd wrong group": (
+            "/run/pcscd wrong group (root:root)": (
                 lambda h: h.commands.__setitem__(PCSCD_DIR_STAT, "directory 0 0 750\n"),
                 "/run/pcscd is not a root:regalia-pcscd"),
             "/run/pcscd unreadable": (
@@ -911,7 +992,7 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "/run/pcscd/pcscd.comm not a socket": (
                 lambda h: h.commands.__setitem__(PCSCD_SOCK_STAT, "regular file 0 994 660\n"),
                 "/run/pcscd/pcscd.comm is not a root:regalia-pcscd"),
-            # C2: group hygiene, /etc/group no members, /etc/gshadow no password, SupplementaryGroups on regalia-kms.service
+            # C2 / MUST 5: group hygiene by name AND numeric GID across users, group aliases, and units
             "regalia-pcscd group missing": (
                 lambda h: h.commands.pop(PCSCD_GROUP_GETENT),
                 "group 'regalia-pcscd' is missing"),
@@ -921,6 +1002,11 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "getent group regalia-pcscd lists a member": (
                 lambda h: h.commands.__setitem__(PCSCD_GROUP_GETENT, "regalia-pcscd:x:994:regalia-kms\n"),
                 "lists members"),
+            "getent group has alias sharing numeric GID 994": (
+                lambda h: h.commands.__setitem__(
+                    ALL_GROUPS_GETENT,
+                    h.commands[ALL_GROUPS_GETENT] + "pcscd-alias:x:994:rogue\n"),
+                "gid 994"),
             "/etc/group unreadable": (
                 lambda h: h.files.pop("/etc/group"),
                 "/etc/group cannot be read"),
@@ -930,6 +1016,9 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "/etc/group lists a member of regalia-pcscd": (
                 lambda h: h.files.__setitem__("/etc/group", "root:x:0:\nregalia-pcscd:x:994:regalia-kms\n"),
                 "/etc/group must list no members"),
+            "/etc/group has alias sharing numeric GID 994": (
+                lambda h: h.files.__setitem__("/etc/group", "root:x:0:\nregalia-pcscd:x:994:\nshadow-alias:x:994:\n"),
+                "gid 994"),
             "/etc/gshadow unreadable": (
                 lambda h: h.files.pop("/etc/gshadow"),
                 "/etc/gshadow cannot be read"),
@@ -951,9 +1040,26 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
                     h.commands[PASSWD_GETENT] + "rogue:x:1001:994:rogue:/nonexistent:/usr/sbin/nologin\n"),
                 "primary GID"),
             "regalia-kms.service missing SupplementaryGroups=regalia-pcscd": (
-                lambda h: h.commands.__setitem__(KMS_GROUPS_SHOW, show(SupplementaryGroups="", LoadState="loaded")),
+                lambda h: h.commands.__setitem__(
+                    ALL_UNITS_GROUPS,
+                    f"Id={os_probe.SERVICE}\nGroup=regalia-kms\nSupplementaryGroups=\n"),
                 "SupplementaryGroups=regalia-pcscd"),
-            # C3: /dev/bus/usb/... not writable by any non-root user or group
+            "another unit carries regalia-pcscd by name": (
+                lambda h: h.commands.__setitem__(
+                    ALL_UNITS_GROUPS,
+                    h.commands[ALL_UNITS_GROUPS] + "\nId=rogue.service\nGroup=nobody\nSupplementaryGroups=regalia-pcscd\n"),
+                "rogue.service"),
+            "another unit carries numeric GID 994 in SupplementaryGroups": (
+                lambda h: h.commands.__setitem__(
+                    ALL_UNITS_GROUPS,
+                    h.commands[ALL_UNITS_GROUPS] + "\nId=rogue.service\nGroup=nobody\nSupplementaryGroups=994\n"),
+                "rogue.service"),
+            "another unit carries numeric GID 994 in Group": (
+                lambda h: h.commands.__setitem__(
+                    ALL_UNITS_GROUPS,
+                    h.commands[ALL_UNITS_GROUPS] + "\nId=rogue.service\nGroup=994\nSupplementaryGroups=\n"),
+                "rogue.service"),
+            # C3 / MUST 6: /dev/bus/usb/... not writable by any non-root user, group, uaccess tag, or POSIX ACL
             "USB node group-writable by non-root group (libccid udev rule)": (
                 lambda h: h.commands.__setitem__(USB_FIND, "0 994 660 /dev/bus/usb/001/002\n"),
                 "writable by a non-root user or group"),
@@ -963,6 +1069,20 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "USB node owned by non-root user": (
                 lambda h: h.commands.__setitem__(USB_FIND, "1000 0 600 /dev/bus/usb/001/002\n"),
                 "writable by a non-root user or group"),
+            "USB node carries udev uaccess tag": (
+                lambda h: h.commands.__setitem__(USB_UDEV_2, "DEVNAME=/dev/bus/usb/001/002\nTAGS=:uaccess:seat:\nCURRENT_TAGS=:uaccess:seat:\n"),
+                "uaccess"),
+            "USB node grants non-root user write POSIX ACL": (
+                lambda h: h.xattrs.__setitem__(("/dev/bus/usb/001/002", "system.posix_acl_access"),
+                                               posix_acl_xattr((0x02, 0x06, 1000))),
+                "POSIX ACL"),
+            "USB node grants non-root group write POSIX ACL": (
+                lambda h: h.xattrs.__setitem__(("/dev/bus/usb/001/002", "system.posix_acl_access"),
+                                               posix_acl_xattr((0x08, 0x06, 1000))),
+                "POSIX ACL"),
+            "USB node udevadm fails": (
+                lambda h: h.commands.pop(USB_UDEV_2),
+                "udev"),
             "USB bus find fails": (
                 lambda h: h.commands.pop(USB_FIND),
                 "cannot inspect USB device nodes"),
