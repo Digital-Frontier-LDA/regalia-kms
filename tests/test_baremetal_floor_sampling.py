@@ -247,6 +247,12 @@ class SoleSignerWake(unittest.TestCase):
         state["refuse_until"] = start + node.Sync.FLOOR_SAMPLE_S + 1
         sync.between_rounds(lambda: self.clock.t >= start + 15, 60, clock=self.clock, sleep=self.clock.sleep, proposer=proposer)
         self.assertEqual(seen_before_tick2, [key(solo1)], "tick 1's refusal must leave _beat_key unchanged")
+        denies = [e for e in self.events if e.get("outcome") == "DENY"]
+        self.assertEqual(len(denies), 1, "wake-read refusal must be reported via beat_deny")
+        self.assertEqual(denies[0]["event"], "beat-propose")
+        self.assertIn("transient store read failure", denies[0]["reason"])
+        self.assertIsNone(sync.beat_unable)
+        self.assertTrue(sync._sole)
         body = hb.verify(freshness.held(), solo2)
         self.assertEqual(body["epoch"], 2)
         self.assertEqual(hb.parse_time(body["issued_at"], "issued_at"), int(start + 2 * node.Sync.FLOOR_SAMPLE_S))
@@ -280,7 +286,17 @@ class SoleSignerWake(unittest.TestCase):
                 self.authenticated = True
 
         sync.observe_state = observe_and_authenticate
+        step_attempts = []
+        real_step = proposer.step
+
+        def tracked_step(*args, **kwargs):
+            step_attempts.append((self.clock.t, self.authenticated))
+            return real_step(*args, **kwargs)
+
+        proposer.step = tracked_step
         sync.between_rounds(lambda: self.clock.t >= start + 20, 60, clock=self.clock, sleep=self.clock.sleep, proposer=proposer)
+        self.assertEqual(step_attempts, [(start + node.Sync.FLOOR_SAMPLE_S, False), (auth_at, True)],
+                         "still-unauthenticated tick must retry proposer.step before recovery tick succeeds")
         self.assertEqual(len([e for e in self.events if e.get("outcome") == "DENY"]), 1,
                          "repeated pre-proposal refusal must be deduplicated by beat_deny")
         body = hb.verify(freshness.held(), solo2)
