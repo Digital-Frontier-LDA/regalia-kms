@@ -858,7 +858,7 @@ class OnQemu(tub.OnSwtpm):
             shutil.copyfile(OVMF + "/OVMF_VARS_4M.fd", variables)
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
         timeout = timeout or (600 if kvm else 2400)
-        ctrl = self.socks["a"] + ".ctrl"
+        ctrl = os.path.join(os.path.dirname(self.socks["a"]), "a.ctrl")
         if os.path.exists(ctrl):
             os.unlink(ctrl)
         # regalia-a0y's cause was in this swtpm's log at level 20 (an answered PCR_Extend, then CMD_CANCEL_TPM_CMD): written in
