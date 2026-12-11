@@ -30,7 +30,7 @@ from tests import test_baremetal_membership_v5 as single
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGING_ROOT = "6df81ed70ee55731c409a4c8c676203f69c55bb8c2d0b394f76919d77bb88c30"
 USRHASH = hashlib.sha256(b"the TEST /usr image").hexdigest()
-VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid"
+VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid,noexec"
 CMDLINE = ("quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot "
            "rootflags=x-systemd.device-timeout=0 root=tmpfs usrhash=%s systemd.verity_usr_options=panic-on-corruption %s"
            % (USRHASH, VAR_MOUNT))

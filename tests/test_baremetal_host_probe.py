@@ -2815,6 +2815,7 @@ class FirewallEgress(unittest.TestCase):
                 ok, why = host_probe.firewall(h)
                 self.assertFalse(ok, why)
                 self.assertIn("egress", why)
+                self.assertNotIn("still admits TCP :22", why)
 
     def test_persisted_egress_outside_site_json_fails(self):
         from deploy.baremetal import firewall, sitecfg
@@ -2861,6 +2862,171 @@ class FirewallEgress(unittest.TestCase):
         ok, why = host_probe.firewall(h)
         self.assertFalse(ok, why)
         self.assertIn("/etc/regalia/site.json", why)
+
+    def test_declared_outbound_tcp_22_passes_while_inbound_22_still_fails(self):
+        """sitecfg.py allows an explicit outbound TCP 22 destination; inbound-22 check must ignore output chains."""
+        from deploy.baremetal import firewall, sitecfg
+        site = self._site()
+        site["outbound"].append({"name": "sftp-backup", "cidr": "203.0.113.200/32", "proto": "tcp", "port": 22})
+        rendered = firewall.render(sitecfg.validate(site))
+        h = FakeHost()
+        h.files[host_probe.SITE_CONFIG] = json.dumps(site)
+        h.files[host_probe.PERSISTED_FIREWALL] = rendered
+        h.runs[NFT_LIST] = self._nft_output(self._egress_rule("203.0.113.200", "tcp", 22))
+        ok, why = host_probe.firewall(h)
+        self.assertTrue(ok, why)
+        # An inbound TCP 22 rule still fails
+        d = json.loads(h.runs[NFT_LIST][1])
+        d["nftables"].append({"rule": {"family": "inet", "table": "regalia_kms", "chain": "input", "handle": 99,
+                                       "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
+                                                {"accept": None}]}})
+        h.runs[NFT_LIST] = (0, json.dumps(d))
+        ok, why = host_probe.firewall(h)
+        self.assertFalse(ok, why)
+        self.assertIn("still admits TCP :22", why)
+
+    def test_renamed_output_hook_chain_is_checked_for_egress(self):
+        """C4: output chains must be identified by hook (type filter hook output), not literal chain name."""
+        from deploy.baremetal import firewall, sitecfg
+        site = self._site()
+        # Loaded: renamed output-hook chain with undeclared destination fails
+        d = json.loads(NFT_JSON)
+        for item in d["nftables"]:
+            if "chain" in item and item["chain"].get("hook") == "output":
+                item["chain"]["name"] = "egress_custom"
+        d["nftables"].append({"rule": dict(
+            {"family": "inet", "table": "regalia_kms", "chain": "egress_custom", "handle": 30},
+            **self._egress_rule("198.51.100.99", "tcp", 443),
+        )})
+        h = FakeHost()
+        h.files[host_probe.SITE_CONFIG] = json.dumps(site)
+        h.runs[NFT_LIST] = (0, json.dumps(d))
+        ok, why = host_probe.firewall(h)
+        self.assertFalse(ok, why)
+        self.assertIn("egress", why)
+        # Persisted: renamed output-hook chain with undeclared destination fails
+        rendered = firewall.render(sitecfg.validate(site)).replace("chain output {", "chain egress_custom {")
+        rendered = rendered.replace("  }\n}\n", "    ip daddr 198.51.100.99/32 tcp dport 443 accept\n  }\n}\n")
+        h = FakeHost()
+        h.files[host_probe.SITE_CONFIG] = json.dumps(site)
+        h.files[host_probe.PERSISTED_FIREWALL] = rendered
+        ok, why = host_probe.firewall(h)
+        self.assertFalse(ok, why)
+        self.assertIn("egress", why)
+
+    def test_persisted_rules_outside_chain_block_and_later_flush_or_delete_fail(self):
+        """Persisted check catches top-level add/insert rule outside the chain block and later flush/delete."""
+        from deploy.baremetal import firewall, sitecfg
+        site = self._site()
+        rendered = firewall.render(sitecfg.validate(site))
+        for label, tail, expect in (
+            ("add rule output outside block",
+             "add rule inet regalia_kms output ip daddr 198.51.100.99/32 tcp dport 443 accept\n", "egress"),
+            ("insert rule output outside block",
+             "insert rule inet regalia_kms output ip daddr 198.51.100.99/32 tcp dport 443 accept\n", "egress"),
+            ("add rule input tcp 22 outside block",
+             "add rule inet regalia_kms input tcp dport 22 accept\n", "still admits TCP :22"),
+            ("later flush ruleset", "flush ruleset\n", "default-deny"),
+            ("later flush chain output", "flush chain inet regalia_kms output\n", "default-deny"),
+            ("later delete table", "delete table inet regalia_kms\n", "default-deny"),
+            ("later delete chain input", "delete chain inet regalia_kms input\n", "default-deny"),
+        ):
+            with self.subTest(label):
+                h = FakeHost()
+                h.files[host_probe.SITE_CONFIG] = json.dumps(site)
+                h.files[host_probe.PERSISTED_FIREWALL] = rendered + tail
+                ok, why = host_probe.firewall(h)
+                self.assertFalse(ok, why)
+                self.assertIn(expect, why)
+
+    def test_output_rule_placement_relative_to_drops_and_mesh_sport_loophole(self):
+        """Loopback, established/related and PMTU ICMP must sit in the same position relative to the
+        interface and IPv6 drops as firewall.render() emits them; mesh sync sport requires ct state established."""
+        from deploy.baremetal import firewall, sitecfg
+        from tests.test_baremetal_bootnet import site as mesh_site
+        doc = dict(mesh_site("a"), service_mesh={"interface": "wg-svc", "listen_port": 51821, "sync_port": 7444})
+        rendered = firewall.render(sitecfg.validate(doc))
+
+        # Helper nft -j rules
+        lo_rule = {"expr": [{"match": {"op": "==", "left": {"meta": {"key": "oif"}}, "right": "lo"}}, {"accept": None}]}
+        svc_drop = {"expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "wg-svc"}}, {"drop": None}]}
+        v6_drop = {"expr": [{"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv6"}}, {"drop": None}]}
+        ct_est = {"expr": [{"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}, {"accept": None}]}
+        pmtu = {"expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "icmp", "field": "type"}},
+                                    "right": {"set": ["destination-unreachable", "time-exceeded"]}}}, {"accept": None}]}
+        mesh_sport_new = {"expr": [
+            {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "wg-svc"}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}},
+                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "daddr"}},
+                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "sport"}}, "right": 7444}},
+            {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": "new"}},
+            {"accept": None},
+        ]}
+        mesh_sport_est = {"expr": [
+            {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "wg-svc"}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}},
+                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "daddr"}},
+                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
+            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "sport"}}, "right": 7444}},
+            {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": "established"}},
+            {"accept": None},
+        ]}
+
+        # Correct loaded ordering passes
+        h = FakeHost()
+        h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
+        h.files[host_probe.PERSISTED_FIREWALL] = rendered
+        h.runs[NFT_LIST] = self._nft_output(lo_rule, mesh_sport_est, svc_drop, v6_drop, ct_est, pmtu)
+        ok, why = host_probe.firewall(h)
+        self.assertTrue(ok, why)
+
+        # Misplaced loaded rules and mesh sport loophole fail
+        for label, rules in (
+            ("ct established before ipv6 drop", (lo_rule, svc_drop, ct_est, v6_drop)),
+            ("ct established before wg-svc drop", (lo_rule, ct_est, svc_drop, v6_drop)),
+            ("pmtu before wg-svc drop", (lo_rule, pmtu, svc_drop, v6_drop)),
+            ("pmtu before ipv6 drop", (lo_rule, svc_drop, pmtu, v6_drop)),
+            ("loopback after ipv6 drop", (svc_drop, v6_drop, lo_rule)),
+            ("mesh sport new flow", (lo_rule, mesh_sport_new, svc_drop, v6_drop)),
+        ):
+            with self.subTest(loaded=label):
+                h = FakeHost()
+                h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
+                h.files[host_probe.PERSISTED_FIREWALL] = rendered
+                h.runs[NFT_LIST] = self._nft_output(*rules)
+                ok, why = host_probe.firewall(h)
+                self.assertFalse(ok, why)
+                self.assertIn("egress", why)
+
+        # Persisted misplacement and mesh sport loophole fail
+        head, out_block = rendered.split("  chain output {", 1)
+        for label, mut_out in (
+            ("ct established before ipv6 drop",
+             out_block.replace("    meta nfproto ipv6 drop\n    ct state invalid drop\n    ct state established,related accept\n",
+                               "    ct state established,related accept\n    meta nfproto ipv6 drop\n    ct state invalid drop\n")),
+            ("pmtu before wg-svc drop",
+             out_block.replace('    oifname "wg-svc" drop comment "service mesh: nothing else leaves by the tunnel"\n',
+                               '    icmp type { destination-unreachable, time-exceeded } accept\n    oifname "wg-svc" drop comment "service mesh: nothing else leaves by the tunnel"\n')),
+            ("loopback after ipv6 drop",
+             out_block.replace('    oif "lo" accept\n', '').replace("    meta nfproto ipv6 drop\n",
+                                                                    '    meta nfproto ipv6 drop\n    oif "lo" accept\n')),
+            ("mesh sport new flow",
+             out_block.replace("tcp sport 7444 ct state established accept",
+                               "tcp sport 7444 ct state new accept")),
+            ("mesh sport to unrelated port",
+             out_block.replace("tcp sport 7444 ct state established accept",
+                               "tcp sport 7444 tcp dport 4444 accept")),
+        ):
+            with self.subTest(persisted=label):
+                h = FakeHost()
+                h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
+                h.files[host_probe.PERSISTED_FIREWALL] = head + "  chain output {" + mut_out
+                ok, why = host_probe.firewall(h)
+                self.assertFalse(ok, why)
+                self.assertIn("egress", why)
 
 
 NFT_LIST = ("nft", "-j", "list", "table", "inet", "regalia_kms")

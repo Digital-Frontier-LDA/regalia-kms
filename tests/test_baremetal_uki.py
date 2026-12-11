@@ -35,7 +35,7 @@ TRAILER = b"\0SECURE-BOOT-SIGNATURE"
 # the /usr the image runs (#61 K61V-3): build-rootfs.sh's record, and the words uki.py adds from it to --cmdline's, with
 # the /var mount (K61V-4)
 USRHASH = hashlib.sha256(b"the TEST /usr image").hexdigest()
-VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid"
+VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid,noexec"
 VERITY = "root=tmpfs usrhash=%s systemd.verity_usr_options=panic-on-corruption %s" % (USRHASH, VAR_MOUNT)
 BASE = "quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot rootflags=x-systemd.device-timeout=0"
 
@@ -582,7 +582,8 @@ class Arithmetic(unittest.TestCase):
             uki.cmdline_text(full.replace(" " + VAR_MOUNT, "").encode())
         self.assertIn("does not carry %s" % VAR_MOUNT, str(caught.exception))
         for near in (VAR_MOUNT.replace("x-initrd.mount,", ""), VAR_MOUNT.replace(",x-systemd.device-timeout=0", ""),
-                     VAR_MOUNT.replace(",nodev,nosuid", ""), VAR_MOUNT.replace("/dev/mapper/root", "/dev/sda6"),
+                     VAR_MOUNT.replace(",nodev,nosuid", ""), VAR_MOUNT.replace(",noexec", ""),
+                     VAR_MOUNT.replace("/dev/mapper/root", "/dev/sda6"),
                      "rd." + VAR_MOUNT, VAR_MOUNT.replace("mount-extra", "mount_extra")):
             with self.subTest(near=near), self.assertRaises(m.Refused) as caught:
                 uki.cmdline_text(full.replace(VAR_MOUNT, near).encode())

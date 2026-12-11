@@ -130,7 +130,8 @@ MOUNTINFO_CLEAN = (
     "25 22 0:21 / /run rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
     "26 22 0:22 / /tmp rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
     "27 22 0:23 / /home rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
-    "28 22 0:5 / /dev rw,nosuid - devtmpfs udev rw\n"
+    "28 22 0:5 / /dev rw,nosuid,noexec - devtmpfs udev rw\n"
+    "31 28 0:26 / /dev/shm rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
     "29 22 0:24 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
     "30 22 0:25 / /sys rw,nosuid,nodev,noexec - sysfs sysfs rw\n"
 )
@@ -868,11 +869,14 @@ class SshdAbsentRescope(unittest.TestCase):
                 section = line[1:-1]
             elif section == "packages":
                 listed.add(line.split("|", 1)[0].strip())
-        for pkg in ("openssh-server", "dropbear", "dropbear-bin", "dropbear-run", "tinysshd", "tinyssh", "lsh-server"):
+        for pkg in ("openssh-server", "dropbear", "dropbear-bin", "dropbear-run", "tinysshd", "tinyssh", "lsh-server",
+                    "shellinabox", "telnetd", "telnetd-ssl", "inetutils-telnetd", "rsh-server", "rsh-redone-server"):
             self.assertNotIn(pkg, listed)
 
     def test_c1_dpkg_remote_shell_package_fails_and_unreadable_fails_closed(self):
-        for pkg in ("openssh-server", "dropbear", "dropbear-bin", "tinysshd", "tinyssh", "lsh-server"):
+        for pkg in ("openssh-server", "dropbear", "dropbear-bin", "tinysshd", "tinyssh", "lsh-server",
+                    "shellinabox", "telnetd", "telnetd-ssl", "inetutils-telnetd", "rsh-server",
+                    "rsh-redone-server", "krb5-telnetd", "krb5-rsh-server"):
             with self.subTest(package=pkg):
                 host = _rescoped_host()
                 host.files["/usr/lib/sysimage/dpkg/status"] = (
@@ -881,6 +885,13 @@ class SshdAbsentRescope(unittest.TestCase):
                 ok, why = os_probe.sshd_absent(host)
                 self.assertFalse(ok, why)
                 self.assertIn(pkg, why)
+        for name in ("shellinaboxd", "in.telnetd", "telnetd", "in.rshd", "in.rlogind", "rshd", "rlogind", "in.rexecd"):
+            with self.subTest(binary=name):
+                host = _rescoped_host()
+                host.on_path[name] = f"/usr/sbin/{name}"
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+                self.assertIn(name, why)
         # /var/lib/dpkg/status checked too if present
         host = _rescoped_host()
         host.files["/var/lib/dpkg/status"] = "Package: dropbear\nStatus: install ok installed\nVersion: 1.0\n"
@@ -928,13 +939,15 @@ class SshdAbsentRescope(unittest.TestCase):
         ok, why = os_probe.sshd_absent(host)
         self.assertFalse(ok, why)
         self.assertIn("/usr", why)
-        # any writable mount (/var, /etc overlay, /run, /tmp, /home) without noexec fails
+        # any writable mount (/var, /etc overlay, /run, /tmp, /home, /dev devtmpfs, /dev/shm) without noexec fails
         for label, line in (
             ("/var", "24 22 254:1 / /var rw,nosuid,nodev - ext4 /dev/mapper/regalia-root rw"),
             ("/etc overlay", "31 22 0:30 / /etc rw,relatime - overlay overlay rw"),
             ("/run", "25 22 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw"),
             ("/tmp", "26 22 0:22 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw"),
             ("/home", "27 22 0:23 / /home rw,nosuid,nodev - tmpfs tmpfs rw"),
+            ("/dev", "28 22 0:5 / /dev rw,nosuid - devtmpfs udev rw"),
+            ("/dev/shm", "31 28 0:26 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw"),
         ):
             with self.subTest(mount=label):
                 host = _rescoped_host()
@@ -948,6 +961,27 @@ class SshdAbsentRescope(unittest.TestCase):
                 ok, why = os_probe.sshd_absent(host)
                 self.assertFalse(ok, why)
                 self.assertIn("noexec", why)
+
+    def test_c2_image_mounts_var_run_dev_shm_and_dev_noexec(self):
+        """Image hardening matches C2: /var in uki.py, mount drop-ins for /run, /dev/shm and /dev,
+        and early-boot remount unit enabled in units-enabled.txt."""
+        from deploy.baremetal import uki
+        self.assertIn(",noexec", uki.VAR_MOUNT)
+        for rel in (
+            "deploy/baremetal/units/run.mount.d/noexec.conf",
+            "deploy/baremetal/units/dev-shm.mount.d/noexec.conf",
+            "deploy/baremetal/units/dev.mount.d/noexec.conf",
+        ):
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), f"missing {rel}")
+            self.assertIn("noexec", path.read_text(encoding="utf-8"))
+        remount = ROOT / "deploy/baremetal/units/regalia-mount-noexec.service"
+        self.assertTrue(remount.is_file(), "missing regalia-mount-noexec.service")
+        remount_text = remount.read_text(encoding="utf-8")
+        for mp in ("/", "/run", "/dev/shm", "/dev"):
+            self.assertIn(f"remount,noexec {mp}", remount_text)
+        enabled = (ROOT / "deploy/baremetal/image/units-enabled.txt").read_text(encoding="utf-8")
+        self.assertIn("regalia-mount-noexec.service", enabled)
 
     def test_c3_ss_ltnu_allowlist_and_single_netns(self):
         # unexpected TCP or UDP listener (v4 or v6) fails
@@ -1001,6 +1035,37 @@ class SshdAbsentRescope(unittest.TestCase):
         host.commands[("nsenter", "--net=/proc/99/ns/net", "ss", "-Hltnu")] = ""
         ok, why = os_probe.sshd_absent(host)
         self.assertTrue(ok, why)
+
+    def test_c3_wireguard_on_udp_22_passes_while_tcp_22_still_fails(self):
+        """sitecfg.py allows WireGuard listen_port=22 (UDP); port 22 is reserved for TCP only."""
+        for mesh_key in ("boot_mesh", "service_mesh"):
+            with self.subTest(mesh=mesh_key):
+                host = _rescoped_host()
+                site = json.loads(SITE_JSON_CLEAN)
+                site["boot_mesh"] = {
+                    "node_id": "site-a", "interface": "wg-unlock",
+                    "listen_port": 22 if mesh_key == "boot_mesh" else 51820,
+                    "address": "10.200.0.1", "unlock_port": 7443, "nic_mac": "aa:bb:cc:dd:ee:ff",
+                    "prefix": 24, "gateway": "192.0.2.1",
+                    "peers": [{"node_id": "site-b", "address": "10.200.0.2", "underlay": "198.51.100.2"}],
+                }
+                site["service_mesh"] = {
+                    "interface": "wg-svc",
+                    "listen_port": 22 if mesh_key == "service_mesh" else 51821,
+                    "sync_port": 7444,
+                }
+                host.files["/etc/regalia/site.json"] = json.dumps(site)
+                host.commands[LISTENERS_LTNU] = (
+                    NO_SSH_LISTENING_LTNU
+                    + "udp   UNCONN 0      0     0.0.0.0:22       0.0.0.0:*\n"
+                )
+                ok, why = os_probe.sshd_absent(host)
+                self.assertTrue(ok, why)
+                # TCP 22 must still fail even when UDP 22 is allowlisted
+                host.commands[LISTENERS_LTNU] += "tcp   LISTEN 0      128   0.0.0.0:22       0.0.0.0:*\n"
+                ok, why = os_probe.sshd_absent(host)
+                self.assertFalse(ok, why)
+                self.assertIn("unallowlisted TCP listener", why)
 
 
 class ShippedHardening(unittest.TestCase):
