@@ -841,7 +841,7 @@ class OnQemu(tub.OnSwtpm):
         return files
 
     def boot(self, label, credentials=None, enrol_disk=None, recovery=False, timeout=None, smbios=None, smbios_strings=(), image="e2e",
-             watch=None, nvram=None, recovery_delay=1):
+             watch=None, nvram=None, recovery_delay=1, extra_disks=()):
         """One boot of the guest under OVMF, to power-off, with `credentials` and `image` on its ESP. Returns what its
         console said. With `recovery`, the recovery key is typed whenever the console asks for a passphrase; when it is
         a function of (console so far, seconds since start), only once that says so (and what it returns, when that is
@@ -882,6 +882,8 @@ class OnQemu(tub.OnSwtpm):
                 "-chardev", "socket,id=chrtpm,path=" + ctrl, "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0"]
         if enrol_disk:
             argv += ["-drive", "file=%s,format=raw,if=virtio" % enrol_disk]
+        for extra in extra_disks:
+            argv += ["-drive", "file=%s,format=raw,if=virtio" % extra]
         for name, content in sorted((smbios or {}).items()):        # SMBIOS type 11: a channel the firmware owns
             path = "%s/smbios-%s-%s" % (self.d, label, name)
             with open(path, "w") as f:
@@ -1044,11 +1046,12 @@ class OnQemu(tub.OnSwtpm):
                 unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
             del local, secret
             self.assertTrue(unlock.judge_tokens(unlock.luks_meta(self.disk, run), "a", ["b", "c"])[0])
+            luks_uuid = run(["cryptsetup", "luksUUID", self.disk], check=True, capture_output=True, text=True).stdout.strip().lower()
 
         # what the host gives its initrd from now on, as system credentials (on a host: on the ESP, written
         # after each accepted manifest; the image itself is unchanged)
         cfg = self.site("a")
-        device = "/dev/disk/by-partlabel/regalia-root"
+        device = "/dev/disk/by-uuid/" + luks_uuid
         credentials = {
             "regalia.unlock-local": sealed["unlock-local.cred"].encode() + b"\n", "regalia.wg-boot-key": sealed["wg-boot.cred"].encode() + b"\n",
             # the one measured file of the host's own (#66 B3): its site; the rest the initrd renders from the chain
@@ -1058,21 +1061,15 @@ class OnQemu(tub.OnSwtpm):
 
         self.enrol_membership()
 
-        # Present invalid site data must reach render validation and block both
-        # consumers. The independent console agent can still open the volume.
+        # C3 (regalia-kms-dc7): once regalia.site.cred exists, an invalid one MUST REFUSE and never fall back
+        # to LABEL=regalia-root. Neither unattended unlock nor a label-fallback console prompt may open root.
         bad_site = dict(credentials, **{"regalia.site": b"{"})
         self.reference = reference(espcreds.pcr12({n + ".cred": c for n, c in bad_site.items()}))
-        said = self.boot("1a-bad-site", bad_site, recovery=True)
-        self.assertRegex(said, PROMPT.pattern.decode())
-        self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        said = self.boot("1a-bad-site", bad_site, recovery=False, timeout=90)
+        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
         self.assertNotIn("regalia-unlock: gave the key", said)
-        journal = initrd_unit(self, said, "boot-render")
-        self.assertIn("regalia.site", journal)
-        self.assertIn("Failed with result 'exit-code'", journal)
-        self.assertNotIn("expected pre-genesis skip", journal)
-        for unit in ("wg-boot", "unlock"):
-            journal = initrd_unit(self, said, unit)
-            self.assertNotRegex(journal, r"(?m)^(Starting|Started|Finished) |expected pre-genesis skip|243/CREDENTIALS")
+        self.assertIn("root volume unlock refused", said)
+        self.assertNotRegex(said, PROMPT.pattern.decode())
 
         # boot 1b, A SEALED CREDENTIAL THAT DOES NOT DECRYPT (another machine's, or damaged): the client cannot
         # start, and the console asks, promptly: it asks from the start whatever the client does (#66, #70)
@@ -1318,6 +1315,27 @@ class OnQemu(tub.OnSwtpm):
             self.assertTrue(allowed)                                             # nothing changed: the unlock goes on
             print("boot 7: the stub ignored the SMBIOS command line; the unlock went on (%s)" % ("allowed" if allowed else "refused"),
                   file=sys.stderr)
+
+        # boot 7b (regalia-kms-dc7, C2): generator ordering vs systemd-cryptsetup-generator AND a planted
+        # second disk carrying the SAME LUKS2 UUID. Boot 2 already proved generator.early/systemd-cryptsetup@root.service
+        # beat systemd-cryptsetup-generator's etc/crypttab (PARTLABEL=regalia-root) by opening /dev/disk/by-uuid/<luks_uuid>.
+        # Here we attach a second LUKS2 disk formatted with the SAME LUKS2 UUID and an attacker passphrase (no peer
+        # tokens): if the planted disk wins the /dev/disk/by-uuid symlink race, unattended unlock refuses (no key
+        # release to the planted volume; DoS/console recovery only); if the real disk wins, only the real volume opens.
+        planted = self.d + "/planted-same-uuid.img"
+        with open(planted, "wb") as f:
+            f.truncate(32 * 1024 * 1024)
+        run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
+             "--uuid", luks_uuid, "--batch-mode", "--key-file", "-", planted],
+            input=b"attacker-passphrase", check=True, capture_output=True)
+        self.reference = reference(expected["pcr12"])
+        said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,))
+        if "REGALIA-E2E-ROOT-UP root=yes" in said:
+            # Real disk won the symlink race: the real volume opened, never the planted one (which has no ext4/var).
+            self.assertIn("regalia-unlock: gave the key of " + device, said)
+        else:
+            # Planted disk won the symlink race: DoS / console recovery, never key release to the planted volume.
+            self.assertNotIn("regalia-unlock: gave the key", said)
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after
@@ -1930,7 +1948,8 @@ class OnQemuVerity(OnQemu):
                 epoch, secret = enrolment.open(wrapped, peer)
                 unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
             del local, secret
-        device = "/dev/disk/by-partlabel/regalia-root"
+            luks_uuid = run(["cryptsetup", "luksUUID", self.disk], check=True, capture_output=True, text=True).stdout.strip().lower()
+        device = "/dev/disk/by-uuid/" + luks_uuid
         credentials = {"regalia.unlock-local": sealed["unlock-local.cred"].encode() + b"\n",
                        "regalia.wg-boot-key": sealed["wg-boot.cred"].encode() + b"\n",
                        "regalia.site": bootcreds.site_document(self.site("a"), device)}
