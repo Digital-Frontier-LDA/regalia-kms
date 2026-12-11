@@ -69,6 +69,7 @@
 # /etc path | why it is not on the KMS host image
 /etc/regalia-sops-kms | the SOPS sidecar runs on a workload host, not the KMS host (packages.txt: regalia-sops-kms.service is not an image unit)
 /etc/ssh/regalia-user-ca.pub | sshd is not in the image (packages.txt); SSH.md's certificate trust applies only if sshd is added, and then the CA, revoked keys, principals and sshd_config.d are image-wide: the factory copy
+/etc/init.d/pcscd | removed at build (build-rootfs.sh, regalia-kms-r1s.20 C1): Debian's retained SysV init script can launch pcscd without pcscd.socket and recreate /run/pcscd with default modes; os_probe refuses its presence
 
 [e2e]
 # path written | by which test (and where it runs) | under the verity /usr: what K61V-4's QEMU guests must do instead

@@ -1,0 +1,15 @@
+# /usr/lib/systemd/system/pcscd.service (regalia-kms-r1s.20):
+# Complete replacement for Debian's pcscd.service: drops Requires=polkit.service (a systemd
+# drop-in cannot remove a dependency), keeps --disable-polkit so polkit plays no part in
+# authorization or activation, and enforces socket-activation-only startup (RefuseManualStart=yes,
+# Requires=pcscd.socket, no [Install] section; C1).
+[Unit]
+Description=PC/SC Smart Card Daemon
+Documentation=man:pcscd(8)
+Requires=pcscd.socket
+After=pcscd.socket
+RefuseManualStart=yes
+
+[Service]
+ExecStart=/usr/sbin/pcscd --foreground --auto-exit --disable-polkit
+ExecReload=/usr/sbin/pcscd --hotplug

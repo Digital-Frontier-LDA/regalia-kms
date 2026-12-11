@@ -339,6 +339,9 @@ install -D -m 0755 "$SRC/deploy/baremetal/generators/regalia-boot-esp" "$ROOT/us
 # the kernel settings, each with its reason (regalia-kms-r1s.5): under /usr, so verity covers them; os_probe's
 # kernel_sysctl_baseline measures them on the running kernel
 install -D -m 0644 "$SRC/deploy/baremetal/regalia-kms.sysctl.conf" "$ROOT/usr/lib/sysctl.d/90-regalia-kms.conf"
+# regalia-kms-r1s.20 (C3): neutralise systemd's 70-uaccess.rules on CCID/smartcard USB nodes before
+# 73-seat-late.rules applies seat ACLs, so /dev/bus/usb/... stays root-only writable
+install -D -m 0644 "$SRC/deploy/baremetal/udev/71-regalia-no-ccid-uaccess.rules" "$ROOT/usr/lib/udev/rules.d/71-regalia-no-ccid-uaccess.rules"
 for f in "$SRC"/deploy/baremetal/units/*.sysusers.conf "$SRC"/deploy/systemd/*.sysusers.conf; do
   [ -e "$f" ] && install -m 0644 "$f" "$ROOT/usr/lib/sysusers.d/$(basename "$f" .sysusers.conf).conf"
 done
@@ -534,6 +537,11 @@ printf '# The KMS host mounts nothing from /etc/fstab (regalia-kms#61): / is a t
 printf '#!/usr/sbin/nft -f\n# The KMS host image'"'"'s (regalia-kms#61, regalia-kms-r1s.8): this host'"'"'s ruleset, rendered by\n# deploy/baremetal/firewall.py from its site configuration; /etc/nftables.d/regalia-kms.nft links to /var.\nflush ruleset\ninclude "/etc/nftables.d/regalia-kms.nft"\n' \
   > "$ROOT/etc/nftables.conf"
 rm -f -- "$ROOT/etc/.pwd.lock" "$ROOT/etc/passwd-" "$ROOT/etc/group-" "$ROOT/etc/shadow-" "$ROOT/etc/gshadow-"
+# regalia-kms-r1s.20 (C1): Debian's pcscd package retains a SysV init script (/etc/init.d/pcscd) that can launch
+# pcscd directly without pcscd.socket and recreate /run/pcscd with default modes. Remove it before the factory
+# copy so pcscd can start only by systemd socket activation.
+rm -f -- "$ROOT/etc/init.d/pcscd" "$ROOT"/etc/rc*.d/*pcscd
+[ ! -e "$ROOT/etc/init.d/pcscd" ] && [ ! -L "$ROOT/etc/init.d/pcscd" ] || die "/etc/init.d/pcscd could not be removed from the image"
 
 # the hermetic /usr: the image's /etc, as built, is also /usr's factory copy (the dm-verity design: / is a tmpfs and
 # /etc is made from it at boot). The image's own files win over a package's factory default of the same name
