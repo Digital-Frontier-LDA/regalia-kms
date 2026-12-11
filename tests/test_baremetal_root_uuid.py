@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import unittest
+from unittest import mock
 
 from deploy.baremetal import bootcreds, enrol, membership, node, sitecfg, testgenesis, uki, unlock
 import tests.test_baremetal_bootnet as bn
@@ -78,6 +79,64 @@ class StrictUUIDDeviceC1(unittest.TestCase):
         self.assertIn("cryptsetup luksUUID", script)
         self.assertIn('"luks_uuid": luks', script)
         self.assertRegex(script, r"LUKS_UUID=.*tr '\[:upper:\]' '\[:lower:\]'")
+
+    def test_initrd_crypttab_has_no_active_partlabel_fallback(self):
+        """MUST 1: if writing the early refusal unit fails, stock crypttab must not attach by PARTLABEL."""
+        crypttab = (REPO / "deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab").read_text()
+        active = [l.strip() for l in crypttab.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual(active, [], "dracut crypttab must have no active PARTLABEL entry")
+
+    def test_enrol_commit_validates_device_before_persistent_writes(self):
+        """MUST 7: a bad --device must be refused before any persistent write (anchoring, sealing, credentials)."""
+        boot = {
+            "image": "/tmp/uki.efi",
+            "record": "/tmp/record.json",
+            "initrd_pub": "/tmp/initrd.pub",
+            "system_pub": "/tmp/system.pub",
+            "secure_boot_cert": "/tmp/sb.pem",
+            "esp": "/tmp/esp",
+            "device": "/dev/disk/by-partlabel/regalia-root",
+        }
+        journal = mock.Mock()
+        journal.state.return_value = "done"
+        journal.doc = {"node_id": "a"}
+        manifest = {"epoch": 1, "schema": membership.SCHEMA_V1}
+        with (
+            mock.patch.object(enrol, "_bundle", return_value={"node_id": "a"}),
+            mock.patch.object(enrol, "Journal", return_value=journal),
+            mock.patch.object(enrol, "check_manifest", return_value=manifest),
+            mock.patch.object(enrol, "identity"),
+            mock.patch.object(enrol, "recheck_signing_key"),
+            mock.patch.object(enrol, "commit_owner_auth", return_value=None),
+            mock.patch.object(enrol, "signing_note", return_value=None),
+            mock.patch.object(enrol, "approved_image", return_value="initrd-pub"),
+            mock.patch.object(enrol, "enrollable_site") as mock_enrollable,
+            mock.patch.object(enrol, "hold_restore_pending") as mock_hold,
+            mock.patch.object(enrol, "install_config") as mock_install,
+            mock.patch.object(enrol, "seal_credentials") as mock_seal,
+            mock.patch.object(enrol, "render_credentials") as mock_render,
+        ):
+            with self.assertRaises(enrol.Refused) as caught:
+                enrol.commit("/tmp/enrol", [object()], "00" * 32, "fp", {}, self.cfg, "/tmp/example", boot=boot)
+        self.assertIn("/dev/disk/by-uuid/", str(caught.exception))
+        mock_enrollable.assert_not_called()
+        mock_hold.assert_not_called()
+        mock_install.assert_not_called()
+        mock_seal.assert_not_called()
+        mock_render.assert_not_called()
+
+    def test_docs_and_node_cover_coordinated_cutover_and_luks_uuid(self):
+        """MUST 8 & SHOULD: coordinated UKI/PCR 11 + cred/PCR 12 cutover, no stale ask-password ID, LUKS_UUID howto."""
+        readme = (REPO / "deploy/baremetal/README.md").read_text()
+        self.assertNotIn("cryptsetup:/dev/disk/by-partlabel/regalia-root", readme)
+        self.assertIn("cryptsetup luksUUID", readme)
+        self.assertIn("PCR 11", readme)
+        self.assertIn("PCR 12", readme)
+        self.assertIn("site-advance", readme)
+        node_src = (REPO / "deploy/baremetal/node.py").read_text()
+        self.assertIn("PARTLABEL", node_src)
+        self.assertIn("PCR 11", node_src)
+        self.assertIn("PCR 12", node_src)
 
 
 if __name__ == "__main__":

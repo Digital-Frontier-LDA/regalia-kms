@@ -110,8 +110,9 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 	unit := string(raw)
 	for _, want := range []string{
 		"BindsTo=" + testRootDeviceUnit,
-		"After=" + testRootDeviceUnit,
-		"ExecStart=/usr/lib/systemd/systemd-cryptsetup attach 'root' '" + testRootDevice + "' 'none' 'luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0'",
+		"Requires=" + pinRootDeviceUnitName,
+		"After=" + testRootDeviceUnit + " " + pinRootDeviceUnitName,
+		"ExecStart=/usr/bin/regalia-unlock -cryptsetup-attach '" + testRootDevice + "'",
 		"ExecStop=/usr/lib/systemd/systemd-cryptsetup detach 'root'",
 	} {
 		if !strings.Contains(unit, want) {
@@ -120,6 +121,36 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 	}
 	if strings.Contains(unit, "by-label") || strings.Contains(unit, "by-partlabel") {
 		t.Errorf("enrolled unit must not reference label or partlabel:\n%s", unit)
+	}
+	// Pinning helper unit (MUST 3): resolves /dev/disk/by-uuid/<uuid> once to a stable block identity.
+	pinUnitRaw, err := os.ReadFile(filepath.Join(earlyDir, pinRootDeviceUnitName))
+	if err != nil {
+		t.Fatalf("missing root device pin unit in early-dir: %v", err)
+	}
+	pinUnit := string(pinUnitRaw)
+	for _, want := range []string{
+		"BindsTo=" + testRootDeviceUnit,
+		"After=" + testRootDeviceUnit,
+		"ExecStart=/usr/bin/regalia-unlock -pin-root-device '" + testRootDevice + "'",
+	} {
+		if !strings.Contains(pinUnit, want) {
+			t.Errorf("pin unit missing %q:\n%s", want, pinUnit)
+		}
+	}
+	// Agent ordering drop-in (MUST 2): regalia-unlock.service waits for the validated root device and pin unit.
+	agentDropinRaw, err := os.ReadFile(filepath.Join(earlyDir, "regalia-unlock.service.d", "50-root-device.conf"))
+	if err != nil {
+		t.Fatalf("missing regalia-unlock.service device ordering drop-in: %v", err)
+	}
+	agentDropin := string(agentDropinRaw)
+	for _, want := range []string{
+		"Wants=" + testRootDeviceUnit + " " + pinRootDeviceUnitName,
+		"After=" + testRootDeviceUnit + " " + pinRootDeviceUnitName,
+		"Environment=" + rootDevicePinEnvVar + "=" + rootDevicePinPath,
+	} {
+		if !strings.Contains(agentDropin, want) {
+			t.Errorf("agent drop-in missing %q:\n%s", want, agentDropin)
+		}
 	}
 	// Device timeout drop-in for x-systemd.device-timeout=0
 	dropin, err := os.ReadFile(filepath.Join(earlyDir, testRootDeviceUnit+".d", "50-job-timeout-sec-0.conf"))
@@ -267,6 +298,110 @@ func TestGeneratorPreGenesisFallbackRequiresProvenMarkerC3(t *testing.T) {
 	}
 	if code := run([]string{"-pregenesis-check"}, &diag); code != 0 {
 		t.Fatalf("-pregenesis-check failed with valid proven marker: code=%d diag=%s", code, diag.String())
+	}
+}
+
+func TestGeneratorAttachFailureCleansUpPartialUnit(t *testing.T) {
+	root := t.TempDir()
+	stubDir := filepath.Join(root, "global_credentials")
+	earlyDir := filepath.Join(root, "generator.early")
+	_ = os.MkdirAll(stubDir, 0o700)
+	_ = os.MkdirAll(earlyDir, 0o755)
+	_ = os.WriteFile(filepath.Join(stubDir, "regalia.site.cred"), testGeneratorSite(testRootDevice), 0o600)
+
+	env := realGeneratorEnv(stubDir, ioDiscardWriter{})
+	origWrite := env.writeFile
+	env.writeFile = func(name string, data []byte, perm os.FileMode) error {
+		if strings.HasSuffix(name, "50-job-timeout-sec-0.conf") {
+			return errors.New("ENOSPC")
+		}
+		return origWrite(name, data, perm)
+	}
+	if err := generateCryptsetup(earlyDir, env); err == nil {
+		t.Fatal("expected error when drop-in write fails")
+	}
+	if _, err := os.Stat(filepath.Join(earlyDir, cryptsetupRootUnitName)); !os.IsNotExist(err) {
+		t.Fatalf("partial attach unit left behind on failure: %v", err)
+	}
+}
+
+func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
+	root := t.TempDir()
+	realDisk := filepath.Join(root, "real.img")
+	plantedDisk := filepath.Join(root, "planted.img")
+	if err := os.WriteFile(realDisk, []byte("real"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plantedDisk, []byte("planted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pinPath := filepath.Join(root, "regalia-root-device")
+
+	var out, diag bytes.Buffer
+	env := realPinEnv(pinPath, &out, &diag)
+	env.requireBlock = false
+	env.evalSymlinks = func(path string) (string, error) {
+		if path != testRootDevice {
+			return "", errors.New("unexpected path")
+		}
+		return realDisk, nil
+	}
+
+	pin, err := pinRootDevice(testRootDevice, env)
+	if err != nil {
+		t.Fatalf("pinRootDevice failed: %v", err)
+	}
+	if pin.Device != testRootDevice || pin.Realpath != realDisk || pin.Rdev == "" {
+		t.Fatalf("unexpected pin: %+v", pin)
+	}
+	if !strings.Contains(out.String(), "pinned root device "+testRootDevice+" -> "+realDisk) {
+		t.Fatalf("missing pin log line: %s", out.String())
+	}
+
+	// Cryptsetup attach executes with the exact pinned realpath.
+	var execPath string
+	var execArgs []string
+	env.execve = func(argv0 string, argv []string, envv []string) error {
+		execPath = argv0
+		execArgs = append([]string(nil), argv...)
+		return nil
+	}
+	if err := attachPinnedRootDevice(testRootDevice, env); err != nil {
+		t.Fatalf("attachPinnedRootDevice failed: %v", err)
+	}
+	if execPath != cryptsetupBinary || len(execArgs) < 4 || execArgs[1] != "attach" || execArgs[2] != "root" || execArgs[3] != realDisk {
+		t.Fatalf("unexpected execve: %s %v", execPath, execArgs)
+	}
+	if !strings.Contains(diag.String(), "attaching root from "+realDisk) || !strings.Contains(diag.String(), stubSiteCredential) {
+		t.Fatalf("missing attach diagnostic: %s", diag.String())
+	}
+
+	// Agent opens the exact same pinned backing disk and derives its request ID from it.
+	f, effective, err := openRootDeviceForAgent(testRootDevice, pinPath, env)
+	if err != nil {
+		t.Fatalf("openRootDeviceForAgent failed: %v", err)
+	}
+	f.Close()
+	if effective != realDisk {
+		t.Fatalf("effective device = %q, want %q", effective, realDisk)
+	}
+
+	// If the pinned realpath is swapped to a different backing file/device identity, BOTH attach and agent MUST refuse.
+	if err := os.Rename(plantedDisk, realDisk); err != nil {
+		t.Fatal(err)
+	}
+	if err := attachPinnedRootDevice(testRootDevice, env); err == nil {
+		t.Fatal("attachPinnedRootDevice accepted a swapped backing disk")
+	}
+	if f2, _, err := openRootDeviceForAgent(testRootDevice, pinPath, env); err == nil {
+		f2.Close()
+		t.Fatal("openRootDeviceForAgent accepted a swapped backing disk")
+	}
+
+	// Missing pin file when pinPath is configured MUST fail closed.
+	if f3, _, err := openRootDeviceForAgent(testRootDevice, filepath.Join(root, "missing-pin"), env); err == nil {
+		f3.Close()
+		t.Fatal("openRootDeviceForAgent accepted a missing pin file")
 	}
 }
 
