@@ -174,10 +174,11 @@ rule for a type nothing lists, and a misspelt key.
 A value-bearing message carrying no coins is refused (an unlimited fee allowance is the case that
 matters). A zero-value message carrying coins is refused. Granted authority (grant spend limits, fee
 allowance limits) counts toward `max_per_transaction` and the durable daily cap exactly as moved coins
-do, so authority cannot be granted past the day's cap across many transactions. Fees are not counted
-toward the daily cap: each fee coin is bounded per transaction by `max_fee` only, so a zero-value
-message still pays fees after the day's cap is spent. Counting fees toward the daily cap is tracked as
-regalia-kms-t71i.
+do, so authority cannot be granted past the day's cap across many transactions. Transaction fees
+also count toward the durable daily cap (`max_per_day`), summed with moved coins and granted
+authority in the same denomination, so zero-value messages stop signing once fees exhaust the day's
+cap. The per-transaction message cap (`max_per_transaction`) and per-transaction fee cap (`max_fee`)
+remain separate and unchanged (regalia-kms-t71i).
 
 `MsgExec` is evaluated one level deep: each executed message must be a type listed in the exec
 rule's `inner_types`, is judged by its own rule for counterparties, scopes and sources of funds, adds
@@ -488,7 +489,7 @@ recovery path. The journal refuses a truncated, rewritten or broken-chain file a
 
 The parser exposes signer sequence, fee coins, and gas limit from `AuthInfo`. Cosmos policies require
 a positive gas limit at or below `max_gas_limit`, and every fee coin must be explicitly allowlisted at or below
-its `max_fee` cap. The durable policy journal requires each subsequent reservation for an object to
+its `max_fee` cap and is summed into the durable daily cap (`max_per_day`). The durable policy journal requires each subsequent reservation for an object to
 carry the next account sequence; gaps and repeats refuse before hardware use. A sequence is consumed
 when the reservation is durably committed, including an indeterminate later hardware result, so a
 retry cannot accidentally reuse it.

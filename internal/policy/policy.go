@@ -444,9 +444,14 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 		// audit record of a refused transfer could not say whether the chain, the destination or
 		// the fee was wrong — the same collapse policyReason was written to end, one level down.
 		var refusal string
-		amounts, refusal = policy.validateCosmos(request.Cosmos)
+		var feeTotals map[string]uint64
+		amounts, feeTotals, refusal = policy.validateCosmos(request.Cosmos)
 		if refusal != "" {
 			return decision.deny(refusal)
+		}
+		if !addFeesToDailyTotals(amounts, feeTotals, policy.policy.Cosmos.MaxPerDay) {
+			engine.quotaRejections.Add(1)
+			return Decision{Code: CodeLimitExceeded, PolicyID: policy.policy.ID, Rule: "quota"}
 		}
 	} else if request.Cosmos != nil {
 		return decision.deny("unexpected-domain-data")
@@ -543,17 +548,19 @@ func CosmosRules() []string {
 		RuleCosmosSource, RuleCosmosAmount, RuleCosmosGas, RuleCosmosFee}
 }
 
-// validateCosmos returns the amounts the transaction moves, per denomination, and "" — or nil and the
-// rule that refuses it.
-func (policy compiledPolicy) validateCosmos(transaction *CosmosTransaction) (map[string]uint64, string) {
+// validateCosmos returns the amounts the transaction moves and the fees it pays, each per
+// denomination, and "" — or nil, nil and the rule that refuses it. Per-transaction message caps
+// (MaxPerTransaction) and fee caps (MaxFee) are enforced separately here; Evaluate folds the two
+// maps together for the durable daily cap (MaxPerDay).
+func (policy compiledPolicy) validateCosmos(transaction *CosmosTransaction) (map[string]uint64, map[string]uint64, string) {
 	if transaction == nil || len(transaction.Messages) == 0 {
-		return nil, RuleCosmosTransaction
+		return nil, nil, RuleCosmosTransaction
 	}
 	if _, ok := policy.chains[transaction.ChainID]; !ok {
-		return nil, RuleCosmosChain
+		return nil, nil, RuleCosmosChain
 	}
 	if _, ok := policy.accounts[transaction.AccountNumber]; !ok {
-		return nil, RuleCosmosAccount
+		return nil, nil, RuleCosmosAccount
 	}
 	// ONE DIMENSION AT A TIME, ACROSS EVERY MESSAGE. A single loop that checked each message in full
 	// would report the first message's amount before the second message's destination, and the rule
@@ -564,25 +571,25 @@ func (policy compiledPolicy) validateCosmos(transaction *CosmosTransaction) (map
 	// cosmos-destination, their granters under cosmos-source, and their coins in the same totals.
 	for _, message := range transaction.Messages {
 		if _, ok := policy.messages[message.Type]; !ok || !policy.messageShapeAllowed(message) {
-			return nil, RuleCosmosMessage
+			return nil, nil, RuleCosmosMessage
 		}
 	}
 	for _, message := range transaction.Messages {
 		for _, judged := range withExecuted(message) {
 			if !policy.destinationAllowed(judged) {
-				return nil, RuleCosmosDestination
+				return nil, nil, RuleCosmosDestination
 			}
 		}
 	}
 	for _, message := range transaction.Messages {
 		if _, ok := policy.sources[message.Source]; !ok {
-			return nil, RuleCosmosSource
+			return nil, nil, RuleCosmosSource
 		}
 		// AN EXECUTED MESSAGE'S SOURCE IS THE GRANTER whose authority the MsgExec exercises, not this
 		// key: it is judged against the MsgExec rule's counterparties, never the policy's sources.
 		for _, executed := range message.Inner {
 			if _, ok := policy.rules[typeMsgExec].counterparties[executed.Source]; !ok {
-				return nil, RuleCosmosSource
+				return nil, nil, RuleCosmosSource
 			}
 		}
 	}
@@ -595,29 +602,46 @@ func (policy compiledPolicy) validateCosmos(transaction *CosmosTransaction) (map
 		for _, coin := range message.Amounts {
 			maximum, known := policy.policy.Cosmos.MaxPerTransaction[coin.Denom]
 			if !known || coin.Amount == 0 || coin.Amount > maximum || ^uint64(0)-totals[coin.Denom] < coin.Amount {
-				return nil, RuleCosmosAmount
+				return nil, nil, RuleCosmosAmount
 			}
 			totals[coin.Denom] += coin.Amount
 			if totals[coin.Denom] > maximum {
-				return nil, RuleCosmosAmount
+				return nil, nil, RuleCosmosAmount
 			}
 		}
 	}
 	if transaction.GasLimit == 0 || transaction.GasLimit > policy.policy.Cosmos.MaxGasLimit {
-		return nil, RuleCosmosGas
+		return nil, nil, RuleCosmosGas
 	}
 	feeTotals := make(map[string]uint64)
 	for _, coin := range transaction.Fee {
 		maximum, known := policy.policy.Cosmos.MaxFee[coin.Denom]
 		if !known || coin.Amount == 0 || ^uint64(0)-feeTotals[coin.Denom] < coin.Amount {
-			return nil, RuleCosmosFee
+			return nil, nil, RuleCosmosFee
 		}
 		feeTotals[coin.Denom] += coin.Amount
 		if feeTotals[coin.Denom] > maximum {
-			return nil, RuleCosmosFee
+			return nil, nil, RuleCosmosFee
 		}
 	}
-	return totals, ""
+	return totals, feeTotals, ""
+}
+
+// addFeesToDailyTotals sums the validated per-transaction fee totals into the daily reservation
+// amounts, keeping the per-transaction message cap and fee cap separate while bounding their
+// same-denomination sum against max_per_day (regalia-kms-t71i). It returns false when adding a fee
+// overflows uint64 or exceeds the denomination's daily cap on this single transaction alone, so
+// Evaluate reports LIMIT_EXCEEDED/quota before state.Reserve's validator treats an over-cap
+// reservation as malformed.
+func addFeesToDailyTotals(totals, feeTotals, dailyCaps map[string]uint64) bool {
+	for denom, fee := range feeTotals {
+		cap := dailyCaps[denom]
+		if ^uint64(0)-totals[denom] < fee || totals[denom]+fee > cap {
+			return false
+		}
+		totals[denom] += fee
+	}
+	return true
 }
 
 func (policy compiledPolicy) dailyCaps() map[string]uint64 {
