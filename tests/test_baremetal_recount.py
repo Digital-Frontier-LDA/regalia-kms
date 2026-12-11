@@ -643,6 +643,28 @@ class CommandLine(TheHostsTpmAndChain):
         self.assertEqual(trail[0]["index"], "0x01500018")
         self.assertNotIn("counter", trail[0])
 
+    def test_site_config_oserror_is_not_recorded_as_owner_statement_deny(self):
+        """An OSError reading the site config (Node(cfg, run)) is handled by main()'s outer OSError
+        handler (printed REFUSED, rc 1, no audit line), not caught by the narrowed boot-ID handler."""
+        run, ask, tip, v1 = self.owner_statement_host()
+        os.unlink(os.path.join(self.d, "site.json"))
+        argv = ["--config", self.d + "/node.json", "--audit-log", self.d + "/audit.jsonl",
+                "--owner-statement", self.d + "/statement.json"]
+        self.assertEqual(recount.main(argv, ask=ask, run=run), 1)
+        self.assertFalse(os.path.exists(self.d + "/audit.jsonl"))
+
+    def test_session_read_oserror_is_not_recorded_as_owner_statement_deny(self):
+        """A non-FileNotFoundError OSError reading the recovery session file (e.g. IsADirectoryError)
+        propagates to main()'s outer OSError handler (rc 1, no audit line), matching main."""
+        run, ask, tip, v1 = self.owner_statement_host()
+        session_path = os.path.join(self.d, "recovery-session.json")
+        os.unlink(session_path)
+        os.mkdir(session_path)
+        argv = ["--config", self.d + "/node.json", "--audit-log", self.d + "/audit.jsonl",
+                "--owner-statement", self.d + "/statement.json"]
+        self.assertEqual(recount.main(argv, ask=ask, run=run), 1)
+        self.assertFalse(os.path.exists(self.d + "/audit.jsonl"))
+
 
 if __name__ == "__main__":
     unittest.main()
