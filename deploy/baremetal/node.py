@@ -1216,10 +1216,12 @@ class Sync:
         """One wake of the between-rounds fast step on a single-node host (regalia-kms-131): reads the committed
         manifest once; if it is a single-node quorum manifest whose (epoch, digest) differs from `self._beat_key`,
         steps `proposer` with that already-read manifest (zero extra store reads). A Refused/OSError reading the
-        store skips this tick only without altering `self._beat_key`."""
+        store is reported through `beat_deny` (deduplicated per cause) and skips this tick only without altering
+        `self._beat_key` or `self._sole`."""
         try:
             manifest = self.manifest()
-        except (Refused, OSError):
+        except (Refused, OSError) as refused:
+            self.beat_deny(refused)
             return
         if manifest["schema"] not in membership.QUORUM_SCHEMAS or beat.cosigners_needed(manifest) != 0:
             return
