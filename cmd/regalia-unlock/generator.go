@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,33 +21,41 @@ const (
 	verifyRootUnitName     = "regalia-root-verify.service"
 	rootDevicePinPath      = "/run/regalia-root-device"
 	rootDevicePinEnvVar    = "REGALIA_ROOT_DEVICE_PIN"
+	bakedCmdlinePath       = "/usr/lib/regalia/cmdline"
+	initrdFstabPath        = "/etc/fstab"
 )
 
+var varMountUnits = []string{"sysroot-var.mount", "var.mount"}
+
 type generatorEnv struct {
-	stubDir     string
-	cmdlinePath string
-	lstat       func(string) (os.FileInfo, error)
-	readFile    func(string) ([]byte, error)
-	readDir     func(string) ([]os.DirEntry, error)
-	mkdirAll    func(string, os.FileMode) error
-	writeFile   func(string, []byte, os.FileMode) error
-	symlink     func(string, string) error
-	remove      func(string) error
-	stderr      io.Writer
+	stubDir          string
+	cmdlinePath      string
+	bakedCmdlinePath string
+	fstabPath        string
+	lstat            func(string) (os.FileInfo, error)
+	readFile         func(string) ([]byte, error)
+	readDir          func(string) ([]os.DirEntry, error)
+	mkdirAll         func(string, os.FileMode) error
+	writeFile        func(string, []byte, os.FileMode) error
+	symlink          func(string, string) error
+	remove           func(string) error
+	stderr           io.Writer
 }
 
 func realGeneratorEnv(stubDir string, stderr io.Writer) generatorEnv {
 	return generatorEnv{
-		stubDir:     stubDir,
-		cmdlinePath: "/proc/cmdline",
-		lstat:       os.Lstat,
-		readFile:    os.ReadFile,
-		readDir:     os.ReadDir,
-		mkdirAll:    os.MkdirAll,
-		writeFile:   os.WriteFile,
-		symlink:     os.Symlink,
-		remove:      os.Remove,
-		stderr:      stderr,
+		stubDir:          stubDir,
+		cmdlinePath:      "/proc/cmdline",
+		bakedCmdlinePath: bakedCmdlinePath,
+		fstabPath:        initrdFstabPath,
+		lstat:            os.Lstat,
+		readFile:         os.ReadFile,
+		readDir:          os.ReadDir,
+		mkdirAll:         os.MkdirAll,
+		writeFile:        os.WriteFile,
+		symlink:          os.Symlink,
+		remove:           os.Remove,
+		stderr:           stderr,
 	}
 }
 
@@ -95,122 +105,75 @@ func systemdEscapePath(path string) string {
 	return b.String()
 }
 
-// parseCmdlineWords splits a kernel command line using systemd's EXTRACT_UNQUOTE | EXTRACT_RELAX
-// rules: whitespace separates words outside quotes, single and double quotes strip their delimiters
-// and preserve inner whitespace, and backslashes escape the following byte.
-func parseCmdlineWords(raw string) []string {
-	var words []string
-	var cur strings.Builder
-	inWord := false
-	var quote byte
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if quote == 0 {
-			switch c {
-			case ' ', '\t', '\n', '\r':
-				if inWord {
-					words = append(words, cur.String())
-					cur.Reset()
-					inWord = false
-				}
-			case '"', '\'':
-				quote = c
-				inWord = true
-			case '\\':
-				inWord = true
-				if i+1 < len(raw) {
-					i++
-					cur.WriteByte(raw[i])
-				} else {
-					cur.WriteByte(c)
-				}
-			default:
-				inWord = true
-				cur.WriteByte(c)
-			}
-		} else {
-			switch c {
-			case quote:
-				quote = 0
-			case '\\':
-				if i+1 < len(raw) {
-					i++
-					cur.WriteByte(raw[i])
-				} else {
-					cur.WriteByte(c)
-				}
-			default:
-				cur.WriteByte(c)
-			}
-		}
+// cmdlineMatchesBaked reports whether /proc/cmdline equals the UKI's baked cmdline copy
+// byte for byte, allowing at most a single trailing newline difference. An empty baked copy
+// is always refused.
+func cmdlineMatchesBaked(procRaw, bakedRaw []byte) bool {
+	if len(bytes.TrimSuffix(bakedRaw, []byte("\n"))) == 0 {
+		return false
 	}
-	if inWord {
-		words = append(words, cur.String())
+	if bytes.Equal(procRaw, bakedRaw) {
+		return true
 	}
-	return words
+	if len(procRaw) == len(bakedRaw)+1 && procRaw[len(procRaw)-1] == '\n' && bytes.Equal(procRaw[:len(bakedRaw)], bakedRaw) {
+		return true
+	}
+	if len(bakedRaw) == len(procRaw)+1 && bakedRaw[len(bakedRaw)-1] == '\n' && bytes.Equal(bakedRaw[:len(procRaw)], procRaw) {
+		return true
+	}
+	return false
 }
 
-// rootMapperMountUnits returns every mount unit that mounts /dev/mapper/root (G1):
-// always sysroot-var.mount and var.mount (uki.py VAR_MOUNT), plus any additional mount of
-// /dev/mapper/root declared on the kernel command line (quoted or unquoted root=, mount.usr=,
-// or systemd.mount-extra=/dev/mapper/root:<where>:...).
-func rootMapperMountUnits(env generatorEnv) []string {
-	mounts := []string{"sysroot-var.mount", "var.mount"}
-	seen := map[string]bool{
-		"sysroot-var.mount": true,
-		"var.mount":         true,
-	}
-	add := func(unit string) {
-		if unit != "" && !seen[unit] {
-			seen[unit] = true
-			mounts = append(mounts, unit)
-		}
-	}
-	if env.cmdlinePath == "" || env.readFile == nil {
-		return mounts
-	}
-	raw, err := env.readFile(env.cmdlinePath)
+func checkCmdlineMatchesBaked(env generatorEnv) error {
+	info, err := env.lstat(env.bakedCmdlinePath)
 	if err != nil {
-		return mounts
+		return fmt.Errorf("cannot stat baked cmdline %s: %w", env.bakedCmdlinePath, err)
 	}
-	for _, word := range parseCmdlineWords(string(raw)) {
-		key, val, ok := strings.Cut(word, "=")
-		if !ok {
-			continue
-		}
-		normKey := strings.TrimPrefix(strings.ReplaceAll(key, "-", "_"), "rd.")
-		switch normKey {
-		case "root":
-			if filepath.Clean(val) == "/dev/mapper/root" {
-				add("sysroot.mount")
-			}
-		case "mount.usr", "mount_usr":
-			if filepath.Clean(val) == "/dev/mapper/root" {
-				add("sysusr-usr.mount")
-				add("usr.mount")
-			}
-		case "systemd.mount_extra":
-			parts := strings.SplitN(val, ":", 4)
-			if len(parts) < 2 || filepath.Clean(parts[0]) != "/dev/mapper/root" || !strings.HasPrefix(parts[1], "/") {
-				continue
-			}
-			cleaned := filepath.Clean(parts[1])
-			if cleaned == "/" {
-				add("sysroot.mount")
-				continue
-			}
-			escaped := systemdEscapePath(cleaned)
-			if escaped == "" {
-				continue
-			}
-			add("sysroot-" + escaped + ".mount")
-			add(escaped + ".mount")
-		}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("baked cmdline %s is not a regular file", env.bakedCmdlinePath)
 	}
-	return mounts
+	bakedRaw, err := env.readFile(env.bakedCmdlinePath)
+	if err != nil {
+		return fmt.Errorf("cannot read baked cmdline %s: %w", env.bakedCmdlinePath, err)
+	}
+	procRaw, err := env.readFile(env.cmdlinePath)
+	if err != nil {
+		return fmt.Errorf("cannot read kernel cmdline %s: %w", env.cmdlinePath, err)
+	}
+	if !cmdlineMatchesBaked(procRaw, bakedRaw) {
+		return errors.New("kernel command line does not match baked UKI cmdline")
+	}
+	return nil
 }
 
-// generateCryptsetup writes systemd-cryptsetup@root.service into earlyDir (C1, C2, C3):
+func checkFstabEmpty(env generatorEnv) error {
+	info, err := env.lstat(env.fstabPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot stat %s: %w", env.fstabPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", env.fstabPath)
+	}
+	raw, err := env.readFile(env.fstabPath)
+	if err != nil {
+		return fmt.Errorf("cannot read %s: %w", env.fstabPath, err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			return fmt.Errorf("%s contains non-comment entry", env.fstabPath)
+		}
+	}
+	return nil
+}
+
+// generateCryptsetup writes systemd-cryptsetup@root.service into earlyDir (C1, C2, C3, G1):
+//   - G1 by construction: before any root attach, require /proc/cmdline to equal the UKI's baked
+//     /usr/lib/regalia/cmdline byte for byte (at most one trailing newline) and /etc/fstab to have
+//     no non-comment lines; otherwise refuse the boot (emergency.target, no attach).
 //   - If regalia.site.cred exists: validate strictly as /dev/disk/by-uuid/<canonical lowercase uuid>
 //     (C1) and attach that exact device; if unreadable, non-regular, or invalid, write a refusing unit
 //     and NEVER fall back to LABEL=regalia-root (C3).
@@ -218,45 +181,53 @@ func rootMapperMountUnits(env generatorEnv) []string {
 //     has no entries AND gated by ExecStartPre=/usr/bin/regalia-unlock -pregenesis-check after
 //     regalia-boot-render.service has proven pre-genesis (pregenesis.go:44-60, C3).
 func generateCryptsetup(earlyDir string, env generatorEnv) error {
+	if err := checkCmdlineMatchesBaked(env); err != nil {
+		fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: %v; refusing boot before root attach\n", err)
+		return writeRefuseUnit(earlyDir, env, "cmdline-mismatch")
+	}
+	if err := checkFstabEmpty(env); err != nil {
+		fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: %v; refusing boot before root attach\n", err)
+		return writeRefuseUnit(earlyDir, env, "non-empty-fstab")
+	}
 	sitePath := filepath.Join(env.stubDir, "regalia.site.cred")
 	info, err := env.lstat(sitePath)
 	if err == nil {
 		if !info.Mode().IsRegular() {
 			fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: %s is not a regular file; refusing root unlock (no label fallback)\n", sitePath)
-			return writeRefuseUnit(earlyDir, env)
+			return writeRefuseUnit(earlyDir, env, "")
 		}
 		raw, readErr := env.readFile(sitePath)
 		if readErr != nil {
 			fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: cannot read %s: %v; refusing root unlock (no label fallback)\n", sitePath, readErr)
-			return writeRefuseUnit(earlyDir, env)
+			return writeRefuseUnit(earlyDir, env, "")
 		}
 		site, parseErr := bootcfg.ReadSite(raw)
 		if parseErr != nil || !bootcfg.ValidRootDevice(site.Device) {
 			fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: invalid %s: %v; refusing root unlock (no label fallback)\n", sitePath, parseErr)
-			return writeRefuseUnit(earlyDir, env)
+			return writeRefuseUnit(earlyDir, env, "")
 		}
 		return writeAttachUnit(earlyDir, env, site.Device, false)
 	}
 	if !os.IsNotExist(err) {
 		fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: cannot stat %s: %v; refusing root unlock (no label fallback)\n", sitePath, err)
-		return writeRefuseUnit(earlyDir, env)
+		return writeRefuseUnit(earlyDir, env, "")
 	}
 
 	// regalia.site.cred is absent: check whether any other stub credentials exist.
 	dirInfo, dirErr := env.lstat(env.stubDir)
 	if dirErr != nil && !os.IsNotExist(dirErr) {
 		fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: cannot stat %s: %v; refusing root unlock (no label fallback)\n", env.stubDir, dirErr)
-		return writeRefuseUnit(earlyDir, env)
+		return writeRefuseUnit(earlyDir, env, "")
 	}
 	if dirErr == nil {
 		if !dirInfo.IsDir() {
 			fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: %s is not a directory; refusing root unlock (no label fallback)\n", env.stubDir)
-			return writeRefuseUnit(earlyDir, env)
+			return writeRefuseUnit(earlyDir, env, "")
 		}
 		entries, readDirErr := env.readDir(env.stubDir)
 		if readDirErr != nil || len(entries) > 0 {
 			fmt.Fprintf(env.stderr, "regalia-cryptsetup-generator: stub enrolment state present without regalia.site.cred; refusing root unlock (no label fallback)\n")
-			return writeRefuseUnit(earlyDir, env)
+			return writeRefuseUnit(earlyDir, env, "")
 		}
 	}
 
@@ -372,9 +343,8 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 			return err
 		}
 		// Post-attach verification unit (G1 & G2): runs After= systemd-cryptsetup@root.service and
-		// Before= cryptsetup.target, blockdev@dev-mapper-root.target, and every mount of /dev/mapper/root,
-		// with drop-ins making every such mount Require= and run After= it, and OnFailure=emergency.target.
-		mountUnits := rootMapperMountUnits(env)
+		// Before= cryptsetup.target, blockdev@dev-mapper-root.target, sysroot-var.mount, and var.mount,
+		// with drop-ins making sysroot-var.mount and var.mount Require= and run After= it, and OnFailure=emergency.target.
 		var verify strings.Builder
 		verify.WriteString("# Automatically generated by regalia-cryptsetup-generator\n\n")
 		verify.WriteString("[Unit]\n")
@@ -383,7 +353,7 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 		verify.WriteString("DefaultDependencies=no\n")
 		verify.WriteString("Requires=" + cryptsetupRootUnitName + "\n")
 		verify.WriteString("After=" + cryptsetupRootUnitName + "\n")
-		verify.WriteString("Before=cryptsetup.target blockdev@dev-mapper-root.target " + strings.Join(mountUnits, " ") + "\n")
+		verify.WriteString("Before=cryptsetup.target blockdev@dev-mapper-root.target " + strings.Join(varMountUnits, " ") + "\n")
 		verify.WriteString("OnFailure=emergency.target\n")
 		verify.WriteString("IgnoreOnIsolate=true\n")
 		verify.WriteString("Conflicts=umount.target\n")
@@ -408,7 +378,7 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 			return err
 		}
 		mountDropin := fmt.Sprintf("[Unit]\nRequires=%s\nAfter=%s\n", verifyRootUnitName, verifyRootUnitName)
-		for _, mountUnit := range mountUnits {
+		for _, mountUnit := range varMountUnits {
 			mountDropinDir := filepath.Join(earlyDir, mountUnit+".d")
 			if err := env.mkdirAll(mountDropinDir, 0o755); err != nil {
 				cleanup()
@@ -427,19 +397,24 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 	return nil
 }
 
-func writeRefuseUnit(earlyDir string, env generatorEnv) error {
+func writeRefuseUnit(earlyDir string, env generatorEnv, reason string) error {
+	execStart := "ExecStart=/usr/bin/regalia-unlock -cryptsetup-refuse\n"
+	if reason != "" {
+		execStart = fmt.Sprintf("ExecStart=/usr/bin/regalia-unlock -cryptsetup-refuse %s\n", reason)
+	}
 	unit := "# Automatically generated by regalia-cryptsetup-generator (REFUSED)\n\n" +
 		"[Unit]\n" +
 		"Description=Cryptography Setup for root (REFUSED)\n" +
 		"DefaultDependencies=no\n" +
 		"Conflicts=umount.target\n" +
-		"Before=cryptsetup.target umount.target\n\n" +
+		"Before=cryptsetup-pre.target cryptsetup.target local-fs-pre.target initrd-root-fs.target initrd-fs.target umount.target\n" +
+		"OnFailure=emergency.target\n\n" +
 		"[Service]\n" +
 		"Type=oneshot\n" +
 		"RemainAfterExit=yes\n" +
 		"StandardOutput=journal+console\n" +
 		"StandardError=journal+console\n" +
-		"ExecStart=/usr/bin/regalia-unlock -cryptsetup-refuse\n"
+		execStart
 	if err := env.writeFile(filepath.Join(earlyDir, cryptsetupRootUnitName), []byte(unit), 0o644); err != nil {
 		return err
 	}

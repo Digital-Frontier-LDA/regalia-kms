@@ -109,9 +109,22 @@ func runPreGenesisCheck(arguments []string, diagnostics io.Writer) int {
 }
 
 // runCryptsetupRefuse is executed by the refusing systemd-cryptsetup@root.service emitted when
-// regalia.site.cred is invalid/unreadable or stub enrolment state is present without a valid site (C3).
+// the kernel command line does not match the baked UKI copy, /etc/fstab has non-comment lines (G1),
+// or regalia.site.cred is invalid/unreadable or stub enrolment state is present without a valid site (C3).
 func runCryptsetupRefuse(arguments []string, diagnostics io.Writer) int {
-	fmt.Fprintln(diagnostics, "regalia-unlock: root volume unlock refused: invalid or unauthorized site credential; label fallback is disabled")
+	reason := ""
+	if len(arguments) >= 2 {
+		reason = arguments[1]
+	}
+	switch reason {
+	case "cmdline-mismatch":
+		fmt.Fprintln(diagnostics, "regalia-unlock: root volume unlock refused: kernel command line mismatch")
+	case "non-empty-fstab":
+		fmt.Fprintln(diagnostics, "regalia-unlock: root volume unlock refused: non-empty /etc/fstab")
+	default:
+		fmt.Fprintln(diagnostics, "regalia-unlock: root volume unlock refused: invalid or unauthorized site credential; label fallback is disabled")
+	}
+	logRootMappingStatus("/dev/mapper/root", diagnostics)
 	return 1
 }
 
