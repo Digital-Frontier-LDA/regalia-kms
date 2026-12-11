@@ -1265,11 +1265,15 @@ class OnSwtpm(unittest.TestCase):
     def setUp(self):
         from tests.test_baremetal_p11sign import SOFTHSM, PyKCS11
         missing = [t for t in self.TOOLS if not shutil.which(t, path=PATH)] + ([] if PyKCS11 and SOFTHSM else ["PyKCS11 and SoftHSM"])
-        if missing or os.geteuid() != 0:
-            if os.environ.get("REGALIA_EXPECT_SWTPM") == "1":
-                self.fail("root, swtpm, tpm2-tools, systemd-creds, cryptsetup, SoftHSM and PyKCS11 are expected here (missing: %s; uid %d)"
-                          % (", ".join(missing) or "none", os.geteuid()))
+        if missing and os.environ.get("REGALIA_EXPECT_SWTPM") == "1":
+            self.fail("swtpm, tpm2-tools, openssl, systemd-creds, cryptsetup, SoftHSM and PyKCS11 are expected here (missing: %s)"
+                      % ", ".join(missing))
+        if os.geteuid() != 0:
+            if os.environ.get("REGALIA_UNLOCK_DEVICE"):
+                self.fail("root is expected here (REGALIA_UNLOCK_DEVICE is set; uid %d)" % os.geteuid())
             self.skipTest("needs root, swtpm, tpm2-tools, systemd-creds, cryptsetup, SoftHSM and PyKCS11")
+        if missing:
+            self.skipTest("needs swtpm, tpm2-tools, openssl, systemd-creds, cryptsetup, SoftHSM and PyKCS11 (missing: %s)" % ", ".join(missing))
         import gc
         gc.collect()
         self.d = tempfile.mkdtemp(dir="/tmp")

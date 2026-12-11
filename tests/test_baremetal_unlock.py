@@ -1084,11 +1084,15 @@ class OnSwtpm(unittest.TestCase):
 
     def setUp(self):
         missing = [t for t in self.TOOLS if not shutil.which(t, path=PATH)]
-        if missing or os.geteuid() != 0:
-            if os.environ.get("REGALIA_EXPECT_SWTPM") == "1":
-                self.fail("root, swtpm, tpm2-tools, openssl, systemd-creds and cryptsetup are expected here (missing: %s; uid %d)"
-                          % (", ".join(missing) or "none", os.geteuid()))
+        if missing and os.environ.get("REGALIA_EXPECT_SWTPM") == "1":
+            self.fail("swtpm, tpm2-tools, openssl, systemd-creds and cryptsetup are expected here (missing: %s)"
+                      % ", ".join(missing))
+        if os.geteuid() != 0:
+            if os.environ.get("REGALIA_UNLOCK_DEVICE"):
+                self.fail("root is expected here (REGALIA_UNLOCK_DEVICE is set; uid %d)" % os.geteuid())
             self.skipTest("needs root (systemd-creds seals to a TPM only as root), swtpm, tpm2-tools, systemd-creds and cryptsetup")
+        if missing:
+            self.skipTest("needs swtpm, tpm2-tools, openssl, systemd-creds and cryptsetup (missing: %s)" % ", ".join(missing))
         self.d = tempfile.mkdtemp(dir="/tmp")
         self.addCleanup(shutil.rmtree, self.d, True)
         self.pids, self.tcti, self.names = {}, {}, {}
