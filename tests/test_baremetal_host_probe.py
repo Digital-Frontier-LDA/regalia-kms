@@ -2650,5 +2650,36 @@ class FirewallAfterQ20(unittest.TestCase):
         h.files[host_probe.PERSISTED_FIREWALL] = firewall.render(sitecfg.validate(json.loads(example.read_text())))
         self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
 
+    def test_a_persisted_fragment_that_keeps_no_table_fails_it(self):
+        """#791 CodeRabbit: every boot flushes the ruleset and then includes this file (README "Host firewall"), so a
+        fragment that does not declare the table inet regalia_kms with the input, output and forward chains on
+        policy drop leaves the next boot without its filter, whatever the kernel holds now: an empty or table-less
+        fragment fails, the same as an unreadable one. A fragment that declares the table on policy drop passes."""
+        full = ("table inet regalia_kms {\n"
+                "  chain input {\n    type filter hook input priority filter; policy drop;\n"
+                "    ip daddr 192.0.2.10 tcp dport 8443 ip saddr { 198.51.100.0/24 } accept comment \"kms\"\n  }\n"
+                "  chain forward {\n    type filter hook forward priority filter; policy drop;\n  }\n"
+                "  chain output {\n    type filter hook output priority filter; policy drop;\n  }\n}\n")
+        cases = {
+            "an empty fragment": "",
+            "comments only": "# no rules on this host\n",
+            "a rule with no table": "tcp dport 8443 accept\n",
+            "a bare table with no chains": "table inet regalia_kms\n",
+            "the table without its output chain": full.replace(
+                "  chain output {\n    type filter hook output priority filter; policy drop;\n  }\n", ""),
+            "an output chain on policy accept": full.replace("policy drop;\n  }\n}\n", "policy accept;\n  }\n}\n"),
+            "an unclosed table": "table inet regalia_kms {\n  chain input {\n    policy drop;\n",
+        }
+        for label, fragment in cases.items():
+            with self.subTest(label=label):
+                h = FakeHost()
+                h.files[host_probe.PERSISTED_FIREWALL] = fragment
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn("does not keep the next boot default-deny", why)
+        h = FakeHost()
+        h.files[host_probe.PERSISTED_FIREWALL] = full
+        self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
+
 
 NFT_LIST = ("nft", "-j", "list", "table", "inet", "regalia_kms")

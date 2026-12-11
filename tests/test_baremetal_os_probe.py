@@ -926,6 +926,67 @@ class SshdAbsent(unittest.TestCase):
                 unit_file("/etc/systemd/system", "kms-helper.service", "[Service]\n%s\n" % line, "/opt/remote-shell", openssh)(host)
                 self.assertTrue(self.judged(host)[0], self.judged(host)[1])
 
+    def test_a_specifier_in_a_command_name_fails_it(self):
+        """#791 CodeRabbit: systemd expands specifiers in the executable's path (load-fragment.c, systemd 257), so
+        ExecStart=/opt/%p in remote-admin.service runs /opt/remote-admin, not the literal /opt/%p: an OpenSSH-marked
+        program at the expanded path fails the control even when the literal path holds nothing, and so does a bare
+        name that carries one. A command name that holds no specifier, one in an argument only, passes."""
+        openssh = "\x7fELF ... OpenSSH_10.0p2 Debian ... sshd_config ...\n"
+        self.assert_fails([unit_file("/etc/systemd/system", "remote-admin.service",
+                                     "[Service]\nExecStart=/opt/%p -D -p 2222\n", "/opt/remote-admin", openssh)],
+                          "the unit remote-admin.service")
+        for line in ("ExecStartPre=/usr/lib/%i", "ExecStop=/opt/%n", "ExecStart=%p-sshd", "ExecStartPost=/opt/%j"):
+            with self.subTest(line=line):
+                self.assert_fails([unit_file("/etc/systemd/system", "remote-admin.service", "[Service]\n%s\n" % line)],
+                                  "the unit remote-admin.service")
+        host = FakeHost()
+        unit_file("/etc/systemd/system", "kms-helper.service", "[Service]\nExecStart=/usr/bin/true --name %p\n")(host)
+        self.assertTrue(self.judged(host)[0], self.judged(host)[1])
+
+    def test_an_escaped_command_path_is_decoded_before_lookup(self):
+        """#791 CodeRabbit: systemd decodes cunescape sequences in Exec= arguments (load-fragment.c, EXTRACT_CUNESCAPE),
+        so "/opt/remote\\x2dshell" runs /opt/remote-shell: an OpenSSH-marked program at the decoded path fails the
+        control, quoted or unquoted; \\055 octal decodes the same way; an escape systemd does not define cannot be
+        decoded, so the control fails rather than judging a literal path. A plain path is still judged as it is."""
+        openssh = "\x7fELF ... OpenSSH_10.0p2 Debian ... sshd_config ...\n"
+        self.assert_fails([unit_file("/etc/systemd/system", "remote-admin.service",
+                                     '[Service]\nExecStart="/opt/remote\\x2dshell" -D -p 2222\n',
+                                     "/opt/remote-shell", openssh)],
+                          "the unit remote-admin.service", "/opt/remote-shell is an SSH server's program")
+        self.assert_fails([unit_file("/etc/systemd/system", "remote-admin.service",
+                                     "[Service]\nExecStart=/opt/remote\\x2dshell -D\n", "/opt/remote-shell", openssh)],
+                          "the unit remote-admin.service", "/opt/remote-shell is an SSH server's program")
+        self.assert_fails([unit_file("/etc/systemd/system", "remote-admin.service",
+                                     '[Service]\nExecStart="/opt/remote\\055shell"\n', "/opt/remote-shell", openssh)],
+                          "the unit remote-admin.service")
+        self.assert_fails([unit_file("/etc/systemd/system", "remote-admin.service",
+                                     '[Service]\nExecStart="/opt/remote\\qshell"\n')],
+                          "the unit remote-admin.service")
+        host = FakeHost()
+        unit_file("/etc/systemd/system", "kms-helper.service", "[Service]\nExecStart=/usr/sbin/regalia-kms\n")(host)
+        self.assertTrue(self.judged(host)[0], self.judged(host)[1])
+
+    def test_the_exec_word_decoder_decodes_systemd_escapes(self):
+        """The word systemd runs, from what the unit file holds: the quotes come off (a double-quoted word decoded,
+        a single-quoted one literal, C quoting), and cunescape's \\a \\b \\f \\n \\r \\t \\v \\\\ \\s, \\xHH and \\NNN
+        octal decode; a backslash before anything else, or with nothing after it, is not a systemd escape, so the word
+        is not decoded (the control then fails it)."""
+        d = os_probe._decode_exec_word
+        self.assertEqual(d('"/opt/remote\\x2dshell"'), "/opt/remote-shell")
+        self.assertEqual(d("/opt/remote\\x2dshell"), "/opt/remote-shell")
+        self.assertEqual(d('"/opt/remote\\055shell"'), "/opt/remote-shell")
+        self.assertEqual(d('"/a\\n/t"'), "/a\n/t")
+        self.assertEqual(d('"/opt/c d"'), "/opt/c d")
+        self.assertEqual(d("'/opt/remote\\x2dshell'"), "/opt/remote\\x2dshell")
+        self.assertEqual(d("-/opt/x\\x2dsshd"), "-/opt/x-sshd")
+        self.assertIsNone(d('"/opt/remote\\qshell"'))
+        self.assertIsNone(d('"/opt/remote\\x2"'))
+        self.assertIsNone(d("/opt/remote\\"))
+        self.assertEqual(os_probe._exec_programs('"/opt/remote\\x2dshell" -D'), (["/opt/remote-shell"], []))
+        programs, problems = os_probe._exec_programs('"/opt/remote\\qshell"')
+        self.assertEqual(programs, [])
+        self.assertEqual(len(problems), 1)
+
     def test_a_bare_command_is_looked_for_where_systemd_finds_it(self):
         """#791 CodeRabbit: systemd finds a command given by bare name in the unit's ExecSearchPath= directories, or in
         its own compiled path, not on this probe's PATH (src/core/exec-invoke.c: use_path_envvar false). A renamed SSH
