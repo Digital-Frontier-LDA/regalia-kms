@@ -13,9 +13,19 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
 - **Measured on the running host.** `os_probe.py`'s `sshd_absent` is in MEASURED, so the signed evidence carries it.
   It fails when a remote-shell server package is present in the dpkg database or a remote-shell binary is present on
   disk or `PATH` (OpenSSH, Dropbear, TinySSH, lsh, shellinabox, telnetd, rshd), when `/usr` is not an active,
-  verified dm-verity mount matching `/proc/cmdline`'s `usrhash=` or any writable mount (including `devtmpfs`) lacks
-  `noexec`, or when `ss -Hltnu` / `/proc/net/tcp{,6}` shows any listener outside the `/etc/regalia/site.json`
-  allowlist or any non-root network namespace holds a listener.
+  verified dm-verity mount matching `/proc/cmdline`'s `usrhash=` and the ceremony-approved measurements document or any
+  writable mount (including `devtmpfs`) lacks `noexec`, or when `ss -Hltnu` / `/proc/net/tcp{,6}` shows any listener
+  outside the `/etc/regalia/site.json` allowlist, the probe is not in PID 1's `net` and `pid` namespaces, or any
+  non-root network namespace holds a listener.
+
+  A renamed daemon inside `/usr` is a supply-chain case, not a runtime probe concern: `/usr` is built only from
+  `packages.txt` and reviewed commits, sealed by dm-verity, and bound to the approved release by code review, the
+  reproducible build, dm-verity verification, and the probe's `usrhash` check against the root-signed measurements
+  document.
+
+  The probe is a point-in-time measurement that reports the mount table and namespaces as measured. It does not cover
+  an executable remount or read-only exec alias made after the probe runs, nor a network namespace held only by a
+  thread or socket without a process leader, both of which require runtime root.
 - **Administration** goes through the console or the iLO, and through the owner-run flows (the ceremonies,
   `enrol`, `site-advance`, the recovery runbooks). Some text written before the ruling still reaches a host over SSH:
   `drill.py`'s partition drill (`ssh_runner`) and the chain copy in `MEMBERSHIP-RECOVERY.md`. Both are now marked:

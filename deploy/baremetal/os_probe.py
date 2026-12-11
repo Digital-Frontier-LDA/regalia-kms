@@ -98,6 +98,7 @@ regalia-kms-r1s.12). Administration goes through the console or the iLO and the 
 
 Standard library only.
 """
+import base64
 import errno
 import hashlib
 import json
@@ -914,6 +915,10 @@ REMOTE_SHELL_PACKAGES = (
 DPKG_STATUS = "/usr/lib/sysimage/dpkg/status"        # build-rootfs.sh moves dpkg's db into verity /usr (q-18 = A)
 VAR_DPKG_STATUS = "/var/lib/dpkg/status"              # unused on a verity host; checked if present
 SITE_CONFIG = "/etc/regalia/site.json"
+NODE_CONFIG = "/etc/regalia/node.json"
+MEASUREMENTS_STORE_DIR = "measurements"
+MEASUREMENTS_VERSION_PREFIX = "m1-"
+MEASUREMENTS_VERSION_CHARS = 29
 MOUNTINFO = "/proc/self/mountinfo"
 SSH_PORT = 22
 NODE_EXPORTER_PORT = 9100
@@ -1019,8 +1024,86 @@ def _parse_mountinfo(text):
     return mounts if mounts else None
 
 
+def _measurements_version(digest_hex):
+    return (MEASUREMENTS_VERSION_PREFIX
+            + base64.urlsafe_b64encode(bytes.fromhex(digest_hex)).decode("ascii")[:MEASUREMENTS_VERSION_CHARS])
+
+
+def _approved_usrhashes(host):
+    """(approved_set, policy_version, problems): ceremony-approved usr_roothash values for this node from the
+    measurements document committed to by chain.json's tip manifest (design:791-q20-scope, fail closed)."""
+    node_text = host.read(NODE_CONFIG)
+    if node_text is None:
+        return None, None, [f"{NODE_CONFIG} cannot be read (approved usrhash unknown)"]
+    try:
+        node_cfg = json.loads(node_text)
+    except ValueError:
+        return None, None, [f"{NODE_CONFIG} is not valid JSON (approved usrhash unknown)"]
+    if not isinstance(node_cfg, dict):
+        return None, None, [f"{NODE_CONFIG} is not a JSON object (approved usrhash unknown)"]
+    node_id = node_cfg.get("node_id")
+    state_dir = node_cfg.get("state_dir")
+    if not (isinstance(node_id, str) and node_id and isinstance(state_dir, str) and state_dir.startswith("/")):
+        return None, None, [f"{NODE_CONFIG} lacks valid node_id or state_dir (approved usrhash unknown)"]
+    chain_path = os.path.join(state_dir, "chain.json")
+    chain_text = host.read(chain_path)
+    if chain_text is None:
+        return None, None, [f"{chain_path} cannot be read (approved usrhash unknown)"]
+    try:
+        chain = json.loads(chain_text)
+    except ValueError:
+        return None, None, [f"{chain_path} is not valid JSON (approved usrhash unknown)"]
+    if not isinstance(chain, list) or not chain or not isinstance(chain[-1], dict):
+        return None, None, [f"{chain_path} holds no tip manifest (approved usrhash unknown)"]
+    manifest = chain[-1].get("manifest")
+    policy_version = manifest.get("policy_version") if isinstance(manifest, dict) else None
+    if not (isinstance(policy_version, str) and policy_version.startswith(MEASUREMENTS_VERSION_PREFIX)):
+        return None, None, [f"{chain_path} tip manifest has no valid policy_version (approved usrhash unknown)"]
+    store_dir = os.path.join(state_dir, MEASUREMENTS_STORE_DIR)
+    names = host.entries(store_dir)
+    if names is None:
+        return None, policy_version, [f"{store_dir} cannot be listed (approved usrhash unknown)"]
+    match_name = None
+    for name in names:
+        if re.fullmatch(r"[0-9a-f]{64}\.json", name) and _measurements_version(name[:64]) == policy_version:
+            match_name = name
+            break
+    if match_name is None:
+        return None, policy_version, [f"{store_dir} has no measurements document for policy_version {policy_version}"]
+    doc_path = os.path.join(store_dir, match_name)
+    raw = host.read_bytes(doc_path)
+    if raw is None:
+        return None, policy_version, [f"{doc_path} cannot be read (approved usrhash unknown)"]
+    digest_hex = match_name[:64]
+    if hashlib.sha256(raw).hexdigest() != digest_hex:
+        return None, policy_version, [f"{doc_path} content digest does not match its filename"]
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, policy_version, [f"{doc_path} is not valid JSON"]
+    if not isinstance(doc, dict) or doc.get("schema") != "regalia.measurements/v1":
+        return None, policy_version, [f"{doc_path} is not a regalia.measurements/v1 document"]
+    canon = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if _measurements_version(hashlib.sha256(canon).hexdigest()) != policy_version:
+        return None, policy_version, [f"{doc_path} canonical digest does not match policy_version {policy_version}"]
+    nodes = doc.get("nodes")
+    entry = nodes.get(node_id) if isinstance(nodes, dict) else None
+    accepted = entry.get("accepted") if isinstance(entry, dict) else None
+    if not isinstance(accepted, list) or not accepted:
+        return None, policy_version, [f"{doc_path} has no accepted image sets for node {node_id}"]
+    hashes = {
+        s["usr_roothash"] for s in accepted
+        if isinstance(s, dict) and isinstance(s.get("usr_roothash"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", s["usr_roothash"])
+    }
+    if not hashes:
+        return None, policy_version, [f"{doc_path} accepted sets for node {node_id} carry no valid usr_roothash"]
+    return hashes, policy_version, []
+
+
 def _usr_verity_and_mounts(host):
-    """C2: /usr is the verity-protected image (usrhash= verified) and every writable mount is noexec."""
+    """C2: /usr is the verity-protected image (usrhash= verified against veritysetup and the ceremony-approved
+    measurements document) and every writable mount is noexec."""
     found = []
     cmdline = host.read("/proc/cmdline")
     expected_hash = None
@@ -1033,6 +1116,11 @@ def _usr_verity_and_mounts(host):
             found.append("/proc/cmdline does not carry a single valid usrhash=<64 lowercase hex>")
         else:
             expected_hash = words[0].split("=", 1)[1]
+    approved_hashes, policy_version, approved_problems = _approved_usrhashes(host)
+    found += approved_problems
+    if expected_hash and approved_hashes is not None and expected_hash not in approved_hashes:
+        found.append(f"running /usr usrhash {expected_hash} does not match ceremony-approved measurements "
+                     f"({policy_version}: {', '.join(sorted(approved_hashes))})")
     rc, out = host.run(["veritysetup", "status", "usr"])
     if rc != 0:
         found.append("veritysetup status usr failed: /usr is not an active dm-verity device")
@@ -1163,6 +1251,19 @@ def _check_listeners_and_netns(host):
         if named:
             found.append("extra named network namespace(s) exist: " + ", ".join(named))
     root_ns = host.readlink("/proc/1/ns/net")
+    self_ns = host.readlink("/proc/self/ns/net")
+    root_pid_ns = host.readlink("/proc/1/ns/pid")
+    self_pid_ns = host.readlink("/proc/self/ns/pid")
+    if not root_pid_ns:
+        found.append("/proc/1/ns/pid cannot be read (PID namespace unknown)")
+    if not self_pid_ns:
+        found.append("/proc/self/ns/pid cannot be read (probe PID namespace unknown)")
+    elif root_pid_ns and self_pid_ns != root_pid_ns:
+        found.append(f"probe is not in PID 1's PID namespace (/proc/self/ns/pid is {self_pid_ns}, /proc/1/ns/pid is {root_pid_ns})")
+    if not self_ns:
+        found.append("/proc/self/ns/net cannot be read (probe network namespace unknown)")
+    elif root_ns and self_ns != root_ns:
+        found.append(f"probe is not in PID 1's network namespace (/proc/self/ns/net is {self_ns}, /proc/1/ns/net is {root_ns})")
     if not root_ns:
         found.append("/proc/1/ns/net cannot be read (network namespace unknown)")
     else:
