@@ -176,9 +176,10 @@ class Proposer:
             base = heartbeat.parse_time(body["issued_at"], "issued_at")
         return max(base + self.interval + rank * self.scaled(TAKEOVER_S) + self.jitter, self.not_before)
 
-    def step(self):
-        """Propose if it is this node's turn. Returns the accepted envelope, or None."""
-        manifest = self.manifest()
+    def step(self, manifest=None):
+        """Propose if it is this node's turn. Returns the accepted envelope, or None.
+        When `manifest` is given, steps under it without reading `self.manifest()` a second time."""
+        manifest = self.manifest() if manifest is None else manifest
         now = _now(self.clock)
         when = self.due(manifest, now)
         if when is None or now < when:
