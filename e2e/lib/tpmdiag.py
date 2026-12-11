@@ -33,9 +33,12 @@ def _evidence_dir(path):
     refused, never followed: an O_NOFOLLOW open of the leaf alone would let a symlinked ancestor redirect the
     mkdirs and the writes. Each level is created 0o700 (tolerating that it is already there), opened without
     following symlinks, and fstat-proven owned by us (or by root) and not group- or other-writable unless it is
-    sticky like /tmp itself, refusing (raising) otherwise. Every fd is closed on every error path. Returns the
-    held fd of the evidence directory; the caller closes it."""
+    sticky like /tmp itself, refusing (raising) otherwise. Every fd is tracked the moment it opens, so an error in
+    fstat, the refusal, or the close of the level we came from leaves none of them open: the cleanup closes the
+    still-held ones, swallowing a second failure to close. Returns the held fd of the evidence directory; the caller
+    closes it."""
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    held = [fd]
     try:
         here = ""
         for name in [c for c in path.split("/") if c]:
@@ -48,15 +51,20 @@ def _evidence_dir(path):
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             except OSError as error:
                 raise RuntimeError("refusing the evidence directory %s: %s" % (here, error)) from error
+            held.append(child)
             info = os.fstat(child)
             if not ((info.st_uid == os.geteuid() or info.st_uid == 0) and (info.st_mode & 0o022 == 0 or info.st_mode & 0o1000)):
-                os.close(child)
                 raise RuntimeError("refusing the evidence directory %s: owned by uid %d, mode %#o" % (here, info.st_uid, info.st_mode & 0o7777))
             os.close(fd)
+            held.remove(fd)
             fd = child
         return fd
     except:
-        os.close(fd)
+        for open_fd in held:
+            try:
+                os.close(open_fd)
+            except OSError:
+                pass
         raise
 
 

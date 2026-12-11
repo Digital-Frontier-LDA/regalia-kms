@@ -182,6 +182,39 @@ class TpmDiag(unittest.TestCase):
         self.assertEqual(os.listdir(outside), [])
         self.assertEqual(os.listdir(os.path.dirname(planted)), [tpmdiag.DEATHS])                           # no fresh-name fallback past a symlink
 
+    def test_an_error_in_the_fstat_of_a_new_level_leaves_no_fd_open(self):
+        """regalia-kms-257p: when the fstat of a level fails just after it was opened, _evidence_dir must still close
+        every fd it opened — a closing spy counts them: the fds opened are exactly the fds closed (the portable form
+        of comparing /proc/self/fd before and after, which not every platform has)."""
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        opens, closes, fstats = [], [], []
+        real_open, real_close, real_fstat = os.open, os.close, os.fstat
+
+        def spy_open(name, *args, **kwargs):
+            fd = real_open(name, *args, **kwargs)
+            opens.append(fd)
+            return fd
+
+        def spy_close(fd, *args, **kwargs):
+            closes.append(fd)
+            return real_close(fd, *args, **kwargs)
+
+        def spy_fstat(fd, *args, **kwargs):
+            fstats.append(fd)
+            if len(fstats) == 1:
+                raise OSError("injected failure in the fstat of a newly opened level")
+            return real_fstat(fd, *args, **kwargs)
+
+        with mock.patch.object(os, "open", spy_open), \
+                mock.patch.object(os, "close", spy_close), \
+                mock.patch.object(os, "fstat", spy_fstat):
+            with self.assertRaisesRegex(OSError, "injected failure in the fstat"):
+                tpmdiag._evidence_dir(d + "/kept/run1")
+        self.assertEqual(fstats, opens[1:], "fstat was called on the opened levels only, the child first")
+        self.assertEqual(sorted(opens), sorted(closes), "an fd _evidence_dir opened was left open")
+
     def test_every_harness_that_starts_swtpm_logs_it(self):
         """The three harnesses this covers pass tpmdiag.log_arg to each swtpm they start, never a bare --log."""
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
