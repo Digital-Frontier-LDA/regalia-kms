@@ -135,6 +135,12 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) (retErr error) {
 	if flags.NArg() != 0 || o.attempts < 0 || o.askDir == "" || o.volume == "" {
 		return errors.New("usage: regalia-unlock [-config FILE] [-tpm DEVICE] [-session-dir DIR] [-ask-dir DIR] [-request ID] [-volume PATH] [-attempts N]")
 	}
+	pinPath := os.Getenv(rootDevicePinEnvVar)
+	defer func() {
+		if retErr != nil && pinPath != "" {
+			logRootMappingStatus(o.volume, diagnostics)
+		}
+	}()
 	// Everything that can be refused without a peer is refused first: nothing is asked of a peer, and no
 	// boot session is spent, by a start that could not have used the answer. Any refusal leaves the
 	// console's prompt, which is there from the start.
@@ -147,12 +153,6 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) (retErr error) {
 		return err
 	}
 	defer wipe(local) // on every path that does not reach the agent; from there, unlocker.forget
-	pinPath := os.Getenv(rootDevicePinEnvVar)
-	defer func() {
-		if retErr != nil && pinPath != "" {
-			logRootMappingStatus(o.volume, diagnostics)
-		}
-	}()
 	disk, effectiveDevice, err := openRootDeviceForAgent(config.Device, pinPath, realPinEnv(pinPath, out, diagnostics))
 	if err != nil {
 		return err

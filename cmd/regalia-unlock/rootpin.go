@@ -215,11 +215,14 @@ func readRootDevicePin(expectedDevice string, env pinEnv) (*rootDevicePin, error
 	return &pin, nil
 }
 
-func logRootMappingStatus(volume string, diagnostics io.Writer) {
+func logRootMappingStatusWith(volume string, lstat func(string) (os.FileInfo, error), diagnostics io.Writer) {
 	if volume == "" || diagnostics == nil {
 		return
 	}
-	_, err := os.Lstat(volume)
+	if lstat == nil {
+		lstat = os.Lstat
+	}
+	_, err := lstat(volume)
 	switch {
 	case os.IsNotExist(err):
 		fmt.Fprintf(diagnostics, "regalia-unlock: root mapping %s=absent\n", volume)
@@ -228,6 +231,10 @@ func logRootMappingStatus(volume string, diagnostics io.Writer) {
 	default:
 		fmt.Fprintf(diagnostics, "regalia-unlock: root mapping %s=error(%v)\n", volume, err)
 	}
+}
+
+func logRootMappingStatus(volume string, diagnostics io.Writer) {
+	logRootMappingStatusWith(volume, os.Lstat, diagnostics)
 }
 
 func detachRootOnVerifyFailure(cause error, env pinEnv) error {
