@@ -914,11 +914,11 @@ class SshdAbsent(unittest.TestCase):
                                              "/opt/remote-shell", openssh)],
                                   "the unit remote-admin.service", "/opt/remote-shell is an SSH server's program")
         self.assertEqual(os_probe._exec_programs('/usr/bin/true ; -/opt/a x ; @/opt/b b-name ; "/opt/c d" e'),
-                         ["/usr/bin/true", "/opt/a", "/opt/b", "/opt/c d"])
+                         (["/usr/bin/true", "/opt/a", "/opt/b", "/opt/c d"], []))
         self.assertEqual(os_probe._exec_programs('/usr/bin/logger "a ; /opt/remote-shell" x;/opt/remote-shell'),
-                         ["/usr/bin/logger"])
-        self.assertEqual(os_probe._exec_programs(""), [])
-        self.assertEqual(os_probe._exec_programs("; ; /opt/a ; ; - /opt/b"), ["/opt/a", "/opt/b"])
+                         (["/usr/bin/logger"], []))
+        self.assertEqual(os_probe._exec_programs(""), ([], []))
+        self.assertEqual(os_probe._exec_programs("; ; /opt/a ; ; - /opt/b"), (["/opt/a", "/opt/b"], []))
         for line in ('ExecStart=/usr/bin/logger "starting ; /opt/remote-shell -D"',
                      "ExecStart=/usr/bin/logger x;/opt/remote-shell"):
             with self.subTest(passes=line):

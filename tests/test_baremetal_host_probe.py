@@ -122,9 +122,13 @@ NFT_JSON = json.dumps({"nftables": [
     {"chain": {"family": "inet", "table": "regalia_kms", "name": "input", "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
     {"chain": {"family": "inet", "table": "regalia_kms", "name": "forward", "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}},
     {"chain": {"family": "inet", "table": "regalia_kms", "name": "output", "type": "filter", "hook": "output", "prio": 0, "policy": "drop"}}]})
-PERSISTED_RULESET = ("table inet regalia_kms {\n  chain input {\n    type filter hook input priority filter; policy drop;\n"
+# as firewall.py renders it: the table with all three base chains on policy drop (the persisted check requires it)
+PERSISTED_RULESET = ("table inet regalia_kms {\n"
+                     "  chain input {\n    type filter hook input priority filter; policy drop;\n"
                      "    ip daddr 192.0.2.10 tcp dport 8443 ip saddr { 198.51.100.0/24 } accept comment \"kms\"\n"
-                     "    ip saddr { 203.0.113.0/28 } icmp type echo-request accept comment \"ping: admin only\"\n  }\n}\n")
+                     "    ip saddr { 203.0.113.0/28 } icmp type echo-request accept comment \"ping: admin only\"\n  }\n"
+                     "  chain forward {\n    type filter hook forward priority filter; policy drop;\n  }\n"
+                     "  chain output {\n    type filter hook output priority filter; policy drop;\n  }\n}\n")
 # cryptsetup luksDump --dump-json-metadata, trimmed: the TPM2 slot 1 with the token
 # systemd-cryptenroll --tpm2-device --tpm2-pcrlock writes (NV-backed: the one shape today under which
 # a retired boot image stops unlocking the disk, #135; captured from e2e/pcrlock-luks-swtpm.sh), and the

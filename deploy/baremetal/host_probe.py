@@ -1447,12 +1447,16 @@ def firewall(host):
     persisted = host.read(PERSISTED_FIREWALL)
     if persisted is None:
         return False, "the persisted ruleset %s cannot be read: the next boot's firewall is unknown" % PERSISTED_FIREWALL
+    lacking = _persisted_default_deny(persisted)
+    if lacking:
+        return False, ("the persisted ruleset %s does not keep the next boot default-deny: %s (every boot flushes the "
+                       "ruleset and loads this file; re-render it from firewall.py)" % (PERSISTED_FIREWALL, lacking))
     stale = [rule for rule in _logical_rules(persisted) if _text_admits_ssh(rule)]
     if stale:
         return False, "the persisted ruleset %s still admits TCP :%d (%s): the next boot would load it back (q-20 rollout, README)" % (
             PERSISTED_FIREWALL, SSH_PORT, "; ".join(stale))
     return True, ("inet regalia_kms loaded; input, output and forward default to drop; TCP :%d admitted neither by the loaded "
-                  "rules nor by the persisted %s" % (SSH_PORT, PERSISTED_FIREWALL))
+                  "rules nor by the persisted %s, which keeps the next boot's table on policy drop" % (SSH_PORT, PERSISTED_FIREWALL))
 
 
 # The per-host fragment every boot loads (README "Host firewall"; /etc/nftables.d/regalia-kms.nft links here on a verity host)
@@ -1508,6 +1512,59 @@ def _split_statements(line):
         current.append(char)
     parts.append("".join(current).strip())
     return [p for p in parts if p] or [""]
+
+
+def _persisted_default_deny(text):
+    """Why the fragment every boot loads (the boot flushes the ruleset and includes it, README "Host firewall") does
+    not keep the table inet regalia_kms with the input, output and forward chains on policy drop, as the loaded check
+    requires of the kernel, or None (#791 CodeRabbit: an empty or table-less fragment would leave the next boot without
+    its filter, whatever the kernel holds now)."""
+    bodies = []
+    for match in re.finditer(r"table\s+inet\s+regalia_kms\s*\{", text):
+        end = _brace_end(text, match.end() - 1)
+        if end is None:
+            return "its table inet regalia_kms block is not closed: the next boot cannot load it"
+        bodies.append(text[match.end():end - 1])
+    if not bodies:
+        return "it declares no table inet regalia_kms with chains: the next boot's flush would leave no filter"
+    missing = [h for h in ("input", "output", "forward")
+               if not any(_chain_on_drop_policy(body, h) for body in bodies)]
+    if missing:
+        return "its table inet regalia_kms leaves %s off policy drop" % ", ".join(missing)
+    return None
+
+
+def _brace_end(text, start):
+    """text[start] is '{': the index just past its matching '}', counting braces outside double-quoted strings (nft's
+    strings hold no escapes and never span lines, nft(8)), or None when the block is not closed."""
+    depth, quoted, i = 0, False, start
+    while i < len(text):
+        c = text[i]
+        if quoted:
+            if c == '"':
+                quoted = False
+        elif c == '"':
+            quoted = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _chain_on_drop_policy(table_body, hook):
+    """Whether the table body's 'chain <hook> { ... }' block puts the hook on policy drop: the chain's statements are
+    read whole, as the rules are."""
+    match = re.search(r"(?:^|[\s;])chain\s+%s\s*\{" % re.escape(hook), table_body)
+    if not match:
+        return False
+    end = _brace_end(table_body, match.end() - 1)
+    if end is None:
+        return False
+    return "policy drop" in [s.strip() for s in _logical_rules(table_body[match.end():end - 1])]
 
 
 def _text_operand(text):

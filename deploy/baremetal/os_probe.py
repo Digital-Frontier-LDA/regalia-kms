@@ -1014,22 +1014,78 @@ def _unit_lines(text):
     return out
 
 
+# The escapes systemd's cunescape (src/basic/escape.c) defines in Exec= arguments (load-fragment.c parses them with
+# EXTRACT_CUNESCAPE): the named characters, a backslash, \s, a two-digit \xHH, and up to three octal digits. A
+# backslash before anything else, or at the end of the word, is not an escape systemd defines: the unit would not
+# load (or this cannot judge what it runs), so the control fails it (fail closed) rather than judging a literal path.
+EXEC_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "s": " "}
+EXEC_OCTAL = "01234567"
+EXEC_HEX = "0123456789abcdefABCDEF"
+
+
+def _decode_exec_escape(word, i):
+    """The character cunescape makes of the backslash at word[i] (the index past the escape), or None: not one its
+    defines, an incomplete \\x or \\0-7 sequence, or nothing after the backslash."""
+    n = len(word)
+    if i + 1 >= n:
+        return None
+    e = word[i + 1]
+    if e in EXEC_ESCAPES:
+        return EXEC_ESCAPES[e], i + 2
+    if e == "x":
+        if i + 4 > n or word[i + 2] not in EXEC_HEX or word[i + 3] not in EXEC_HEX:
+            return None
+        return chr(int(word[i + 2:i + 4], 16)), i + 4
+    if e in EXEC_OCTAL:
+        j = i + 2
+        while j < n and j < i + 5 and word[j] in EXEC_OCTAL:
+            j += 1
+        value = int(word[i + 1:j], 8)
+        if value > 255:                  # a path is a byte string; cunescape's byte does not hold this
+            return None
+        return chr(value), j
+    return None
+
+
+def _decode_exec_word(word):
+    """The word systemd runs, from one word of an Exec*= value as the lexer holds it (quotes and backslashes as
+    written): the quotes come off (a double-quoted word decoded, a single-quoted one literal, C quoting), and
+    cunescape decodes everywhere but the single quotes. None when it holds an escape this cannot decode."""
+    out, i, n = [], 0, len(word)
+    quote = word[0] if word and word[0] in "\"'" else None
+    if quote:
+        i = 1
+    while i < n:
+        c = word[i]
+        if c == "\\" and quote != "'":
+            decoded = _decode_exec_escape(word, i)
+            if decoded is None:
+                return None
+            out.append(decoded[0])
+            i = decoded[1]
+        elif quote and c == quote:
+            quote = None
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _exec_programs(value):
     """The program of every command in an Exec*= value (#791 CodeRabbit: "ExecStop=/usr/bin/true ; /opt/remote-shell"
-    runs both), each with its prefixes (@ - : + ! |) dropped and its quotes taken off; none for an empty reset. Words
-    are read as written, so a ";" inside a quoted argument does not divide a command."""
+    runs both), each with its prefixes (@ - : + ! |) dropped, its quotes taken off and systemd's escapes decoded
+    (load-fragment.c, EXTRACT_CUNESCAPE); none for an empty reset. Words are read as written, so a ";" inside a quoted
+    argument does not divide a command. Returns (programs, problems): a word whose escapes this cannot decode, or that
+    carries a systemd specifier (%p, %i, ...) this cannot expand (load-fragment.c expands them in the path before it
+    runs), is not a program: it is a problem, and the control fails it (fail closed)."""
     lexer = shlex.shlex(value, posix=False)
     lexer.whitespace_split, lexer.commenters = True, ""
     try:
         words = list(lexer)
     except ValueError:
         words = value.split()
-    def unquoted(word):
-        try:
-            return "".join(shlex.split(word))
-        except ValueError:
-            return word.strip("\"'")
-    programs, command = [], []
+    programs, problems, command = [], [], []
     for word in words + [";"]:
         if word not in EXEC_SEPARATORS:
             command.append(word)
@@ -1037,10 +1093,26 @@ def _exec_programs(value):
         if not command:                  # two separators in a row, or one at the start: no command between
             continue
         # systemd takes the quotes off the first word, then its prefixes; prefixes alone leave the program to the next
-        first = [w for w in [unquoted(command[0]).lstrip(EXEC_PREFIXES)] + [unquoted(w) for w in command[1:2]] if w]
-        programs += first[:1]
+        raw, decoded = command[0], _decode_exec_word(command[0])
+        if decoded is None:
+            problems.append("%s carries an escape this cannot decode: the program systemd runs is not checked" % raw)
+            command = []
+            continue
+        program = decoded.lstrip(EXEC_PREFIXES)
+        if not program and len(command) > 1:
+            raw, decoded = command[1], _decode_exec_word(command[1])
+            if decoded is None:
+                problems.append("%s carries an escape this cannot decode: the program systemd runs is not checked" % raw)
+                command = []
+                continue
+            program = decoded
+        if "%" in raw:                   # expanded by systemd into a path this probe cannot judge
+            problems.append("%s holds a systemd specifier this probe cannot expand: the program systemd runs is not "
+                            "checked" % raw)
+        elif program:
+            programs.append(program)
         command = []
-    return programs
+    return programs, problems
 
 
 def _ssh_units(host):
@@ -1085,7 +1157,10 @@ def _ssh_units(host):
     for unit, path, lines in units:
         for key, value in lines:
             if key in UNIT_EXEC_KEYS:
-                for program in _exec_programs(value):
+                programs, problems = _exec_programs(value)
+                for problem in problems:
+                    found.append("the unit %s (%s): its %s= %s" % (unit, path, key, problem))
+                for program in programs:
                     why = _ssh_executable(host, program, seen, search)
                     if why:
                         found.append("the unit %s (%s): %s" % (unit, path, why))
