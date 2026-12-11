@@ -277,6 +277,25 @@ class Proposing(Case):
         self.assertNotIn(m.OWNER, beat.counting_nodes(self.man))
         self.assertEqual(len(OWNER_KEYS), 3)
 
+    def test_step_uses_the_passed_manifest_without_rereading(self):
+        """regalia-kms-131: when Sync passes the already-loaded manifest into Proposer.step(manifest=...),
+        Proposer must not call self.manifest() a second time."""
+        reads = []
+
+        def read_manifest():
+            reads.append(1)
+            return self.man
+
+        p = self.nodes["a"]
+        proposer = beat.Proposer("a", read_manifest, p.freshness, self.clock, p.signer, self.asker("a"), self.events.append, rand=lambda: 0.0)
+        envelope = proposer.step(manifest=self.man)
+        self.assertEqual(reads, [], "step(manifest=...) must not call self.manifest()")
+        self.assertEqual(hb.verify(envelope, self.man)["epoch"], 1)
+        self.now += beat.BEAT_INTERVAL_S
+        second = proposer.step()
+        self.assertEqual(reads, [1], "step() with no manifest argument still reads self.manifest()")
+        self.assertEqual(hb.verify(second, self.man)["sequence"], 2)
+
 
 class FakeStore:
     def __init__(self, manifest):
