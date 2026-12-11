@@ -773,6 +773,35 @@ class Build(Case):
         self.assertFalse(review["passed"])
         self.assertTrue(any(uki.CMDLINE_PATH in f for f in review["findings"]), review["findings"])
 
+    def test_build_and_sign_refuse_systemd_setenv(self):
+        """regalia-kms-dc7 G1: systemd.setenv= (any value) and SYSTEMD_* env assignments are refused at build and sign time."""
+        base = uki.read(self.inputs["cmdline"]).decode("ascii").rstrip("\n")
+        good_full = VERITY + " quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot"
+        bad_words = (
+            "systemd.setenv=FOO=bar",
+            "systemd.setenv=SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount",
+            "systemd.setenv=SYSTEMD_LOG_LEVEL=debug",
+            "rd.systemd.setenv=SYSTEMD_EFI_OPTIONS=x",
+            "systemd.setenv",
+            "SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount",
+            "SYSTEMD_LOG_LEVEL=debug",
+        )
+        for word in bad_words:
+            with self.subTest(cmdline_text=word):
+                self.refused("which a KMS host's image does not carry", uki.cmdline_text, ("%s %s" % (good_full, word)).encode())
+        # Refused at build time and at sign time even with a forged build record.
+        record = self.build()
+        for idx, word in enumerate(("systemd.setenv=SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount",
+                                    "systemd.setenv=FOO=bar",
+                                    "SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount")):
+            with self.subTest(build_sign=word):
+                bad_path = self.write("cmdline-setenv-%d" % idx, ("%s %s\n" % (base, word)).encode())
+                self.refused("which a KMS host's image does not carry", self.build, inputs={"cmdline": bad_path})
+                forged = json.loads(json.dumps(record))
+                forged["cmdline"] = "%s %s" % (record["cmdline"], word)
+                forged["inputs"]["cmdline"]["sha256"] = uki.sha256(uki.read(bad_path))
+                self.refused("which a KMS host's image does not carry", self.sign, forged, inputs=dict(self.inputs, cmdline=bad_path))
+
 
 class Sign(Case):
     def test_a_signed_image_carries_one_signature_per_phase_by_two_keys_and_verifies(self):
