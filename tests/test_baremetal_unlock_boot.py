@@ -1316,26 +1316,40 @@ class OnQemu(tub.OnSwtpm):
             print("boot 7: the stub ignored the SMBIOS command line; the unlock went on (%s)" % ("allowed" if allowed else "refused"),
                   file=sys.stderr)
 
-        # boot 7b (regalia-kms-dc7, C2): generator ordering vs systemd-cryptsetup-generator AND a planted
-        # second disk carrying the SAME LUKS2 UUID. Boot 2 already proved generator.early/systemd-cryptsetup@root.service
-        # beat systemd-cryptsetup-generator's etc/crypttab (PARTLABEL=regalia-root) by opening /dev/disk/by-uuid/<luks_uuid>.
-        # Here we attach a second LUKS2 disk formatted with the SAME LUKS2 UUID and an attacker passphrase (no peer
-        # tokens): if the planted disk wins the /dev/disk/by-uuid symlink race, unattended unlock refuses (no key
-        # release to the planted volume; DoS/console recovery only); if the real disk wins, only the real volume opens.
+        # boot 7b (regalia-kms-dc7, C2): controlled planted-disk win. The guest disk's real root partition
+        # (vda6) keeps PARTLABEL=regalia-root while its LUKS2 UUID is temporarily displaced, and a second
+        # LUKS2 disk (vdb) is formatted with the enrolled LUKS2 UUID and an attacker passphrase (no peer
+        # tokens). Thus /dev/disk/by-uuid/<luks_uuid> deterministically resolves to /dev/vdb (the planted
+        # disk wins), while PARTLABEL=regalia-root still points at vda6. Assert the live unit's source
+        # (regalia.site.cred), the pinned backing device (/dev/vdb), the agent's exact refusal (no peer
+        # paths on /dev/vdb), the console prompt, and zero peer unlock requests or key release.
         planted = self.d + "/planted-same-uuid.img"
         with open(planted, "wb") as f:
             f.truncate(32 * 1024 * 1024)
         run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
              "--uuid", luks_uuid, "--batch-mode", "--key-file", "-", planted],
             input=b"attacker-passphrase", check=True, capture_output=True)
+        displaced_uuid = ("ffffffff-ffff-4fff-8fff-ffffffffffff"
+                          if luks_uuid != "ffffffff-ffff-4fff-8fff-ffffffffffff"
+                          else "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
         self.reference = reference(expected["pcr12"])
-        said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,))
-        if "REGALIA-E2E-ROOT-UP root=yes" in said:
-            # Real disk won the symlink race: the real volume opened, never the planted one (which has no ext4/var).
-            self.assertIn("regalia-unlock: gave the key of " + device, said)
-        else:
-            # Planted disk won the symlink race: DoS / console recovery, never key release to the planted volume.
-            self.assertNotIn("regalia-unlock: gave the key", said)
+        since = len(self.events)
+        with self.attached_partitions(6) as (_, self.disk):
+            run(["cryptsetup", "luksUUID", "--batch-mode", "--uuid", displaced_uuid, self.disk],
+                check=True, capture_output=True)
+        try:
+            said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,))
+        finally:
+            with self.attached_partitions(6) as (_, self.disk):
+                run(["cryptsetup", "luksUUID", "--batch-mode", "--uuid", luks_uuid, self.disk],
+                    check=True, capture_output=True)
+        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        self.assertIn("regalia-unlock: pinned root device %s -> /dev/vdb" % device, said)
+        self.assertRegex(said, r"regalia-unlock: attaching root from /dev/vdb \([^)]+\) via /\.extra/global_credentials/regalia\.site\.cred")
+        self.assertIn("regalia-unlock: the disk stays locked: it has no path from any peer of the boot configuration; the console asks for the recovery key", said)
+        self.assertRegex(said, PROMPT.pattern.decode())
+        self.assertNotIn("regalia-unlock: gave the key", said)
+        self.assertEqual(self.events[since:], [])
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after

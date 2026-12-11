@@ -2415,6 +2415,15 @@ class EspChain:
         return self.rewritten
 
 
+def resolve_root_device(device=None, run=subprocess.run):
+    """Resolve and strictly validate the root LUKS2 device path (/dev/disk/by-uuid/<canonical lowercase uuid>)."""
+    from deploy.baremetal import unlock
+    resolved = device if device is not None else detect_root_device(run)
+    require(isinstance(resolved, str) and unlock.ROOT_DEVICE_RE.fullmatch(resolved) is not None,
+            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
+    return resolved
+
+
 def render_credentials(journal, esp, site, chain, root_key, anchor, device=None, run=subprocess.run):
     """The ESP files rendered from the anchored chain and the site (bootcreds.esp_files, #271: the ONE call enrol and
     the update path make; what it returns depends on #66's B3 stage, so its paths are taken as they come, confined
@@ -2423,11 +2432,9 @@ def render_credentials(journal, esp, site, chain, root_key, anchor, device=None,
     peers no longer expect). Each is journalled. Then the record of EVERY credential the stub will measure
     (espcreds.record over loader/credentials as uki reads it): the PCR 12 the peers must expect, journalled as
     "espcreds". A chain the TPM did not anchor is refused by esp_files before anything is written."""
-    from deploy.baremetal import bootcreds, uki, unlock
+    from deploy.baremetal import bootcreds, uki
     envelopes = chain if isinstance(chain, list) else [chain]
-    resolved = device if device is not None else detect_root_device(run)
-    require(isinstance(resolved, str) and unlock.ROOT_DEVICE_RE.fullmatch(resolved) is not None,
-            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
+    resolved = resolve_root_device(device, run=run)
     files = bootcreds.esp_files(site, envelopes, root_key, resolved, anchor)
     planned = sorted((_rendered_path(path), data) for path, data in files.items())
     require(all(data is None or isinstance(data, bytes) for _, data in planned), "bootcreds gave something that is neither bytes nor None")
@@ -2531,10 +2538,11 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     note = signing_note(directory, manifest)
     if note:
         print(note, file=out)
-    initrd_pub = None
+    initrd_pub, boot_device = None, None
     if boot is not None:                                            # checked before anything is written
         initrd_pub = approved_image(boot["image"], boot["record"], boot["initrd_pub"], boot["system_pub"],
                                     boot["secure_boot_cert"], document, journal.doc["node_id"], run)
+        boot_device = resolve_root_device(boot.get("device"), run=run)
     # regalia-kms-r1s.14: a site whose NTS names cannot be resolved is refused here, before the first write below
     enrollable_site(site)
     # regalia-kms-dx7.26: a single-node replacement's first persistent write, before node.json
@@ -2587,7 +2595,7 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
             "%s (sha256 %s, %d bytes)" % (f, v["sha256"][:16], v["size"]) for f, v in sorted(files.items())), file=out)
         from deploy.baremetal import node as node_module
         anchor = node_module.Node(node_module.load(prefix + stored(NODE_JSON)), run).anchor()
-        record = render_credentials(journal, boot["esp"], site, chain, root_key, anchor, device=boot.get("device"), run=run)
+        record = render_credentials(journal, boot["esp"], site, chain, root_key, anchor, device=boot_device, run=run)
         print("RENDERED the boot credentials onto the ESP; PCR 12 the peers must expect: %s (from %s)" % (
             record["pcr12"], ", ".join(c["file"] for c in record["credentials"])), file=out)
         print("NOT FINISHED: the local contribution stays in %s until the peers' LUKS paths are enrolled: run "
