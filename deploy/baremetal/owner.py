@@ -167,13 +167,23 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     if counter_epoch is not None:
         require(tip["epoch"] >= counter_epoch, "the peer's tip (epoch %d) is below the node's counter (%d)" % (tip["epoch"], counter_epoch))
     seen = None
+    if is_single:
+        # under single-node the collector is MANDATORY (decision Q4): no "no collector" escape, and every
+        # witness must be for this sole node's own sync stream (site-<node>.sync), never another stream
+        require(witnesses, "under single-node the audit collector is mandatory (docs/design/single-node.md 4.7, decision Q4): "
+                "give a --witness (the collector's export and receipt) for this node's sync stream")
+        live = [n["node_id"] for n in tip["nodes"] if n["state"] not in membership.TERMINAL]
+        require(len(live) == 1,
+                "under single-node the tip must have exactly one live node (not RETIRED or REVOKED_STOLEN), found %d"
+                % len(live))
+        want_stream = "site-%s.sync" % live[0]
+        for w in witnesses:
+            stream = w[4] if len(w) > 4 else None
+            require(stream == want_stream,
+                    "under single-node --stream must be %s (the sole node's sync stream), not %r" % (want_stream, stream))
     if witnesses:
         seen = max(recover.witness_epoch(*w) for w in witnesses)
         require(seen <= tip["epoch"], "the audit collector saw epoch %d, above the peer's tip (epoch %d): a revocation withheld" % (seen, tip["epoch"]))
-    if is_single and seen is None:
-        # under single-node the collector is MANDATORY (decision Q4): no "no collector" escape
-        require(False, "under single-node the audit collector is mandatory (docs/design/single-node.md 4.7, decision Q4): "
-                "give a --witness (the collector's export and receipt) for this node's sync stream")
     if is_single and purpose == "recount":
         # for recount, the collector's sequence (the highest beat-propose ALLOW) is ALSO witnessed, over ALL of
         # the verified --witness exports the epoch came from -- never taken from the operator (review defcc750,
@@ -427,7 +437,8 @@ def main(argv=None):
                    help="the audit collector's export of a node's sync stream and its signed receipt")
     v.add_argument("--receipt-keys", help="the collector's pinned receipt keys (a JSON list of hex Ed25519 keys)")
     v.add_argument("--collector-identity", help="the collector's identity the receipts name")
-    v.add_argument("--stream", action="append", default=[], help="the stream each --witness is of, in order (site-<node>.sync)")
+    v.add_argument("--stream", action="append", default=[],
+                   help="the stream each --witness is of, in order (site-<node>.sync; under single-node, must be the sole node's own stream)")
     v.add_argument("--out", required=True)
     for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                      ("--opensc-conf", {}), ("--pin-env", {})):

@@ -727,7 +727,7 @@ class SingleNodeCommand(Recovers):
         with open(os.path.join(self.d, recover.SESSION_FILE), "w") as f:
             json.dump({"nonce": "aa" * 8, "boot_id": "boot-x", "issued": T0 - 60}, f)
         # 1) the good statement: v2, purpose recover, this tip, this boot's session -- ALLOW, the disk restored.
-        #    The check that runs is the module's own owner_check (real_owner_check): apply() calls it with the
+        #    The check that runs is recover.owner_check directly (unpatched): apply() calls it with the
         #    statement and the tip's purpose and single-node profile, and it reads the session from the node's
         #    run_dir, so nothing about the call's arguments is stood in.
         try:
@@ -797,3 +797,13 @@ class SingleNodeCommand(Recovers):
         self.assertIn("the collector's witnessed epoch 99 is above the tip's epoch 1", self.trail[-1]["reason"])
         # nothing but case 1 was ever restored: the trail names it alone as the ALLOW
         self.assertEqual([o for o in self.outcomes() if o == ("recover", "ALLOW")], [("recover", "ALLOW")])
+
+    def test_apply_owner_chain_refusal_records_owner_chain_in_sources(self):
+        """A refusal on the --owner-chain path records ['owner-chain'] in the audit event's sources,
+        not an empty list."""
+        c = self.crash_window()
+        tip = self.single_tip()
+        self.refused("owner_chain is refused under a multi-node tip", self.single_apply, c,
+                     owner_chain=self.stores["b"].envelopes(), one_source=self.single_v2(tip, node="c"))
+        self.assertEqual(self.outcomes(), [("recover", "DENY")])
+        self.assertEqual(self.trail[-1]["sources"], ["owner-chain"])

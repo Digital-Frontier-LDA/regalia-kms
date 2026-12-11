@@ -212,6 +212,17 @@ class SingleNodeRecount(Case):
         # max(old=40 (from setUp), prior=5, held=30, collector=50, signing=45) = 50
         self.assertEqual(planned["floor"], 50)
 
+    def test_single_node_plan_refuses_missing_signer(self):
+        """Under single-node, plan() must refuse when signer is missing (None) rather than silently
+        treating the beat signing counter as 0."""
+        self.break_counter()
+        man = self.single_manifest()
+        st = self.v2_recount_statement(collector_sequence=55)
+        self.refused("beat signing counter", recount.plan, self.counter, man, [],
+                     owner_statement=st, signer=None)
+        self.refused("beat signing counter", recount.plan, self.counter, man, [],
+                     owner_statement=st)
+
 
 class AcrossACut(Case):
     def test_a_cut_after_any_tpm_call_never_lowers_the_floor(self):
@@ -597,6 +608,61 @@ class CommandLine(TheHostsTpmAndChain):
         # path, and that refusal is a CONFLICT the command prints, not a recorded DENY (the owner-statement
         # refusal itself -- a DENY in the trail -- is tested by
         # test_a_v1_shaped_recount_statement_is_refused_not_a_traceback)
+        self.assertFalse(os.path.exists(self.d + "/audit.jsonl"))
+
+    def test_boot_id_oserror_is_a_recorded_deny(self):
+        """An OSError reading /proc/sys/kernel/random/boot_id during the owner-statement check is
+        recorded as a DENY in the audit trail, matching the comment on recount.main."""
+        run, ask, tip, v1 = self.owner_statement_host()
+        os.unlink(os.path.join(self.d, "boot_id"))
+        argv = ["--config", self.d + "/node.json", "--audit-log", self.d + "/audit.jsonl",
+                "--owner-statement", self.d + "/statement.json"]
+        self.assertEqual(recount.main(argv, ask=ask, run=run), 1)
+        trail = []
+        if os.path.exists(self.d + "/audit.jsonl"):
+            with open(self.d + "/audit.jsonl") as f:
+                trail = [json.loads(line) for line in f]
+        self.assertEqual([(e["event"], e["outcome"]) for e in trail], [("recount", "DENY")])
+        self.assertEqual(trail[0]["phase"], "owner-statement")
+        self.assertEqual(trail[0]["index"], "0x01500018")
+        self.assertNotIn("counter", trail[0])
+        counter = hb.Counter("0x01500018", lock_path=self.d + "/0x01500018.lock", run=run)
+        self.assertEqual(counter.remains(), (None, []))
+
+    def test_owner_statement_deny_uses_index_key_consistently(self):
+        """The owner-statement DENY event uses 'index' (matching recount()'s events), not 'counter'."""
+        run, ask, tip, v1 = self.owner_statement_host()
+        with open(os.path.join(self.d, "recovery-session.json"), "w") as f:
+            json.dump({"nonce": "aa" * 8, "boot_id": "00ff00ff-0000-4000-8000-000000000000",
+                       "issued": T0 - 2000}, f)
+        argv = ["--config", self.d + "/node.json", "--audit-log", self.d + "/audit.jsonl",
+                "--owner-statement", self.d + "/statement.json"]
+        self.assertEqual(recount.main(argv, ask=ask, run=run), 1)
+        with open(self.d + "/audit.jsonl") as f:
+            trail = [json.loads(line) for line in f]
+        self.assertEqual(trail[0]["index"], "0x01500018")
+        self.assertNotIn("counter", trail[0])
+
+    def test_site_config_oserror_is_not_recorded_as_owner_statement_deny(self):
+        """An OSError reading the site config (Node(cfg, run)) is handled by main()'s outer OSError
+        handler (printed REFUSED, rc 1, no audit line), not caught by the narrowed boot-ID handler."""
+        run, ask, tip, v1 = self.owner_statement_host()
+        os.unlink(os.path.join(self.d, "site.json"))
+        argv = ["--config", self.d + "/node.json", "--audit-log", self.d + "/audit.jsonl",
+                "--owner-statement", self.d + "/statement.json"]
+        self.assertEqual(recount.main(argv, ask=ask, run=run), 1)
+        self.assertFalse(os.path.exists(self.d + "/audit.jsonl"))
+
+    def test_session_read_oserror_is_not_recorded_as_owner_statement_deny(self):
+        """A non-FileNotFoundError OSError reading the recovery session file (e.g. IsADirectoryError)
+        propagates to main()'s outer OSError handler (rc 1, no audit line), matching main."""
+        run, ask, tip, v1 = self.owner_statement_host()
+        session_path = os.path.join(self.d, "recovery-session.json")
+        os.unlink(session_path)
+        os.mkdir(session_path)
+        argv = ["--config", self.d + "/node.json", "--audit-log", self.d + "/audit.jsonl",
+                "--owner-statement", self.d + "/statement.json"]
+        self.assertEqual(recount.main(argv, ask=ask, run=run), 1)
         self.assertFalse(os.path.exists(self.d + "/audit.jsonl"))
 
 

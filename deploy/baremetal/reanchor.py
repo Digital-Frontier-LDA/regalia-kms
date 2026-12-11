@@ -154,12 +154,17 @@ def phrase(node_id, planned):
     return "re-anchor %s at epoch %d %s" % (node_id, planned["epoch"], planned["manifest_digest"][:8])
 
 
-def refused_before_plan(node_id, sources, refusal):
+def refused_before_plan(node_id, sources, refusal, owner=False, owner_chain=False):
     """The DENY main() records when it refuses before reanchor() plans (#340): something else may be touching the anchor
     (the node's units running, regalia-esp-advance holding its lock). reanchor()'s own events' shape, with no plan behind
     it: epoch 0, no manifest, the sources the operator named."""
+    listed = sorted(map(str, sources))
+    if owner:
+        listed.append("owner")
+    if owner_chain:
+        listed.append("owner-chain")
     return {"event": "reanchor", "subject": convergence._printable(node_id), "peer": "operator", "epoch": 0, "manifest_digest": "",
-            "sources": sorted(map(str, sources)), "anchor_was": "", "outcome": "DENY", "reason": convergence._printable(refusal)}
+            "sources": listed, "anchor_was": "", "outcome": "DENY", "reason": convergence._printable(refusal)}
 
 
 def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None, owner_chain_check=None, prepare=None, before_anchor=None):
@@ -179,9 +184,14 @@ def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None,
     chain's newest manifest) is called by plan() on that tip; a refusal there is a DENY with nothing
     changed (council 2026-11-24 on PR #778, B1)."""
     def event(kind, planned, **more):
+        default_sources = sorted(map(str, sources)) if isinstance(sources, dict) else []
+        if owner is not None:
+            default_sources = default_sources + ["owner"]
+        if owner_chain is not None:
+            default_sources = default_sources + ["owner-chain"]
         return dict({"event": kind, "subject": convergence._printable(node_id), "peer": "operator",
                      "epoch": planned.get("epoch", 0), "manifest_digest": planned.get("manifest_digest", ""),
-                     "sources": planned.get("sources", sorted(map(str, sources)) if isinstance(sources, dict) else []),
+                     "sources": planned.get("sources", default_sources),
                      "anchor_was": convergence._printable(planned.get("reason", ""))}, **more)
 
     try:
@@ -541,7 +551,8 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
                 held.enter_context(esp_lock_held(args.esp_lock))
             except Refused as contended:
                 try:
-                    record(refused_before_plan(args.node_id, sources, contended))
+                    record(refused_before_plan(args.node_id, sources, contended,
+                                               owner=owner is not None, owner_chain=owner_chain_doc is not None))
                 except OSError as unwritten:
                     raise Refused("%s; and the refusal could not be recorded in the audit log: %s" % (contended, unwritten)) from contended
                 raise

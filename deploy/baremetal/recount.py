@@ -172,7 +172,10 @@ def plan(counter, manifest, documents, prior=0, owner_statement=None, signer=Non
     # the SAME TPM): the floor must not go below what it has already signed, else the next heartbeat is a
     # replay. No margin: the counter moves one sequence per heartbeat.
     if single:
-        signed = signer() if signer is not None else 0
+        require(signer is not None,
+                "under single-node recount needs the beat signing counter (signer): "
+                "without it the floor could be set below what the node has already signed")
+        signed = signer()
         require(isinstance(signed, int) and not isinstance(signed, bool) and signed >= 0,
                 "the beat signing counter's value must be a non-negative integer")
         floor.append(signed)
@@ -305,8 +308,11 @@ def main(argv=None, ask=None, run=None):
             from deploy.baremetal import recover
             try:
                 node = node_module.Node(cfg, run)
-                with open("/proc/sys/kernel/random/boot_id") as f:
-                    boot_id = f.read().strip()
+                try:
+                    with open("/proc/sys/kernel/random/boot_id") as f:
+                        boot_id = f.read().strip()
+                except OSError as exc:
+                    raise Refused("cannot read /proc/sys/kernel/random/boot_id: %s" % exc) from exc
                 seconds = heartbeat.authenticated_now(node.clock(), node.tpm_clock(), None)[0]
                 session = recover.held_session(os.path.join(cfg["run_dir"], recover.SESSION_FILE), boot_id, now=lambda: seconds)
                 recover.verify_owner(manifest, owner_statement, "recount", cfg["node_id"],
@@ -314,7 +320,7 @@ def main(argv=None, ask=None, run=None):
                                      single_node=membership.profile(manifest) == membership.SINGLE_NODE)
             except Refused as refusal:
                 record({"event": "recount", "outcome": "DENY", "reason": str(refusal)[:240],
-                        "counter": index, "phase": "owner-statement"})
+                        "index": index, "phase": "owner-statement"})
                 raise
         # liveness (docs/design/single-node.md 4.7): the node signs its own heartbeats on its beat signing
         # counter (nv_signing, the same TPM): the floor must not go below what it has already signed.
