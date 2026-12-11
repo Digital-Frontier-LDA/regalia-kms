@@ -237,7 +237,7 @@ class SingleNodeRecovery(unittest.TestCase):
     def test_single_node_statement_has_collector_epoch(self):
         """Under single-node with a witness, the statement is v2 and carries collector_epoch."""
         from deploy.baremetal import recover
-        signed = self.do_sign("recover", witnesses=[(None, None, None, None, None)])
+        signed = self.do_sign("recover", witnesses=[(None, None, None, None, "site-a.sync")])
         st = signed["statement"]
         self.assertIn("collector_epoch", st)
         self.assertEqual(st["collector_epoch"], 1)
@@ -249,7 +249,7 @@ class SingleNodeRecovery(unittest.TestCase):
         """A recount statement under single-node derives collector_sequence from the witness
         (the do_sign helper mocks witness_sequence to return 0, so the statement carries 0)."""
         from deploy.baremetal import recover
-        signed = self.do_sign("recount", witnesses=[(None, None, None, None, None)], collector_sequence=None)
+        signed = self.do_sign("recount", witnesses=[(None, None, None, None, "site-a.sync")], collector_sequence=None)
         st = signed["statement"]
         self.assertIn("collector_sequence", st)
         self.assertEqual(st["collector_sequence"], 0)
@@ -263,7 +263,7 @@ class SingleNodeRecovery(unittest.TestCase):
         (the derived path, tested in test_single_node_recount_requires_collector_sequence)."""
         from deploy.baremetal import membership as mm
         self.refused("is not what the collector's witnessed exports hold",
-                     self.do_sign, "recount", witnesses=[(None, None, None, None, None)], collector_sequence=42)
+                     self.do_sign, "recount", witnesses=[(None, None, None, None, "site-a.sync")], collector_sequence=42)
 
     def test_single_node_recount_derives_collector_sequence_from_the_witness(self):
         """A recount under single-node with no collector_sequence given derives it from the witness itself
@@ -333,6 +333,21 @@ class SingleNodeRecovery(unittest.TestCase):
                      owner.sign_recovery, self.chain, self.ROOT_PUB, self.record, "recount", "a", "s-1",
                      lambda: self.key, self.confirm, self.now, witnesses=[w1, w2], counter_epoch=None,
                      say=lambda text: None, issued=self.issued, collector_sequence=3)
+
+    def test_single_node_refuses_witness_for_another_stream(self):
+        """Under single-node, every --witness --stream must be the sole node's own sync stream
+        (site-<node>.sync): another node's stream or another trail's stream is refused."""
+        collector = Ed25519PrivateKey.generate()
+        w_other = self.beat_witness(collector, [1, 3], "site-b.sync", epoch=3)
+        w_wrong_trail = self.beat_witness(collector, [1, 3], "site-a.admission", epoch=3)
+        w_good = self.beat_witness(collector, [1, 3], "site-a.sync", epoch=3)
+        tip = recover.verify_chain(self.chain, self.ROOT_PUB)
+        self.typed = "recover a 3 %s" % m.digest(tip)[:8]
+        for bad_witnesses in ([w_other], [w_wrong_trail], [w_good, w_other]):
+            self.refused("site-a.sync", owner.sign_recovery, self.chain, self.ROOT_PUB, self.record,
+                         "recover", "a", "s-1", lambda: self.key, self.confirm, self.now,
+                         witnesses=bad_witnesses, say=lambda text: None, issued=self.issued)
+        self.assertEqual(self.key.signed, [])
 
     def test_multi_node_keeps_v1_and_no_collector_escape(self):
         """Under a multi-node tip, v1 statements are accepted and the 'no collector' escape works."""
