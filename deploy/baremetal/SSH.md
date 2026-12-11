@@ -11,9 +11,11 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
   the tunnels there was never any SSH, and there is none now. `ssh_port` stays in the site config as the port
   `network_probe.py` checks is closed from every zone, the admin zone included.
 - **Measured on the running host.** `os_probe.py`'s `sshd_absent` is in MEASURED, so the signed evidence carries it.
-  It fails when an SSH server binary is present (`/usr/sbin/sshd`, OpenSSH's `sshd-session`, Dropbear), when a unit
-  file an SSH server brings exists (`ssh.service`, `ssh.socket`, `sshd@.service`, systemd's generated
-  `sshd-*.socket`, enabled or not), or when anything listens on TCP :22.
+  It fails when a remote-shell server package is present in the dpkg database or a remote-shell binary is present on
+  disk or `PATH` (OpenSSH, Dropbear, TinySSH, lsh, shellinabox, telnetd, rshd), when `/usr` is not an active,
+  verified dm-verity mount matching `/proc/cmdline`'s `usrhash=` or any writable mount (including `devtmpfs`) lacks
+  `noexec`, or when `ss -Hltnu` / `/proc/net/tcp{,6}` shows any listener outside the `/etc/regalia/site.json`
+  allowlist or any non-root network namespace holds a listener.
 - **Administration** goes through the console or the iLO, and through the owner-run flows (the ceremonies,
   `enrol`, `site-advance`, the recovery runbooks). Some text written before the ruling still reaches a host over SSH:
   `drill.py`'s partition drill (`ssh_runner`) and the chain copy in `MEMBERSHIP-RECOVERY.md`. Both are now marked:
@@ -194,8 +196,9 @@ not the administrator being certified.
 - **Whether there is an sshd at all is decided: there is none** (q-20: ABSENT, GA ruling under owner delegation
   2026-11-25; the first section). The production firewall admits SSH from no zone. `tests/test_baremetal_firewall.py`
   checks the rendered ruleset, and `e2e/baremetal-firewall-netns.sh` checks that a listener on :22 answers no zone.
-  `os_probe.py`'s `sshd_absent` measures the running host. `tests/test_baremetal_os_probe.py` gives it one fake
-  host per failure: a binary, a unit, a listener on :22.
+  `os_probe.py`'s `sshd_absent` measures the running host. `tests/test_baremetal_os_probe.py` gives it fake hosts
+  covering each failure mode: a remote-shell package or binary, an unverified `/usr` or writable mount lacking
+  `noexec`, an unallowlisted TCP/UDP listener, or an extra network namespace.
 - **Not done, and not needed while q-20 stands:** nothing measures the host key on disk against the manifest's
   `ssh_host_pub`, or the effective sshd configuration, because no production host runs an sshd. Nothing installs
   `sshd-regalia-kms.conf.example`.
