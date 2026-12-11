@@ -84,15 +84,17 @@ and that the daemon, and only the daemon, may talk to pcscd (regalia#541):
 and that a production KMS host runs no SSH server (q-20: ABSENT, GA ruling under owner delegation 2026-11-25;
 regalia-kms-r1s.12). Administration goes through the console or the iLO and the owner-run flows:
 
-  sshd_absent                 no SSH server binary (SSHD_BINARIES, or sshd on PATH), no unit file whose name is an
-                              SSH server's (SSH_UNIT_PATTERNS: ssh.service, ssh.socket, sshd@.service, the
-                              systemd-ssh-generator's sshd-*.socket, the staging variant's regalia-staging-sshd.service,
-                              dropbear), and nothing listening on TCP :22, on any address. Each is read from the host
-                              (stat, systemctl list-unit-files, ss), never from what the image is supposed to hold, and
-                              a read that does not answer fails the control. The STAGING image variant carries a
-                              key-only operator sshd (image/staging/, gated by regalia.staging=1 and the /var files its
-                              staging install writes): it fails this control, by design. Its reason then names the
-                              variant, so a staging host's evidence cannot be read as a production host's
+  sshd_absent                 no remote-shell server on a production KMS host (rescoped by council PASS-design-COND,
+                              design:791-q20): (C1) no remote-shell server package (openssh-server, dropbear, tinyssh,
+                              lsh-server, ...) in the host's dpkg database (/usr/lib/sysimage/dpkg/status) and no
+                              remote-shell binary on the host; (C2) /usr is the verity-protected image (usrhash= on
+                              /proc/cmdline matches veritysetup status usr, verified, mounted ro) and every writable
+                              mount (/var, /etc overlay if any, /run, /tmp, /home, /) is noexec; (C3) ss -Hltnu (TCP
+                              and UDP, IPv4 and IPv6) and /proc/net/tcp{,6} show only the site.json allowlisted
+                              listeners, and the host has a single network namespace (or every extra netns has no
+                              listeners). Any read that does not answer fails closed. The STAGING image variant carries
+                              a key-only operator sshd (image/staging/): it fails this control by design and names the
+                              variant in its reason
 
 Standard library only.
 """
@@ -887,53 +889,32 @@ def separate_users(host):
                   f"(uid {b_uid}, gid {b_gid}); neither process holds the other's group")
 
 
-# q-20: ABSENT, GA ruling under owner delegation 2026-11-25 (regalia-kms-r1s.12): no SSH server on a production KMS host.
-# Where an SSH server's programs live on Debian 13 (OpenSSH 10 runs each session as sshd-session, and sshd-auth for
-# authentication) and elsewhere, and Dropbear's. /sbin and /bin are links into /usr on a merged-/usr system.
-SSHD_BINARIES = ("/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd", "/usr/local/bin/sshd",
-                 "/usr/lib/openssh/sshd-session", "/usr/lib/openssh/sshd-auth", "/usr/libexec/openssh/sshd-session",
-                 "/usr/sbin/dropbear")
-# What an SSH server's program is called, whatever directory it was put in (an executable named after any of these
-# is an SSH server's, on PATH or in a unit's Exec line), and what its bytes say it is when it was renamed: OpenSSH's
-# programs carry their version banner, Dropbear's and tinysshd's their names (#791 independent review, MUST 1).
-SSH_SERVER_NAMES = ("sshd", "sshd-session", "sshd-auth", "dropbear", "dropbearmulti", "tinysshd", "lshd")
-SSH_SERVER_MARKERS = (b"OpenSSH_", b"dropbear_", b"Dropbear", b"tinysshd")
-# The unit files an SSH server comes with (systemctl list-unit-files globs): Debian's ssh.service, ssh.socket and
-# ssh@.service; sshd.service and sshd@.service elsewhere; systemd-ssh-generator's sshd-vsock.socket and
-# sshd-unix-local.socket (systemd 256+, made when an sshd is installed); the staging variant's
-# regalia-staging-sshd.service; Dropbear's. The KMS unit is listed with them, so an empty answer cannot pass.
-SSH_UNIT_PATTERNS = ("ssh.*", "ssh@*", "*sshd*", "dropbear*")
-# Every directory a unit file or a drop-in can come from (systemd.unit(5), system manager, systemd 257): the control
-# and attached directories (systemctl set-property, portablectl), transient units (systemd-run), generators (#791,
-# CodeRabbit). Each service and socket in them is read, masked or not and whatever its name: a masked unit's vendor
-# file is still here.
-UNIT_DIRECTORIES = ("/etc/systemd/system.control", "/run/systemd/system.control", "/run/systemd/transient",
-                    "/run/systemd/generator.early", "/etc/systemd/system", "/etc/systemd/system.attached",
-                    "/run/systemd/system", "/run/systemd/system.attached", "/run/systemd/generator",
-                    "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
-                    "/run/systemd/generator.late")
-# Every key whose value systemd runs as a command, taken from systemd's own set (#791 CodeRabbit, council): the
-# service keys of systemd.service(5) (ExecCondition=, ExecStartPre=, ExecStart=, ExecStartPost=, ExecReload=,
-# ExecStop=, ExecStopPost=) and the socket keys of systemd.socket(5) (ExecStartPre=, ExecStartPost=, ExecStopPre=,
-# ExecStopPost=), each parsed by config_parse_exec in systemd's src/core/load-fragment-gperf.gperf.in. The other Exec*
-# keys there are path lists systemd never runs (systemd.exec(5): ExecSearchPath=, ExecPaths=). A unit key that starts
-# with Exec and is in neither list is one this probe cannot judge, and fails it (fail closed).
-UNIT_EXEC_KEYS = ("ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost",
-                  "ExecStopPre")
-UNIT_EXEC_PATH_KEYS = ("ExecSearchPath", "ExecPaths")
-# Where systemd finds a command given by bare name (#791 CodeRabbit): in the unit's ExecSearchPath= directories when it
-# sets them, otherwise in its compiled path; the unit's Environment=PATH= never takes part (systemd 257:
-# src/core/exec-invoke.c calls find_executable_full with use_path_envvar false; src/basic/path-util.h DEFAULT_PATH_*).
-# A bare name is looked for in every ExecSearchPath= directory any unit sets, in all of these and on this probe's own
-# PATH: a superset of where systemd may find it, so an SSH server under any of them fails the control (fail closed).
-SYSTEMD_COMMAND_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
-# The words that end one command of an Exec*= value and start the next (config_parse_exec, systemd 257: a bare ";", and
-# in first-word position a quoted or escaped one too). Each is taken as a separator wherever it stands, so a command
-# systemd runs is never missed; the prefixes each command may carry are dropped before its program is read.
-EXEC_SEPARATORS = (";", "\\;", '";"', "';'")
-EXEC_PREFIXES = "@-:+!|"
-SOCKET_LISTEN_KEYS = ("ListenStream", "ListenSequentialPacket")
+# q-20: ABSENT, GA ruling under owner delegation 2026-11-25; rescoped by council PASS-design-COND
+# (design:791-q20, regalia-kms-r1s.12): no remote-shell server on a production KMS host.
+SSHD_BINARIES = (
+    "/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd", "/usr/local/bin/sshd",
+    "/usr/lib/openssh/sshd-session", "/usr/lib/openssh/sshd-auth", "/usr/libexec/openssh/sshd-session",
+    "/usr/sbin/dropbear", "/usr/bin/dropbear",
+    "/usr/sbin/tinysshd", "/usr/bin/tinysshd",
+)
+SSH_SERVER_NAMES = ("sshd", "sshd-session", "sshd-auth", "dropbear", "dropbearmulti", "tinysshd", "tinyssh", "lshd")
+REMOTE_SHELL_PACKAGES = (
+    "openssh-server", "dropbear", "dropbear-bin", "dropbear-run", "dropbear-initramfs",
+    "tinysshd", "tinyssh", "lsh-server", "telnetd", "inetutils-telnetd", "rsh-server", "rsh-redone-server",
+)
+DPKG_STATUS = "/usr/lib/sysimage/dpkg/status"        # build-rootfs.sh moves dpkg's db into verity /usr (q-18 = A)
+VAR_DPKG_STATUS = "/var/lib/dpkg/status"              # unused on a verity host; checked if present
+SITE_CONFIG = "/etc/regalia/site.json"
+MOUNTINFO = "/proc/self/mountinfo"
 SSH_PORT = 22
+NODE_EXPORTER_PORT = 9100
+ETCD_PORTS = (2379, 2380)
+# Kernel pseudo-filesystems that do not store user-written executables (devtmpfs holds device nodes).
+PSEUDO_FS_TYPES = frozenset({
+    "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "devpts", "securityfs", "pstore", "efivarfs",
+    "configfs", "debugfs", "tracefs", "bpf", "mqueue", "hugetlbfs", "autofs", "fusectl", "binfmt_misc",
+    "rpc_pipefs", "nsfs", "sockfs", "pipefs", "anon_inodefs", "selinuxfs",
+})
 PROC_TCP_TABLES = ("/proc/net/tcp", "/proc/net/tcp6")   # the listeners as the kernel holds them, beside ss's answer
 # each table's header: the kernel spells the remote column rem_address in tcp and remote_address in tcp6 (#791, CodeRabbit)
 PROC_TCP_HEADER = {"/proc/net/tcp": ("sl", "local_address", "rem_address", "st"),
@@ -945,239 +926,177 @@ STAGING_VARIANT = "/usr/lib/regalia-staging/VARIANT"   # build-rootfs.sh --varia
                                                        # refuses a production image that holds it
 
 
-def _ssh_executable(host, argv0, seen, search=()):
-    """Why argv0 is an SSH server's program, or None: by its path, by its name or its target's, or by what its bytes say.
-    A bare name is every program of that name where systemd may find it (search: the ExecSearchPath= directories; then
-    SYSTEMD_COMMAND_PATH) or on this probe's PATH. A path that cannot be looked up, or read when it is there, is named
-    too: unknown is not absent."""
-    if not argv0:
-        return None
-    if argv0.startswith("/"):
-        paths = [argv0]
+def _is_remote_shell_package(name):
+    return (name in REMOTE_SHELL_PACKAGES or name.startswith(("openssh-server", "dropbear", "tinyssh")))
+
+
+def _parse_dpkg_status(text):
+    """Installed (or partially installed) package names from a Debian dpkg status file, or None if empty/malformed."""
+    packages, seen_any = [], False
+    for stanza in re.split(r"\n\s*\n", (text or "").strip()):
+        if not stanza.strip():
+            continue
+        pkg, status = None, None
+        for line in stanza.splitlines():
+            if line.startswith("Package:"):
+                pkg = line.split(":", 1)[1].strip()
+            elif line.startswith("Status:"):
+                status = line.split(":", 1)[1].strip()
+        if not pkg or not status:
+            return None
+        seen_any = True
+        state = status.split()[-1] if status.split() else ""
+        if state not in ("not-installed", "config-files"):
+            packages.append(pkg)
+    return packages if seen_any else None
+
+
+def _dpkg_remote_shells(host):
+    """C1: no remote-shell server package in the host's dpkg database (fail closed if missing/malformed)."""
+    found = []
+    text = host.read(DPKG_STATUS)
+    if text is None:
+        found.append(f"{DPKG_STATUS} cannot be read")
     else:
-        on_path = host.which(argv0)
-        paths = [on_path] if on_path else []
-        for directory in tuple(search) + SYSTEMD_COMMAND_PATH:
-            candidate = directory.rstrip("/") + "/" + argv0
-            if candidate in paths:
-                continue
-            state, detail = host.lookup(candidate)
-            if state == "error":
-                return "%s cannot be looked up (%s)" % (candidate, detail)
-            if state == "present":
-                paths.append(candidate)
-    names = {os.path.basename(argv0)}
-    for path in paths:
-        real = host.realpath(path)
-        names.add(os.path.basename(real))
-        if path in SSHD_BINARIES or real in SSHD_BINARIES:
-            return "%s runs an SSH server's program (%s)" % (argv0, real)
-    if names & set(SSH_SERVER_NAMES):
-        return "%s is named as an SSH server's program" % argv0
-    for path in paths:                   # none: not installed, named nothing an SSH server is called, and no bytes
-        why = _ssh_bytes(host, host.realpath(path), seen)
-        if why:
-            return why
-    return None
-
-
-def _ssh_bytes(host, real, seen):
-    """Why the program at real is an SSH server's by what its bytes say, or None; a lookup or read that fails is named."""
-    if real in seen:
-        return seen[real]
-    state, detail = host.lookup(real)
-    why = None
+        pkgs = _parse_dpkg_status(text)
+        if pkgs is None:
+            found.append(f"{DPKG_STATUS} is empty or malformed")
+        else:
+            for pkg in sorted(set(pkgs)):
+                if _is_remote_shell_package(pkg):
+                    found.append(f"dpkg ({DPKG_STATUS}) has remote-shell package {pkg}")
+    state, detail = host.lookup(VAR_DPKG_STATUS)
     if state == "error":
-        why = "%s cannot be looked up (%s)" % (real, detail)
+        found.append(f"{VAR_DPKG_STATUS} cannot be checked ({detail})")
     elif state == "present":
-        data = host.read_bytes(real)
-        if data is None:
-            why = "%s cannot be read, so it is not shown not to be an SSH server" % real
+        var_text = host.read(VAR_DPKG_STATUS)
+        if var_text is None:
+            found.append(f"{VAR_DPKG_STATUS} cannot be read")
         else:
-            marks = [m.decode() for m in SSH_SERVER_MARKERS if m in data]
-            if marks:
-                why = "%s is an SSH server's program by its contents (%s)" % (real, ", ".join(marks))
-    seen[real] = why
-    return why
-
-
-def _unit_lines(text):
-    """(key, value) for each assignment in a unit file, continuation lines joined."""
-    out, pending = [], ""
-    for raw in (text or "").splitlines():
-        line = pending + raw.strip()
-        pending = ""
-        if line.endswith("\\"):
-            pending = line[:-1] + " "
-            continue
-        if not line or line[0] in "#;[" or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        out.append((key.strip(), value.strip()))
-    return out
-
-
-# The escapes systemd's cunescape (src/basic/escape.c) defines in Exec= arguments (load-fragment.c parses them with
-# EXTRACT_CUNESCAPE): the named characters, a backslash, \s, a two-digit \xHH, and up to three octal digits. A
-# backslash before anything else, or at the end of the word, is not an escape systemd defines: the unit would not
-# load (or this cannot judge what it runs), so the control fails it (fail closed) rather than judging a literal path.
-EXEC_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "s": " "}
-EXEC_OCTAL = "01234567"
-EXEC_HEX = "0123456789abcdefABCDEF"
-
-
-def _decode_exec_escape(word, i):
-    """The character cunescape makes of the backslash at word[i] (the index past the escape), or None: not one its
-    defines, an incomplete \\x or \\0-7 sequence, or nothing after the backslash."""
-    n = len(word)
-    if i + 1 >= n:
-        return None
-    e = word[i + 1]
-    if e in EXEC_ESCAPES:
-        return EXEC_ESCAPES[e], i + 2
-    if e == "x":
-        if i + 4 > n or word[i + 2] not in EXEC_HEX or word[i + 3] not in EXEC_HEX:
-            return None
-        return chr(int(word[i + 2:i + 4], 16)), i + 4
-    if e in EXEC_OCTAL:
-        j = i + 2
-        while j < n and j < i + 5 and word[j] in EXEC_OCTAL:
-            j += 1
-        value = int(word[i + 1:j], 8)
-        if value > 255:                  # a path is a byte string; cunescape's byte does not hold this
-            return None
-        return chr(value), j
-    return None
-
-
-def _decode_exec_word(word):
-    """The word systemd runs, from one word of an Exec*= value as the lexer holds it (quotes and backslashes as
-    written): the quotes come off (a double-quoted word decoded, a single-quoted one literal, C quoting), and
-    cunescape decodes everywhere but the single quotes. None when it holds an escape this cannot decode."""
-    out, i, n = [], 0, len(word)
-    quote = word[0] if word and word[0] in "\"'" else None
-    if quote:
-        i = 1
-    while i < n:
-        c = word[i]
-        if c == "\\" and quote != "'":
-            decoded = _decode_exec_escape(word, i)
-            if decoded is None:
-                return None
-            out.append(decoded[0])
-            i = decoded[1]
-        elif quote and c == quote:
-            quote = None
-            i += 1
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-def _exec_programs(value):
-    """The program of every command in an Exec*= value (#791 CodeRabbit: "ExecStop=/usr/bin/true ; /opt/remote-shell"
-    runs both), each with its prefixes (@ - : + ! |) dropped, its quotes taken off and systemd's escapes decoded
-    (load-fragment.c, EXTRACT_CUNESCAPE); none for an empty reset. Words are read as written, so a ";" inside a quoted
-    argument does not divide a command. Returns (programs, problems): a word whose escapes this cannot decode, or that
-    carries a systemd specifier (%p, %i, ...) this cannot expand (load-fragment.c expands them in the path before it
-    runs), is not a program: it is a problem, and the control fails it (fail closed)."""
-    lexer = shlex.shlex(value, posix=False)
-    lexer.whitespace_split, lexer.commenters = True, ""
-    try:
-        words = list(lexer)
-    except ValueError:
-        words = value.split()
-    programs, problems, command = [], [], []
-    for word in words + [";"]:
-        if word not in EXEC_SEPARATORS:
-            command.append(word)
-            continue
-        if not command:                  # two separators in a row, or one at the start: no command between
-            continue
-        # systemd takes the quotes off the first word, then its prefixes; prefixes alone leave the program to the next
-        raw, decoded = command[0], _decode_exec_word(command[0])
-        if decoded is None:
-            problems.append("%s carries an escape this cannot decode: the program systemd runs is not checked" % raw)
-            command = []
-            continue
-        program = decoded.lstrip(EXEC_PREFIXES)
-        if not program and len(command) > 1:
-            raw, decoded = command[1], _decode_exec_word(command[1])
-            if decoded is None:
-                problems.append("%s carries an escape this cannot decode: the program systemd runs is not checked" % raw)
-                command = []
-                continue
-            program = decoded
-        if "%" in raw:                   # expanded by systemd into a path this probe cannot judge
-            problems.append("%s holds a systemd specifier this probe cannot expand: the program systemd runs is not "
-                            "checked" % raw)
-        elif program:
-            programs.append(program)
-        command = []
-    return programs, problems
-
-
-def _ssh_units(host):
-    """Every service and socket file, and drop-in, in every unit directory, read whatever its name and masked or not:
-    an Exec line that runs an SSH server's program, or a socket that listens on TCP :22, is an SSH unit."""
-    found, seen, files = [], {}, []
-    for directory in UNIT_DIRECTORIES:
-        names = host.entries(directory)
-        if names is None:
-            found.append("the unit directory %s cannot be listed" % directory)
-            continue
-        for name in names:
-            path = directory + "/" + name
-            if name.endswith((".service", ".socket")):
-                files.append((name, path))
-            elif name.endswith((".service.d", ".socket.d")) or name in ("service.d", "socket.d"):
-                # a unit's own drop-ins, a prefix's (ssh-.service.d) and the type-wide ones (service.d: every service)
-                drop_ins = host.entries(path)
-                if drop_ins is None:
-                    found.append("the drop-in directory %s cannot be listed" % path)
-                    continue
-                files += [(name[:-2], path + "/" + d) for d in drop_ins if d.endswith(".conf")]
-    units = []
-    for unit, path in files:
-        text = host.read(path)
-        if text is None:
-            state, detail = host.lookup(path)
-            if state != "missing":       # a link that points nowhere (a dead alias) carries nothing to run
-                found.append("the unit file %s cannot be read%s" % (path, " (%s)" % detail if detail else ""))
-            continue
-        units.append((unit, path, _unit_lines(text)))
-    # every ExecSearchPath= directory any unit or drop-in sets, as one list (a superset of any one unit's: fail closed);
-    # an entry this cannot resolve (a specifier such as %h, a relative path) fails the control
-    search = []
-    for unit, path, lines in units:
-        for entry in (e.strip("\"'") for key, value in lines if key == "ExecSearchPath" for e in re.split(r"[:\s]+", value)):
-            if entry and (entry[0] != "/" or "%" in entry):
-                found.append("the unit %s (%s) sets ExecSearchPath= to %s, a directory this probe cannot resolve: a "
-                             "command found there is not checked" % (unit, path, entry))
-            elif entry and entry not in search:
-                search.append(entry)
-    for unit, path, lines in units:
-        for key, value in lines:
-            if key in UNIT_EXEC_KEYS:
-                programs, problems = _exec_programs(value)
-                for problem in problems:
-                    found.append("the unit %s (%s): its %s= %s" % (unit, path, key, problem))
-                for program in programs:
-                    why = _ssh_executable(host, program, seen, search)
-                    if why:
-                        found.append("the unit %s (%s): %s" % (unit, path, why))
-            elif key.startswith("Exec") and key not in UNIT_EXEC_PATH_KEYS:
-                found.append("the unit %s (%s) carries %s=, an Exec key this probe does not know: its command is not "
-                             "checked" % (unit, path, key))
-            elif key in SOCKET_LISTEN_KEYS and value.rpartition(":")[2].strip() == str(SSH_PORT):
-                found.append("the socket %s (%s) listens on %s" % (unit, path, value))
+            var_pkgs = _parse_dpkg_status(var_text)
+            if var_pkgs is None:
+                found.append(f"{VAR_DPKG_STATUS} is empty or malformed")
+            else:
+                for pkg in sorted(set(var_pkgs)):
+                    if _is_remote_shell_package(pkg):
+                        found.append(f"dpkg ({VAR_DPKG_STATUS}) has remote-shell package {pkg}")
     return found
 
 
-def _kernel_listeners(host, table):
-    """The rows of one kernel TCP table that LISTEN on :22, or the reason the table is not a table. A header with no
-    rows is a valid empty address family; a blank or malformed table is not one (#791 review, MUST 3)."""
+def _unescape_mount(path):
+    return path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+
+
+def _parse_mountinfo(text):
+    """List of (mountpoint, vfs_opts, fstype, source, sb_opts) from /proc/self/mountinfo, or None if empty/malformed."""
+    mounts = []
+    for raw in (text or "").splitlines():
+        if not raw.strip():
+            continue
+        left, sep, right = raw.partition(" - ")
+        if not sep:
+            return None
+        lfields, rfields = left.split(), right.split()
+        if len(lfields) < 6 or len(rfields) < 3:
+            return None
+        mounts.append((
+            _unescape_mount(lfields[4]),
+            set(lfields[5].split(",")),
+            rfields[0],
+            rfields[1],
+            set(rfields[2].split(",")),
+        ))
+    return mounts if mounts else None
+
+
+def _usr_verity_and_mounts(host):
+    """C2: /usr is the verity-protected image (usrhash= verified) and every writable mount is noexec."""
+    found = []
+    cmdline = host.read("/proc/cmdline")
+    expected_hash = None
+    if cmdline is None:
+        found.append("/proc/cmdline cannot be read (usrhash unknown)")
+    else:
+        words = [w for w in cmdline.split()
+                 if w.split("=", 1)[0].casefold().replace("-", "_").removeprefix("rd.") == "usrhash"]
+        if len(words) != 1 or not re.fullmatch(r"usrhash=[0-9a-f]{64}", words[0]):
+            found.append("/proc/cmdline does not carry a single valid usrhash=<64 lowercase hex>")
+        else:
+            expected_hash = words[0].split("=", 1)[1]
+    rc, out = host.run(["veritysetup", "status", "usr"])
+    if rc != 0:
+        found.append("veritysetup status usr failed: /usr is not an active dm-verity device")
+    else:
+        vstatus = re.search(r"^\s*status:\s*(\S+)", out, re.M)
+        vhash = re.search(r"^\s*root hash:\s*([0-9a-fA-F]+)", out, re.M)
+        if not vstatus or vstatus.group(1).lower() != "verified":
+            found.append(f"/usr dm-verity status is {vstatus.group(1) if vstatus else 'unknown'!r}, not 'verified'")
+        if not vhash:
+            found.append("/usr dm-verity root hash cannot be read from veritysetup status usr")
+        elif expected_hash and vhash.group(1).lower() != expected_hash:
+            found.append(f"/usr dm-verity root hash {vhash.group(1).lower()} does not match cmdline usrhash {expected_hash}")
+    text = host.read(MOUNTINFO)
+    if text is None:
+        found.append(f"{MOUNTINFO} cannot be read")
+        return found
+    mounts = _parse_mountinfo(text)
+    if mounts is None:
+        found.append(f"{MOUNTINFO} is empty or malformed")
+        return found
+    usr_mounts = [m for m in mounts if m[0] == "/usr"]
+    if not usr_mounts:
+        found.append("/usr is not mounted as its own verity filesystem")
+    else:
+        _, vfs_opts, fstype, source, sb_opts = usr_mounts[-1]
+        usr_dev = host.realpath("/dev/mapper/usr")
+        same_dev = source == "/dev/mapper/usr" or (source.startswith("/dev/") and host.realpath(source) == usr_dev)
+        if "ro" not in vfs_opts or "ro" not in sb_opts or not same_dev:
+            found.append(f"/usr mount ({fstype} from {source}) is not read-only from /dev/mapper/usr")
+    for mountpoint, vfs_opts, fstype, source, sb_opts in mounts:
+        if fstype in PSEUDO_FS_TYPES:
+            continue
+        readonly = "ro" in vfs_opts or "ro" in sb_opts
+        if mountpoint.startswith("/usr/") and not readonly:
+            found.append(f"writable mount {mountpoint} ({fstype}) sits under /usr")
+        if not readonly and "noexec" not in vfs_opts:
+            found.append(f"writable mount {mountpoint} ({fstype}) lacks noexec")
+    return found
+
+
+def _valid_port(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535 and value != SSH_PORT
+
+
+def _allowlisted_listeners(host):
+    """(allowed_set, problems): allowed (proto, port) listeners derived from /etc/regalia/site.json."""
+    text = host.read(SITE_CONFIG)
+    if text is None:
+        return None, [f"{SITE_CONFIG} cannot be read (allowlisted listeners unknown)"]
+    try:
+        cfg = json.loads(text)
+    except ValueError:
+        return None, [f"{SITE_CONFIG} is not valid JSON"]
+    if not isinstance(cfg, dict) or not _valid_port(cfg.get("kms_port")):
+        return None, [f"{SITE_CONFIG} has no valid kms_port"]
+    allowed = {("tcp", cfg["kms_port"]), ("tcp", NODE_EXPORTER_PORT)} | {("tcp", p) for p in ETCD_PORTS}
+    boot = cfg.get("boot_mesh")
+    if isinstance(boot, dict) and boot.get("peers"):
+        if not (_valid_port(boot.get("unlock_port")) and _valid_port(boot.get("listen_port"))):
+            return None, [f"{SITE_CONFIG} boot_mesh has invalid ports"]
+        allowed.add(("tcp", boot["unlock_port"]))
+        allowed.add(("udp", boot["listen_port"]))
+    service = cfg.get("service_mesh")
+    if isinstance(service, dict):
+        if not (_valid_port(service.get("sync_port")) and _valid_port(service.get("listen_port"))):
+            return None, [f"{SITE_CONFIG} service_mesh has invalid ports"]
+        allowed.add(("tcp", service["sync_port"]))
+        allowed.add(("udp", service["listen_port"]))
+    return allowed, []
+
+
+def _kernel_listeners(host, table, allowed_tcp_ports):
+    """The rows of one kernel TCP table that LISTEN on an unallowlisted port, or why the table is not a table.
+    A header with no rows is a valid empty address family; a blank or malformed table is not one (#791 review, MUST 3)."""
     text = host.read(table)
     if text is None:
         return ["%s cannot be read" % table]
@@ -1191,17 +1110,83 @@ def _kernel_listeners(host, table):
         row = PROC_TCP_ROW.match(line)
         if not row:
             found.append("%s line %d is not a kernel TCP row (%r)" % (table, number, line.strip()[:60]))
-        elif row.group(3).upper() == "0A" and int(row.group(2), 16) == SSH_PORT:
-            found.append("%s shows a listener on :%d (%s:%s)" % (table, SSH_PORT, row.group(1), row.group(2)))
+        elif row.group(3).upper() == "0A":
+            port = int(row.group(2), 16)
+            if allowed_tcp_ports is None or port not in allowed_tcp_ports:
+                found.append("%s shows an unallowlisted listener on :%d (%s:%s)" % (table, port, row.group(1), row.group(2)))
+    return found
+
+
+def _check_listeners_and_netns(host):
+    """C3: ss -Hltnu (TCP and UDP, v4+v6) shows only allowlisted listeners, and single netns (or every netns checked)."""
+    allowed, found = _allowlisted_listeners(host)
+    rc, out = host.run(["ss", "-Hltnu"])
+    if rc != 0:
+        found.append("the TCP/UDP listeners cannot be listed (ss -Hltnu failed)")
+    else:
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) < 5 or fields[0].lower() not in ("tcp", "udp"):
+                found.append(f"cannot parse ss -Hltnu row ({line.strip()[:60]!r})")
+                continue
+            proto, local = fields[0].lower(), fields[4]
+            port_s = local.rpartition(":")[2]
+            if not port_s.isdigit():
+                found.append(f"cannot parse ss -Hltnu local address ({local!r})")
+                continue
+            port = int(port_s)
+            if allowed is None or (proto, port) not in allowed:
+                found.append(f"unallowlisted {proto.upper()} listener {local}")
+    allowed_tcp = {port for proto, port in allowed if proto == "tcp"} if allowed is not None else None
+    for table in PROC_TCP_TABLES:
+        found += _kernel_listeners(host, table, allowed_tcp)
+    # Single network namespace assertion: no named netns, and any process in a non-root netns (e.g. PrivateNetwork=yes)
+    # is inspected via nsenter and must have zero listeners.
+    rc, out = host.run(["ip", "netns", "list"])
+    if rc != 0:
+        found.append("network namespaces cannot be listed (ip netns list failed)")
+    else:
+        named = [line.split()[0] for line in out.splitlines() if line.strip()]
+        if named:
+            found.append("extra named network namespace(s) exist: " + ", ".join(named))
+    root_ns = host.readlink("/proc/1/ns/net")
+    if not root_ns:
+        found.append("/proc/1/ns/net cannot be read (network namespace unknown)")
+    else:
+        procs = host.entries("/proc")
+        if procs is None:
+            found.append("/proc cannot be listed (network namespaces unknown)")
+        else:
+            extra_ns = {}
+            for entry in procs:
+                if not entry.isdigit():
+                    continue
+                ns = host.readlink(f"/proc/{entry}/ns/net")
+                if ns is None:
+                    state, _ = host.lookup(f"/proc/{entry}")
+                    if state != "missing":
+                        found.append(f"/proc/{entry}/ns/net cannot be read")
+                elif ns != root_ns and ns not in extra_ns:
+                    extra_ns[ns] = entry
+            for ns, pid in sorted(extra_ns.items()):
+                rc, out = host.run(["nsenter", f"--net=/proc/{pid}/ns/net", "ss", "-Hltnu"])
+                if rc != 0:
+                    found.append(f"non-root network namespace {ns} (pid {pid}) cannot be inspected (nsenter failed)")
+                else:
+                    for line in out.splitlines():
+                        if line.strip():
+                            found.append(f"listener in non-root network namespace {ns} (pid {pid}): {line.strip()}")
     return found
 
 
 def sshd_absent(host):
-    """No SSH server on the host: no binary, no unit, nothing on TCP :22. Every problem is named, not the first only."""
+    """No remote-shell server on the host (rescoped q-20: C1 SBOM/dpkg + binaries, C2 verity /usr + noexec writable
+    mounts, C3 ss -ltnu allowlist + single/checked netns). Every problem is named, not the first only."""
     found = []
+    # C1: no remote-shell binary on the host, and no remote-shell server package in dpkg
     for path in SSHD_BINARIES:
-        # lstat, not stat -L: a link that points nowhere is still an SSH server's name, and is reported. Only ENOENT is
-        # absence: EACCES, EIO or a path component that is not a directory is a lookup that did not answer
         state, detail = host.lookup(path)
         if state == "present":
             found.append(f"{path} is present ({detail})")
@@ -1211,34 +1196,19 @@ def sshd_absent(host):
         on_path = host.which(name)
         if on_path and on_path not in SSHD_BINARIES:
             found.append(f"{name} is on PATH as {on_path}")
-    found += _ssh_units(host)
-    rc, out = host.run(["systemctl", "list-unit-files", "--no-legend", "--no-pager", SERVICE, *SSH_UNIT_PATTERNS])
-    units = [line.split() for line in out.splitlines() if line.split()]
-    if rc != 0 or SERVICE not in [unit[0] for unit in units]:
-        found.append(f"the unit files cannot be listed (systemctl list-unit-files exit {rc}"
-                     f"{'' if SERVICE in [unit[0] for unit in units] else f', and it does not show {SERVICE}'})")
-    else:
-        found += [f"the unit {unit[0]} exists ({unit[1] if len(unit) > 1 else 'state unknown'})" for unit in units if unit[0] != SERVICE]
-    rc, out = host.run(["ss", "-Hltn"])
-    if rc != 0:
-        found.append("the TCP listeners cannot be listed (ss failed)")
-    else:
-        # ss -Hltn: State Recv-Q Send-Q Local-Address:Port Peer-Address:Port. The port is after the last colon of the
-        # local address (0.0.0.0:22, [::]:22, 0.0.0.0%eth0:22, *:22)
-        found += [f"{fields[3]} is listening" for fields in (line.split() for line in out.splitlines())
-                  if len(fields) >= 4 and fields[3].rpartition(":")[2] == str(SSH_PORT)]
-    # the kernel's own tables, read independently of ss: an ss that exits 0 and prints nothing must not read as
-    # "nothing on :22"
-    for table in PROC_TCP_TABLES:
-        found += _kernel_listeners(host, table)
+    found += _dpkg_remote_shells(host)
+    # C2: /usr is verity-protected (usrhash verified) and every writable mount is noexec
+    found += _usr_verity_and_mounts(host)
+    # C3: ss -Hltnu (TCP & UDP, v4+v6) shows only allowlisted listeners, and single/checked netns
+    found += _check_listeners_and_netns(host)
     if found:
-        why = "this host is not shown to be free of an SSH server (a production KMS host has none, q-20): " + "; ".join(found)
+        why = "this host is not shown to be free of a remote-shell server (a production KMS host has none, q-20): " + "; ".join(found)
         if host.read(STAGING_VARIANT) is not None:
             why += (f". This is the STAGING image variant ({STAGING_VARIANT}): its operator sshd is staging-only, and "
                     "a staging host is never a production host")
         return False, why
-    return True, (f"no SSH server binary, no service or socket that runs one or listens on :{SSH_PORT} (every unit file "
-                  f"read), no ssh or sshd unit file, nothing listening on TCP :{SSH_PORT} (q-20: absent)")
+    return True, ("no remote-shell server package or binary, /usr is verity-verified with all writable mounts noexec, "
+                  "only allowlisted TCP/UDP listeners in a single verified network namespace (q-20: absent)")
 
 
 PROBES = {"core_dumps_disabled": core_dumps, "hibernation_disabled": hibernation,

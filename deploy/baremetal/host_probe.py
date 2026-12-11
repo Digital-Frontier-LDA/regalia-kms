@@ -162,6 +162,7 @@ python3-cryptography.
 import argparse
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -173,7 +174,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 import os_probe  # noqa: E402  (the Host and the OS-hardening probes)
-from deploy.baremetal import evidence as evidence_mod  # noqa: E402
+from deploy.baremetal import evidence as evidence_mod, sitecfg  # noqa: E402
 
 SECURE_BOOT_VAR = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 DB_VAR = "/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
@@ -1453,13 +1454,31 @@ def firewall(host):
     if stale:
         return False, "the persisted ruleset %s still admits TCP :%d (%s): the next boot would load it back (q-20 rollout, README)" % (
             PERSISTED_FIREWALL, SSH_PORT, "; ".join(stale))
+    # q-20 rescope (C4 & C5, regalia-kms-r1s.12): egress is limited to the rendered site.json outbound entries
+    # (plus time.nts, loopback, established/related, path MTU ICMP, and service_mesh if configured), checked
+    # semantically (order-independently) against both the loaded nft -j output chain and the persisted fragment.
+    policy, err = _egress_policy(host)
+    if policy is None:
+        return False, err
+    bad_live_egress = [r["rule"] for r in items if isinstance(r, dict) and isinstance(r.get("rule"), dict)
+                       and r["rule"].get("chain") == "output" and not _loaded_egress_allowed(r["rule"], policy)]
+    if bad_live_egress:
+        return False, "the loaded inet regalia_kms output chain admits egress outside %s (%s)" % (
+            SITE_CONFIG, "; ".join("handle %s%s" % (r.get("handle"), ", %r" % r["comment"] if r.get("comment") else "")
+                                   for r in bad_live_egress))
+    bad_persisted_egress = _persisted_egress_violations(persisted, policy)
+    if bad_persisted_egress:
+        return False, "the persisted ruleset %s output chain admits egress outside %s (%s)" % (
+            PERSISTED_FIREWALL, SITE_CONFIG, "; ".join(bad_persisted_egress))
     return True, ("inet regalia_kms loaded; input, output and forward default to drop; TCP :%d admitted neither by the loaded "
-                  "rules nor by the persisted %s, which keeps the next boot's table on policy drop" % (SSH_PORT, PERSISTED_FIREWALL))
+                  "rules nor by the persisted %s, and egress is limited to %s" % (SSH_PORT, PERSISTED_FIREWALL, SITE_CONFIG))
 
 
 # The per-host fragment every boot loads (README "Host firewall"; /etc/nftables.d/regalia-kms.nft links here on a verity host)
 PERSISTED_FIREWALL = "/var/lib/regalia-etc/nftables.d/regalia-kms.nft"
+SITE_CONFIG = "/etc/regalia/site.json"
 SSH_PORT = 22
+PMTU_ICMP_TYPES = frozenset({"destination-unreachable", "time-exceeded"})
 # a TCP destination-port match in nft's text form, "tcp dport" or the transport-header "th dport" (which matches TCP too):
 # its operator (none is ==) and its operand (a port, a set, a range, or a name)
 TCP_DPORT = re.compile(r"(?<![\w.-])(?:tcp|th) dport\s+(?:(==|!=|<=|>=|<|>|eq|ne|le|ge|lt|gt)\s*)?(\{[^}]*\}|[^\s;]+)")
@@ -1719,6 +1738,220 @@ def _admits_ssh(rule):
     dports = [m for m in matches if (m.get("left") or {}).get("payload", {}).get("field") == "dport"
               and (m.get("left") or {}).get("payload", {}).get("protocol") in ("tcp", "th")]
     return not dports or any(_match_admits(m.get("op"), m.get("right"), SSH_PORT) for m in dports)
+
+
+def _egress_policy(host):
+    """Order-independent allowed egress policy derived from /etc/regalia/site.json (C4 & C5)."""
+    text = host.read(SITE_CONFIG)
+    if text is None:
+        return None, "%s cannot be read: allowed egress is unknown" % SITE_CONFIG
+    try:
+        cfg = sitecfg.validate(json.loads(text))
+    except (ValueError, sitecfg.InvalidSite) as error:
+        return None, "%s is invalid: %s" % (SITE_CONFIG, error)
+    destinations = {}
+    for entry in cfg["outbound"]:
+        destinations.setdefault((entry["proto"], entry["port"]), []).append(
+            ipaddress.ip_network(entry["cidr"], strict=False))
+    for server in cfg["time"]["nts"]:
+        for proto, port in sitecfg.NTS_PORTS:
+            for cidr in server["cidrs"]:
+                destinations.setdefault((proto, port), []).append(
+                    ipaddress.ip_network(cidr, strict=False))
+    service_mesh = None
+    if cfg["service_mesh"]:
+        svc = cfg["service_mesh"]
+        service_mesh = {
+            "interface": svc["interface"],
+            "prefix": ipaddress.ip_network(sitecfg.SERVICE_PREFIX),
+            "sync_port": svc["sync_port"],
+        }
+        for peer in (cfg["boot_mesh"] or {}).get("peers", []):
+            destinations.setdefault(("udp", svc["listen_port"]), []).append(
+                ipaddress.ip_network(peer["underlay"] + "/32", strict=False))
+    return {"destinations": destinations, "service_mesh": service_mesh}, None
+
+
+def _nft_networks(right, version=4):
+    """Parse an nft -j address/prefix/set operand into a list of IPv4Network/IPv6Network, or None."""
+    items = right.get("set") if isinstance(right, dict) and "set" in right else right if isinstance(right, list) else [right]
+    if not isinstance(items, list) or not items:
+        return None
+    nets = []
+    for item in items:
+        try:
+            if isinstance(item, str):
+                net = ipaddress.ip_network(item, strict=False)
+            elif isinstance(item, dict) and isinstance(item.get("prefix"), dict):
+                p = item["prefix"]
+                if not isinstance(p.get("addr"), str) or not isinstance(p.get("len"), int) or isinstance(p.get("len"), bool):
+                    return None
+                net = ipaddress.ip_network("%s/%d" % (p["addr"], p["len"]), strict=False)
+            else:
+                return None
+        except ValueError:
+            return None
+        if net.version != version:
+            return None
+        nets.append(net)
+    return nets
+
+
+def _networks_allowed(nets, proto, ports, policy):
+    for port in ports:
+        allowed = policy["destinations"].get((proto, port), ())
+        if not allowed:
+            return False
+        for net in nets:
+            if not any(net.subnet_of(a) for a in allowed):
+                return False
+    return True
+
+
+def _loaded_egress_allowed(rule, policy):
+    """Whether one nft -j rule in chain output is permitted by site.json egress policy (C4, fail closed)."""
+    exprs = [e for e in rule.get("expr") or [] if isinstance(e, dict)]
+    admits = any(any(v in e for v in ADMITTING_VERDICTS) or not set(e) <= set(INERT_EXPRS) for e in exprs)
+    if not admits:
+        return True
+    # Only plain accept is allowed in output; jump, goto, vmap, queue fail closed.
+    if any(not set(e) <= set(INERT_EXPRS) | {"accept"} for e in exprs):
+        return False
+    matches = [e["match"] for e in exprs if isinstance(e.get("match"), dict)]
+    pos = [m for m in matches if (m.get("op") or "==") in ("==", "in")]
+    # 1. loopback
+    if any((m.get("left") or {}).get("meta", {}).get("key") in ("oif", "oifname") and m.get("right") == "lo" for m in pos):
+        return True
+    # 2. established / related
+    for m in pos:
+        if (m.get("left") or {}).get("ct", {}).get("key") == "state":
+            states = _literals(m.get("right"), str)
+            if states is not None and set(states) <= SAFE_CT_STATES:
+                return True
+    # 3. path MTU discovery ICMP
+    for m in pos:
+        p = (m.get("left") or {}).get("payload") or {}
+        if p.get("protocol") == "icmp" and p.get("field") == "type":
+            types = _literals(m.get("right"), str)
+            if types is not None and set(types) <= PMTU_ICMP_TYPES:
+                return True
+    # 4. service mesh IPv6 sync (when configured)
+    svc = policy["service_mesh"]
+    if svc:
+        has_oif = any((m.get("left") or {}).get("meta", {}).get("key") == "oifname" and m.get("right") == svc["interface"]
+                      for m in pos)
+        s6 = [_nft_networks(m.get("right"), 6) for m in pos
+              if ((m.get("left") or {}).get("payload") or {}) == {"protocol": "ip6", "field": "saddr"}]
+        d6 = [_nft_networks(m.get("right"), 6) for m in pos
+              if ((m.get("left") or {}).get("payload") or {}) == {"protocol": "ip6", "field": "daddr"}]
+        sp = [_literals(m.get("right"), int) for m in pos
+              if (m.get("left") or {}).get("payload", {}).get("protocol") == "tcp"
+              and (m.get("left") or {}).get("payload", {}).get("field") in ("dport", "sport")]
+        if (has_oif and any(ns and all(n.subnet_of(svc["prefix"]) for n in ns) for ns in s6)
+                and any(ns and all(n.subnet_of(svc["prefix"]) for n in ns) for ns in d6)
+                and any(ps == [svc["sync_port"]] for ps in sp)):
+            return True
+    # 5. site.json outbound / time.nts / service_mesh WireGuard
+    daddrs = [_nft_networks(m.get("right"), 4) for m in pos
+              if ((m.get("left") or {}).get("payload") or {}) == {"protocol": "ip", "field": "daddr"}]
+    dports = [((m.get("left") or {}).get("payload", {}).get("protocol"), _literals(m.get("right"), int))
+              for m in pos
+              if (m.get("left") or {}).get("payload", {}).get("protocol") in ("tcp", "udp")
+              and (m.get("left") or {}).get("payload", {}).get("field") == "dport"]
+    for nets in daddrs:
+        if not nets:
+            continue
+        for proto, ports in dports:
+            if ports and _networks_allowed(nets, proto, ports, policy):
+                return True
+    return False
+
+
+TEXT_OIF_LO = re.compile(r'(^|\s)(?:oif|oifname)\s+' + _EQ + r'"?lo"?(?=\s|;|$)')
+TEXT_CT_SAFE = re.compile(
+    r'(^|\s)ct\s+state\s+' + _EQ + r'(?:\{\s*)?(?:established|related)(?:\s*,\s*(?:established|related))*(?:\s*\})?(?!\s*,)(?=\s|;|$)')
+TEXT_PMTU_ICMP = re.compile(
+    r'(^|\s)icmp\s+type\s+' + _EQ + r'(?:\{\s*)?(?:destination-unreachable|time-exceeded)'
+    r'(?:\s*,\s*(?:destination-unreachable|time-exceeded))*(?:\s*\})?(?!\s*,)(?=\s|;|$)')
+TEXT_IP_DADDR = re.compile(r'(^|\s)ip\s+daddr\s+' + _EQ + r'(\{[^}]*\}|[^\s;]+)')
+TEXT_L4_DPORT = re.compile(r'(^|\s)(tcp|udp)\s+dport\s+' + _EQ + r'(\{[^}]*\}|\d+)(?!\s*,)(?=\s|;|$)')
+TEXT_NON_ACCEPT = re.compile(r'(^|\s)(jump|goto|vmap|queue)(\s|;|$)')
+
+
+def _parse_text_networks(operand, version=4):
+    raw_items = operand.strip("{} ").split(",") if operand.startswith("{") else [operand]
+    nets = []
+    for item in raw_items:
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            return None
+        if net.version != version:
+            return None
+        nets.append(net)
+    return nets if nets else None
+
+
+def _parse_text_ports(operand):
+    raw_items = operand.strip("{} ").split(",") if operand.startswith("{") else [operand]
+    ports = []
+    for item in raw_items:
+        item = item.strip()
+        if not item:
+            continue
+        if not item.isdigit():
+            return None
+        ports.append(int(item))
+    return ports if ports else None
+
+
+def _persisted_output_allowed(rule, policy):
+    body = TEXT_STRING.sub(lambda s: s.group(0) if TEXT_BARE_WORD.fullmatch(s.group(1)) else '"_"', rule)
+    if not TEXT_MAY_ADMIT.search(body):
+        return True
+    if TEXT_NON_ACCEPT.search(body):
+        return False
+    if TEXT_OIF_LO.search(body) or TEXT_CT_SAFE.search(body) or TEXT_PMTU_ICMP.search(body):
+        return True
+    svc = policy["service_mesh"]
+    if svc:
+        prefix_s = str(svc["prefix"])
+        if (re.search(r'(^|\s)oifname\s+' + _EQ + r'"?' + re.escape(svc["interface"]) + r'"?(?=\s|;|$)', body)
+                and re.search(r'(^|\s)ip6\s+saddr\s+' + _EQ + re.escape(prefix_s) + r'(?=\s|;|$)', body)
+                and re.search(r'(^|\s)ip6\s+daddr\s+' + _EQ + re.escape(prefix_s) + r'(?=\s|;|$)', body)
+                and re.search(r'(^|\s)tcp\s+(?:dport|sport)\s+' + _EQ + str(svc["sync_port"]) + r'(?=\s|;|$)', body)):
+            return True
+    daddr_m = TEXT_IP_DADDR.search(body)
+    dport_m = TEXT_L4_DPORT.search(body)
+    if daddr_m and dport_m:
+        nets = _parse_text_networks(daddr_m.group(2), 4)
+        ports = _parse_text_ports(dport_m.group(3))
+        if nets and ports and _networks_allowed(nets, dport_m.group(2), ports, policy):
+            return True
+    return False
+
+
+def _persisted_egress_violations(text, policy):
+    """Any admitting rule in the persisted fragment's output chain that is not permitted by site.json (C4 & C5)."""
+    violations = []
+    for match in re.finditer(r"table\s+inet\s+regalia_kms\s*\{", text):
+        end = _brace_end(text, match.end() - 1)
+        if end is None:
+            continue
+        table_body = text[match.end():end - 1]
+        for cmatch in re.finditer(r"(?:^|[\s;])chain\s+output\s*\{", table_body):
+            cend = _brace_end(table_body, cmatch.end() - 1)
+            if cend is None:
+                continue
+            for rule in _logical_rules(table_body[cmatch.end():cend - 1]):
+                if not rule or rule.startswith(("type ", "policy ")):
+                    continue
+                if not _persisted_output_allowed(rule, policy):
+                    violations.append(rule)
+    return violations
 
 
 PROBES = dict(os_probe.PROBES, uefi_boot=uefi_boot, secure_boot_enabled=secure_boot, secure_boot_db_has_image_cert=secure_boot_db,

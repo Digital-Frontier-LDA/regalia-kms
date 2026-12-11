@@ -145,6 +145,7 @@ PERSISTED_RULESET = ("table inet regalia_kms {\n"
                      "    ip saddr { 203.0.113.0/28 } icmp type echo-request accept comment \"ping: admin only\"\n  }\n"
                      "  chain forward {\n    type filter hook forward priority filter; policy drop;\n  }\n"
                      "  chain output {\n    type filter hook output priority filter; policy drop;\n  }\n}\n")
+SITE_JSON = (pathlib.Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "site.example.json").read_text(encoding="utf-8")
 # cryptsetup luksDump --dump-json-metadata, trimmed: the TPM2 slot 1 with the token
 # systemd-cryptenroll --tpm2-device --tpm2-pcrlock writes (NV-backed: the one shape today under which
 # a retired boot image stops unlocking the disk, #135; captured from e2e/pcrlock-luks-swtpm.sh), and the
@@ -224,6 +225,7 @@ class FakeHost:
             host_probe.PCRLOCK_POLICY: json.dumps(PCRLOCK),
             # the per-host fragment every boot reloads, as firewall.py renders it since q-20: no SSH rule
             host_probe.PERSISTED_FIREWALL: PERSISTED_RULESET,
+            host_probe.SITE_CONFIG: SITE_JSON,
         }
         self.bytes = {host_probe.SECURE_BOOT_VAR: SB_ON, host_probe.DB_VAR: DB, host_probe.KMS_BINARY: KMS_BYTES}
         self.dirs = {"/sys/class/tpm/tpm0/pcr-sha256": [str(i) for i in range(24)], USB: ["1-1", "1-1.4", "usb1"],
@@ -2425,12 +2427,12 @@ class FirewallAfterQ20(unittest.TestCase):
                             "a range holding 22": "tcp dport 20-30 accept", "the old comment": 'tcp dport 2222 accept comment "ssh: admin only"'}.items():
             with self.subTest(label):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 value, why = host_probe.firewall(h)
                 self.assertFalse(value)
                 self.assertIn("would load it back", why)
         h = FakeHost()
-        h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    tcp dport 2222 accept\n    tcp dport 22 drop\n  }\n}\n")
+        h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    tcp dport 2222 accept\n    tcp dport 22 drop\n  }\n  chain forward {")
         self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
 
     def test_a_loaded_rule_is_judged_by_its_operator(self):
@@ -2463,7 +2465,7 @@ class FirewallAfterQ20(unittest.TestCase):
         for label, line in list(admits.items()) + list(keeps_out.items()):
             with self.subTest(label):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 value, why = host_probe.firewall(h)
                 self.assertEqual(value, label in keeps_out, why)
                 if label in admits:
@@ -2492,14 +2494,14 @@ class FirewallAfterQ20(unittest.TestCase):
                             "a th range holding 22": "th dport 20-30 accept", "continued, jump on the next line": "tcp dport 22 \\\n      jump admin"}.items():
             with self.subTest("persisted: " + label):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 value, why = host_probe.firewall(h)
                 self.assertFalse(value, why)
                 self.assertIn("would load it back", why)
         h = FakeHost()
         h.runs[NFT_LIST] = self.nft_with(loaded("th", {"jump": {"target": "admin"}}, 2222), loaded("th", {"drop": None}))
         h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace(
-            "  }\n}\n", "    th dport 2222 jump admin\n    tcp dport 22 drop\n    th dport != 22 goto admin\n  }\n}\n")
+            "  }\n  chain forward {", "    th dport 2222 jump admin\n    tcp dport 22 drop\n    th dport != 22 goto admin\n  }\n  chain forward {")
         self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
 
     def test_a_rule_that_does_not_provably_exclude_22_fails_it(self):
@@ -2553,7 +2555,7 @@ class FirewallAfterQ20(unittest.TestCase):
         for label, line in list(persisted_admits.items()) + list(persisted_keeps_out.items()):
             with self.subTest("persisted: " + label):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 value, why = host_probe.firewall(h)
                 self.assertEqual(value, label in persisted_keeps_out, why)
                 if label in persisted_admits:
@@ -2612,7 +2614,7 @@ class FirewallAfterQ20(unittest.TestCase):
         for label, line in list(persisted_admits.items()) + list(persisted_keeps_out.items()):
             with self.subTest("persisted: " + label):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 value, why = host_probe.firewall(h)
                 self.assertEqual(value, label in persisted_keeps_out, why)
 
@@ -2647,7 +2649,7 @@ class FirewallAfterQ20(unittest.TestCase):
         for line, closed in persisted.items():
             with self.subTest("persisted: " + line):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 self.assertEqual(host_probe.firewall(h)[0], closed, host_probe.firewall(h)[1])
 
     def test_a_comment_or_a_string_is_never_read_as_a_match(self):
@@ -2669,7 +2671,7 @@ class FirewallAfterQ20(unittest.TestCase):
         for line, closed in persisted.items():
             with self.subTest(persisted=line):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 self.assertEqual(host_probe.firewall(h)[0], closed, host_probe.firewall(h)[1])
         self.assertEqual(host_probe._logical_rules('a # b; c\nd "x # y" e\n# f\ng "#"'), ["a", 'd "x # y" e', "", 'g "#"'])
 
@@ -2689,7 +2691,7 @@ class FirewallAfterQ20(unittest.TestCase):
         for label, line in list(admits.items()) + list(keeps_out.items()):
             with self.subTest(label):
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n}\n", "    %s\n  }\n}\n" % line)
+                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
                 value, why = host_probe.firewall(h)
                 self.assertEqual(value, label in keeps_out, why)
         self.assertEqual(host_probe._logical_rules('a; b "c; d"\ne\\\nf'), ["a", 'b "c; d"', "e f"])
@@ -2710,6 +2712,7 @@ class FirewallAfterQ20(unittest.TestCase):
             with self.subTest(role):
                 text = firewall.render(sitecfg.validate(doc))
                 h = FakeHost()
+                h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
                 h.files[host_probe.PERSISTED_FIREWALL] = text
                 value, why = host_probe.firewall(h)
                 self.assertTrue(value, why)

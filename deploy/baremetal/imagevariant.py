@@ -22,6 +22,31 @@ import sys
 VARIANTS = ("production", "staging")
 STAGING_PACKAGES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "image", "staging", "packages.txt")
 DEPLOY_COPY = "./usr/lib/regalia-kms/deploy/"
+# q-20 rescope (C1, regalia-kms-r1s.12): no remote-shell server package or binary in a production image, not only openssh-server.
+REMOTE_SHELL_PACKAGES = (
+    "openssh-server",
+    "dropbear",
+    "dropbear-bin",
+    "dropbear-run",
+    "dropbear-initramfs",
+    "tinysshd",
+    "tinyssh",
+    "lsh-server",
+    "telnetd",
+    "inetutils-telnetd",
+    "rsh-server",
+    "rsh-redone-server",
+)
+REMOTE_SHELL_BINARIES = (
+    "sshd",
+    "sshd-session",
+    "sshd-auth",
+    "dropbear",
+    "dropbearmulti",
+    "tinysshd",
+    "tinyssh",
+    "lshd",
+)
 
 # every path the staging variant adds (build-rootfs.sh's staging step), as rootfs-listing.txt names them
 STAGING_PATHS = (
@@ -76,6 +101,13 @@ def check(listing_text, record, packages=None):
         problems += ["a production image holds %s (it names regalia-staging)" % p for p in sorted(paths)
                      if "regalia-staging" in p and p not in STAGING_PATHS and not p.startswith(DEPLOY_COPY)]
         problems += ["a production image has the staging package %s" % n for n in packages if n in installed]
+        staging_set = set(packages)
+        problems += ["a production image has the remote-shell server package %s" % n
+                     for n in sorted(installed) if n not in staging_set and n in REMOTE_SHELL_PACKAGES]
+        problems += ["a production image holds the remote-shell binary %s" % p
+                     for p in sorted(paths)
+                     if p not in STAGING_PATHS and not p.startswith(DEPLOY_COPY)
+                     and os.path.basename(p) in REMOTE_SHELL_BINARIES]
     else:
         problems += ["the staging image lacks %s" % p for p in STAGING_PATHS if p not in paths]
         problems += ["the staging image lacks the package %s" % n for n in packages if n not in installed]

@@ -31,7 +31,7 @@ python3 | /usr/bin/python3 python3 | every Python unit and the deploy tools
 python3-cryptography | py:cryptography | Ed25519, P-256 and AES-GCM in membership, trails, signkey, ownerauth, enrol, unlock
 systemd | systemctl journalctl systemd-analyze systemd-creds /usr/bin/systemd-tmpfiles | the units; authtime reads chronyd's journal; enrol and host_probe seal with systemd-creds; regalia-etc-factory.service makes /etc from the image's factory copy (#61)
 systemd-sysv | /sbin/init | systemd as PID 1
-util-linux | runuser findmnt lsblk | enrol, deliver and revoke run steps as regalia-sync (runuser); host_probe reads the root's block devices
+util-linux | runuser findmnt lsblk nsenter | enrol, deliver and revoke run steps as regalia-sync (runuser); host_probe reads the root's block devices; os_probe inspects extra netns
 coreutils | stat test | host_probe and os_probe's file checks
 findutils | find | os_probe's world-writable search
 libc-bin | getent | os_probe's account checks
@@ -42,7 +42,7 @@ tzdata-legacy | /usr/share/zoneinfo/right/UTC | chrony's leap seconds: authtime 
 ca-certificates | /etc/ssl/certs/ca-certificates.crt | chronyd validates its NTS-KE servers' TLS certificates against the system store (authtime's config has no ntstrustedcerts)
 tpm2-tools | tpm2_* | attestation, the anchor and counters, the owner authorization, enrolment, heartbeats
 libtss2-tcti-device0t64 | - | tpm2-tools' device TCTI (/dev/tpmrm0)
-cryptsetup-bin | cryptsetup /usr/sbin/cryptsetup | the root volume's keyslots (host_probe, unlock, recovery-reconcile)
+cryptsetup-bin | cryptsetup /usr/sbin/cryptsetup veritysetup | the root volume's keyslots (host_probe, unlock, recovery-reconcile) and /usr dm-verity status (os_probe)
 wireguard-tools | wg | the service and unlock tunnels (wgsvc, node, enrol)
 iproute2 | ip ss | the tunnels' interfaces and addresses (node, wgsvc); os_probe's listening sockets
 nftables | nft /usr/sbin/nft | the host firewall, loaded by nftables.service (enabled under /usr, gated on this host's ruleset); host_probe reads its ruleset, and regalia-kms.service checks its table is loaded (units/regalia-kms.service.d/firewall.conf)
@@ -78,9 +78,12 @@ gpgv | debverify: the initrd builder's archive check
 dpkg-deb | bootpins: the builder extracts the kernel and EFI stub from verified packages
 tar | bootpins: the builder extracts the pinned boot payloads
 pkcheck | os_probe only looks for polkit, which the image does not ship (absence is the expected answer)
-/usr/sbin/sshd | os_probe's sshd_absent only stats it to prove no SSH server is installed (q-20: ABSENT); never run
-/usr/bin/sshd | os_probe's sshd_absent only stats it to prove no SSH server is installed (q-20: ABSENT); never run
-/usr/sbin/dropbear | os_probe's sshd_absent only stats it to prove no SSH server is installed (q-20: ABSENT); never run
+/usr/sbin/sshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/sshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/dropbear | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/dropbear | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/tinysshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/tinysshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
 
 [not-on-host]
 # Deploy modules the host neither runs nor imports.
