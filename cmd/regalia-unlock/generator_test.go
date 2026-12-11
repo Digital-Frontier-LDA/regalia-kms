@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -358,21 +359,43 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 		t.Fatalf("missing pin log line: %s", out.String())
 	}
 
-	// Cryptsetup attach executes with the exact pinned realpath.
-	var execPath string
-	var execArgs []string
-	env.execve = func(argv0 string, argv []string, envv []string) error {
-		execPath = argv0
-		execArgs = append([]string(nil), argv...)
+	// Set up a fake sysfs dm-0 mapping whose slave matches the pinned identity.
+	sysfsRoot := filepath.Join(root, "sys")
+	slaveDir := filepath.Join(sysfsRoot, "block", "dm-0", "slaves", "real")
+	if err := os.MkdirAll(slaveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slaveDir, "dev"), []byte(pin.Rdev+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env.sysfsRoot = sysfsRoot
+	env.mapperPath = "/dev/mapper/root"
+	origEval := env.evalSymlinks
+	env.evalSymlinks = func(path string) (string, error) {
+		if path == "/dev/mapper/root" {
+			return "/dev/dm-0", nil
+		}
+		return origEval(path)
+	}
+
+	// Cryptsetup attach executes with the exact pinned device path (never the by-uuid symlink).
+	var cmdName string
+	var cmdArgs []string
+	env.runCmd = func(name string, args ...string) error {
+		cmdName = name
+		cmdArgs = append([]string(nil), args...)
 		return nil
 	}
 	if err := attachPinnedRootDevice(testRootDevice, env); err != nil {
 		t.Fatalf("attachPinnedRootDevice failed: %v", err)
 	}
-	if execPath != cryptsetupBinary || len(execArgs) < 4 || execArgs[1] != "attach" || execArgs[2] != "root" || execArgs[3] != realDisk {
-		t.Fatalf("unexpected execve: %s %v", execPath, execArgs)
+	if cmdName != cryptsetupBinary || len(cmdArgs) < 3 || cmdArgs[0] != "attach" || cmdArgs[1] != "root" || cmdArgs[2] != realDisk {
+		t.Fatalf("unexpected runCmd: %s %v", cmdName, cmdArgs)
 	}
-	if !strings.Contains(diag.String(), "attaching root from "+realDisk) || !strings.Contains(diag.String(), stubSiteCredential) {
+	if cmdArgs[2] == testRootDevice {
+		t.Fatalf("attach passed by-uuid symlink %s instead of pinned device", cmdArgs[2])
+	}
+	if !strings.Contains(diag.String(), "attaching root from "+realDisk) {
 		t.Fatalf("missing attach diagnostic: %s", diag.String())
 	}
 
@@ -404,6 +427,213 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 		t.Fatal("openRootDeviceForAgent accepted a missing pin file")
 	}
 }
+
+func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T) {
+	root := t.TempDir()
+	pinPath := filepath.Join(root, "regalia-root-device")
+	sysfsRoot := filepath.Join(root, "sys")
+	slaveDir := filepath.Join(sysfsRoot, "block", "dm-0", "slaves", "vda6")
+	if err := os.MkdirAll(slaveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slaveDir, "dev"), []byte("254:6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	realNode := filepath.Join(root, "vda6.node")
+	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
+
+	var out, diag bytes.Buffer
+	env := realPinEnv(pinPath, &out, &diag)
+	env.sysfsRoot = sysfsRoot
+	env.evalSymlinks = func(path string) (string, error) {
+		switch path {
+		case testRootDevice:
+			return "/dev/vda6", nil
+		case "/dev/mapper/root":
+			return "/dev/dm-0", nil
+		default:
+			return "", errors.New("unexpected evalSymlinks: " + path)
+		}
+	}
+	env.stat = func(path string) (os.FileInfo, error) {
+		if path == "/dev/vda6" || path == "/dev/block/254:6" {
+			return realBlockInfo, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	var openedPaths []string
+	env.open = func(path string) (*os.File, error) {
+		openedPaths = append(openedPaths, path)
+		if path == "/dev/block/254:6" {
+			return os.Open(realNode)
+		}
+		return nil, os.ErrNotExist
+	}
+	env.statFD = func(*os.File) (os.FileInfo, error) {
+		return realBlockInfo, nil
+	}
+
+	pin, err := pinRootDevice(testRootDevice, env)
+	if err != nil {
+		t.Fatalf("pinRootDevice failed: %v", err)
+	}
+	if pin.Rdev != "254:6" {
+		t.Fatalf("pin.Rdev = %q, want 254:6", pin.Rdev)
+	}
+
+	// Council (1): cryptsetup receives /dev/block/254:6 (never the by-uuid symlink).
+	var cmds [][]string
+	env.runCmd = func(name string, args ...string) error {
+		cmds = append(cmds, append([]string{name}, args...))
+		return nil
+	}
+	if err := attachPinnedRootDevice(testRootDevice, env); err != nil {
+		t.Fatalf("attachPinnedRootDevice failed on matching slave: %v", err)
+	}
+	if len(cmds) != 1 || cmds[0][0] != cryptsetupBinary || cmds[0][1] != "attach" || cmds[0][2] != "root" || cmds[0][3] != "/dev/block/254:6" {
+		t.Fatalf("expected cryptsetup attach on /dev/block/254:6, got %v", cmds)
+	}
+
+	// Council (1): agent opens /dev/block/254:6 and derives its ask-password request ID from it.
+	openedPaths = nil
+	f, effective, err := openRootDeviceForAgent(testRootDevice, pinPath, env)
+	if err != nil {
+		t.Fatalf("openRootDeviceForAgent failed: %v", err)
+	}
+	f.Close()
+	if effective != "/dev/block/254:6" {
+		t.Fatalf("effective = %q, want /dev/block/254:6", effective)
+	}
+	if len(openedPaths) != 1 || openedPaths[0] != "/dev/block/254:6" {
+		t.Fatalf("agent opened %v, want [/dev/block/254:6]", openedPaths)
+	}
+	if got := askpass.RequestID(effective); got != "cryptsetup:/dev/block/254:6" {
+		t.Fatalf("askpass.RequestID = %q, want cryptsetup:/dev/block/254:6", got)
+	}
+
+	// Council (2): when the dm mapping's slave major:minor does NOT match the pin,
+	// attachPinnedRootDevice MUST close the mapping (detach root) and refuse.
+	if err := os.RemoveAll(filepath.Join(sysfsRoot, "block", "dm-0", "slaves")); err != nil {
+		t.Fatal(err)
+	}
+	wrongSlaveDir := filepath.Join(sysfsRoot, "block", "dm-0", "slaves", "vdb")
+	if err := os.MkdirAll(wrongSlaveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wrongSlaveDir, "dev"), []byte("254:16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmds = nil
+	err = attachPinnedRootDevice(testRootDevice, env)
+	if err == nil {
+		t.Fatal("attachPinnedRootDevice accepted a mismatched dm slave 254:16 != 254:6")
+	}
+	if !strings.Contains(err.Error(), "254:16") || !strings.Contains(err.Error(), "254:6") {
+		t.Fatalf("unexpected mismatch error: %v", err)
+	}
+	if len(cmds) != 2 || cmds[0][1] != "attach" || cmds[1][0] != cryptsetupBinary || cmds[1][1] != "detach" || cmds[1][2] != "root" {
+		t.Fatalf("expected attach followed by detach root on slave mismatch, got %v", cmds)
+	}
+}
+
+func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *testing.T) {
+	root := t.TempDir()
+	pinPath := filepath.Join(root, "regalia-root-device")
+	sysfsRoot := filepath.Join(root, "sys")
+	realNode := filepath.Join(root, "vda6.node")
+	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
+	plantedBlockInfo := blockFileInfo{name: "vdb", stat: syscall.Stat_t{Rdev: (254 << 8) | 16}}
+
+	symlinkTarget := "/dev/vda6"
+	var out, diag bytes.Buffer
+	env := realPinEnv(pinPath, &out, &diag)
+	env.sysfsRoot = sysfsRoot
+	env.evalSymlinks = func(path string) (string, error) {
+		switch path {
+		case testRootDevice:
+			return symlinkTarget, nil
+		case "/dev/mapper/root":
+			return "/dev/dm-0", nil
+		default:
+			return "", errors.New("unexpected evalSymlinks: " + path)
+		}
+	}
+	env.stat = func(path string) (os.FileInfo, error) {
+		switch path {
+		case "/dev/vda6", "/dev/block/254:6":
+			return realBlockInfo, nil
+		case "/dev/vdb", "/dev/block/254:16":
+			return plantedBlockInfo, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	env.open = func(path string) (*os.File, error) {
+		if path == "/dev/block/254:6" {
+			return os.Open(realNode)
+		}
+		return nil, os.ErrNotExist
+	}
+	env.statFD = func(*os.File) (os.FileInfo, error) {
+		return realBlockInfo, nil
+	}
+
+	if _, err := pinRootDevice(testRootDevice, env); err != nil {
+		t.Fatalf("pinRootDevice failed: %v", err)
+	}
+
+	// Case 1: same-UUID disk appears before attach and re-points /dev/disk/by-uuid/<uuid> -> /dev/vdb.
+	// attachPinnedRootDevice MUST refuse before invoking systemd-cryptsetup attach.
+	symlinkTarget = "/dev/vdb"
+	var cmds [][]string
+	env.runCmd = func(name string, args ...string) error {
+		cmds = append(cmds, append([]string{name}, args...))
+		return nil
+	}
+	if err := attachPinnedRootDevice(testRootDevice, env); err == nil {
+		t.Fatal("attachPinnedRootDevice did not refuse when by-uuid symlink moved to planted disk")
+	}
+	if len(cmds) != 0 {
+		t.Fatalf("expected zero cryptsetup invocations on pre-attach collision, got %v", cmds)
+	}
+
+	// Case 2: collision appears AFTER the pre-attach check (via beforeAttach hook) so the resulting
+	// dm mapping is backed by the planted disk (254:16). Must close the mapping and refuse.
+	symlinkTarget = "/dev/vda6"
+	env.beforeAttach = func() error {
+		wrongSlaveDir := filepath.Join(sysfsRoot, "block", "dm-0", "slaves", "vdb")
+		if err := os.MkdirAll(wrongSlaveDir, 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(wrongSlaveDir, "dev"), []byte("254:16\n"), 0o644)
+	}
+	cmds = nil
+	if err := attachPinnedRootDevice(testRootDevice, env); err == nil {
+		t.Fatal("attachPinnedRootDevice did not refuse when planted disk appeared between check and attach")
+	}
+	if len(cmds) != 2 || cmds[0][1] != "attach" || cmds[1][1] != "detach" || cmds[1][2] != "root" {
+		t.Fatalf("expected attach then detach root on check-to-attach race, got %v", cmds)
+	}
+}
+
+type blockFileInfo struct {
+	name string
+	stat syscall.Stat_t
+}
+
+func (b blockFileInfo) Name() string       { return b.name }
+func (b blockFileInfo) Size() int64        { return 0 }
+func (b blockFileInfo) Mode() fs.FileMode  { return os.ModeDevice | 0o660 }
+func (b blockFileInfo) ModTime() time.Time { return time.Time{} }
+func (b blockFileInfo) IsDir() bool        { return false }
+func (b blockFileInfo) Sys() any           { st := b.stat; return &st }
 
 type ioDiscardWriter struct{}
 

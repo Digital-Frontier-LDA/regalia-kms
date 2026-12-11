@@ -300,6 +300,32 @@ def esp_mount(said):
     return fields if required <= fields.keys() else None
 
 
+def root_pin(said):
+    """Parse the live /run/regalia-root-device pin line reported by e2e-report (regalia-kms-dc7)."""
+    found = re.search(r"REGALIA-E2E-ROOT-PIN ([^\r\n]+)", said)
+    if not found:
+        return None
+    fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field)
+    required = {"device", "realpath", "rdev"}
+    return fields if required <= fields.keys() else None
+
+
+def root_slaves(said):
+    """Parse the live /sys/block/dm-*/slaves line reported by e2e-report (regalia-kms-dc7)."""
+    found = re.search(r"REGALIA-E2E-ROOT-SLAVES dm=(\S+) slaves=(\S+)", said)
+    if not found:
+        return None
+    dm, raw_slaves = found.group(1), found.group(2)
+    slaves = []
+    if raw_slaves != "none":
+        for entry in raw_slaves.split(","):
+            m = re.fullmatch(r"([^(]+)\((\d+:\d+)\)", entry)
+            if not m:
+                return None
+            slaves.append((m.group(1), m.group(2)))
+    return {"dm": dm, "slaves": slaves}
+
+
 class VerityReport(unittest.TestCase):
     """The parsers of the verity boots' report lines, on lines as e2e-report writes them (no guest needed)."""
     SAID = ("REGALIA-E2E-VERITY usr=/dev/mapper/usr:erofs root=tmpfs:tmpfs var=/dev/mapper/root:ext4 status=verified roothash=" + "ab" * 32 + "\n"
@@ -365,6 +391,20 @@ class VerityReport(unittest.TestCase):
         old = ("REGALIA-E2E-ESP mount=ok source=/dev/disk/by-partuuid/11223344-5566-7788-99aa-bbccddeeff00 type=vfat "
                "options=rw,nosuid,nodev,noexec,fmask=0077,dmask=0077 boot-competing=absent kernel=6.12.0 modules-tree=absent")
         self.assertIsNone(esp_mount(old))
+
+    def test_the_root_pin_and_slaves_lines(self):
+        """regalia-kms-dc7: live /run/regalia-root-device pin and /sys/block/dm-*/slaves parsers."""
+        line = ("REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
+                "realpath=/dev/vda6 rdev=254:6\n"
+                "REGALIA-E2E-ROOT-SLAVES dm=dm-0 slaves=vda6(254:6)\n")
+        self.assertEqual(root_pin(line), {
+            "device": "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd",
+            "realpath": "/dev/vda6",
+            "rdev": "254:6",
+        })
+        self.assertEqual(root_slaves(line), {"dm": "dm-0", "slaves": [("vda6", "254:6")]})
+        self.assertIsNone(root_pin("REGALIA-E2E-ROOT-PIN absent\n"))
+        self.assertEqual(root_slaves("REGALIA-E2E-ROOT-SLAVES dm=none slaves=none\n"), {"dm": "none", "slaves": []})
 
     def test_the_exporter_state_and_probes(self):
         """regalia-kms-r1s.17: the exporter's lines, as e2e-report writes them. The skipped line is a unit whose
@@ -841,7 +881,7 @@ class OnQemu(tub.OnSwtpm):
         return files
 
     def boot(self, label, credentials=None, enrol_disk=None, recovery=False, timeout=None, smbios=None, smbios_strings=(), image="e2e",
-             watch=None, nvram=None, recovery_delay=1, extra_disks=()):
+             watch=None, nvram=None, recovery_delay=1, extra_disks=(), qmp_hotplug=None):
         """One boot of the guest under OVMF, to power-off, with `credentials` and `image` on its ESP. Returns what its
         console said. With `recovery`, the recovery key is typed whenever the console asks for a passphrase; when it is
         a function of (console so far, seconds since start), only once that says so (and what it returns, when that is
@@ -884,6 +924,12 @@ class OnQemu(tub.OnSwtpm):
             argv += ["-drive", "file=%s,format=raw,if=virtio" % enrol_disk]
         for extra in extra_disks:
             argv += ["-drive", "file=%s,format=raw,if=virtio" % extra]
+        qmp_sock = None
+        if qmp_hotplug:
+            qmp_sock = "%s/qmp-%s.sock" % (self.d, label)
+            if os.path.exists(qmp_sock):
+                os.unlink(qmp_sock)
+            argv += ["-qmp", "unix:%s,server=on,wait=off" % qmp_sock]
         for name, content in sorted((smbios or {}).items()):        # SMBIOS type 11: a channel the firmware owns
             path = "%s/smbios-%s-%s" % (self.d, label, name)
             with open(path, "w") as f:
@@ -897,6 +943,7 @@ class OnQemu(tub.OnSwtpm):
         qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.processes.append(qemu)
         said, answered, started = b"", 0, time.monotonic()
+        hotplugged = False
         deadline, self.prompted_after, self.watched = started + timeout, None, []
         with open("%s/console-%s.log" % (BOOT, label), "wb") as log:
             while True:
@@ -912,7 +959,25 @@ class OnQemu(tub.OnSwtpm):
                     if prompts and self.prompted_after is None:
                         self.prompted_after = time.monotonic() - started
                     elapsed = time.monotonic() - started
-                    text = said.decode(errors="replace") if watch or callable(recovery) else ""   # what boot() returns
+                    text = said.decode(errors="replace") if watch or callable(recovery) or (qmp_hotplug and not hotplugged) else ""   # what boot() returns
+                    if qmp_hotplug and not hotplugged and re.search(qmp_hotplug[0], text):
+                        hotplugged = True
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.settimeout(5)
+                            s.connect(qmp_sock)
+                            s.recv(4096)
+                            for cmd in (
+                                {"execute": "qmp_capabilities"},
+                                {"execute": "blockdev-add", "arguments": {
+                                    "driver": "raw", "node-name": "planted-raw",
+                                    "file": {"driver": "file", "filename": qmp_hotplug[1]},
+                                }},
+                                {"execute": "device_add", "arguments": {
+                                    "driver": "virtio-blk-pci", "drive": "planted-raw", "id": "planted0",
+                                }},
+                            ):
+                                s.sendall((json.dumps(cmd) + "\n").encode())
+                                s.recv(4096)
                     if watch and watch(text, elapsed):
                         self.watched.append(elapsed)
                     typed = recovery and prompts > answered and (recovery is True or recovery(text, elapsed))
@@ -1316,40 +1381,63 @@ class OnQemu(tub.OnSwtpm):
             print("boot 7: the stub ignored the SMBIOS command line; the unlock went on (%s)" % ("allowed" if allowed else "refused"),
                   file=sys.stderr)
 
-        # boot 7b (regalia-kms-dc7, C2): controlled planted-disk win. The guest disk's real root partition
-        # (vda6) keeps PARTLABEL=regalia-root while its LUKS2 UUID is temporarily displaced, and a second
-        # LUKS2 disk (vdb) is formatted with the enrolled LUKS2 UUID and an attacker passphrase (no peer
-        # tokens). Thus /dev/disk/by-uuid/<luks_uuid> deterministically resolves to /dev/vdb (the planted
-        # disk wins), while PARTLABEL=regalia-root still points at vda6. Assert the live unit's source
-        # (regalia.site.cred), the pinned backing device (/dev/vdb), the agent's exact refusal (no peer
-        # paths on /dev/vdb), the console prompt, and zero peer unlock requests or key release.
+        # boot 7b (regalia-kms-dc7, C2): LIVE simultaneous LUKS2 UUID collision. Both the guest's real root
+        # partition (vda6) and the second LUKS2 disk (vdb, attacker passphrase, no peer tokens) carry the
+        # SAME enrolled LUKS2 UUID at the same time — do NOT displace the real disk's UUID. Assert from LIVE
+        # metadata (systemctl show of the attach unit via REGALIA-E2E-ATTACH, /sys/block/dm-*/slaves via
+        # REGALIA-E2E-ROOT-SLAVES, and /run/regalia-root-device via REGALIA-E2E-ROOT-PIN), not from a
+        # hard-coded wrapper log: whichever disk udev picked, either the real disk unlocks (with live pin
+        # and dm slave matching the real disk, never vdb) or the plant refuses, and an answer NEVER reaches
+        # the plant.
         planted = self.d + "/planted-same-uuid.img"
         with open(planted, "wb") as f:
             f.truncate(32 * 1024 * 1024)
         run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
              "--uuid", luks_uuid, "--batch-mode", "--key-file", "-", planted],
             input=b"attacker-passphrase", check=True, capture_output=True)
-        displaced_uuid = ("ffffffff-ffff-4fff-8fff-ffffffffffff"
-                          if luks_uuid != "ffffffff-ffff-4fff-8fff-ffffffffffff"
-                          else "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
         self.reference = reference(expected["pcr12"])
         since = len(self.events)
-        with self.attached_partitions(6) as (_, self.disk):
-            run(["cryptsetup", "luksUUID", "--batch-mode", "--uuid", displaced_uuid, self.disk],
-                check=True, capture_output=True)
-        try:
-            said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,))
-        finally:
-            with self.attached_partitions(6) as (_, self.disk):
-                run(["cryptsetup", "luksUUID", "--batch-mode", "--uuid", luks_uuid, self.disk],
-                    check=True, capture_output=True)
-        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
-        self.assertIn("regalia-unlock: pinned root device %s -> /dev/vdb" % device, said)
-        self.assertRegex(said, r"regalia-unlock: attaching root from /dev/vdb \([^)]+\) via /\.extra/global_credentials/regalia\.site\.cred")
-        self.assertIn("regalia-unlock: the disk stays locked: it has no path from any peer of the boot configuration; the console asks for the recovery key", said)
-        self.assertRegex(said, PROMPT.pattern.decode())
-        self.assertNotIn("regalia-unlock: gave the key", said)
-        self.assertEqual(self.events[since:], [])
+        said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,))
+        if "REGALIA-E2E-ROOT-UP root=yes" in said:
+            # udev picked the real disk: live metadata must prove the opened dm mapping is backed by the
+            # pinned real disk (matching /run/regalia-root-device rdev, never vdb) and systemctl show ran.
+            self.assertIn("REGALIA-E2E-ATTACH unit:", said)
+            pin = root_pin(said)
+            self.assertIsNotNone(pin, "missing live REGALIA-E2E-ROOT-PIN line")
+            self.assertEqual(pin["device"], device)
+            self.assertNotEqual(pin["realpath"], "/dev/vdb")
+            slaves = root_slaves(said)
+            self.assertIsNotNone(slaves, "missing live REGALIA-E2E-ROOT-SLAVES line")
+            self.assertEqual(len(slaves["slaves"]), 1)
+            slave_name, slave_rdev = slaves["slaves"][0]
+            self.assertEqual(slave_rdev, pin["rdev"])
+            self.assertNotEqual(slave_name, "vdb")
+            self.assertIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
+        else:
+            # udev picked the planted disk: the plant refuses, and an answer never reaches it.
+            self.assertIn("regalia-unlock: the disk stays locked: it has no path from any peer of the boot configuration; the console asks for the recovery key", said)
+            self.assertRegex(said, PROMPT.pattern.decode())
+            self.assertNotIn("regalia-unlock: gave the key", said)
+            self.assertEqual(self.events[since:], [])
+
+        # boot 7c (regalia-kms-dc7, council design:dc7-pin): with the collision live, hot-plug the same-UUID
+        # planted disk via QEMU QMP right when regalia-root-device.service publishes the pin (between the
+        # check and the attach). If the hot-plug lands before attach completes, attach refuses and never
+        # unlocks; in no outcome may the planted disk (vdb) ever unlock or receive a key.
+        since = len(self.events)
+        said = self.boot("7c-collision-between-check-and-attach", credentials, recovery=False, timeout=90,
+                         qmp_hotplug=(r"regalia-unlock: pinned root device ", planted))
+        if "REGALIA-E2E-ROOT-UP root=yes" in said:
+            pin = root_pin(said)
+            slaves = root_slaves(said)
+            self.assertIsNotNone(pin)
+            self.assertIsNotNone(slaves)
+            self.assertEqual(len(slaves["slaves"]), 1)
+            self.assertEqual(slaves["slaves"][0][1], pin["rdev"])
+            self.assertNotEqual(slaves["slaves"][0][0], "vdb")
+        else:
+            self.assertNotIn("regalia-unlock: gave the key", said)
+            self.assertEqual(self.events[since:], [])
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after
