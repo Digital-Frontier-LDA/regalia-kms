@@ -59,9 +59,10 @@ sudo -n true 2>/dev/null || die "needs sudo"
 MODULE=""; for c in /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so /usr/lib/opensc-pkcs11.so /usr/lib/x86_64-linux-gnu/pkcs11/opensc-pkcs11.so; do [ -f "$c" ] && MODULE="$c" && break; done
 [ -n "$MODULE" ] || die "opensc-pkcs11.so not found"
 ETC=/etc/regalia-kms; STATE=/var/lib/regalia-kms; UNITDIR=/etc/systemd/system; SVC=regalia-kms.service
-PCSCD_SVC_DROPIN="$UNITDIR/pcscd.service.d/regalia.conf"
+PCSCD_SVC_UNIT="$UNITDIR/pcscd.service"
 PCSCD_SOCK_DROPIN="$UNITDIR/pcscd.socket.d/regalia.conf"
-for existing in "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms "$PCSCD_SVC_DROPIN" "$PCSCD_SOCK_DROPIN"; do
+PCSCD_TMPFILES="/etc/tmpfiles.d/regalia-pcscd.conf"
+for existing in "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms "$PCSCD_SVC_UNIT" "$PCSCD_SOCK_DROPIN" "$PCSCD_TMPFILES"; do
   { ! sudo test -e "$existing" && ! sudo test -L "$existing"; } || die "this machine already has $existing: somebody's installation, and the cleanup would delete it"
 done
 echo "kms-two-token-systemd: $(systemctl --version | head -1), kernel $(uname -r), pcscd $(dpkg-query -W -f='${Version}' pcscd 2>/dev/null || echo '?'), OpenSC $(dpkg-query -W -f='${Version}' opensc-pkcs11 2>/dev/null || echo '?'), AppArmor $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo absent)"
@@ -70,8 +71,9 @@ PORT=18443; SINK=18444; SITE=bench-site; HSM_DEVICE=hsm-bench; YK_DEVICE=yubikey
 HSM_OBJECT=two-token-hsm-key; YK_OBJECT=two-token-piv-key; PRINCIPAL=spiffe://regalia/workload/e2e
 KEY_ID=e2; KEY_LABEL=regalia-two-token-e2e
 IGNORE="$HERE/deploy/opensc/ignore-yubikey.conf"
-SHIPPED_PCSCD_SVC="$HERE/deploy/baremetal/units/pcscd.service.d/regalia.conf"
+SHIPPED_PCSCD_SVC="$HERE/deploy/baremetal/units/pcscd.service"
 SHIPPED_PCSCD_SOCK="$HERE/deploy/baremetal/units/pcscd.socket.d/regalia.conf"
+SHIPPED_KMS_PCSCD="$HERE/deploy/baremetal/units/regalia-kms.service.d/pcscd.conf"
 W="$(mktemp -d)"; collector=""; made_user=0; made_group=0; made_key=0
 # This user's own token tools run with OpenSC told to leave the YubiKey alone, as the daemon's does.
 # By slot, found by serial: SmartCard-HSMs often share a label, and --token-label takes the first match.
@@ -92,15 +94,17 @@ delete_key(){
   echo "kms-two-token-systemd: WARNING: cannot show that the throwaway key $KEY_LABEL (id $KEY_ID) is gone from $HSM_SERIAL: check and delete it by hand" >&2
 }
 cleanup(){
+  unset BENCH_GATE_USER BENCH_GATE_SUPPLEMENTARY_GROUP
   sudo systemctl stop "$SVC" 2>/dev/null
   [ -n "$collector" ] && kill "$collector" 2>/dev/null
   sudo systemctl stop pcscd.service pcscd.socket 2>/dev/null
-  sudo rm -f "$PCSCD_SVC_DROPIN" "$PCSCD_SOCK_DROPIN"
-  sudo rmdir "$UNITDIR/pcscd.service.d" "$UNITDIR/pcscd.socket.d" 2>/dev/null
+  sudo rm -f "$PCSCD_SVC_UNIT" "$PCSCD_SOCK_DROPIN" "$PCSCD_TMPFILES"
+  sudo rmdir "$UNITDIR/pcscd.socket.d" 2>/dev/null
   sudo sh -c 'for f in "$1"/*.pin; do [ -f "$f" ] && shred -u "$f"; done' sh "$ETC" 2>/dev/null
   sudo rm -rf "$UNITDIR/$SVC" "$UNITDIR/$SVC.d" "$ETC" "$STATE" /usr/sbin/regalia-kms
   sudo systemctl daemon-reload 2>/dev/null
   sudo systemctl reset-failed "$SVC" 2>/dev/null
+  sudo rm -rf /run/pcscd
   sudo systemctl restart pcscd.socket 2>/dev/null
   [ "$made_user" = 1 ] && sudo userdel regalia-kms 2>/dev/null
   [ "$made_group" = 1 ] && sudo groupdel regalia-pcscd 2>/dev/null
@@ -221,10 +225,11 @@ for f in config.json manifest.json policy.json rbac.json secure-channel.json ser
 ( umask 077; printf '%s' "$HSM_PIN" > "$W/hsm.pin"; printf '%s' "$YK_PIN" > "$W/yk.pin" )
 sudo install -m 0600 -o root -g root "$W/hsm.pin" "$ETC/$HSM_DEVICE.pin"; sudo install -m 0600 -o root -g root "$W/yk.pin" "$ETC/$YK_DEVICE.pin"; rm -f "$W/hsm.pin" "$W/yk.pin"
 
-# ---- the unit: the shipped file, the shipped drop-in, and the test's three lines --------------------------
+# ---- the unit: the shipped file, the shipped drop-ins, and the test's three lines --------------------------
 sudo install -m 0644 "$HERE/deploy/systemd/regalia-kms.service" "$UNITDIR/$SVC"
 sudo install -d -m 0755 "$UNITDIR/$SVC.d"
 sudo install -m 0644 "$HERE/deploy/baremetal/regalia-kms-hardening.conf.example" "$UNITDIR/$SVC.d/hardening.conf"
+sudo install -m 0644 "$SHIPPED_KMS_PCSCD" "$UNITDIR/$SVC.d/pcscd.conf"
 # The PINs reach the cards only when the unit starts; every start below is gated on the HSM's serial.
 bench_gate "$HSM_SERIAL" "$HSM_SLOT" || die "the HSM is not where it was"
 printf '[Service]\nLoadCredential=%s.pin:%s\nLoadCredential=%s.pin:%s\nLimitMEMLOCK=1M\n' \
@@ -282,12 +287,24 @@ sign_both(){ # label
 hdr "1  pcscd --disable-polkit + socket DAC: non-member gets EACCES, regalia-kms gets access"
 [ -f "$SHIPPED_PCSCD_SVC" ] || die "missing $SHIPPED_PCSCD_SVC"
 [ -f "$SHIPPED_PCSCD_SOCK" ] || die "missing $SHIPPED_PCSCD_SOCK"
-sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SVC" "$PCSCD_SVC_DROPIN"
+[ -f "$SHIPPED_KMS_PCSCD" ] || die "missing $SHIPPED_KMS_PCSCD"
+printf 'd /run/pcscd 0750 root regalia-pcscd -\n' > "$W/regalia-pcscd.tmpfiles.conf"
+sudo install -D -m 0644 -o root -g root "$W/regalia-pcscd.tmpfiles.conf" "$PCSCD_TMPFILES"
+sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SVC" "$PCSCD_SVC_UNIT"
 sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SOCK" "$PCSCD_SOCK_DROPIN"
 sudo systemctl daemon-reload
 sudo systemctl stop pcscd.service pcscd.socket 2>/dev/null
 sudo rm -rf /run/pcscd
 sudo systemctl start pcscd.socket || die "cannot start pcscd.socket"
+# From here until cleanup restores default pcscd, the bench user is denied /run/pcscd/pcscd.comm;
+# run bench_gate as regalia-kms with SupplementaryGroups=regalia-pcscd (C4).
+BENCH_GATE_USER=regalia-kms
+BENCH_GATE_SUPPLEMENTARY_GROUP=regalia-pcscd
+idle_dir_stat="$(stat -c '%U:%G:%a' /run/pcscd 2>/dev/null || echo absent)"
+idle_comm_stat="$(stat -c '%U:%G:%a' /run/pcscd/pcscd.comm 2>/dev/null || echo absent)"
+[ "$idle_dir_stat" = "root:regalia-pcscd:750" ] && [ "$idle_comm_stat" = "root:regalia-pcscd:660" ] \
+  && P "clean start before activation: /run/pcscd ($idle_dir_stat), /run/pcscd/pcscd.comm ($idle_comm_stat)" \
+  || F "clean start before activation: /run/pcscd=$idle_dir_stat, /run/pcscd/pcscd.comm=$idle_comm_stat"
 nobody_conn="$(sudo systemd-run --quiet --wait --pipe --collect -p User=nobody python3 -I -c 'import errno, socket
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
@@ -384,14 +401,65 @@ code="$(ready)"; result="$(systemctl show "$SVC" -p Result --value)"
 sudo systemctl stop "$SVC" 2>/dev/null; sudo systemctl reset-failed "$SVC" 2>/dev/null
 sudo mv "$ETC/opensc.conf.aside" "$ETC/opensc.conf"
 
-hdr "6  pcscd socket DAC after start, auto-exit/stop and socket-activated restart (C1, C4)"
-# Stop pcscd.service (simulating --auto-exit) and verify socket-activated restart keeps /run/pcscd 0750
-# and /run/pcscd/pcscd.comm 0660 owned by root:regalia-pcscd, with EACCES for non-members.
-sudo systemctl stop pcscd.service
+hdr "6  pcscd socket DAC after REAL auto-exit and socket-activated re-activation (C1, C4)"
+# Do NOT force-stop pcscd.service: wait for pcscd --auto-exit (60 s idle) to exit on its own,
+# check modes and EACCES while pcscd is idle, verify manual start is refused (RefuseManualStart=yes),
+# then trigger a real socket-activated re-activation via regalia-kms and check modes again.
+start1="$(systemctl show -P ExecMainStartTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
+if [ "${start1:-0}" = 0 ]; then
+  F "pcscd.service has not started yet before auto-exit check (ExecMainStartTimestampMonotonic=$start1)"
+fi
+auto_exited=0
+for _ in $(seq 1 95); do
+  if [ "$(systemctl is-active pcscd.service 2>/dev/null || echo inactive)" = inactive ]; then
+    auto_exited=1; break
+  fi
+  sleep 1
+done
+exit1="$(systemctl show -P ExecMainExitTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
+res1="$(systemctl show -P Result pcscd.service 2>/dev/null || echo unknown)"
+sock_idle="$(systemctl is-active pcscd.socket 2>/dev/null || echo inactive)"
+if [ "$auto_exited" = 1 ] && [ "${exit1:-0}" -gt 0 ] && [ "$res1" = success ] && [ "$sock_idle" = active ]; then
+  P "pcscd.service auto-exited on its own (Result=$res1, exit_ts=$exit1) while pcscd.socket stayed active"
+else
+  F "pcscd.service did not auto-exit cleanly (exited=$auto_exited, Result=$res1, exit_ts=$exit1, socket=$sock_idle)"
+fi
+# While pcscd is idle: verify modes, RefuseManualStart=yes, and EACCES for nobody without waking pcscd
+idle_dir="$(stat -c '%U:%G:%a' /run/pcscd 2>/dev/null || echo absent)"
+idle_comm="$(stat -c '%U:%G:%a' /run/pcscd/pcscd.comm 2>/dev/null || echo absent)"
+[ "$idle_dir" = "root:regalia-pcscd:750" ] && [ "$idle_comm" = "root:regalia-pcscd:660" ] \
+  && P "live modes while pcscd is idle: /run/pcscd ($idle_dir), /run/pcscd/pcscd.comm ($idle_comm)" \
+  || F "live modes while pcscd is idle: /run/pcscd=$idle_dir, /run/pcscd/pcscd.comm=$idle_comm"
+if ! sudo systemctl start pcscd.service 2>/dev/null && [ "$(systemctl is-active pcscd.service 2>/dev/null || echo inactive)" = inactive ]; then
+  P "direct manual start of pcscd.service is refused (RefuseManualStart=yes)"
+else
+  F "direct manual start of pcscd.service was not refused"
+fi
+nobody_idle="$(sudo systemd-run --quiet --wait --pipe --collect -p User=nobody python3 -I -c 'import errno, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect("/run/pcscd/pcscd.comm")
+    print("OK")
+except OSError as e:
+    print(errno.errorcode.get(e.errno, str(e.errno)))
+finally:
+    s.close()')"
+if [ "$nobody_idle" = EACCES ] && [ "$(systemctl is-active pcscd.service 2>/dev/null || echo inactive)" = inactive ]; then
+  P "while pcscd is idle: nobody gets EACCES and pcscd.service stays inactive"
+else
+  F "while pcscd is idle: nobody=$nobody_idle, pcscd.service=$(systemctl is-active pcscd.service 2>/dev/null)"
+fi
+# Trigger socket-activated re-activation via KMS
 STARTED="$(date '+%F %T')"
 bench_gate "$HSM_SERIAL" "$HSM_SLOT" || die "the HSM is not where it was: not starting the daemon with its PIN"
 sudo systemctl start "$SVC"; code="$(wait_ready 60)"
-[ "$code" = 200 ] && P "the daemon is ready after pcscd stop and socket-activated restart" || { F "not ready after pcscd restart (HTTP ${code:-none})"; journal; }
+[ "$code" = 200 ] && P "the daemon is ready after pcscd auto-exit and socket-activated re-activation" || { F "not ready after pcscd restart (HTTP ${code:-none})"; journal; }
+start2="$(systemctl show -P ExecMainStartTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
+if [ "${start2:-0}" -gt "${start1:-0}" ] && [ "${start2:-0}" -gt "${exit1:-0}" ]; then
+  P "pcscd.service re-activated after auto-exit (start1=$start1, exit1=$exit1, start2=$start2)"
+else
+  F "pcscd.service did not re-activate with a newer timestamp (start1=$start1, exit1=$exit1, start2=$start2)"
+fi
 sign_both "after pcscd restart"
 dir_stat="$(stat -c '%U:%G:%a' /run/pcscd 2>/dev/null || echo absent)"
 comm_stat="$(stat -c '%U:%G:%a' /run/pcscd/pcscd.comm 2>/dev/null || echo absent)"
@@ -419,18 +487,21 @@ IFS=$'\t' read -r value why < <(sudo env PYTHONPATH="$HERE" python3 -BPs -c '
 from deploy.baremetal import os_probe
 ok, why = os_probe.PROBES["kms_pcscd_access_rule"](os_probe.Host())
 print("%s\t%s" % ("true" if ok else "false", why))')
-if [ -e /usr/lib/polkit-1/polkitd ] || command -v polkitd >/dev/null 2>&1; then
-  [ "${value:-}" = false ] && grep -q "polkitd" <<< "$why" \
-    && P "kms_pcscd_access_rule is false on this desktop bench because polkitd is installed: $why" \
-    || F "kms_pcscd_access_rule is ${value:-not measured} with polkitd present: ${why:-}"
+polkit_load="$(systemctl show -P LoadState polkit.service 2>/dev/null || echo not-found)"
+if [ "$polkit_load" = loaded ] || [ -e /etc/init.d/pcscd ]; then
+  [ "${value:-}" = false ] && grep -qE "polkit\.service|/etc/init\.d/pcscd" <<< "$why" \
+    && P "kms_pcscd_access_rule is false on this desktop bench as expected: $why" \
+    || F "kms_pcscd_access_rule is ${value:-not measured} on desktop bench: ${why:-}"
 else
   [ "${value:-}" = true ] && P "kms_pcscd_access_rule: $why" || F "kms_pcscd_access_rule is ${value:-not measured}: ${why:-}"
 fi
 sudo systemctl stop "$SVC"
 # restore pcscd before cleanup's delete_key runs as this user
+unset BENCH_GATE_USER BENCH_GATE_SUPPLEMENTARY_GROUP
 sudo systemctl stop pcscd.service pcscd.socket 2>/dev/null
-sudo rm -f "$PCSCD_SVC_DROPIN" "$PCSCD_SOCK_DROPIN"
+sudo rm -f "$PCSCD_SVC_UNIT" "$PCSCD_SOCK_DROPIN" "$PCSCD_TMPFILES"
 sudo systemctl daemon-reload
+sudo rm -rf /run/pcscd
 sudo systemctl restart pcscd.socket
 
 echo; echo "kms-two-token-systemd: $pass passed, $fail failed"

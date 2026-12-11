@@ -203,19 +203,25 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   connected to pcscd must be the KMS binary. Measured: `token_clients_root_only`. A KMS user that
   brings its own client is caught by the pcscd check only while it is connected.
 - **pcscd admits the KMS user and root, and nobody else.** The image drops polkit from pcscd's
-  authorization path (`units/pcscd.service.d/regalia.conf` resets `ExecStart=` and runs
-  `/usr/sbin/pcscd --foreground --auto-exit --disable-polkit`, started only by socket activation)
-  and enforces access in the kernel at `connect()` via unix-socket DAC
-  (`units/pcscd.socket.d/regalia.conf`: `SocketUser=root`, `SocketGroup=regalia-pcscd`,
-  `SocketMode=0660`, `DirectoryMode=0750`; regalia-kms-r1s.20). The `regalia-pcscd` group is
-  declared in `units/regalia.sysusers.conf` with no members in `/etc/group` and no password in
-  `/etc/gshadow`, and joined solely through `SupplementaryGroups=regalia-pcscd` on
-  `regalia-kms.service`. Measured: `kms_pcscd_access_rule` (polkitd is absent; `pcscd.socket` is
-  active and `pcscd.service` carries `--disable-polkit` and is not enabled directly; live
-  `/run/pcscd` is `0750` and `/run/pcscd/pcscd.comm` is `0660`, both `root:regalia-pcscd`;
-  `/etc/group` lists no members, `/etc/gshadow` has no password, no user has `regalia-pcscd` as
-  primary GID, and `regalia-kms.service` carries `SupplementaryGroups=regalia-pcscd`; and no USB
-  device node under `/dev/bus/usb` is writable by any non-root user or group).
+  authorization and activation path (`units/pcscd.service` replaces Debian's vendor unit to drop
+  `Requires=polkit.service`, runs `/usr/sbin/pcscd --foreground --auto-exit --disable-polkit`,
+  sets `RefuseManualStart=yes` and `Requires=pcscd.socket`; `polkit.service` is masked in
+  `units-enabled.txt` and `/etc/init.d/pcscd` is removed at build, while `polkitd`/`dbus` remain
+  installed only as transitive Debian dependencies of `pcscd`) and enforces access in the kernel at
+  `connect()` via unix-socket DAC (`units/pcscd.socket.d/regalia.conf`: `SocketUser=root`,
+  `SocketGroup=regalia-pcscd`, `SocketMode=0660`, `DirectoryMode=0750`; `units/regalia.tmpfiles.conf`
+  and `pcscd.socket`'s `ExecStartPre` create `/run/pcscd` as `root:regalia-pcscd` `0750` by
+  construction; regalia-kms-r1s.20). The `regalia-pcscd` group is declared in
+  `units/regalia.sysusers.conf` with no members in `/etc/group` and no password in `/etc/gshadow`,
+  and joined solely through `SupplementaryGroups=regalia-pcscd` on the image-only drop-in
+  `units/regalia-kms.service.d/pcscd.conf`. `udev/71-regalia-no-ccid-uaccess.rules` neutralises
+  systemd's `uaccess` tag on CCID/smartcard USB nodes. Measured: `kms_pcscd_access_rule`
+  (`polkit.service` is masked/inactive; `pcscd.socket` is active and `pcscd.service` carries
+  `--disable-polkit --auto-exit`, `RefuseManualStart=yes`, `Requires=pcscd.socket`, no polkit
+  dependency, `/etc/init.d/pcscd` absent, and a real auto-exit + re-activation in the boot journal;
+  live `/run/pcscd` is `0750` and `/run/pcscd/pcscd.comm` is `0660`, both `root:regalia-pcscd`; no
+  other user, group alias or unit carries `regalia-pcscd`'s numeric GID; and no USB device node
+  under `/dev/bus/usb` has a non-root write mode, `uaccess` tag, or write POSIX ACL).
 - **AppArmor.** The unit asks for the profile by name (`AppArmorProfile=regalia-kms` in
   `regalia-kms-hardening.conf.example`) and does not start without it. The image binds it itself
   (`units/regalia-kms.service.d/apparmor.conf`, under `/usr`): the profile with no `-`, `AssertSecurity=apparmor`

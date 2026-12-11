@@ -224,18 +224,31 @@ done
 # hard-coded here and in build-rootfs.sh: a change to one alone fails above; that both say the same is checked by
 # tests/test_baremetal_etc_inventory.py (BuildIdentity)
 
-echo "### pcscd socket DAC drop-ins and group hygiene (regalia-kms-r1s.20)"
-# pcscd drops polkit (--disable-polkit) and enforces access by kernel unix-socket DAC (root:regalia-pcscd, 0660/0750),
-# with regalia-pcscd carrying no members in /etc/group and no password in /etc/gshadow (C1, C2); polkitd is absent.
-for rel in pcscd.service.d/regalia.conf pcscd.socket.d/regalia.conf; do
+echo "### pcscd socket DAC units, udev rule and group hygiene (regalia-kms-r1s.20)"
+# pcscd drops polkit (complete replacement pcscd.service with --disable-polkit and RefuseManualStart=yes,
+# polkit.service masked, /etc/init.d/pcscd removed) and enforces access by kernel unix-socket DAC
+# (root:regalia-pcscd 0660/0750), with SupplementaryGroups=regalia-pcscd on regalia-kms.service.d/pcscd.conf,
+# CCID uaccess neutralised in udev, and regalia-pcscd carrying no members in /etc/group or password in /etc/gshadow.
+for rel in pcscd.service pcscd.socket.d/regalia.conf regalia-kms.service.d/pcscd.conf; do
   DROP_IMG="$IMG/usr/lib/systemd/system/$rel"
   if [ -L "$DROP_IMG" ] || [ ! -f "$DROP_IMG" ]; then bad "/usr/lib/systemd/system/$rel is not a file in the image"
   elif ! cmp -s "$DROP_IMG" "deploy/baremetal/units/$rel"; then bad "the image's $rel is not deploy/baremetal/units/$rel, byte for byte"
   elif [ "$(stat -c '%u:%g:%a' "$DROP_IMG")" != 0:0:644 ]; then bad "the image's $rel is $(stat -c '%u:%g:%a' "$DROP_IMG"), not root's 0644"
-  else ok "/usr/lib/systemd/system/$rel is the shipped drop-in, root's, 0644"; fi
+  else ok "/usr/lib/systemd/system/$rel is the shipped unit/drop-in, root's, 0644"; fi
 done
-[ ! -e "$IMG/usr/lib/polkit-1/polkitd" ] && ok "polkitd is absent from the image" || bad "polkitd is present in the image"
-for tree in "$IMG/usr/share" "$IMG/etc" "$F"; do
+UDEV_IMG="$IMG/usr/lib/udev/rules.d/71-regalia-no-ccid-uaccess.rules"
+if [ -L "$UDEV_IMG" ] || [ ! -f "$UDEV_IMG" ]; then bad "/usr/lib/udev/rules.d/71-regalia-no-ccid-uaccess.rules is not a file in the image"
+elif ! cmp -s "$UDEV_IMG" deploy/baremetal/udev/71-regalia-no-ccid-uaccess.rules; then bad "the image's udev rule is not deploy/baremetal/udev/71-regalia-no-ccid-uaccess.rules, byte for byte"
+elif [ "$(stat -c '%u:%g:%a' "$UDEV_IMG")" != 0:0:644 ]; then bad "the image's udev rule is $(stat -c '%u:%g:%a' "$UDEV_IMG"), not root's 0644"
+else ok "/usr/lib/udev/rules.d/71-regalia-no-ccid-uaccess.rules is the shipped udev rule, root's, 0644"; fi
+[ "$(readlink "$IMG/usr/lib/systemd/system/polkit.service" 2>/dev/null)" = /dev/null ] \
+  && ok "polkit.service is masked in the image" || bad "polkit.service is not masked to /dev/null in the image"
+[ ! -e "$IMG/etc/init.d/pcscd" ] && [ ! -e "$F/init.d/pcscd" ] && [ ! -e "$S/etc/init.d/pcscd" ] \
+  && ok "/etc/init.d/pcscd is absent from the image and factory copy" || bad "/etc/init.d/pcscd is present in the image"
+[ ! -e "$IMG/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules" ] \
+  && ok "50-regalia-kms-pcscd.rules is absent from /usr/share/polkit-1/rules.d" \
+  || bad "50-regalia-kms-pcscd.rules is present in /usr/share/polkit-1/rules.d"
+for tree in "$IMG/etc" "$F"; do
   if [ -L "$tree/polkit-1" ] || [ -L "$tree/polkit-1/rules.d" ]; then bad "${tree#"$IMG"}/polkit-1 or its rules.d is a symbolic link"; continue; fi
   found=""
   [ -d "$tree/polkit-1" ] && found="$(find "$tree/polkit-1" -name '*.rules' | paste -sd' ' -)"
