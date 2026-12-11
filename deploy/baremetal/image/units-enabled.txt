@@ -23,6 +23,7 @@
 
 [enabled]
 # target | unit | why the host starts it
+sysinit.target | regalia-mount-noexec.service | remounts /, /run, /dev/shm and /dev (devtmpfs) noexec early in boot so every writable mount matches os_probe's C2 check (q-20, regalia-kms-r1s.12)
 sysinit.target | apparmor.service | loads the profiles from /etc/apparmor.d (the factory copy first: units/apparmor.service.d), the daemon's among them; regalia-kms.service requires it (units/regalia-kms.service.d/apparmor.conf)
 sysinit.target | systemd-pstore.service | keeps the kernel's last messages across a reboot (/var/lib/systemd/pstore): what a verity panic (panic-on-corruption) said
 multi-user.target | regalia-kms.service | the KMS daemon, under its AppArmor profile (deploy/systemd/regalia-kms.service, units/regalia-kms.service.d)

@@ -32,10 +32,14 @@ REMOTE_SHELL_PACKAGES = (
     "tinysshd",
     "tinyssh",
     "lsh-server",
+    "shellinabox",
     "telnetd",
+    "telnetd-ssl",
     "inetutils-telnetd",
+    "krb5-telnetd",
     "rsh-server",
     "rsh-redone-server",
+    "krb5-rsh-server",
 )
 REMOTE_SHELL_BINARIES = (
     "sshd",
@@ -46,6 +50,15 @@ REMOTE_SHELL_BINARIES = (
     "tinysshd",
     "tinyssh",
     "lshd",
+    "shellinaboxd",
+    "telnetd",
+    "in.telnetd",
+    "rshd",
+    "in.rshd",
+    "rlogind",
+    "in.rlogind",
+    "rexecd",
+    "in.rexecd",
 )
 
 # every path the staging variant adds (build-rootfs.sh's staging step), as rootfs-listing.txt names them

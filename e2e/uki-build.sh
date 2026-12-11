@@ -127,7 +127,7 @@ USRHASH="$(printf 'TEST /usr image' | sha256sum | cut -d' ' -f1)"
 OTHER_USRHASH="${USRHASH:0:63}$( [ "${USRHASH:63}" = 0 ] && echo 1 || echo 0)"
 usr_record "$W/rootfs-build.json" "$USRHASH"; usr_record "$W/rootfs-build-other.json" "$OTHER_USRHASH"
 # ... and /var, mounted by the initrd from the LUKS2 volume (#61 K61V-4: uki.py's VAR_MOUNT, added by it, never by --cmdline)
-VAR_MOUNT="systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid"
+VAR_MOUNT="systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid,noexec"
 FULL="$BASE root=tmpfs usrhash=$USRHASH systemd.verity_usr_options=panic-on-corruption $VAR_MOUNT"
 printf 'ID=debian\nVERSION_ID=13\nPRETTY_NAME="Regalia KMS host (TEST image)"\n' > "$W/os-release"
 for k in initrd system secure-boot other; do

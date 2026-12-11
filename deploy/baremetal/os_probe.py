@@ -896,11 +896,20 @@ SSHD_BINARIES = (
     "/usr/lib/openssh/sshd-session", "/usr/lib/openssh/sshd-auth", "/usr/libexec/openssh/sshd-session",
     "/usr/sbin/dropbear", "/usr/bin/dropbear",
     "/usr/sbin/tinysshd", "/usr/bin/tinysshd",
+    "/usr/sbin/lshd",
+    "/usr/bin/shellinaboxd",
+    "/usr/sbin/in.telnetd", "/usr/sbin/telnetd",
+    "/usr/sbin/in.rshd", "/usr/sbin/in.rlogind", "/usr/sbin/in.rexecd",
 )
-SSH_SERVER_NAMES = ("sshd", "sshd-session", "sshd-auth", "dropbear", "dropbearmulti", "tinysshd", "tinyssh", "lshd")
+SSH_SERVER_NAMES = (
+    "sshd", "sshd-session", "sshd-auth", "dropbear", "dropbearmulti", "tinysshd", "tinyssh", "lshd",
+    "shellinaboxd", "telnetd", "in.telnetd", "rshd", "in.rshd", "rlogind", "in.rlogind", "rexecd", "in.rexecd",
+)
 REMOTE_SHELL_PACKAGES = (
     "openssh-server", "dropbear", "dropbear-bin", "dropbear-run", "dropbear-initramfs",
-    "tinysshd", "tinyssh", "lsh-server", "telnetd", "inetutils-telnetd", "rsh-server", "rsh-redone-server",
+    "tinysshd", "tinyssh", "lsh-server", "shellinabox",
+    "telnetd", "telnetd-ssl", "inetutils-telnetd", "krb5-telnetd",
+    "rsh-server", "rsh-redone-server", "krb5-rsh-server",
 )
 DPKG_STATUS = "/usr/lib/sysimage/dpkg/status"        # build-rootfs.sh moves dpkg's db into verity /usr (q-18 = A)
 VAR_DPKG_STATUS = "/var/lib/dpkg/status"              # unused on a verity host; checked if present
@@ -909,9 +918,10 @@ MOUNTINFO = "/proc/self/mountinfo"
 SSH_PORT = 22
 NODE_EXPORTER_PORT = 9100
 ETCD_PORTS = (2379, 2380)
-# Kernel pseudo-filesystems that do not store user-written executables (devtmpfs holds device nodes).
+# Kernel pseudo-filesystems that cannot store user-written regular files (devtmpfs CAN hold regular files,
+# so it is NOT skipped here and must be mounted noexec by the image).
 PSEUDO_FS_TYPES = frozenset({
-    "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "devpts", "securityfs", "pstore", "efivarfs",
+    "proc", "sysfs", "cgroup", "cgroup2", "devpts", "securityfs", "pstore", "efivarfs",
     "configfs", "debugfs", "tracefs", "bpf", "mqueue", "hugetlbfs", "autofs", "fusectl", "binfmt_misc",
     "rpc_pipefs", "nsfs", "sockfs", "pipefs", "anon_inodefs", "selinuxfs",
 })
@@ -1063,8 +1073,9 @@ def _usr_verity_and_mounts(host):
     return found
 
 
-def _valid_port(value):
-    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535 and value != SSH_PORT
+def _valid_port(value, proto="tcp"):
+    return (isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+            and (proto != "tcp" or value != SSH_PORT))
 
 
 def _allowlisted_listeners(host):
@@ -1076,18 +1087,18 @@ def _allowlisted_listeners(host):
         cfg = json.loads(text)
     except ValueError:
         return None, [f"{SITE_CONFIG} is not valid JSON"]
-    if not isinstance(cfg, dict) or not _valid_port(cfg.get("kms_port")):
+    if not isinstance(cfg, dict) or not _valid_port(cfg.get("kms_port"), "tcp"):
         return None, [f"{SITE_CONFIG} has no valid kms_port"]
     allowed = {("tcp", cfg["kms_port"]), ("tcp", NODE_EXPORTER_PORT)} | {("tcp", p) for p in ETCD_PORTS}
     boot = cfg.get("boot_mesh")
     if isinstance(boot, dict) and boot.get("peers"):
-        if not (_valid_port(boot.get("unlock_port")) and _valid_port(boot.get("listen_port"))):
+        if not (_valid_port(boot.get("unlock_port"), "tcp") and _valid_port(boot.get("listen_port"), "udp")):
             return None, [f"{SITE_CONFIG} boot_mesh has invalid ports"]
         allowed.add(("tcp", boot["unlock_port"]))
         allowed.add(("udp", boot["listen_port"]))
     service = cfg.get("service_mesh")
     if isinstance(service, dict):
-        if not (_valid_port(service.get("sync_port")) and _valid_port(service.get("listen_port"))):
+        if not (_valid_port(service.get("sync_port"), "tcp") and _valid_port(service.get("listen_port"), "udp")):
             return None, [f"{SITE_CONFIG} service_mesh has invalid ports"]
         allowed.add(("tcp", service["sync_port"]))
         allowed.add(("udp", service["listen_port"]))
