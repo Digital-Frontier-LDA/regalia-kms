@@ -49,7 +49,7 @@ func TestStrictRootDeviceValidationC1(t *testing.T) {
 }
 
 func TestConfigRejectsNonUUIDDeviceC1(t *testing.T) {
-	peer := newFakePeer(t, "birch", "10.89.0.2:7443")
+	peer := newFakePeer(t, "birch")
 	for _, dev := range []string{
 		"/dev/disk/by-partlabel/regalia-root",
 		"/dev/disk/by-label/regalia-root",

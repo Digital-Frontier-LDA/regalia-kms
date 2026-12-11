@@ -56,6 +56,9 @@ import (
 const ioTimeout = 10 * time.Second
 
 func main() {
+	if filepath.Base(os.Args[0]) == "regalia-cryptsetup-generator" {
+		os.Exit(runCryptsetupGenerator(os.Args[1:], os.Stderr))
+	}
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
@@ -73,6 +76,15 @@ func run(arguments []string, diagnostics io.Writer) (status int) {
 	}
 	if len(arguments) > 0 && arguments[0] == "-consumer-check" {
 		return runConsumerCheck(arguments, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-pregenesis-check" {
+		return runPreGenesisCheck(arguments, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-cryptsetup-refuse" {
+		return runCryptsetupRefuse(arguments, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-cryptsetup-generator" {
+		return runCryptsetupGenerator(arguments[1:], diagnostics)
 	}
 	err := runUnlock(arguments, os.Stdout, diagnostics)
 	if errors.Is(err, flag.ErrHelp) {
@@ -105,13 +117,13 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) error {
 	flags.StringVar(&o.tpm, "tpm", "/dev/tpmrm0", "the TPM: the resource-manager device, or unix:PATH for a software TPM in tests")
 	flags.StringVar(&o.sessionDir, "session-dir", "/run/regalia", "where the boot session's ID and public key are left for the running system")
 	flags.StringVar(&o.askDir, "ask-dir", askpass.Dir, "the ask-password protocol's directory")
-	flags.StringVar(&o.requestID, "request", askpass.RootID, "the Id= of the request to answer: the root volume's")
+	flags.StringVar(&o.requestID, "request", "", "the Id= of the request to answer (default: cryptsetup:<config.device>)")
 	flags.StringVar(&o.volume, "volume", "/dev/mapper/root", "the volume's node once it is open: then the client stands down")
 	flags.IntVar(&o.attempts, "attempts", 0, "attempts at the peers before giving up (tests); 0: for as long as the initrd lasts")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || o.attempts < 0 || o.askDir == "" || o.requestID == "" || o.volume == "" {
+	if flags.NArg() != 0 || o.attempts < 0 || o.askDir == "" || o.volume == "" {
 		return errors.New("usage: regalia-unlock [-config FILE] [-tpm DEVICE] [-session-dir DIR] [-ask-dir DIR] [-request ID] [-volume PATH] [-attempts N]")
 	}
 	// Everything that can be refused without a peer is refused first: nothing is asked of a peer, and no
@@ -120,6 +132,9 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) error {
 	config, err := loadBootConfig(*configPath)
 	if err != nil {
 		return err
+	}
+	if o.requestID == "" {
+		o.requestID = askpass.RequestID(config.Device)
 	}
 	local, err := localContribution(os.Getenv("CREDENTIALS_DIRECTORY"))
 	if err != nil {
