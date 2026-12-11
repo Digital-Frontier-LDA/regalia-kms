@@ -393,9 +393,11 @@ func TestTheCommandLine(t *testing.T) {
 	wantError(t, err, "cannot read the boot configuration")
 	wantError(t, runUnlock([]string{"-attempts", "-1"}, &out, &diagnostics), "usage:")
 	wantError(t, runUnlock([]string{"extra"}, &out, &diagnostics), "usage:")
-	wantError(t, runUnlock([]string{"-request", ""}, &out, &diagnostics), "usage:")
+	wantError(t, runUnlock([]string{"-ask-dir", ""}, &out, &diagnostics), "usage:")
+	wantError(t, runUnlock([]string{"-volume", ""}, &out, &diagnostics), "usage:")
+	wantError(t, runUnlock([]string{"-request", "", "-config", filepath.Join(t.TempDir(), "absent")}, &out, &diagnostics), "cannot read the boot configuration")
 	if err := runUnlock([]string{"-h"}, &out, &diagnostics); !errors.Is(err, errHelp()) || !strings.Contains(out.String(), "-request") ||
-		!strings.Contains(out.String(), askpass.RequestID(testRootDevice)) {
+		!strings.Contains(out.String(), "default: cryptsetup:<config.device>") {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	wantError(t, runUnlock([]string{"-config", filepath.Join(t.TempDir(), "absent")}, &out, &diagnostics), "cannot read the boot configuration")

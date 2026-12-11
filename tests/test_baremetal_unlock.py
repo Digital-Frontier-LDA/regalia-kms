@@ -46,6 +46,9 @@ def run(argv, **kw):
     return subprocess.run(argv, env=dict(kw.pop("env", None) or os.environ, PATH=PATH), **kw)
 
 
+TEST_ROOT_DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
+
+
 def fake_seal(local):
     """A stand-in for systemd-creds: the TPM-only key-type id, then the secret. Only the header is real."""
     return base64.b64encode(bytes.fromhex(TPM2_ID) + local).decode()
@@ -80,7 +83,7 @@ class Case(ct.Case):
         pool = unittest.mock.patch.object(unlock.rsa, "generate_private_key", KeyPool())
         pool.start()
         self.addCleanup(pool.stop)
-        self.pins = unlock.validate_boot_config(unlock.boot_config(self.m1, "a", "/dev/disk/by-partlabel/root", [7],
+        self.pins = unlock.validate_boot_config(unlock.boot_config(self.m1, "a", TEST_ROOT_DEVICE, [7],
                                                                    {"b": "192.0.2.2:7443", "c": "192.0.2.3:7443"}))
         self.contributions = {p: unlock.Contributions(os.path.join(self.d, p + "-contributions.json")) for p in ("b", "c")}
         self.attesters = {p: self.peers[p]["attester"] for p in ("b", "c")}
@@ -359,14 +362,14 @@ class Exchange(Case):
         self.assertEqual(self.ask("b", epoch), secret)
 
     def test_the_boot_configuration_lists_the_peers_that_may_authorize(self):
-        config = unlock.boot_config(self.m1, "a", "/dev/sda3", [11, 7, 7], {"c": "[2001:db8::3]:7443", "b": "birch.boot:7443"})
+        config = unlock.boot_config(self.m1, "a", TEST_ROOT_DEVICE, [11, 7, 7], {"c": "[2001:db8::3]:7443", "b": "birch.boot:7443"})
         self.assertEqual((config["node_id"], config["pcrs"], [p["node_id"] for p in config["peers"]]), ("a", [7, 11], ["b", "c"]))
         self.assertEqual(config["peers"][0], {"node_id": "b", "endpoint": "birch.boot:7443", "ek_name": self.keys["b"].ek_name, "ak_name": self.keys["b"].ak_name})
         self.assertEqual(list(unlock.validate_boot_config(json.loads(json.dumps(config)))), ["b", "c"])
-        quarantined = unlock.boot_config(self.manifest(c="QUARANTINED"), "a", "/dev/sda3", [7], {"b": "192.0.2.2:1", "c": "192.0.2.3:1"})
+        quarantined = unlock.boot_config(self.manifest(c="QUARANTINED"), "a", TEST_ROOT_DEVICE, [7], {"b": "192.0.2.2:1", "c": "192.0.2.3:1"})
         self.assertEqual([p["node_id"] for p in quarantined["peers"]], ["b"])
-        self.refused("the manifest leaves a no peer with an address", unlock.boot_config, self.m1, "a", "/dev/sda3", [7], {})
-        self.refused("x is not in the manifest", unlock.boot_config, self.m1, "x", "/dev/sda3", [7], {"b": "192.0.2.2:1"})
+        self.refused("the manifest leaves a no peer with an address", unlock.boot_config, self.m1, "a", TEST_ROOT_DEVICE, [7], {})
+        self.refused("x is not in the manifest", unlock.boot_config, self.m1, "x", TEST_ROOT_DEVICE, [7], {"b": "192.0.2.2:1"})
         for change, reason in ((dict(extra=1), "boot configuration fields mismatch"), (dict(schema="v0"), "schema must be"),
                                (dict(device="/dev/sda3; rm"), "device must be /dev/disk/by-uuid/"), (dict(pcrs=[11, 7]), "pcrs must be an ascending list"),
                                (dict(pcrs=[]), "pcrs must be an ascending list"), (dict(pcrs=[24]), "pcrs must be an ascending list"),
@@ -1106,7 +1109,7 @@ class OnSwtpm(unittest.TestCase):
         self.events, self.sequence, self.stores, self.fresh, self.attesters, self.contributions, self.served = [], 1, {}, {}, {}, {}, {}
         firmware = attest.parse_quote(self.quote_as("a", 1, bytes(32), b"k", bytes(32))[0])["firmware_version"]
         self.reference = {"tpm_firmware_version": firmware, "pcrs": {"7": self.pcr("a", 7), "11": self.pcr("a", 11)}}
-        self.pins = unlock.validate_boot_config(unlock.boot_config(self.m1, "a", "/dev/disk/by-partlabel/root", [7, 11],
+        self.pins = unlock.validate_boot_config(unlock.boot_config(self.m1, "a", TEST_ROOT_DEVICE, [7, 11],
                                                                    {"b": "192.0.2.2:7443", "c": "192.0.2.3:7443"}))
         for name in ("b", "c"):
             anchor = m.HighWater("0x1500016", tcti=self.tcti[name], lock_path="%s/%s-hw.lock" % (self.d, name))
@@ -1235,6 +1238,16 @@ class OnSwtpm(unittest.TestCase):
         closed.close()
         return endpoints
 
+    def uuid_device(self):
+        """Canonical /dev/disk/by-uuid/<luks-uuid> path for self.device (creating a temporary symlink when needed)."""
+        luks_uuid = run(["cryptsetup", "luksUUID", self.device], check=True, capture_output=True, text=True).stdout.strip().lower()
+        path = "/dev/disk/by-uuid/" + luks_uuid
+        if not os.path.lexists(path):
+            os.makedirs("/dev/disk/by-uuid", exist_ok=True)
+            os.symlink(os.path.abspath(self.device), path)
+            self.addCleanup(lambda p=path: os.path.islink(p) and os.unlink(p))
+        return path
+
     def native(self, endpoints, *flags, tpm="a", mapped=False, config_text=None):
         """One boot's run of the pre-root client on TPM `tpm`, with this test in systemd's two roles.
         As the unit's manager: unseal the local half with the TPM (LoadCredentialEncrypted=; a refusal
@@ -1243,8 +1256,9 @@ class OnSwtpm(unittest.TestCase):
         and open the volume with the answer, mapped or as a test; then the client sees the volume open and
         stands down. Returns (exit code, stdout, stderr, the keyslot the key opened or None)."""
         config, creds = self.d + "/unlock.json", tempfile.mkdtemp(dir=self.d)
+        uuid_dev = self.uuid_device()
         with open(config, "w") as f:
-            f.write(config_text or json.dumps(unlock.boot_config(self.m1, "a", self.device, [7, 11], endpoints)))
+            f.write(config_text or json.dumps(unlock.boot_config(self.m1, "a", uuid_dev, [7, 11], endpoints)))
         tokens = [t for _, t in unlock.path_tokens(unlock.luks_meta(self.device, run))]
         local = unlock.unseal_local(tokens[0]["local"], tpm2_device=self.tcti[tpm], run=run)     # Refused on another TPM
         with open(os.open(creds + "/" + unlock.LOCAL_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "wb") as f:
@@ -1252,7 +1266,7 @@ class OnSwtpm(unittest.TestCase):
         asks = tempfile.mkdtemp(prefix="ask")                         # short: a UNIX socket path holds 108 bytes
         reply = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)     # systemd-cryptsetup's reply socket
         reply.bind(asks + "/sck.1")
-        request = "cryptsetup:" + self.device
+        request = "cryptsetup:" + uuid_dev
         with open(asks + "/ask.1", "w") as f:
             f.write("[Ask]\nPID=%d\nSocket=%s/sck.1\nAcceptCached=0\nEcho=0\nNotAfter=0\nSilent=0\nId=%s\n" % (os.getpid(), asks, request))
         volume = asks + "/volume"                                     # stands for /dev/mapper/root: there once opened
@@ -1369,7 +1383,7 @@ class OnSwtpm(unittest.TestCase):
         # first, before any quote (#75): the PCR 11 the TPM holds, which is what the peers judge (an operator's console line)
         self.assertEqual(said[0], self.pcr11_line("a").strip())
         self.assertTrue(said[1].startswith("regalia-unlock: b gave its half (keyslot 1); waiting for the request for "), said[1])
-        self.assertEqual(said[2], "regalia-unlock: gave the key of %s for keyslot 1, through b" % self.device)
+        self.assertEqual(said[2], "regalia-unlock: gave the key of %s for keyslot 1, through b" % self.uuid_device())
         self.assertTrue(said[3].endswith(" is open: standing down"), said[3])
         # what it left for the running system: the session and key b's verifier recorded for this boot, and who opened the disk
         self.assertEqual(self.left_session(self.session_dir), self.recorded_session("b"))
@@ -1381,7 +1395,7 @@ class OnSwtpm(unittest.TestCase):
         self.reboot("a", "the approved image")
         code, out, err, slot = self.native(dict(endpoints, b=self.dead), mapped=self.mapped)
         self.assertEqual((code, slot), (0, 2), err)
-        self.assertIn("regalia-unlock: gave the key of %s for keyslot 2, through c\n" % self.device, out)
+        self.assertIn("regalia-unlock: gave the key of %s for keyslot 2, through c\n" % self.uuid_device(), out)
         self.assertIn("regalia-unlock: attempt 1: b (path epoch 1): hello: the transport failed (no connection); then c gave its half", err)
         if self.mapped:
             self.marker()
@@ -1515,7 +1529,7 @@ class OnSwtpm(unittest.TestCase):
                 if os.path.exists("/run/regalia/" + name):
                     os.unlink("/run/regalia/" + name)
             with open(config, "w") as f:
-                json.dump(unlock.boot_config(self.m1, "a", self.device, [7, 11], endpoints), f)
+                json.dump(unlock.boot_config(self.m1, "a", self.uuid_device(), [7, 11], endpoints), f)
             sealed = [t for _, t in unlock.path_tokens(unlock.luks_meta(self.device, run))][0]["local"]
             with open(os.open(local, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400), "wb") as f:
                 f.write(unlock.unseal_local(sealed, tpm2_device=self.tcti["a"], run=run))
@@ -1580,7 +1594,7 @@ class OnSwtpm(unittest.TestCase):
         self.assertEqual(stood_down(), "inactive")                             # stood down, with exit 0
         self.marker()
         said = journal(since)
-        self.assertIn("gave the key of %s for keyslot 1, through b" % self.device, said)
+        self.assertIn("gave the key of %s for keyslot 1, through b" % self.uuid_device(), said)
         self.assertIn("/dev/mapper/%s is open: standing down" % self.name, said)
         directory = os.stat("/run/regalia")
         self.assertEqual((directory.st_uid, directory.st_gid, stat.S_IMODE(directory.st_mode)), (0, 0, 0o755))
