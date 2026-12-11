@@ -215,6 +215,28 @@ func readRootDevicePin(expectedDevice string, env pinEnv) (*rootDevicePin, error
 	return &pin, nil
 }
 
+func logRootMappingStatus(volume string, diagnostics io.Writer) {
+	if volume == "" || diagnostics == nil {
+		return
+	}
+	_, err := os.Lstat(volume)
+	switch {
+	case os.IsNotExist(err):
+		fmt.Fprintf(diagnostics, "regalia-unlock: root mapping %s=absent\n", volume)
+	case err == nil:
+		fmt.Fprintf(diagnostics, "regalia-unlock: root mapping %s=present\n", volume)
+	default:
+		fmt.Fprintf(diagnostics, "regalia-unlock: root mapping %s=error(%v)\n", volume, err)
+	}
+}
+
+func detachRootOnVerifyFailure(cause error, env pinEnv) error {
+	if detachErr := env.runCmd(cryptsetupBinary, "detach", "root"); detachErr != nil {
+		return fmt.Errorf("FATAL: %w; failed to detach root mapping: %w", cause, detachErr)
+	}
+	return cause
+}
+
 // verifyMappingSlave inspects sysfs for the opened dm mapping's backing slave and requires that
 // it has exactly one slave whose major:minor equals the pinned device identity.
 func verifyMappingSlave(pin *rootDevicePin, env pinEnv) error {
@@ -316,9 +338,28 @@ func attachPinnedRootDevice(device string, env pinEnv) error {
 		return err
 	}
 	if err := verifyMappingSlave(pin, env); err != nil {
-		_ = env.runCmd(cryptsetupBinary, "detach", "root")
-		return err
+		return detachRootOnVerifyFailure(err, env)
 	}
+	return nil
+}
+
+// verifyPinnedRootDevice runs in regalia-root-verify.service (G1 & G2), ordered After=
+// systemd-cryptsetup@root.service and Before= cryptsetup.target and every mount of /dev/mapper/root.
+// Any failure — including a missing, unreadable, or malformed pin after attach, or a backing-device
+// mismatch — closes the mapping and refuses the boot; a failed detach is FATAL.
+func verifyPinnedRootDevice(device string, env pinEnv) error {
+	pin, err := readRootDevicePin(device, env)
+	if err != nil {
+		return detachRootOnVerifyFailure(err, env)
+	}
+	if err := verifyMappingSlave(pin, env); err != nil {
+		return detachRootOnVerifyFailure(err, env)
+	}
+	mapperPath := env.mapperPath
+	if mapperPath == "" {
+		mapperPath = "/dev/mapper/root"
+	}
+	fmt.Fprintf(env.stdout, "regalia-unlock: verified root mapping %s -> %s\n", mapperPath, pin.Rdev)
 	return nil
 }
 
@@ -383,6 +424,20 @@ func runCryptsetupAttach(arguments []string, out, diagnostics io.Writer) int {
 	}
 	if err := attachPinnedRootDevice(arguments[1], realPinEnv(rootDevicePinPath, out, diagnostics)); err != nil {
 		fmt.Fprintf(diagnostics, "regalia-unlock: %v\n", err)
+		logRootMappingStatus("/dev/mapper/root", diagnostics)
+		return 1
+	}
+	return 0
+}
+
+func runVerifyRootDevice(arguments []string, out, diagnostics io.Writer) int {
+	if len(arguments) != 2 || arguments[1] == "" {
+		fmt.Fprintln(diagnostics, "regalia-unlock: usage: -verify-root-device DEVICE")
+		return 1
+	}
+	if err := verifyPinnedRootDevice(arguments[1], realPinEnv(rootDevicePinPath, out, diagnostics)); err != nil {
+		fmt.Fprintf(diagnostics, "regalia-unlock: %v\n", err)
+		logRootMappingStatus("/dev/mapper/root", diagnostics)
 		return 1
 	}
 	return 0

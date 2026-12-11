@@ -89,6 +89,9 @@ func run(arguments []string, diagnostics io.Writer) (status int) {
 	if len(arguments) > 0 && arguments[0] == "-cryptsetup-attach" {
 		return runCryptsetupAttach(arguments, os.Stdout, diagnostics)
 	}
+	if len(arguments) > 0 && arguments[0] == "-verify-root-device" {
+		return runVerifyRootDevice(arguments, os.Stdout, diagnostics)
+	}
 	if len(arguments) > 0 && arguments[0] == "-cryptsetup-generator" {
 		return runCryptsetupGenerator(arguments[1:], diagnostics)
 	}
@@ -112,7 +115,7 @@ type options struct {
 	attempts   int    // attempts at the peers before giving up (tests); 0: for as long as the initrd lasts
 }
 
-func runUnlock(arguments []string, out, diagnostics io.Writer) error {
+func runUnlock(arguments []string, out, diagnostics io.Writer) (retErr error) {
 	if len(arguments) > 0 && arguments[0] == "-render" {
 		return runRender(arguments, out, diagnostics)
 	}
@@ -145,6 +148,11 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) error {
 	}
 	defer wipe(local) // on every path that does not reach the agent; from there, unlocker.forget
 	pinPath := os.Getenv(rootDevicePinEnvVar)
+	defer func() {
+		if retErr != nil && pinPath != "" {
+			logRootMappingStatus(o.volume, diagnostics)
+		}
+	}()
 	disk, effectiveDevice, err := openRootDeviceForAgent(config.Device, pinPath, realPinEnv(pinPath, out, diagnostics))
 	if err != nil {
 		return err

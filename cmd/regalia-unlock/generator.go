@@ -16,33 +16,36 @@ const (
 	preGenesisLabelDevice  = "/dev/disk/by-label/regalia-root"
 	cryptsetupRootUnitName = "systemd-cryptsetup@root.service"
 	pinRootDeviceUnitName  = "regalia-root-device.service"
+	verifyRootUnitName     = "regalia-root-verify.service"
 	rootDevicePinPath      = "/run/regalia-root-device"
 	rootDevicePinEnvVar    = "REGALIA_ROOT_DEVICE_PIN"
 )
 
 type generatorEnv struct {
-	stubDir   string
-	lstat     func(string) (os.FileInfo, error)
-	readFile  func(string) ([]byte, error)
-	readDir   func(string) ([]os.DirEntry, error)
-	mkdirAll  func(string, os.FileMode) error
-	writeFile func(string, []byte, os.FileMode) error
-	symlink   func(string, string) error
-	remove    func(string) error
-	stderr    io.Writer
+	stubDir     string
+	cmdlinePath string
+	lstat       func(string) (os.FileInfo, error)
+	readFile    func(string) ([]byte, error)
+	readDir     func(string) ([]os.DirEntry, error)
+	mkdirAll    func(string, os.FileMode) error
+	writeFile   func(string, []byte, os.FileMode) error
+	symlink     func(string, string) error
+	remove      func(string) error
+	stderr      io.Writer
 }
 
 func realGeneratorEnv(stubDir string, stderr io.Writer) generatorEnv {
 	return generatorEnv{
-		stubDir:   stubDir,
-		lstat:     os.Lstat,
-		readFile:  os.ReadFile,
-		readDir:   os.ReadDir,
-		mkdirAll:  os.MkdirAll,
-		writeFile: os.WriteFile,
-		symlink:   os.Symlink,
-		remove:    os.Remove,
-		stderr:    stderr,
+		stubDir:     stubDir,
+		cmdlinePath: "/proc/cmdline",
+		lstat:       os.Lstat,
+		readFile:    os.ReadFile,
+		readDir:     os.ReadDir,
+		mkdirAll:    os.MkdirAll,
+		writeFile:   os.WriteFile,
+		symlink:     os.Symlink,
+		remove:      os.Remove,
+		stderr:      stderr,
 	}
 }
 
@@ -68,12 +71,143 @@ func runCryptsetupGenerator(arguments []string, diagnostics io.Writer) int {
 	return 0
 }
 
-// systemdEscapePath implements systemd's unit_name_from_path escaping for /dev/disk/by-uuid/...
-// and /dev/disk/by-label/regalia-root: strip leading '/', escape '-' as \x2d, then '/' as '-'.
+// systemdEscapePath implements systemd's unit_name_from_path escaping:
+// clean and strip leading/trailing '/', escape bytes outside [a-zA-Z0-9:_.]
+// (and a leading '.') as \xNN, and map '/' to '-'.
 func systemdEscapePath(path string) string {
-	trimmed := strings.TrimPrefix(path, "/")
-	escaped := strings.ReplaceAll(trimmed, "-", `\x2d`)
-	return strings.ReplaceAll(escaped, "/", "-")
+	cleaned := filepath.Clean(path)
+	trimmed := strings.Trim(cleaned, "/")
+	if trimmed == "" {
+		return "-"
+	}
+	var b strings.Builder
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		switch {
+		case c == '/':
+			b.WriteByte('-')
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || (c == '.' && i > 0):
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, `\x%02x`, c)
+		}
+	}
+	return b.String()
+}
+
+// parseCmdlineWords splits a kernel command line using systemd's EXTRACT_UNQUOTE | EXTRACT_RELAX
+// rules: whitespace separates words outside quotes, single and double quotes strip their delimiters
+// and preserve inner whitespace, and backslashes escape the following byte.
+func parseCmdlineWords(raw string) []string {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	var quote byte
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if quote == 0 {
+			switch c {
+			case ' ', '\t', '\n', '\r':
+				if inWord {
+					words = append(words, cur.String())
+					cur.Reset()
+					inWord = false
+				}
+			case '"', '\'':
+				quote = c
+				inWord = true
+			case '\\':
+				inWord = true
+				if i+1 < len(raw) {
+					i++
+					cur.WriteByte(raw[i])
+				} else {
+					cur.WriteByte(c)
+				}
+			default:
+				inWord = true
+				cur.WriteByte(c)
+			}
+		} else {
+			switch c {
+			case quote:
+				quote = 0
+			case '\\':
+				if i+1 < len(raw) {
+					i++
+					cur.WriteByte(raw[i])
+				} else {
+					cur.WriteByte(c)
+				}
+			default:
+				cur.WriteByte(c)
+			}
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+// rootMapperMountUnits returns every mount unit that mounts /dev/mapper/root (G1):
+// always sysroot-var.mount and var.mount (uki.py VAR_MOUNT), plus any additional mount of
+// /dev/mapper/root declared on the kernel command line (quoted or unquoted root=, mount.usr=,
+// or systemd.mount-extra=/dev/mapper/root:<where>:...).
+func rootMapperMountUnits(env generatorEnv) []string {
+	mounts := []string{"sysroot-var.mount", "var.mount"}
+	seen := map[string]bool{
+		"sysroot-var.mount": true,
+		"var.mount":         true,
+	}
+	add := func(unit string) {
+		if unit != "" && !seen[unit] {
+			seen[unit] = true
+			mounts = append(mounts, unit)
+		}
+	}
+	if env.cmdlinePath == "" || env.readFile == nil {
+		return mounts
+	}
+	raw, err := env.readFile(env.cmdlinePath)
+	if err != nil {
+		return mounts
+	}
+	for _, word := range parseCmdlineWords(string(raw)) {
+		key, val, ok := strings.Cut(word, "=")
+		if !ok {
+			continue
+		}
+		normKey := strings.TrimPrefix(strings.ReplaceAll(key, "-", "_"), "rd.")
+		switch normKey {
+		case "root":
+			if filepath.Clean(val) == "/dev/mapper/root" {
+				add("sysroot.mount")
+			}
+		case "mount.usr", "mount_usr":
+			if filepath.Clean(val) == "/dev/mapper/root" {
+				add("sysusr-usr.mount")
+				add("usr.mount")
+			}
+		case "systemd.mount_extra":
+			parts := strings.SplitN(val, ":", 4)
+			if len(parts) < 2 || filepath.Clean(parts[0]) != "/dev/mapper/root" || !strings.HasPrefix(parts[1], "/") {
+				continue
+			}
+			cleaned := filepath.Clean(parts[1])
+			if cleaned == "/" {
+				add("sysroot.mount")
+				continue
+			}
+			escaped := systemdEscapePath(cleaned)
+			if escaped == "" {
+				continue
+			}
+			add("sysroot-" + escaped + ".mount")
+			add(escaped + ".mount")
+		}
+	}
+	return mounts
 }
 
 // generateCryptsetup writes systemd-cryptsetup@root.service into earlyDir (C1, C2, C3):
@@ -133,10 +267,12 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 	deviceUnit := systemdEscapePath(device) + ".device"
 	unitPath := filepath.Join(earlyDir, cryptsetupRootUnitName)
 	pinUnitPath := filepath.Join(earlyDir, pinRootDeviceUnitName)
+	verifyUnitPath := filepath.Join(earlyDir, verifyRootUnitName)
 	cleanup := func() {
 		if env.remove != nil {
 			_ = env.remove(unitPath)
 			_ = env.remove(pinUnitPath)
+			_ = env.remove(verifyUnitPath)
 		}
 	}
 
@@ -183,6 +319,7 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 	if !preGenesis {
 		b.WriteString("Requires=" + pinRootDeviceUnitName + "\n")
 		b.WriteString("After=" + deviceUnit + " " + pinRootDeviceUnitName + "\n")
+		b.WriteString("OnFailure=emergency.target\n")
 	} else {
 		b.WriteString("After=" + deviceUnit + "\n")
 	}
@@ -233,6 +370,54 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 		if err := env.writeFile(filepath.Join(agentDropinDir, "50-root-device.conf"), []byte(agentDropin), 0o644); err != nil {
 			cleanup()
 			return err
+		}
+		// Post-attach verification unit (G1 & G2): runs After= systemd-cryptsetup@root.service and
+		// Before= cryptsetup.target, blockdev@dev-mapper-root.target, and every mount of /dev/mapper/root,
+		// with drop-ins making every such mount Require= and run After= it, and OnFailure=emergency.target.
+		mountUnits := rootMapperMountUnits(env)
+		var verify strings.Builder
+		verify.WriteString("# Automatically generated by regalia-cryptsetup-generator\n\n")
+		verify.WriteString("[Unit]\n")
+		verify.WriteString("Description=Verify pinned root backing device\n")
+		verify.WriteString("SourcePath=" + stubSiteCredential + "\n")
+		verify.WriteString("DefaultDependencies=no\n")
+		verify.WriteString("Requires=" + cryptsetupRootUnitName + "\n")
+		verify.WriteString("After=" + cryptsetupRootUnitName + "\n")
+		verify.WriteString("Before=cryptsetup.target blockdev@dev-mapper-root.target " + strings.Join(mountUnits, " ") + "\n")
+		verify.WriteString("OnFailure=emergency.target\n")
+		verify.WriteString("IgnoreOnIsolate=true\n")
+		verify.WriteString("Conflicts=umount.target\n")
+		verify.WriteString("Before=umount.target\n\n")
+		verify.WriteString("[Service]\n")
+		verify.WriteString("Type=oneshot\n")
+		verify.WriteString("RemainAfterExit=yes\n")
+		verify.WriteString("StandardOutput=journal+console\n")
+		verify.WriteString("StandardError=journal+console\n")
+		verify.WriteString(fmt.Sprintf("ExecStart=/usr/bin/regalia-unlock -verify-root-device '%s'\n", device))
+		if err := env.writeFile(verifyUnitPath, []byte(verify.String()), 0o644); err != nil {
+			cleanup()
+			return err
+		}
+		verifyReqDir := filepath.Join(earlyDir, "cryptsetup.target.requires")
+		if err := env.mkdirAll(verifyReqDir, 0o755); err != nil {
+			cleanup()
+			return err
+		}
+		if err := env.symlink("../"+verifyRootUnitName, filepath.Join(verifyReqDir, verifyRootUnitName)); err != nil && !os.IsExist(err) {
+			cleanup()
+			return err
+		}
+		mountDropin := fmt.Sprintf("[Unit]\nRequires=%s\nAfter=%s\n", verifyRootUnitName, verifyRootUnitName)
+		for _, mountUnit := range mountUnits {
+			mountDropinDir := filepath.Join(earlyDir, mountUnit+".d")
+			if err := env.mkdirAll(mountDropinDir, 0o755); err != nil {
+				cleanup()
+				return err
+			}
+			if err := env.writeFile(filepath.Join(mountDropinDir, "50-regalia-root-verify.conf"), []byte(mountDropin), 0o644); err != nil {
+				cleanup()
+				return err
+			}
 		}
 	}
 	if err := linkCryptsetupUnit(earlyDir, env); err != nil {
