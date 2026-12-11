@@ -32,7 +32,6 @@ from unittest.mock import Mock, patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, membership, os_probe, sitecfg, trails, uki, unlock
-from tests.swtpm_socket import swtpm_socket_ctx
 import tests.test_baremetal_unlock as tub
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
@@ -1428,31 +1427,31 @@ class OnQemu(tub.OnSwtpm):
     def anchor_guest(self, envelopes, initial=False):
         """The guest's TPM anchor moved to the tip of `envelopes` while the guest is off (what regalia-esp-advance
         does on a running host, after the ESP holds the chain: node.esp_advance)."""
-        with swtpm_socket_ctx("a-off.sock") as sock:
-            tpm_log = self.d + "/swtpm-anchor.log"
-            tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=%s/tpm-a" % self.d, "--server", "type=unixio,path=" + sock,
-                                    "--ctrl", "type=unixio,path=%s.ctrl" % sock, "--flags", "not-need-init,startup-clear",
-                                    "--log", tpmdiag.log_arg(tpm_log)],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                for _ in range(100):
-                    if os.path.exists(sock):
-                        break
-                    time.sleep(0.1)
-                tcti = "swtpm:path=" + sock
-                membership.accept_chain(None, envelopes, self.signed({})["signature"]["key"])
-                manifests = [e["manifest"] for e in envelopes]
-                anchor = membership.HighWater("0x1500016", tcti=tcti, lock_path=self.d + "/a-hw.lock")
-                if initial:
-                    anchor.define()
-                anchor.anchor(len(manifests), membership.Store._digests(manifests))
-                anchor.check(len(manifests))
-                run(["tpm2_shutdown", "-c", "-T", tcti], capture_output=True, check=True)
-            finally:
-                tpm.terminate()
-                tpm.wait(30)
-                if os.path.exists(tpm_log):
-                    shutil.copyfile(tpm_log, BOOT + "/swtpm-anchor.log")   # self.d is removed after the test; the script keeps BOOT's
+        sock = os.path.join(os.path.dirname(self.socks["a"]), "a-off.sock")
+        tpm_log = self.d + "/swtpm-anchor.log"
+        tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=%s/tpm-a" % self.d, "--server", "type=unixio,path=" + sock,
+                                "--ctrl", "type=unixio,path=%s.ctrl" % sock, "--flags", "not-need-init,startup-clear",
+                                "--log", tpmdiag.log_arg(tpm_log)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.1)
+            tcti = "swtpm:path=" + sock
+            membership.accept_chain(None, envelopes, self.signed({})["signature"]["key"])
+            manifests = [e["manifest"] for e in envelopes]
+            anchor = membership.HighWater("0x1500016", tcti=tcti, lock_path=self.d + "/a-hw.lock")
+            if initial:
+                anchor.define()
+            anchor.anchor(len(manifests), membership.Store._digests(manifests))
+            anchor.check(len(manifests))
+            run(["tpm2_shutdown", "-c", "-T", tcti], capture_output=True, check=True)
+        finally:
+            tpm.terminate()
+            tpm.wait(30)
+            if os.path.exists(tpm_log):
+                shutil.copyfile(tpm_log, BOOT + "/swtpm-anchor.log")   # self.d is removed after the test; the script keeps BOOT's
 
 
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh (REGALIA_BOOT_CASES=verity)")
