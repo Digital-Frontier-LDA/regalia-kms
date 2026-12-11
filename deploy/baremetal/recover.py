@@ -264,7 +264,7 @@ def handed(node, given, trail):
     """_restore's half, as regalia-sync: `given` is what apply() hands over. A refusal apply() made as root comes as
     `refused` and is only recorded (the trail is regalia-sync's: one writer); anything else is a restore."""
     sources = given.get("sources", {})
-    event_sources = sorted(sources) if sources else (["owner-chain"] if given.get("owner_chain") is not None else [])
+    event_sources = sorted(sources) + (["owner-chain"] if given.get("owner_chain") is not None else [])
     event = {"event": "recover", "sources": event_sources, "minimum": given["minimum"]}
     if given.get("one_source"):
         event["one_source"] = given["one_source"]
@@ -282,7 +282,7 @@ def restore(node, sources, minimum, trail, event=None, owner_chain=None):
     minimum from its own process); against a compromised regalia-sync the boundary is the TPM anchor, not this
     entry point (d9's read)."""
     from deploy.baremetal import convergence, node as node_module
-    event = event or {"event": "recover", "sources": sorted(sources), "minimum": minimum}
+    event = event or {"event": "recover", "sources": sorted(sources) + (["owner-chain"] if owner_chain is not None else []), "minimum": minimum}
     try:
         now = convergence.recover(node.store(), sources, minimum=minimum, owner_chain=owner_chain)
     except Refused as refusal:
@@ -389,7 +389,10 @@ def apply(config_path, peers, one_source=None, typed=None, run=subprocess.run, n
         said = (typed or keyfd.tty_line)("Type exactly: %s\n> " % phrase)
         require(said.strip() == phrase, "the phrase typed is not this recovery's: nothing was changed")
     except Refused as refusal:
-        done = hand_over({"minimum": minimum, "refused": str(refusal)})
+        refusal_payload = {"minimum": minimum, "refused": str(refusal)}
+        if owner_chain is not None:
+            refusal_payload["owner_chain"] = True
+        done = hand_over(refusal_payload)
         if done.returncode != 0:
             raise Refused("%s; and the refusal could not be recorded in the sync trail: %s"
                           % (refusal, (done.stderr or done.stdout).strip()[-400:])) from refusal
