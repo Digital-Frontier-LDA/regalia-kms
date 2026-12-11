@@ -708,7 +708,8 @@ Proven on software TPMs and a real dm-crypt volume (`e2e/peer-unlock-swtpm.sh`):
     root volume's passphrase through the ask-password protocol (`/run/systemd/ask-password`), the
     console shows that request from the start, and the client answers the same request with the
     derived key once a peer has given its half. Whichever answers first wins. It answers the root
-    volume's request only (`cryptsetup:/dev/disk/by-partlabel/regalia-root`), and at most five distinct
+    volume's request only (`cryptsetup:<device>`, derived from the validated `/dev/disk/by-uuid/<luks-uuid>`
+    device pinned at boot), and at most five distinct
     requests with one key: a key the volume refuses is not offered for ever.
   - it stands down when the volume is open (`/dev/mapper/root` exists, by its answer or by the recovery
     key) or when systemd stops it at switch-root; NOT when the request merely goes away, since a
@@ -1572,17 +1573,41 @@ TPM_FIRMWARE_VERSION=$(jq -er '.tpm_firmware_version | select(test("^[0-9a-f]{16
 
 ### Generate the TEST bundle
 
+First obtain the host's root LUKS2 UUID on the target machine in canonical lowercase form:
+
+```bash
+LUKS_UUID=$(cryptsetup luksUUID /dev/disk/by-partlabel/regalia-root | tr '[:upper:]' '[:lower:]')
+```
+
+Then run `testgenesis.py`:
+
     python3 -I /abs/path/to/checkout/deploy/baremetal/testgenesis.py --root-key HEX --root-pk8 TEST-root.pk8.pem --out DIR --node-id NODE \
         --site SITE --host-ipv4 ... --prefix N --gateway ... --nic-mac ... --boot-address ... \
         --owner-underlay ... --owner-address ... --client-cidr ... --monitoring-cidr ... --admin-cidr ... \
         --audit CIDR:tcp:PORT --outbound dns=ADDR/32:udp:53 --outbound dns-tcp=ADDR/32:tcp:53 --nts NAME=CIDR --nts NAME=CIDR \
         --uki "$UKI" --build-record "$RECORD" --verified-record-sha256 "$VERIFIED_RECORD_SHA256" \
-        --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device /dev/disk/by-partlabel/regalia-root \
+        --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device "/dev/disk/by-uuid/$LUKS_UUID" \
         --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
 
-Use the device path exactly as shown. `enrol commit` renders that literal into `regalia.site.cred`, so another
-spelling for the same volume yields different measured bytes. Use the same node ID as `enrol init`.
-It starts with a lowercase letter.
+Use the device path exactly as shown (`/dev/disk/by-uuid/<canonical lowercase uuid>`). `enrol commit` renders
+that literal into `regalia.site.cred`, so another spelling for the same volume yields different measured bytes.
+Use the same node ID as `enrol init`. It starts with a lowercase letter.
+
+**Coordinated UKI (PCR 11) and `regalia.site.cred` (PCR 12) cutover for existing hosts**: the LUKS2-UUID UKI
+(new PCR 11) strictly validates `regalia.site.cred`'s `device` as `/dev/disk/by-uuid/<canonical lowercase uuid>`
+and refuses a legacy `PARTLABEL` credential (old PCR 12) with no label fallback; `node.py site-advance` likewise
+preserves and strictly validates the existing `device` and does not migrate a legacy `PARTLABEL` credential.
+Therefore the UKI and `regalia.site.cred` MUST change together on an existing host:
+
+1. Obtain the host's lowercase LUKS2 UUID (`LUKS_UUID=$(cryptsetup luksUUID /dev/disk/by-partlabel/regalia-root | tr '[:upper:]' '[:lower:]')`).
+2. Render the new `regalia.site.cred` with `"/dev/disk/by-uuid/$LUKS_UUID"` (via `bootcreds.site_document` / `enrol.render_credentials`) and compute the host's new PCR 12 (`espcreds.pcr12` over `loader/credentials/`).
+3. Publish a signed measurements document / manifest epoch that approves the new measurement set pairing the new UKI's PCR 11 with the new PCR 12 (keeping the legacy UKI + legacy PCR 12 set accepted until every host has cut over).
+4. On the host, install the new UKI and replace `loader/credentials/regalia.site.cred` on the ESP together before rebooting — never reboot onto the new UKI with the legacy `PARTLABEL` credential, and never replace `regalia.site.cred` while still booting the old UKI. If a host boots with a mismatched pair, unattended unlock refuses (and the new UKI refuses a legacy `PARTLABEL` credential even before cryptsetup), requiring restoring the matching UKI + `regalia.site.cred` pair on the ESP or console recovery.
+
+**Root-device pin threat model**: physical access during the initrd boot window — such as a same-UUID disk hot-swap or kernel `major:minor` device-number reuse after hot removal — is a DoS-only residual (or a burned boot session), never key release or a booted attacker `/var`. The derived LUKS2 passphrase opens only the real volume's enrolled keyslot, and obtaining the remote half still requires a peer-verified TPM quote over PCRs 7, 11, and 12 or the owner's card. Pinning the resolved block device (`/dev/block/<maj>:<min>`) and verifying the dm mapping's backing slave after attach are defence in depth.
+The post-attach answer gate is tracked as Part 1b.
+
+**ESP addon initrd threat model (PENDING (owner))**: `systemd-stub` unpacks ESP addon initrds after the UKI's initrd, so no in-initrd check can refuse them. They are measured into PCR 12, and the peers' PCR 7/11/12 quote then refuses automatic unlock: DoS-only. The residual is the human paths — owner unlock and console recovery — where a tampered initrd could capture what a person types. Before the first ceremony the owner chooses ONE mitigation (**PENDING (owner)**): (i) owner-unlock and console-recovery require a fresh PCR 7/11/12 quote, verified off the host by the owner's tooling, before the owner's contribution or a recovery passphrase is released; or (ii) an only-our-keys Secure Boot `db`, enrolled and verified by the enrolment probe.
 
 Run it by its absolute path under `python3 -I`: nothing from the working directory, the environment or the user site
 reaches the module path, and the tool adds the checkout it lives in (found from its own file, never the working
@@ -1797,7 +1822,7 @@ On the node:
 
 ```bash
 (cd /usr/lib/regalia-kms &&
-    sudo python3 -Es -m deploy.baremetal.enrol paths --esp "$ESP" --device /dev/disk/by-partlabel/regalia-root)
+    sudo python3 -Es -m deploy.baremetal.enrol paths --esp "$ESP")
 ```
 
 In the second console, set `NODE_XFER` to the same private directory used in Node identity.

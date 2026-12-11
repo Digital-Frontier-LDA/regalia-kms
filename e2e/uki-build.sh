@@ -158,7 +158,8 @@ fi
 i11="$(field "$REC" pcr11.initrd)"; s11="$(field "$REC" pcr11.system)"
 [ "${#i11}" = 64 ] && [ "${#s11}" = 64 ] && [ "$i11" != "$s11" ] && P "one image, two PCR 11 values: initrd ${i11:0:16}…, system ${s11:0:16}…" || F "the record's PCR 11 values: '$i11' '$s11'"
 # the same prediction, asked of ukify itself (its --measure runs systemd-measure over the image it builds, for every phase)
-theirs="$(ukify build --config /dev/null --linux "$LINUX" --initrd "$W/initrd" --cmdline "$FULL" --os-release "@$W/os-release" \
+python3 -Es -c 'import sys; from deploy.baremetal import uki; open(sys.argv[3], "wb").write(uki.cmdline_initrd_prefix(sys.argv[1].encode("ascii")) + open(sys.argv[2], "rb").read())' "$FULL" "$W/initrd" "$W/initrd-with-cmdline"
+theirs="$(ukify build --config /dev/null --linux "$LINUX" --initrd "$W/initrd-with-cmdline" --cmdline "$FULL" --os-release "@$W/os-release" \
   --uname "$UNAME" --stub "$STUB" --pcrpkey "$W/TEST-system.pub" --tools "$(dirname "$MEASURE")" --measure --output "$W/ukify-own.efi" 2>/dev/null | sed -n 's/^11:sha256=//p')"
 grep -qx "$i11" <<< "$theirs" && grep -qx "$s11" <<< "$theirs" && P "ukify --measure predicts both values for the image it builds from the same inputs" \
   || F "ukify --measure says '$(tr '\n' ' ' <<< "$theirs")', the record $i11 and $s11"

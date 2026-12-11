@@ -33,8 +33,10 @@ var (
 	nodeIDPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 	interfacePattern = regexp.MustCompile(`^wg-[a-z0-9-]{1,12}$`)
 	macPattern       = regexp.MustCompile(`^[0-9a-f]{2}(:[0-9a-f]{2}){5}$`)
-	devicePattern    = regexp.MustCompile(`^[A-Za-z0-9/_.:=-]{1,255}$`)
-	tpmNamePattern   = regexp.MustCompile(`^000b[0-9a-f]{64}$`)
+	// RootDevicePattern is the only root volume path accepted by the initrd (regalia-kms-dc7 C1):
+	// /dev/disk/by-uuid/<canonical lowercase 8-4-4-4-12 uuid>.
+	RootDevicePattern = regexp.MustCompile(`^/dev/disk/by-uuid/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	tpmNamePattern    = regexp.MustCompile(`^000b[0-9a-f]{64}$`)
 	siteKeys         = []string{"schema", "host_ipv4", "device", "boot_mesh"}
 	meshKeys         = []string{"node_id", "interface", "listen_port", "address", "unlock_port", "nic_mac", "prefix", "gateway", "peers"}
 	peerKeys         = []string{"node_id", "underlay", "address"}
@@ -42,6 +44,11 @@ var (
 	singleMeshKeys = append(append([]string(nil), meshKeys...), "owner")
 	ownerKeys      = []string{"underlay", "address"}
 )
+
+// ValidRootDevice reports whether device is strictly /dev/disk/by-uuid/<canonical lowercase 8-4-4-4-12 uuid> (C1).
+func ValidRootDevice(device string) bool {
+	return RootDevicePattern.MatchString(device)
+}
 
 // Peer is one boot_mesh peer: where it is, outside the tunnel and inside.
 type Peer struct{ NodeID, Underlay, Address string }
@@ -155,8 +162,8 @@ func ReadSite(raw []byte) (Site, error) {
 		return site, refuse("schema", "regalia.site: schema must be %s", SiteSchema)
 	}
 	device, ok := doc["device"].(string)
-	if !ok || !devicePattern.MatchString(device) {
-		return site, refuse("device", "regalia.site: device must be a plain path")
+	if !ok || !ValidRootDevice(device) {
+		return site, refuse("device", "regalia.site: device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
 	}
 	host, err := address(doc["host_ipv4"], "host_ipv4")
 	if err != nil {
@@ -398,8 +405,8 @@ func Render(manifest map[string]any, site Site) (map[string][]byte, error) {
 	if len(pins) > 8 {
 		return nil, refuse("peer-count", "peers must list 1 to 8 peers")
 	}
-	if !devicePattern.MatchString(site.Device) {
-		return nil, refuse("device", "device must be a plain path")
+	if !ValidRootDevice(site.Device) {
+		return nil, refuse("device", "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
 	}
 	pcrs := make([]any, len(UnlockPCRs))
 	for i, p := range UnlockPCRs {

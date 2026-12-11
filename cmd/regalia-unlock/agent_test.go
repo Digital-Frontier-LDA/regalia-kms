@@ -99,7 +99,7 @@ func TestTheAgentAnswersTheRootRequestOnceAPeerHelps(t *testing.T) {
 	mine := hex.EncodeToString(u.boot.id)
 	private := u.boot.key
 	w := newWorld()
-	root := w.request(askpass.RootID) // the console shows it from the start
+	root := w.request(askpass.RequestID(testRootDevice)) // the console shows it from the start
 	attempts := 0
 	w.tick = func(w *world) {
 		if strings.Count(log.String(), "asking again in") > attempts {
@@ -186,13 +186,13 @@ func TestAMistypedRecoveryKeyNeitherStopsNorResetsTheAgent(t *testing.T) {
 	var log bytes.Buffer
 	u := newUnlocker(t, t.TempDir(), &log, birch)
 	w := newWorld()
-	first := w.request(askpass.RootID)
+	first := w.request(askpass.RequestID(testRootDevice))
 	var second string
 	w.tick = func(w *world) {
 		attempts := strings.Count(log.String(), "asking again in")
 		if attempts == 2 && second == "" {
 			delete(w.requests, first)          // the operator typed a wrong key: answered, refused,
-			second = w.request(askpass.RootID) // and asked again
+			second = w.request(askpass.RequestID(testRootDevice)) // and asked again
 		}
 		if attempts == 4 {
 			birch.deny = ""
@@ -221,11 +221,11 @@ func TestARefusedKeyIsNotOfferedForEver(t *testing.T) {
 	var log bytes.Buffer
 	u := newUnlocker(t, t.TempDir(), &log, birch)
 	w := newWorld()
-	current := w.request(askpass.RootID)
+	current := w.request(askpass.RequestID(testRootDevice))
 	w.tick = func(w *world) {
 		if len(w.answers[current]) > 0 { // tried, refused, asked again
 			delete(w.requests, current)
-			current = w.request(askpass.RootID)
+			current = w.request(askpass.RequestID(testRootDevice))
 		}
 	}
 	if err := u.agent(w.env()); err != nil {
@@ -338,7 +338,7 @@ func TestASecondClientInTheSameBootAsksNoPeer(t *testing.T) {
 	var log bytes.Buffer
 	u := newUnlocker(t, directory, &log, birch)
 	w := newWorld()
-	w.request(askpass.RootID)
+	w.request(askpass.RequestID(testRootDevice))
 	if err := u.agent(w.env()); err != nil || len(birch.requests) != 0 || len(w.answers) != 0 {
 		t.Fatalf("a second client of the boot: %v, %d requests, answers %v", err, len(birch.requests), w.answers)
 	}
@@ -349,7 +349,7 @@ func TestASecondClientInTheSameBootAsksNoPeer(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(halfway, "boot-session.pub"), []byte("00\n"), 0o644)
 	second := newUnlocker(t, halfway, &log, birch)
 	w2 := newWorld()
-	root := w2.request(askpass.RootID)
+	root := w2.request(askpass.RequestID(testRootDevice))
 	w2.tick = func(w *world) { w.open = len(w.answers[root]) > 0 }
 	if err := second.agent(w2.env()); err != nil || len(w2.answers[root]) == 0 {
 		t.Fatalf("a client after one that presented nothing did not answer: %v", err)
@@ -365,7 +365,7 @@ func TestASecondClientInTheSameBootAsksNoPeer(t *testing.T) {
 	log.Reset()
 	lost := newUnlocker(t, filepath.Join(directory, "absent"), &log, birch)
 	w3 := newWorld()
-	root3 := w3.request(askpass.RootID)
+	root3 := w3.request(askpass.RequestID(testRootDevice))
 	w3.tick = func(w *world) { w.open = len(w.answers[root3]) > 0 }
 	if err := lost.agent(w3.env()); err != nil || len(w3.answers[root3]) == 0 || !strings.Contains(log.String(), "leases may be refused until the next boot") {
 		t.Fatalf("an unwritable record left the disk locked or unsaid: %v\n%s", err, log.String())
@@ -393,9 +393,11 @@ func TestTheCommandLine(t *testing.T) {
 	wantError(t, err, "cannot read the boot configuration")
 	wantError(t, runUnlock([]string{"-attempts", "-1"}, &out, &diagnostics), "usage:")
 	wantError(t, runUnlock([]string{"extra"}, &out, &diagnostics), "usage:")
-	wantError(t, runUnlock([]string{"-request", ""}, &out, &diagnostics), "usage:")
+	wantError(t, runUnlock([]string{"-ask-dir", ""}, &out, &diagnostics), "usage:")
+	wantError(t, runUnlock([]string{"-volume", ""}, &out, &diagnostics), "usage:")
+	wantError(t, runUnlock([]string{"-request", "", "-config", filepath.Join(t.TempDir(), "absent")}, &out, &diagnostics), "cannot read the boot configuration")
 	if err := runUnlock([]string{"-h"}, &out, &diagnostics); !errors.Is(err, errHelp()) || !strings.Contains(out.String(), "-request") ||
-		!strings.Contains(out.String(), askpass.RootID) {
+		!strings.Contains(out.String(), "default: cryptsetup:<config.device>") {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	wantError(t, runUnlock([]string{"-config", filepath.Join(t.TempDir(), "absent")}, &out, &diagnostics), "cannot read the boot configuration")

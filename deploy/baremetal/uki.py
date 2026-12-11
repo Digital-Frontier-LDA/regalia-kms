@@ -138,7 +138,11 @@ CMDLINE_REFUSED = (r"(rd\.)?luks(\.[a-z0-9_.-]+)?(=.*)?", r"rd\.?break(=.*)?", r
                    r"(rd\.)?roothash=.*", r"(rd\.)?systemd\.verity=.*", r"(rd\.)?systemd\.verity[-_]root[-_](data|hash|options)=.*",
                    r"(rd\.)?systemd\.verity[-_]usr[-_](data|hash)=.*", r"(rd\.)?mount\.usr(fstype|flags)?=.*",
                    # root=tmpfs is a writable tmpfs (#722 review): another filesystem type for it, or a read-only mount option
-                   r"rootfstype=.*", r"rootflags=(.*,)?ro(,.*)?")
+                   r"rootfstype=.*", r"rootflags=(.*,)?ro(,.*)?",
+                   # regalia-kms-dc7 G1: systemd.setenv= (and direct SYSTEMD_*= PID 1 env assignments) can feed
+                   # SYSTEMD_EFI_OPTIONS to fstab-generator (systemd v257.13 src/core/manager.c#L3792-L3806;
+                   # src/basic/proc-cmdline.c#L191-L224)
+                   r"(rd\.)?systemd\.setenv(=.*)?", r"SYSTEMD_[A-Za-z0-9_]*=.*")
 # ... except the forms that turn a shell OFF, which a KMS host's image should carry (rd.shell=0).
 CMDLINE_HARDENING = r"(rd\.shell|(rd\.)?systemd\.debug[-_]shell)=(0|no|false|off)"
 # Words the command line MUST carry. systemd.import_credentials=no: systemd in the initrd would otherwise
@@ -149,9 +153,11 @@ CMDLINE_HARDENING = r"(rd\.shell|(rd\.)?systemd\.debug[-_]shell)=(0|no|false|off
 # an "rd." form applies in the initrd; any other spelling of the key beside the required word is refused,
 # since the LAST value wins. WHAT ELSE CAN ADD WORDS on a host: signed addons (*.addon.efi) and, per
 # systemd-stub's documentation, an SMBIOS type 11 io.systemd.stub.kernel-cmdline-extra. Both are measured
-# into PCR 12, which the peers attest (#218), so an appended systemd.import_credentials=yes changes PCR 12
-# and the peers refuse the unlock; and `set --esp` refuses an ESP that holds addons at all. The SMBIOS
-# case is stated from the documentation, not yet shown by a boot.
+# into PCR 12, which the peers attest (#218), and `set --esp` refuses an ESP that holds addons at all.
+# In addition (regalia-kms-dc7 G1), _ukify prepends a deterministic cpio segment carrying a byte-for-byte
+# copy of .cmdline at /usr/lib/regalia/cmdline into .initrd; the initrd refuses the boot before root attach
+# unless /proc/cmdline matches that baked copy (allowing at most one trailing newline) and /etc/fstab has
+# no non-comment lines.
 # init_on_free=1 and init_on_alloc=1: the kernel zeroes every page when it is freed and when it is handed
 # out (#221). The pre-root unlock client holds the local half, the boot session's RSA key and the volume's
 # key through the initrd phase; Go cannot erase crypto/rsa's internal copy of the key, and the Go runtime
@@ -453,9 +459,15 @@ COMPILED = "=compiled"
 # the initrd's file to it byte for byte; sign and verify hold it to the hash the record states.
 ROOT_KEY_PATH = "usr/lib/regalia/root-key.json"
 ROOT_KEY_MARK = "=root-key"
+# Baked copy of the UKI's embedded .cmdline section (regalia-kms-dc7 G1), prepended to .initrd by _ukify
+# as a deterministic uncompressed cpio segment and checked in the initrd against /proc/cmdline before root attach.
+CMDLINE_PATH = "usr/lib/regalia/cmdline"
 BOUND = {UNLOCK_BINARIES[0]: COMPILED, ROOT_KEY_PATH: ROOT_KEY_MARK}
 # the client, a password agent beside systemd-cryptsetup (#70): enabled under cryptsetup.target
 UNLOCK_ENABLED = {"etc/systemd/system/cryptsetup.target.wants/regalia-unlock.service": "/usr/lib/systemd/system/regalia-unlock.service"}
+# the initrd cryptsetup generator (regalia-kms-dc7 Option C): symlink to the multi-call regalia-unlock binary,
+# writing systemd-cryptsetup@root.service into generator.early from PCR-12-measured regalia.site.cred.
+UNLOCK_GENERATORS = {"usr/lib/systemd/system-generators/regalia-cryptsetup-generator": "/usr/bin/regalia-unlock"}
 # the module's drop-in (module-setup.sh writes exactly these bytes): the credential reset on every unit that
 # takes credentials by name
 RESET_DROPIN = ("99-regalia-no-credentials.conf", b"[Service]\nImportCredential=\nLoadCredential=\nLoadCredentialEncrypted=\n")
@@ -868,6 +880,7 @@ def ours():
         with open(os.path.join(INITRD_DIR, name), "rb") as f:
             pinned[path] = ("file", sha256(f.read()))
     pinned.update({link: ("link", target) for link, target in UNLOCK_ENABLED.items()})
+    pinned.update({link: ("link", target) for link, target in UNLOCK_GENERATORS.items()})
     for path, body in (FIREWALL_MODULES_LOAD, FILESYSTEM_MODULES_LOAD):
         pinned[path] = ("file", sha256(body))
     return pinned
@@ -1019,7 +1032,7 @@ def review_initrd_data(data, run=subprocess.run, tools=TOOLS, inventory=None, cl
     got = lines(crypttab.decode("utf-8", "replace")) if crypttab is not None else None
     if got != want:
         findings.append("etc/crypttab must hold exactly the unlock client's line (%s); it holds %s"
-                        % (want[0] if want else "?", "nothing" if got is None else (" | ".join(got) or "no line")))
+                        % (want[0] if want else "no active entries", "nothing" if got is None else (" | ".join(got) or "no line")))
     fragments = []
     try:
         real = _resolve(files, "etc/cmdline.d")
@@ -1098,6 +1111,8 @@ def review_initrd_data(data, run=subprocess.run, tools=TOOLS, inventory=None, cl
             _scan_unit(files, UNIT_DIR + "/" + name, body.decode("utf-8", "replace"), findings, scripts)
     for script in sorted(scripts):
         _scan_script(files, script, findings, seen)
+    if _resolve(files, CMDLINE_PATH) is not None:
+        findings.append("%s must not be in the base initrd: uki.py bakes it from the UKI's .cmdline section" % CMDLINE_PATH)
     # ---- layer 2: every entry, pinned ----
     state = entries(files)
     try:
@@ -1392,23 +1407,58 @@ def _image_cmdline(inputs):
     return image_cmdline(read(inputs["cmdline"], 4096), read(inputs["usr_record"], 1024 * 1024))
 
 
+def _cpio_newc(entries):
+    """Deterministic uncompressed newc cpio archive: [(path, mode, bytes)], uid=0, gid=0, mtime=0."""
+    out, ino = bytearray(), 1
+    for name, mode, data in list(entries) + [("TRAILER!!!", 0, b"")]:
+        raw = name.encode("ascii") + b"\0"
+        nlink = 2 if stat_dir(mode) else 1
+        head = b"070701" + b"".join(b"%08x" % v for v in (ino, mode, 0, 0, nlink, 0, len(data), 0, 0, 0, 0, len(raw), 0))
+        out += head + raw
+        out += b"\0" * (-len(out) % 4) + data
+        out += b"\0" * (-len(out) % 4)
+        ino += 1
+    return bytes(out)
+
+
+def cmdline_initrd_prefix(cmdline_bytes):
+    """Deterministic cpio segment prepended to .initrd so the initrd holds a byte-for-byte copy of the
+    UKI's embedded .cmdline at /usr/lib/regalia/cmdline (regalia-kms-dc7 G1)."""
+    return _cpio_newc([
+        ("usr", 0o040755, b""),
+        ("usr/lib", 0o040755, b""),
+        ("usr/lib/regalia", 0o040755, b""),
+        (CMDLINE_PATH, 0o100644, cmdline_bytes),
+    ])
+
+
+def _initrd_with_cmdline(initrd_bytes, cmdline):
+    return cmdline_initrd_prefix(cmdline.encode("ascii")) + initrd_bytes
+
+
 def _ukify(inputs, uname, output, run, tools, pcrsig=None):
-    argv = [tools["ukify"], "build", "--config", "/dev/null", "--linux", inputs["linux"], "--initrd", inputs["initrd"],
-            "--cmdline", _image_cmdline(inputs), "--os-release", "@" + inputs["os_release"], "--uname", uname,
-            "--stub", inputs["stub"], "--pcrpkey", inputs["pcrpkey"], "--output", output]
-    if inputs.get("microcode"):
-        argv += ["--microcode", inputs["microcode"]]
-    if pcrsig:
-        argv += ["--section", ".pcrsig:@" + pcrsig]
-    _run(run, argv, "ukify build")
+    cmdline = _image_cmdline(inputs)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(output) or None) as stage:
+        combined_initrd = os.path.join(stage, "initrd.img")
+        with open(combined_initrd, "wb") as f:
+            f.write(_initrd_with_cmdline(read(inputs["initrd"]), cmdline))
+        argv = [tools["ukify"], "build", "--config", "/dev/null", "--linux", inputs["linux"], "--initrd", combined_initrd,
+                "--cmdline", cmdline, "--os-release", "@" + inputs["os_release"], "--uname", uname,
+                "--stub", inputs["stub"], "--pcrpkey", inputs["pcrpkey"], "--output", output]
+        if inputs.get("microcode"):
+            argv += ["--microcode", inputs["microcode"]]
+        if pcrsig:
+            argv += ["--section", ".pcrsig:@" + pcrsig]
+        _run(run, argv, "ukify build")
     return read(output)
 
 
 def _check_sections(parts, inputs, uname):
     """Every measured section is the input it was built from. ukify decides what goes where; this is the
     check that it did what the record will say."""
-    want = {"linux": read(inputs["linux"]), "initrd": read(inputs["initrd"]), "osrel": read(inputs["os_release"], 65536),
-            "cmdline": _image_cmdline(inputs).encode("ascii"), "uname": uname.encode("ascii"),
+    cmdline = _image_cmdline(inputs)
+    want = {"linux": read(inputs["linux"]), "initrd": _initrd_with_cmdline(read(inputs["initrd"]), cmdline),
+            "osrel": read(inputs["os_release"], 65536), "cmdline": cmdline.encode("ascii"), "uname": uname.encode("ascii"),
             "pcrpkey": read(inputs["pcrpkey"], 65536)}
     if inputs.get("microcode"):
         want["ucode"] = read(inputs["microcode"])
@@ -1845,8 +1895,11 @@ def verify(image, record, public_keys, secure_boot_cert, run=subprocess.run, too
                 stream.write(content)
         _run(run, [tools["sbverify"], "--cert", cert_copy, image_copy], "checking the Secure Boot signature")
     # and the initrd it carries reviewed again, here, on the operator's machine (#198): the signatures say
-    # the reviewed record was signed, this says the bytes still pass the same rules
-    require(record["initrd_review"]["passed"] and review_initrd_data(parts["initrd"], run, tools, inventory,
+    # the reviewed record was signed, this says the bytes still pass the same rules and start with the baked .cmdline
+    prefix = cmdline_initrd_prefix(parts["cmdline"])
+    require(parts["initrd"].startswith(prefix),
+            "the image's initrd does not carry the baked command line (%s)" % CMDLINE_PATH)
+    require(record["initrd_review"]["passed"] and review_initrd_data(parts["initrd"][len(prefix):], run, tools, inventory,
                                                                      record["initrd_review"]["clients"].get(UNLOCK_BINARIES[0]),
                                                                      record["initrd_review"]["root_key"]) == record["initrd_review"],
             "the image's initrd does not pass the review its record states")

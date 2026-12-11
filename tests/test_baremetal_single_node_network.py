@@ -164,7 +164,7 @@ class BootMesh(Refuses):
         self.assertIn("# b\nPublicKey", bootnet.boot_wg_conf(cfg, three))
 
     def test_the_site_document_carries_the_owner_and_reads_back(self):
-        raw = bootcreds.site_document(self.cfg, "/dev/disk/by-partlabel/regalia-root")
+        raw = bootcreds.site_document(self.cfg, "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd")
         site, _ = bootcreds.read_site(raw)
         self.assertEqual(site["boot_mesh"]["owner"], OWNER)
         files = bootcreds.render(self.single, site, "/dev/x")

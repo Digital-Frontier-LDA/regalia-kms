@@ -246,6 +246,8 @@ def unlock_initrd(change=None, drop=()):
         files["usr/lib/systemd/system/" + unit] = (0o100644, mine(unit))
     for link, target in uki.UNLOCK_ENABLED.items():
         files[link] = (0o120777, target.encode())
+    for link, target in uki.UNLOCK_GENERATORS.items():
+        files[link] = (0o120777, target.encode())
     files.update(change or {})
     return newc([(n, mode, data) for n, (mode, data) in sorted(files.items()) if n not in drop])
 
@@ -752,6 +754,54 @@ class Build(Case):
         failing = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, b"", b"boom") if argv[0] == "ukify" else self.tools(argv, **kw)
         self.refused("ukify build failed: boom", self.build, run=failing)
 
+    def test_build_bakes_cmdline_copy_into_initrd(self):
+        """regalia-kms-dc7 G1: uki build prepends a deterministic cpio carrying .cmdline at /usr/lib/regalia/cmdline."""
+        record = self.build()
+        image = uki.read(os.path.join(self.out, "image-7.unsigned.efi"))
+        parts = uki.measured(image)
+        prefix = uki.cmdline_initrd_prefix(parts["cmdline"])
+        self.assertTrue(parts["initrd"].startswith(prefix))
+        self.assertEqual(parts["initrd"][len(prefix):], uki.read(self.inputs["initrd"]))
+        files = uki.initrd_files(parts["initrd"])
+        self.assertIn(uki.CMDLINE_PATH, files)
+        self.assertEqual(files[uki.CMDLINE_PATH][1], parts["cmdline"])
+        self.assertEqual(files[uki.CMDLINE_PATH][0], 0o100644)
+        # a base initrd that tries to smuggle usr/lib/regalia/cmdline is refused by initrd review
+        smuggled = unlock_initrd({uki.CMDLINE_PATH: (0o100644, b"smuggled")})
+        review = uki.review_initrd_data(smuggled, inventory=write_inventory(smuggled, self.d),
+                                        client_sha256=hashlib.sha256(CLIENT).hexdigest(), root_key_sha256=uki.sha256(ROOT_KEY))
+        self.assertFalse(review["passed"])
+        self.assertTrue(any(uki.CMDLINE_PATH in f for f in review["findings"]), review["findings"])
+
+    def test_build_and_sign_refuse_systemd_setenv(self):
+        """regalia-kms-dc7 G1: systemd.setenv= (any value) and SYSTEMD_* env assignments are refused at build and sign time."""
+        base = uki.read(self.inputs["cmdline"]).decode("ascii").rstrip("\n")
+        good_full = VERITY + " quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot"
+        bad_words = (
+            "systemd.setenv=FOO=bar",
+            "systemd.setenv=SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount",
+            "systemd.setenv=SYSTEMD_LOG_LEVEL=debug",
+            "rd.systemd.setenv=SYSTEMD_EFI_OPTIONS=x",
+            "systemd.setenv",
+            "SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount",
+            "SYSTEMD_LOG_LEVEL=debug",
+        )
+        for word in bad_words:
+            with self.subTest(cmdline_text=word):
+                self.refused("which a KMS host's image does not carry", uki.cmdline_text, ("%s %s" % (good_full, word)).encode())
+        # Refused at build time and at sign time even with a forged build record.
+        record = self.build()
+        for idx, word in enumerate(("systemd.setenv=SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount",
+                                    "systemd.setenv=FOO=bar",
+                                    "SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount")):
+            with self.subTest(build_sign=word):
+                bad_path = self.write("cmdline-setenv-%d" % idx, ("%s %s\n" % (base, word)).encode())
+                self.refused("which a KMS host's image does not carry", self.build, inputs={"cmdline": bad_path})
+                forged = json.loads(json.dumps(record))
+                forged["cmdline"] = "%s %s" % (record["cmdline"], word)
+                forged["inputs"]["cmdline"]["sha256"] = uki.sha256(uki.read(bad_path))
+                self.refused("which a KMS host's image does not carry", self.sign, forged, inputs=dict(self.inputs, cmdline=bad_path))
+
 
 class Sign(Case):
     def test_a_signed_image_carries_one_signature_per_phase_by_two_keys_and_verifies(self):
@@ -983,6 +1033,33 @@ class Verify(Case):
         edited_review = dict(self.record["initrd_review"], root_key=uki.sha256(b"different TEST root"))
         edited_record = dict(self.record, initrd_review=edited_review)
         self.refused("the image's initrd does not pass the review its record states", self.check, record=edited_record)
+
+    def test_verify_refuses_initrd_without_baked_cmdline_prefix(self):
+        """regalia-kms-dc7 G1: verify refuses a UKI whose .initrd lacks the exact baked .cmdline prefix."""
+        self.check()
+        parts = uki.measured(uki.read(self.image))
+        prefix = uki.cmdline_initrd_prefix(parts["cmdline"])
+        self.assertTrue(parts["initrd"].startswith(prefix))
+        raw_base = parts["initrd"][len(prefix):]
+        # Replace .initrd with raw_base (missing the baked cmdline prefix) and re-sign record/pcr11 to reach verify's prefix check.
+        orig_sections = [(n, raw_base if n == ".initrd" else c) for n, c in uki.sections(uki.read(self.image)) if n != ".pcrsig"]
+        new_parts = dict(parts, initrd=raw_base)
+        new_pcr11 = {phase: predicted(new_parts, path) for phase, path in uki.PHASE_PATHS.items()}
+        pcrsig_entries = []
+        for phase in attest.PHASES:
+            pol = uki.policy_digest(new_pcr11[phase])
+            sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key(phase, "key")],
+                                 input=bytes.fromhex(pol), capture_output=True, check=True).stdout
+            pcrsig_entries.append({"pcrs": [11], "pkfp": self.record["signed"]["pcr_signatures"][phase]["pkfp"],
+                                   "pol": pol, "sig": base64.b64encode(sig).decode()})
+        tampered = pe(orig_sections + [(".pcrsig", json.dumps({"sha256": pcrsig_entries}).encode())]) + TRAILER
+        rec = json.loads(json.dumps(self.record))
+        rec["sections"][".initrd"] = uki.sha256(raw_base)
+        rec["pcr11"] = new_pcr11
+        rec["signed"]["image_sha256"] = uki.sha256(tampered)
+        for phase in attest.PHASES:
+            rec["signed"]["pcr_signatures"][phase]["pol"] = uki.policy_digest(new_pcr11[phase])
+        self.refused("baked command line", self.check, image=self.write("no-baked-cmdline.efi", tampered), record=rec)
 
     def test_verify_reports_the_digest_of_the_record_bytes_it_verified(self):
         raw = json.dumps(self.record, indent=2).encode() + b"\n"
@@ -1532,7 +1609,7 @@ class InitrdReview(Case):
 
     def test_the_module_s_initrd_passes_and_the_record_says_so(self):
         review = self.passes(unlock_initrd())
-        self.assertEqual(review["crypttab"], "root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0")
+        self.assertIsNone(review["crypttab"])
         self.assertEqual(sorted(review["units"]), sorted(uki.UNLOCK_UNITS))
         self.assertEqual(review["clients"], {"usr/bin/regalia-unlock": hashlib.sha256(b"\x7fELF regalia-unlock").hexdigest()})
         record = self.build()
@@ -1644,15 +1721,15 @@ class InitrdReview(Case):
     def test_the_crypttab_holds_the_one_generic_line_and_nothing_else(self):
         line = b"root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0\n"
         for name, change, drop in (
-                ("an extra line", {"etc/crypttab": (0o100644, line + b"swap /dev/sda2 /dev/urandom swap\n")}, ()),
+                ("a PARTLABEL fallback line", {"etc/crypttab": (0o100644, line)}, ()),
+                ("an extra line", {"etc/crypttab": (0o100644, b"swap /dev/sda2 /dev/urandom swap\n")}, ()),
                 ("a key file", {"etc/crypttab": (0o100644, line.replace(b" none ", b" /etc/root.key "))}, ()),
-                ("tries left at the default", {"etc/crypttab": (0o100644, line.replace(b",tries=0", b""))}, ()),
                 ("the build machine's", {"etc/crypttab": (0o100644, b"sda3_crypt UUID=1234 none luks,discard\n")}, ()),
                 ("none at all", None, ("etc/crypttab",)),
                 ("a link out of the image", {"etc/crypttab": (0o120777, b"/sysroot/etc/crypttab")}, ())):
             with self.subTest(name):
                 self.refused_by(unlock_initrd(change, drop), "etc/crypttab must hold exactly the unlock client's line")
-        self.passes(unlock_initrd({"etc/crypttab": (0o100644, b"# comment\n\n" + line)}))
+        self.passes(unlock_initrd({"etc/crypttab": (0o100644, b"# comment\n\n")}))
 
     def test_our_files_are_this_repository_s_and_nothing_overrides_them(self):
         unit = "usr/lib/systemd/system/regalia-unlock.service"

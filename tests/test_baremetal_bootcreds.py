@@ -17,7 +17,7 @@ import tests.test_baremetal_heartbeat as hbt
 from tests.test_baremetal_single_node_network import single_site
 from tests.test_baremetal_membership_v5 import single5
 
-DEVICE = "/dev/disk/by-partlabel/regalia-root"
+DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
 
 
 def sign(manifest, key=hbt.ROOT, signer="root"):
@@ -64,7 +64,7 @@ class Render(unittest.TestCase):
         self.assertEqual(files, bootcreds.render(copy.deepcopy(self.m1), sitecfg.validate(bn.site()), DEVICE))
         changed = {"a peer quarantined": bootcreds.render(hbt.manifest(c="QUARANTINED"), self.cfg, DEVICE),
                    "another card": bootcreds.render(self.m1, sitecfg.validate(bn.site(nic_mac="52:54:00:12:34:57")), DEVICE),
-                   "another device": bootcreds.render(self.m1, self.cfg, "/dev/sda2")}
+                   "another device": bootcreds.render(self.m1, self.cfg, "/dev/disk/by-uuid/ffffffff-ffff-4fff-8fff-ffffffffffff")}
         for label, other in changed.items():
             with self.subTest(label):
                 self.assertNotEqual(espcreds.pcr12({n + ".cred": b for n, b in files.items()}),
@@ -220,7 +220,7 @@ class SiteDocument(unittest.TestCase):
                  "a newline": (m.canonical(good) + b"\n", "canonical"),
                  "another schema": (doc(lambda d: d.update(schema="x")), "schema must be"),
                  "an extra field": (doc(lambda d: d.update(extra=1)), "fields mismatch"),
-                 "a device with a space": (doc(lambda d: d.update(device="a b")), "device must be a plain path"),
+                 "a device with a space": (doc(lambda d: d.update(device="a b")), "device must be /dev/disk/by-uuid/"),
                  "no boot_mesh": (doc(lambda d: d.update(boot_mesh=None)), "must not be null"),
                  "an upper-case MAC": (doc(lambda d: d["boot_mesh"].update(nic_mac="52:54:00:AB:CD:01")), "nic_mac must be a unicast MAC"),
                  "a gateway off the link": (doc(lambda d: d["boot_mesh"].update(prefix=24, gateway="192.0.3.1")), "gateway must be another address"),

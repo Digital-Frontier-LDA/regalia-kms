@@ -77,16 +77,18 @@ func (f *fakeFS) ask(n int, id string, notAfter uint64) Request {
 	return Request{Path: path, Socket: socket, PID: 400 + n, ID: id, NotAfter: notAfter}
 }
 
+const testRootID = "cryptsetup:/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
+
 func TestOnlyTheRootVolumesRequestIsFound(t *testing.T) {
 	f := newFake()
-	f.ask(1, "cryptsetup:/dev/disk/by-partlabel/regalia-data", 0)  // another volume
-	f.ask(2, "systemd-ask-password:pin", 0)                        // not cryptsetup at all
-	f.ask(3, "cryptsetup:/dev/disk/by-partlabel/regalia-root2", 0) // a prefix of the id is not the id
-	if r, err := Find(f.fs(), Dir, RootID); r != nil || err != nil {
+	f.ask(1, "cryptsetup:/dev/disk/by-uuid/ffffffff-ffff-4fff-8fff-ffffffffffff", 0) // another volume
+	f.ask(2, "systemd-ask-password:pin", 0)                                          // not cryptsetup at all
+	f.ask(3, testRootID+"2", 0)                                                      // a prefix of the id is not the id
+	if r, err := Find(f.fs(), Dir, testRootID); r != nil || err != nil {
 		t.Fatalf("found %v, %v among other volumes' requests", r, err)
 	}
-	want := f.ask(4, RootID, 0)
-	r, err := Find(f.fs(), Dir, RootID)
+	want := f.ask(4, testRootID, 0)
+	r, err := Find(f.fs(), Dir, testRootID)
 	if err != nil || r == nil || *r != want {
 		t.Fatalf("found %+v, %v; not %+v", r, err, want)
 	}
@@ -121,16 +123,16 @@ func TestARequestIsNotAnsweredThroughASocketThatIsNotRequesters(t *testing.T) {
 		"no Socket=": func(f *fakeFS, r Request) {
 			f.files[r.Path] = []byte(strings.Replace(string(f.files[r.Path]), "Socket=", "Sock=", 1))
 		},
-		"Id= given twice": func(f *fakeFS, r Request) { f.files[r.Path] = append(f.files[r.Path], []byte("Id="+RootID+"\n")...) },
+		"Id= given twice": func(f *fakeFS, r Request) { f.files[r.Path] = append(f.files[r.Path], []byte("Id="+testRootID+"\n")...) },
 		"Id= outside [Ask]": func(f *fakeFS, r Request) {
 			f.files[r.Path] = []byte(strings.Replace(string(f.files[r.Path]), "Id=", "[Other]\nId=", 1))
 		},
 	}
 	for name, change := range cases {
 		f := newFake()
-		r := f.ask(1, RootID, 1_500_000_000)
+		r := f.ask(1, testRootID, 1_500_000_000)
 		change(f, r)
-		if found, _ := Find(f.fs(), Dir, RootID); found != nil {
+		if found, _ := Find(f.fs(), Dir, testRootID); found != nil {
 			t.Errorf("%s: found %+v", name, found)
 		}
 	}
@@ -139,8 +141,8 @@ func TestARequestIsNotAnsweredThroughASocketThatIsNotRequesters(t *testing.T) {
 func TestNoDeadlineAndADeadlineToCome(t *testing.T) {
 	for _, notAfter := range []uint64{0, math.MaxUint64, 1_000_000_001} {
 		f := newFake()
-		f.ask(1, RootID, notAfter)
-		if r, err := Find(f.fs(), Dir, RootID); r == nil || err != nil {
+		f.ask(1, testRootID, notAfter)
+		if r, err := Find(f.fs(), Dir, testRootID); r == nil || err != nil {
 			t.Errorf("NotAfter=%d: not found (%v)", notAfter, err)
 		}
 	}
@@ -152,8 +154,8 @@ func TestAnUnreadableClockLeavesOnlyRequestsWithoutADeadline(t *testing.T) {
 	for notAfter, live := range map[uint64]bool{0: true, math.MaxUint64: true, 1_500_000_000: false} {
 		f := newFake()
 		f.now = math.MaxUint64
-		f.ask(1, RootID, notAfter)
-		if r, _ := Find(f.fs(), Dir, RootID); (r != nil) != live {
+		f.ask(1, testRootID, notAfter)
+		if r, _ := Find(f.fs(), Dir, testRootID); (r != nil) != live {
 			t.Errorf("NotAfter=%d with no clock: found %v", notAfter, r)
 		}
 	}
@@ -161,23 +163,23 @@ func TestAnUnreadableClockLeavesOnlyRequestsWithoutADeadline(t *testing.T) {
 
 func TestTwoRequestsForTheRootAreNeitherAnswered(t *testing.T) {
 	f := newFake()
-	f.ask(1, RootID, 0)
-	f.ask(2, RootID, 0)
-	if r, err := Find(f.fs(), Dir, RootID); r != nil || err == nil {
+	f.ask(1, testRootID, 0)
+	f.ask(2, testRootID, 0)
+	if r, err := Find(f.fs(), Dir, testRootID); r != nil || err == nil {
 		t.Errorf("found %v, %v", r, err)
 	}
 }
 
 func TestNoDirectoryIsNoRequest(t *testing.T) {
 	f := newFake()
-	if r, err := Find(f.fs(), "/run/nothing", RootID); r != nil || err != nil {
+	if r, err := Find(f.fs(), "/run/nothing", testRootID); r != nil || err != nil {
 		t.Errorf("%v, %v", r, err)
 	}
 }
 
 func TestAPendingRequestIsGoneOnceAnswered(t *testing.T) {
 	f := newFake()
-	r := f.ask(1, RootID, 0)
+	r := f.ask(1, testRootID, 0)
 	if !Pending(f.fs(), r) {
 		t.Fatal("a request just made is not pending")
 	}
@@ -189,7 +191,7 @@ func TestAPendingRequestIsGoneOnceAnswered(t *testing.T) {
 
 func TestTheAnswerIsAPlusAndThePassphraseOnly(t *testing.T) {
 	f := newFake()
-	r := f.ask(1, RootID, 0)
+	r := f.ask(1, testRootID, 0)
 	key := []byte("dGhlIHJvb3Qgdm9sdW1lJ3Mga2V5LCA0NCBieXRlcy4=") // 44 bytes of base64, as the client's key is
 	if err := Answer(f.fs(), r, key); err != nil {
 		t.Fatal(err)

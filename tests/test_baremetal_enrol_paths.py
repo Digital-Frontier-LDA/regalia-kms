@@ -102,9 +102,12 @@ class Paths(unittest.TestCase):
         self.keys += 1
         return bytearray(b"recovery key")
 
+    TEST_DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
+
     def paths(self, aks=None):
         with unittest.mock.patch.object(enrolpeer, "request_path", self.request_path):
-            return enrol.enrol_paths(self.dir, self.esp, self.recovery, aks=aks or (lambda config: {"b": "ok", "c": "ok"}),
+            return enrol.enrol_paths(self.dir, self.esp, self.recovery, device=self.TEST_DEVICE,
+                                     aks=aks or (lambda config: {"b": "ok", "c": "ok"}),
                                      out=io.StringIO(), config_path="/etc/regalia/node.json")
 
     def state(self, step):
@@ -120,7 +123,7 @@ class Paths(unittest.TestCase):
         self.assertEqual([a[0] for a in self.asked], ["b", "c"])
         for peer, session, given, sealed_local, device, key in self.asked:
             self.assertEqual((session, given, sealed_local, device, key),
-                             (("5e" * 32, b"session key"), local, self.sealed_local, enrol.ROOT_DEVICE, b"recovery key"))
+                             (("5e" * 32, b"session key"), local, self.sealed_local, self.TEST_DEVICE, b"recovery key"))
         self.assertEqual(self.keys, 1, "the recovery key is asked for once")
         self.assertEqual(self.given[0], bytearray(len(b"recovery key")), "and zeroed once used")
         self.assertFalse(os.path.exists(self.local()))

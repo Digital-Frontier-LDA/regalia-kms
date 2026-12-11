@@ -11,7 +11,7 @@ import unittest.mock
 from deploy.baremetal import bootcreds, node, sitecfg
 import tests.test_baremetal_bootnet as bn
 
-DEVICE = "/dev/disk/by-partlabel/regalia-root"
+DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
 
 
 class FakeNode:

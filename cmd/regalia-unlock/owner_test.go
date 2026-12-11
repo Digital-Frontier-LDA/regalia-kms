@@ -21,7 +21,7 @@ func ownerKeyPair(t *testing.T, seed byte) (ed25519.PublicKey, ed25519.PrivateKe
 
 // singleConfig is a single-node boot configuration: one peer, the owner, and these owner keys.
 func singleConfig(keys ...ed25519.PublicKey) *bootConfig {
-	config := &bootConfig{Schema: bootSingleSchema, Topology: singleNode, NodeID: "alder", Device: "/dev/disk/by-partlabel/root", PCRs: []int{7, 11},
+	config := &bootConfig{Schema: bootSingleSchema, Topology: singleNode, NodeID: "alder", Device: testRootDevice, PCRs: []int{7, 11},
 		Peers: []pin{{NodeID: ownerPeer, Endpoint: "192.0.2.9:7443"}}}
 	for _, k := range keys {
 		config.OwnerKeys = append(config.OwnerKeys, ownerKey{Alg: "ed25519", Key: hex.EncodeToString(k)})
@@ -35,7 +35,7 @@ func singleJSON(keys ...ed25519.PublicKey) string {
 	for _, k := range keys {
 		owners = append(owners, `{"alg":"ed25519","key":"`+hex.EncodeToString(k)+`"}`)
 	}
-	return `{"device":"/dev/disk/by-partlabel/root","node_id":"alder","owner_keys":[` + strings.Join(owners, ",") +
+	return `{"device":"` + testRootDevice + `","node_id":"alder","owner_keys":[` + strings.Join(owners, ",") +
 		`],"pcrs":[7,11],"peers":[{"endpoint":"192.0.2.9:7443","node_id":"owner"}],"schema":"regalia.unlock-boot/v2","topology":"single-node"}`
 }
 
@@ -140,7 +140,7 @@ func TestTheSingleNodeBootConfigurationIsRefusedUnlessExact(t *testing.T) {
 		"owner_keys[0].key must be 64 lowercase ":  func(c *bootConfig) { c.OwnerKeys[0].Key = c.OwnerKeys[0].Key[:62] },
 		"node_id is not a node ID":                 func(c *bootConfig) { c.NodeID = ownerPeer },
 		"pcrs must be an ascending list":           func(c *bootConfig) { c.PCRs = []int{11, 7} },
-		"device must be a plain path":              func(c *bootConfig) { c.Device = "/dev/sda3; reboot" },
+		"device must be /dev/disk/by-uuid/":        func(c *bootConfig) { c.Device = "/dev/sda3; reboot" },
 		"schema must be regalia.unlock-boot/v1 or": func(c *bootConfig) { c.Schema = "regalia.unlock-boot/v3" },
 	} {
 		config := singleConfig(one, two)
@@ -176,7 +176,7 @@ func TestTheSingleNodeBootConfigurationIsRefusedUnlessExact(t *testing.T) {
 	// member names exactly as the reference client reads them: no other case, none twice, and no null as a PCR
 	for _, text := range []string{
 		strings.Replace(good, `"device":`, `"DEVICE":`, 1),
-		strings.Replace(good, `"device":"/dev/disk/by-partlabel/root"`, `"device":"/dev/disk/by-partlabel/root","device":"/dev/disk/by-partlabel/other"`, 1),
+		strings.Replace(good, `"device":"`+testRootDevice+`"`, `"device":"`+testRootDevice+`","device":"/dev/disk/by-uuid/ffffffff-ffff-4fff-8fff-ffffffffffff"`, 1),
 		strings.Replace(good, `{"alg":"ed25519"`, `{"ALG":"ed25519"`, 1),
 		strings.Replace(good, `{"alg":"ed25519"`, `{"alg":"ed25519","alg":"ed25519"`, 1),
 		strings.Replace(good, `"node_id":"owner"}`, `"NODE_ID":"owner"}`, 1),
