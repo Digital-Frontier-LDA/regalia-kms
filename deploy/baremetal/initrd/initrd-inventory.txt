@@ -15,7 +15,7 @@
 # --add regalia-unlock --add-drivers "dm-verity erofs", DRACUT_NO_MKNOD=1, so no dev/* nodes and no hard links), the client compiled by it from this
 # repository's cmd/regalia-unlock (CGO_ENABLED=0, -trimpath, -buildvcs=false, the go.mod Go release). The initrd's
 # sha256 moves with the client's source; every builder CI runs gets the same one (initrd-reproducible).
-ours regalia-kms f 0644 0:0 etc/crypttab 71ce00157d1a94a11ba7ecd31064ec77926aa804e866597412723a334b8912ce
+ours regalia-kms f 0644 0:0 etc/crypttab 132735608c42fb43077674ab8948485aae0fa9beae8cec88fcb1925fd97f831e
 ours regalia-kms l 0777 0:0 etc/systemd/system/cryptsetup.target.wants/regalia-unlock.service /usr/lib/systemd/system/regalia-unlock.service
 ours regalia-kms f 0755 0:0 usr/bin/regalia-unlock =compiled
 ours regalia-kms f 0644 0:0 usr/lib/modules-load.d/regalia-filesystems.conf c719487f41f96e2b37939c05f50476576c86ff671d7473a09494bbe40a863ead
@@ -24,7 +24,7 @@ ours regalia-kms f 0644 0:0 usr/lib/regalia/root-key.json =root-key
 ours regalia-kms f 0755 0:0 usr/lib/regalia/wg-boot 46bba2722bf515a57754d72efdb89c5fe7b354e80a2414c69de277525899e275
 ours regalia-kms l 0777 0:0 usr/lib/systemd/system-generators/regalia-cryptsetup-generator /usr/bin/regalia-unlock
 ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-boot-render.service ee3f80862b52c8de60d912050166f6ecfe58919487b1e6b64388a9acebc4acd2
-ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-unlock.service 49ca760549d197ab1a4aed99ac4ed6100b6116837f001101c0a056f1c06267bd
+ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-unlock.service 12fe29705ad3215b881a175129514f4a44004eec26fd130b0595f396bbfed41d
 ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-wg-boot.service e694637964649652c37b0ba5863bc5645ee91cc2e9ebccc92378c47fdcc1d896
 ours regalia-kms f 0644 0:0 usr/lib/systemd/system/systemd-cryptsetup@.service.d/99-regalia-no-credentials.conf dd201bf4c2811719633fd27a1134f32d17a74430f4f7dbcb2360fb90a1f72900
 ours regalia-kms f 0644 0:0 usr/lib/systemd/system/systemd-journald.service.d/99-regalia-no-credentials.conf dd201bf4c2811719633fd27a1134f32d17a74430f4f7dbcb2360fb90a1f72900
