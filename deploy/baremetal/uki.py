@@ -1023,7 +1023,7 @@ def review_initrd_data(data, run=subprocess.run, tools=TOOLS, inventory=None, cl
     got = lines(crypttab.decode("utf-8", "replace")) if crypttab is not None else None
     if got != want:
         findings.append("etc/crypttab must hold exactly the unlock client's line (%s); it holds %s"
-                        % (want[0] if want else "?", "nothing" if got is None else (" | ".join(got) or "no line")))
+                        % (want[0] if want else "no active entries", "nothing" if got is None else (" | ".join(got) or "no line")))
     fragments = []
     try:
         real = _resolve(files, "etc/cmdline.d")

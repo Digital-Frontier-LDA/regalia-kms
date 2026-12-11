@@ -83,6 +83,12 @@ func run(arguments []string, diagnostics io.Writer) (status int) {
 	if len(arguments) > 0 && arguments[0] == "-cryptsetup-refuse" {
 		return runCryptsetupRefuse(arguments, diagnostics)
 	}
+	if len(arguments) > 0 && arguments[0] == "-pin-root-device" {
+		return runPinRootDevice(arguments, os.Stdout, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-cryptsetup-attach" {
+		return runCryptsetupAttach(arguments, os.Stdout, diagnostics)
+	}
 	if len(arguments) > 0 && arguments[0] == "-cryptsetup-generator" {
 		return runCryptsetupGenerator(arguments[1:], diagnostics)
 	}
@@ -133,22 +139,23 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if o.requestID == "" {
-		o.requestID = askpass.RequestID(config.Device)
-	}
 	local, err := localContribution(os.Getenv("CREDENTIALS_DIRECTORY"))
 	if err != nil {
 		return err
 	}
 	defer wipe(local) // on every path that does not reach the agent; from there, unlocker.forget
-	disk, err := os.Open(config.Device)
+	pinPath := os.Getenv(rootDevicePinEnvVar)
+	disk, effectiveDevice, err := openRootDeviceForAgent(config.Device, pinPath, realPinEnv(pinPath, out, diagnostics))
 	if err != nil {
-		return errors.New("cannot open " + config.Device)
+		return err
+	}
+	if o.requestID == "" {
+		o.requestID = askpass.RequestID(effectiveDevice)
 	}
 	paths, skipped, err := pathTokens(disk, config.NodeID)
 	disk.Close()
 	if err != nil {
-		return fmt.Errorf("%s: %w", config.Device, err)
+		return fmt.Errorf("%s: %w", effectiveDevice, err)
 	}
 	for _, reason := range skipped {
 		fmt.Fprintln(diagnostics, "regalia-unlock: "+reason)

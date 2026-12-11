@@ -1534,7 +1534,7 @@ class InitrdReview(Case):
 
     def test_the_module_s_initrd_passes_and_the_record_says_so(self):
         review = self.passes(unlock_initrd())
-        self.assertEqual(review["crypttab"], "root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0")
+        self.assertIsNone(review["crypttab"])
         self.assertEqual(sorted(review["units"]), sorted(uki.UNLOCK_UNITS))
         self.assertEqual(review["clients"], {"usr/bin/regalia-unlock": hashlib.sha256(b"\x7fELF regalia-unlock").hexdigest()})
         record = self.build()
@@ -1646,15 +1646,15 @@ class InitrdReview(Case):
     def test_the_crypttab_holds_the_one_generic_line_and_nothing_else(self):
         line = b"root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0\n"
         for name, change, drop in (
-                ("an extra line", {"etc/crypttab": (0o100644, line + b"swap /dev/sda2 /dev/urandom swap\n")}, ()),
+                ("a PARTLABEL fallback line", {"etc/crypttab": (0o100644, line)}, ()),
+                ("an extra line", {"etc/crypttab": (0o100644, b"swap /dev/sda2 /dev/urandom swap\n")}, ()),
                 ("a key file", {"etc/crypttab": (0o100644, line.replace(b" none ", b" /etc/root.key "))}, ()),
-                ("tries left at the default", {"etc/crypttab": (0o100644, line.replace(b",tries=0", b""))}, ()),
                 ("the build machine's", {"etc/crypttab": (0o100644, b"sda3_crypt UUID=1234 none luks,discard\n")}, ()),
                 ("none at all", None, ("etc/crypttab",)),
                 ("a link out of the image", {"etc/crypttab": (0o120777, b"/sysroot/etc/crypttab")}, ())):
             with self.subTest(name):
                 self.refused_by(unlock_initrd(change, drop), "etc/crypttab must hold exactly the unlock client's line")
-        self.passes(unlock_initrd({"etc/crypttab": (0o100644, b"# comment\n\n" + line)}))
+        self.passes(unlock_initrd({"etc/crypttab": (0o100644, b"# comment\n\n")}))
 
     def test_our_files_are_this_repository_s_and_nothing_overrides_them(self):
         unit = "usr/lib/systemd/system/regalia-unlock.service"

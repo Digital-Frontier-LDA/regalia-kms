@@ -893,9 +893,8 @@ class Units(unittest.TestCase):
         Id it makes of the source device; the client answers that request and no other (its Go constant and the
         Python's are one), and the key socket and its relay are gone."""
         with open(os.path.join(REPO, "deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab")) as f:
-            name, source, key_file, options = [l.split() for l in f if l.strip() and not l.startswith("#")][0]
-        self.assertEqual((name, source, key_file), ("root", "PARTLABEL=regalia-root", "none"))
-        self.assertEqual(options.split(","), ["luks", "x-initrd.attach", "tries=0", "timeout=0", "x-systemd.device-timeout=0"])
+            entries = [l.split() for l in f if l.strip() and not l.startswith("#")]
+        self.assertEqual(entries, [])
         # Option C (regalia-kms-dc7, C1): ask-password Id= derives dynamically from the validated LUKS2 UUID device
         sample = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
         self.assertEqual(unlock.root_request(sample), "cryptsetup:" + sample)
@@ -1016,7 +1015,7 @@ class Units(unittest.TestCase):
         self.assertIn("printf '[Service]\\nImportCredential=\\nLoadCredential=\\nLoadCredentialEncrypted=\\n'", install)
         with open(os.path.join(here, "dracut/90regalia-unlock/crypttab")) as f:
             lines = [l.split() for l in f if l.strip() and not l.startswith("#")]
-        self.assertEqual(lines, [["root", "PARTLABEL=regalia-root", "none", "luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0"]])
+        self.assertEqual(lines, [])
         with open(os.path.join(here, "wg-boot")) as f:
             script = f.read()
         # every program the script runs is in the image: a check that runs a missing tool fails OPEN (seen: grep).

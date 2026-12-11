@@ -4,7 +4,8 @@
 # answers the same request once a peer has given its half. Whichever answers first wins. Until a peer
 # helps it asks again, at a capped backoff (2 s doubling to 60 s), for as long as the initrd lasts: a node
 # that boots during a blackout unlocks by itself when a peer comes back, the recovery key at the console
-# all along. It answers ONLY the root volume's request (Id=cryptsetup:/dev/disk/by-partlabel/regalia-root),
+# all along. It answers ONLY the root volume's request (derived from the validated LUKS2 UUID device
+# pinned at boot by regalia-root-device.service),
 # and if it fails or is never started the console prompt is untouched: the two are independent agents.
 #
 # systemd unseals the local half of the disk credential with the TPM (LoadCredentialEncrypted=). On another
@@ -26,6 +27,10 @@ After=tpm2.target systemd-pcrphase-initrd.service
 Wants=regalia-wg-boot.service
 After=regalia-wg-boot.service
 # its boot configuration, rendered from the verified membership chain (#66 B3)
+# Ordering on the validated root LUKS2 UUID .device unit and regalia-root-device.service is added by
+# regalia-cryptsetup-generator via generator.early/regalia-unlock.service.d/50-root-device.conf so the
+# agent never starts before udev publishes the root UUID link and always opens the same resolved disk
+# as systemd-cryptsetup (regalia-kms-dc7).
 Requires=regalia-boot-render.service
 After=regalia-boot-render.service
 # it holds the local half and the boot session's private key: it does not outlive the initrd
