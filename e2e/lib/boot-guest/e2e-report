@@ -286,6 +286,12 @@ if [ -f /run/regalia-root-device ]; then
 else
     echo "REGALIA-E2E-ROOT-PIN absent" > /dev/console
 fi
+verify_journal="$(journalctl -b -u regalia-root-verify.service -o cat --no-pager 2>/dev/null | grep -m1 'verified root mapping' || true)"
+if [ -n "$verify_journal" ]; then
+    echo "REGALIA-E2E-ROOT-VERIFY $verify_journal" > /dev/console
+else
+    echo "REGALIA-E2E-ROOT-VERIFY absent" > /dev/console
+fi
 dm=none; slaves=""
 if [ -e /dev/mapper/root ]; then
     dm="$(basename "$(readlink -f /dev/mapper/root)")"

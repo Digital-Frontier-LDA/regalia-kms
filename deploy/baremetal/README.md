@@ -1604,6 +1604,9 @@ Therefore the UKI and `regalia.site.cred` MUST change together on an existing ho
 3. Publish a signed measurements document / manifest epoch that approves the new measurement set pairing the new UKI's PCR 11 with the new PCR 12 (keeping the legacy UKI + legacy PCR 12 set accepted until every host has cut over).
 4. On the host, install the new UKI and replace `loader/credentials/regalia.site.cred` on the ESP together before rebooting — never reboot onto the new UKI with the legacy `PARTLABEL` credential, and never replace `regalia.site.cred` while still booting the old UKI. If a host boots with a mismatched pair, unattended unlock refuses (and the new UKI refuses a legacy `PARTLABEL` credential even before cryptsetup), requiring restoring the matching UKI + `regalia.site.cred` pair on the ESP or console recovery.
 
+**Root-device pin threat model**: physical access during the initrd boot window — such as a same-UUID disk hot-swap or kernel `major:minor` device-number reuse after hot removal — is a DoS-only residual (or a burned boot session), never key release or a booted attacker `/var`. The derived LUKS2 passphrase opens only the real volume's enrolled keyslot, and obtaining the remote half still requires a peer-verified TPM quote over PCRs 7, 11, and 12 or the owner's card. Pinning the resolved block device (`/dev/block/<maj>:<min>`) and verifying the dm mapping's backing slave after attach are defence in depth.
+The post-attach answer gate is tracked as Part 1b.
+
 Run it by its absolute path under `python3 -I`: nothing from the working directory, the environment or the user site
 reaches the module path, and the tool adds the checkout it lives in (found from its own file, never the working
 directory). It writes into DIR (made 0700, or an existing empty directory; every file 0600, every name `TEST-…`): the card
