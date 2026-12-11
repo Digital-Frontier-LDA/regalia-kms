@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -24,14 +25,19 @@ type rootDevicePin struct {
 
 type pinEnv struct {
 	pinPath      string
+	devBlockDir  string
+	mapperPath   string
+	sysfsRoot    string
 	evalSymlinks func(string) (string, error)
 	stat         func(string) (os.FileInfo, error)
 	lstat        func(string) (os.FileInfo, error)
 	readFile     func(string) ([]byte, error)
+	readDir      func(string) ([]os.DirEntry, error)
 	writeAtomic  func(dir, name, content string) error
 	open         func(string) (*os.File, error)
 	statFD       func(*os.File) (os.FileInfo, error)
-	execve       func(argv0 string, argv []string, envv []string) error
+	runCmd       func(name string, args ...string) error
+	beforeAttach func() error
 	euid         func() int
 	requireBlock bool
 	stdout       io.Writer
@@ -41,14 +47,24 @@ type pinEnv struct {
 func realPinEnv(pinPath string, stdout, stderr io.Writer) pinEnv {
 	return pinEnv{
 		pinPath:      pinPath,
+		devBlockDir:  "/dev/block",
+		mapperPath:   "/dev/mapper/root",
+		sysfsRoot:    "/sys",
 		evalSymlinks: filepath.EvalSymlinks,
 		stat:         os.Stat,
 		lstat:        os.Lstat,
 		readFile:     os.ReadFile,
+		readDir:      os.ReadDir,
 		writeAtomic:  writeFile,
 		open:         os.Open,
 		statFD:       func(f *os.File) (os.FileInfo, error) { return f.Stat() },
-		execve:       syscall.Exec,
+		runCmd: func(name string, args ...string) error {
+			cmd := exec.Command(name, args...)
+			cmd.Stdin = os.Stdin
+			cmd.Stdout = stdout
+			cmd.Stderr = stderr
+			return cmd.Run()
+		},
 		euid:         os.Geteuid,
 		requireBlock: true,
 		stdout:       stdout,
@@ -82,6 +98,35 @@ func devMajorMinor(info os.FileInfo, requireBlock bool) (string, error) {
 		return fmt.Sprintf("%d:%d", devMajor(rdev), devMinor(rdev)), nil
 	}
 	return fmt.Sprintf("file:%d:%d", uint64(st.Dev), uint64(st.Ino)), nil
+}
+
+func validMajorMinor(rdev string) bool {
+	maj, min, ok := strings.Cut(rdev, ":")
+	if !ok || maj == "" || min == "" {
+		return false
+	}
+	for _, part := range []string{maj, min} {
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func pinnedDevicePath(pin *rootDevicePin, env pinEnv) (string, error) {
+	if validMajorMinor(pin.Rdev) {
+		dir := env.devBlockDir
+		if dir == "" {
+			dir = "/dev/block"
+		}
+		return filepath.Join(dir, pin.Rdev), nil
+	}
+	if !env.requireBlock && strings.HasPrefix(pin.Rdev, "file:") {
+		return pin.Realpath, nil
+	}
+	return "", fmt.Errorf("invalid pinned root device rdev %q", pin.Rdev)
 }
 
 func validPinnedRealpath(path string, requireBlock bool) bool {
@@ -164,34 +209,123 @@ func readRootDevicePin(expectedDevice string, env pinEnv) (*rootDevicePin, error
 	if len(seen) != 3 || pin.Device != expectedDevice || !validPinnedRealpath(pin.Realpath, env.requireBlock) || pin.Rdev == "" {
 		return nil, fmt.Errorf("root device pin %s does not match %s", env.pinPath, expectedDevice)
 	}
+	if env.requireBlock && !validMajorMinor(pin.Rdev) {
+		return nil, fmt.Errorf("root device pin %s has invalid rdev %q", env.pinPath, pin.Rdev)
+	}
 	return &pin, nil
 }
 
-// attachPinnedRootDevice verifies the pinned backing block device still has the recorded major:minor
-// and replaces this process with systemd-cryptsetup attach on that exact backing device node.
+// verifyMappingSlave inspects sysfs for the opened dm mapping's backing slave and requires that
+// it has exactly one slave whose major:minor equals the pinned device identity.
+func verifyMappingSlave(pin *rootDevicePin, env pinEnv) error {
+	mapperPath := env.mapperPath
+	if mapperPath == "" {
+		mapperPath = "/dev/mapper/root"
+	}
+	sysfsRoot := env.sysfsRoot
+	if sysfsRoot == "" {
+		sysfsRoot = "/sys"
+	}
+	resolved, err := env.evalSymlinks(mapperPath)
+	if err != nil {
+		return fmt.Errorf("cannot resolve mapped root %s: %w", mapperPath, err)
+	}
+	var slavesDir string
+	if base := filepath.Base(resolved); strings.HasPrefix(base, "dm-") {
+		slavesDir = filepath.Join(sysfsRoot, "block", base, "slaves")
+	} else {
+		info, err := env.stat(resolved)
+		if err != nil {
+			return fmt.Errorf("cannot stat mapped root %s: %w", resolved, err)
+		}
+		dmRdev, err := devMajorMinor(info, env.requireBlock)
+		if err != nil {
+			return fmt.Errorf("mapped root %s: %w", resolved, err)
+		}
+		slavesDir = filepath.Join(sysfsRoot, "dev", "block", dmRdev, "slaves")
+	}
+	entries, err := env.readDir(slavesDir)
+	if err != nil {
+		return fmt.Errorf("cannot read slaves of %s: %w", mapperPath, err)
+	}
+	if len(entries) != 1 {
+		return fmt.Errorf("mapped root %s expected 1 backing slave, got %d", mapperPath, len(entries))
+	}
+	devRaw, err := env.readFile(filepath.Join(slavesDir, entries[0].Name(), "dev"))
+	if err != nil {
+		return fmt.Errorf("cannot read backing slave identity for %s: %w", mapperPath, err)
+	}
+	slaveRdev := strings.TrimSpace(string(devRaw))
+	if slaveRdev != pin.Rdev {
+		return fmt.Errorf("mapped root %s backing device mismatch: got %s, want %s", mapperPath, slaveRdev, pin.Rdev)
+	}
+	return nil
+}
+
+// attachPinnedRootDevice verifies the pinned backing block device still has the recorded major:minor,
+// hands systemd-cryptsetup the non-repointable /dev/block/<maj>:<min> path (never the by-uuid symlink),
+// and verifies after attach that the resulting dm mapping's slave equals the pinned major:minor
+// (closing the mapping and refusing on any mismatch).
 func attachPinnedRootDevice(device string, env pinEnv) error {
 	pin, err := readRootDevicePin(device, env)
 	if err != nil {
 		return err
 	}
-	info, err := env.stat(pin.Realpath)
+	pinnedPath, err := pinnedDevicePath(pin, env)
 	if err != nil {
-		return fmt.Errorf("cannot stat pinned root device %s: %w", pin.Realpath, err)
+		return err
+	}
+	f, err := env.open(pinnedPath)
+	if err != nil {
+		return fmt.Errorf("cannot open pinned root device %s: %w", pinnedPath, err)
+	}
+	info, err := env.statFD(f)
+	f.Close()
+	if err != nil {
+		return fmt.Errorf("cannot stat pinned root device %s: %w", pinnedPath, err)
 	}
 	rdev, err := devMajorMinor(info, env.requireBlock)
 	if err != nil {
-		return fmt.Errorf("%s: %w", pin.Realpath, err)
+		return fmt.Errorf("%s: %w", pinnedPath, err)
 	}
 	if rdev != pin.Rdev {
-		return fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pin.Realpath, rdev, pin.Rdev)
+		return fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pinnedPath, rdev, pin.Rdev)
 	}
-	fmt.Fprintf(env.stderr, "regalia-unlock: attaching root from %s (%s) via %s\n", pin.Realpath, pin.Rdev, stubSiteCredential)
-	return env.execve(cryptsetupBinary, []string{cryptsetupBinary, "attach", "root", pin.Realpath, "none", cryptsetupOptions}, os.Environ())
+	resolved, err := env.evalSymlinks(device)
+	if err != nil {
+		return fmt.Errorf("cannot resolve %s: %w", device, err)
+	}
+	curInfo, err := env.stat(resolved)
+	if err != nil {
+		return fmt.Errorf("cannot stat %s: %w", resolved, err)
+	}
+	curRdev, err := devMajorMinor(curInfo, env.requireBlock)
+	if err != nil {
+		return fmt.Errorf("%s: %w", resolved, err)
+	}
+	if curRdev != pin.Rdev {
+		return fmt.Errorf("root device %s changed from pinned %s to %s", device, pin.Rdev, curRdev)
+	}
+	if env.beforeAttach != nil {
+		if err := env.beforeAttach(); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(env.stderr, "regalia-unlock: attaching root from %s (%s)\n", pinnedPath, pin.Rdev)
+	if err := env.runCmd(cryptsetupBinary, "attach", "root", pinnedPath, "none", cryptsetupOptions); err != nil {
+		return err
+	}
+	if err := verifyMappingSlave(pin, env); err != nil {
+		_ = env.runCmd(cryptsetupBinary, "detach", "root")
+		return err
+	}
+	return nil
 }
 
 // openRootDeviceForAgent opens the root volume for LUKS2 header inspection. When pinPath is set
-// (the initrd service path via REGALIA_ROOT_DEVICE_PIN), it opens the exact backing device pinned
-// for cryptsetup and verifies the opened file descriptor's major:minor matches, refusing any mismatch.
+// (the initrd service path via REGALIA_ROOT_DEVICE_PIN), it opens the exact /dev/block/<maj>:<min>
+// device pinned for cryptsetup and verifies the opened file descriptor's major:minor matches,
+// refusing any mismatch.
 func openRootDeviceForAgent(expectedDevice, pinPath string, env pinEnv) (*os.File, string, error) {
 	if pinPath == "" {
 		f, err := env.open(expectedDevice)
@@ -205,25 +339,29 @@ func openRootDeviceForAgent(expectedDevice, pinPath string, env pinEnv) (*os.Fil
 	if err != nil {
 		return nil, "", err
 	}
-	f, err := env.open(pin.Realpath)
+	pinnedPath, err := pinnedDevicePath(pin, env)
 	if err != nil {
-		return nil, "", errors.New("cannot open " + pin.Realpath)
+		return nil, "", err
+	}
+	f, err := env.open(pinnedPath)
+	if err != nil {
+		return nil, "", errors.New("cannot open " + pinnedPath)
 	}
 	info, err := env.statFD(f)
 	if err != nil {
 		f.Close()
-		return nil, "", fmt.Errorf("cannot stat opened %s: %w", pin.Realpath, err)
+		return nil, "", fmt.Errorf("cannot stat opened %s: %w", pinnedPath, err)
 	}
 	rdev, err := devMajorMinor(info, env.requireBlock)
 	if err != nil {
 		f.Close()
-		return nil, "", fmt.Errorf("%s: %w", pin.Realpath, err)
+		return nil, "", fmt.Errorf("%s: %w", pinnedPath, err)
 	}
 	if rdev != pin.Rdev {
 		f.Close()
-		return nil, "", fmt.Errorf("opened root device %s identity mismatch: got %s, want %s", pin.Realpath, rdev, pin.Rdev)
+		return nil, "", fmt.Errorf("opened root device %s identity mismatch: got %s, want %s", pinnedPath, rdev, pin.Rdev)
 	}
-	return f, pin.Realpath, nil
+	return f, pinnedPath, nil
 }
 
 func runPinRootDevice(arguments []string, out, diagnostics io.Writer) int {

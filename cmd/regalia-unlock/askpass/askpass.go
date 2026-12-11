@@ -8,8 +8,8 @@
 // the maximum for none). An agent answers by sending one datagram to that socket: "+" and the password,
 // with nothing stripped by the requester (so no newline), or "-" to decline. The requester takes an answer
 // only from root (SCM_CREDENTIALS) and removes the file when it has one. systemd-cryptsetup names its
-// request "cryptsetup:" and the volume's source device (for an enrolled host, cryptsetup:/dev/disk/by-uuid/<uuid>,
-// derived dynamically from the validated regalia.site.cred device).
+// request "cryptsetup:" and the volume's source device (for an enrolled host, the pinned block path
+// cryptsetup:/dev/block/<maj>:<min> resolved from the validated regalia.site.cred LUKS2 UUID).
 //
 // Only that request is ever answered: matched by its Id= exactly, never the first request seen (another
 // volume's, a PIN prompt), and only through a socket that is root's, in the protocol's directory.
