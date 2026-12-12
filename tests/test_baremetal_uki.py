@@ -796,7 +796,9 @@ class Build(Case):
                                     "SYSTEMD_EFI_OPTIONS=systemd.mount-extra=/dev/mapper/root:/mnt/evil:ext4:x-initrd.mount")):
             with self.subTest(build_sign=word):
                 bad_path = self.write("cmdline-setenv-%d" % idx, ("%s %s\n" % (base, word)).encode())
-                self.refused("which a KMS host's image does not carry", self.build, inputs={"cmdline": bad_path})
+                # build under its own name so its output file does not already exist from the reference build above;
+                # otherwise the refusal is "image-7.unsigned.efi already exists", checked before the command line
+                self.refused("which a KMS host's image does not carry", self.build, name="image-setenv-%d" % idx, inputs={"cmdline": bad_path})
                 forged = json.loads(json.dumps(record))
                 forged["cmdline"] = "%s %s" % (record["cmdline"], word)
                 forged["inputs"]["cmdline"]["sha256"] = uki.sha256(uki.read(bad_path))
