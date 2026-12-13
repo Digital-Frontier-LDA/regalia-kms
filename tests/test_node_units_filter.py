@@ -156,6 +156,40 @@ class TheNodeUnitsFilterCoversWhatItsJobsRun(unittest.TestCase):
                 self.fail("%s is reached from %s, which node-units.yml runs, but is not in its paths filter: a change to it "
                           "alone runs none of the jobs that use it" % (rel, entry))
 
+    def test_swtpm_helper_is_reachable_and_required_on_each_event(self):
+        helper = "tests/swtpm_socket.py"
+        self.assertIn(helper, reached("e2e/lib/threenode.py"))
+        events = {"pull_request", "push"}
+
+        def violations(paths):
+            self.assertEqual(set(paths), events)
+            return {event: paths[event].count(helper) for event in events
+                    if paths[event].count(helper) != 1}
+
+        paths = filter_paths(self.text)
+        bad = violations(paths)
+        if bad:
+            self.fail("helper counts " + repr(sorted(bad.items())))
+        lines = self.text.splitlines(keepends=True)
+        positions = [i for i, line in enumerate(lines) if line.strip() == "- " + helper]
+        self.assertEqual(len(positions), 2)
+        missing = []
+        for i in positions:
+            changed = "".join(lines[:i] + lines[i + 1:])
+            self.assertEqual(filter_mismatch(changed), [helper])
+            after = filter_paths(changed)
+            self.assertEqual(set(after), set(paths))
+            missing.extend(event for event in after if helper not in after[event])
+        self.assertCountEqual(missing, ["pull_request", "push"])
+
+        # Both omissions leave the symmetric difference empty, as on the published parent.
+        both = "".join(line for i, line in enumerate(lines) if i not in positions)
+        self.assertEqual(filter_mismatch(both), [])
+        removed = filter_paths(both)
+        self.assertEqual(violations(removed), {"pull_request": 0, "push": 0})
+        for event in events:
+            self.assertEqual(removed[event], [p for p in paths[event] if p != helper])
+
     def test_push_and_pull_request_filter_the_same_paths(self):
         self.assertEqual(sorted(filter_paths(self.text)), ["pull_request", "push"])
         self.assertEqual(filter_mismatch(self.text), [])
