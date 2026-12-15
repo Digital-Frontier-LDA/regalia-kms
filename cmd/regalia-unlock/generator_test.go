@@ -154,6 +154,7 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 	for _, want := range []string{
 		"BindsTo=" + testRootDeviceUnit,
 		"After=" + testRootDeviceUnit,
+		"OnFailure=emergency.target",
 		"ExecStart=/usr/bin/regalia-unlock -pin-root-device '" + testRootDevice + "'",
 	} {
 		if !strings.Contains(pinUnit, want) {

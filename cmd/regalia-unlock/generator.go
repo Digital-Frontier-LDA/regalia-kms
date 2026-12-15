@@ -257,6 +257,7 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 		pin.WriteString("BindsTo=" + deviceUnit + "\n")
 		pin.WriteString("After=" + deviceUnit + "\n")
 		pin.WriteString("Conflicts=umount.target\n")
+		pin.WriteString("OnFailure=emergency.target\n")
 		pin.WriteString("Before=umount.target\n\n")
 		pin.WriteString("[Service]\n")
 		pin.WriteString("Type=oneshot\n")
