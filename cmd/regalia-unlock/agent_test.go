@@ -191,7 +191,7 @@ func TestAMistypedRecoveryKeyNeitherStopsNorResetsTheAgent(t *testing.T) {
 	w.tick = func(w *world) {
 		attempts := strings.Count(log.String(), "asking again in")
 		if attempts == 2 && second == "" {
-			delete(w.requests, first)          // the operator typed a wrong key: answered, refused,
+			delete(w.requests, first)                             // the operator typed a wrong key: answered, refused,
 			second = w.request(askpass.RequestID(testRootDevice)) // and asked again
 		}
 		if attempts == 4 {

@@ -123,7 +123,9 @@ func TestARequestIsNotAnsweredThroughASocketThatIsNotRequesters(t *testing.T) {
 		"no Socket=": func(f *fakeFS, r Request) {
 			f.files[r.Path] = []byte(strings.Replace(string(f.files[r.Path]), "Socket=", "Sock=", 1))
 		},
-		"Id= given twice": func(f *fakeFS, r Request) { f.files[r.Path] = append(f.files[r.Path], []byte("Id="+testRootID+"\n")...) },
+		"Id= given twice": func(f *fakeFS, r Request) {
+			f.files[r.Path] = append(f.files[r.Path], []byte("Id="+testRootID+"\n")...)
+		},
 		"Id= outside [Ask]": func(f *fakeFS, r Request) {
 			f.files[r.Path] = []byte(strings.Replace(string(f.files[r.Path]), "Id=", "[Other]\nId=", 1))
 		},

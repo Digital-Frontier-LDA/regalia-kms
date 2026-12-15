@@ -37,9 +37,9 @@ var (
 	// /dev/disk/by-uuid/<canonical lowercase 8-4-4-4-12 uuid>.
 	RootDevicePattern = regexp.MustCompile(`^/dev/disk/by-uuid/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	tpmNamePattern    = regexp.MustCompile(`^000b[0-9a-f]{64}$`)
-	siteKeys         = []string{"schema", "host_ipv4", "device", "boot_mesh"}
-	meshKeys         = []string{"node_id", "interface", "listen_port", "address", "unlock_port", "nic_mac", "prefix", "gateway", "peers"}
-	peerKeys         = []string{"node_id", "underlay", "address"}
+	siteKeys          = []string{"schema", "host_ipv4", "device", "boot_mesh"}
+	meshKeys          = []string{"node_id", "interface", "listen_port", "address", "unlock_port", "nic_mac", "prefix", "gateway", "peers"}
+	peerKeys          = []string{"node_id", "underlay", "address"}
 	// dx7.6: a single-node host's boot mesh names the owner, and no other node (sitecfg.OWNER_KEYS)
 	singleMeshKeys = append(append([]string(nil), meshKeys...), "owner")
 	ownerKeys      = []string{"underlay", "address"}
