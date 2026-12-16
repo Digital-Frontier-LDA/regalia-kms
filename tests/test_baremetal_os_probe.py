@@ -43,6 +43,7 @@ PCSCD_SVC_SHOW = ("systemctl", "show", "pcscd.service", "-p",
 PCSCD_SOCK_SHOW = ("systemctl", "show", "pcscd.socket", "-p",
                    "ActiveState,LoadState,SocketUser,SocketGroup,SocketMode,DirectoryMode")
 POLKIT_SVC_SHOW = ("systemctl", "show", "polkit.service", "-p", "LoadState,ActiveState")
+POLKIT_PGREP = ("pgrep", "-x", "polkitd")
 PCSCD_JOURNAL = ("journalctl", "-b", "-u", "pcscd.service", "--no-pager", "-o", "cat")
 ALL_UNITS_GROUPS = ("systemctl", "show", "--all", "-p", "Id,Group,SupplementaryGroups", "*.service", "*.socket")
 PCSCD_DIR_STAT = ("stat", "-c", "%F %u %g %a", "/run/pcscd")
@@ -54,7 +55,7 @@ USB_TEST = ("test", "-d", "/dev/bus/usb")
 USB_FIND = ("find", "/dev/bus/usb", "-type", "c", "-printf", "%U %G %m %p\\n")
 USB_UDEV_1 = ("udevadm", "info", "--query=property", "--name", "/dev/bus/usb/001/001")
 USB_UDEV_2 = ("udevadm", "info", "--query=property", "--name", "/dev/bus/usb/001/002")
-UNIT_FILE_RE = ("^[[:space:]]*(Group|SupplementaryGroups)="
+UNIT_FILE_RE = ("^[[:space:]]*(Group|SupplementaryGroups)[[:space:]]*="
                 "([[:space:]]*(regalia-pcscd|994)([[:space:]]|$)|.*[[:space:]](regalia-pcscd|994)([[:space:]]|$))")
 UNIT_FILES_GREP = ("grep", "-RlE", "--include=*.service", "--include=*.socket", "--include=*.conf",
                    UNIT_FILE_RE, "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system")
@@ -167,6 +168,7 @@ class FakeHost:
             PCSCD_SOCK_SHOW: show(ActiveState="active", LoadState="loaded", SocketUser="root",
                                   SocketGroup="regalia-pcscd", SocketMode="0660", DirectoryMode="0750"),
             POLKIT_SVC_SHOW: show(LoadState="masked", ActiveState="inactive"),
+            POLKIT_PGREP: (1, ""),
             PCSCD_JOURNAL: ("Started pcscd.service - PC/SC Smart Card Daemon.\n"
                             "pcscd.service: Deactivated successfully.\n"
                             "Started pcscd.service - PC/SC Smart Card Daemon.\n"),
@@ -203,9 +205,12 @@ class FakeHost:
             self.commands[("systemctl", "is-enabled", target)] = "masked\n"
         self.installed = set()
         self.xattrs = {}
+        self.xattr_errors = set()
         self.errors = set()
 
     def getxattr(self, path, name):
+        if (path, name) in self.xattr_errors:
+            return os_probe.READ_FAILED
         return self.xattrs.get((path, name))
 
     def read(self, path):
@@ -222,7 +227,11 @@ class FakeHost:
         if tuple(argv) in self.errors:
             return (2, "")
         out = self.commands.get(tuple(argv))
-        return (0, out) if out is not None else (1, "")
+        if out is None:
+            return (1, "")
+        if isinstance(out, tuple):
+            return out
+        return (0, out)
 
     def which(self, tool):
         return f"/usr/bin/{tool}" if tool in self.installed else None
@@ -938,6 +947,22 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "polkit.service active": (
                 lambda h: h.commands.__setitem__(POLKIT_SVC_SHOW, show(LoadState="masked", ActiveState="active")),
                 "polkit.service"),
+            "polkit.service ActiveState missing": (
+                lambda h: h.commands.__setitem__(POLKIT_SVC_SHOW, show(LoadState="masked")),
+                "ActiveState=unreadable"),
+            "polkit.service ActiveState deactivating": (
+                lambda h: h.commands.__setitem__(POLKIT_SVC_SHOW, show(LoadState="masked", ActiveState="deactivating")),
+                "deactivating"),
+            "a polkitd process runs outside the unit": (
+                lambda h: h.commands.__setitem__(POLKIT_PGREP, "1234\n"),
+                "a polkitd process is running"),
+            "pgrep polkitd fails (rc 2, fails closed)": (
+                lambda h: h.errors.add(POLKIT_PGREP),
+                "cannot determine whether polkitd is running"),
+            "pgrep polkitd cannot launch (rc 127, fails closed)": (
+                lambda h: setattr(h, "run", lambda argv: (127, "") if tuple(argv) == POLKIT_PGREP
+                                  else FakeHost.run(h, argv)),
+                "cannot determine whether polkitd is running"),
             "pcscd.service Requires=polkit.service": (
                 pcscd_svc(Requires="pcscd.socket polkit.service"),
                 "polkit.service"),
@@ -947,6 +972,8 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             # MUST 3 / C1: pcscd.service ExecStart and socket-activation only
             "pcscd.service not loaded": (pcscd_svc(LoadState="not-found"), "pcscd.service is not loaded"),
             "pcscd.service enabled directly": (pcscd_svc(UnitFileState="enabled"), "enabled directly"),
+            "pcscd.service enabled at runtime": (
+                pcscd_svc(UnitFileState="enabled-runtime"), "UnitFileState=enabled-runtime"),
             "pcscd.service allows manual start": (
                 pcscd_svc(RefuseManualStart="no"),
                 "RefuseManualStart=yes"),
@@ -956,6 +983,14 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "/etc/init.d/pcscd init script present": (
                 lambda h: h.commands.__setitem__(("test", "-e", "/etc/init.d/pcscd"), ""),
                 "/etc/init.d/pcscd"),
+            "/etc/init.d/pcscd dangling symlink (test -L rc 0)": (
+                lambda h: h.commands.__setitem__(("test", "-L", "/etc/init.d/pcscd"), ""),
+                "/etc/init.d/pcscd is present"),
+            "init script test cannot launch (rc 127, fails closed)": (
+                lambda h: setattr(h, "run", lambda argv: (127, "")
+                                  if tuple(argv) == ("test", "-e", "/etc/init.d/pcscd")
+                                  else FakeHost.run(h, argv)),
+                "cannot determine whether /etc/init.d/pcscd exists"),
             "pcscd.service without --disable-polkit": (
                 pcscd_svc(ExecStart=pcscd_exec_start("--foreground --auto-exit")),
                 "--disable-polkit"),
@@ -1000,6 +1035,17 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "/run/pcscd/pcscd.comm not a socket": (
                 lambda h: h.commands.__setitem__(PCSCD_SOCK_STAT, "regular file 0 994 660\n"),
                 "/run/pcscd/pcscd.comm is not a root:regalia-pcscd"),
+            "named group POSIX ACL entry on /run/pcscd/pcscd.comm": (
+                lambda h: h.xattrs.__setitem__((os_probe.PCSCD_SOCKET, "system.posix_acl_access"),
+                                              posix_acl_xattr((0x08, 0x00, 991))),
+                "named ACL entry on /run/pcscd/pcscd.comm"),
+            "named user POSIX ACL entry on /run/pcscd": (
+                lambda h: h.xattrs.__setitem__((os_probe.PCSCD_DIR, "system.posix_acl_access"),
+                                              posix_acl_xattr((0x02, 0x04, 1000))),
+                "named ACL entry on /run/pcscd"),
+            "/run/pcscd POSIX ACL unreadable (fails closed)": (
+                lambda h: h.xattr_errors.add((os_probe.PCSCD_DIR, "system.posix_acl_access")),
+                "cannot read the POSIX ACL"),
             # C2 / MUST 5: group hygiene by name AND numeric GID across users, group aliases, and units
             "regalia-pcscd group missing": (
                 lambda h: h.commands.pop(PCSCD_GROUP_GETENT),
@@ -1114,6 +1160,13 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "USB bus find fails": (
                 lambda h: h.commands.pop(USB_FIND),
                 "cannot inspect USB device nodes"),
+            "USB bus test cannot launch (rc 127, fails closed)": (
+                lambda h: setattr(h, "run", lambda argv: (127, "") if tuple(argv) == USB_TEST
+                                  else FakeHost.run(h, argv)),
+                "cannot determine whether /dev/bus/usb exists"),
+            "USB node POSIX ACL unreadable (fails closed)": (
+                lambda h: h.xattr_errors.add(("/dev/bus/usb/001/002", "system.posix_acl_access")),
+                "cannot read the POSIX ACL"),
         }
         for name, (breaker, reason) in cases.items():
             with self.subTest(name):
@@ -1123,6 +1176,20 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
                 self.assertFalse(value, why)
                 self.assertIn(reason, why)
                 self.assertTrue(all(v["value"] for k, v in measure(host).items() if k != self.control))
+
+    def test_unit_file_regex_catches_spaced_assignment(self):
+        """D1-e: systemd accepts whitespace around '=', so 'SupplementaryGroups = regalia-pcscd' in
+        an unloaded unit file must be caught. FakeHost's grep stub only returns paths and never
+        evaluates the ERE, so the regex itself is exercised here: translate the POSIX class
+        [[:space:]] to \\s and match real unit-file lines."""
+        import re
+
+        python_re = re.compile(UNIT_FILE_RE.replace("[[:space:]]", "\\s"))
+        self.assertRegex("  SupplementaryGroups = regalia-pcscd\n", python_re)
+        self.assertRegex("SupplementaryGroups=regalia-pcscd\n", python_re)
+        self.assertRegex("Group = 994\n", python_re)
+        self.assertNotRegex("SupplementaryGroups = regalia-sync\n", python_re)
+        self.assertNotRegex("SupplementaryGroups=regalia-pcscd-alias\n", python_re)
 
 
 if __name__ == "__main__":

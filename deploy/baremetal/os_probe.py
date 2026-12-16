@@ -84,6 +84,7 @@ and that the daemon, and only the daemon, may talk to pcscd (regalia#541, regali
 
 Standard library only.
 """
+import errno
 import json
 import os
 import re
@@ -158,6 +159,11 @@ PCSCD_SOCKET = "/run/pcscd/pcscd.comm"
 ALLOWED_TOKEN_CLIENT_EXES = ("/usr/sbin/regalia-kms",)
 
 
+# Distinct from None ("attribute absent"): Host.getxattr returns this when the xattr read itself
+# failed, so a caller fails closed instead of seeing "no ACL".
+READ_FAILED = object()
+
+
 class Host:
     """Every read of the KMS host goes through here, so a test can stand in a fake host."""
 
@@ -198,9 +204,15 @@ class Host:
             return None
 
     def getxattr(self, path, name):
+        # ENODATA: attribute absent. ENOTSUP/EOPNOTSUPP: ACLs unsupported. Any other OSError is a
+        # real read error and must fail closed, so it yields READ_FAILED, not None.
         try:
             return os.getxattr(path, name)
-        except (OSError, AttributeError):
+        except OSError as e:
+            if e.errno in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP):
+                return None
+            return READ_FAILED
+        except AttributeError:
             return None
 
 
@@ -661,6 +673,20 @@ def _stat_path(host, path, expected_type, expected_gid, expected_mode):
     return True, ""
 
 
+def _no_named_acl_entries(host, path):
+    """`path` may not carry a system.posix_acl_access xattr with a named user/group entry: the mode
+    bits do not reflect those entries, so the _stat_path check alone cannot rule them out.
+    xattr absent (None) is fine; a failed read (READ_FAILED) fails closed."""
+    acl_data = host.getxattr(path, "system.posix_acl_access")
+    if acl_data is READ_FAILED:
+        return False, f"cannot read the POSIX ACL of {path} (xattr read failed)"
+    if acl_data is not None:
+        named = _acl_named_entry(acl_data)
+        if named:
+            return False, f"named ACL entry on {path} ({named})"
+    return True, ""
+
+
 def _posix_acl_nonroot_write(data):
     """Return a reason string if a Linux system.posix_acl_access xattr grants write to any non-root user/group/other."""
     if len(data) < 4 or (len(data) - 4) % 8 != 0:
@@ -679,6 +705,25 @@ def _posix_acl_nonroot_write(data):
     return None
 
 
+def _acl_named_entry(data):
+    """Return a reason string if the POSIX ACL xattr payload carries any named user (tag 0x02) or
+    named group (tag 0x08) entry, whatever its permissions; None otherwise. Same struct layout as
+    _posix_acl_nonroot_write. Named entries do not appear in the mode bits, so the _stat_path check
+    alone cannot rule them out."""
+    if len(data) < 4 or (len(data) - 4) % 8 != 0:
+        return "malformed POSIX ACL"
+    (version,) = struct.unpack_from("<I", data, 0)
+    if version != 2:
+        return f"unsupported POSIX ACL version {version}"
+    for off in range(4, len(data), 8):
+        tag, perm, eid = struct.unpack_from("<HHI", data, off)
+        if tag == 0x02 and eid != 0:
+            return f"user {eid} entry"
+        if tag == 0x08 and eid != 0:
+            return f"group {eid} entry"
+    return None
+
+
 def pcscd_access_rule(host):
     """polkit plays no part in pcscd authorization or activation (polkit.service masked/inactive, pcscd.service
     has no polkit dependency and runs --disable-polkit --auto-exit by socket activation only with
@@ -688,10 +733,18 @@ def pcscd_access_rule(host):
     write mode, udev uaccess tag, or write POSIX ACL (C3)."""
     # MUST 1: polkit plays no part in pcscd authorization or activation
     _, polkit_props = unit_properties(host, "LoadState", "ActiveState", service=POLKIT_SERVICE)
-    if polkit_props.get("LoadState") not in ("masked", "not-found") or polkit_props.get("ActiveState") == "active":
+    if polkit_props.get("LoadState") not in ("masked", "not-found") or polkit_props.get("ActiveState") != "inactive":
         return False, (f"{POLKIT_SERVICE} is not masked/inactive "
                        f"(LoadState={polkit_props.get('LoadState') or 'unreadable'}, "
                        f"ActiveState={polkit_props.get('ActiveState') or 'unreadable'}): "
+                       "polkit must play no part in pcscd authorization or activation")
+    # A masked unit does not stop a polkitd process started outside systemd; pgrep is the
+    # independent check. rc 0: running, rc 1: no match, anything else: fail closed.
+    rc, _ = host.run(["pgrep", "-x", "polkitd"])
+    if rc == 0:
+        return False, "a polkitd process is running: polkit must play no part in pcscd authorization or activation"
+    if rc != 1:
+        return False, (f"cannot determine whether polkitd is running (pgrep rc={rc}): "
                        "polkit must play no part in pcscd authorization or activation")
 
     # C1 / MUST 1 & 3: pcscd.service carries --disable-polkit --auto-exit, has no polkit dependency,
@@ -702,8 +755,9 @@ def pcscd_access_rule(host):
     _, svc = unit_properties(host, *pcscd_props, service=PCSCD_SERVICE)
     if svc.get("LoadState") != "loaded":
         return False, f"{PCSCD_SERVICE} is not loaded"
-    if svc.get("UnitFileState") == "enabled":
-        return False, f"{PCSCD_SERVICE} is enabled directly (UnitFileState=enabled): pcscd must start only by socket activation"
+    if svc.get("UnitFileState") in ("enabled", "enabled-runtime"):
+        return False, (f"{PCSCD_SERVICE} is enabled directly (UnitFileState={svc.get('UnitFileState')}): "
+                       "pcscd must start only by socket activation")
     if svc.get("RefuseManualStart") != "yes":
         return False, f"{PCSCD_SERVICE} does not set RefuseManualStart=yes: direct systemd starts must be refused"
     if PCSCD_SOCKET_UNIT not in svc.get("Requires", "").split():
@@ -711,9 +765,14 @@ def pcscd_access_rule(host):
     for dep_key in ("Requires", "Wants", "Requisite", "BindsTo", "After"):
         if POLKIT_SERVICE in svc.get(dep_key, "").split():
             return False, f"{PCSCD_SERVICE} {dep_key}= references {POLKIT_SERVICE}: polkit must play no part in pcscd activation"
-    rc, _ = host.run(["test", "-e", PCSCD_INIT_SCRIPT])
-    if rc == 0:
+    # A dangling link counts as present (it can be turned into a working script); absent only if
+    # both tests say 1; any other rc (unreadable, launch error) fails closed.
+    rc_e, _ = host.run(["test", "-e", PCSCD_INIT_SCRIPT])
+    rc_l, _ = host.run(["test", "-L", PCSCD_INIT_SCRIPT])
+    if rc_e == 0 or rc_l == 0:
         return False, f"{PCSCD_INIT_SCRIPT} is present: Debian's SysV init script can launch pcscd without {PCSCD_SOCKET_UNIT}"
+    if rc_e != 1 or rc_l != 1:
+        return False, f"cannot determine whether {PCSCD_INIT_SCRIPT} exists (test -e rc={rc_e}, test -L rc={rc_l})"
     exec_starts = repeated_property_values(show_out, "ExecStart")
     if len(exec_starts) != 1:
         return False, (f"{PCSCD_SERVICE} has {len(exec_starts)} ExecStart lines, not exactly one command "
@@ -832,7 +891,8 @@ def pcscd_access_rule(host):
     # from outside the roots (systemctl link) is read too. rc 0 lists the matches, rc 1 is "none found";
     # any other rc (unreadable file, missing root) fails closed
     token = "(%s|%s)" % (PCSCD_GROUP, gid)
-    unit_file_re = ("^[[:space:]]*(Group|SupplementaryGroups)="
+    # systemd allows whitespace around '=' in unit files, so the key and '=' may be separated
+    unit_file_re = ("^[[:space:]]*(Group|SupplementaryGroups)[[:space:]]*="
                     "([[:space:]]*" + token + "([[:space:]]|$)|.*[[:space:]]" + token + "([[:space:]]|$))")
     rc, unit_files_out = host.run(["grep", "-RlE", "--include=*.service", "--include=*.socket",
                                    "--include=*.conf", unit_file_re, *UNIT_FILE_ROOTS])
@@ -847,16 +907,25 @@ def pcscd_access_rule(host):
             return False, (f"unit file {path} grants {PCSCD_GROUP} (gid {gid}) in Group=/SupplementaryGroups=: "
                            f"only {SERVICE} (and its drop-in {SERVICE}.d/pcscd.conf) may carry this group")
 
-    # C1 / MUST 2: live directory and socket ownership and modes
+    # C1 / MUST 2: live directory and socket ownership and modes; the mode bits hide named POSIX
+    # ACL entries, so each path also gets the named-ACL check right after its stat check
     ok, why = _stat_path(host, PCSCD_DIR, "directory", gid, 0o750)
+    if not ok:
+        return False, why
+    ok, why = _no_named_acl_entries(host, PCSCD_DIR)
     if not ok:
         return False, why
     ok, why = _stat_path(host, PCSCD_SOCKET, "socket", gid, 0o660)
     if not ok:
         return False, why
+    ok, why = _no_named_acl_entries(host, PCSCD_SOCKET)
+    if not ok:
+        return False, why
 
     # C3 / MUST 6: reader USB nodes (/dev/bus/usb/...) have no non-root write mode, udev uaccess tag, or write POSIX ACL
     rc, _ = host.run(["test", "-d", USB_BUS_DIR])
+    if rc not in (0, 1):
+        return False, f"cannot determine whether {USB_BUS_DIR} exists (test -d rc={rc})"
     if rc == 0:
         rc, usb_out = host.run(["find", USB_BUS_DIR, "-type", "c", "-printf", "%U %G %m %p\\n"])
         if rc != 0:
@@ -873,6 +942,8 @@ def pcscd_access_rule(host):
                 return False, (f"USB device node {u_path} is writable by a non-root user or group "
                                f"(uid={u_uid} gid={u_gid} mode={u_mode_str})")
             acl_data = host.getxattr(u_path, "system.posix_acl_access")
+            if acl_data is READ_FAILED:
+                return False, f"cannot read the POSIX ACL of USB device node {u_path} (xattr read failed)"
             if acl_data is not None:
                 bad_acl = _posix_acl_nonroot_write(acl_data)
                 if bad_acl:
