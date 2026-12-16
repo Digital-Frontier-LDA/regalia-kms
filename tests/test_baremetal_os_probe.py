@@ -59,6 +59,10 @@ UNIT_FILE_RE = ("^[[:space:]]*(Group|SupplementaryGroups)[[:space:]]*="
                 "([[:space:]]*(regalia-pcscd|994)([[:space:]]|$)|.*[[:space:]](regalia-pcscd|994)([[:space:]]|$))")
 UNIT_FILES_GREP = ("grep", "-RlE", "--include=*.service", "--include=*.socket", "--include=*.conf",
                    UNIT_FILE_RE, "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system")
+UNIT_CONT_RE = ("^[[:space:]]*(Group|SupplementaryGroups)[[:space:]]*(=.*)?\\\\"
+                "[[:space:]]*$")
+UNIT_CONT_GREP = ("grep", "-RlE", "--include=*.service", "--include=*.socket", "--include=*.conf",
+                  UNIT_CONT_RE, "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system")
 
 
 def posix_acl_xattr(*entries):
@@ -168,6 +172,7 @@ class FakeHost:
             PCSCD_SOCK_SHOW: show(ActiveState="active", LoadState="loaded", SocketUser="root",
                                   SocketGroup="regalia-pcscd", SocketMode="0660", DirectoryMode="0750"),
             POLKIT_SVC_SHOW: show(LoadState="masked", ActiveState="inactive"),
+            UNIT_CONT_GREP: (1, ""),
             POLKIT_PGREP: (1, ""),
             PCSCD_JOURNAL: ("Started pcscd.service - PC/SC Smart Card Daemon.\n"
                             "pcscd.service: Deactivated successfully.\n"
@@ -925,6 +930,14 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
         value, why = self.verdict(host)
         self.assertTrue(value, why)
 
+    def test_kms_dropin_continued_line_passes(self):
+        """A continued Group=/SupplementaryGroups= line in the KMS drop-in pcscd.conf is allowed by
+        the same basename/drop-in rule as the direct-assignment scan."""
+        host = FakeHost()
+        host.commands[UNIT_CONT_GREP] = "/etc/systemd/system/regalia-kms.service.d/pcscd.conf\n"
+        value, why = self.verdict(host)
+        self.assertTrue(value, why)
+
     def test_what_fails_it(self):
         def pcscd_svc(**changed):
             props = dict(ExecStart=pcscd_exec_start(), LoadState="loaded", UnitFileState="static",
@@ -1133,6 +1146,17 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
                 lambda h: setattr(h, "run", lambda argv: (3, "") if tuple(argv) == UNIT_FILES_GREP
                                   else FakeHost.run(h, argv)),
                 "cannot inspect unit files"),
+            # backslash-continued Group=/SupplementaryGroups= lines (round E)
+            "unloaded unit file carries a continued Group=/SupplementaryGroups= line": (
+                lambda h: h.commands.__setitem__(UNIT_CONT_GREP, "/etc/systemd/system/rogue-continued.service\n"),
+                "continued Group=/SupplementaryGroups= line"),
+            "continued line inspection fails (grep rc 2, fails closed)": (
+                lambda h: h.errors.add(UNIT_CONT_GREP),
+                "cannot inspect unit files"),
+            "continued line inspection fails rc 3 (fails closed)": (
+                lambda h: setattr(h, "run", lambda argv: (3, "") if tuple(argv) == UNIT_CONT_GREP
+                                  else FakeHost.run(h, argv)),
+                "cannot inspect unit files"),
             # C3 / MUST 6: /dev/bus/usb/... not writable by any non-root user, group, uaccess tag, or POSIX ACL
             "USB node group-writable by non-root group (libccid udev rule)": (
                 lambda h: h.commands.__setitem__(USB_FIND, "0 994 660 /dev/bus/usb/001/002\n"),
@@ -1190,6 +1214,21 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
         self.assertRegex("Group = 994\n", python_re)
         self.assertNotRegex("SupplementaryGroups = regalia-sync\n", python_re)
         self.assertNotRegex("SupplementaryGroups=regalia-pcscd-alias\n", python_re)
+
+    def test_unit_cont_regex_catches_backslash_continuation(self):
+        """systemd joins a line ending in a backslash with the next line before parsing, so a
+        continued Group=/SupplementaryGroups= line in an unloaded unit file must be flagged. Same
+        approach as the spaced-assignment test: translate the POSIX class [[:space:]] to \\s and
+        match real unit-file lines."""
+        import re
+
+        python_re = re.compile(UNIT_CONT_RE.replace("[[:space:]]", "\\s"))
+        self.assertRegex("SupplementaryGroups=\\\n", python_re)
+        self.assertRegex("  SupplementaryGroups = foo \\  ", python_re)
+        self.assertRegex("Group \\", python_re)
+        self.assertNotRegex("SupplementaryGroups=regalia-pcscd", python_re)
+        self.assertNotRegex("ExecStart=/bin/true \\", python_re)
+        self.assertNotRegex("# SupplementaryGroups=\\", python_re)
 
 
 if __name__ == "__main__":

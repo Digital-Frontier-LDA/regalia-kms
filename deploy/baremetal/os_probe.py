@@ -906,6 +906,25 @@ def pcscd_access_rule(host):
         if os.path.basename(path) != SERVICE and not path.endswith("/" + SERVICE + ".d/pcscd.conf"):
             return False, (f"unit file {path} grants {PCSCD_GROUP} (gid {gid}) in Group=/SupplementaryGroups=: "
                            f"only {SERVICE} (and its drop-in {SERVICE}.d/pcscd.conf) may carry this group")
+    # systemd joins a line ending in a backslash with the next line(s) before parsing (comment lines in
+    # between are skipped), so a continued Group=/SupplementaryGroups= line may name the group on a line the
+    # first grep cannot see; flag any such line outside the allowed unit and fail closed rather than trust
+    # the join
+    unit_cont_re = ("^[[:space:]]*(Group|SupplementaryGroups)[[:space:]]*(=.*)?\\\\"
+                    "[[:space:]]*$")
+    rc, unit_cont_out = host.run(["grep", "-RlE", "--include=*.service", "--include=*.socket",
+                                  "--include=*.conf", unit_cont_re, *UNIT_FILE_ROOTS])
+    if rc not in (0, 1):
+        return False, (f"cannot inspect unit files under {', '.join(UNIT_FILE_ROOTS)} for "
+                       f"continued Group=/SupplementaryGroups= lines (grep failed, rc={rc})")
+    for path in unit_cont_out.splitlines():
+        path = path.strip()
+        if not path:
+            continue
+        if os.path.basename(path) != SERVICE and not path.endswith("/" + SERVICE + ".d/pcscd.conf"):
+            return False, (f"unit file {path} carries a continued Group=/SupplementaryGroups= line that "
+                           f"cannot be verified line by line: only {SERVICE} (and its drop-in "
+                           f"{SERVICE}.d/pcscd.conf) may carry this group")
 
     # C1 / MUST 2: live directory and socket ownership and modes; the mode bits hide named POSIX
     # ACL entries, so each path also gets the named-ACL check right after its stat check
