@@ -969,6 +969,9 @@ def main(argv=None):
     if args.gateway == "none":
         args.gateway = None
     try:
+        # the device is an argument: refuse a bad one before the root, the record or any key is looked at
+        require(unlock.ROOT_DEVICE_RE.fullmatch(args.device) is not None,
+                "--device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
         check_root(args.root_key)
         record = read_verified_record(args.build_record, args.verified_record_sha256, args.uki)
         generate(args.root_key, args.root_pk8, args.out, args.node_id, site_document(args), record, read_pcrs(args.pcrs),

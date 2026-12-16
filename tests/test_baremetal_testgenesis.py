@@ -814,7 +814,7 @@ class StagingRunbook(unittest.TestCase):
 
     def test_testgenesis_command_uses_the_enrolment_device(self):
         readme = pathlib.Path(ROOT_DIR, "deploy", "baremetal", "README.md").read_text(encoding="utf-8")
-        example = readme.split("### Generate the TEST bundle\n\n", 1)[1].split("\n\n", 1)[0]
+        example = readme.split("### Generate the TEST bundle\n\n", 1)[1].split("Then run `testgenesis.py`:\n\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(re.findall(r"\s--device\s+(\S+)", example), ['"/dev/disk/by-uuid/$LUKS_UUID"'])
 
 

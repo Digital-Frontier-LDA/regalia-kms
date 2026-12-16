@@ -100,7 +100,7 @@ class StrictUUIDDeviceC1(unittest.TestCase):
         journal = mock.Mock()
         journal.state.return_value = "done"
         journal.doc = {"node_id": "a"}
-        manifest = {"epoch": 1, "schema": membership.SCHEMA_V1}
+        manifest = {"epoch": 1, "schema": membership.SCHEMA}
         with (
             mock.patch.object(enrol, "_bundle", return_value={"node_id": "a"}),
             mock.patch.object(enrol, "Journal", return_value=journal),

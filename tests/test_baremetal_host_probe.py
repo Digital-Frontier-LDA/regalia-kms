@@ -496,11 +496,11 @@ class HostProbe(unittest.TestCase):
         self.assertEqual(host_probe.PEER_CRYPTTAB_OPTIONS, {"luks", "x-initrd.attach", "discard", "tries", "timeout", "token-timeout",
                                                              "x-systemd.device-timeout", "no-read-workqueue", "no-write-workqueue",
                                                              "same-cpu-crypt", "submit-from-crypt-cpus", "tpm2-measure-pcr", "tpm2-measure-bank"})
-        # the initrd's own line passes as the host's
+        # the initrd's own crypttab names no volume: its generator owns the root unit, so stock
+        # systemd-cryptsetup-generator can never attach root by another name
         with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "baremetal", "initrd", "dracut",
                                "90regalia-unlock", "crypttab")) as f:
-            line = [l for l in f if l.strip() and not l.startswith("#")][0].replace("root PARTLABEL=regalia-root", "root_crypt UUID=abcd")
-        self.assertTrue(host_probe.root_unlock(self.peer_host(crypttab=line), self.RECORD)[0], line)
+            self.assertEqual([l for l in f if l.strip() and not l.startswith("#")], [])
         # ONLY options known to leave the unlock alone: each of these changes what opens the volume or where its key goes
         for option in ("header=/boot/root.hdr", "link-volume-key=@u::%logon:rootkey", "plain", "tcrypt", "bitlk", "swap", "tmp",
                        "try-empty-password", "noauto", "headless", "headless=true", "key-slot=1", "keyfile-size=16", "nofail",
