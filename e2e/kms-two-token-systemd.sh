@@ -421,7 +421,9 @@ sudo mv "$ETC/opensc.conf.aside" "$ETC/opensc.conf"
 hdr "6  pcscd socket DAC after REAL auto-exit and socket-activated re-activation (C1, C4)"
 # Do NOT force-stop pcscd.service: wait for pcscd --auto-exit (60 s idle) to exit on its own,
 # check modes and EACCES while pcscd is idle, verify manual start is refused (RefuseManualStart=yes),
-# then trigger a real socket-activated re-activation via regalia-kms and check modes again.
+# run the PIN gate (bench_gate enumerates the cards as the KMS user and socket-activates pcscd itself),
+# wait for that pcscd to auto-exit cleanly too, and only then trigger a real socket-activated
+# re-activation via regalia-kms and check modes again.
 start1="$(systemctl show -P ExecMainStartTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
 if [ "${start1:-0}" = 0 ]; then
   F "pcscd.service has not started yet before auto-exit check (ExecMainStartTimestampMonotonic=$start1)"
@@ -469,13 +471,30 @@ fi
 # Trigger socket-activated re-activation via KMS
 STARTED="$(date '+%F %T')"
 bench_gate "$HSM_SERIAL" "$HSM_SLOT" || die "the HSM is not where it was: not starting the daemon with its PIN"
-sudo systemctl start "$SVC"; code="$(wait_ready 60)"
-[ "$code" = 200 ] && P "the daemon is ready after pcscd auto-exit and socket-activated re-activation" || { F "not ready after pcscd restart (HTTP ${code:-none})"; journal; }
-start2="$(systemctl show -P ExecMainStartTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
-if [ "${start2:-0}" -gt "${start1:-0}" ] && [ "${start2:-0}" -gt "${exit1:-0}" ]; then
-  P "pcscd.service re-activated after auto-exit (start1=$start1, exit1=$exit1, start2=$start2)"
+# bench_gate enumerates the cards as the KMS user, which socket-activates pcscd itself: wait for that
+# pcscd to auto-exit cleanly too, so the re-activation below is provably triggered by the daemon
+auto_exited2=0
+for _ in $(seq 1 95); do
+  if [ "$(unit_state pcscd.service)" = inactive ]; then
+    auto_exited2=1; break
+  fi
+  sleep 1
+done
+exit2="$(systemctl show -P ExecMainExitTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
+res2="$(systemctl show -P Result pcscd.service 2>/dev/null || echo unknown)"
+sock_idle2="$(unit_state pcscd.socket)"
+if [ "$auto_exited2" = 1 ] && [ "${exit2:-0}" -gt 0 ] && [ "$res2" = success ] && [ "$sock_idle2" = active ]; then
+  P "pcscd.service auto-exited again after the gate's own enumeration (Result=$res2, exit_ts=$exit2) while pcscd.socket stayed active"
 else
-  F "pcscd.service did not re-activate with a newer timestamp (start1=$start1, exit1=$exit1, start2=$start2)"
+  F "pcscd.service did not auto-exit cleanly after the gate (exited=$auto_exited2, Result=$res2, exit_ts=$exit2, socket=$sock_idle2)"
+fi
+sudo systemctl start "$SVC"; code="$(wait_ready 60)"
+[ "$code" = 200 ] && P "the daemon is ready after the gate's auto-exit and socket-activated re-activation" || { F "not ready after pcscd restart (HTTP ${code:-none})"; journal; }
+start2="$(systemctl show -P ExecMainStartTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
+if [ "${start2:-0}" -gt "${start1:-0}" ] && [ "${start2:-0}" -gt "${exit2:-0}" ]; then
+  P "pcscd.service re-activated by the daemon after the second auto-exit (start1=$start1, exit1=$exit1, exit2=$exit2, start2=$start2)"
+else
+  F "pcscd.service did not re-activate with a newer timestamp (start1=$start1, exit1=$exit1, exit2=$exit2, start2=$start2)"
 fi
 sign_both "after pcscd restart"
 dir_stat="$(pcscd_stat /run/pcscd)"

@@ -218,8 +218,10 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   systemd's `uaccess` tag on CCID/smartcard USB nodes. Measured: `kms_pcscd_access_rule`
   (`polkit.service` is masked/inactive; `pcscd.socket` is active and `pcscd.service` carries
   `--disable-polkit --auto-exit`, `RefuseManualStart=yes`, `Requires=pcscd.socket`, no polkit
-  dependency, `/etc/init.d/pcscd` absent, and a real auto-exit + re-activation in the boot journal;
-  live `/run/pcscd` is `0750` and `/run/pcscd/pcscd.comm` is `0660`, both `root:regalia-pcscd`; no
+  dependency, `/etc/init.d/pcscd` absent, and pcscd has started at least once
+  (`ExecMainStartTimestampMonotonic` is set); the real auto-exit and socket re-activation are observed
+  in the two-token bench, `e2e/kms-two-token-systemd.sh`, section 6; live `/run/pcscd` is `0750` and
+  `/run/pcscd/pcscd.comm` is `0660`, both `root:regalia-pcscd`; no
   other user, group alias or unit carries `regalia-pcscd`'s numeric GID; and no USB device node
   under `/dev/bus/usb` has a non-root write mode, `uaccess` tag, or write POSIX ACL).
 - **AppArmor.** The unit asks for the profile by name (`AppArmorProfile=regalia-kms` in

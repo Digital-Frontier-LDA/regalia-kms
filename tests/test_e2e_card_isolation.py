@@ -29,7 +29,7 @@ TOOLS = re.compile(r"(?<![\w/.-])(pkcs11-tool|sc-hsm-tool|opensc-tool|pkcs15-too
 PIN = re.compile(r"--login\b|--pin\b|--so-pin\b|--new-pin\b|--change-pin\b|--unlock-pin\b|--unblock-pin\b|--puk\b"
                  r"|--init-token\b|--initialize\b|--pin-file\b|--wrap-key\b|--unwrap-key\b|\bpkcs15-init\b|\bopensc-explorer\b"
                  r"|sc-hsm-pty\.py|\"\$SEAL\"|LoadCredential(Encrypted)?="
-                 r"|\bsystemctl\s+(re)?start\s+(?!pcscd\.(?:socket|service)(?=\s*(?:$|[;&|]|2>)))|\bsystemctl\s+enable\s+--now\b|--verify-pin\b"
+                 r"|\bsystemctl\s+(re)?start\s+(?!pcscd\.(?:socket|service)\s*(?:\d*>>?(?:&-|&\d+|[^\s&]\S*)\s*)*(?:$|[;&|]))|\bsystemctl\s+enable\s+--now\b|--verify-pin\b"
                  r"|\b(pkcs11-tool|\$P11|\$\{P11\})\b[^;|&]*\s-l\b|\s-p\s+env:")
 # A PIN handed to one command in its environment, in ANY variable whose name has PIN as a word (NK_PIN, SO_PIN,
 # REGALIA_X_PIN, PIN; not KEYPIN), not only REGALIA_*: a Go test or a unit reads it from there (#225). Searched
@@ -1021,6 +1021,8 @@ class TheCheckItself(unittest.TestCase):
         self.assertEqual(self.ungated("true\nsudo systemctl start kms.service\n"), ["sudo systemctl start kms.service"])
         self.assertEqual(self.ungated("true\nsudo systemctl start pcscd.socket kms.service\n"),
                          ["sudo systemctl start pcscd.socket kms.service"])
+        self.assertEqual(self.ungated("true\nsudo systemctl start pcscd.socket 2>/dev/null kms.service\n"),
+                         ["sudo systemctl start pcscd.socket 2>/dev/null kms.service"])
         for ok in ("sudo systemctl start pcscd.socket || die x",
                    "sudo systemctl restart pcscd.socket 2>/dev/null",
                    "sudo systemctl start pcscd.service 2>/dev/null"):
