@@ -13,3 +13,41 @@ RefuseManualStart=yes
 [Service]
 ExecStart=/usr/sbin/pcscd --foreground --auto-exit --disable-polkit
 ExecReload=/usr/sbin/pcscd --hotplug
+
+# Hardening below is Debian pcsc-lite 2.3.3-1's etc/pcscd.service.in, verbatim (no Debian patch
+# touches it). Deliberately not carried over: EnvironmentFile=/$PCSCD_ARGS (a file must not be able
+# to change pcscd's arguments), @requires_polkit@, and the Install section (C1).
+
+# Paths
+ProtectProc=invisible
+
+# Capabilities
+CapabilityBoundingSet=
+
+# Security
+NoNewPrivileges=yes
+
+# Process Properties
+UMask=0077
+
+# Sandboxing
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateUsers=identity
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+# System Call Filtering
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources @privileged
+SystemCallArchitectures=native
