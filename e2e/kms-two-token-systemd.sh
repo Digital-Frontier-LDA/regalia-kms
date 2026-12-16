@@ -246,6 +246,23 @@ sleep 2; kill -0 "$collector" 2>/dev/null || die "the audit collector did not st
 journal(){ sudo journalctl -u "$SVC" --no-pager -n "${1:-25}" --since "$STARTED" 2>/dev/null | cut -c1-420; }
 ready(){ curl -s -o /dev/null -w '%{http_code}' --cacert "$W/ca.pem" "https://127.0.0.1:$PORT/v1/health/ready" 2>/dev/null; }
 wait_ready(){ local code=""; for _ in $(seq 1 "${1:-60}"); do code="$(ready)"; [ "$code" = 200 ] && break; systemctl is-active --quiet "$SVC" || break; sleep 1; done; echo "$code"; }
+# is-active PRINTS "inactive" for an inactive unit AND exits nonzero, so the old "|| echo inactive"
+# captured two lines and the " = inactive" test failed on a correct auto-exit; an empty result is
+# "unknown", never "inactive"
+unit_state(){ local s; s="$(systemctl is-active "$1" 2>/dev/null)"; printf '%s\n' "${s:-unknown}"; }
+# the bench user cannot traverse /run/pcscd (0750 root:regalia-pcscd), so these stats run as root;
+# "absent" only for a real absence, any other sudo/stat failure prints ERROR(...) and fails the check
+pcscd_stat(){
+  local out
+  if out="$(sudo stat -c '%U:%G:%a' "$1" 2>/dev/null)"; then
+    printf '%s\n' "$out"
+  elif sudo test -e "$1"; then
+    printf 'ERROR(%s: sudo stat failed)\n' "$1"
+    return 1
+  else
+    printf 'absent\n'
+  fi
+}
 printf 'regalia-kms two-token e2e %s\n' "$NOW" > "$W/message"; printf 'another message\n' > "$W/other"
 # sign <object> <nonce>: POST the SHA-256 digest of the message; the HTTP status to stdout, the body to $W/response.
 sign(){
@@ -300,8 +317,8 @@ sudo systemctl start pcscd.socket || die "cannot start pcscd.socket"
 # run bench_gate as regalia-kms with SupplementaryGroups=regalia-pcscd (C4).
 BENCH_GATE_USER=regalia-kms
 BENCH_GATE_SUPPLEMENTARY_GROUP=regalia-pcscd
-idle_dir_stat="$(stat -c '%U:%G:%a' /run/pcscd 2>/dev/null || echo absent)"
-idle_comm_stat="$(stat -c '%U:%G:%a' /run/pcscd/pcscd.comm 2>/dev/null || echo absent)"
+idle_dir_stat="$(pcscd_stat /run/pcscd)"
+idle_comm_stat="$(pcscd_stat /run/pcscd/pcscd.comm)"
 [ "$idle_dir_stat" = "root:regalia-pcscd:750" ] && [ "$idle_comm_stat" = "root:regalia-pcscd:660" ] \
   && P "clean start before activation: /run/pcscd ($idle_dir_stat), /run/pcscd/pcscd.comm ($idle_comm_stat)" \
   || F "clean start before activation: /run/pcscd=$idle_dir_stat, /run/pcscd/pcscd.comm=$idle_comm_stat"
@@ -411,26 +428,26 @@ if [ "${start1:-0}" = 0 ]; then
 fi
 auto_exited=0
 for _ in $(seq 1 95); do
-  if [ "$(systemctl is-active pcscd.service 2>/dev/null || echo inactive)" = inactive ]; then
+  if [ "$(unit_state pcscd.service)" = inactive ]; then
     auto_exited=1; break
   fi
   sleep 1
 done
 exit1="$(systemctl show -P ExecMainExitTimestampMonotonic pcscd.service 2>/dev/null || echo 0)"
 res1="$(systemctl show -P Result pcscd.service 2>/dev/null || echo unknown)"
-sock_idle="$(systemctl is-active pcscd.socket 2>/dev/null || echo inactive)"
+sock_idle="$(unit_state pcscd.socket)"
 if [ "$auto_exited" = 1 ] && [ "${exit1:-0}" -gt 0 ] && [ "$res1" = success ] && [ "$sock_idle" = active ]; then
   P "pcscd.service auto-exited on its own (Result=$res1, exit_ts=$exit1) while pcscd.socket stayed active"
 else
   F "pcscd.service did not auto-exit cleanly (exited=$auto_exited, Result=$res1, exit_ts=$exit1, socket=$sock_idle)"
 fi
 # While pcscd is idle: verify modes, RefuseManualStart=yes, and EACCES for nobody without waking pcscd
-idle_dir="$(stat -c '%U:%G:%a' /run/pcscd 2>/dev/null || echo absent)"
-idle_comm="$(stat -c '%U:%G:%a' /run/pcscd/pcscd.comm 2>/dev/null || echo absent)"
+idle_dir="$(pcscd_stat /run/pcscd)"
+idle_comm="$(pcscd_stat /run/pcscd/pcscd.comm)"
 [ "$idle_dir" = "root:regalia-pcscd:750" ] && [ "$idle_comm" = "root:regalia-pcscd:660" ] \
   && P "live modes while pcscd is idle: /run/pcscd ($idle_dir), /run/pcscd/pcscd.comm ($idle_comm)" \
   || F "live modes while pcscd is idle: /run/pcscd=$idle_dir, /run/pcscd/pcscd.comm=$idle_comm"
-if ! sudo systemctl start pcscd.service 2>/dev/null && [ "$(systemctl is-active pcscd.service 2>/dev/null || echo inactive)" = inactive ]; then
+if ! sudo systemctl start pcscd.service 2>/dev/null && [ "$(unit_state pcscd.service)" = inactive ]; then
   P "direct manual start of pcscd.service is refused (RefuseManualStart=yes)"
 else
   F "direct manual start of pcscd.service was not refused"
@@ -444,7 +461,7 @@ except OSError as e:
     print(errno.errorcode.get(e.errno, str(e.errno)))
 finally:
     s.close()')"
-if [ "$nobody_idle" = EACCES ] && [ "$(systemctl is-active pcscd.service 2>/dev/null || echo inactive)" = inactive ]; then
+if [ "$nobody_idle" = EACCES ] && [ "$(unit_state pcscd.service)" = inactive ]; then
   P "while pcscd is idle: nobody gets EACCES and pcscd.service stays inactive"
 else
   F "while pcscd is idle: nobody=$nobody_idle, pcscd.service=$(systemctl is-active pcscd.service 2>/dev/null)"
@@ -461,8 +478,8 @@ else
   F "pcscd.service did not re-activate with a newer timestamp (start1=$start1, exit1=$exit1, start2=$start2)"
 fi
 sign_both "after pcscd restart"
-dir_stat="$(stat -c '%U:%G:%a' /run/pcscd 2>/dev/null || echo absent)"
-comm_stat="$(stat -c '%U:%G:%a' /run/pcscd/pcscd.comm 2>/dev/null || echo absent)"
+dir_stat="$(pcscd_stat /run/pcscd)"
+comm_stat="$(pcscd_stat /run/pcscd/pcscd.comm)"
 [ "$dir_stat" = "root:regalia-pcscd:750" ] && [ "$comm_stat" = "root:regalia-pcscd:660" ] \
   && P "live modes after pcscd restart: /run/pcscd ($dir_stat), /run/pcscd/pcscd.comm ($comm_stat)" \
   || F "live modes after pcscd restart: /run/pcscd=$dir_stat, /run/pcscd/pcscd.comm=$comm_stat"

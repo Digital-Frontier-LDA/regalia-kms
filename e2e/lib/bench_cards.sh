@@ -60,9 +60,15 @@ bench_gate(){ # <serial> [slot]
     [ -n "${BENCH_GATE_SUPPLEMENTARY_GROUP:-}" ] && sd_args+=(-p "SupplementaryGroups=$BENCH_GATE_SUPPLEMENTARY_GROUP")
     [ -n "${OPENSC_CONF:-}" ] && sd_args+=(-E "OPENSC_CONF=$OPENSC_CONF")
     list_out="$(bench_bounded 30 sudo systemd-run --quiet --wait --pipe --collect "${sd_args[@]}" \
-      pkcs11-tool --module "$BENCH_MODULE" -L 2>/dev/null)"
+      pkcs11-tool --module "$BENCH_MODULE" -L 2>/dev/null)" || {
+      echo "bench_gate: the card enumeration as $BENCH_GATE_USER failed or timed out (exit $?): no PIN" >&2
+      return 97
+    }
   else
-    list_out="$(bench_bounded 30 pkcs11-tool --module "$BENCH_MODULE" -L 2>/dev/null)"
+    list_out="$(bench_bounded 30 pkcs11-tool --module "$BENCH_MODULE" -L 2>/dev/null)" || {
+      echo "bench_gate: the card enumeration failed or timed out (exit $?): no PIN" >&2
+      return 97
+    }
   fi
   printf '%s\n' "$list_out" | python3 -I -c '
 import re, sys
