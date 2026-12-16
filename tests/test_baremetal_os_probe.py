@@ -54,6 +54,10 @@ USB_TEST = ("test", "-d", "/dev/bus/usb")
 USB_FIND = ("find", "/dev/bus/usb", "-type", "c", "-printf", "%U %G %m %p\\n")
 USB_UDEV_1 = ("udevadm", "info", "--query=property", "--name", "/dev/bus/usb/001/001")
 USB_UDEV_2 = ("udevadm", "info", "--query=property", "--name", "/dev/bus/usb/001/002")
+UNIT_FILE_RE = ("^[[:space:]]*(Group|SupplementaryGroups)="
+                "([[:space:]]*(regalia-pcscd|994)([[:space:]]|$)|.*[[:space:]](regalia-pcscd|994)([[:space:]]|$))")
+UNIT_FILES_GREP = ("grep", "-RlE", "--include=*.service", "--include=*.socket", "--include=*.conf",
+                   UNIT_FILE_RE, "/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system")
 
 
 def posix_acl_xattr(*entries):
@@ -199,6 +203,7 @@ class FakeHost:
             self.commands[("systemctl", "is-enabled", target)] = "masked\n"
         self.installed = set()
         self.xattrs = {}
+        self.errors = set()
 
     def getxattr(self, path, name):
         return self.xattrs.get((path, name))
@@ -214,6 +219,8 @@ class FakeHost:
         return None if text is None else text.encode()
 
     def run(self, argv):
+        if tuple(argv) in self.errors:
+            return (2, "")
         out = self.commands.get(tuple(argv))
         return (0, out) if out is not None else (1, "")
 
@@ -845,10 +852,10 @@ class OpenSCLeavesThePIVCards(unittest.TestCase):
 class OnlyTheKMSReachesPcscd(unittest.TestCase):
     """kms_pcscd_access_rule (regalia-kms-r1s.20): polkit plays no part in pcscd authorization or activation
     (polkit.service masked/inactive, pcscd.service has no polkit dependency and runs --disable-polkit --auto-exit),
-    pcscd starts only by socket activation (RefuseManualStart=yes, Requires=pcscd.socket, /etc/init.d/pcscd absent,
-    boot journal proves a real auto-exit and re-activation), kernel unix-socket DAC restricts /run/pcscd (0750) and
-    /run/pcscd/pcscd.comm (0660) to root:regalia-pcscd (C1), no other user, group alias or unit carries regalia-pcscd's
-    numeric GID (C2), and /dev/bus/usb/... nodes have no non-root write mode, udev uaccess tag, or write POSIX ACL (C3)."""
+    pcscd starts only by socket activation (RefuseManualStart=yes, Requires=pcscd.socket, /etc/init.d/pcscd absent),
+    kernel unix-socket DAC restricts /run/pcscd (0750) and /run/pcscd/pcscd.comm (0660) to root:regalia-pcscd (C1),
+    no other user, group alias, unit or unit file carries regalia-pcscd's numeric GID (C2), and /dev/bus/usb/...
+    nodes have no non-root write mode, udev uaccess tag, or write POSIX ACL (C3)."""
 
     control = "kms_pcscd_access_rule"
 
@@ -884,6 +891,28 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
         host = FakeHost()
         # ACL_USER (0x02) uid=1000 read-only (0x04)
         host.xattrs[("/dev/bus/usb/001/002", "system.posix_acl_access")] = posix_acl_xattr((0x02, 0x04, 1000))
+        value, why = self.verdict(host)
+        self.assertTrue(value, why)
+
+    def test_no_journal_at_all_still_passes(self):
+        """Round A: state-only rule; an empty, rotated or missing journal must not fail it."""
+        host = FakeHost()
+        host.commands.pop(PCSCD_JOURNAL)
+        value, why = self.verdict(host)
+        self.assertTrue(value, why)
+
+    def test_kms_own_unit_file_and_dropin_pass(self):
+        """Only regalia-kms.service and its drop-in pcscd.conf may name the group in a unit file."""
+        host = FakeHost()
+        host.commands[UNIT_FILES_GREP] = ("/etc/systemd/system/regalia-kms.service\n"
+                                          "/etc/systemd/system/regalia-kms.service.d/pcscd.conf\n")
+        value, why = self.verdict(host)
+        self.assertTrue(value, why)
+
+    def test_kms_wants_symlink_passes(self):
+        """grep -R lists the KMS unit's own wants symlink too; the basename rule allows it."""
+        host = FakeHost()
+        host.commands[UNIT_FILES_GREP] = "/etc/systemd/system/multi-user.target.wants/regalia-kms.service\n"
         value, why = self.verdict(host)
         self.assertTrue(value, why)
 
@@ -945,27 +974,6 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
             "pcscd.service has never started": (
                 pcscd_svc(ExecMainStartTimestampMonotonic="0"),
                 "has not started yet"),
-            # MUST 4 / C1: real auto-exit and re-activation observed in boot journal
-            "pcscd.service only started once (never auto-exited)": (
-                lambda h: h.commands.__setitem__(PCSCD_JOURNAL, "Started pcscd.service - PC/SC Smart Card Daemon.\n"),
-                "auto-exit"),
-            "pcscd.service stopped manually rather than auto-exited": (
-                lambda h: h.commands.__setitem__(
-                    PCSCD_JOURNAL,
-                    "Started pcscd.service - PC/SC Smart Card Daemon.\n"
-                    "Stopping pcscd.service - PC/SC Smart Card Daemon...\n"
-                    "pcscd.service: Deactivated successfully.\n"
-                    "Started pcscd.service - PC/SC Smart Card Daemon.\n"),
-                "auto-exit"),
-            "pcscd.service auto-exited but has not restarted yet": (
-                lambda h: h.commands.__setitem__(
-                    PCSCD_JOURNAL,
-                    "Started pcscd.service - PC/SC Smart Card Daemon.\n"
-                    "pcscd.service: Deactivated successfully.\n"),
-                "auto-exit"),
-            "pcscd.service journal unreadable": (
-                lambda h: h.commands.pop(PCSCD_JOURNAL),
-                "journal"),
             # C1: pcscd.socket active and configured for root:regalia-pcscd 0660 / 0750
             "pcscd.socket not loaded": (pcscd_sock(LoadState="not-found"), "pcscd.socket is not loaded"),
             "pcscd.socket not active": (pcscd_sock(ActiveState="inactive"), "pcscd.socket is not active"),
@@ -1059,6 +1067,26 @@ class OnlyTheKMSReachesPcscd(unittest.TestCase):
                     ALL_UNITS_GROUPS,
                     h.commands[ALL_UNITS_GROUPS] + "\nId=rogue.service\nGroup=994\nSupplementaryGroups=\n"),
                 "rogue.service"),
+            # C2 / MUST 5: unit files, loaded or not (regalia-kms-r1s.20 round A)
+            "unloaded unit file names regalia-pcscd in SupplementaryGroups": (
+                lambda h: h.commands.__setitem__(UNIT_FILES_GREP, "/etc/systemd/system/rogue.service\n"),
+                "rogue.service"),
+            "unloaded unit file names the numeric GID 994": (
+                lambda h: h.commands.__setitem__(UNIT_FILES_GREP, "/usr/lib/systemd/system/rogue-gid.service\n"),
+                "rogue-gid.service"),
+            "drop-in .conf of another unit grants the group": (
+                lambda h: h.commands.__setitem__(UNIT_FILES_GREP, "/etc/systemd/system/other.service.d/extra.conf\n"),
+                "other.service.d/extra.conf"),
+            "unit file inspection fails (grep rc 2, fails closed)": (
+                lambda h: h.errors.add(UNIT_FILES_GREP),
+                "cannot inspect unit files"),
+            "linked-in unit file names the group": (
+                lambda h: h.commands.__setitem__(UNIT_FILES_GREP, "/etc/systemd/system/rogue-linked.service\n"),
+                "rogue-linked.service"),
+            "unit file inspection fails rc 3 (fails closed)": (
+                lambda h: setattr(h, "run", lambda argv: (3, "") if tuple(argv) == UNIT_FILES_GREP
+                                  else FakeHost.run(h, argv)),
+                "cannot inspect unit files"),
             # C3 / MUST 6: /dev/bus/usb/... not writable by any non-root user, group, uaccess tag, or POSIX ACL
             "USB node group-writable by non-root group (libccid udev rule)": (
                 lambda h: h.commands.__setitem__(USB_FIND, "0 994 660 /dev/bus/usb/001/002\n"),

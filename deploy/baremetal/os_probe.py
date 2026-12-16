@@ -74,13 +74,13 @@ and that the daemon, and only the daemon, may talk to pcscd (regalia#541, regali
                               (polkit.service masked/inactive, pcscd.service carries no polkit
                               dependency and runs with --disable-polkit --auto-exit by socket
                               activation only: RefuseManualStart=yes, Requires=pcscd.socket,
-                              /etc/init.d/pcscd absent, real auto-exit and re-activation in the
-                              boot journal). pcscd.socket is active with SocketUser=root,
+                              /etc/init.d/pcscd absent). pcscd.socket is active with SocketUser=root,
                               SocketGroup=regalia-pcscd, SocketMode=0660, DirectoryMode=0750, and
                               live /run/pcscd (0750) and /run/pcscd/pcscd.comm (0660) are
-                              root:regalia-pcscd (C1). No other user, group alias or systemd unit
-                              carries regalia-pcscd's numeric GID (C2). Every /dev/bus/usb node
-                              has no non-root write mode, udev uaccess tag, or write POSIX ACL (C3)
+                              root:regalia-pcscd (C1). No other user, group alias, systemd unit
+                              or unit file carries regalia-pcscd's numeric GID (C2). Every
+                              /dev/bus/usb node has no non-root write mode, udev uaccess tag,
+                              or write POSIX ACL (C3)
 
 Standard library only.
 """
@@ -641,6 +641,7 @@ PCSCD_GROUP = "regalia-pcscd"
 PCSCD_INIT_SCRIPT = "/etc/init.d/pcscd"
 POLKIT_SERVICE = "polkit.service"
 USB_BUS_DIR = "/dev/bus/usb"
+UNIT_FILE_ROOTS = ("/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system")
 
 
 def _stat_path(host, path, expected_type, expected_gid, expected_mode):
@@ -675,10 +676,10 @@ def _posix_acl_nonroot_write(data):
 def pcscd_access_rule(host):
     """polkit plays no part in pcscd authorization or activation (polkit.service masked/inactive, pcscd.service
     has no polkit dependency and runs --disable-polkit --auto-exit by socket activation only with
-    RefuseManualStart=yes, Requires=pcscd.socket, /etc/init.d/pcscd absent, and a real auto-exit + re-activation
-    in the boot journal), kernel unix-socket DAC restricts /run/pcscd (0750) and /run/pcscd/pcscd.comm (0660)
-    to root:regalia-pcscd (C1), no other user, group alias or systemd unit carries regalia-pcscd's numeric GID (C2),
-    and /dev/bus/usb/... nodes have no non-root write mode, udev uaccess tag, or write POSIX ACL (C3)."""
+    RefuseManualStart=yes, Requires=pcscd.socket, /etc/init.d/pcscd absent), kernel unix-socket DAC restricts
+    /run/pcscd (0750) and /run/pcscd/pcscd.comm (0660) to root:regalia-pcscd (C1), no other user, group alias,
+    unit or unit file carries regalia-pcscd's numeric GID (C2), and /dev/bus/usb/... nodes have no non-root
+    write mode, udev uaccess tag, or write POSIX ACL (C3)."""
     # MUST 1: polkit plays no part in pcscd authorization or activation
     _, polkit_props = unit_properties(host, "LoadState", "ActiveState", service=POLKIT_SERVICE)
     if polkit_props.get("LoadState") not in ("masked", "not-found") or polkit_props.get("ActiveState") == "active":
@@ -716,28 +717,6 @@ def pcscd_access_rule(host):
     if not started.isdigit() or int(started) == 0:
         return False, (f"{PCSCD_SERVICE} has not started yet (ExecMainStartTimestampMonotonic={started or 'unreadable'}): "
                        "live socket and directory modes must be checked after pcscd has started")
-
-    # C1 / MUST 4: real auto-exit (unsolicited deactivation, not a manual stop) and re-activation in this boot's journal
-    rc, jout = host.run(["journalctl", "-b", "-u", PCSCD_SERVICE, "--no-pager", "-o", "cat"])
-    if rc != 0:
-        return False, f"cannot read {PCSCD_SERVICE} boot journal (journalctl failed)"
-    starts, stopping, auto_exited, restarted_after_auto_exit = 0, False, False, False
-    for line in jout.splitlines():
-        s = line.strip()
-        if s.startswith("Started "):
-            starts += 1
-            if auto_exited:
-                restarted_after_auto_exit = True
-            stopping = False
-        elif s.startswith("Stopping "):
-            stopping = True
-        elif "Deactivated successfully." in s:
-            if starts >= 1 and not stopping:
-                auto_exited = True
-            stopping = False
-    if not restarted_after_auto_exit:
-        return False, (f"{PCSCD_SERVICE} has not completed a real auto-exit and re-activation cycle in this boot's journal "
-                       f"(starts={starts}, auto_exited={auto_exited})")
 
     # C1: pcscd.socket is active and configured for root:regalia-pcscd 0660 / 0750
     _, sock = unit_properties(host, "ActiveState", "LoadState", "SocketUser", "SocketGroup", "SocketMode", "DirectoryMode",
@@ -836,6 +815,27 @@ def pcscd_access_rule(host):
                 return False, f"unit {unit_id!r} carries {PCSCD_GROUP} (gid {gid}) in SupplementaryGroups="
     if not kms_found:
         return False, f"{SERVICE} is not loaded"
+
+    # C2 / MUST 5: unit files, loaded or not: an installed but unloaded unit naming regalia-pcscd (or its
+    # numeric gid) in Group=/SupplementaryGroups= would acquire the group on first start, so the files
+    # themselves are checked, not only the loaded units. grep -R follows symlinks, so a unit linked in
+    # from outside the roots (systemctl link) is read too. rc 0 lists the matches, rc 1 is "none found";
+    # any other rc (unreadable file, missing root) fails closed
+    token = "(%s|%s)" % (PCSCD_GROUP, gid)
+    unit_file_re = ("^[[:space:]]*(Group|SupplementaryGroups)="
+                    "([[:space:]]*" + token + "([[:space:]]|$)|.*[[:space:]]" + token + "([[:space:]]|$))")
+    rc, unit_files_out = host.run(["grep", "-RlE", "--include=*.service", "--include=*.socket",
+                                   "--include=*.conf", unit_file_re, *UNIT_FILE_ROOTS])
+    if rc not in (0, 1):
+        return False, (f"cannot inspect unit files under {', '.join(UNIT_FILE_ROOTS)} for "
+                       f"{PCSCD_GROUP} assignments (grep failed, rc={rc})")
+    for path in unit_files_out.splitlines():
+        path = path.strip()
+        if not path:
+            continue
+        if os.path.basename(path) != SERVICE and not path.endswith("/" + SERVICE + ".d/pcscd.conf"):
+            return False, (f"unit file {path} grants {PCSCD_GROUP} (gid {gid}) in Group=/SupplementaryGroups=: "
+                           f"only {SERVICE} (and its drop-in {SERVICE}.d/pcscd.conf) may carry this group")
 
     # C1 / MUST 2: live directory and socket ownership and modes
     ok, why = _stat_path(host, PCSCD_DIR, "directory", gid, 0o750)
