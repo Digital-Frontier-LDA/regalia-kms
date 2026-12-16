@@ -35,6 +35,7 @@ systemd-sysv | /sbin/init | systemd as PID 1
 util-linux | runuser findmnt lsblk | enrol, deliver and revoke run steps as regalia-sync (runuser); host_probe reads the root's block devices
 coreutils | stat test | host_probe and os_probe's file checks
 findutils | find | os_probe's world-writable search
+grep | grep | os_probe's C2 check of systemd unit files for the regalia-pcscd group (regalia-kms-r1s.20)
 libc-bin | getent | os_probe's account checks
 procps | pgrep | enrol refuses while a regalia-sync process runs (#418)
 chrony | /usr/sbin/chronyd | authenticated time, two NTS sources (authtime, #155)
