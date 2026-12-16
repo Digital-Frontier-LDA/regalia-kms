@@ -160,6 +160,16 @@ fi
 if ! getent group regalia-pcscd >/dev/null 2>&1; then
   sudo groupadd --system regalia-pcscd || die "cannot create the regalia-pcscd group"; made_group=1
 fi
+# A pre-existing regalia-pcscd may have holders. Once the socket is group-locked and pcscd ignores polkit,
+# every holder reaches the readers, so the group must have no holders before anything is installed with it.
+group_line="$(getent group regalia-pcscd)"
+group_gid="$(printf '%s\n' "$group_line" | cut -d: -f3)"
+[ -n "$group_gid" ] || die "cannot resolve the regalia-pcscd group"
+group_members="$(printf '%s\n' "$group_line" | cut -d: -f4)"
+group_primary="$(getent passwd | awk -F: -v gid="$group_gid" '$4 == gid { printf "%s%s", (n++ ? "," : ""), $1 }')"
+if [ -n "$group_members" ] || [ -n "$group_primary" ]; then
+  die "regalia-pcscd (gid $group_gid) already has holders (members: ${group_members:-none}; primary group of: ${group_primary:-none}): refusing to grant pcscd access to them"
+fi
 sudo install -d -m 0750 -o root -g regalia-kms "$ETC" || die "cannot create $ETC"
 sudo install -d -m 0700 -o regalia-kms -g regalia-kms "$STATE" || die "cannot create $STATE"
 # The OpenSC configuration the shipped unit names, from the shipped file.
@@ -306,12 +316,18 @@ hdr "1  pcscd --disable-polkit + socket DAC: non-member gets EACCES, regalia-kms
 [ -f "$SHIPPED_PCSCD_SOCK" ] || die "missing $SHIPPED_PCSCD_SOCK"
 [ -f "$SHIPPED_KMS_PCSCD" ] || die "missing $SHIPPED_KMS_PCSCD"
 printf 'd /run/pcscd 0750 root regalia-pcscd -\n' > "$W/regalia-pcscd.tmpfiles.conf"
-sudo install -D -m 0644 -o root -g root "$W/regalia-pcscd.tmpfiles.conf" "$PCSCD_TMPFILES"
-sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SVC" "$PCSCD_SVC_UNIT"
-sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SOCK" "$PCSCD_SOCK_DROPIN"
-sudo systemctl daemon-reload
+sudo install -D -m 0644 -o root -g root "$W/regalia-pcscd.tmpfiles.conf" "$PCSCD_TMPFILES" || die "cannot install $PCSCD_TMPFILES"
+sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SVC" "$PCSCD_SVC_UNIT" || die "cannot install $PCSCD_SVC_UNIT"
+sudo install -D -m 0644 -o root -g root "$SHIPPED_PCSCD_SOCK" "$PCSCD_SOCK_DROPIN" || die "cannot install $PCSCD_SOCK_DROPIN"
+sudo systemctl daemon-reload || die "systemctl daemon-reload failed"
 sudo systemctl stop pcscd.service pcscd.socket 2>/dev/null
 sudo rm -rf /run/pcscd
+# prove the socket as loaded is the restricted one before anything is activated
+sock_group="$(systemctl show -P SocketGroup pcscd.socket)"
+sock_mode="$(systemctl show -P SocketMode pcscd.socket)"
+sock_dir_mode="$(systemctl show -P DirectoryMode pcscd.socket)"
+[ "$sock_group" = regalia-pcscd ] && [ "$sock_mode" = 0660 ] && [ "$sock_dir_mode" = 0750 ] \
+  || die "pcscd.socket loads with SocketGroup=$sock_group SocketMode=$sock_mode DirectoryMode=$sock_dir_mode (want regalia-pcscd 0660 0750): not starting it"
 sudo systemctl start pcscd.socket || die "cannot start pcscd.socket"
 # From here until cleanup restores default pcscd, the bench user is denied /run/pcscd/pcscd.comm;
 # run bench_gate as regalia-kms with SupplementaryGroups=regalia-pcscd (C4).
@@ -319,9 +335,13 @@ BENCH_GATE_USER=regalia-kms
 BENCH_GATE_SUPPLEMENTARY_GROUP=regalia-pcscd
 idle_dir_stat="$(pcscd_stat /run/pcscd)"
 idle_comm_stat="$(pcscd_stat /run/pcscd/pcscd.comm)"
-[ "$idle_dir_stat" = "root:regalia-pcscd:750" ] && [ "$idle_comm_stat" = "root:regalia-pcscd:660" ] \
-  && P "clean start before activation: /run/pcscd ($idle_dir_stat), /run/pcscd/pcscd.comm ($idle_comm_stat)" \
-  || F "clean start before activation: /run/pcscd=$idle_dir_stat, /run/pcscd/pcscd.comm=$idle_comm_stat"
+if [ "$idle_dir_stat" = "root:regalia-pcscd:750" ] && [ "$idle_comm_stat" = "root:regalia-pcscd:660" ]; then
+  P "clean start before activation: /run/pcscd ($idle_dir_stat), /run/pcscd/pcscd.comm ($idle_comm_stat)"
+else
+  # the live permissions are the proof, not the files on disk: stop pcscd and stop the bench
+  sudo systemctl stop pcscd.socket pcscd.service 2>/dev/null
+  die "clean start before activation: /run/pcscd=$idle_dir_stat, /run/pcscd/pcscd.comm=$idle_comm_stat (want root:regalia-pcscd:750 / root:regalia-pcscd:660): pcscd stopped"
+fi
 nobody_conn="$(sudo systemd-run --quiet --wait --pipe --collect -p User=nobody python3 -I -c 'import errno, socket
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
