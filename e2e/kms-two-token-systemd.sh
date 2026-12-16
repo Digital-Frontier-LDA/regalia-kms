@@ -166,7 +166,8 @@ group_line="$(getent group regalia-pcscd)"
 group_gid="$(printf '%s\n' "$group_line" | cut -d: -f3)"
 [ -n "$group_gid" ] || die "cannot resolve the regalia-pcscd group"
 group_members="$(printf '%s\n' "$group_line" | cut -d: -f4)"
-group_primary="$(getent passwd | awk -F: -v gid="$group_gid" '$4 == gid { printf "%s%s", (n++ ? "," : ""), $1 }')"
+group_primary="$(getent passwd | awk -F: -v gid="$group_gid" '$4 == gid { printf "%s%s", (n++ ? "," : ""), $1 }')" \
+  || die "cannot enumerate the users whose primary group is regalia-pcscd"
 if [ -n "$group_members" ] || [ -n "$group_primary" ]; then
   die "regalia-pcscd (gid $group_gid) already has holders (members: ${group_members:-none}; primary group of: ${group_primary:-none}): refusing to grant pcscd access to them"
 fi
