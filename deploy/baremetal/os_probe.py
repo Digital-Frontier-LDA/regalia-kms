@@ -213,6 +213,12 @@ def unit_properties(host, *names, service=SERVICE):
     return rc, props
 
 
+def repeated_property_values(output, key):
+    """Every value of a possibly repeated key in `systemctl show` output, in order:
+    unit_properties() keeps only the last value, which would hide a second ExecStart line (C1)."""
+    return [line.partition("=")[2] for line in output.splitlines() if line.startswith(key + "=")]
+
+
 def config_value(text, section, key):
     """The last effective `key=` inside `[section]` in systemd-analyze cat-config output ('' if never
     set). A key outside its section is ignored by systemd, so it is ignored here: a misplaced
@@ -690,10 +696,10 @@ def pcscd_access_rule(host):
 
     # C1 / MUST 1 & 3: pcscd.service carries --disable-polkit --auto-exit, has no polkit dependency,
     # refuses manual start, requires pcscd.socket, and /etc/init.d/pcscd is absent
-    _, svc = unit_properties(
-        host, "ExecStart", "LoadState", "UnitFileState", "RefuseManualStart",
-        "Requires", "Wants", "Requisite", "BindsTo", "After", "ExecMainStartTimestampMonotonic",
-        service=PCSCD_SERVICE)
+    pcscd_props = ("ExecStart", "LoadState", "UnitFileState", "RefuseManualStart",
+                   "Requires", "Wants", "Requisite", "BindsTo", "After", "ExecMainStartTimestampMonotonic")
+    _, show_out = host.run(["systemctl", "show", PCSCD_SERVICE, "-p", ",".join(pcscd_props)])
+    _, svc = unit_properties(host, *pcscd_props, service=PCSCD_SERVICE)
     if svc.get("LoadState") != "loaded":
         return False, f"{PCSCD_SERVICE} is not loaded"
     if svc.get("UnitFileState") == "enabled":
@@ -708,7 +714,11 @@ def pcscd_access_rule(host):
     rc, _ = host.run(["test", "-e", PCSCD_INIT_SCRIPT])
     if rc == 0:
         return False, f"{PCSCD_INIT_SCRIPT} is present: Debian's SysV init script can launch pcscd without {PCSCD_SOCKET_UNIT}"
-    argvs = [m.split() for m in re.findall(r"argv\[\]=(.*?) ;", svc.get("ExecStart", ""))]
+    exec_starts = repeated_property_values(show_out, "ExecStart")
+    if len(exec_starts) != 1:
+        return False, (f"{PCSCD_SERVICE} has {len(exec_starts)} ExecStart lines, not exactly one command "
+                       f"carrying --disable-polkit (ExecStart: {' ; '.join(exec_starts) or 'unreadable'})")
+    argvs = [m.split() for m in re.findall(r"argv\[\]=(.*?) ;", exec_starts[0])]
     if len(argvs) != 1 or "--disable-polkit" not in argvs[0]:
         return False, f"{PCSCD_SERVICE} ExecStart does not carry --disable-polkit (ExecStart: {svc.get('ExecStart') or 'unreadable'})"
     if "--auto-exit" not in argvs[0]:

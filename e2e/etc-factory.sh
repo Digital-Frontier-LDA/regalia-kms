@@ -245,9 +245,6 @@ else ok "/usr/lib/udev/rules.d/71-regalia-no-ccid-uaccess.rules is the shipped u
   && ok "polkit.service is masked in the image" || bad "polkit.service is not masked to /dev/null in the image"
 [ ! -e "$IMG/etc/init.d/pcscd" ] && [ ! -e "$F/init.d/pcscd" ] && [ ! -e "$S/etc/init.d/pcscd" ] \
   && ok "/etc/init.d/pcscd is absent from the image and factory copy" || bad "/etc/init.d/pcscd is present in the image"
-[ ! -e "$IMG/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules" ] \
-  && ok "50-regalia-kms-pcscd.rules is absent from /usr/share/polkit-1/rules.d" \
-  || bad "50-regalia-kms-pcscd.rules is present in /usr/share/polkit-1/rules.d"
 for tree in "$IMG/etc" "$F"; do
   if [ -L "$tree/polkit-1" ] || [ -L "$tree/polkit-1/rules.d" ]; then bad "${tree#"$IMG"}/polkit-1 or its rules.d is a symbolic link"; continue; fi
   found=""

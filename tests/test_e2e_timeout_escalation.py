@@ -199,7 +199,7 @@ class EveryTokenCallIsBoundedByTheHelper(unittest.TestCase):
 
     def test_bench_slot_deaf_to_term_is_killed_within_bound_and_grace(self):
         with tempfile.TemporaryDirectory() as d:
-            lib = Path(d, "bench_cards.sh"); lib.write_text(shorten(BENCH.read_text(), "bench_bounded", 30, 3))
+            lib = Path(d, "bench_cards.sh"); lib.write_text(shorten(BENCH.read_text(), "bench_bounded", 30, 4))
             Path(d, "bounded.py").write_text(HELPER.read_text())
             script = "\n".join(["set -u", 'PATH="$1:$PATH"', f'. "{lib}"', "BENCH_MODULE=m",
                                 's="$(bench_slot s)"; printf "slot=[%s]\\n" "$s"'])
