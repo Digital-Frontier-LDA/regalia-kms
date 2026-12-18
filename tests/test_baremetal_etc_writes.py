@@ -1993,7 +1993,7 @@ class EtcWrites(unittest.TestCase):
         arm = "case x in $'\\')' ) touch /etc/regalia/node.json;; esac\n"
         self.assertEqual(self.not_refused([
             "echo $(true)#'a\nb'; " + arm,
-            "a=(1)#'a\nb'; " + arm,
+            "echo \"$(a=(1)#'a\nb'; " + arm.rstrip("\n") + ")\"\n",
             "(true) # it's\n" + arm,
             "echo \"$(echo a; (echo b); case x in a) echo c;; esac)\"; " + arm,
             "echo \"$( (case x in a) echo c;; esac) ; " + arm.rstrip("\n") + ")\"\n",
@@ -2012,6 +2012,15 @@ class EtcWrites(unittest.TestCase):
             "A=b\\ IFS=$'\\t' read -r x\n",                           # one word: not a binding of IFS
             "echo \"$(echo case)\"; echo $'a' \"x\"\n",              # case as an argument opens no case ... esac
             "echo \"$(case=1; echo b)\"; echo $'a' \"x\"\n",         # nor does a variable of that name
+        ]), [])
+
+    def test_ansi_c_after_a_hash_in_doubt_is_reported(self):
+        # Whether a '#' right after a ')' starts a comment depends on what the ')' ends. Read the wrong way, an
+        # apostrophe there pairs with the one in $'...' and hides the arm's write.
+        arm = "case x in $'\\')' ) touch /etc/regalia/node.json;; esac)\"\n"
+        self.assertEqual(self.not_refused([
+            "y=\"$( [[ zz =~ ^(x)#'a\nb' ]]; " + arm,              # a regex group is part of a word: no comment
+            "y=\"$( !(true)#it's\necho 'x\ny'; " + arm,         # ! and a subshell: a comment
         ]), [])
 
 
