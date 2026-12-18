@@ -289,7 +289,8 @@ def handed(node, given, trail):
     """_restore's half, as regalia-sync: `given` is what apply() hands over. A refusal apply() made as root comes as
     `refused` and is only recorded (the trail is regalia-sync's: one writer); anything else is a restore."""
     sources = given.get("sources", {})
-    event_sources = sorted(sources) + (["owner-chain"] if given.get("owner_chain") is not None else [])
+    # a refusal before the bundles were checked names their nodes with a mark (chainbundle.unverified)
+    event_sources = (sorted(sources) or given.get("unverified", [])) + (["owner-chain"] if given.get("owner_chain") is not None else [])
     event = {"event": "recover", "sources": event_sources, "minimum": given["minimum"]}
     if given.get("one_source"):
         event["one_source"] = given["one_source"]
@@ -383,11 +384,10 @@ def export(node, site_id, target, purpose, session, issued, sign=None, now=None)
 def remains(node):
     """What this node's TPM still holds of its anchor (membership.HighWater.remains), read as root: a lock that made is given
     back to the owner of the state directory, or the node's own sync could not take it (#388)."""
-    from deploy.baremetal import reanchor
     try:
         return node.anchor().remains()
     finally:
-        reanchor.hand_back(node.path("membership.json"))
+        membership.hand_back(node.path("membership.json"))
 
 
 def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.run, now=None,
@@ -449,6 +449,8 @@ def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.r
         operation.consume(approved)
     except Refused as refusal:
         refusal_payload = {"minimum": minimum, "refused": str(refusal)}
+        if not sources and (bundles or owner_chain is None):
+            refusal_payload["unverified"] = chainbundle.unverified(bundles)
         if owner_chain is not None:
             refusal_payload["owner_chain"] = True
         done = hand_over(refusal_payload)

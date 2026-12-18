@@ -77,6 +77,7 @@ import time
 from deploy.baremetal import convergence, membership, ownerauth, trails
 
 Refused, require = membership.Refused, membership.require
+anchor_lock, hand_back = membership.anchor_lock, membership.hand_back
 
 
 class Incomplete(Exception):
@@ -175,7 +176,7 @@ def phrase(node_id, planned):
 def refused_before_plan(node_id, sources, refusal, owner=False, owner_chain=False):
     """The DENY main() records when it refuses before reanchor() plans (#340): something else may be touching the anchor
     (the node's units running, regalia-esp-advance holding its lock). reanchor()'s own events' shape, with no plan behind
-    it: epoch 0, no manifest, the sources the operator named."""
+    it: epoch 0, no manifest, the sources the operator named, marked as unverified (chainbundle.unverified)."""
     listed = sorted(map(str, sources))
     if owner:
         listed.append("owner")
@@ -185,7 +186,8 @@ def refused_before_plan(node_id, sources, refusal, owner=False, owner_chain=Fals
             "sources": listed, "anchor_was": "", "outcome": "DENY", "reason": convergence._printable(refusal)}
 
 
-def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None, owner_chain_check=None, prepare=None, before_anchor=None):
+def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None, owner_chain_check=None, prepare=None, before_anchor=None,
+             named=None):
     """Plan, record the request, check what the operator typed, re-anchor, record the outcome. Returns
     {"epoch", "manifest_digest"} of what the node now holds.
 
@@ -200,9 +202,10 @@ def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None,
     written to the ESP, write_esp: #410's order, the ESP first): a failure there is a DENY with the anchor unchanged.
     `owner_chain_check` (with `owner_chain`, the owner-check callable: refuses, or returns, given the
     chain's newest manifest) is called by plan() on that tip; a refusal there is a DENY with nothing
-    changed (council 2026-11-24 on PR #778, B1)."""
+    changed (council 2026-11-24 on PR #778, B1). `named`, needed where `sources` is a callable: gives the names a refused
+    plan is recorded under, marked while no bundle was checked (chainbundle.unverified)."""
     def event(kind, planned, **more):
-        default_sources = sorted(map(str, sources)) if isinstance(sources, dict) else []
+        default_sources = sorted(map(str, sources)) if isinstance(sources, dict) else named()
         if owner is not None:
             default_sources = default_sources + ["owner"]
         if owner_chain is not None:
@@ -259,45 +262,6 @@ def _chain(path):
 def _highwater(index, tcti, policy=None, define_policy=None, owner_auth=None, lock_path=None):
     return membership.HighWater(index, tcti=tcti, policy=policy, define_policy=define_policy, owner_auth=owner_auth,
                                 lock_path=lock_path)
-
-
-def anchor_lock(membership_path):
-    """The anchor's lock, where the node's own services take it (node.Node.anchor: highwater.lock in the state directory,
-    which holds the membership file): a re-anchor and the node's sync then serialize on the same file."""
-    return os.path.join(os.path.dirname(os.path.abspath(membership_path)), "highwater.lock")
-
-
-def hand_back(membership_path, euid=os.geteuid, chown=os.fchown):
-    """The membership file and the locks a re-anchor run as root may have made, given back to the owner of the directory
-    that holds them (regalia-sync's state directory, enrol._hand_over): written by root, mkstemp's 0600 would leave the
-    node's own sync unable to read its chain (#388). Each is opened without following a link and must be a regular file
-    with one name (a hard link could name another file: regalia-sync controls the directory's entries), owned by root or
-    by the directory's owner already, never a third user's; only one whose owner is not the directory's is changed, and
-    only when root runs this and the directory is not root's. Returns the paths changed."""
-    directory = os.path.dirname(os.path.abspath(membership_path))
-    try:
-        owner = os.stat(directory)
-    except FileNotFoundError:                       # refused before anything was made: nothing to give back
-        return []
-    if euid() != 0 or owner.st_uid == 0:
-        return []
-    changed = []
-    for path in (os.path.abspath(membership_path), os.path.abspath(membership_path) + ".lock", anchor_lock(membership_path)):
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except FileNotFoundError:
-            continue
-        try:
-            held = os.fstat(fd)
-            require(stat.S_ISREG(held.st_mode) and held.st_nlink == 1, "%s is not a regular file with one name: it is not given back" % path)
-            require(held.st_uid in (0, owner.st_uid), "%s belongs to uid %d, neither root nor the owner of %s: it is not given back"
-                    % (path, held.st_uid, directory))
-            if (held.st_uid, held.st_gid) != (owner.st_uid, owner.st_gid):
-                chown(fd, owner.st_uid, owner.st_gid)
-                changed.append(path)
-        finally:
-            os.close(fd)
-    return changed
 
 
 # The node's one run-time writer of the anchor (#410) and what starts it, with the services that read it: reanchor runs only
@@ -560,6 +524,10 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
                                   one_source=args.one_source)
             exporters.extend(agreed.exporters)
             return {name: agreed.chain for name in agreed.exporters}
+
+        def named():
+            """Who gave the bundles, for a refusal's line: as they say it, and marked so, until take() has checked them."""
+            return list(exporters) if exporters or args.owner_chain else chainbundle.unverified(raws)
         owner = None
         owner_chain_doc = None
         owner_chain_check = None
@@ -607,7 +575,7 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
                 held.enter_context(esp_lock_held(args.esp_lock))
             except Refused as contended:
                 try:
-                    record(refused_before_plan(args.node_id, (), contended,
+                    record(refused_before_plan(args.node_id, named(), contended,
                                                owner=owner is not None, owner_chain=owner_chain_doc is not None))
                 except OSError as unwritten:
                     raise Refused("%s; and the refusal could not be recorded in the audit log: %s" % (contended, unwritten)) from contended
@@ -618,7 +586,7 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
             now_at = reanchor(store, sources, args.node_id, typed, record, owner=owner, owner_chain=owner_chain_doc,
                               owner_chain_check=owner_chain_check,
                               prepare=policies.prepare,
-                              before_anchor=first_change)
+                              before_anchor=first_change, named=named)
     except Incomplete as failure:
         print("reanchor: INCOMPLETE: the anchor was being replaced and it did not finish: %s\nRun this command again with the same "
               "chains: its session is used, so make a new one (`recover session`) and have new bundles signed. Until it completes, "

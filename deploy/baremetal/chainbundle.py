@@ -376,6 +376,22 @@ def read(path):
         return f.read(MAX_BUNDLE_BYTES + 1)
 
 
+UNVERIFIED = "unverified:"                                    # no node ID holds a colon
+
+
+def unverified(raws):
+    """Who the bundles `raws` say gave them, for the trail line of a refusal made before they were checked: each name behind
+    UNVERIFIED, so that no reader takes it for a source that held. Never empty: a file that names no node is there too."""
+    names = set()
+    for raw in raws:
+        try:
+            name = membership.load(raw, MAX_BUNDLE_BYTES)["statement"]["exporter"]
+        except (Refused, KeyError, TypeError):
+            name = None
+        names.add(UNVERIFIED + (name if isinstance(name, str) and NODE_ID.fullmatch(name) else "(no name)"))
+    return sorted(names) or [UNVERIFIED + "(no bundle)"]
+
+
 class Operation:
     """One `purpose` ("recover" or "reanchor") on this node: its session, what its bundles say, and the session used up.
 

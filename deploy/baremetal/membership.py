@@ -132,6 +132,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -304,6 +305,45 @@ def _said(tool, index, done):
         pass
 
 
+def anchor_lock(membership_path):
+    """The anchor's lock, where the node's own services take it (node.Node.anchor: highwater.lock in the state directory,
+    which holds the membership file): a re-anchor and the node's sync then serialize on the same file."""
+    return os.path.join(os.path.dirname(os.path.abspath(membership_path)), "highwater.lock")
+
+
+def hand_back(membership_path, euid=os.geteuid, chown=os.fchown):
+    """The membership file and the locks a re-anchor run as root may have made, given back to the owner of the directory
+    that holds them (regalia-sync's state directory, enrol._hand_over): written by root, mkstemp's 0600 would leave the
+    node's own sync unable to read its chain (#388). Each is opened without following a link and must be a regular file
+    with one name (a hard link could name another file: regalia-sync controls the directory's entries), owned by root or
+    by the directory's owner already, never a third user's; only one whose owner is not the directory's is changed, and
+    only when root runs this and the directory is not root's. Returns the paths changed."""
+    directory = os.path.dirname(os.path.abspath(membership_path))
+    try:
+        owner = os.stat(directory)
+    except FileNotFoundError:                       # refused before anything was made: nothing to give back
+        return []
+    if euid() != 0 or owner.st_uid == 0:
+        return []
+    changed = []
+    for path in (os.path.abspath(membership_path), os.path.abspath(membership_path) + ".lock", anchor_lock(membership_path)):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        try:
+            held = os.fstat(fd)
+            require(stat.S_ISREG(held.st_mode) and held.st_nlink == 1, "%s is not a regular file with one name: it is not given back" % path)
+            require(held.st_uid in (0, owner.st_uid), "%s belongs to uid %d, neither root nor the owner of %s: it is not given back"
+                    % (path, held.st_uid, directory))
+            if (held.st_uid, held.st_gid) != (owner.st_uid, owner.st_gid):
+                chown(fd, owner.st_uid, owner.st_gid)
+                changed.append(path)
+        finally:
+            os.close(fd)
+    return changed
+
+
 @contextlib.contextmanager
 def _exclusive(lock_path):
     """An exclusive flock held for the block: every read-modify-write of the anchor or the stored
@@ -315,7 +355,6 @@ def _exclusive(lock_path):
     and what was opened must be a regular file with one name (a hard link to another file is refused)."""
     import errno
     import os
-    import stat
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except OSError as failure:

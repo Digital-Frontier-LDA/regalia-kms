@@ -199,7 +199,7 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     Under a single-node tip (the owner-chain path, docs/design/single-node.md 4.7): the collector is MANDATORY
     (decision Q4): a witness is required (no "no collector" escape), the statement is v2 with
     `collector_epoch` bound into it, and `collector_sequence` is also bound (for the recount floor).
-    The statement is v2 only under single-node; multi-node keeps v1 and its "no collector" escape.
+    The statement is v2 only under single-node; a multi-node one names its peer (v3) and keeps the "no collector" escape.
 
     The statement expires SESSION_TTL - 60 s after the session was `issued` (the node's authenticated time, which
     `recover session` prints), not by this machine's clock, which an offline laptop may have wrong (d9's read).
