@@ -370,7 +370,7 @@ def export(node, site_id, target, purpose, session, issued, sign=None, now=None)
     judged by this node's own authenticated time. It reads, and changes nothing here."""
     from deploy.baremetal import chainbundle, node as node_module
     wanted = chainbundle.session_of(session, issued)
-    manifest = node.manifest()                           # the published chain, judged against this node's TPM anchor
+    manifest = node.manifest(reached=True)               # the published chain, judged against this node's TPM anchor and up to its counter
     chain = node_module.read_published(node.path(node_module.PUBLISHED))
     root_key = node.cfg["root_key"]
     require(membership.digest(verify_chain(chain, root_key)) == membership.digest(manifest),
@@ -512,8 +512,8 @@ def main(argv=None):
                 node = node_module.Node(cfg)
                 seconds = _authenticated_now(node)
                 session = new_session(os.path.join(cfg["run_dir"], SESSION_FILE), f.read().strip(), now=lambda: seconds)
-            print("SESSION %s ISSUED %d SITE %s (good for %d s: give THESE to `recover export` on each other node, and to the owner's "
-                  "countersign and sign-recovery, as --session, --session-issued and --site)"
+            print("SESSION %s ISSUED %d SITE %s (good for %d s: give THESE to `recover export` on each other node as --session, "
+                  "--session-issued and --site, and the first two to the owner's countersign and sign-recovery)"
                   % (session_id(session), session["issued"], node.site["site"], SESSION_TTL))
             return 0
         if args.op == "export":

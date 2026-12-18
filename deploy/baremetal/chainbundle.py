@@ -342,16 +342,21 @@ def held(path, boot_id, now):
         raise Refused("the recovery session cannot be read: %s" % failure) from failure
 
 
-def consume(path, session, boot_id, now):
+def consume(path, session, boot_id, now, statement=None):
     """Uses up `session`, which `held` gave: after the operator confirmed, before the first change. It returns only when the
     session has its mark and is gone from `path`, both synced; on a refusal nothing may be changed. A process killed once the
-    mark is there leaves a used session: the operation starts again from a new one."""
+    mark is there leaves a used session: the operation starts again from a new one. `statement` is the owner's, where there is
+    one: it was checked before the prompt and runs out before the session does. Both are judged by one time, read once the
+    lock is held: the prompt may have stood open, and the lock may have been waited for."""
     path = os.path.abspath(path)
     try:
         _owned_directory(path)
         with membership._exclusive(path + ".lock"):
-            current = _held(path, boot_id, now())
+            seconds = now()
+            current = _held(path, boot_id, seconds)
             require(current == session, "the recovery session is another session than the one this operation checked")
+            require(statement is None or seconds < statement["expires"], "the owner's statement expired before the session was used: "
+                    "nothing was changed; make a new session and have a new one signed")
             mark = _mark(path, session["nonce"])
             _make_mark(mark, session)
             # `recover session` takes this lock too; a writer that does not is still caught here, before the removal
@@ -425,8 +430,5 @@ class Operation:
         return "" if self.fingerprint is None else "The owner's bundle key, SHA-256 %s, is the one typed.\n" % self.fingerprint
 
     def consume(self, statement=None):
-        """Uses up the session. `statement` is the owner's, where there is one: it was checked before the prompt, which may
-        have stood open since, and it runs out before the session does."""
-        require(statement is None or self.now() < statement["expires"],
-                "the owner's statement expired while the prompt was open: nothing was changed; make a new session and have a new one signed")
-        consume(self.path, self.session, self.boot_id, self.now)
+        """Uses up the session, under the owner's `statement` where there is one."""
+        consume(self.path, self.session, self.boot_id, self.now, statement)
