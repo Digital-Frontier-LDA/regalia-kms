@@ -108,7 +108,11 @@ func TestOnlyBackendPackagesImportDeviceLibraries(t *testing.T) {
 			return
 		}
 		for _, imported := range file.Imports {
-			path := strings.Trim(imported.Path.Value, `"`)
+			path, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				t.Errorf("%s: invalid import path %s: %v", relative, imported.Path.Value, err)
+				continue
+			}
 			for _, library := range deviceLibraries {
 				if path == library || strings.HasPrefix(path, library+"/") {
 					t.Errorf("%s imports the device library %s; token access must stay behind %v",
@@ -139,7 +143,11 @@ func TestDecisionPackagesDoNotImportBackendImplementations(t *testing.T) {
 			return
 		}
 		for _, imported := range file.Imports {
-			path := strings.Trim(imported.Path.Value, `"`)
+			path, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				t.Errorf("%s: invalid import path %s: %v", relative, imported.Path.Value, err)
+				continue
+			}
 			if strings.Contains(path, "/internal/backend/") {
 				t.Errorf("%s imports the backend implementation %s; decision packages must depend on the interface only",
 					relative, path)
@@ -158,16 +166,126 @@ const (
 	rootpinCryptsetupConstPath = "/usr/lib/systemd/systemd-cryptsetup"
 )
 
+var (
+	forbiddenProcessSpawn = map[string]map[string]bool{
+		"os": {
+			"StartProcess": true,
+		},
+		"syscall": {
+			"Exec":         true,
+			"ForkExec":     true,
+			"StartProcess": true,
+		},
+		"golang.org/x/sys/unix": {
+			"Exec": true,
+		},
+	}
+
+	// D-20261218-18: do not empty cmd.Env in rootpin.go (systemd-cryptsetup may need systemd vars);
+	// instead ban environment mutation in non-test files of cmd/regalia-unlock.
+	forbiddenUnlockEnvMutators = map[string]map[string]bool{
+		"os": {
+			"Setenv":   true,
+			"Clearenv": true,
+			"Unsetenv": true,
+		},
+		"syscall": {
+			"Setenv":   true,
+			"Clearenv": true,
+			"Unsetenv": true,
+		},
+	}
+)
+
+func defaultImportName(pkgPath string) string {
+	if idx := strings.LastIndex(pkgPath, "/"); idx >= 0 {
+		return pkgPath[idx+1:]
+	}
+	return pkgPath
+}
+
+func checkForbiddenPackageSymbols(fullPath, relSlash string, checkEnv bool) []string {
+	fileSet := token.NewFileSet()
+	full, err := parser.ParseFile(fileSet, fullPath, nil, 0)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: parse error: %v", relSlash, err)}
+	}
+	var violations []string
+	// alias -> import path
+	aliases := map[string]string{}
+	for _, spec := range full.Imports {
+		pkgPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			violations = append(violations, fmt.Sprintf("%s: invalid import path %s: %v", relSlash, spec.Path.Value, err))
+			continue
+		}
+		watched := len(forbiddenProcessSpawn[pkgPath]) > 0 || (checkEnv && len(forbiddenUnlockEnvMutators[pkgPath]) > 0)
+		if !watched {
+			continue
+		}
+		alias := defaultImportName(pkgPath)
+		if spec.Name != nil {
+			alias = spec.Name.Name
+		}
+		if alias == "." {
+			violations = append(violations, fmt.Sprintf("%s must not dot-import %s", relSlash, pkgPath))
+			continue
+		}
+		if alias != "_" {
+			aliases[alias] = pkgPath
+		}
+	}
+	if len(aliases) == 0 {
+		return violations
+	}
+	ast.Inspect(full, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		pkgPath, ok := aliases[id.Name]
+		if !ok {
+			return true
+		}
+		if forbiddenProcessSpawn[pkgPath][sel.Sel.Name] {
+			violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s (imported as %s)", relSlash, pkgPath, sel.Sel.Name, id.Name))
+		}
+		if checkEnv && forbiddenUnlockEnvMutators[pkgPath][sel.Sel.Name] {
+			violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s (imported as %s)", relSlash, pkgPath, sel.Sel.Name, id.Name))
+		}
+		return true
+	})
+	return violations
+}
+
 func checkNoPackageShellsOut(t *testing.T, root string) []string {
 	t.Helper()
 	var violations []string
 	walkGoFiles(t, root, func(relative string, file *ast.File) {
 		relSlash := filepath.ToSlash(relative)
+		inUnlock := strings.HasPrefix(relSlash, rootpinExecPackageDir+"/")
 		importsExec := false
+		needsFullScan := false
 		for _, imported := range file.Imports {
-			if strings.Trim(imported.Path.Value, `"`) == "os/exec" {
+			pkgPath, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				violations = append(violations, fmt.Sprintf("%s: invalid import path %s: %v", relative, imported.Path.Value, err))
+				continue
+			}
+			if pkgPath == "os/exec" {
 				importsExec = true
 			}
+			if len(forbiddenProcessSpawn[pkgPath]) > 0 || (inUnlock && len(forbiddenUnlockEnvMutators[pkgPath]) > 0) {
+				needsFullScan = true
+			}
+		}
+		if needsFullScan {
+			fullPath := filepath.Join(root, filepath.FromSlash(relSlash))
+			violations = append(violations, checkForbiddenPackageSymbols(fullPath, relSlash, inUnlock)...)
 		}
 		if !importsExec {
 			return
@@ -192,7 +310,11 @@ func checkRootpinExecUsage(root, relSlash string) []string {
 
 	var aliases []string
 	for _, spec := range full.Imports {
-		if strings.Trim(spec.Path.Value, `"`) != "os/exec" {
+		pkgPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return []string{fmt.Sprintf("%s: invalid import path %s: %v", relSlash, spec.Path.Value, err)}
+		}
+		if pkgPath != "os/exec" {
 			continue
 		}
 		if spec.Name == nil {
@@ -632,6 +754,120 @@ func TestNoPackageShellsOutRejectsEachEscape(t *testing.T) {
 			files: map[string]string{
 				"cmd/regalia-unlock/generator.go": validGen,
 				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); _ = cmd.Stdin; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "raw backtick os/exec import",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport `os/exec`\nfunc a() { _ = exec.Command(\"/bin/sh\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.StartProcess forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport (\"os\"; \"os/exec\")\nfunc a() error { _, _ = os.StartProcess(\"/bin/sh\", nil, nil); return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "aliased os.StartProcess forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport myos \"os\"\nfunc a() { _, _ = myos.StartProcess(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Exec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"syscall\"\nfunc a() { _ = syscall.Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "aliased syscall.Exec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport sc \"syscall\"\nfunc a() { _ = sc.Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "dot import syscall forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport . \"syscall\"\nfunc a() { _ = Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.ForkExec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"syscall\"\nfunc a() { _, _ = syscall.ForkExec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.StartProcess forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"syscall\"\nfunc a() { _, _, _ = syscall.StartProcess(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "unix.Exec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"golang.org/x/sys/unix\"\nfunc a() { _ = unix.Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Setenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport (\"os\"; \"os/exec\")\nfunc a() error { _ = os.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\"); return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "aliased os.Setenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport myos \"os\"\nfunc a() { _ = myos.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Clearenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"os\"\nfunc a() { os.Clearenv() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Unsetenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"os\"\nfunc a() { _ = os.Unsetenv(\"PATH\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Setenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"syscall\"\nfunc a() { _ = syscall.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Clearenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"syscall\"\nfunc a() { syscall.Clearenv() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Unsetenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"syscall\"\nfunc a() { _ = syscall.Unsetenv(\"PATH\") }\n",
 			},
 			wantError: true,
 		},
