@@ -2126,13 +2126,60 @@ def _extract_heredocs(text):
     return "".join(output), [(entry[2], entry[0]) for entry in heredocs], body_lines, blocks
 
 
-def _unparsed_proc_subst(text):
-    """Fail-closed reasons for any unquoted `<(` or `>(` process substitution in `text` that does not
+def _has_unquoted_comment(text):
+    """Whether `text` contains an unquoted word-start `#` comment, respecting escapes, `'...'`,
+    `$...'`, and `\"...\"`."""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            i += 2
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                return False
+            i = end + 1
+            continue
+        if ch == '"':
+            nxt = _skip_double_quoted(text, i)
+            i = nxt if nxt > i else i + 1
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+            return True
+        i += 1
+    return False
+
+
+def _unparsed_proc_subst(text, _depth=0):
+    """Fail-closed reasons for any unquoted `<(` or `>(` process substitution in `text` (including
+    recursively inside `$(...)` and backticks, both unquoted and inside double quotes) that does not
     clearly close on the same line, or contains constructs (`case`, `$'...'`, unquoted `#` comments)
-    that can break single-line boundary detection. Reuses `_skip_double_quoted` and
-    `_skip_substitution_checked` so legitimate nested `\"$(...)\"` (e.g. repo-git.sh:67) stays clean
-    (regalia-kms-5kf3)."""
+    that can break single-line boundary detection. Also flags any `$(...)` / backtick containing an
+    unquoted word-start `#` because `_skip_substitution_checked` does not skip comments. Reuses
+    `_skip_double_quoted` and `_skip_substitution_checked` so legitimate nested `\"$(...)\"`
+    (e.g. repo-git.sh:67) stays clean (regalia-kms-5kf3)."""
+    if _depth > 16:
+        return ["process substitution nesting limit"]
     reasons, i, n = [], 0, len(text)
+
+    def check_inner(inner):
+        if _has_unquoted_comment(inner):
+            reasons.append("command substitution with comment")
+        else:
+            reasons.extend(_unparsed_proc_subst(inner, _depth + 1))
+
     while i < n:
         ch = text[i]
         if ch == "\\" and i + 1 < n:
@@ -2156,8 +2203,34 @@ def _unparsed_proc_subst(text):
             i = end + 1
             continue
         if ch == '"':
-            nxt = _skip_double_quoted(text, i)
-            i = nxt if nxt > i else i + 1
+            i += 1
+            while i < n:
+                dc = text[i]
+                if dc == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if dc == '"':
+                    i += 1
+                    break
+                if text[i:i + 2] == "$(":
+                    end, closed = _skip_substitution_checked(text, i)
+                    if not closed:
+                        reasons.append("unclosed command substitution")
+                        i = n
+                        break
+                    check_inner(text[i + 2:end - 1])
+                    i = end if end > i else i + 2
+                    continue
+                if dc == "`":
+                    end, closed = _skip_backticks_checked(text, i)
+                    if not closed:
+                        reasons.append("unclosed backtick")
+                        i = n
+                        break
+                    check_inner(text[i + 1:end - 1])
+                    i = end if end > i else i + 1
+                    continue
+                i += 1
             continue
         if ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
             nl = text.find("\n", i)
@@ -2165,11 +2238,19 @@ def _unparsed_proc_subst(text):
             continue
         if text[i:i + 2] == "$(":
             end, closed = _skip_substitution_checked(text, i)
-            i = end if closed and end > i else i + 2
+            if not closed:
+                reasons.append("unclosed command substitution")
+                break
+            check_inner(text[i + 2:end - 1])
+            i = end if end > i else i + 2
             continue
         if ch == "`":
             end, closed = _skip_backticks_checked(text, i)
-            i = end if closed and end > i else i + 1
+            if not closed:
+                reasons.append("unclosed backtick")
+                break
+            check_inner(text[i + 1:end - 1])
+            i = end if end > i else i + 1
             continue
         if text[i:i + 2] in ("<(", ">("):
             end, closed = _skip_substitution_checked(text, i + 1)
@@ -2183,9 +2264,11 @@ def _unparsed_proc_subst(text):
                 reasons.append("process substitution with case pattern")
             elif "$'" in inner:
                 reasons.append("process substitution with $'...' quoting")
-            elif re.search(r"(?:^|[ \t\n;|&(])#", inner):
+            elif _has_unquoted_comment(inner):
                 reasons.append("process substitution with comment")
-            i = end
+            else:
+                reasons.extend(_unparsed_proc_subst(inner, _depth + 1))
+            i = end if end > i else i + 2
             continue
         i += 1
     return list(dict.fromkeys(reasons))
