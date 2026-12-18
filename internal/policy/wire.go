@@ -11,8 +11,26 @@ import "fmt"
 // The decoder is intentionally minimal: only wire types 0 (varint) and 2
 // (length-delimited) are recognised because the canonical Cosmos types used
 // by the policy layer do not embed any other wire kind.
+//
+// Field numbers must appear in non-decreasing canonical order. The decoder
+// tracks the most recently seen field number (lastField) and refuses any
+// field whose number is *strictly below* lastField (an out-of-order field:
+// a lower number after a higher one). A field with the *same* number as the
+// most recently seen one is a repeated field and is NOT refused here —
+// repeated fields are legal protobuf (MsgSend.amount is repeated, one Coin
+// per element, all field number 3) and are allowed to appear in any order
+// relative to each other; a *scalar* (varint) field appearing twice is
+// refused separately by each parser's own per-field "appears twice" guard.
+// A legal omitted field (a gap, e.g. 1 then 3) is still accepted because 3
+// is not below 1. This is what makes the "digest is a function of content,
+// not wire order" obligation in cosmos-signing-contract hold for the order
+// dimension: the digest is over the raw bytes, so reordering changes it on
+// its own, but this check is what makes a non-canonical ordering (a lower
+// field number after a higher one) be refused at parse rather than signed
+// over different bytes.
 func walkFields(input []byte, visit func(tag, wire uint64, value []byte) error) error {
 	offset := 0
+	lastField := uint64(0)
 	for offset < len(input) {
 		tag, consumed, err := decodeVarint(input[offset:])
 		if err != nil {
@@ -21,6 +39,10 @@ func walkFields(input []byte, visit func(tag, wire uint64, value []byte) error) 
 		offset += consumed
 		fieldNumber := tag >> 3
 		wireType := tag & 0x7
+		if fieldNumber < lastField {
+			return fmt.Errorf("%w: field %d is not in canonical order (below the most recently seen field %d)", ErrCosmosSignDoc, fieldNumber, lastField)
+		}
+		lastField = fieldNumber
 		switch wireType {
 		case 0:
 			varintStart := offset
