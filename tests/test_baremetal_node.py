@@ -78,13 +78,13 @@ class OwnerBundleKey(Case):
                              ("a digit more", self.KEY + "0"), ("a line end", self.KEY + "\n"), ("a typed entry", typed(ed25519(77))),
                              ("a list", [self.KEY]), ("a P-256 key", pub(NODE_KEYS["a"])), ("a number", 7)):
             with self.subTest(label):
-                self.refused("owner_bundle_key", node.validate, dict(self.cfg, owner_bundle_key=value))
+                self.refused("owner_bundle_key must be 64 lowercase hex", node.validate, dict(self.cfg, owner_bundle_key=value))
 
     def test_it_is_not_the_root_key(self):
         other = pub(ed25519(78))
         for root in (self.KEY, [other, self.KEY], [self.KEY, typed(NODE_KEYS["a"])]):
             with self.subTest(root=root):
-                self.refused("owner_bundle_key", node.validate, dict(self.cfg, root_key=root, owner_bundle_key=self.KEY))
+                self.refused("owner_bundle_key is the root key", node.validate, dict(self.cfg, root_key=root, owner_bundle_key=self.KEY))
 
 
 class Configuration(Case):
