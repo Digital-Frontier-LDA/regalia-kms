@@ -1,0 +1,486 @@
+"""deploy/baremetal/chainbundle.py: a peer's membership chain carried by hand, for a recovery without SSH.
+
+A case that shows one check is written once and run twice: against the module, which refuses it for the reason given, and
+against the module with that check taken out (a mutant), which takes it. A check nothing here needs would leave its
+mutant refusing for another reason, and the case fails."""
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+import unittest.mock
+
+from deploy.baremetal import chainbundle, membership as m, recover
+from tests.test_baremetal_membership import ROOT, ROOT_PUB, STRANGER as OTHER_ROOT, sign
+from tests.test_baremetal_membership_v4 import (K_A, NODE_KEYS, OWNER_KEYS, STRANGER, ed25519, manifest3, manifest4, nodes4, p256_sig,
+                                                typed)
+from tests.test_baremetal_membership_v5 import single5
+
+REPOSITORY = pathlib.Path(__file__).resolve().parent.parent
+SOURCE = REPOSITORY / "deploy" / "baremetal" / "chainbundle.py"
+T0 = 1790000000
+BUNDLE_KEY = ed25519(77)                                     # TEST: the owner's bundle key, and no other key of a manifest
+NONCE = "0f" * 16
+
+
+def mutant(*changes):
+    """The module with each (old, new) applied, old standing in it exactly once."""
+    text = SOURCE.read_text()
+    for old, new in changes:
+        if text.count(old) != 1:
+            raise AssertionError("a mutant's text stands %d times in the module: %r" % (text.count(old), old))
+        text = text.replace(old, new)
+    made = types.ModuleType("chainbundle_mutant")
+    exec(compile(text, "chainbundle_mutant.py", "exec"), made.__dict__)
+    return made
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.m1 = manifest4(1, "", nodes4())
+        self.m2 = manifest4(2, m.digest(self.m1), nodes4(), issued_at="2026-10-04T10:00:00Z")
+        self.m3 = manifest4(3, m.digest(self.m2), nodes4(), issued_at="2026-10-04T11:00:00Z", policy_version="p2")
+        self.chain = self.signed(self.m1, self.m2, self.m3)
+        self.session = {"nonce": NONCE, "boot_id": "boot-1", "issued": T0}
+
+    @staticmethod
+    def signed(*manifests, root=ROOT):
+        return [sign(man, root) for man in manifests]
+
+    def bundle(self, exporter="a", chain=None, peer=None, owner=BUNDLE_KEY, change=None, target="b", purpose="recover"):
+        """One bundle's bytes, signed by `peer` (default: the exporter's own key) and `owner`; `change` is applied to the
+        statement BEFORE both sign it, so only the check of that field can refuse it."""
+        chain = self.chain if chain is None else chain
+        st = chainbundle.statement("site-b", exporter, target, purpose, self.session, chain)
+        st.update(change or {})
+        return chainbundle.encode(st, chain, p256_sig(peer or NODE_KEYS[exporter], chainbundle.message("peer", st)),
+                                  p256_sig(owner, chainbundle.message("owner", st)))
+
+    def verify(self, *raws, module=chainbundle, now=T0 + 60, **kw):
+        args = dict(owner_key=typed(BUNDLE_KEY), root_key=ROOT_PUB, site_id="site-b", target="b", purpose="recover",
+                    session=self.session, now=now, last_known=None, counter=None, records=())
+        args.update(kw)
+        return module.verify_set(raws, **args)
+
+    def refused(self, reason, fn, *args, **kw):
+        with self.assertRaises(m.Refused) as caught:
+            fn(*args, **kw)
+        self.assertIn(reason, str(caught.exception))
+
+    def held_by(self, reason, changes, scenario):
+        """`scenario(module)` is refused for `reason`, and taken once the check in `changes` is gone."""
+        self.refused(reason, scenario, chainbundle)
+        scenario(mutant(*changes))
+
+
+class Accepted(Case):
+    def test_both_other_nodes_at_one_tip_give_the_chain(self):
+        for purpose in ("recover", "reanchor"):
+            with self.subTest(purpose):
+                agreed = self.verify(self.bundle("c", purpose=purpose), self.bundle("a", purpose=purpose), purpose=purpose,
+                                     last_known=self.m2, counter=3, records=[(2, m.digest(self.m2)), (3, m.digest(self.m3))])
+                self.assertEqual((agreed.epoch, agreed.tip_digest, agreed.exporters), (3, m.digest(self.m3), ("a", "c")))
+                self.assertEqual((agreed.chain, agreed.tip), (self.chain, self.m3))
+
+    def test_a_lost_disk_an_unreadable_counter_and_an_empty_record_are_no_floor(self):
+        self.assertEqual(self.verify(self.bundle("a"), self.bundle("c"), records=[(0, "00" * 32)]).epoch, 3)
+
+    def test_each_signature_has_its_own_domain(self):
+        st = chainbundle.statement("site-b", "a", "b", "recover", self.session, self.chain)
+        self.assertEqual(chainbundle.message("peer", st), b"regalia-chain-bundle-peer/v1\0" + m.canonical(st))
+        self.assertEqual(chainbundle.message("owner", st), b"regalia-chain-bundle-owner/v1\0" + m.canonical(st))
+        self.refused("signed as one of", chainbundle.message, "root", st)
+
+    def test_the_statement_names_the_operation_and_the_chain(self):
+        st = chainbundle.statement("site-b", "a", "b", "recover", self.session, self.chain)
+        self.assertEqual(sorted(st), sorted(("site_id", "exporter", "target", "purpose", "boot_id", "nonce", "issued", "epoch",
+                                             "tip_digest", "chain_sha256")))
+        self.assertEqual((st["nonce"], st["boot_id"], st["issued"], st["epoch"], st["tip_digest"]),
+                         (NONCE, "boot-1", T0, 3, m.digest(self.m3)))
+
+
+class Bound(Case):
+    def test_a_bundle_made_for_anything_else_is_refused(self):
+        for field, value, line in (
+                ("site_id", "site-c", '("site_id", site_id),\n'),
+                ("target", "a", '("target", target),\n'),
+                ("purpose", "reanchor", '("purpose", purpose),\n'),
+                ("boot_id", "boot-0", '("boot_id", session["boot_id"]),\n'),
+                ("nonce", "1e" * 16, '("nonce", session["nonce"]),\n'),
+                ("issued", T0 + 1, '("issued", session["issued"])):\n')):
+            with self.subTest(field):
+                self.held_by("the bundle's %s is" % field, [(line, "):\n" if line.endswith("):\n") else "\n")],
+                             lambda module: self.verify(self.bundle("a"), self.bundle("c", change={field: value}), module=module))
+
+    def test_the_session_s_window_is_the_node_s_and_never_the_future(self):
+        check = [('0 <= now - session["issued"] <= recover.SESSION_TTL', "True")]
+        raws = self.bundle("a"), self.bundle("c")
+        self.verify(*raws, now=T0 + recover.SESSION_TTL)
+        for now in (T0 + recover.SESSION_TTL + 1, T0 - 1):
+            with self.subTest(now - T0):
+                self.held_by("the recovery session is", check, lambda module: self.verify(*raws, module=module, now=now))
+
+    def test_the_statement_is_over_this_very_chain(self):
+        self.held_by("is not over the chain", [('st["chain_sha256"] == chain_digest(chain)', "True")],
+                     lambda module: self.verify(self.bundle("a"), self.bundle("c", change={"chain_sha256": "ab" * 32}), module=module))
+        for change in ({"epoch": 2}, {"tip_digest": m.digest(self.m2)}):
+            with self.subTest(sorted(change)):
+                self.held_by("not its chain's tip", [('(st["epoch"], st["tip_digest"]) == (tip["epoch"], digests[-1])', "True")],
+                             lambda module: self.verify(self.bundle("a"), self.bundle("c", change=change), module=module))
+
+
+class Signatures(Case):
+    PEER = [('membership.verify_revocation(alg, key, message("peer", st), doc["peer_sig"], "peer bundle")', "pass")]
+    OWNER = [('membership.verify_revocation(owner_alg, owner_hex, message("owner", st), doc["owner_sig"], "owner bundle")', "pass")]
+
+    def test_the_exporter_s_own_key_signed_it(self):
+        for name, key in (("a stranger", STRANGER), ("the other peer", NODE_KEYS["a"]), ("the recovering node", NODE_KEYS["b"])):
+            with self.subTest(name):
+                self.held_by("the peer bundle signature does not verify", self.PEER,
+                             lambda module: self.verify(self.bundle("a"), self.bundle("c", peer=key), module=module))
+
+    def test_the_owner_s_bundle_key_signed_it_too(self):
+        for name, key in (("an approval key", OWNER_KEYS[0]), ("a stranger", ed25519(78))):
+            with self.subTest(name):
+                self.held_by("the owner bundle signature does not verify", self.OWNER,
+                             lambda module: self.verify(self.bundle("a"), self.bundle("c", owner=key), module=module))
+
+    def test_neither_signature_stands_in_for_the_other(self):
+        good = json.loads(self.bundle("c"))
+        st = good["statement"]
+        for name, change in (
+                ("peer", {"peer_sig": good["owner_sig"]}),
+                ("owner", {"owner_sig": good["peer_sig"]}),
+                ("peer", {"peer_sig": p256_sig(NODE_KEYS["c"], chainbundle.message("owner", st))}),
+                ("owner", {"owner_sig": p256_sig(BUNDLE_KEY, chainbundle.message("peer", st))})):
+            with self.subTest(sorted(change)):
+                self.refused("the %s bundle signature" % name, self.verify, self.bundle("a"), m.canonical(dict(good, **change)))
+        for missing in ("peer_sig", "owner_sig"):
+            with self.subTest(missing):
+                self.refused("fields mismatch", self.verify, self.bundle("a"), m.canonical({k: v for k, v in good.items() if k != missing}))
+                self.refused("must be 128 lowercase hex", self.verify, self.bundle("a"), m.canonical(dict(good, **{missing: ""})))
+
+    def test_every_signed_field_is_under_both_signatures(self):
+        good = json.loads(self.bundle("c"))
+        for field, value in (("exporter", "a"), ("epoch", 2), ("tip_digest", "ab" * 32), ("chain_sha256", "ab" * 32), ("nonce", "1e" * 16)):
+            st = dict(good["statement"], **{field: value})
+            for role, key in (("peer", NODE_KEYS["c"]), ("owner", BUNDLE_KEY)):
+                with self.subTest(field=field, role=role):
+                    alg, public = typed(key)["alg"], typed(key)["key"]
+                    m.verify_revocation(alg, public, chainbundle.message(role, good["statement"]), good[role + "_sig"], role)
+                    self.refused("does not verify", m.verify_revocation, alg, public, chainbundle.message(role, st), good[role + "_sig"], role)
+
+    def test_the_bundle_key_is_no_key_with_another_role(self):
+        check = [("owner_hex not in taken", "True")]
+        for name, key in (("an approval key", OWNER_KEYS[1]), ("a node's key", NODE_KEYS["a"]), ("the anchor policy key", K_A), ("the root", ROOT)):
+            with self.subTest(name):
+                self.held_by("already has another role", check, lambda module: self.verify(
+                    self.bundle("a", owner=key), self.bundle("c", owner=key), module=module, owner_key=typed(key)))
+
+
+class Quorum(Case):
+    COUNT = "len({one.exporter for one in verified}), len({one.signing_key for one in verified})"
+
+    def test_one_peer_is_not_enough_for_either_command(self):
+        for purpose in ("recover", "reanchor"):
+            with self.subTest(purpose):
+                # an exact match of counter, record and tip changes nothing: no exception is built
+                self.held_by("1 of the 2", [("need = membership.node_floor(first.tip)", "need = 1")], lambda module: self.verify(
+                    self.bundle("a", purpose=purpose), module=module, purpose=purpose, counter=3, records=[(3, m.digest(self.m3))]))
+        self.refused("at least one bundle", self.verify)
+
+    def test_one_node_counts_once_however_many_bundles_it_gives(self):
+        self.held_by("1 of the 2", [("min(%s)" % self.COUNT, "len(verified)")],
+                     lambda module: self.verify(self.bundle("a"), self.bundle("a"), module=module))
+
+    def test_one_signing_key_counts_once_under_two_names(self):
+        def two_names(module):
+            one = chainbundle.verify(self.bundle("a"), owner_key=typed(BUNDLE_KEY), root_key=ROOT_PUB, site_id="site-b", target="b",
+                                     purpose="recover", session=self.session, now=T0, last_known=None, counter=None, records=())
+            return module.quorum([one, one._replace(exporter="c")])
+        self.held_by("1 of the 2", [("min(%s)" % self.COUNT, "len({one.exporter for one in verified})")], two_names)
+
+    def test_a_peer_that_may_not_authorize_neither_counts_nor_lowers_the_majority(self):
+        chain = self.signed(self.m1, self.m2, manifest4(3, m.digest(self.m2), nodes4(c="QUARANTINED"), issued_at="2026-10-04T11:00:00Z"))
+        self.held_by("may not authorize", [('membership.may(tip, st["exporter"], "authorize")', "True")],
+                     lambda module: self.verify(self.bundle("a", chain=chain), self.bundle("c", chain=chain), module=module))
+        live = 'need = sum(membership.may(first.tip, n["node_id"], "authorize") for n in first.tip["nodes"]) // 2'
+        self.held_by("1 of the 2", [("need = membership.node_floor(first.tip)", live)],
+                     lambda module: self.verify(self.bundle("a", chain=chain), module=module))
+
+    def test_the_recovering_node_is_no_source_for_itself(self):
+        self.held_by("its own recovery", [('st["exporter"] != target', "True")],
+                     lambda module: self.verify(self.bundle("a"), self.bundle("b"), module=module))
+
+    def test_the_tips_are_one_tip(self):
+        self.held_by("end at different epochs", [("len({one.epoch for one in verified}) == 1", "True")],
+                     lambda module: self.verify(self.bundle("a"), self.bundle("c", chain=self.chain[:2]), module=module))
+        fork = manifest4(3, m.digest(self.m2), nodes4(), issued_at="2026-10-04T11:00:00Z", policy_version="p3")
+        self.held_by("CONFLICT: the bundles' chains differ at epoch 3", [("ours == theirs", "True")],
+                     lambda module: self.verify(self.bundle("a"), self.bundle("c", chain=self.signed(self.m1, self.m2, fork)), module=module))
+        early = manifest4(2, m.digest(self.m1), nodes4(), issued_at="2026-10-04T10:30:00Z")
+        self.refused("CONFLICT: the bundles' chains differ at epoch 2", self.verify, self.bundle("a"),
+                     self.bundle("c", chain=self.signed(self.m1, early)))
+
+
+class Chain(Case):
+    def both(self, chain, **kw):
+        return self.verify(self.bundle("a", chain=chain), self.bundle("c", chain=chain), **kw)
+
+    def test_what_the_tpm_and_the_disk_still_hold_is_a_floor(self):
+        self.held_by("below the TPM counter (4)", [("counter is None or tip[\"epoch\"] >= counter", "True")],
+                     lambda module: self.both(self.chain, module=module, counter=4))
+        record = [("epoch <= len(digests) and digests[epoch - 1] == recorded", "True")]
+        for name, records in (("another manifest", [(2, "ab" * 32)]), ("a later epoch", [(4, "ab" * 32)]),
+                              ("the second slot", [(3, m.digest(self.m3)), (2, "ab" * 32)])):
+            with self.subTest(name):
+                self.held_by("a record slot of the TPM holds", record, lambda module: self.both(self.chain, module=module, records=records))
+        fork2 = manifest4(2, m.digest(self.m1), nodes4(), issued_at="2026-10-04T10:30:00Z")
+        self.held_by("does not extend this node's last known manifest", [("recover.verify_chain(chain, root_key, last_known)",
+                                                                          "recover.verify_chain(chain, root_key, None)")],
+                     lambda module: self.both(self.chain, module=module, last_known=fork2))
+
+    def test_no_older_schema_and_no_way_back_to_one(self):
+        bare = [{k: v for k, v in n.items() if k != "signing_key"} for n in nodes4()]
+        v3 = manifest3(1, "", bare)
+        self.refused("v1 to v3", self.both, self.signed(v3))
+        moved = manifest4(2, m.digest(v3), nodes4())
+        whole = self.signed(v3, moved)
+        self.assertEqual(self.both(whole).epoch, 2)
+        self.refused("v1 to v3", self.both, whole[:1])                      # cut back to the part before v4, the anchor unreadable
+
+    def test_a_single_node_chain_has_no_peer(self):
+        chain = self.signed(single5(1, ""))
+        self.refused("single-node", self.verify, self.bundle("a", chain=chain))
+
+    def test_the_recovering_node_is_in_the_chain(self):
+        self.held_by("d is not a node of", [("target in nodes", "True")], lambda module: self.verify(
+            self.bundle("a", target="d"), self.bundle("c", target="d"), module=module, target="d"))
+
+    def test_the_chain_starts_at_the_pinned_root_and_names_each_epoch_once(self):
+        with self.assertRaises(m.Refused):
+            self.both(self.signed(self.m1, self.m2, self.m3, root=OTHER_ROOT))
+        with self.assertRaises(m.Refused):
+            self.both(self.chain[1:])
+        self.held_by("repeats an epoch", [('len(chain) == tip["epoch"]', "True")],
+                     lambda module: self.both(self.signed(self.m1, self.m2, self.m2, self.m3), module=module))
+
+
+class Document(Case):
+    def test_one_document_has_one_form(self):
+        good = json.loads(self.bundle("c"))
+        self.held_by("not in its canonical form", [("raw == membership.canonical(doc)", "True")],
+                     lambda module: self.verify(self.bundle("a"), json.dumps(good, indent=1).encode(), module=module))
+
+    def test_anything_else_is_a_refusal_and_never_a_traceback(self):
+        good = json.loads(self.bundle("c"))
+        raw = m.canonical(good)
+        st = good["statement"]
+        cases = [("empty", b""), ("truncated", raw[:-1]), ("cut in half", raw[:len(raw) // 2]), ("not an object", b"[]"), ("not bytes", "{}"),
+                 ("a field twice", raw.replace(b'{"chain"', b'{"schema":"x","chain"', 1)),
+                 ("an unknown field", m.canonical(dict(good, private="x"))),
+                 ("another schema", m.canonical(dict(good, schema="regalia-chain-bundle/v2"))),
+                 ("no chain", m.canonical(dict(good, chain=[]))), ("a chain that is an object", m.canonical(dict(good, chain={"a": 1}))),
+                 ("no statement", m.canonical(dict(good, statement=None)))]
+        for field, values in (("epoch", ("3", 0, True, None)), ("issued", (-1, "1", True)), ("nonce", ("0f" * 8, "0F" * 16, 7)),
+                              ("boot_id", ("", "a b", None)), ("exporter", ("A", "a\n", "", None)), ("target", ("../b", 1)), ("site_id", ("", 1)),
+                              ("purpose", ("recount", None, [])), ("tip_digest", ("ab", None)), ("chain_sha256", ("AB" * 32, None))):
+            cases += [("%s = %r" % (field, v), m.canonical(dict(good, statement=dict(st, **{field: v})))) for v in values]
+        for name, bad in cases:
+            with self.subTest(name), self.assertRaises(m.Refused):
+                self.verify(self.bundle("a"), bad)
+        for chain in ([None], [1], [{}], ["x"], [{"manifest": 1, "signature": 2}], [{"manifest": {}, "signature": {}}], self.chain + [None]):
+            doc = dict(good, chain=chain, statement=dict(st, chain_sha256=chainbundle.chain_digest(chain)))
+            with self.subTest(chain=str(chain)[:40]), self.assertRaises(m.Refused):
+                self.verify(self.bundle("a"), m.canonical(doc))
+
+    def test_its_size_is_capped_before_it_is_parsed(self):
+        with unittest.mock.patch.object(chainbundle, "MAX_BUNDLE_BYTES", 100), \
+                unittest.mock.patch.object(m.json, "loads", side_effect=AssertionError("parsed")):
+            self.refused("at most 100 bytes", chainbundle.parse, b" " * 101)
+        self.assertEqual(chainbundle.MAX_BUNDLE_BYTES, m.MAX_CHAIN_BYTES + 4096)
+
+    def test_it_carries_public_data_only(self):
+        """Every field name a bundle may hold, at any depth: nothing here can name a secret."""
+        def names(value):
+            if isinstance(value, dict):
+                return set(value).union(*[names(v) for v in value.values()])
+            return set().union(*[names(v) for v in value]) if isinstance(value, list) else set()
+        held = names(json.loads(self.bundle("a")))
+        self.assertTrue({"statement", "manifest", "signing_key"} <= held)
+        self.assertEqual([n for n in held if any(w in n for w in ("private", "secret", "pin", "passphrase", "seed", "share"))], [])
+
+
+class Session(Case):
+    """One session is good for one operation: it is consumed before the first change, once, and a doubt is a refusal."""
+    # the two places that know a session was used: the session file is gone, and the used one has its nonce
+    MOVE = ("os.rename(path, path + USED)", "__import__('shutil').copyfile(path, path + USED); os.chmod(path + USED, 0o600)")
+    NONCE = ('used["nonce"] != session["nonce"]', "True")
+
+    def setUp(self):
+        super().setUp()
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.path = os.path.join(self.d, recover.SESSION_FILE)
+        self.session = recover.new_session(self.path, "boot-1", now=lambda: T0)
+        self.prompts, self.changes = [], []
+
+    def fresh(self, at=T0):
+        self.session = recover.new_session(self.path, "boot-1", now=lambda: at)
+
+    def operate(self, raws, module=chainbundle, purpose="recover", now=T0 + 60):
+        """The order both commands take: the session, the bundles, the prompt, the session consumed, the change."""
+        session = module.held(self.path, "boot-1", lambda: now)
+        agreed = self.verify(*raws, module=module, session=session, now=now, purpose=purpose)
+        self.prompts.append(agreed.epoch)
+        module.consume(self.path, session, "boot-1", lambda: now)
+        self.changes.append(agreed.epoch)
+
+    def in_another_process(self, at=T0 + 60, start=None):
+        """Takes the session and consumes it in a process of its own, which then dies as if killed (status 9)."""
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1])\n"
+                "from deploy.baremetal import chainbundle as c\n"
+                "now = lambda: int(sys.argv[3])\n"
+                "try:\n    held = c.held(sys.argv[2], 'boot-1', now); sys.stdin.read(); c.consume(sys.argv[2], held, 'boot-1', now)\n"
+                "except c.Refused as refusal:\n    print(refusal); sys.stdout.flush(); os._exit(1)\n"
+                "os._exit(9)\n")
+        return subprocess.Popen([sys.executable, "-Es", "-c", code, str(REPOSITORY), self.path, str(at)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def test_the_same_bytes_after_a_crash_are_refused_before_any_prompt(self):
+        """Killed after the session was consumed and before the restore; a new process in the same boot, inside the window."""
+        for purpose in ("recover", "reanchor"):
+            with self.subTest(purpose):
+                self.fresh()
+                raws = self.bundle("a", purpose=purpose), self.bundle("c", purpose=purpose)
+                child = self.in_another_process()
+                child.communicate("", timeout=60)
+                self.assertEqual(child.returncode, 9)
+                self.refused("already used", self.operate, raws, purpose=purpose)
+                self.assertEqual((self.prompts, self.changes), ([], []))
+                self.fresh(T0 + 30)                                                 # a new session, newly signed bundles
+                self.operate((self.bundle("a", purpose=purpose), self.bundle("c", purpose=purpose)), purpose=purpose)
+                self.assertEqual((self.prompts, self.changes), ([3], [3]))
+                self.prompts, self.changes = [], []
+
+    def test_without_the_used_check_the_same_bytes_run_twice(self):
+        raws = self.bundle("a"), self.bundle("c")
+        unchecked = mutant(self.MOVE, self.NONCE)
+        self.operate(raws, module=unchecked)
+        self.operate(raws, module=unchecked)
+        self.assertEqual(self.changes, [3, 3])
+
+    def test_the_used_mark_lost_in_the_same_boot_loses_the_session_too(self):
+        def lost(module):
+            self.fresh()
+            raws = self.bundle("a"), self.bundle("c")
+            self.operate(raws, module=module)
+            os.unlink(self.path + chainbundle.USED)
+            self.operate(raws, module=module)
+        self.held_by("no recovery session", [self.MOVE], lost)
+        for name in os.listdir(self.d):
+            os.unlink(os.path.join(self.d, name))
+        self.refused("no recovery session", self.operate, (self.bundle("a"), self.bundle("c")))
+
+    def test_a_used_session_put_back_is_still_used(self):
+        def put_back(module):
+            self.fresh()
+            raws = self.bundle("a"), self.bundle("c")
+            self.operate(raws, module=module)
+            shutil.copyfile(self.path + chainbundle.USED, self.path)
+            os.chmod(self.path, 0o600)
+            self.operate(raws, module=module)
+        self.held_by("already used", [self.NONCE], put_back)
+
+    def test_the_session_and_its_window_are_checked_again_when_it_is_consumed(self):
+        self.held_by("the recovery session is", [("current = _held(path, boot_id, now())", "current = _read(path)")], self.too_late)
+        self.assertEqual(self.changes, [])
+        self.fresh()
+        first = self.session
+        self.fresh()
+        self.refused("another session", chainbundle.consume, self.path, first, "boot-1", lambda: T0)
+        self.refused("from another boot", chainbundle.consume, self.path, self.session, "boot-2", lambda: T0)
+        self.assertEqual(chainbundle.held(self.path, "boot-1", lambda: T0), self.session)       # neither refusal used it
+
+    def too_late(self, module):
+        self.fresh()
+        module.consume(self.path, self.session, "boot-1", lambda: T0 + recover.SESSION_TTL + 1)
+
+    def test_a_session_replaced_while_it_is_consumed_is_not_taken_for_this_one(self):
+        rename = os.rename
+
+        def swapped(source, destination):
+            recover.new_session(self.path, "boot-1", now=lambda: T0)
+            rename(source, destination)
+
+        def scenario(module):
+            self.fresh()
+            with unittest.mock.patch.object(os, "rename", side_effect=swapped):
+                module.consume(self.path, self.session, "boot-1", lambda: T0)
+        self.held_by("another session", [("_read(path + USED) == session", "True")], scenario)
+
+    def test_of_several_at_once_one_goes_on(self):
+        children = [self.in_another_process() for _ in range(4)]
+        for child in children:
+            child.stdin.close()
+        said = [child.stdout.read() for child in children]
+        for child in children:
+            child.wait(timeout=60)
+            child.stdout.close()
+        self.assertEqual(sorted(child.returncode for child in children), [1, 1, 1, 9], said)
+
+    def test_a_mark_that_cannot_be_made_or_kept_stops_the_operation(self):
+        def unsynced(module):
+            self.fresh()
+            with unittest.mock.patch.object(os, "fsync", side_effect=OSError(5, "I/O error")):
+                self.operate((self.bundle("a"), self.bundle("c")), module=module)
+        self.held_by("cannot be marked as used", [("_sync(path + USED)\n", "pass\n"), ("_sync(os.path.dirname(path))\n", "pass\n")], unsynced)
+        self.changes = []
+        self.fresh()
+        with unittest.mock.patch.object(os, "rename", side_effect=OSError(30, "read-only")):
+            self.refused("cannot be marked as used", self.operate, (self.bundle("a"), self.bundle("c")))
+        self.assertEqual(self.changes, [])
+
+    def test_a_mark_that_cannot_be_read_counts_as_used(self):
+        for name, raw in (("empty", b""), ("not json", b"{"), ("other fields", b'{"nonce":"x"}')):
+            with self.subTest(name):
+                with open(self.path + chainbundle.USED, "wb") as f:
+                    f.write(raw)
+                os.chmod(self.path + chainbundle.USED, 0o600)
+                self.refused("the used session", chainbundle.held, self.path, "boot-1", lambda: T0)
+
+    def test_the_session_is_private_to_the_user_that_made_it(self):
+        self.assertEqual(chainbundle.held(self.path, "boot-1", lambda: T0), self.session)
+        private = [("held.st_mode & 0o077 == 0", "True")]
+
+        def readable(module):
+            os.chmod(self.path, 0o640)
+            module.held(self.path, "boot-1", lambda: T0)
+        self.held_by("is not a private file", private, readable)
+        os.chmod(self.path, 0o600)
+
+        def shared(module):
+            os.chmod(self.d, 0o770)
+            module.held(self.path, "boot-1", lambda: T0)
+        self.held_by("can be changed by another user", [("where.st_mode & 0o022 == 0", "True")], shared)
+        os.chmod(self.d, 0o700)
+        real = os.path.join(self.d, "elsewhere.json")
+        os.rename(self.path, real)
+        os.symlink(real, self.path)
+        self.refused("cannot be read", chainbundle.held, self.path, "boot-1", lambda: T0)
+
+    def test_a_malformed_session_is_a_refusal(self):
+        for change in ({"nonce": "0f" * 8}, {"nonce": 5}, {"issued": "1"}, {"issued": True}, {"boot_id": None}):
+            with self.subTest(str(change)):
+                with open(self.path, "w") as f:
+                    json.dump(dict(self.session, **change), f)
+                with self.assertRaises(m.Refused):
+                    chainbundle.held(self.path, "boot-1", lambda: T0)
+
+
+if __name__ == "__main__":
+    unittest.main()
