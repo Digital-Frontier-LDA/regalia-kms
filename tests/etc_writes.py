@@ -2126,42 +2126,69 @@ def _extract_heredocs(text):
     return "".join(output), [(entry[2], entry[0]) for entry in heredocs], body_lines, blocks
 
 
-def _has_open_proc_subst(text):
-    """Whether an unquoted `<(` or `>(` process substitution is still open at the end of `text`,
-    respecting escapes, single/double quotes, unquoted `#` comments, and nested parentheses."""
-    depth, i, n, quote = 0, 0, len(text), None
+def _unparsed_proc_subst(text):
+    """Fail-closed reasons for any unquoted `<(` or `>(` process substitution in `text` that does not
+    clearly close on the same line, or contains constructs (`case`, `$'...'`, unquoted `#` comments)
+    that can break single-line boundary detection. Reuses `_skip_double_quoted` and
+    `_skip_substitution_checked` so legitimate nested `\"$(...)\"` (e.g. repo-git.sh:67) stays clean
+    (regalia-kms-5kf3)."""
+    reasons, i, n = [], 0, len(text)
     while i < n:
         ch = text[i]
-        if quote is None:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch in ("'", '"'):
-                quote = ch
-            elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
-                nl = text.find("\n", i)
-                i = n if nl < 0 else nl + 1
-                continue
-            elif text[i:i + 2] in ("<(", ">("):
-                depth += 1
-                i += 2
-                continue
-            elif depth > 0:
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-        elif quote == "'":
-            if ch == "'":
-                quote = None
-        else:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                quote = None
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            i += 2
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                break
+            i = end + 1
+            continue
+        if ch == '"':
+            nxt = _skip_double_quoted(text, i)
+            i = nxt if nxt > i else i + 1
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if text[i:i + 2] == "$(":
+            end, closed = _skip_substitution_checked(text, i)
+            i = end if closed and end > i else i + 2
+            continue
+        if ch == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            i = end if closed and end > i else i + 1
+            continue
+        if text[i:i + 2] in ("<(", ">("):
+            end, closed = _skip_substitution_checked(text, i + 1)
+            if not closed:
+                reasons.append("unclosed process substitution")
+                break
+            inner = text[i + 2:end - 1]
+            if "\n" in inner:
+                reasons.append("multi-line process substitution")
+            elif _CASE_WORD.search(inner):
+                reasons.append("process substitution with case pattern")
+            elif "$'" in inner:
+                reasons.append("process substitution with $'...' quoting")
+            elif re.search(r"(?:^|[ \t\n;|&(])#", inner):
+                reasons.append("process substitution with comment")
+            i = end
+            continue
         i += 1
-    return depth > 0
+    return list(dict.fromkeys(reasons))
 
 
 def _logical_lines(code, join_strings=True):
@@ -2175,7 +2202,7 @@ def _logical_lines(code, join_strings=True):
             current += line[:-1] + " "      # a trailing backslash continues the line (not inside a multi-line string)
             continue
         current += line
-        if join_strings and (_open_quote(current) or _has_open_array_assign(current) or _has_open_proc_subst(current)):
+        if join_strings and (_open_quote(current) or _has_open_array_assign(current)):
             # a double/single quote or array assignment `arr=(` is still OPEN at the end: kept with the lines until it
             # closes, so its closing delimiter is not paired with a later line (regalia-kms-r1s.7, regalia-kms-jm0l)
             current += "\n"
@@ -2364,10 +2391,8 @@ def _scan_shell(text, name, depth=0):
             findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed single quote"))
         elif _has_open_array_assign(last_text):
             findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed array assignment"))
-        elif _has_open_proc_subst(last_text):
-            findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed process substitution"))
     for line_no, line_text in joined:
-        for reason in _unclosed_substitutions(line_text):
+        for reason in _unclosed_substitutions(line_text) + _unparsed_proc_subst(line_text):
             findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", reason))
     for f in _scan_lines(_logical_lines(code, join_strings=False), name):
         if f not in findings:
@@ -2614,37 +2639,12 @@ def _pop_for_loop(loop_stack, rich_vars):
 
 def _skip_proc_subst(text, idx):
     """If `text` starts with `<(` or `>(` at `idx`, return the index just past its matching `)`,
-    `-1` if unclosed, or `idx` otherwise."""
+    `-1` if unclosed, or `idx` otherwise. Reuses `_skip_substitution_checked` so nested quotes inside
+    `\"$(...)\"` and `case ... esac` are handled consistently with the rest of the scanner."""
     if text[idx:idx + 2] not in ("<(", ">("):
         return idx
-    depth, j, n, quote = 1, idx + 2, len(text), None
-    while j < n and depth > 0:
-        ch = text[j]
-        if quote is None:
-            if ch == "\\" and j + 1 < n:
-                j += 2
-                continue
-            if ch in ("'", '"'):
-                quote = ch
-            elif ch == "#" and (j == idx + 2 or text[j - 1] in " \t\n;|&("):
-                nl = text.find("\n", j)
-                j = n if nl < 0 else nl + 1
-                continue
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-        elif quote == "'":
-            if ch == "'":
-                quote = None
-        else:
-            if ch == "\\" and j + 1 < n:
-                j += 2
-                continue
-            if ch == '"':
-                quote = None
-        j += 1
-    return j if depth == 0 else -1
+    end, closed = _skip_substitution_checked(text, idx + 1)
+    return end if closed else -1
 
 
 def _command_span(text, command, pos):
