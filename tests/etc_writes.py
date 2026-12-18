@@ -2871,6 +2871,10 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         ))
                         in_rich[("array", vname)] = snaps
                         temp_arr_snaps[("array", vname)] = snaps
+                    else:
+                        snaps = [(tuple(vals),)]
+                        in_rich[("array", vname)] = snaps
+                        temp_arr_snaps[("array", vname)] = snaps
                 if mask and raw_script != script:
                     _scan_code(
                         raw_script, number, name,
