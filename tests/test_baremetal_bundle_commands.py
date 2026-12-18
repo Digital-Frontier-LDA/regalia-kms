@@ -61,6 +61,7 @@ class Fixture(cb.Case):
         self.bundle_key = typed(cb.BUNDLE_KEY)["key"]               # node.json's owner_bundle_key; None: the field is not there
         self.paper = self.fingerprint()                             # what the owner's paper record says, and the operator types
         self.compared = []                                          # what stood on the console when it was asked for
+        self.clock, self.typing = NOW, 0                            # authenticated time, and how long the phrase takes to type
         self.answering = []                                         # the other nodes that answer over the service tunnel
         pathlib.Path(self.d, "boot_id").write_text("boot-1\n")
         self.new_session()
@@ -94,7 +95,7 @@ class Fixture(cb.Case):
         with unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
                 unittest.mock.patch("deploy.baremetal.node.load", return_value=node.cfg), \
                 unittest.mock.patch("deploy.baremetal.node.publish"), \
-                unittest.mock.patch.object(recover, "_authenticated_now", return_value=NOW), \
+                unittest.mock.patch.object(recover, "_authenticated_now", side_effect=lambda node: self.clock), \
                 unittest.mock.patch.object(recover, "second_node_answers", side_effect=lambda *given: list(self.answering)), \
                 unittest.mock.patch("builtins.open", side_effect=opened), \
                 contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said):
@@ -113,6 +114,7 @@ class Fixture(cb.Case):
                 return self.paper
             self.asked.append(prompt.split("Type exactly: ", 1)[1].split("\n", 1)[0])
             self.shown.append(self.said.getvalue() + prompt)
+            self.clock += self.typing
             return self.asked[-1] if phrase is None else phrase
         return typed_phrase
 
@@ -145,7 +147,7 @@ class RecoverFixture(Fixture):
 
     def apply(self, phrase=None, **kw):
         with self.host():
-            return recover.apply(CONFIG, typed=self.answer(phrase), run=self.runner, now=lambda: NOW, boot_id="boot-1", **kw)
+            return recover.apply(CONFIG, typed=self.answer(phrase), run=self.runner, now=lambda: self.clock, boot_id="boot-1", **kw)
 
     def operate(self, raws, phrase=None, signed=None):
         self.apply(phrase, bundles=list(raws), one_source=signed)
@@ -421,6 +423,17 @@ class Both:
         self.one_peer(self.statement())
         self.assertEqual(self.store.load(), self.m3)
 
+    def test_a_statement_that_runs_out_while_the_prompt_is_open_changes_nothing(self):
+        """It expires before the session does, so the session's own limit does not catch it."""
+        raws, signed, before = self.raws("a"), self.statement(), self.state()
+        self.typing = signed["statement"]["expires"] - NOW
+        self.assertLess(self.clock + self.typing, self.session["issued"] + recover.SESSION_TTL)
+        self.assert_denied("the owner's statement expired", before, 1, self.one_peer, signed, raws=raws)
+        self.assertEqual(self.marks(), [])
+        self.clock, self.typing = NOW, self.typing - 1               # the control: one second earlier it still holds
+        self.one_peer(signed, raws=raws)
+        self.assertEqual(self.store.load(), self.m3)
+
     def test_a_raw_chain_from_a_peer_is_not_taken(self):
         """No way around the bundles, with the owner's statement or without: a v4 chain cut back to its older part would
         otherwise come in that way."""
@@ -478,6 +491,15 @@ class SingleNodeRecover(RecoverFixture):
         self.new_session(T0 + 30)
         self.assertEqual(self.owner_chain(self.statement()), 1)
         self.assertEqual(self.store.load(), self.tip)
+
+    def test_the_owner_s_statement_that_runs_out_while_the_prompt_is_open_changes_nothing(self):
+        signed, before = self.statement(), self.state()
+        self.typing = signed["statement"]["expires"] - NOW
+        self.refused("the owner's statement expired", self.owner_chain, signed)
+        self.assertEqual((self.state(), self.marks(), len(self.asked)), (before, [], 1))
+        self.assertEqual([(e["event"], e["outcome"]) for e in self.trail], [("recover", "DENY")])
+        self.clock, self.typing = NOW, self.typing - 1
+        self.assertEqual(self.owner_chain(signed), 1)
 
 
 if __name__ == "__main__":

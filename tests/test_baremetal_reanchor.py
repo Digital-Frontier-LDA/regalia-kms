@@ -64,7 +64,7 @@ class Given:
     def shown(self):
         return ""
 
-    def consume(self):
+    def consume(self, statement=None):
         pass
 
 
