@@ -1625,6 +1625,422 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_jt67_custom_ifs_expanded_choices(self):
+        # Custom IFS splitting unquoted array/variable can expose --root=/ after --root=/mnt
+        found_arr = etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service ${a[@]}\n', "test.sh")
+        self.assertTrue(found_arr, "expected finding for unquoted array under custom IFS exposing --root=/, got []")
+        # Unknown IFS must also fail closed
+        found_unk = etc_writes.scan_shell('IFS="$U"\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service ${a[@]}\n', "test.sh")
+        self.assertTrue(found_unk, "expected finding for unquoted array under unknown IFS, got []")
+        # Custom IFS splitting out a writing verb as the first operand
+        found_verb = etc_writes.scan_shell('IFS=:\nv="enable:x.service"\nsystemctl $v\n', "test.sh")
+        self.assertTrue(found_verb, "expected finding when custom IFS splits out systemctl write verb, got []")
+        # Harmless controls: quoted expansion does not word-split; read-only verb never writes; after -- ends options
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service "${a[@]}"\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt status x.service ${a[@]}\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service -- ${a[@]}\n', "test.sh"),
+            [],
+        )
+
+    def test_jt67_scalar_overwrite_array_slot0(self):
+        # Plain scalar assignment after array assignment overwrites slot 0 in bash
+        found_etc = etc_writes.scan_shell('a=(/tmp/x)\na=/etc/regalia/node.json\ntouch "${a[0]}"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_etc),
+            "expected /etc/regalia/node.json after scalar overwrite of array slot 0, got %r" % (found_etc,),
+        )
+        found_root = etc_writes.scan_shell('a=(/tmp/x)\na="--root=/"\nsystemctl --root=/mnt enable x.service "${a[0]}"\n', "test.sh")
+        self.assertTrue(found_root, "expected finding after scalar overwrite of array slot 0 with --root=/, got []")
+        found_unk = etc_writes.scan_shell('a=(/tmp/x)\na="$U"\nsystemctl --root="${a[0]}" enable x.service\n', "test.sh")
+        self.assertTrue(found_unk, "expected finding after scalar overwrite of array slot 0 with unknown $U, got []")
+        # Higher elements remain intact
+        found_slot1 = etc_writes.scan_shell('a=(/tmp/x /etc/regalia/node.json)\na=/tmp/safe\ntouch "${a[1]}"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_slot1),
+            "expected slot 1 to remain tracked after scalar overwrite of slot 0, got %r" % (found_slot1,),
+        )
+        # Harmless control: safe array overwritten with safe scalar
+        self.assertEqual(
+            etc_writes.scan_shell('a=(/tmp/x)\na=/tmp/y\ntouch "${a[0]}"\n', "test.sh"),
+            [],
+        )
+
+    def test_no8b_ansic_quoting_in_substitution(self):
+        # Direct boundary checks on _skip_substitution_checked for ANSI-C $'...' quoting
+        closed_with_escaped_quote = "$(printf $'a\\')' ok)"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(closed_with_escaped_quote, 0),
+            (len(closed_with_escaped_quote), True),
+        )
+        closed_with_escaped_backslash = "$(printf $'a\\\\')"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(closed_with_escaped_backslash, 0),
+            (len(closed_with_escaped_backslash), True),
+        )
+        unclosed_escaped_quote = "$(printf $'a\\')"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(unclosed_escaped_quote, 0),
+            (len(unclosed_escaped_quote), False),
+        )
+        unclosed_trailing_backslash = "$(printf $'abc\\"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(unclosed_trailing_backslash, 0),
+            (len(unclosed_trailing_backslash), False),
+        )
+
+        # End-to-end: escaped \' + ) inside $'...' inside "$(...)" must not terminate $(...) early
+        found_write = etc_writes.scan_shell('x="$(printf $\'a\\\')\'; touch /etc/regalia/node.json)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_write),
+            "expected /etc/regalia/node.json finding after ANSI-C quote in cmdsubst, got %r" % (found_write,),
+        )
+        # Unclosed ANSI-C quote inside $(...) must fail closed as unclosed command substitution
+        found_unclosed = etc_writes.scan_shell('x="$(printf $\'a\\\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "unclosed command substitution" for f in found_unclosed),
+            "expected (unparsed) unclosed command substitution, got %r" % (found_unclosed,),
+        )
+        # Under D-20261218-235, any unquoted $'...' in a command reports (unparsed) 'ANSI-C quoting not supported'
+        found_harmless = etc_writes.scan_shell('x="$(printf $\'a\\\')\'; echo ok)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found_harmless),
+            "expected ANSI-C quoting not supported for unquoted $'...' in cmdsubst, got %r" % (found_harmless,),
+        )
+
+    def test_no8b_double_dollar_before_single_quote(self):
+        # Unquoted $$ (PID) before '...' is a plain single-quoted string, not ANSI-C $'...'
+        pid_plain = "$(echo $$'a\\')"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(pid_plain, 0),
+            (len(pid_plain), True),
+        )
+        # Without consuming $$, 'a\' ') ' is misread as ANSI-C quote ending early at ')'
+        pid_bypass = "$(echo $$'a\\' ')'; echo ok)"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(pid_bypass, 0),
+            (len(pid_bypass), True),
+        )
+        # Triple $$$' IS $$ (PID) followed by ANSI-C $'...'
+        triple_dollar = "$(echo $$$'a\\')' ok)"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(triple_dollar, 0),
+            (len(triple_dollar), True),
+        )
+        # End-to-end: $$'a\' ')' inside "$(...)" must not hide a trailing /etc write
+        found = etc_writes.scan_shell('x="$(echo $$\'a\\\' \')\'; touch /etc/regalia/node.json)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found),
+            "expected /etc/regalia/node.json after $$'...' in cmdsubst, got %r" % (found,),
+        )
+        # Harmless, but it holds the pair: refused too (D-20261218-281)
+        self.assertEqual(self.not_refused(['x="$(echo $$\'a\\\' \')\'; echo ok)"\n']), [])
+
+    def test_no8b_double_dollar_in_comment_and_proc_subst(self):
+        # _has_unquoted_comment: $$'a\' closes at the second quote, so a trailing # comment is unquoted
+        found_comment = etc_writes.scan_shell('echo `printf $$\'a\\\' # comment`\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "command substitution with comment" for f in found_comment),
+            "expected (unparsed) 'command substitution with comment' after $$'...' in backticks, got %r" % (found_comment,),
+        )
+        self.assertFalse(etc_writes._has_unquoted_comment("echo $$$'a\\' # inside ansic'"))
+        self.assertEqual(self.not_refused(['echo `printf $$\'a\\\' ok`\n']), [])
+
+        # _unparsed_proc_subst: $$'a\' closes at the second quote, so a trailing <(case ...) is visible
+        found_ps = etc_writes.scan_shell('echo $$\'a\\\' <(case x in a) echo ok;; esac)\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "process substitution with case pattern" for f in found_ps),
+            "expected (unparsed) 'process substitution with case pattern' after $$'...', got %r" % (found_ps,),
+        )
+        self.assertEqual(self.not_refused(['echo $$\'a\\\' ok\n']), [])
+
+    def test_cr834_ansic_quoted_spans_regression(self):
+        # Thread PRRT_kwDOUcLtQM7GI4AH (regression vs e1ed73be): escaped ' in $'...' must not hide trailing write
+        found = etc_writes.scan_shell('x="$(printf $\'a\\\'\'; touch /etc/regalia/node.json; echo \'\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found)
+            and any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+            "expected /etc/regalia/node.json and ANSI-C quoting not supported, got %r" % (found,),
+        )
+        # Under D-20261218-235, even the echo-only $'...' form fails closed as (unparsed)
+        found_echo = etc_writes.scan_shell('x="$(printf $\'a\\\'\'; echo safe; echo \'\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found_echo),
+            "expected ANSI-C quoting not supported, got %r" % (found_echo,),
+        )
+
+    def test_cr834_nonws_ifs_empty_fields(self):
+        # Thread PRRT_kwDOUcLtQM7GI4AK: consecutive ':' produces an empty field ("--root", "", "enable", "x.service")
+        found = etc_writes.scan_shell('IFS=:\nv="--root::enable:x.service"\nsystemctl $v\n', "test.sh")
+        self.assertTrue(found, "expected finding for IFS=: empty root field before enable, got []")
+        # Clean counter-examples: read-only verb, quoted expansion
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\nv="--root::status:x.service"\nsystemctl $v\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\nv="--root::enable:x.service"\nsystemctl "$v"\n', "test.sh"),
+            [],
+        )
+
+    def test_cr834_unknown_ifs_hidden_verb(self):
+        # Thread PRRT_kwDOUcLtQM7GI4AR: unknown IFS splitting out a writing verb must fail closed
+        found = etc_writes.scan_shell('IFS="$U"\nv="enable:x.service"\nsystemctl $v\n', "test.sh")
+        self.assertTrue(found, "expected finding for writing verb split by unknown IFS, got []")
+        found_with_root = etc_writes.scan_shell('IFS="$U"\nv="--root=/:enable"\nsystemctl --root=/mnt $v x.service\n', "test.sh")
+        self.assertTrue(found_with_root, "expected finding for --root=/ and verb split by unknown IFS, got []")
+        # Clean counter-examples: no writing verb substring, --runtime, or quoted
+        self.assertEqual(
+            etc_writes.scan_shell('IFS="$U"\nv="status:x.service"\nsystemctl $v\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS="$U"\nv="enable:x.service"\nsystemctl --runtime $v\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS="$U"\nv="enable:x.service"\nsystemctl "$v"\n', "test.sh"),
+            [],
+        )
+
+    def test_cr834_double_dollar_open_paren_in_dquotes(self):
+        # Thread PRRT_kwDOUcLtQM7GI3_3: "$$(" is PID + literal '(', not "$("
+        found = etc_writes.scan_shell('echo "$$(" ; echo x >/etc/systemd/system/x.service ; echo ")"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/systemd/system/x.service" or f.path == "/etc/systemd/system" for f in found),
+            "expected finding after double-quoted $$(, got %r" % (found,),
+        )
+        # Triple $$$( IS PID + $(...)
+        found_triple = etc_writes.scan_shell('echo "$$$(touch /etc/regalia/node.json)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_triple),
+            "expected finding inside double-quoted $$$(...), got %r" % (found_triple,),
+        )
+        # Clean counter-example
+        self.assertEqual(
+            etc_writes.scan_shell('echo "$$(" ; echo x >/tmp/safe ; echo ")"\n', "test.sh"),
+            [],
+        )
+
+    def test_d219_inline_script_ansic(self):
+        # D-20261218-219 / D-20261218-235: unquoted $'...' in inline scripts fails closed as ANSI-C quoting not supported
+        for cmd in (
+            'x="$(bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\')"\n',
+            'bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n',
+            'eval $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n',
+            'bash -c $\'\\x74ouch /etc/regalia/node.json\'\n',
+            'bash -c $\'\\164ouch\'\n',
+            'bash -c $\'\\u0074\'\n',
+            'bash -c $\'\\cA\'\n',
+            'eval $\'\\x41\'\n',
+            'x="$(bash -c $\'echo \\\'a\\\'; echo ok\')"\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
+            )
+
+    def test_d219_inline_python_ansic(self):
+        # D-20261218-219 / D-20261218-235: unquoted $'...' in python3 -c fails closed
+        for cmd in (
+            'python3 -c $\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+            'python3 -c $\'\\x70rint(1)\'\n',
+            'python3 -c $\'print(\\\'ok\\\')\'\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
+            )
+
+    def test_d230_ansi_c_concat_and_u_inline(self):
+        # D-20261218-230 / D-20261218-235: leading, middle, trailing concat across bash/eval/python/u_inline
+        for cmd in (
+            'bash -c \'\'$\'touch /etc/regalia/node.json\'\n',
+            'eval \'\'$\'touch /etc/regalia/node.json\'\n',
+            'bash -c \'echo ok\'$\'\\n\'\'touch /etc/regalia/node.json\'\n',
+            'eval \'echo ok\'$\'\\n\'\'touch /etc/regalia/node.json\'\n',
+            'bash -c $\'echo ok;\'\';touch /etc/regalia/node.json\'\n',
+            'eval $\'echo ok;\'\';touch /etc/regalia/node.json\'\n',
+            'f() bash -c \'\'$\'touch /etc/regalia/node.json\'\n',
+            'python3 -c \'\'$\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+            'python3 -c \'x=1\'$\'\\n\'\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+            'python3 -c $\'x=1;\'\';open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
+            )
+        # Harmless pairs, inside quotes or after $$, are refused too (D-20261218-281)
+        self.assertEqual(self.not_refused(['echo "hello $\'world\'"\n']), [])
+        self.assertEqual(self.not_refused(['bash -c \'echo $\'\n']), [])
+        self.assertEqual(self.not_refused(['bash -c $$\'echo ok\'\n']), [])
+
+    def test_d230_ansi_c_path_and_command_name(self):
+        # D-20261218-230 / D-20261218-235: paths, redirections, command names, and Sentinel's $'bash' BLOCK
+        for cmd in (
+            'x="$(touch $\'/etc/regalia/a\\\'b\')"\n',
+            'x="$($\'bash\' -c $\'touch /etc/regalia/node.json #\\\'\')"\n',
+            'touch \'\'$\'/etc/regalia/node.json\'\n',
+            'touch $\'/etc/regalia/\\x6eode.json\'\n',
+            'echo x > $\'/etc/regalia/node.json\'\n',
+            '$\'touch\' /etc/regalia/node.json\n',
+            '\'\'$\'touch\' /etc/regalia/node.json\n',
+            'f() \'\'$\'touch\' /etc/regalia/node.json\n',
+            'D=$\'/etc/regalia/node.json\'\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
+            )
+        # Harmless pairs are refused too: only deploy/'s six listed lines pass, in their own files (D-20261218-281)
+        self.assertEqual(self.not_refused(['IFS=$\'\\t\'\n']), [])
+        self.assertEqual(self.not_refused(['while IFS=$\'\\t\' read -r p y m u g s n l; do echo "$p"; done\n']), [])
+        self.assertEqual(self.not_refused(['while IFS=$\'\\t\' read -r s kind; do echo "$s"; done\n']), [])
+        self.assertEqual(self.not_refused(['touch "/tmp/$\'safe\'"\n']), [])
+
+    ANSI_C_REFUSED = ("(unparsed)", "ANSI-C quoting not supported")
+
+    def not_refused(self, commands, name="test.sh"):
+        """The commands whose scan does NOT report the unsupported ANSI-C quoting."""
+        return [cmd for cmd in commands
+                if self.ANSI_C_REFUSED not in {(f.path, f.how) for f in etc_writes.scan_shell(cmd, name)}]
+
+    def test_ansi_c_in_a_case_word_or_pattern_is_reported(self):
+        # The case word and the arm pattern are cut off before their command is judged: an escaped ' in their $'...'
+        # moved the cut, so the arm's write was never judged.
+        self.assertEqual(self.not_refused([
+            "case x in $'\\')' ) touch /etc/regalia/node.json;; esac\n",
+            "case $'\\' in b' in x) touch /etc/regalia/node.json;; esac\n",
+            "case x in a) echo ok;; $'\\')' ) touch /etc/regalia/node.json;; esac\n",
+            "case x in\n$'\\')' ) touch /etc/regalia/node.json;;\nesac\n",
+            "case x in a|$'\\')' ) touch /etc/regalia/node.json;; esac\n",
+            "case x in $'a') echo ok;; esac\n",
+            "x=\"$(case x in $'\\')' ) touch /etc/regalia/node.json;; esac)\"\n",
+            "bash -c \"case x in $'\\\\')' ) touch /etc/regalia/node.json;; esac\"\n",
+        ]), [])
+
+    def test_ansi_c_in_a_double_quoted_default_is_reported(self):
+        # bash decodes $'...' inside a ${...} even when the ${...} is double-quoted
+        self.assertEqual(self.not_refused([
+            "touch \"${x:-$'/etc/regalia/node.json'}\"\n",
+            "touch \"${x:-$'\\x2fetc/regalia/node.json'}\"\n",
+            "echo x > \"${x:=$'/etc/regalia/node.json'}\"\n",
+            "touch \"${x:-${y:-$'/etc/regalia/node.json'}}\"\n",
+            "touch \"${x%$'\\n'}\"\n",
+        ]), [])
+
+    def test_ansi_c_where_a_helper_cuts_the_text_is_reported(self):
+        # One input per remaining helper that pairs quotes without knowing $'...': none may lose the report.
+        self.assertEqual(self.not_refused([
+            "f() { echo $'\\'}'; touch \"$1\"; }\nf /etc/regalia/node.json\n",           # _brace_delta
+            "a=($'\\')' /etc/regalia/node.json); touch \"${a[1]}\"\n",                   # _skip_array_paren_checked
+            "a=($'\\')'\n/etc/regalia/node.json)\ntouch \"${a[1]}\"\n",                  # _has_open_array_assign
+            "X=$'\\' y' a=(/etc/regalia/node.json); touch \"${a[0]}\"\n",                # _next_word_end
+        ]), [])
+
+    def test_harmless_text_with_the_pair_is_refused_too(self):
+        # No $'...' in any of these, but telling so takes a full reading of the shell's quotes and comments, and each
+        # attempt at one missed a write: the pair is refused wherever it stands (D-20261218-281).
+        self.assertEqual(self.not_refused([
+            "grep -E '^a$' /tmp/f\n",
+            "x='$'\n",
+            "echo \"a$'b'\"\n",
+            "echo \\$'a'\n",
+            "echo $$'a'\n",
+            "case x in 'a$') echo ok;; esac\n",
+            "case \"a$\" in 'a$'|\"b$\") echo ok;; esac\n",
+            "a=('a$' \"b$\")\n",
+            "f() { echo 'a$'; }\nf\n",
+            "echo \"${x}$'y'\"\n",
+            "echo \"${x%'$'}\"\n",
+            "IFS=$'\\t' A=b read -r x\n",
+            "case x in a) IFS=$'\\t' read -r x;; esac\n",
+            "IFS=$'\\t' touch /tmp/x\n",
+            "echo IFS=$'\\t'\n",
+            "IFS=$'\\t'x\n",
+            "IFS=$'\\n'\n",
+            "XIFS=$'\\t'\n",
+        ]), [])
+        for cmd in ("echo \"a$\"'b'\n", "echo \"${x:-'a'}\"\n"):      # no pair in these
+            self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
+
+    def test_ansi_c_pair_split_by_an_escaped_newline_is_refused(self):
+        self.assertEqual(self.not_refused([
+            "touch $\\\n'/etc/regalia/node.json'\n",
+            "touch $\\\n\\\n'/etc/regalia/node.json'\n",
+            "bash -c \"touch $\\\n'/etc/regalia/node.json'\"\n",
+            "sh <<-'EOF'\n\ttouch $\\\n\t'/etc/regalia/node.json'\n\tEOF\n",      # joined once <<- drops the tab
+        ]), [])
+
+    def test_only_the_listed_lines_may_hold_the_pair(self):
+        listed = [(rel, line) for rel, kind in etc_writes.deploy_files().items() if kind == "shell"
+                  for line in (ROOT / rel).read_text().split("\n") if "$'" in line]
+        self.assertEqual(len(listed), 6, listed)
+        for rel, line in listed:
+            # as it is, in its own file, at every level it is scanned
+            for text in (line + "\n", "true\n" + line + "\ntrue\n", "sh <<'EOF'\n" + line + "\nEOF\n"):
+                self.assertEqual(self.not_refused([text], rel), [text])
+            # in another file, changed by one character, or joined to another line
+            self.assertEqual(self.not_refused([line + "\n"]), [])
+            self.assertEqual(self.not_refused([line + "\n"], "deploy/baremetal/other.sh"), [])
+            self.assertEqual(self.not_refused([
+                line + " \n", " " + line + "\n", line[1:] + "\n", line[:5] + line[6:] + "\n", line.replace("$'", "$' ", 1) + "\n",
+                "true \\\n" + line + "\n", line + "\\\ntrue\n"], rel), [])
+
+    def test_ansi_c_after_a_hash_inside_a_word_is_reported(self):
+        # A '#' after an ESCAPED separator is inside a word, so the quote after it spans the newline. Read as a comment,
+        # it left an apostrophe that paired with the one in $'...' and hid the arm's write.
+        arm = "case x in $'\\')' ) touch /etc/regalia/node.json;; esac\n"
+        self.assertEqual(self.not_refused([
+            "echo \\ #'a\nb'; " + arm,
+            "echo \\;#'a\nb'; " + arm,
+            "echo \\(#'a\nb'; " + arm,
+        ]), [])
+
+    def test_hash_and_word_start_controls(self):
+        arm = "case x in $'\\')' ) touch /etc/regalia/node.json;; esac\n"
+        self.assertEqual(self.not_refused([
+            "echo $(true)#'a\nb'; " + arm,
+            "echo \"$(a=(1)#'a\nb'; " + arm.rstrip("\n") + ")\"\n",
+            "(true) # it's\n" + arm,
+            "echo \"$(echo a; (echo b); case x in a) echo c;; esac)\"; " + arm,
+            "echo \"$( (case x in a) echo c;; esac) ; " + arm.rstrip("\n") + ")\"\n",
+            "echo a#'b$'\n",                                     # harmless, refused too
+            "echo ok # it's 'a$'\n",
+            "echo \"$( (case x in a) echo 'c$';; esac) )\"\n",
+        ]), [])
+        for cmd in (
+            "echo \\ #'a\nb'; echo ok\n",
+            "bash -c \"echo ok # don't\"\n",
+        ):
+            self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
+
+    def test_ansi_c_reader_knows_where_words_and_commands_start(self):
+        self.assertEqual(self.not_refused([
+            "A=b\\ IFS=$'\\t' read -r x\n",                           # one word: not a binding of IFS
+            "echo \"$(echo case)\"; echo $'a' \"x\"\n",              # case as an argument opens no case ... esac
+            "echo \"$(case=1; echo b)\"; echo $'a' \"x\"\n",         # nor does a variable of that name
+        ]), [])
+
+    def test_ansi_c_after_a_hash_in_doubt_is_reported(self):
+        # Whether a '#' right after a ')' starts a comment depends on what the ')' ends. Read the wrong way, an
+        # apostrophe there pairs with the one in $'...' and hides the arm's write.
+        arm = "case x in $'\\')' ) touch /etc/regalia/node.json;; esac)\"\n"
+        self.assertEqual(self.not_refused([
+            "y=\"$( [[ zz =~ ^(x)#'a\nb' ]]; " + arm,              # a regex group is part of a word: no comment
+            "y=\"$( !(true)#it's\necho 'x\ny'; " + arm,         # ! and a subshell: a comment
+        ]), [])
+
 
 if __name__ == "__main__":
     unittest.main()
