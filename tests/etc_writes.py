@@ -1063,6 +1063,9 @@ def _skip_substitution_checked(text, j):
                     cases -= 1
                 k = m.end()
                 continue
+        if c == "$" and k + 1 < n and text[k + 1] == "$":
+            k += 2
+            continue
         if c == "$" and k + 1 < n and text[k + 1] == "'":
             k += 2
             while k < n:
