@@ -1423,6 +1423,27 @@ class EtcWrites(unittest.TestCase):
         with self.assertRaises(AssertionError):
             etc_writes.scan(overrides=mutate("deploy/baremetal/node.py", None, "\ndef _broken(:\n"))
 
+    def test_systemctl_mixed_keep_drop_readings(self):
+        snippet = 'CMD=enable\nsystemctl --root $A --runtime --root $B --runtime --root "$C" --root=/ "$CMD" x.service\n'
+        found = etc_writes.scan_shell(snippet, "test.sh")
+        self.assertTrue(
+            any(f.path == etc_writes.SYSTEMD_ETC and f.how == "systemctl enable" for f in found),
+            "expected mixed keep/drop systemctl finding, got %r" % (found,),
+        )
+        many_status = ["--root", None, "--runtime"] * 9 + ["--root", None, "--root=/", "status", "x.service"]
+        self.assertIsNone(etc_writes.systemctl_writes(many_status))
+        many_enable = ["--root", None, "--runtime"] * 9 + ["--root", None, "--root=/", "enable", "x.service"]
+        self.assertEqual(etc_writes.systemctl_writes(many_enable), "(unparsed)")
+
+    def test_for_loop_proc_subst_with_space_before_cmdsubst(self):
+        for label, snippet in [
+            ("space_inside_proc_subst", 'for f in <(printf x) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+            ("no_space_control", 'for f in <(:) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+        ]:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(found, "expected finding for %s, got %r" % (label, found))
+
 
 if __name__ == "__main__":
     unittest.main()
