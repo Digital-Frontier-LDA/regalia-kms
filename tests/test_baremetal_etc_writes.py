@@ -1446,25 +1446,19 @@ class EtcWrites(unittest.TestCase):
 
     def test_multiline_and_unclosed_proc_subst(self):
         cases = [
-            ("multiline", 'for f in <(printf x\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
-            ("nested", 'for f in <(cat <(printf x\n)\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
-            ("quoted_parens", 'for f in <(printf \')\'\nprintf ")"\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
-            ("comment_paren", 'for f in <(printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+            ("multiline", 'for f in <(printf x\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("nested", 'for f in <(cat <(printf x\n)\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("quoted_parens", 'for f in <(printf \')\'\nprintf ")"\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("comment_paren", 'for f in <(printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("unclosed_in", "echo hi <(printf x\n", "unclosed process substitution"),
+            ("unclosed_out", "echo hi >(cat\n", "unclosed process substitution"),
         ]
-        for label, snippet in cases:
-            with self.subTest(case=label):
-                found = etc_writes.scan_shell(snippet, "test.sh")
-                self.assertTrue(found, "expected finding for %s, got %r" % (label, found))
-
-        for label, snippet in [
-            ("unclosed_in", "echo hi <(printf x\n"),
-            ("unclosed_out", "echo hi >(cat\n"),
-        ]:
+        for label, snippet, expected_how in cases:
             with self.subTest(case=label):
                 found = etc_writes.scan_shell(snippet, "test.sh")
                 self.assertTrue(
-                    any(f.path == "(unparsed)" and "unclosed process substitution" in f.how for f in found),
-                    "expected unclosed process substitution finding for %s, got %r" % (label, found),
+                    any(f.path == "(unparsed)" and f.how == expected_how for f in found),
+                    "expected (unparsed) %r for %s, got %r" % (expected_how, label, found),
                 )
 
         for label, snippet in [
@@ -1480,23 +1474,24 @@ class EtcWrites(unittest.TestCase):
                 )
 
     def test_proc_subst_sentinel_block_and_deploy_controls(self):
-        # Sentinel's three BLOCK cases (must fail closed / report a finding)
+        # Sentinel's three BLOCK cases (each pinned to its exact fail-closed reason)
         unparsed_cases = [
-            ("case_multiline", 'for f in <(\n case x in a) ;; esac\n) /etc/regalia/node.json; do touch "$f"; done\n'),
-            ("case_singleline", "echo <(case x in a) echo ok;; esac)\n"),
-            ("ansi_c_quote", "echo <(printf $'\\')')\n"),
+            ("case_multiline", 'for f in <(\n case x in a) ;; esac\n) /etc/regalia/node.json; do touch "$f"; done\n', "unclosed process substitution"),
+            ("case_singleline", "echo <(case x in a) echo ok;; esac)\n", "process substitution with case pattern"),
+            ("ansi_c_quote", "echo <(printf $'\\')')\n", "process substitution with $'...' quoting"),
         ]
-        for label, snippet in unparsed_cases:
+        for label, snippet, expected_how in unparsed_cases:
             with self.subTest(case=label):
                 found = etc_writes.scan_shell(snippet, "test.sh")
                 self.assertTrue(
-                    any(f.path == "(unparsed)" and "process substitution" in f.how for f in found),
-                    "expected (unparsed) process substitution finding for %s, got %r" % (label, found),
+                    any(f.path == "(unparsed)" and f.how == expected_how for f in found),
+                    "expected (unparsed) %r for %s, got %r" % (expected_how, label, found),
                 )
 
-        # Nested quotes inside "$(...)" inside <(...): write after it must be caught
+        # Already-caught regression control: nested quotes inside "$(...)" inside <(...)
         nested_q = 'for f in <(echo "$(echo ")")") $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'
-        self.assertTrue(etc_writes.scan_shell(nested_q, "test.sh"), "expected finding for nested quotes in proc subst")
+        with self.subTest(case="already_caught_nested_q"):
+            self.assertTrue(etc_writes.scan_shell(nested_q, "test.sh"), "expected finding for nested quotes in proc subst")
 
         # Quoted / ANSI-C '<(' outside a real process substitution must NOT trigger false positive
         for label, snippet in [
@@ -1530,20 +1525,29 @@ class EtcWrites(unittest.TestCase):
                 )
 
     def test_proc_subst_inside_cmdsubst_and_backticks(self):
+        # Each case is pinned to its exact fail-closed reason (all 5 fail on 834bf84a)
         unparsed_cases = [
-            ("sentinel_dq_multiline_comment", 'x="$(for f in <(\n printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done)"\n'),
-            ("singleline_cmdsubst_case", "echo $(echo <(case x in a) echo ok;; esac))\n"),
-            ("backtick_case", "echo `echo <(case x in a) echo ok;; esac)`\n"),
-            ("two_level_nested", 'x="$(echo "$(echo <(case x in a) ;; esac))")"\n'),
-            ("cmdsubst_comment_paren", "echo $(printf x # )\n)\n"),
+            ("sentinel_dq_multiline_comment", 'x="$(for f in <(\n printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done)"\n', "command substitution with comment"),
+            ("dq_multiline_cmdsubst_comment", 'x="$(printf x # )\n)"\n', "command substitution with comment"),
+            ("singleline_cmdsubst_case", "echo $(echo <(case x in a) echo ok;; esac))\n", "process substitution with case pattern"),
+            ("backtick_case", "echo `echo <(case x in a) echo ok;; esac)`\n", "process substitution with case pattern"),
+            ("two_level_nested", 'x="$(echo "$(echo <(case x in a) ;; esac))")"\n', "process substitution with case pattern"),
         ]
-        for label, snippet in unparsed_cases:
+        for label, snippet, expected_how in unparsed_cases:
             with self.subTest(case=label):
                 found = etc_writes.scan_shell(snippet, "test.sh")
                 self.assertTrue(
-                    any(f.path == "(unparsed)" and ("process substitution" in f.how or "comment" in f.how) for f in found),
-                    "expected (unparsed) finding for %s, got %r" % (label, found),
+                    any(f.path == "(unparsed)" and f.how == expected_how for f in found),
+                    "expected (unparsed) %r for %s, got %r" % (expected_how, label, found),
                 )
+
+        # Already-caught control: unquoted comment is blanked by _extract_heredocs so _unclosed_substitutions catches it
+        with self.subTest(case="already_caught_unquoted_cmdsubst_comment"):
+            found = etc_writes.scan_shell("echo $(printf x # )\n)\n", "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "unclosed command substitution" for f in found),
+                "expected already-caught 'unclosed command substitution', got %r" % (found,),
+            )
 
         clean_controls = [
             ("dq_literal_in_cmdsubst", 'echo "$(echo "<(literal")"\n'),
