@@ -1625,6 +1625,47 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_no8b_ansic_quoting_in_substitution(self):
+        # Direct boundary checks on _skip_substitution_checked for ANSI-C $'...' quoting
+        closed_with_escaped_quote = "$(printf $'a\\')' ok)"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(closed_with_escaped_quote, 0),
+            (len(closed_with_escaped_quote), True),
+        )
+        closed_with_escaped_backslash = "$(printf $'a\\\\')"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(closed_with_escaped_backslash, 0),
+            (len(closed_with_escaped_backslash), True),
+        )
+        unclosed_escaped_quote = "$(printf $'a\\')"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(unclosed_escaped_quote, 0),
+            (len(unclosed_escaped_quote), False),
+        )
+        unclosed_trailing_backslash = "$(printf $'abc\\"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(unclosed_trailing_backslash, 0),
+            (len(unclosed_trailing_backslash), False),
+        )
+
+        # End-to-end: escaped \' + ) inside $'...' inside "$(...)" must not terminate $(...) early
+        found_write = etc_writes.scan_shell('x="$(printf $\'a\\\')\'; touch /etc/regalia/node.json)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_write),
+            "expected /etc/regalia/node.json finding after ANSI-C quote in cmdsubst, got %r" % (found_write,),
+        )
+        # Unclosed ANSI-C quote inside $(...) must fail closed as unclosed command substitution
+        found_unclosed = etc_writes.scan_shell('x="$(printf $\'a\\\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "unclosed command substitution" for f in found_unclosed),
+            "expected (unparsed) unclosed command substitution, got %r" % (found_unclosed,),
+        )
+        # Harmless control: must stay clean
+        self.assertEqual(
+            etc_writes.scan_shell('x="$(printf $\'a\\\')\'; echo ok)"\n', "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
