@@ -1809,12 +1809,42 @@ def _split_words(text):
 _ANSI_C_SIMPLE = {"'": "'", "\\": "\\", '"': '"', "n": "\n", "t": "\t"}
 
 
+def _has_unquoted_ansi_c(word):
+    """Whether `word` contains an unquoted `$'` (ANSI-C quote) outside `'...'` and `\"...\"`,
+    skipping backslash escapes and unquoted `$$` (PID) pairs."""
+    i, n = 0, len(word)
+    while i < n:
+        c = word[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and word[i + 1] == "$":
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and word[i + 1] == "'":
+            return True
+        if c == "'":
+            end = word.find("'", i + 1)
+            if end < 0:
+                return False
+            i = end + 1
+            continue
+        if c == '"':
+            i = _skip_double_quoted(word, i)
+            continue
+        i += 1
+    return False
+
+
 def _decode_ansi_c_word(w):
-    """If `w` starts with `$'`, return `(decoded, True)` for a complete ANSI-C word using only
-    `\\'`, `\\\\`, `\\"`, `\\n`, `\\t`; return `(None, False)` for any other escape (e.g. `\\x`,
-    `\\u`, `\\c`, octal), trailing concatenation, or unclosed quote; return `None` otherwise."""
-    if not w.startswith("$'"):
+    """If `w` contains an unquoted `$'`, return `(decoded, True)` for a complete standalone ANSI-C word
+    using only `\\'`, `\\\\`, `\\"`, `\\n`, `\\t`; return `(None, False)` for any concatenation (leading,
+    middle, or trailing), unsupported escape (e.g. `\\x`, `\\u`, `\\c`, octal), or unclosed quote; return
+    `None` when `w` has no unquoted `$'`."""
+    if not _has_unquoted_ansi_c(w):
         return None
+    if not w.startswith("$'"):
+        return None, False
     end, closed = _skip_ansi_c_quoted(w, 0)
     if not closed or end != len(w):
         return None, False
@@ -2973,7 +3003,23 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if f not in findings:
                 findings.append(f)
 
+    def decode_cmd_name(raw_cmd):
+        dec = _decode_ansi_c_word(raw_cmd)
+        if dec is not None:
+            if not dec[1]:
+                record_cap(["unparsed ANSI-C command name"])
+                return None
+            return os.path.basename(dec[0])
+        return os.path.basename(raw_cmd.strip("\"'"))
+
     def judge_floor(word, how):
+        dec = _decode_ansi_c_word(word)
+        if dec is not None:
+            if not dec[1]:
+                record_cap(["unparsed ANSI-C path"])
+            else:
+                record(dec[0], True, how)
+            return
         expanded, complete = _expand_floor(word, floor_vars, assigned)
         record(expanded, complete, how)
 
@@ -2984,6 +3030,13 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 findings.append(f)
 
     def judge(word, how):
+        dec = _decode_ansi_c_word(word)
+        if dec is not None:
+            if not dec[1]:
+                record_cap(["unparsed ANSI-C path"])
+            else:
+                record(dec[0], True, how)
+            return
         candidates = [_expand_floor(word, floor_vars, assigned)]
         cap = []
         candidates.extend(_expand_all(word, rich_vars, assigned, _cap=cap))
@@ -2997,7 +3050,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         u_words = _split_words(_strip_redirections(unstripped, u_spans))
         while u_words and (u_words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", u_words[0])):
             u_words = u_words[1:]
-        u_cmd = os.path.basename(u_words[0].strip("\"'")) if u_words else None
+        u_cmd = decode_cmd_name(u_words[0]) if u_words else None
         if u_cmd == "systemctl":
             verb = systemctl_writes([w.strip("\"'") for w in u_words[1:]])
             if verb:
@@ -3338,7 +3391,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if words[0] in ("for", "select"):
                 scan_inline(words, temp_assigns)
                 continue
-        command_name = os.path.basename(words[0].strip("\"'")) if words else None
+        command_name = decode_cmd_name(words[0]) if words else None
         if command_name == "unset":
             unset_func = False
             for raw_arg in words[1:]:
