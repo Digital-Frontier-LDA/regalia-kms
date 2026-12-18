@@ -23,7 +23,7 @@ from deploy.baremetal import chainbundle, membership as m, reanchor, recover
 import tests.test_baremetal_chainbundle as cb
 from tests.test_baremetal_heartbeat import FakeTpm
 from tests.test_baremetal_membership import ROOT, ROOT_PUB, sign
-from tests.test_baremetal_membership_v4 import OWNER_KEYS, STRANGER, manifest4, nodes4, typed
+from tests.test_baremetal_membership_v4 import OWNER_KEYS, STRANGER, ed25519, manifest4, nodes4, typed
 from tests.test_baremetal_membership_v5 import single5
 
 T0 = cb.T0
@@ -59,9 +59,14 @@ class Fixture(cb.Case):
         self.asked, self.at_change, self.kill = [], [], False
         self.shown, self.said = [], io.StringIO()                  # what stood on the console when each phrase was asked for
         self.bundle_key = typed(cb.BUNDLE_KEY)["key"]               # node.json's owner_bundle_key; None: the field is not there
+        self.paper = self.fingerprint()                             # what the owner's paper record says, and the operator types
+        self.compared = []                                          # what stood on the console when it was asked for
         self.answering = []                                         # the other nodes that answer over the service tunnel
         pathlib.Path(self.d, "boot_id").write_text("boot-1\n")
         self.new_session()
+
+    def fingerprint(self):
+        return hashlib.sha256(bytes.fromhex(self.bundle_key)).hexdigest()
 
     def highwater(self, policy=None, define_policy=None):
         return m.HighWater("0x1500016", lock_path=self.d + "/hw.lock", run=self.tpm, policy=policy, define_policy=define_policy)
@@ -103,6 +108,9 @@ class Fixture(cb.Case):
 
     def answer(self, phrase):
         def typed_phrase(prompt):
+            if "Type exactly: " not in prompt:                       # the bundle key's fingerprint, asked for first
+                self.compared.append(self.said.getvalue() + prompt)
+                return self.paper
             self.asked.append(prompt.split("Type exactly: ", 1)[1].split("\n", 1)[0])
             self.shown.append(self.said.getvalue() + prompt)
             return self.asked[-1] if phrase is None else phrase
@@ -291,7 +299,36 @@ class Both:
     def test_the_prompt_shows_the_bundle_key_s_fingerprint(self):
         """A key someone changed in node.json can be noticed by the operator, who holds the right one on paper."""
         self.operate(self.raws())
-        self.assertIn(hashlib.sha256(bytes.fromhex(self.bundle_key)).hexdigest(), self.shown[0])
+        self.assertIn(self.fingerprint(), self.shown[0])
+
+    def test_the_fingerprint_is_typed_from_paper_before_the_node_shows_its_own(self):
+        """Shown first, it would be copied from the screen. As enrolment takes the root's: blanks, colons and capitals are fine."""
+        paper = self.paper.upper()
+        self.paper = " ".join(paper[i:i + 4] for i in range(0, 64, 4)) + "\n"
+        self.operate(self.raws())
+        self.assert_done()
+        self.assertEqual((len(self.compared), len(self.asked)), (1, 1))
+        self.assertNotIn(self.fingerprint(), self.compared[0])
+        self.assertNotIn(self.fingerprint()[:16], self.compared[0])
+
+    def test_another_key_in_node_json_is_refused_on_both_paths(self):
+        """Someone put their own key in node.json. The owner's bundles no longer verify; bundles countersigned with the other
+        key do, and then only the owner's paper record tells them apart."""
+        original, before, theirs = self.raws(), self.state(), ed25519(78)
+        paper, signed = self.paper, self.statement()
+        self.bundle_key = typed(theirs)["key"]
+        matching = [self.bundle(name, purpose=self.PURPOSE, owner=theirs) for name in ("a", "c")]
+        for label, raws, statement in (("a quorum", 2, None), ("one peer and the owner's statement", 1, signed)):
+            with self.subTest(label):
+                self.assert_denied("owner bundle signature", before, 0, self.operate, original[:raws], signed=statement)
+                for typed_one in (paper, "", None, paper[:63], paper[:-1] + ("0" if paper[-1] != "0" else "1")):
+                    self.paper = typed_one
+                    self.assert_denied("not the one typed", before, 0, self.operate, matching[:raws], signed=statement)
+                self.assertNotIn(self.fingerprint(), self.said.getvalue())           # a refusal does not give it away either
+        self.assertEqual(self.marks(), [])
+        self.paper = self.fingerprint()                              # the control: these bundles had nothing else wrong
+        self.operate(matching)
+        self.assert_done()
 
     def test_a_node_without_the_bundle_key_refuses_and_names_the_field(self):
         raws, before, key = self.raws(), self.state(), self.bundle_key

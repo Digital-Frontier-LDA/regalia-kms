@@ -86,6 +86,14 @@ class Statement(Case):
                 self.refused(reason, recover.verify_owner, self.m3, statement, "recover", "b", self.session, T0, peer="a")
         forged = dict(self.signed(), sig=self.signed(node="a")["sig"])
         self.refused("does not verify", recover.verify_owner, self.m3, forged, "recover", "b", self.session, T0, peer="a")
+        # one form's signature never passes as another's: the name added to an older statement, or taken out of this one
+        older, named = self.signed(peer=None), self.signed()
+        self.refused("does not verify", recover.verify_owner, self.m3, dict(older, statement=dict(older["statement"], peer="a")),
+                     "recover", "b", self.session, T0, peer="a")
+        stripped = dict(named, statement={k: v for k, v in named["statement"].items() if k != "peer"})
+        self.refused("names no peer", recover.verify_owner, self.m3, stripped, "recover", "b", self.session, T0, peer="a")
+        with self.assertRaises(m.Refused):
+            m.verify_revocation("ed25519", named["key"], recover.message(stripped["statement"]), named["sig"], "stripped")
         # a caller that does not say whose chain this is gets no answer
         self.refused("is for the chain a gave", recover.verify_owner, self.m3, self.signed(), "recover", "b", self.session, T0)
         # either owner key of the tip will do (ADR-0002 D30)
@@ -396,6 +404,7 @@ class Recovers(ct.Case):
         session = {"nonce": "aa" * 16, "boot_id": "boot-1", "issued": T0}
         with unittest.mock.patch.object(chainbundle, "verify", side_effect=self.verified), \
                 unittest.mock.patch.object(chainbundle, "held", return_value=session), \
+                unittest.mock.patch.object(chainbundle.Operation, "compare"), \
                 unittest.mock.patch.object(chainbundle, "consume") as self.consumed:
             yield
 

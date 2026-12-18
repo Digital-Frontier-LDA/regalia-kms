@@ -58,6 +58,9 @@ class Given:
         docs = [json.loads(raw) for raw in raws]
         return chainbundle.Agreed(None, None, None, docs[0]["chain"], tuple(doc["from"] for doc in docs))
 
+    def compare(self, ask):
+        pass
+
     def shown(self):
         return ""
 
