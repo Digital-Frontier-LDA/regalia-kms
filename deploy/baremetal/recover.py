@@ -384,6 +384,7 @@ def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.r
     owner = owner_record(one_source) if one_source is not None else None
     operation = chainbundle.Operation(node, "recover", now, boot_id)
     sources = {}                                        # who gave the chain: named only once its bundle has verified
+    approved = None                                     # the owner's statement, once checked
 
     def hand_over(given):
         return run(["runuser", "-u", SYNC_USER, "-g", SYNC_USER, "-G", "tss", "--", "env", "-i", *membership.handover_env(),
@@ -407,7 +408,7 @@ def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.r
             require(is_single,
                     "owner_chain is refused under a %s tip: only a single-node manifest accepts it as the sole source"
                     % membership.profile(tip))
-            owner_check(node, one_source, "recover", "owner-chain", now, boot_id=boot_id)(tip, single_node=is_single)
+            approved = owner_check(node, one_source, "recover", "owner-chain", now, boot_id=boot_id)(tip, single_node=is_single)
             phrase = "recover %s to epoch %d %s from owner-chain collector at epoch %d" % (
                 node.node_id, tip["epoch"], membership.digest(tip)[:8], one_source["statement"]["collector_epoch"])
         else:
@@ -416,7 +417,7 @@ def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.r
                                     one_source=one_source is not None)
             sources.update((name, agreed.chain) for name in agreed.exporters)
             if one_source is not None:
-                owner_check(node, one_source, "recover", agreed.exporters[0], now, boot_id=boot_id)(agreed.tip)
+                approved = owner_check(node, one_source, "recover", agreed.exporters[0], now, boot_id=boot_id)(agreed.tip)
             else:
                 minimum = len(sources)
             phrase = "recover %s to epoch %d %s from %s%s" % (node.node_id, agreed.epoch, agreed.tip_digest[:8],
@@ -424,7 +425,7 @@ def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.r
         operation.compare(typed or keyfd.tty_line)
         said = (typed or keyfd.tty_line)("%sType exactly: %s\n> " % (operation.shown(), phrase))
         require(said.strip() == phrase, "the phrase typed is not this recovery's: nothing was changed")
-        operation.consume()
+        operation.consume(approved)
     except Refused as refusal:
         refusal_payload = {"minimum": minimum, "refused": str(refusal)}
         if owner_chain is not None:

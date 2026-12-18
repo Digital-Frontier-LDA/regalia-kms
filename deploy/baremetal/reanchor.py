@@ -552,7 +552,7 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
         require(ask is not None or (tty or sys.stdin.isatty)(), "the phrase must be typed at a terminal: standard input is not one")
         from deploy.baremetal import chainbundle
         raws = [chainbundle.read(path) for path in args.bundle]
-        exporters = []
+        exporters, approved = [], []                     # who gave the chain, and the owner's statement once checked
 
         def sources(counter, records, last_known):
             """The bundles' chains, judged once the plan has read what the TPM and the disk still hold."""
@@ -578,15 +578,17 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
 
             def owner_chain_check(tip, single_node=None):
                 begin()
-                return check(tip, single_node=single_node)
+                approved.append(check(tip, single_node=single_node))
+                return approved[-1]
         if args.one_source:
             require(args.owner_statement and args.node_config, "--one-source needs --owner-statement and --node-config")
 
             def owner(tip):                              # called once the bundle has said which node gave this tip
-                return owner_check(args.node_config, args.node_id, args.owner_statement, exporters[0])(tip)
+                approved.append(owner_check(args.node_config, args.node_id, args.owner_statement, exporters[0])(tip))
+                return approved[-1]
 
         def first_change(planned):
-            begun[-1].consume()                          # after the phrase and before the first change, the ESP
+            begun[-1].consume(approved[-1] if approved else None)     # after the phrase and before the first change, the ESP
             write_esp(args.esp, planned["chain"])
         # a node configuration that cannot be loaded, or another node's, refuses here; its define policy is resolved
         # from the manifest being anchored, after the plan and before anything changes (NodePolicies.prepare)

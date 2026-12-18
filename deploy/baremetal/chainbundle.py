@@ -362,5 +362,9 @@ class Operation:
         """The fingerprint as the confirmation shows it, or nothing where no bundle was taken."""
         return "" if self.fingerprint is None else "The owner's bundle key, SHA-256 %s, is the one typed.\n" % self.fingerprint
 
-    def consume(self):
+    def consume(self, statement=None):
+        """Uses up the session. `statement` is the owner's, where there is one: it was checked before the prompt, which may
+        have stood open since, and it runs out before the session does."""
+        require(statement is None or self.now() < statement["expires"],
+                "the owner's statement expired while the prompt was open: nothing was changed; make a new session and have a new one signed")
         consume(self.path, self.session, self.boot_id, self.now)

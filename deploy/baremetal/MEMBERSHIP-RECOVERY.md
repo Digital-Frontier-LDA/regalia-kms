@@ -143,8 +143,8 @@ machines included. That limit was decided for machines in one place. If yours ar
 procedure first, time it, and have the limit (`recover.SESSION_TTL`) set from that, with the minute added. Set the same
 value on the node and on the offline machine: each reads its own copy. The node cannot check where the machines are, so
 this is yours to confirm. A statement that has run out when the node checks it is refused and nothing is changed: begin
-again with a new session and a new statement. The node checks it before it asks for the phrase and not again after, so do
-not leave that prompt open: past the 14 minutes, do not type the phrase.
+again with a new session and a new statement. The node checks it before it asks for the phrase and
+again after.
 
 ```sh
 # 1. on the node, root at its console: this operation's session (a fresh nonce and the boot ID, 15 minutes)
