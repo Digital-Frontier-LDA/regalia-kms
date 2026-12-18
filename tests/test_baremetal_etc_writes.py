@@ -1762,6 +1762,72 @@ class EtcWrites(unittest.TestCase):
         )
         self.assertEqual(etc_writes.scan_shell('echo $$\'a\\\' ok\n', "test.sh"), [])
 
+    def test_cr834_ansic_quoted_spans_regression(self):
+        # Thread PRRT_kwDOUcLtQM7GI4AH (regression vs e1ed73be): escaped ' in $'...' must not hide trailing write
+        found = etc_writes.scan_shell('x="$(printf $\'a\\\'\'; touch /etc/regalia/node.json; echo \'\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found),
+            "expected /etc/regalia/node.json after $'a\\'' in cmdsubst, got %r" % (found,),
+        )
+        # Clean counter-example
+        self.assertEqual(
+            etc_writes.scan_shell('x="$(printf $\'a\\\'\'; echo safe; echo \'\')"\n', "test.sh"),
+            [],
+        )
+
+    def test_cr834_nonws_ifs_empty_fields(self):
+        # Thread PRRT_kwDOUcLtQM7GI4AK: consecutive ':' produces an empty field ("--root", "", "enable", "x.service")
+        found = etc_writes.scan_shell('IFS=:\nv="--root::enable:x.service"\nsystemctl $v\n', "test.sh")
+        self.assertTrue(found, "expected finding for IFS=: empty root field before enable, got []")
+        # Clean counter-examples: read-only verb, quoted expansion
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\nv="--root::status:x.service"\nsystemctl $v\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\nv="--root::enable:x.service"\nsystemctl "$v"\n', "test.sh"),
+            [],
+        )
+
+    def test_cr834_unknown_ifs_hidden_verb(self):
+        # Thread PRRT_kwDOUcLtQM7GI4AR: unknown IFS splitting out a writing verb must fail closed
+        found = etc_writes.scan_shell('IFS="$U"\nv="enable:x.service"\nsystemctl $v\n', "test.sh")
+        self.assertTrue(found, "expected finding for writing verb split by unknown IFS, got []")
+        found_with_root = etc_writes.scan_shell('IFS="$U"\nv="--root=/:enable"\nsystemctl --root=/mnt $v x.service\n', "test.sh")
+        self.assertTrue(found_with_root, "expected finding for --root=/ and verb split by unknown IFS, got []")
+        # Clean counter-examples: no writing verb substring, --runtime, or quoted
+        self.assertEqual(
+            etc_writes.scan_shell('IFS="$U"\nv="status:x.service"\nsystemctl $v\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS="$U"\nv="enable:x.service"\nsystemctl --runtime $v\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS="$U"\nv="enable:x.service"\nsystemctl "$v"\n', "test.sh"),
+            [],
+        )
+
+    def test_cr834_double_dollar_open_paren_in_dquotes(self):
+        # Thread PRRT_kwDOUcLtQM7GI3_3: "$$(" is PID + literal '(', not "$("
+        found = etc_writes.scan_shell('echo "$$(" ; echo x >/etc/systemd/system/x.service ; echo ")"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/systemd/system/x.service" or f.path == "/etc/systemd/system" for f in found),
+            "expected finding after double-quoted $$(, got %r" % (found,),
+        )
+        # Triple $$$( IS PID + $(...)
+        found_triple = etc_writes.scan_shell('echo "$$$(touch /etc/regalia/node.json)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_triple),
+            "expected finding inside double-quoted $$$(...), got %r" % (found_triple,),
+        )
+        # Clean counter-example
+        self.assertEqual(
+            etc_writes.scan_shell('echo "$$(" ; echo x >/tmp/safe ; echo ")"\n', "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
