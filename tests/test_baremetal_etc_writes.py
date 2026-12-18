@@ -1603,6 +1603,18 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_cr5_temp_scalar_array_index0(self):
+        found = etc_writes.scan_shell("A=/etc/regalia/node.json bash -c 'touch \"${A[0]}\"'\n", "test.sh")
+        self.assertTrue(found, "expected finding for temporary scalar read via ${A[0]}, got []")
+        self.assertEqual(
+            etc_writes.scan_shell("A=/tmp/safe bash -c 'touch \"${A[0]}\"'\n", "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell("A=/etc/regalia/node.json bash -c 'true'; touch \"${A[0]}\"\n", "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
