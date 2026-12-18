@@ -30,8 +30,8 @@ That is deliberate. This page says, for each refusal, what happened and how the 
 
 **Moving a chain to v4 (#242 B3, regalia-kms-ed).** Under a v4 tip the anchor is written by policy only. A node whose anchor
 is owner-written (a v1-v3 lab node) cannot take the root's v3 -> v4 step: the commit is judged by the NEW tip and refused
-before the disk is written, so the node stays at v3, its anchor as it was. Re-anchor such a node by policy first, with
-`--node-config` and an image whose signed measurements name its system-phase key; then it takes the v4 step. Production
+before the disk is written, so the node stays at v3, its anchor as it was. Such a node is enrolled
+again, which defines its anchor by policy. It cannot be re-anchored first: a bundle's chain must already be v4. Production
 networks start at a v4 genesis, so their nodes are enrolled by policy from the beginning and never meet this.
 
 The rows that say "Nobody" or "The node" need no operator. The rows that are repaired
@@ -43,7 +43,14 @@ chain this node accepted, so no chain a peer sends can be checked against it.
 `recover apply` and `reanchor` take no bare chain: nothing in one says who gave it. They take **bundles**, each with the whole
 chain of ONE other node, signed for this one operation twice: by that node's own TPM key, and by the owner's **bundle key**,
 which lives on its own token off the nodes and has no other role (`chainbundle.py`). A majority of the cluster's designed
-nodes must give one, so both others of three, and all must end at the same epoch. Here b is the node being repaired:
+nodes must give one, so both others of three, and all must end at the same epoch.
+
+**Before you start: the servers and the offline machine are all in one place.** Step 4 must end within 15 minutes of step 1,
+carrying the files to each server and to the offline machine included. That limit was decided for machines in one place. If
+yours are not, do not start: rehearse the whole procedure first, time it, and have the limit (`recover.SESSION_TTL`) set from
+that, the same on every node. The nodes cannot check where the machines are, so this is yours to confirm.
+
+Here b is the node being repaired:
 
 ```sh
 # 1. on b, root at its console: this operation's session (a fresh nonce and the boot ID, 15 minutes). It prints SESSION, ISSUED and SITE
