@@ -181,15 +181,22 @@ var (
 		},
 	}
 
-	// D-20261218-18: do not empty cmd.Env in rootpin.go (systemd-cryptsetup may need systemd vars);
-	// instead ban environment mutation in non-test files of cmd/regalia-unlock.
-	forbiddenUnlockEnvMutators = map[string]map[string]bool{
+	// D-20261218-18 / D-20261218-23: do not empty cmd.Env in rootpin.go (systemd-cryptsetup may need
+	// systemd vars); instead ban environment mutation across all non-test Go files in the module
+	// (outside adapters/). Raw syscalls (e.g. syscall.Syscall/unix.Syscall) and //go:linkname stay
+	// out of scope of this AST guard.
+	forbiddenEnvMutators = map[string]map[string]bool{
 		"os": {
 			"Setenv":   true,
 			"Clearenv": true,
 			"Unsetenv": true,
 		},
 		"syscall": {
+			"Setenv":   true,
+			"Clearenv": true,
+			"Unsetenv": true,
+		},
+		"golang.org/x/sys/unix": {
 			"Setenv":   true,
 			"Clearenv": true,
 			"Unsetenv": true,
@@ -204,7 +211,7 @@ func defaultImportName(pkgPath string) string {
 	return pkgPath
 }
 
-func checkForbiddenPackageSymbols(fullPath, relSlash string, checkEnv bool) []string {
+func checkForbiddenPackageSymbols(fullPath, relSlash string) []string {
 	fileSet := token.NewFileSet()
 	full, err := parser.ParseFile(fileSet, fullPath, nil, 0)
 	if err != nil {
@@ -219,8 +226,7 @@ func checkForbiddenPackageSymbols(fullPath, relSlash string, checkEnv bool) []st
 			violations = append(violations, fmt.Sprintf("%s: invalid import path %s: %v", relSlash, spec.Path.Value, err))
 			continue
 		}
-		watched := len(forbiddenProcessSpawn[pkgPath]) > 0 || (checkEnv && len(forbiddenUnlockEnvMutators[pkgPath]) > 0)
-		if !watched {
+		if len(forbiddenProcessSpawn[pkgPath]) == 0 && len(forbiddenEnvMutators[pkgPath]) == 0 {
 			continue
 		}
 		alias := defaultImportName(pkgPath)
@@ -254,7 +260,7 @@ func checkForbiddenPackageSymbols(fullPath, relSlash string, checkEnv bool) []st
 		if forbiddenProcessSpawn[pkgPath][sel.Sel.Name] {
 			violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s (imported as %s)", relSlash, pkgPath, sel.Sel.Name, id.Name))
 		}
-		if checkEnv && forbiddenUnlockEnvMutators[pkgPath][sel.Sel.Name] {
+		if forbiddenEnvMutators[pkgPath][sel.Sel.Name] {
 			violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s (imported as %s)", relSlash, pkgPath, sel.Sel.Name, id.Name))
 		}
 		return true
@@ -267,7 +273,6 @@ func checkNoPackageShellsOut(t *testing.T, root string) []string {
 	var violations []string
 	walkGoFiles(t, root, func(relative string, file *ast.File) {
 		relSlash := filepath.ToSlash(relative)
-		inUnlock := strings.HasPrefix(relSlash, rootpinExecPackageDir+"/")
 		importsExec := false
 		needsFullScan := false
 		for _, imported := range file.Imports {
@@ -279,13 +284,13 @@ func checkNoPackageShellsOut(t *testing.T, root string) []string {
 			if pkgPath == "os/exec" {
 				importsExec = true
 			}
-			if len(forbiddenProcessSpawn[pkgPath]) > 0 || (inUnlock && len(forbiddenUnlockEnvMutators[pkgPath]) > 0) {
+			if len(forbiddenProcessSpawn[pkgPath]) > 0 || len(forbiddenEnvMutators[pkgPath]) > 0 {
 				needsFullScan = true
 			}
 		}
 		if needsFullScan {
 			fullPath := filepath.Join(root, filepath.FromSlash(relSlash))
-			violations = append(violations, checkForbiddenPackageSymbols(fullPath, relSlash, inUnlock)...)
+			violations = append(violations, checkForbiddenPackageSymbols(fullPath, relSlash)...)
 		}
 		if !importsExec {
 			return
@@ -868,6 +873,20 @@ func TestNoPackageShellsOutRejectsEachEscape(t *testing.T) {
 			name: "syscall.Unsetenv forbidden in regalia-unlock",
 			files: map[string]string{
 				"cmd/regalia-unlock/other.go": "package main\nimport \"syscall\"\nfunc a() { _ = syscall.Unsetenv(\"PATH\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "unix.Setenv forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"golang.org/x/sys/unix\"\nfunc a() { _ = unix.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Setenv forbidden in internal package",
+			files: map[string]string{
+				"internal/api/env.go": "package api\nimport \"os\"\nfunc a() { _ = os.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
 			},
 			wantError: true,
 		},
