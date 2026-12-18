@@ -1063,6 +1063,19 @@ def _skip_substitution_checked(text, j):
                     cases -= 1
                 k = m.end()
                 continue
+        if c == "$" and k + 1 < n and text[k + 1] == "'":
+            k += 2
+            while k < n:
+                if text[k] == "\\":
+                    k += 2
+                    continue
+                if text[k] == "'":
+                    break
+                k += 1
+            else:
+                return n, False
+            k += 1
+            continue
         if c == "'":
             end = text.find("'", k + 1)
             if end < 0:
