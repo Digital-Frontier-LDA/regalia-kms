@@ -1911,7 +1911,7 @@ def _systemctl_capped_verbs(per_args):
         return seen and not _is_this_host_root(root)
 
     def _may_set_root(per_word):
-        return any(any(tok == "--root" or (tok is not None and tok.startswith("--root=")) for tok in w)
+        return any(any(tok is None or tok == "--root" or tok.startswith("--root=") for tok in w)
                    for w in per_word)
 
     states = {False}
