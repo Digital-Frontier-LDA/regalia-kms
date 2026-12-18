@@ -1444,6 +1444,41 @@ class EtcWrites(unittest.TestCase):
                 found = etc_writes.scan_shell(snippet, "test.sh")
                 self.assertTrue(found, "expected finding for %s, got %r" % (label, found))
 
+    def test_multiline_and_unclosed_proc_subst(self):
+        cases = [
+            ("multiline", 'for f in <(printf x\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+            ("nested", 'for f in <(cat <(printf x\n)\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+            ("quoted_parens", 'for f in <(printf \')\'\nprintf ")"\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+            ("comment_paren", 'for f in <(printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+        ]
+        for label, snippet in cases:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(found, "expected finding for %s, got %r" % (label, found))
+
+        for label, snippet in [
+            ("unclosed_in", "echo hi <(printf x\n"),
+            ("unclosed_out", "echo hi >(cat\n"),
+        ]:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(
+                    any(f.path == "(unparsed)" and "unclosed process substitution" in f.how for f in found),
+                    "expected unclosed process substitution finding for %s, got %r" % (label, found),
+                )
+
+        for label, snippet in [
+            ("double_quoted", 'echo "<(not a proc subst"\n'),
+            ("single_quoted", "echo '<(not a proc subst'\n"),
+            ("comment_only", "# <(not a proc subst\n"),
+        ]:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("unclosed process substitution" in f.how for f in found),
+                    "unexpected unclosed process substitution for %s: %r" % (label, found),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
