@@ -131,9 +131,10 @@ def sign_manifest(current, proposal, open_signer, confirm, say=print):
 
 def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session, open_signer, confirm, now,
                   witnesses=None, counter_epoch=None, say=print, issued=None,
-                  collector_sequence=None):
+                  collector_sequence=None, peer=None):
     """The owner's statement over ONE peer's chain, for recover.py --one-source (or reanchor's), after the owner has judged
-    its tip (regalia-kms-d9's conditions, adopted on #387). The counter does not protect a re-anchor, so this does:
+    its tip (regalia-kms-d9's conditions, adopted on #387). `peer` is the node that gave the chain, as its bundle says: the
+    statement names it, and the node takes it only beside that node's bundle (regalia-kms-fvg). The counter does not protect a re-anchor, so this does:
       * the tip is not below the highest epoch this machine's manifest signing record (`record_lines`, manifest.py's
         signing-record.jsonl) holds a verified signature for, and the chain holds THAT manifest's exact digest there;
       * where the node's counter is still readable (`counter_epoch`), the tip is not below it;
@@ -156,6 +157,10 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     require(purpose in recover.PURPOSES, "the purpose is one of %s" % ", ".join(recover.PURPOSES))
     tip = recover.verify_chain(peer_chain, root_key)
     is_single = membership.profile(tip) == membership.SINGLE_NODE
+    named = not is_single and purpose in recover.PREFIX_V3
+    require(not named or peer is not None, "a %s from one peer names that peer: give the node whose bundle holds this chain" % purpose)
+    require(not named or (peer != node_id and membership.may(tip, peer, "authorize")), "%s may not authorize under its chain's tip, or is the "
+            "node being recovered: it is no source" % peer)
     signed = [line for line in record_lines if isinstance(line, dict) and line.get("verified") is True and isinstance(line.get("epoch"), int)]
     require(signed, "this machine's signing record holds no verified signature: there is no floor to judge the tip by")
     floor = max(signed, key=lambda line: line["epoch"])
@@ -198,7 +203,7 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
             collector_sequence = witnessed
     lines = ["A %s of node %s%s:" % (purpose.upper(), node_id,
              ", the owner the second source" if not is_single else " from the owner's chain (single-node)"),
-             "  the peer's tip       epoch %d, %s" % (tip["epoch"], membership.digest(tip)),
+             "  the peer's tip       epoch %d, %s%s" % (tip["epoch"], membership.digest(tip), ", given by %s" % peer if named else ""),
              "  this machine signed  up to epoch %d (%s), a LOWER BOUND: the nodes may have made restrictive changes since" % (floor["epoch"], floor["digest"]),
              "  the audit collector  %s" % ("saw at most epoch %d" % seen if seen is not None else "NOT CONSULTED: type 'no collector' below to go on"),
              "  epochs above what this machine signed:"]
@@ -211,7 +216,7 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
                      % floor["epoch"])
         lines.append("  so it is in no record this machine holds; the peer's tip may be from before it")
     lines.append("  Do you know of any later revocation? If so, stop here.")
-    want = "%s %s %d %s%s" % (purpose, node_id, tip["epoch"], membership.digest(tip)[:8],
+    want = "%s %s%s %d %s%s" % (purpose, node_id, " from %s" % peer if named else "", tip["epoch"], membership.digest(tip)[:8],
                               "" if (seen is not None or is_single) else " no collector")
     require((confirm("\n".join(lines) + "\nType exactly: %s\n> " % want) or "").strip() == want,
             "the line typed is not this %s's: nothing is signed" % purpose)
@@ -220,7 +225,8 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     require(signer.public() in owners, "the token's key is not one of the tip manifest's owner_keys: nothing is signed")
     st = recover.statement(purpose, node_id, tip, session, (now if issued is None else issued) + recover.SESSION_TTL - 60,
                             collector_epoch=seen if is_single else None,
-                            collector_sequence=collector_sequence if (is_single and purpose == "recount") else None)
+                            collector_sequence=collector_sequence if (is_single and purpose == "recount") else None,
+                            peer=peer if named else None)
     say("Touch the key now (it signs when touched).")
     return {"statement": st, "key": signer.public(), "sig": signer.sign(recover.message(st)).hex()}
 

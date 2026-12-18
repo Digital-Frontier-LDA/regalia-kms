@@ -29,7 +29,8 @@ put back, is refused by its mark; and were a mark lost, its session is gone too.
 WHAT THIS DOES NOT SHOW: that the tip is the newest one. `issued` is the session's time, not the chain's. One compromised
 exporter can withhold a newer revocation, and where the other peer has not received it either, both agree on the older tip.
 
-This module reads and judges. It signs nothing, changes no membership, and no command uses it yet.
+This module reads and judges, and uses up the session. It signs nothing and changes no membership: recover.py and reanchor.py
+do, through Operation.
 """
 import collections
 import hashlib
@@ -291,10 +292,63 @@ def consume(path, session, boot_id, now):
             require(current == session, "the recovery session is another session than the one this operation checked")
             mark = _mark(path, session["nonce"])
             _make_mark(mark, session)
-            # `recover session` writes without this lock: what is removed must still be what was checked
+            # `recover session` takes this lock too; a writer that does not is still caught here, before the removal
             require(_read(path) == session, "another session took this one's place while it was consumed")
             os.unlink(path)
             _sync(os.path.dirname(path))
             require(_read(mark) == session, "the used mark does not hold the session it was made for")
     except OSError as failure:
         raise Refused("the recovery session cannot be marked as used (%s): nothing was changed; make a new one" % failure) from failure
+
+
+# ---- one recovery at this node's console, for recover.py and reanchor.py ----
+
+def read(path):
+    """A bundle file's bytes, no more than one may hold (parse() refuses the byte above)."""
+    with open(path, "rb") as f:
+        return f.read(MAX_BUNDLE_BYTES + 1)
+
+
+class Operation:
+    """One `purpose` ("recover" or "reanchor") on this node: its session, what its bundles say, and the session used up.
+
+    begin() before anything else, so a used session is refused before any prompt; take() for the bundles; consume() after the
+    typed phrase and before the first change. `now` and `boot_id` stand in for authenticated time and the kernel's."""
+
+    def __init__(self, node, purpose, now=None, boot_id=None):
+        self.node, self.purpose = node, purpose
+        self.path = os.path.join(node.cfg["run_dir"], recover.SESSION_FILE)
+        self.now = now or (lambda: recover._authenticated_now(node))
+        self.boot_id, self.session, self.fingerprint = boot_id, None, None
+
+    def begin(self):
+        if self.boot_id is None:
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                self.boot_id = f.read().strip()
+        self.session = held(self.path, self.boot_id, self.now)
+        return self
+
+    def take(self, raws, *, root_key, last_known, counter, records, one_source):
+        """What the bundles `raws` agree on. `one_source`: exactly one is enough, because the caller then checks the owner's
+        own statement over its tip and its exporter (recover.owner_check, #387); otherwise it takes a quorum()."""
+        key = self.node.cfg.get("owner_bundle_key")
+        require(key is not None, "node.json has no owner_bundle_key, so this node takes no bundle: it comes with the node's "
+                "configuration (enrolment, or a configuration change), never at a recovery")
+        require(not one_source or len(raws) == 1, "--one-source takes exactly one --bundle (%d given): with two, %s from both"
+                % (len(raws), self.purpose))
+        verified = [verify(raw, owner_key={"alg": "ed25519", "key": key}, root_key=root_key, site_id=self.node.site["site"],
+                           target=self.node.node_id, purpose=self.purpose, session=self.session, now=self.now(),
+                           last_known=last_known, counter=counter, records=records) for raw in raws]
+        self.fingerprint = hashlib.sha256(bytes.fromhex(key)).hexdigest()
+        if one_source:
+            (one,) = verified
+            return Agreed(one.epoch, one.digests[-1], one.tip, one.chain, (one.exporter,))
+        return quorum(verified)
+
+    def shown(self):
+        """The line the operator compares before typing, or nothing where no bundle was taken (the owner's chain)."""
+        return "" if self.fingerprint is None else ("The owner's bundle key in node.json, SHA-256: %s\nCompare it with the owner's "
+                                                    "paper record: another value means someone changed it. Stop then.\n" % self.fingerprint)
+
+    def consume(self):
+        consume(self.path, self.session, self.boot_id, self.now)

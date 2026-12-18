@@ -102,6 +102,9 @@ SCHEMA = "regalia.node/v1"
 KEYS = ("schema", "node_id", "site", "root_key", "tcti", "nv_epoch", "nv_heartbeat", "nv_signing", "state_dir", "admission_dir", "run_dir",
         "admission_log_dir",
         "wg_service_key", "measurements", "pcrs", "time_servers", "pull_interval", "beat_interval_s")
+# The owner's offline bundle key (regalia-kms-fvg): the public half, one Ed25519 key in hex, pinned here as the root is. A
+# node without it starts and serves; it takes no membership bundle (chainbundle.py), so it cannot be recovered from one.
+OWNER_BUNDLE_KEY = "owner_bundle_key"
 RESOURCE_MANAGER = "device:/dev/tpmrm0"   # the TCTI a host's node.json names (regalia-afi): the kernel's resource manager
 SIMULATOR_SWITCH = membership.SIMULATOR_SWITCH   # the test-only switch for a simulator TCTI (b9 on #596; its reasons there)
 PUBLISHED = "chain.json"        # in the state directory: the verified chain, for the root services
@@ -123,11 +126,16 @@ def _index(value, label):
 
 
 def validate(doc):
-    """The node configuration, checked. Every field is required and nothing else is allowed."""
-    membership.exact(doc, KEYS, "node configuration")
+    """The node configuration, checked. Every field but OWNER_BUNDLE_KEY is required and nothing else is allowed."""
+    given = isinstance(doc, dict) and OWNER_BUNDLE_KEY in doc
+    membership.exact(doc, KEYS + ((OWNER_BUNDLE_KEY,) if given else ()), "node configuration")
     require(doc["schema"] == SCHEMA, "schema must be %s" % SCHEMA)
     require(isinstance(doc["node_id"], str) and re.fullmatch(sitecfg.NODE_ID, doc["node_id"]) is not None, "node_id is not a node ID")
-    membership.root_entries(doc["root_key"], "root_key")
+    roots = membership.root_entries(doc["root_key"], "root_key")
+    if given:
+        membership.hex_field(doc[OWNER_BUNDLE_KEY], 64, OWNER_BUNDLE_KEY)
+        membership.typed_key({"alg": "ed25519", "key": doc[OWNER_BUNDLE_KEY]}, OWNER_BUNDLE_KEY, ("ed25519",))
+        require(doc[OWNER_BUNDLE_KEY] not in {key for _, key in roots}, "%s is the root key: it must be a key of its own" % OWNER_BUNDLE_KEY)
     # regalia-afi (#592): the kernel's resource manager, named; or a private simulator (the e2e fixtures). Never null: then
     # tpm2-tss's own search order decides, and an operator tool run by hand (no unit's DevicePolicy around it) could reach
     # the raw /dev/tpm0, which has no resource manager, wherever /dev/tpmrm0 is missing. Never another device.
