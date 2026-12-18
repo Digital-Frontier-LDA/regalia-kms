@@ -1806,9 +1806,6 @@ def _split_words(text):
     return words
 
 
-_ANSI_C_SIMPLE = {"'": "'", "\\": "\\", '"': '"', "n": "\n", "t": "\t"}
-
-
 def _has_unquoted_ansi_c(word):
     """Whether `word` contains an unquoted `$'` (ANSI-C quote) outside `'...'` and `\"...\"`,
     skipping backslash escapes and unquoted `$$` (PID) pairs."""
@@ -1836,43 +1833,10 @@ def _has_unquoted_ansi_c(word):
     return False
 
 
-def _decode_ansi_c_word(w):
-    """If `w` contains an unquoted `$'`, return `(decoded, True)` for a complete standalone ANSI-C word
-    using only `\\'`, `\\\\`, `\\"`, `\\n`, `\\t`; return `(None, False)` for any concatenation (leading,
-    middle, or trailing), unsupported escape (e.g. `\\x`, `\\u`, `\\c`, octal), or unclosed quote; return
-    `None` when `w` has no unquoted `$'`."""
-    if not _has_unquoted_ansi_c(w):
-        return None
-    if not w.startswith("$'"):
-        return None, False
-    end, closed = _skip_ansi_c_quoted(w, 0)
-    if not closed or end != len(w):
-        return None, False
-    out, i, inner_end = [], 2, end - 1
-    while i < inner_end:
-        c = w[i]
-        if c == "\\":
-            if i + 1 >= inner_end:
-                return None, False
-            nxt = w[i + 1]
-            if nxt not in _ANSI_C_SIMPLE:
-                return None, False
-            out.append(_ANSI_C_SIMPLE[nxt])
-            i += 2
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out), True
-
-
 def _inline_script(words):
     """(script, isolated) a command runs as shell code from its words, or None. A shell's -c argument runs in a child
-    shell (isolated=True); eval's words run in the current shell (isolated=False) (regalia-kms-r1s.7).
-    Returns (None, isolated) when an ANSI-C `$'...'` word contains an unsupported escape or is unclosed."""
+    shell (isolated=True); eval's words run in the current shell (isolated=False) (regalia-kms-r1s.7)."""
     def unquote(w):
-        dec = _decode_ansi_c_word(w)
-        if dec is not None:
-            return dec[0]
         if len(w) >= 2 and w[0] == w[-1] and w[0] == "'":
             return w[1:-1]
         if len(w) >= 2 and w[0] == w[-1] and w[0] == '"':
@@ -1888,10 +1852,7 @@ def _inline_script(words):
     while rest and (rest[0] in WRAPPERS or _ASSIGNMENT.fullmatch(rest[0])):
         rest = rest[1:]
     if rest and rest[0] == "eval":
-        parts = [unquote(w) for w in rest[1:]]
-        if any(p is None for p in parts):
-            return None, False
-        return " ".join(parts), False
+        return " ".join(unquote(w) for w in rest[1:]), False
     return None
 
 
@@ -1907,9 +1868,6 @@ def _inline_python(words, variables, assigned):
         if re.fullmatch(r"-[A-Za-z]*c", w.strip("\"'")) and any(
                 os.path.basename(x.strip("\"'")) in PYTHONS for x in words[:i]):
             raw = words[i + 1]
-            dec = _decode_ansi_c_word(raw)
-            if dec is not None:
-                return ([dec[0]] if dec[1] else [None]), False
             if raw and raw[0] == "'":
                 if len(raw) < 2 or raw[-1] != "'":
                     return [], False
@@ -3003,23 +2961,29 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if f not in findings:
                 findings.append(f)
 
-    def decode_cmd_name(raw_cmd):
-        dec = _decode_ansi_c_word(raw_cmd)
-        if dec is not None:
-            if not dec[1]:
-                record_cap(["unparsed ANSI-C command name"])
-                return None
-            return os.path.basename(dec[0])
-        return os.path.basename(raw_cmd.strip("\"'"))
+    def check_ansi_c(cmd_text):
+        """Fail closed on any unquoted `$'` in `cmd_text` before dispatch, except `IFS=$'\\t'` as a pure
+        assignment or leading binding on `read` (the only two `$'` uses in deploy/, D-20261218-235)."""
+        if "$'" not in cmd_text:
+            return
+        cw = _split_words(cmd_text)
+        idx, leading = 0, []
+        while idx < len(cw) and (cw[idx] in WRAPPERS or _ASSIGNMENT.fullmatch(cw[idx])):
+            if _ASSIGNMENT.fullmatch(cw[idx]):
+                leading.append(cw[idx])
+            idx += 1
+        rest = cw[idx:]
+        next_cmd = os.path.basename(rest[0].strip("\"'")) if rest else None
+        for w in leading:
+            if _has_unquoted_ansi_c(w) and not (w == "IFS=$'\\t'" and (next_cmd is None or next_cmd == "read")):
+                record_cap(["ANSI-C quoting not supported"])
+                return
+        for w in rest:
+            if _has_unquoted_ansi_c(w):
+                record_cap(["ANSI-C quoting not supported"])
+                return
 
     def judge_floor(word, how):
-        dec = _decode_ansi_c_word(word)
-        if dec is not None:
-            if not dec[1]:
-                record_cap(["unparsed ANSI-C path"])
-            else:
-                record(dec[0], True, how)
-            return
         expanded, complete = _expand_floor(word, floor_vars, assigned)
         record(expanded, complete, how)
 
@@ -3030,13 +2994,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 findings.append(f)
 
     def judge(word, how):
-        dec = _decode_ansi_c_word(word)
-        if dec is not None:
-            if not dec[1]:
-                record_cap(["unparsed ANSI-C path"])
-            else:
-                record(dec[0], True, how)
-            return
         candidates = [_expand_floor(word, floor_vars, assigned)]
         cap = []
         candidates.extend(_expand_all(word, rich_vars, assigned, _cap=cap))
@@ -3046,11 +3003,12 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
 
     def judge_floor_unstripped(unstripped):
         """FLOOR-only reading of a function-header chunk before `_FUNC_PREFIX` stripping (regalia-kms-wrsh.2)."""
+        check_ansi_c(unstripped)
         u_spans = _quoted_spans(unstripped)
         u_words = _split_words(_strip_redirections(unstripped, u_spans))
         while u_words and (u_words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", u_words[0])):
             u_words = u_words[1:]
-        u_cmd = decode_cmd_name(u_words[0]) if u_words else None
+        u_cmd = os.path.basename(u_words[0].strip("\"'")) if u_words else None
         if u_cmd == "systemctl":
             verb = systemctl_writes([w.strip("\"'") for w in u_words[1:]])
             if verb:
@@ -3064,24 +3022,14 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         u_inline = _inline_script(u_words)
         if u_inline:
             u_script, _ = u_inline
-            if u_script is None:
-                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed ANSI-C inline script")
-                if f not in findings:
-                    findings.append(f)
-            else:
-                _scan_code(u_script, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
-                           functions, call_stack, loop_stack=[])
+            _scan_code(u_script, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
+                       functions, call_stack, loop_stack=[])
 
     def scan_inline(cmd_words, cmd_temp_assigns):
         # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
         # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
         # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
         inline = _inline_script(cmd_words)
-        if inline and inline[0] is None:
-            f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed ANSI-C inline script")
-            if f not in findings:
-                findings.append(f)
-            inline = None
         if inline:
             script, child = inline
             raw_script = script
@@ -3182,11 +3130,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if f not in findings:
                 findings.append(f)
         for py_body in py_bodies:
-            if py_body is None:
-                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed ANSI-C python3 -c")
-                if f not in findings:
-                    findings.append(f)
-                continue
             try:
                 py_findings = scan_python_tree({name: py_body})
             except (AssertionError, SyntaxError, ValueError):
@@ -3278,6 +3221,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 iso_words = iso_words[1:]
             if iso_words and iso_words[0] == "done" and loop_stack:
                 _pop_for_loop(loop_stack, rich_vars)
+                check_ansi_c(command)
                 for m in REDIRECT.finditer(command):
                     if not _in_spans(iso_spans, m.start()):
                         judge(m.group(1), "redirection")
@@ -3296,6 +3240,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 else:
                     loop_stack.append(None)
             continue
+        check_ansi_c(command)
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
             if _in_spans(spans, m.start()):
@@ -3391,7 +3336,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if words[0] in ("for", "select"):
                 scan_inline(words, temp_assigns)
                 continue
-        command_name = decode_cmd_name(words[0]) if words else None
+        command_name = os.path.basename(words[0].strip("\"'")) if words else None
         if command_name == "unset":
             unset_func = False
             for raw_arg in words[1:]:
