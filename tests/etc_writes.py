@@ -1806,29 +1806,110 @@ def _split_words(text):
     return words
 
 
-def _has_unquoted_ansi_c(word):
-    """Whether `word` contains an unquoted `$'` (ANSI-C quote) outside `'...'` and `\"...\"`,
-    skipping backslash escapes and unquoted `$$` (PID) pairs."""
-    i, n = 0, len(word)
+# IFS=$'\t' as a whole word that ends its command or is followed, after plain assignments, by read
+_IFS_TAB_USE = re.compile(
+    r"\$'\\t'(?:[ \t]+[A-Za-z_][A-Za-z0-9_]*=[^\s'\"$`\\;&|()<>]*)*"
+    r"(?:[ \t]*(?:$|[;&|)\n])|[ \t]+(?:#|read(?=$|[\s;&|)<>])))"
+)
+# a ${...} whose operator takes a pattern: there a single quote quotes, even inside a double quote
+_PARAM_PATTERN_OP = re.compile(
+    r"\$\{!?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[[^\]]*\])?[#%/^,]"
+)
+
+
+def _is_ifs_tab(text, start, i):
+    """Whether the `$'` at i is the value of IFS=$'\\t' as a pure assignment or a binding on `read`, in the command that
+    starts at `start`: the only `$'` form deploy/ uses, and one every quote scanner reads the same way."""
+    word = i - 4
+    if word < start or text[word:i] != "IFS=" or not _IFS_TAB_USE.match(text, i):
+        return False
+    return (word == start or text[word - 1].isspace()) and all(
+        w in WRAPPERS or _ASSIGNMENT.fullmatch(w) for w in _split_words(text[start:word]))
+
+
+def _double_quoted_ansi_c(text, k):
+    """From a '"' at k, (the index just past its closing '"', or None if it never closes; whether an active `$'` is
+    inside). `$'` is plain text in a double quote, but not in its $( ), its `...` or its ${ }: bash decodes
+    "${x:-$'...'}"."""
+    n, j, params = len(text), k + 1, []      # params: one entry per open ${, True when a single quote quotes in it
+    while j < n:
+        c, pair = text[j], text[j:j + 2]
+        if c == "\\" or pair == "$$":
+            j += 2
+            continue
+        if pair == "$(" or c == "`":
+            end, closed = (_skip_substitution_checked if c == "$" else _skip_backticks_checked)(text, j)
+            if _has_active_ansi_c(text[j + (2 if c == "$" else 1):end - 1 if closed else end]):
+                return end, True
+            j = end
+            continue
+        if pair == "${":
+            params.append(bool(_PARAM_PATTERN_OP.match(text, j)))
+            j += 2
+            continue
+        if params and pair == "$'":
+            return j, True
+        if params and c == "'" and params[-1] and text.find("'", j + 1) >= 0:
+            j = text.find("'", j + 1) + 1
+            continue
+        if params and c == '"':
+            end, found = _double_quoted_ansi_c(text, j)
+            if found:
+                return end, True
+            if end is not None:
+                j = end
+                continue
+        if c == '"':
+            return j + 1, False
+        if params and c == "}":
+            params.pop()
+        j += 1
+    return None, False
+
+
+def _has_active_ansi_c(text):
+    """Whether `text` holds a `$'` that the shell reads as ANSI-C quoting, other than IFS=$'\\t' (_is_ifs_tab). This
+    scanner does not decode $'...', so such a text is refused (fail closed).
+    It reads the WHOLE text, before anything is cut from it: the helpers that cut a case word, an arm pattern, an
+    array, a function body or a word pair quotes their own way, and a `$'` they cut off or misread would go unseen.
+    Quotes read the same with and without $'...' up to the first one, so that one is always seen.
+    An unclosed quote is an ordinary character (a line of a multi-line string is also read on its own), and a comment is
+    read by itself, so that its apostrophe pairs with nothing after it."""
+    i, n, start = 0, len(text), 0            # start: where the current command starts
     while i < n:
-        c = word[i]
-        if c == "\\":
+        c, pair = text[i], text[i:i + 2]
+        if c == "\\" or pair == "$$":
             i += 2
             continue
-        if c == "$" and i + 1 < n and word[i + 1] == "$":
-            i += 2
+        if pair == "$'":
+            if not _is_ifs_tab(text, start, i):
+                return True
+            i += len("$'\\t'")
             continue
-        if c == "$" and i + 1 < n and word[i + 1] == "'":
-            return True
         if c == "'":
-            end = word.find("'", i + 1)
-            if end < 0:
-                return False
-            i = end + 1
+            i = max(text.find("'", i + 1), i) + 1
             continue
         if c == '"':
-            i = _skip_double_quoted(word, i)
+            end, found = _double_quoted_ansi_c(text, i)
+            if found:
+                return True
+            i = i + 1 if end is None else end
             continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            if closed and _has_active_ansi_c(text[i + 1:end - 1]):
+                return True
+            i = end if closed else i + 1
+            continue
+        if c == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            if _has_active_ansi_c(text[i + 1:end]):
+                return True
+            i = end
+            continue
+        if c in ";|&()\n":
+            start = i + 1
         i += 1
     return False
 
@@ -2961,28 +3042,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if f not in findings:
                 findings.append(f)
 
-    def check_ansi_c(cmd_text):
-        """Fail closed on any unquoted `$'` in `cmd_text` before dispatch, except `IFS=$'\\t'` as a pure
-        assignment or leading binding on `read` (the only two `$'` uses in deploy/, D-20261218-235)."""
-        if "$'" not in cmd_text:
-            return
-        cw = _split_words(cmd_text)
-        idx, leading = 0, []
-        while idx < len(cw) and (cw[idx] in WRAPPERS or _ASSIGNMENT.fullmatch(cw[idx])):
-            if _ASSIGNMENT.fullmatch(cw[idx]):
-                leading.append(cw[idx])
-            idx += 1
-        rest = cw[idx:]
-        next_cmd = os.path.basename(rest[0].strip("\"'")) if rest else None
-        for w in leading:
-            if _has_unquoted_ansi_c(w) and not (w == "IFS=$'\\t'" and (next_cmd is None or next_cmd == "read")):
-                record_cap(["ANSI-C quoting not supported"])
-                return
-        for w in rest:
-            if _has_unquoted_ansi_c(w):
-                record_cap(["ANSI-C quoting not supported"])
-                return
-
     def judge_floor(word, how):
         expanded, complete = _expand_floor(word, floor_vars, assigned)
         record(expanded, complete, how)
@@ -3003,7 +3062,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
 
     def judge_floor_unstripped(unstripped):
         """FLOOR-only reading of a function-header chunk before `_FUNC_PREFIX` stripping (regalia-kms-wrsh.2)."""
-        check_ansi_c(unstripped)
         u_spans = _quoted_spans(unstripped)
         u_words = _split_words(_strip_redirections(unstripped, u_spans))
         while u_words and (u_words[0] in WRAPPERS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", u_words[0])):
@@ -3195,6 +3253,8 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         elif loop_trunc:
             rich_vars[("truncated", vname)] = True
 
+    if "$'" in text and _has_active_ansi_c(text):
+        record_cap(["ANSI-C quoting not supported"])
     cmd_pos = 0
     has_func_prefix = bool(_FUNC_PREFIX.search(text))
     for command, isolated, conditional in _commands(text):                           # >| is a redirection, not a pipe
@@ -3221,7 +3281,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 iso_words = iso_words[1:]
             if iso_words and iso_words[0] == "done" and loop_stack:
                 _pop_for_loop(loop_stack, rich_vars)
-                check_ansi_c(command)
                 for m in REDIRECT.finditer(command):
                     if not _in_spans(iso_spans, m.start()):
                         judge(m.group(1), "redirection")
@@ -3240,7 +3299,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 else:
                     loop_stack.append(None)
             continue
-        check_ansi_c(command)
         spans = _quoted_spans(command)
         for m in REDIRECT.finditer(command):
             if _in_spans(spans, m.start()):
