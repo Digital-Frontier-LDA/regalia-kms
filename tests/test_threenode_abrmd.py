@@ -945,6 +945,23 @@ class AbrmdSpawnAndProbe(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
 
+    def test_only_root_and_tss_can_reach_the_node_bus(self):
+        bus = self.n.bus
+
+        def start(argv, **kwargs):
+            if argv[0] == "dbus-daemon":
+                self.assertEqual(bus.parent.stat().st_mode & 0o777, 0o710)
+                bus.touch()
+            return object()
+
+        with unittest.mock.patch.object(threenode.shutil, "chown") as chown, \
+                unittest.mock.patch.object(threenode.subprocess, "Popen", side_effect=start), \
+                unittest.mock.patch.object(self.c, "abrmd_answers", return_value=True), \
+                unittest.mock.patch.object(self.c, "_abrmd_watch_start"):
+            self.c._abrmd_up(self.n)
+        chown.assert_has_calls([unittest.mock.call(bus.parent, "root", "tss"), unittest.mock.call(bus, "root", "tss")])
+        self.assertEqual(bus.stat().st_mode & 0o777, 0o660)
+
     def test_a_restart_flushes_what_the_dead_daemon_held_and_a_first_start_does_not(self):
         with unittest.mock.patch.object(threenode.subprocess, "Popen") as popen:
             self.c._abrmd_spawn(self.n)
