@@ -1527,8 +1527,8 @@ class EtcWrites(unittest.TestCase):
     def test_proc_subst_inside_cmdsubst_and_backticks(self):
         # Each case is pinned to its exact fail-closed reason (all 5 fail on 834bf84a)
         unparsed_cases = [
-            ("sentinel_dq_multiline_comment", 'x="$(for f in <(\n printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done)"\n', "command substitution with comment"),
-            ("dq_multiline_cmdsubst_comment", 'x="$(printf x # )\n)"\n', "command substitution with comment"),
+            ("sentinel_dq_multiline_comment", 'x="$(for f in <(\n printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done)"\n', "multi-line process substitution"),
+            ("backtick_comment_inline", "echo `printf x # comment`\n", "command substitution with comment"),
             ("singleline_cmdsubst_case", "echo $(echo <(case x in a) echo ok;; esac))\n", "process substitution with case pattern"),
             ("backtick_case", "echo `echo <(case x in a) echo ok;; esac)`\n", "process substitution with case pattern"),
             ("two_level_nested", 'x="$(echo "$(echo <(case x in a) ;; esac))")"\n', "process substitution with case pattern"),
@@ -1548,6 +1548,11 @@ class EtcWrites(unittest.TestCase):
                 any(f.path == "(unparsed)" and f.how == "unclosed command substitution" for f in found),
                 "expected already-caught 'unclosed command substitution', got %r" % (found,),
             )
+
+        # Harmless control: _extract_heredocs blanks '# )' inside "$(...)", leaving balanced printf x
+        with self.subTest(case="dq_multiline_cmdsubst_comment_harmless"):
+            found = etc_writes.scan_shell('x="$(printf x # )\n)"\n', "test.sh")
+            self.assertEqual(found, [], "expected no findings for harmless dq_multiline_cmdsubst_comment, got %r" % (found,))
 
         clean_controls = [
             ("dq_literal_in_cmdsubst", 'echo "$(echo "<(literal")"\n'),
