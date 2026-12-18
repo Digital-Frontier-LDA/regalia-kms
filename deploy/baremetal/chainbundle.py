@@ -22,8 +22,9 @@ epoch and manifest, which extends what this node's disk, TPM counter and record 
 enough here. A tip of schema v1 to v3 is refused, and so is a single-node one (its source is the owner's chain).
 
 THE SESSION is used once. `held` gives it, `consume` takes it after the operator confirmed and before the first change,
-checking it and its window again. Consuming RENAMES the session file, so there is no used mark apart from the session: were
-the renamed file lost, no session is left either, and a doubt of any kind is a refusal.
+checking it and its window again. Consuming makes a used mark of its own for that session, which can be made only once and
+stays until the reboot that ends every session, and then removes the session. So a copy of any session used in this boot,
+put back, is refused by its mark; and were a mark lost, its session is gone too. A doubt of any kind is a refusal.
 
 WHAT THIS DOES NOT SHOW: that the tip is the newest one. `issued` is the session's time, not the chain's. One compromised
 exporter can withhold a newer revocation, and where the other peer has not received it either, both agree on the older tip.
@@ -48,7 +49,7 @@ STATEMENT_KEYS = ("site_id", "exporter", "target", "purpose", "boot_id", "nonce"
 SESSION_KEYS = ("nonce", "boot_id", "issued")
 MAX_BUNDLE_BYTES = membership.MAX_CHAIN_BYTES + 4096         # the chain, and room for the statement and the signatures
 MAX_SESSION_BYTES = 4096
-USED = ".used"                                               # the suffix a consumed session file is renamed to
+USED = ".used"                                               # a used session's mark: the session's path, this and its nonce
 NODE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 SITE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 BOOT_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
@@ -228,22 +229,40 @@ def _owned_directory(path):
             "the directory of %s can be changed by another user" % path)
 
 
+def _mark(path, nonce):
+    return "%s%s.%s" % (path, USED, nonce)
+
+
+def _spent(path, nonce):
+    """Whether the session `nonce` has its used mark, whatever that holds. Only "no such file" says it has none."""
+    try:
+        os.lstat(_mark(path, nonce))
+    except FileNotFoundError:
+        return False
+    except OSError as failure:
+        raise Refused("the recovery session cannot be shown unused, so it counts as used: %s" % failure) from failure
+    return True
+
+
+def _make_mark(mark, session):
+    """The used mark of `session`, on disk. It is made once: one that is there already is an error, and is left as it is."""
+    fd = os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(membership.canonical(session))
+        f.flush()
+        os.fsync(f.fileno())
+    _sync(os.path.dirname(mark))
+
+
 def _held(path, boot_id, now):
     """The unused session at `path`, of this boot and inside its window. The caller holds the session's lock."""
-    used = None
-    if os.path.lexists(path + USED):
-        try:
-            used = _read(path + USED)
-        except (Refused, OSError) as failure:
-            raise Refused("the used session %s cannot be read, so no session can be shown unused: %s" % (path + USED, failure)) from failure
     try:
         session = _read(path)
     except FileNotFoundError:
-        raise Refused("the recovery session was already used: run `recover session` again, and have new bundles signed" if used else
-                      "no recovery session on this node: run `recover session` first") from None
-    if used:
-        require(used["nonce"] != session["nonce"], "the recovery session was already used: run `recover session` again, and have new "
-                "bundles signed")
+        raise Refused("no recovery session on this node (none was made, or it was already used): run `recover session`, and have "
+                      "new bundles signed") from None
+    require(not _spent(path, session["nonce"]), "the recovery session was already used: run `recover session` again, and have new "
+            "bundles signed")
     require(session["boot_id"] == boot_id, "the recovery session is from another boot: make a new one")
     _in_window(session, now)
     return session
@@ -262,18 +281,20 @@ def held(path, boot_id, now):
 
 def consume(path, session, boot_id, now):
     """Uses up `session`, which `held` gave: after the operator confirmed, before the first change. It returns only when the
-    session is gone from `path`, and that is synced; on a refusal nothing may be changed. A process killed after it leaves a
-    used session: the operation starts again from a new one."""
+    session has its mark and is gone from `path`, both synced; on a refusal nothing may be changed. A process killed once the
+    mark is there leaves a used session: the operation starts again from a new one."""
     path = os.path.abspath(path)
     try:
         _owned_directory(path)
         with membership._exclusive(path + ".lock"):
             current = _held(path, boot_id, now())
             require(current == session, "the recovery session is another session than the one this operation checked")
-            os.rename(path, path + USED)
-            _sync(path + USED)
+            mark = _mark(path, session["nonce"])
+            _make_mark(mark, session)
+            # `recover session` writes without this lock: what is removed must still be what was checked
+            require(_read(path) == session, "another session took this one's place while it was consumed")
+            os.unlink(path)
             _sync(os.path.dirname(path))
-            # `recover session` writes without this lock: what was renamed must still be what was checked
-            require(_read(path + USED) == session, "another session took this one's place while it was consumed")
+            require(_read(mark) == session, "the used mark does not hold the session it was made for")
     except OSError as failure:
         raise Refused("the recovery session cannot be marked as used (%s): nothing was changed; make a new one" % failure) from failure

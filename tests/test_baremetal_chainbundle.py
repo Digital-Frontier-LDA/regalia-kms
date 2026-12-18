@@ -318,9 +318,7 @@ class Document(Case):
 
 class Session(Case):
     """One session is good for one operation: it is consumed before the first change, once, and a doubt is a refusal."""
-    # the two places that know a session was used: the session file is gone, and the used one has its nonce
-    MOVE = ("os.rename(path, path + USED)", "__import__('shutil').copyfile(path, path + USED); os.chmod(path + USED, 0o600)")
-    NONCE = ('used["nonce"] != session["nonce"]', "True")
+    KEPT = ("os.unlink(path)\n", "pass\n")                          # the session is not removed
     # the two checks of a session's own mark: looked up before the prompt and at the end, and made only where there is none
     SPENT = ('not _spent(path, session["nonce"])', "True")
     EXCLUSIVE = ("os.O_CREAT | os.O_EXCL", "os.O_CREAT | os.O_TRUNC")
@@ -371,9 +369,12 @@ class Session(Case):
                 self.assertEqual((self.prompts, self.changes), ([3], [3]))
                 self.prompts, self.changes = [], []
 
-    def test_without_the_used_check_the_same_bytes_run_twice(self):
+    def marks(self):
+        return [os.path.join(self.d, name) for name in sorted(os.listdir(self.d)) if name.startswith(recover.SESSION_FILE + chainbundle.USED)]
+
+    def test_without_the_used_checks_the_same_bytes_run_twice(self):
         raws = self.bundle("a"), self.bundle("c")
-        unchecked = mutant(self.MOVE, self.NONCE)
+        unchecked = mutant(self.KEPT, self.SPENT, self.EXCLUSIVE)
         self.operate(raws, module=unchecked)
         self.operate(raws, module=unchecked)
         self.assertEqual(self.changes, [3, 3])
@@ -383,9 +384,11 @@ class Session(Case):
             self.fresh()
             raws = self.bundle("a"), self.bundle("c")
             self.operate(raws, module=module)
-            os.unlink(self.path + chainbundle.USED)
+            marks = self.marks()
+            self.assertEqual(len(marks), 1)
+            os.unlink(marks[0])
             self.operate(raws, module=module)
-        self.held_by("no recovery session", [self.MOVE], lost)
+        self.held_by("no recovery session", [self.KEPT], lost)
         for name in os.listdir(self.d):
             os.unlink(os.path.join(self.d, name))
         self.refused("no recovery session", self.operate, (self.bundle("a"), self.bundle("c")))
@@ -394,11 +397,17 @@ class Session(Case):
         def put_back(module):
             self.fresh()
             raws = self.bundle("a"), self.bundle("c")
+            kept = pathlib.Path(self.path).read_bytes()
             self.operate(raws, module=module)
-            shutil.copyfile(self.path + chainbundle.USED, self.path)
-            os.chmod(self.path, 0o600)
+            self.put_in(kept)
+            self.prompts, self.changes = [], []
             self.operate(raws, module=module)
-        self.held_by("already used", [self.NONCE], put_back)
+        self.held_by("the recovery session was already used", [self.SPENT, self.EXCLUSIVE], put_back)
+        # each of the two checks stops it alone: the lookup before the prompt, the exclusive mark after it
+        self.refused("the recovery session was already used", put_back, mutant(self.EXCLUSIVE))
+        self.assertEqual((self.prompts, self.changes), ([], []))
+        self.refused("cannot be marked as used", put_back, mutant(self.SPENT))
+        self.assertEqual((self.prompts, self.changes), ([3], []))
 
     def put_in(self, raw):
         """The session file with the bytes `raw`, as a restored copy would leave it."""
@@ -469,17 +478,33 @@ class Session(Case):
         module.consume(self.path, self.session, "boot-1", lambda: T0 + recover.SESSION_TTL + 1)
 
     def test_a_session_replaced_while_it_is_consumed_is_not_taken_for_this_one(self):
-        rename = os.rename
+        fsync = os.fsync
 
-        def swapped(source, destination):
+        def swapped(fd):
             recover.new_session(self.path, "boot-1", now=lambda: T0)
-            rename(source, destination)
+            fsync(fd)
 
         def scenario(module):
             self.fresh()
-            with unittest.mock.patch.object(os, "rename", side_effect=swapped):
+            with unittest.mock.patch.object(os, "fsync", side_effect=swapped):
                 module.consume(self.path, self.session, "boot-1", lambda: T0)
-        self.held_by("another session", [("_read(path + USED) == session", "True")], scenario)
+        self.refused("another session took this one's place", scenario, chainbundle)
+        self.assertNotEqual(chainbundle.held(self.path, "boot-1", lambda: T0), self.session)    # the other one is left, unused
+        scenario(mutant(("_read(path) == session", "True")))
+
+    def test_the_mark_is_read_back_before_the_first_change(self):
+        unlink = os.unlink
+
+        def scenario(module):
+            self.fresh()
+
+            def losing(path):
+                unlink(path)
+                for mark in self.marks():
+                    unlink(mark)
+            with unittest.mock.patch.object(os, "unlink", side_effect=losing):
+                module.consume(self.path, self.session, "boot-1", lambda: T0)
+        self.held_by("cannot be marked as used", [("_read(mark) == session", "True")], scenario)
 
     def test_of_several_at_once_one_goes_on(self):
         children = [self.in_another_process() for _ in range(4)]
@@ -494,22 +519,33 @@ class Session(Case):
     def test_a_mark_that_cannot_be_made_or_kept_stops_the_operation(self):
         def unsynced(module):
             self.fresh()
-            with unittest.mock.patch.object(os, "fsync", side_effect=OSError(5, "I/O error")):
+            with unittest.mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "I/O error")):
                 self.operate((self.bundle("a"), self.bundle("c")), module=module)
-        self.held_by("cannot be marked as used", [("_sync(path + USED)\n", "pass\n"), ("_sync(os.path.dirname(path))\n", "pass\n")], unsynced)
+        self.refused("cannot be marked as used", unsynced, chainbundle)
+        self.refused("the recovery session was already used", chainbundle.held, self.path, "boot-1", lambda: T0)    # a doubt: used
+        unsynced(mutant(("os.fsync(fd)\n", "pass\n"), ("os.fsync(f.fileno())\n", "pass\n")))
         self.changes = []
-        self.fresh()
-        with unittest.mock.patch.object(os, "rename", side_effect=OSError(30, "read-only")):
-            self.refused("cannot be marked as used", self.operate, (self.bundle("a"), self.bundle("c")))
+        opened = os.open
+
+        def read_only(path, flags, *args, **kw):
+            if os.fspath(path).startswith(self.path + chainbundle.USED):
+                raise OSError(errno.EROFS, "read-only")
+            return opened(path, flags, *args, **kw)
+        for name, fails in (("open", read_only), ("unlink", OSError(errno.EROFS, "read-only"))):
+            self.fresh()
+            with unittest.mock.patch.object(os, name, side_effect=fails):
+                self.refused("cannot be marked as used", self.operate, (self.bundle("a"), self.bundle("c")))
         self.assertEqual(self.changes, [])
 
-    def test_a_mark_that_cannot_be_read_counts_as_used(self):
-        for name, raw in (("empty", b""), ("not json", b"{"), ("other fields", b'{"nonce":"x"}')):
+    def test_a_mark_counts_whatever_it_holds(self):
+        for name, make in (("empty", lambda mark: pathlib.Path(mark).write_bytes(b"")),
+                           ("another session's", lambda mark: pathlib.Path(mark).write_bytes(b'{"nonce":"x"}')),
+                           ("a link to nothing", lambda mark: os.symlink("nothing", mark)), ("a directory", os.mkdir)):
             with self.subTest(name):
-                with open(self.path + chainbundle.USED, "wb") as f:
-                    f.write(raw)
-                os.chmod(self.path + chainbundle.USED, 0o600)
-                self.refused("the used session", chainbundle.held, self.path, "boot-1", lambda: T0)
+                self.fresh()
+                self.assertEqual(chainbundle.held(self.path, "boot-1", lambda: T0), self.session)
+                make("%s%s.%s" % (self.path, chainbundle.USED, self.session["nonce"]))
+                self.refused("the recovery session was already used", chainbundle.held, self.path, "boot-1", lambda: T0)
 
     def test_the_session_is_private_to_the_user_that_made_it(self):
         self.assertEqual(chainbundle.held(self.path, "boot-1", lambda: T0), self.session)
