@@ -204,7 +204,7 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     The statement expires SESSION_TTL - 60 s after the session was `issued` (the node's authenticated time, which
     `recover session` prints), not by this machine's clock, which an offline laptop may have wrong (d9's read).
     Returns {"statement", "key", "sig"} for the node."""
-    from deploy.baremetal import recover
+    from deploy.baremetal import recover, trails
     require(purpose in recover.PURPOSES, "the purpose is one of %s" % ", ".join(recover.PURPOSES))
     tip = recover.verify_chain(peer_chain, root_key)
     is_single = membership.profile(tip) == membership.SINGLE_NODE
@@ -215,23 +215,28 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     floor, by_epoch = signed_floor(tip, peer_chain, record_lines)
     if counter_epoch is not None:
         require(tip["epoch"] >= counter_epoch, "the peer's tip (epoch %d) is below the node's counter (%d)" % (tip["epoch"], counter_epoch))
-    seen = None
+    seen, epochs = None, []
     if is_single:
         # under single-node the collector is MANDATORY (decision Q4): no "no collector" escape, and every
-        # witness must be for this sole node's own sync stream (site-<node>.sync), never another stream
+        # witness must be of a sync stream, the trail that holds the epochs. Its name is <SITE>.sync, and SITE is the
+        # host's own setting (audit-ship.env), not its node ID: which host a stream is of, the owner reads below
         require(witnesses, "under single-node the audit collector is mandatory (docs/design/single-node.md 4.7, decision Q4): "
                 "give a --witness (the collector's export and receipt) for this node's sync stream")
         live = [n["node_id"] for n in tip["nodes"] if n["state"] not in membership.TERMINAL]
         require(len(live) == 1,
                 "under single-node the tip must have exactly one live node (not RETIRED or REVOKED_STOLEN), found %d"
                 % len(live))
-        want_stream = "site-%s.sync" % live[0]
         for w in witnesses:
             stream = w[4] if len(w) > 4 else None
-            require(stream == want_stream,
-                    "under single-node --stream must be %s (the sole node's sync stream), not %r" % (want_stream, stream))
+            require(isinstance(stream, str) and trails.STREAM.fullmatch(stream) is not None and re.fullmatch(r".+\.sync", stream) is not None,
+                    "under single-node --stream must be a sync stream, <SITE>.sync with the SITE of the node's audit-ship.env, not %r" % (stream,))
     if witnesses:
-        seen = max(recover.witness_epoch(*w) for w in witnesses)
+        epochs = [recover.witness_epoch(*w) for w in witnesses]
+        for w, epoch in zip(witnesses, epochs):
+            # an export with no ALLOW line that names an epoch reads as 0: here, where the collector is the only other
+            # witness, that is no answer, and it is never taken for "nothing above the tip"
+            require(not is_single or epoch >= 1, "the collector's export of %s names no epoch: it witnesses nothing" % w[4])
+        seen = max(epochs)
         require(seen <= tip["epoch"], "the audit collector saw epoch %d, above the peer's tip (epoch %d): a revocation withheld" % (seen, tip["epoch"]))
     if is_single and purpose == "recount":
         # for recount, the collector's sequence (the highest beat-propose ALLOW) is ALSO witnessed, over ALL of
@@ -240,6 +245,7 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
         # must raise the floor (council 2026-11-24 on PR #778, M2). An explicit collector_sequence (its caller
         # already derived it) must equal what the witnesses hold.
         witnessed = max(recover.witness_sequence(*w) for w in witnesses)
+        require(witnessed >= 1, "the collector's exports hold no heartbeat sequence of this node: they give a recount no floor")
         if collector_sequence is not None:
             require(collector_sequence == witnessed,
                     "collector_sequence %d is not what the collector's witnessed exports hold (%d)" % (collector_sequence, witnessed))
@@ -251,6 +257,7 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
              "  the peer's tip       epoch %d, %s%s" % (tip["epoch"], membership.digest(tip), ", given by %s" % peer if named else ""),
              *record,
              "  the audit collector  %s" % ("saw at most epoch %d" % seen if seen is not None else "NOT CONSULTED: type 'no collector' below to go on"),
+             *["    %s, shipped by %s: epoch %d" % (w[4], w[3], epoch) for w, epoch in zip(witnesses or [], epochs)],
              *above]
     if seen is None and not is_single:
         lines.append("  WITHOUT THE COLLECTOR, a revocation two nodes signed after epoch %d is invisible here: the root never signs it,"
@@ -486,7 +493,7 @@ def main(argv=None):
     v.add_argument("--receipt-keys", help="the collector's pinned receipt keys (a JSON list of hex Ed25519 keys)")
     v.add_argument("--collector-identity", help="the collector's identity the receipts name")
     v.add_argument("--stream", action="append", default=[],
-                   help="the stream each --witness is of, in order (site-<node>.sync; under single-node, must be the sole node's own stream)")
+                   help="the stream each --witness is of, in order: <SITE>.sync, with the SITE of that node's audit-ship.env")
     v.add_argument("--out", required=True)
     for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                      ("--opensc-conf", {}), ("--pin-env", {})):

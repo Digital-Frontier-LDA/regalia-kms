@@ -204,6 +204,13 @@ python3 -Es -m deploy.baremetal.recover apply --config /etc/regalia/node.json --
 #        --node-config /etc/regalia/node.json      (with sign-recovery --purpose reanchor)
 ```
 
+`--stream` is the name the collector holds that node's sync trail under: `<SITE>.sync`, with the `SITE` of the node's
+`/etc/regalia/audit-ship.env`. `site-a.sync` here is an example. `SITE` is free text and need not hold the node ID, so the tool
+cannot tell from the name whose stream it is. Before you type the line it shows, for each witness, the stream, the identity of
+the certificate that shipped it, and the highest epoch in it. Check that they are that node's: `regalia-audit-ship check` on the
+node prints its site and its identity. Under a single-node tip, a witness that names no epoch is refused, and so is a recount
+whose witnesses hold no heartbeat sequence.
+
 The owner's tool refuses, and signs nothing, when the peer's tip is below the highest epoch the laptop's
 signing record holds a verified signature for, or the chain does not hold that exact manifest there; when
 it is below the node's counter (`--counter-epoch`, where it still reads); or when the audit collector's
