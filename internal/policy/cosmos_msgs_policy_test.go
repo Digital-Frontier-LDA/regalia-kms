@@ -72,13 +72,14 @@ func evaluateConsole(t *testing.T, configured Policy, request Request) (Decision
 }
 
 // Every console type is admitted by the policy that names it, and its coins -- the coins it moves or
-// the authority it grants, an executed message's included -- are what the reservation spends.
+// the authority it grants, an executed message's included, plus the 5000 uakt transaction fee --
+// are what the reservation spends.
 func TestTheConsolePolicyAdmitsEveryConsoleMessageType(t *testing.T) {
 	want := map[string]map[string]uint64{
-		typeMsgGrant: {"uact": 5_000_000}, typeMsgGrantAllowance: {"uakt": 1_000_000}, typeMsgMintACT: {"uakt": 1_000_000},
-		typeMsgAccountDeposit: {"uact": 5_000_000}, typeMsgCreateDeployment: {"uact": 5_000_000}, typeMsgExec: {"uact": 5_000_000},
-		typeMsgRevoke: {}, typeMsgRevokeAllowance: {}, typeMsgCloseDeployment: {}, typeMsgUpdateDeployment: {},
-		typeMsgCreateLease: {}, typeMsgCreateCertificate: {},
+		typeMsgGrant: {"uact": 5_000_000, "uakt": 5_000}, typeMsgGrantAllowance: {"uakt": 1_005_000}, typeMsgMintACT: {"uakt": 1_005_000},
+		typeMsgAccountDeposit: {"uact": 5_000_000, "uakt": 5_000}, typeMsgCreateDeployment: {"uact": 5_000_000, "uakt": 5_000}, typeMsgExec: {"uact": 5_000_000, "uakt": 5_000},
+		typeMsgRevoke: {"uakt": 5_000}, typeMsgRevokeAllowance: {"uakt": 5_000}, typeMsgCloseDeployment: {"uakt": 5_000}, typeMsgUpdateDeployment: {"uakt": 5_000},
+		typeMsgCreateLease: {"uakt": 5_000}, typeMsgCreateCertificate: {"uakt": 5_000},
 	}
 	for messageType, fixture := range consoleFixtures {
 		t.Run(fixture, func(t *testing.T) {

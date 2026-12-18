@@ -415,7 +415,7 @@ func realEngineCoordinator(t *testing.T, transaction *policy.CosmosTransaction, 
 			MessageTypes: []string{message.Type}, Sources: []string{message.Source}, Destinations: []string{message.Destination},
 			MaxGasLimit: transaction.GasLimit, MaxFee: map[string]uint64{fee.Denom: fee.Amount},
 			MaxPerTransaction: map[string]uint64{message.Amounts[0].Denom: message.Amounts[0].Amount},
-			MaxPerDay:         map[string]uint64{message.Amounts[0].Denom: message.Amounts[0].Amount}},
+			MaxPerDay:         map[string]uint64{message.Amounts[0].Denom: message.Amounts[0].Amount + fee.Amount}},
 	}}, state, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
