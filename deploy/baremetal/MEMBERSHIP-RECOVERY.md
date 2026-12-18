@@ -135,7 +135,16 @@ incident for the root key's holder, not something to resolve on this host.
 When only one other node that may authorize is left (the other revoked, or down for good), a node in the
 crash window (`recovery needs whole chains from 2 different sources`) or with an unusable anchor would have
 no second source. The owner is the second source, as for heartbeats and revocations (#199: 2 of {a, b, c,
-owner}). Nothing does this by itself:
+owner}). Nothing does this by itself.
+
+**Before you start: the servers and the offline machine are all in one place.** The session lasts 15 minutes from
+`recover session`, and the owner's statement one minute less: the whole recovery has 14 minutes, carrying files between the
+machines included. That limit was decided for machines in one place. If yours are not, do not start: rehearse the whole
+procedure first, time it, and have the limit (`recover.SESSION_TTL`) set from that, with the minute added. Set the same
+value on the node and on the offline machine: each reads its own copy. The node cannot check where the machines are, so
+this is yours to confirm. A statement that has run out when the node checks it is refused and nothing is changed: begin
+again with a new session and a new statement. The node checks it before it asks for the phrase and not again after, so do
+not leave that prompt open: past the 14 minutes, do not type the phrase.
 
 ```sh
 # 1. on the node, root at its console: this operation's session (a fresh nonce and the boot ID, 15 minutes)
@@ -185,9 +194,9 @@ The collector's receipt signs no time, so nothing yet refuses an old one (#398 w
 that no second node answers asks over this node's own service tunnel: a node whose tunnel is down cannot
 tell a dead peer from an unreachable one, and it counts both as not answering. The owner's judgement and
 the witness cover that case, not the probe.
-The statement expires 15 minutes after the node issued the session, by the node's authenticated time, never
-by the laptop's clock. The statement cannot be replayed into another operation, boot, node or tip, and
-expires within 15 minutes.
+The statement expires 14 minutes after the node issued the session (`recover.SESSION_TTL` less one minute), by the
+node's authenticated time, never by the laptop's clock. The statement cannot be replayed into another operation,
+boot, node or tip.
 
 ### In a total outage (#388)
 

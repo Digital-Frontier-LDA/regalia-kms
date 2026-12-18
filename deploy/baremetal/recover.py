@@ -225,11 +225,13 @@ def witness_sequence(export, receipt, keys, identity, stream):
 # ---- the node ----
 
 def new_session(path, boot_id, rand=os.urandom, now=time.time):
-    """This operation's session: a fresh nonce beside the boot ID, written root-only. Returns it."""
+    """This operation's session: a fresh nonce beside the boot ID, written root-only. Returns it. Written under the lock
+    chainbundle.held and consume take: never read half-written, never removed in place of the one that was used."""
     session = {"nonce": rand(16).hex(), "boot_id": boot_id, "issued": int(now())}
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(session, f)
+    with membership._exclusive(path + ".lock"):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(session, f)
     return session
 
 
