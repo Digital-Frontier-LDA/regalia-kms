@@ -135,7 +135,13 @@ incident for the root key's holder, not something to resolve on this host.
 When only one other node that may authorize is left (the other revoked, or down for good), a node in the
 crash window (`recovery needs whole chains from 2 different sources`) or with an unusable anchor would have
 no second source. The owner is the second source, as for heartbeats and revocations (#199: 2 of {a, b, c,
-owner}). Nothing does this by itself:
+owner}). Nothing does this by itself.
+
+**Before you start: the servers and the offline machine are all in one place.** The whole recovery has 15 minutes from
+`recover session`, carrying files between the machines included. That limit was decided for machines in one place. If
+yours are not, do not start: rehearse the whole procedure first, time it, and have the limit (`recover.SESSION_TTL`) set
+from that. The node cannot check where the machines are, so this is yours to confirm. A recovery that runs out of time is
+refused and changes nothing: begin again with a new session and a new statement.
 
 ```sh
 # 1. on the node, root at its console: this operation's session (a fresh nonce and the boot ID, 15 minutes)
