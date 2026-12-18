@@ -403,8 +403,9 @@ class SingleNodeRecovery(unittest.TestCase):
                      witnesses=[w_a], say=lambda text: None, issued=self.issued)
         self.assertEqual(self.key.signed, [])
 
-    def test_multi_node_keeps_v1_and_no_collector_escape(self):
-        """Under a multi-node tip, v1 statements are accepted and the 'no collector' escape works."""
+    def test_multi_node_names_the_peer_and_keeps_the_no_collector_escape(self):
+        """Under a multi-node tip the statement names the node that gave the chain (v3; regalia-kms-fvg): without a name
+        nothing is signed. The 'no collector' escape works, and the statement holds no collector_epoch."""
         from tests.test_baremetal_membership import sign, ROOT, ROOT_PUB
         import deploy.baremetal.membership as mm
         import tests.test_baremetal_membership_v5 as v5
@@ -420,14 +421,19 @@ class SingleNodeRecovery(unittest.TestCase):
         record = [{"epoch": 1, "digest": mm.digest(chain[0]["manifest"]), "verified": True}]
         from deploy.baremetal import recover
         tip = recover.verify_chain(chain, ROOT_PUB)
-        self.typed = "recover a 3 %s no collector" % m.digest(tip)[:8]
-        signed = owner.sign_recovery(chain, ROOT_PUB, record, "recover", "a", "s-1",
-                                     lambda: self.key, self.confirm, self.now,
-                                     witnesses=None, say=self.said.append, issued=self.issued)
-        st = signed["statement"]
+
+        def signing(**peer):
+            return owner.sign_recovery(chain, ROOT_PUB, record, "recover", "a", "s-1",
+                                       lambda: self.key, self.confirm, self.now,
+                                       witnesses=None, say=self.said.append, issued=self.issued, **peer)
+        for line in ("recover a 3 %s no collector", "recover a from b 3 %s no collector"):        # whatever is typed
+            self.typed = line % m.digest(tip)[:8]
+            self.refused("names that peer", signing)
+        self.assertEqual((self.said, self.key.signed), ([], []))             # refused before anything is shown or signed
+        st = signing(peer="b")["statement"]
+        self.assertEqual(st["peer"], "b")
         self.assertNotIn("collector_epoch", st)
-        msg = recover.message(st)
-        self.assertIn(b"v1", msg)
+        self.assertTrue(recover.message(st).startswith(b"regalia-recover/v3\0"))
 
 
 if __name__ == "__main__":

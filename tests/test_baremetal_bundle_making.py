@@ -103,18 +103,18 @@ class Export(Making):
 
     def test_nothing_is_exported_that_the_other_side_would_refuse(self):
         quarantined = self.signed(self.m1, self.m2, manifest4(3, m.digest(self.m2), nodes4(a="QUARANTINED"), issued_at="2026-10-04T11:00:00Z"))
-        for label, reason, args in (
-                ("the node itself", "its own recovery", {"target": "a"}),
-                ("a node the chain does not have", "d is not a node of", {"target": "d"}),
-                ("this node may not authorize", "a may not authorize", {"node": self.node(chain=quarantined)}),
-                ("a single-node chain", "single-node", {"node": self.node(chain=self.signed(single5(1, "")))}),
-                ("another key than the manifest's", "peer bundle signature", {"key": STRANGER}),
-                ("another purpose", "purpose is one of", {"purpose": "recount"}),
-                ("no site", "site_id is malformed", {"site_id": ""}),
-                ("no boot in the session", "the session is", {"session": cb.NONCE}),
-                ("a short nonce", "nonce", {"session": "0f:boot-1"})):
+        for label, reason, args in (                                  # a chain is published in its own case: all of them use one file
+                ("the node itself", "its own recovery", lambda: {"target": "a"}),
+                ("a node the chain does not have", "d is not a node of", lambda: {"target": "d"}),
+                ("this node may not authorize", "a may not authorize", lambda: {"node": self.node(chain=quarantined)}),
+                ("a single-node chain", "single-node", lambda: {"node": self.node(chain=self.signed(single5(1, "")))}),
+                ("another key than the manifest's", "peer bundle signature", lambda: {"key": STRANGER}),
+                ("another purpose", "purpose is one of", lambda: {"purpose": "recount"}),
+                ("no site", "site_id is malformed", lambda: {"site_id": ""}),
+                ("no boot in the session", "the session is", lambda: {"session": cb.NONCE}),
+                ("a short nonce", "nonce", lambda: {"session": "0f:boot-1"})):
             with self.subTest(label):
-                self.refused(reason, self.export, **args)
+                self.refused(reason, self.export, **args())
 
     def test_the_published_chain_is_the_one_the_tpm_agrees_with(self):
         """node.manifest() judges the published chain against the anchor; the file is then read again for its bytes."""

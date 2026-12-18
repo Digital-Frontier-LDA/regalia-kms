@@ -469,7 +469,7 @@ class Session(Case):
         self.assertEqual(self.changes, [3, 3, 3])
 
     def test_the_session_and_its_window_are_checked_again_when_it_is_consumed(self):
-        self.held_by("the recovery session is", [("current = _held(path, boot_id, now())", "current = _read(path)")], self.too_late)
+        self.held_by("the recovery session is", [("current = _held(path, boot_id, seconds)", "current = _read(path)")], self.too_late)
         self.assertEqual(self.changes, [])
         self.fresh()
         first = self.session
@@ -605,7 +605,8 @@ class Session(Case):
                 self.operate((self.bundle("a"), self.bundle("c")), module=module)
         self.refused("cannot be marked as used", unsynced, chainbundle)
         self.refused("the recovery session was already used", chainbundle.held, self.path, "boot-1", lambda: T0)    # a doubt: used
-        unsynced(mutant(("os.fsync(fd)\n", "pass\n"), ("os.fsync(f.fileno())\n", "pass\n")))
+        marked = "        f.write(membership.canonical(session))\n        f.flush()\n        "                  # _make_mark's, not write()'s
+        unsynced(mutant(("os.fsync(fd)\n", "pass\n"), (marked + "os.fsync(f.fileno())\n", marked + "pass\n")))
         self.changes = []
         opened = os.open
 
