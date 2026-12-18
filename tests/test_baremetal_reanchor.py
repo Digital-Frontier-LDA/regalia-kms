@@ -433,6 +433,30 @@ class Command(Case):
         self.denied("re-anchoring needs whole chains from at least two other nodes (0 source given)", {})
         self.denied("sources must map each source to the chain it gave", [self.envs[:3], self.envs[:3]])
 
+    def test_a_refusal_is_recorded_even_where_its_sources_cannot_be_named(self):
+        """Gathering the names never stops the DENY from being written, and never takes the refusal's place."""
+        def unheld(counter, records, last_known):
+            raise m.Refused("the bundles do not hold")
+
+        def failing(failure):
+            def named():
+                raise failure
+            return named
+        self.lose_record()
+        for label, reason, sources, more in (
+                ("a list, and no names", "sources must map each source to the chain it gave", [self.envs[:3], self.envs[:3]], {}),
+                ("a callable, and no names", "the bundles do not hold", unheld, {}),
+                ("a callable, and its names are refused", "the bundles do not hold", unheld, {"named": failing(m.Refused("no names"))}),
+                ("a callable, and its names fail", "the bundles do not hold", unheld, {"named": failing(RuntimeError("no names"))})):
+            with self.subTest(label):
+                before, events = self.state(), []
+                with self.assertRaises(m.Refused) as caught:
+                    reanchor.reanchor(self.store, sources, "b", lambda planned: self.fail("asked"), events.append, **more)
+                self.assertEqual(str(caught.exception), reason)
+                self.assertEqual([(e["event"], e["outcome"], e["reason"], e["sources"]) for e in events],
+                                 [("reanchor", "DENY", reason, ["unverified:(no name)"])])
+                self.assertEqual(self.state(), before)
+
     def test_the_node_is_not_a_source_for_its_own_re_anchor(self):
         """51's finding 6: {a source, b} re-anchored node b: the "peer" was the node itself."""
         self.lose_record()
