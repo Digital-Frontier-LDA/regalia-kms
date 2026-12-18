@@ -1479,6 +1479,56 @@ class EtcWrites(unittest.TestCase):
                     "unexpected unclosed process substitution for %s: %r" % (label, found),
                 )
 
+    def test_proc_subst_sentinel_block_and_deploy_controls(self):
+        # Sentinel's three BLOCK cases (must fail closed / report a finding)
+        unparsed_cases = [
+            ("case_multiline", 'for f in <(\n case x in a) ;; esac\n) /etc/regalia/node.json; do touch "$f"; done\n'),
+            ("case_singleline", "echo <(case x in a) echo ok;; esac)\n"),
+            ("ansi_c_quote", "echo <(printf $'\\')')\n"),
+        ]
+        for label, snippet in unparsed_cases:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(
+                    any(f.path == "(unparsed)" and "process substitution" in f.how for f in found),
+                    "expected (unparsed) process substitution finding for %s, got %r" % (label, found),
+                )
+
+        # Nested quotes inside "$(...)" inside <(...): write after it must be caught
+        nested_q = 'for f in <(echo "$(echo ")")") $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'
+        self.assertTrue(etc_writes.scan_shell(nested_q, "test.sh"), "expected finding for nested quotes in proc subst")
+
+        # Quoted / ANSI-C '<(' outside a real process substitution must NOT trigger false positive
+        for label, snippet in [
+            ("nested_quote_literal_lt", 'echo "$(echo "<(x")"\n'),
+            ("ansi_c_literal_lt", "echo $'\\'<('\n"),
+        ]:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("process substitution" in f.how for f in found),
+                    "unexpected process substitution finding for %s: %r" % (label, found),
+                )
+
+        # Controls covering the real deploy/ process-substitution shapes (must stay clean)
+        deploy_controls = [
+            ("build_rootfs_180", 'mapfile -t PROVIDES < <(sed -n \'s/^PROVIDES //p\' <<< "$SPEC")\n'),
+            ("build_rootfs_397", 'mapfile -t STAGING_UNITS < <(chroot "$ROOT" dpkg -L ${STAGING_PACKAGES//,/ } | sed -n \'s|^/usr/lib/systemd/system/\\([^/]*\\)$|\\1|p\' | sort -u)\n'),
+            ("build_rootfs_404", 'while read -r u; do :; done < <(cd "$ROOT/etc/systemd/system" && find . -type l -printf \'%P\\n\' | sort)\n'),
+            ("repo_git_67", 'while read -r u; do :; done < <(printf \'%s\\n\' "$path/.git" "$path"; d="$path"; while [ "$d" != / ]; do d="$(dirname "$d")"; printf \'%s\\n\' "$d"; done)\n'),
+            ("recovery_key_289", 'cryptsetup luksAddKey --batch-mode --key-file <(printf \'%s\' "$1") "$DEV" <(printf \'%s\' "$2") </dev/null >/dev/null 2>&1\n'),
+            ("seal_hsm_pin_435", 'while read -r u; do :; done < <(opensc-tool -l 2>/dev/null | grep -E \'^[0-9]+[[:space:]]+Yes[[:space:]]\' || true)\n'),
+            ("fd3_cat", 'cmd --out "$SIGNED" 3< <(cat "$TEST_ROOT_PK8")\n'),
+            ("fd3_gpg", 'cmd --credentials-fd 3 3< <(gpg --decrypt creds.json.gpg)\n'),
+        ]
+        for label, snippet in deploy_controls:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("process substitution" in f.how for f in found),
+                    "deploy control %s triggered false positive: %r" % (label, found),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
