@@ -1911,6 +1911,74 @@ class EtcWrites(unittest.TestCase):
         self.assertEqual(etc_writes.scan_shell('while IFS=$\'\\t\' read -r s kind; do echo "$s"; done\n', "test.sh"), [])
         self.assertEqual(etc_writes.scan_shell('touch "/tmp/$\'safe\'"\n', "test.sh"), [])
 
+    ANSI_C_REFUSED = ("(unparsed)", "ANSI-C quoting not supported")
+
+    def not_refused(self, commands):
+        """The commands whose scan does NOT report the unsupported ANSI-C quoting."""
+        return [cmd for cmd in commands
+                if self.ANSI_C_REFUSED not in {(f.path, f.how) for f in etc_writes.scan_shell(cmd, "test.sh")}]
+
+    def test_ansi_c_in_a_case_word_or_pattern_is_reported(self):
+        # The case word and the arm pattern are cut off before their command is judged: an escaped ' in their $'...'
+        # moved the cut, so the arm's write was never judged.
+        self.assertEqual(self.not_refused([
+            "case x in $'\\')' ) touch /etc/regalia/node.json;; esac\n",
+            "case $'\\' in b' in x) touch /etc/regalia/node.json;; esac\n",
+            "case x in a) echo ok;; $'\\')' ) touch /etc/regalia/node.json;; esac\n",
+            "case x in\n$'\\')' ) touch /etc/regalia/node.json;;\nesac\n",
+            "case x in a|$'\\')' ) touch /etc/regalia/node.json;; esac\n",
+            "case x in $'a') echo ok;; esac\n",
+            "x=\"$(case x in $'\\')' ) touch /etc/regalia/node.json;; esac)\"\n",
+            "bash -c \"case x in $'\\\\')' ) touch /etc/regalia/node.json;; esac\"\n",
+        ]), [])
+
+    def test_ansi_c_in_a_double_quoted_default_is_reported(self):
+        # bash decodes $'...' inside a ${...} even when the ${...} is double-quoted
+        self.assertEqual(self.not_refused([
+            "touch \"${x:-$'/etc/regalia/node.json'}\"\n",
+            "touch \"${x:-$'\\x2fetc/regalia/node.json'}\"\n",
+            "echo x > \"${x:=$'/etc/regalia/node.json'}\"\n",
+            "touch \"${x:-${y:-$'/etc/regalia/node.json'}}\"\n",
+            "touch \"${x%$'\\n'}\"\n",
+        ]), [])
+
+    def test_ansi_c_where_a_helper_cuts_the_text_is_reported(self):
+        # One input per remaining helper that pairs quotes without knowing $'...': none may lose the report.
+        self.assertEqual(self.not_refused([
+            "f() { echo $'\\'}'; touch \"$1\"; }\nf /etc/regalia/node.json\n",           # _brace_delta
+            "a=($'\\')' /etc/regalia/node.json); touch \"${a[1]}\"\n",                   # _skip_array_paren_checked
+            "a=($'\\')'\n/etc/regalia/node.json)\ntouch \"${a[1]}\"\n",                  # _has_open_array_assign
+            "X=$'\\' y' a=(/etc/regalia/node.json); touch \"${a[0]}\"\n",                # _next_word_end
+        ]), [])
+
+    def test_dollar_before_a_closing_quote_is_not_ansi_c(self):
+        for cmd in (
+            "grep -E '^a$' /tmp/f\n",
+            "x='$'\n",
+            "echo \"a$\"'b'\n",
+            "echo \"a$'b'\"\n",
+            "echo \\$'a'\n",
+            "echo $$'a'\n",
+            "case x in 'a$') echo ok;; esac\n",
+            "case \"a$\" in 'a$'|\"b$\") echo ok;; esac\n",
+            "a=('a$' \"b$\")\n",
+            "f() { echo 'a$'; }\nf\n",
+            "echo \"${x}$'y'\"\n",
+            "echo \"${x:-'a'}\"\n",
+            "echo \"${x%'$'}\"\n",
+            "IFS=$'\\t' A=b read -r x\n",
+            "case x in a) IFS=$'\\t' read -r x;; esac\n",
+        ):
+            self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
+        # the one allowed form is the whole word IFS=$'\t', alone or on read
+        self.assertEqual(self.not_refused([
+            "IFS=$'\\t' touch /tmp/x\n",
+            "echo IFS=$'\\t'\n",
+            "IFS=$'\\t'x\n",
+            "IFS=$'\\n'\n",
+            "XIFS=$'\\t'\n",
+        ]), [])
+
 
 if __name__ == "__main__":
     unittest.main()
