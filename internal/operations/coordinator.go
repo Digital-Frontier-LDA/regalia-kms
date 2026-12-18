@@ -23,7 +23,7 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/executor"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/secrets"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/sealing"
 )
 
 type Authorizer interface {

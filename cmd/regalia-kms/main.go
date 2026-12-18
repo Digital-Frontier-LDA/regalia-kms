@@ -28,7 +28,7 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/operations"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/opstate"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/pin"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/secrets"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/sealing"
 	"io"
 	"log/slog"
 	"net"

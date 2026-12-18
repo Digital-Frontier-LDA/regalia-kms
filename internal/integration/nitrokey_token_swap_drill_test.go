@@ -18,7 +18,7 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/backend/nitrokey"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/envelope"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/secrets"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/sealing"
 )
 
 // regalia#48 rows F3 and F5 ON REAL CARDS, with ONE long-lived provider — the running daemon — across

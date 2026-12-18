@@ -816,7 +816,7 @@ func TestOpenRefusesABindingContextOverTheCap(t *testing.T) {
 // validateEnvelope(*envelope, oldWrapper) != nil OPERAND of Rewrap's entry guard — the operand
 // that checks the OLD wrapper against the KEK the envelope names.
 //
-// This is the defect internal/secrets/kek_identity_test.go closes for Open, left open for
+// This is the defect internal/sealing/kek_identity_test.go closes for Open, left open for
 // Rewrap. Without the operand, a custodian holding the key material in software — a wrapper
 // reporting Backend()="software-aes" — can unwrap an envelope whose KEK says
 // "nitrokey-pkcs11" and rewrap it onto a fresh hardware KEK. Observed: err=nil,

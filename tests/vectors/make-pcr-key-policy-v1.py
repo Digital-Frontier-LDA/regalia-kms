@@ -59,7 +59,7 @@ def main():
         time.sleep(0.5)
         env = dict(os.environ, TPM2TOOLS_TCTI="swtpm:path=" + sock)
         cases = []
-        for path in sorted(KEYS.glob("*.pub.pem")):
+        for path in sorted(KEYS.glob("*.pub")):
             pem = path.read_bytes()
             name, policy, pkfp = signkey.pcr_key_name(pem).hex(), signkey.policy(pem).hex(), signkey.pcr_key_fingerprint(pem)
             seen = tpm_check(path, env, work)

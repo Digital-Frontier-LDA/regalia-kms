@@ -25,7 +25,7 @@ ROTATION_ATTRIBUTES = "nt=counter|authread|policywrite|no_da"
 REFS = ("anchor", "slots", "heartbeat", "signing-counter", "rotation", "signing")
 K_A_SCALAR = int("361" * 21, 16) % (2 ** 255)                  # a fixed test scalar: the PUBLIC point is what is kept
 # K_sys: an RSA-2048 public key generated once for these vectors (openssl genpkey), the private half not kept
-K_SYS_PEM = None                                                # filled from tests/vectors/anchor-policy-ksys.pub.pem
+K_SYS_PEM = None                                                # filled from tests/vectors/anchor-policy-ksys.pub
 
 
 def tpm(env, *argv, check=True):
@@ -37,7 +37,7 @@ def tpm(env, *argv, check=True):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "anchor-policy-ksys.pub.pem"), "rb") as f:
+    with open(os.path.join(here, "anchor-policy-ksys.pub"), "rb") as f:
         ksys_pem = f.read()
     ka = ec.derive_private_key(K_A_SCALAR, ec.SECP256R1()).public_key()
     ka_pem = ka.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)

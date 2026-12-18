@@ -17,7 +17,7 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/backend/nitrokey"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/envelope"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/secrets"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/sealing"
 )
 
 // clientContentAAD is what a client computes locally to encrypt under, replicating the shape

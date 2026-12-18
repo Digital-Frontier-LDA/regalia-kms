@@ -48,7 +48,7 @@ func TestEveryPCRKeyGivesTheTPMsNameAndPolicy(t *testing.T) {
 // Only an RSA-2048 key with exponent 65537 in one PEM "PUBLIC KEY" block: anything else is refused, never
 // read as some other key (a TPM refuses another exponent at LoadExternal, so no policy could be made of it).
 func TestOnlyOneRSA2048KeyIsTaken(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "tests", "fixtures", "pcr-keys", "system-1.pub.pem"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "tests", "fixtures", "pcr-keys", "system-1.pub"))
 	if err != nil {
 		t.Fatal(err)
 	}

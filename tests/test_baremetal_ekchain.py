@@ -1,6 +1,6 @@
 """deploy/baremetal/ekchain.py: a server's EK certificates against the pinned Infineon roots (regalia-kms-x6x).
 
-The synthetic chains are tests/fixtures/ekchain/*.pem (make-synthetic.sh); the Infineon certificates are the
+The synthetic chains are tests/fixtures/ekchain/*.crt (make-synthetic.sh); the Infineon certificates are the
 public ones ekroots/SOURCES.md names. Every negative test asserts the reason, not only the refusal."""
 import contextlib
 import hashlib
@@ -23,11 +23,11 @@ AT_2017_10_08 = 1507420800
 
 
 def cert(name):
-    with open(os.path.join(FIX, name) if name.endswith(".pem") else os.path.join(IFX, name), "rb") as f:
+    with open(os.path.join(FIX, name) if name.endswith(".crt") else os.path.join(IFX, name), "rb") as f:
         return ekchain.der_of(f.read(), name)
 
 
-def synthetic_pins(directory, root="root.pem", ca_keys=("ica-2023.pem",)):
+def synthetic_pins(directory, root="root.crt", ca_keys=("ica-2023.crt",)):
     """A PINS directory over the synthetic chain: `root` as both families' root, `ca_keys` their CA keys."""
     der = cert(root)
     with open(os.path.join(directory, "root.der"), "wb") as f:
@@ -46,7 +46,7 @@ class Base(unittest.TestCase):
         self.d = tempfile.mkdtemp(prefix="ekchain-test-")
         self.addCleanup(shutil.rmtree, self.d)
 
-    def intake(self, ek="ek.pem", ca="ica-2023.pem", **kw):
+    def intake(self, ek="ek.crt", ca="ica-2023.crt", **kw):
         # synthetic_pins pins one root and CA key for both families, so the one chain serves both
         chain = (cert(ek), cert(ca))
         return ekchain.intake("server-9", {"rsa": chain, "ecc": chain}, pins_dir=kw.pop("pins", self.d), **kw)
@@ -81,7 +81,7 @@ class ThePins(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             synthetic_pins(d)
             with open(os.path.join(d, "root.der"), "wb") as f:
-                f.write(cert("root-other.pem"))
+                f.write(cert("root-other.crt"))
             with self.assertRaisesRegex(ekchain.Refused, "is not the pinned rsa root"):
                 ekchain.pinned_root(ekchain.load_pins(d), "rsa")
 
@@ -115,7 +115,7 @@ class TheChain(Base):
             return subprocess.run(argv, **kw)
         os.environ["SSL_CERT_DIR"] = self.d
         self.addCleanup(os.environ.pop, "SSL_CERT_DIR", None)
-        ekchain.openssl_verify(cert("root.pem"), cert("ica-2023.pem"), cert("ek.pem"), run=run)
+        ekchain.openssl_verify(cert("root.crt"), cert("ica-2023.crt"), cert("ek.crt"), run=run)
         argv, env = calls[0]
         self.assertEqual(argv[:9], ["openssl", "verify", "-x509_strict", "-no-CApath", "-no-CAstore", "-CAfile",
                                     "root.pem", "-untrusted", "ca.pem"])
@@ -173,18 +173,18 @@ class TheChain(Base):
     def test_both_families_are_required(self):
         # review of #709, L2: a run with one family left out must not record "verified"
         synthetic_pins(self.d)
-        chain = (cert("ek.pem"), cert("ica-2023.pem"))
+        chain = (cert("ek.crt"), cert("ica-2023.crt"))
         for given, missing in (({"rsa": chain}, "ECC"), ({"ecc": chain}, "RSA")):
             with self.assertRaisesRegex(ekchain.Refused, r"^the %s EK certificate and its CA are required" % missing):
                 ekchain.intake("server-9", given, pins_dir=self.d)
         with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()) as usage:
-            ekchain.main(["verify", "--server", "server-9", "--pins", self.d, "--rsa", os.path.join(FIX, "ek.pem"),
-                          os.path.join(FIX, "ica-2023.pem")])
+            ekchain.main(["verify", "--server", "server-9", "--pins", self.d, "--rsa", os.path.join(FIX, "ek.crt"),
+                          os.path.join(FIX, "ica-2023.crt")])
         self.assertEqual(e.exception.code, 2)
         self.assertIn("the following arguments are required: --ecc", usage.getvalue())
 
     def test_wrong_root_same_name_other_key_is_refused_by_openssl_and_no_ek_name(self):
-        synthetic_pins(self.d, root="root-other.pem")
+        synthetic_pins(self.d, root="root-other.crt")
         record, findings = self.intake()
         self.assertEqual(record["status"], "refused")
         self.assertNotIn("ek_name", record)
@@ -196,48 +196,48 @@ class TheChain(Base):
     def test_partial_chain_a_ca_pinned_as_the_anchor_is_refused(self):
         # The anchor is the CA, not a root: what the 2026-11-03 drill ran with -partial_chain. Without it,
         # openssl must refuse; the same call WITH -partial_chain passes, so this test tells the two apart.
-        synthetic_pins(self.d, root="ica-2023.pem")
+        synthetic_pins(self.d, root="ica-2023.crt")
         record, findings = self.intake()
         self.assertEqual(record["status"], "refused")
         self.assertNotIn("ek_name", record)
         self.assertRegex(findings[0], r"rc 2\): .*unable to get (local )?issuer certificate")
         with tempfile.TemporaryDirectory() as d:
-            for n in ("ica-2023.pem", "ek.pem"):
+            for n in ("ica-2023.crt", "ek.crt"):
                 shutil.copy(os.path.join(FIX, n), d)
             p = subprocess.run(["openssl", "verify", "-x509_strict", "-no-CApath", "-no-CAstore", "-partial_chain",
-                                "-CAfile", "ica-2023.pem", "ek.pem"], cwd=d, capture_output=True, text=True)
-        self.assertEqual((p.returncode, p.stdout), (0, "ek.pem: OK\n"), p.stderr)
+                                "-CAfile", "ica-2023.crt", "ek.crt"], cwd=d, capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout), (0, "ek.crt: OK\n"), p.stderr)
 
     def test_partial_chain_the_ca_missing_is_refused(self):
-        synthetic_pins(self.d, ca_keys=("ica-2023.pem", "root.pem"))
-        record, findings = self.intake(ca="root.pem")  # the root given in the CA's place: no CA 029 in the chain
+        synthetic_pins(self.d, ca_keys=("ica-2023.crt", "root.crt"))
+        record, findings = self.intake(ca="root.crt")  # the root given in the CA's place: no CA 029 in the chain
         self.assertEqual(record["status"], "refused")
         self.assertRegex(findings[0], r"rc 2\): .*unable to get local issuer certificate")
 
     def test_swapped_ca_029_same_name_other_key_is_refused_before_openssl(self):
         synthetic_pins(self.d)
-        record, findings = self.intake(ek="ek-other.pem", ca="ica-other.pem")
+        record, findings = self.intake(ek="ek-other.crt", ca="ica-other.crt")
         self.assertEqual(record["status"], "refused")
         self.assertNotIn("openssl", record["families"]["rsa"])
         self.assertRegex(findings[0], r"rsa: the rsa issuing CA's key .* is not a pinned rsa CA key")
 
     def test_swapped_ca_029_the_other_familys_real_ca_is_refused(self):
         pins = ekchain.load_pins()
-        ev, findings = ekchain.verify_family(pins, "ecc", cert("ek.pem"), cert("rsa-ca029-2023.der"))
+        ev, findings = ekchain.verify_family(pins, "ecc", cert("ek.crt"), cert("rsa-ca029-2023.der"))
         self.assertRegex(findings[0], r"ecc: the ecc issuing CA's key \(SPKI 31c0aa4f072f1d9e\.\.\.\) is not a pinned")
-        ev, findings = ekchain.verify_family(pins, "rsa", cert("ek.pem"), cert("ecc-ca029-2023.der"))
+        ev, findings = ekchain.verify_family(pins, "rsa", cert("ek.crt"), cert("ecc-ca029-2023.der"))
         self.assertRegex(findings[0], r"rsa: the rsa issuing CA's key \(SPKI 942da2973e352388\.\.\.\) is not a pinned")
 
     def test_an_ek_the_pinned_ca_key_did_not_sign_is_refused(self):
         synthetic_pins(self.d)
-        record, findings = self.intake(ek="ek-other.pem", ca="ica-2023.pem")
+        record, findings = self.intake(ek="ek-other.crt", ca="ica-2023.crt")
         self.assertRegex(findings[0], r"rc 2\): error 20 at 0 depth lookup: unable to get local issuer certificate")
         self.assertNotIn("ek_name", record)
 
     def test_one_family_failing_withholds_the_ek_name(self):
         synthetic_pins(self.d)
-        record, findings = ekchain.intake("server-9", {"rsa": (cert("ek.pem"), cert("ica-2023.pem")),
-                                                       "ecc": (cert("ek-other.pem"), cert("ica-2023.pem"))},
+        record, findings = ekchain.intake("server-9", {"rsa": (cert("ek.crt"), cert("ica-2023.crt")),
+                                                       "ecc": (cert("ek-other.crt"), cert("ica-2023.crt"))},
                                           pins_dir=self.d)
         self.assertEqual([f[:4] for f in findings], ["ecc:"])
         self.assertNotIn("ek_name", record)
@@ -245,16 +245,16 @@ class TheChain(Base):
     def test_a_hostname_is_not_a_server_name(self):
         synthetic_pins(self.d)
         with self.assertRaisesRegex(ekchain.Refused, "server-<n>"):
-            ekchain.intake("kms-somewhere", {"rsa": (cert("ek.pem"), cert("ica-2023.pem"))}, pins_dir=self.d)
+            ekchain.intake("kms-somewhere", {"rsa": (cert("ek.crt"), cert("ica-2023.crt"))}, pins_dir=self.d)
 
 
 class TheEkName(Base):
     def test_template_l1_from_the_certificate_is_swtpms_createek_public_area(self):
         with open(os.path.join(FIX, "swtpm-ek-rsa.pub"), "rb") as f:
             blob = f.read()
-        modulus, _ = ekchain.rsa_public(cert("ek.pem"), "ek")
+        modulus, _ = ekchain.rsa_public(cert("ek.crt"), "ek")
         self.assertEqual(ekchain.ek_public_area_l1(modulus), ekchain.attest.public_area(blob, "swtpm EK"))
-        self.assertEqual(ekchain.ek_name(cert("ek.pem"), blob), (SWTPM_EK_NAME, "tpm2_createek-public-area"))
+        self.assertEqual(ekchain.ek_name(cert("ek.crt"), blob), (SWTPM_EK_NAME, "tpm2_createek-public-area"))
 
     def test_an_ek_public_area_that_is_not_the_certificates_is_refused(self):
         synthetic_pins(self.d)
@@ -272,23 +272,23 @@ class AC3(unittest.TestCase):
     verbatim: what it says is the answer."""
 
     def run_at(self, ca, attime):
-        return ekchain.openssl_verify(cert("root.pem"), cert(ca), cert("ek.pem"), attime=attime)
+        return ekchain.openssl_verify(cert("root.crt"), cert(ca), cert("ek.crt"), attime=attime)
 
     def test_today_the_2023_reissue_verifies_the_2017_ek(self):
-        r = self.run_at("ica-2023.pem", None)
+        r = self.run_at("ica-2023.crt", None)
         self.assertEqual(r["rc"], 0, r)
         self.assertEqual(r["stdout"].splitlines()[0], "ek.pem: OK")
         self.assertTrue(r["chain_ends_at_root"], r["stdout"])
 
     def test_at_the_eks_issuance_only_the_2017_issue_verifies(self):
-        r = self.run_at("ica-2023.pem", AT_2017_10_08)
+        r = self.run_at("ica-2023.crt", AT_2017_10_08)
         self.assertEqual(r["rc"], 2, r)
         self.assertIn("error 9 at 1 depth lookup: certificate is not yet valid", r["stderr"] + r["stdout"])
-        r = self.run_at("ica-2017.pem", AT_2017_10_08)
+        r = self.run_at("ica-2017.crt", AT_2017_10_08)
         self.assertEqual((r["rc"], r["stdout"].splitlines()[0]), (0, "ek.pem: OK"), r)
 
     def test_the_two_issues_share_one_key_in_the_fixture_and_in_infineons(self):
-        for a, b in (("ica-2017.pem", "ica-2023.pem"), ("rsa-ca029-2017.der", "rsa-ca029-2023.der"),
+        for a, b in (("ica-2017.crt", "ica-2023.crt"), ("rsa-ca029-2017.der", "rsa-ca029-2023.der"),
                      ("ecc-ca029-2017.der", "ecc-ca029-2023.der")):
             self.assertEqual(ekchain.spki_sha256(cert(a), a), ekchain.spki_sha256(cert(b), b))
             self.assertNotEqual(cert(a), cert(b))
@@ -351,10 +351,10 @@ class TheServerRecords(unittest.TestCase):
 
 
 class TheCommand(Base):
-    GOOD, BAD = os.path.join(FIX, "ica-2023.pem"), os.path.join(FIX, "ica-other.pem")
+    GOOD, BAD = os.path.join(FIX, "ica-2023.crt"), os.path.join(FIX, "ica-other.crt")
 
     def run_verify(self, out_path, rsa_ca, server="server-9"):
-        ek = os.path.join(FIX, "ek.pem")
+        ek = os.path.join(FIX, "ek.crt")
         out, err = io.StringIO(), io.StringIO()
         args = ["verify", "--server", server, "--pins", self.d, "--ecc", ek, self.GOOD, "--rsa", ek, rsa_ca]
         rc = ekchain.main(args + (["--out", out_path] if out_path else []), out=out, err=err)

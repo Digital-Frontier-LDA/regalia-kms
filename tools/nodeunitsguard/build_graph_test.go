@@ -40,7 +40,7 @@ var nightlyOnly = map[string]bool{
 	"internal/backend/yubikey": true, "internal/certs": true, "internal/controlplane": true, "internal/envelope": true,
 	"internal/executor": true, "internal/fencing": true, "internal/keywrap": true, "internal/operations": true,
 	"internal/opstate": true, "internal/pin": true, "internal/policy": true, "internal/registry": true,
-	"internal/secrets": true, "internal/server": true, "internal/telemetry": true,
+	"internal/sealing": true, "internal/server": true, "internal/telemetry": true,
 }
 
 // filterPaths is the pull_request event's paths list.

@@ -136,7 +136,7 @@ func TestEveryCryptoEntryPointRefusesEmptyInputBeforeTheToken(t *testing.T) {
 // "opaque" is the row that matters rather than a nonsense string: it is a real algorithm value in
 // this system, the one the registry gives an opaque secret, and it reaches this code whenever a
 // route carries the object's algorithm instead of the KEK's. That mistake has been made before —
-// internal/secrets carries a comment about it — so the refusal is not hypothetical.
+// internal/sealing carries a comment about it — so the refusal is not hypothetical.
 //
 // Isolation: every other argument is well-formed, so only the algorithm can account for the refusal,
 // and each control uses an admitted algorithm to show the same call proceeds.
