@@ -2126,6 +2126,44 @@ def _extract_heredocs(text):
     return "".join(output), [(entry[2], entry[0]) for entry in heredocs], body_lines, blocks
 
 
+def _has_open_proc_subst(text):
+    """Whether an unquoted `<(` or `>(` process substitution is still open at the end of `text`,
+    respecting escapes, single/double quotes, unquoted `#` comments, and nested parentheses."""
+    depth, i, n, quote = 0, 0, len(text), None
+    while i < n:
+        ch = text[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
+                nl = text.find("\n", i)
+                i = n if nl < 0 else nl + 1
+                continue
+            elif text[i:i + 2] in ("<(", ">("):
+                depth += 1
+                i += 2
+                continue
+            elif depth > 0:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        i += 1
+    return depth > 0
+
+
 def _logical_lines(code, join_strings=True):
     """(first line number, text) of each logical line; join_strings=False: line by line (a trailing backslash still
     continues a line), the reading df4f54e had."""
@@ -2137,7 +2175,7 @@ def _logical_lines(code, join_strings=True):
             current += line[:-1] + " "      # a trailing backslash continues the line (not inside a multi-line string)
             continue
         current += line
-        if join_strings and (_open_quote(current) or _has_open_array_assign(current)):
+        if join_strings and (_open_quote(current) or _has_open_array_assign(current) or _has_open_proc_subst(current)):
             # a double/single quote or array assignment `arr=(` is still OPEN at the end: kept with the lines until it
             # closes, so its closing delimiter is not paired with a later line (regalia-kms-r1s.7, regalia-kms-jm0l)
             current += "\n"
@@ -2326,6 +2364,8 @@ def _scan_shell(text, name, depth=0):
             findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed single quote"))
         elif _has_open_array_assign(last_text):
             findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed array assignment"))
+        elif _has_open_proc_subst(last_text):
+            findings.append(Finding(name, last_line, "(unparsed)", "(unparsed)", "unclosed process substitution"))
     for line_no, line_text in joined:
         for reason in _unclosed_substitutions(line_text):
             findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", reason))
@@ -2586,6 +2626,10 @@ def _skip_proc_subst(text, idx):
                 continue
             if ch in ("'", '"'):
                 quote = ch
+            elif ch == "#" and (j == idx + 2 or text[j - 1] in " \t\n;|&("):
+                nl = text.find("\n", j)
+                j = n if nl < 0 else nl + 1
+                continue
             elif ch == "(":
                 depth += 1
             elif ch == ")":
