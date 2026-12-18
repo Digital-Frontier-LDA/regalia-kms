@@ -124,6 +124,22 @@ def systemctl_writes(words):
         verb = _systemctl_write_verb(reading)
         if verb is not None:
             return verb
+    if len(runs) >= 3:
+        if len(runs) <= 8:
+            for mask in range(1, (1 << len(runs)) - 1):
+                if mask & (mask - 1) == 0:
+                    continue
+                subset, pos = [], 0
+                for bit, (start, end) in enumerate(runs):
+                    if mask & (1 << bit):
+                        subset.extend(words[pos:start])
+                        pos = end
+                subset.extend(words[pos:])
+                verb = _systemctl_write_verb(subset)
+                if verb is not None:
+                    return verb
+        elif any(w in SYSTEMCTL_WRITES for w in words):
+            return "(unparsed)"
     return None
 
 
@@ -2556,15 +2572,47 @@ def _pop_for_loop(loop_stack, rich_vars):
     return True
 
 
+def _skip_proc_subst(text, idx):
+    """If `text` starts with `<(` or `>(` at `idx`, return the index just past its matching `)`,
+    `-1` if unclosed, or `idx` otherwise."""
+    if text[idx:idx + 2] not in ("<(", ">("):
+        return idx
+    depth, j, n, quote = 1, idx + 2, len(text), None
+    while j < n and depth > 0:
+        ch = text[j]
+        if quote is None:
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        else:
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == '"':
+                quote = None
+        j += 1
+    return j if depth == 0 else -1
+
+
 def _command_span(text, command, pos):
     """Locate `command` in `text` at or after `pos`, returning `(start, end)` or `(-1, -1)`.
     Handles `<(...)` / `>(...)` chunks where `_commands` substituted `/dev/fd/0`."""
     idx = text.find(command, pos)
     if idx >= 0:
         return idx, idx + len(command)
-    head, sep, _ = command.partition("/dev/fd/0")
-    if not sep:
+    parts = command.split("/dev/fd/0")
+    if len(parts) < 2:
         return -1, -1
+    head = parts[0]
     if head:
         start = text.find(head, pos)
     else:
@@ -2572,12 +2620,19 @@ def _command_span(text, command, pos):
         start = min(cands) if cands else -1
     if start < 0:
         return -1, -1
-    tail_part = command.rsplit("/dev/fd/0", 1)[-1]
-    if tail_part:
-        t_idx = text.find(tail_part, start + len(head))
-        if t_idx >= 0:
-            return start, t_idx + len(tail_part)
-    return start, start + len(head)
+    cursor = start + len(head)
+    for mid in parts[1:]:
+        skipped = _skip_proc_subst(text, cursor)
+        if skipped > cursor:
+            cursor = skipped
+        elif skipped < 0:
+            return -1, -1
+        if mid:
+            m_idx = text.find(mid, cursor)
+            if m_idx < 0:
+                return start, cursor
+            cursor = m_idx + len(mid)
+    return start, cursor
 
 
 def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, depth=0, functions=None, call_stack=frozenset(), loop_stack=None, mask=False):
