@@ -72,11 +72,12 @@ python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["root_public"]; o
   tests/vectors/highwater-v1.json "$W/root-key.json"
 if [ -n "${INITRD:-}" ]; then cp "$INITRD" "$W/initrd"; else
   # a stand-in that passes uki.py's initrd review (#198): the module's crypttab, this repository's unlock
-  # units and script, a stand-in client, and the client's enable link. Nothing in it boots.
+  # units and script, a stand-in client, and its generator and enable links. Nothing in it boots.
   I="$W/ird"; U="$I/usr/lib/systemd/system"; E="$I/etc/systemd/system"
-  mkdir -p "$U" "$E/cryptsetup.target.wants" "$I/usr/bin" "$I/usr/lib/regalia" "$I/etc"
+  mkdir -p "$U" "$I/usr/lib/systemd/system-generators" "$E/cryptsetup.target.wants" "$I/usr/bin" "$I/usr/lib/regalia" "$I/etc"
   printf '#!/bin/sh\n' > "$I/init"; printf 'stand-in\n' | tee "$I/usr/bin/regalia-unlock" > "$I/usr/bin/sh"; chmod 0755 "$I/init" "$I/usr/bin/regalia-unlock" "$I/usr/bin/sh"
   ln -s usr/bin "$I/bin"; ln -s usr/lib "$I/lib"
+  ln -s /usr/bin/regalia-unlock "$I/usr/lib/systemd/system-generators/regalia-cryptsetup-generator"
   cp deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab "$I/etc/crypttab"
   cp deploy/baremetal/initrd/regalia-boot-render.service deploy/baremetal/initrd/regalia-unlock.service deploy/baremetal/initrd/regalia-wg-boot.service "$U/"
   install -m 0755 deploy/baremetal/initrd/wg-boot "$I/usr/lib/regalia/wg-boot"
