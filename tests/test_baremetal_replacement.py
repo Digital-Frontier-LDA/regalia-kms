@@ -249,6 +249,19 @@ class SoleNodeReplacement(unittest.TestCase):
         multi = manifest5(1, "", nodes4())
         self.refused("a sole node's replacement is a single-node chain's", multi, stolen, third)
 
+    def test_a_revocation_that_also_moves_another_tombstone_is_refused(self):
+        """regalia-kms-dx7.39: epoch 1 has the sole live node b beside an already-tombstoned c (RETIRED). The owner's
+        revocation moves b to REVOKED_STOLEN and also moves c, RETIRED -> REVOKED_STOLEN: a move membership lets any
+        signer make (the one move a tombstone makes, membership.py's _tombstones). The manifests go straight to the
+        replacement check, unsigned, as in this class's other tests (signatures are checked elsewhere); the check must
+        refuse the revocation for changing more than the state of the node it revokes (replacement.py's R6 conjunct)."""
+        from tests.test_baremetal_membership_v5 import one, single5
+        first = single5(1, "", [one("b", i=1), one("c", "RETIRED", i=2)], nid="b")
+        stolen = single5(2, m.digest(first), [one("b", "REVOKED_STOLEN", i=1), one("c", "REVOKED_STOLEN", i=2)], nid="b")
+        third = single5(3, m.digest(stolen), [one("b", "REVOKED_STOLEN", i=1), one("c", "REVOKED_STOLEN", i=2), one("d", i=3)],
+                        nid="d", policy_version="p2")
+        self.refused("the revocation at epoch 2 changes something other than the state of b", first, stolen, third, old_id="b")
+
 
 class Decisions(Case):
     """Under the replacement manifest, every decision a peer makes: the new node passes, the old hardware does not."""
