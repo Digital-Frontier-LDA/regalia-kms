@@ -291,7 +291,7 @@ def consume(path, session, boot_id, now):
             require(current == session, "the recovery session is another session than the one this operation checked")
             mark = _mark(path, session["nonce"])
             _make_mark(mark, session)
-            # `recover session` writes without this lock: what is removed must still be what was checked
+            # `recover session` takes this lock too; a writer that does not is still caught here, before the removal
             require(_read(path) == session, "another session took this one's place while it was consumed")
             os.unlink(path)
             _sync(os.path.dirname(path))
