@@ -16,6 +16,10 @@ TWO SIGNATURES over the same canonical statement, each in its own domain, both r
              It never counts as a peer, and it is not the owner's statement of `--one-source` (recover.verify_owner):
              the bundle key may not be any key the manifest or the root has.
 
+HOW ONE IS MADE. On the peer, `recover export` writes an export: the same statement and chain with peer_sig alone, under its own
+schema, so it never passes for a bundle. Off the nodes, `owner.py countersign` judges it as the recovering node will, as far as
+that can be judged there, and adds owner_sig.
+
 THE QUORUM is a majority of the DESIGNED nodes (membership.node_floor), so both other nodes of three: never of the bundles
 given, the nodes that answered or the nodes still live. A node and a signing key count once. Every bundle ends at the same
 epoch and manifest, which extends what this node's disk, TPM counter and record slots still hold. One bundle is never
@@ -29,7 +33,7 @@ put back, is refused by its mark; and were a mark lost, its session is gone too.
 WHAT THIS DOES NOT SHOW: that the tip is the newest one. `issued` is the session's time, not the chain's. One compromised
 exporter can withhold a newer revocation, and where the other peer has not received it either, both agree on the older tip.
 
-This module reads and judges, and uses up the session. It signs nothing and changes no membership: recover.py and reanchor.py
+This module reads and judges, and uses up the session. It holds no key and changes no membership: recover.py and reanchor.py
 do, through Operation.
 """
 import collections
@@ -46,6 +50,8 @@ SCHEMA = "regalia-chain-bundle/v1"
 DOMAINS = {"peer": b"regalia-chain-bundle-peer/v1\0", "owner": b"regalia-chain-bundle-owner/v1\0"}
 PURPOSES = ("recover", "reanchor")
 BUNDLE_KEYS = ("schema", "statement", "chain", "peer_sig", "owner_sig")
+EXPORT_SCHEMA = "regalia-chain-export/v1"                    # what a peer hands to the owner: no owner_sig yet
+EXPORT_KEYS = ("schema", "statement", "chain", "peer_sig")
 STATEMENT_KEYS = ("site_id", "exporter", "target", "purpose", "boot_id", "nonce", "issued", "epoch", "tip_digest", "chain_sha256")
 SESSION_KEYS = ("nonce", "boot_id", "issued")
 MAX_BUNDLE_BYTES = membership.MAX_CHAIN_BYTES + 4096         # the chain, and room for the statement and the signatures
@@ -108,16 +114,35 @@ def encode(st, chain, peer_sig, owner_sig):
     return membership.canonical({"schema": SCHEMA, "statement": st, "chain": chain, "peer_sig": peer_sig, "owner_sig": owner_sig})
 
 
-def parse(raw):
-    """The bundle in the bytes `raw`: its size first, then one document in its one form, exact fields."""
+def parse(raw, schema=SCHEMA, keys=BUNDLE_KEYS):
+    """The bundle (or the export) in the bytes `raw`: its size first, then one document in its one form, exact fields."""
     require(isinstance(raw, bytes), "a bundle is bytes")
     doc = membership.load(raw, MAX_BUNDLE_BYTES)
-    membership.exact(doc, BUNDLE_KEYS, "the bundle")
+    membership.exact(doc, keys, "the bundle")
     require(raw == membership.canonical(doc), "the bundle is not in its canonical form")
-    require(doc["schema"] == SCHEMA, "the bundle's schema must be %s" % SCHEMA)
+    require(doc["schema"] == schema, "the bundle's schema must be %s" % schema)
     require(isinstance(doc["chain"], list) and doc["chain"], "the bundle's chain is a non-empty list of signed envelopes")
     checked(doc["statement"])
     return doc
+
+
+def session_of(text, issued):
+    """The session `recover session` printed as NONCE:BOOT_ID and ISSUED, as someone carried it to another machine."""
+    nonce, colon, boot_id = text.partition(":")
+    require(colon, "the session is NONCE:BOOT_ID, as `recover session` printed it")
+    session = {"nonce": nonce, "boot_id": boot_id, "issued": issued}
+    _session_fields(session, "the session")
+    return session
+
+
+def write(path, raw):
+    """A new file at `path`, on disk: on a stick that is pulled next, too. One that is there already is left as it is."""
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    _sync(os.path.dirname(os.path.abspath(path)))
 
 
 # ---- one bundle, and a quorum of them ----
@@ -127,25 +152,22 @@ def _in_window(session, now):
             "the recovery session is older than %d s, or from the future: make a new one" % recover.SESSION_TTL)
 
 
-def verify(raw, *, owner_key, root_key, site_id, target, purpose, session, now, last_known, counter, records):
-    """The bundle `raw`, if it was made for this operation by a peer the chain lets authorize and passed by the owner.
+def _made_for(st, field, want):
+    require(st[field] == want, "the bundle's %s is %s, not this operation's (%s)" % (field, st[field], want))
 
-    `owner_key`: the owner's bundle key, a typed entry ({"alg", "key"}). `site_id`, `target`, `purpose`: this node's site,
-    its node ID and the command. `session`: what `held` gave. `now`: authenticated time, in seconds. `last_known`: the
-    newest manifest this node's disk still holds, or None. `counter`: the TPM counter's epoch, or None where it cannot be
-    read. `records`: the (epoch, manifest digest) of every record slot that still holds a valid record. None of these has a
-    default: a caller that has no floor says so."""
-    doc = parse(raw)
-    st, chain = doc["statement"], doc["chain"]
-    for field, want in (
-            ("site_id", site_id),
-            ("target", target),
-            ("purpose", purpose),
-            ("boot_id", session["boot_id"]),
-            ("nonce", session["nonce"]),
-            ("issued", session["issued"])):
-        require(st[field] == want, "the bundle's %s is %s, not this operation's (%s)" % (field, st[field], want))
-    _in_window(session, now)
+
+def no_other_role(owner_hex, tip, root_key):
+    """The owner's bundle key is no key the root or the manifest `tip` has for anything else."""
+    taken = {hexkey for _, hexkey in membership.root_entries(root_key)}
+    taken |= {entry["key"] for entry in tip["owner_keys"]} | {tip["anchor_policy_key"]["key"]}
+    taken |= {node["signing_key"]["key"] for node in tip["nodes"] if "signing_key" in node}
+    require(owner_hex not in taken, "the owner's bundle key already has another role in this cluster")
+
+
+def _from_peer(doc, root_key, last_known, counter, records):
+    """The chain in `doc`, if it verifies, reaches the floors given, and its exporter may authorize under its tip and signed for
+    it. The part of verify() that needs no word from the owner."""
+    st, chain, target = doc["statement"], doc["chain"], doc["statement"]["target"]
     require(st["exporter"] != target, "%s cannot be a source for its own recovery" % target)
     require(st["chain_sha256"] == chain_digest(chain), "the bundle's statement is not over the chain it carries")
     try:
@@ -168,14 +190,54 @@ def verify(raw, *, owner_key, root_key, site_id, target, purpose, session, now, 
     require(target in nodes, "%s is not a node of the bundle's chain" % target)
     require(membership.may(tip, st["exporter"], "authorize"), "%s may not authorize under the bundle's tip: it is no source" % st["exporter"])
     alg, key = membership.typed_key(nodes[st["exporter"]].get("signing_key"), "%s's signing_key" % st["exporter"], membership.SIGNING_KEY_ALGS)
-    owner_alg, owner_hex = membership.typed_key(owner_key, "the owner's bundle key", membership.OWNER_KEY_ALGS)
-    taken = {hexkey for _, hexkey in membership.root_entries(root_key)}
-    taken |= {entry["key"] for entry in tip["owner_keys"]} | {tip["anchor_policy_key"]["key"]}
-    taken |= {node["signing_key"]["key"] for node in tip["nodes"] if "signing_key" in node}
-    require(owner_hex not in taken, "the owner's bundle key already has another role in this cluster")
     membership.verify_revocation(alg, key, message("peer", st), doc["peer_sig"], "peer bundle")
-    membership.verify_revocation(owner_alg, owner_hex, message("owner", st), doc["owner_sig"], "owner bundle")
     return Verified(st["exporter"], key, tip["epoch"], tip, chain, digests)
+
+
+def export(chain, *, root_key, site_id, exporter, target, purpose, session, now, sign):
+    """What `exporter` hands to the owner for `target`'s recovery: `chain`, its own published one, and its signature over the
+    statement. `sign(message)` gives r || s in hex. The result is judged here as the owner's machine and the recovering node
+    will judge it, so one they would refuse is not written."""
+    _in_window(session, now)
+    st = statement(site_id, exporter, target, purpose, session, chain)
+    doc = {"schema": EXPORT_SCHEMA, "statement": st, "chain": chain, "peer_sig": sign(message("peer", st))}
+    _from_peer(doc, root_key, None, None, ())
+    return membership.canonical(doc)
+
+
+def opened(raw, *, root_key, target, purpose, session):
+    """(the export `raw`, what it holds) on the owner's machine, for the operation the recovering node's console showed. This
+    machine knows no floor of that node's, and its clock proves nothing: the node judges both."""
+    doc = parse(raw, EXPORT_SCHEMA, EXPORT_KEYS)
+    for field, want in [("target", target), ("purpose", purpose)] + [(field, session[field]) for field in SESSION_KEYS]:
+        _made_for(doc["statement"], field, want)
+    return doc, _from_peer(doc, root_key, None, None, ())
+
+
+def verify(raw, *, owner_key, root_key, site_id, target, purpose, session, now, last_known, counter, records):
+    """The bundle `raw`, if it was made for this operation by a peer the chain lets authorize and passed by the owner.
+
+    `owner_key`: the owner's bundle key, a typed entry ({"alg", "key"}). `site_id`, `target`, `purpose`: this node's site,
+    its node ID and the command. `session`: what `held` gave. `now`: authenticated time, in seconds. `last_known`: the
+    newest manifest this node's disk still holds, or None. `counter`: the TPM counter's epoch, or None where it cannot be
+    read. `records`: the (epoch, manifest digest) of every record slot that still holds a valid record. None of these has a
+    default: a caller that has no floor says so."""
+    doc = parse(raw)
+    st = doc["statement"]
+    for field, want in (
+            ("site_id", site_id),
+            ("target", target),
+            ("purpose", purpose),
+            ("boot_id", session["boot_id"]),
+            ("nonce", session["nonce"]),
+            ("issued", session["issued"])):
+        _made_for(st, field, want)
+    _in_window(session, now)
+    one = _from_peer(doc, root_key, last_known, counter, records)
+    owner_alg, owner_hex = membership.typed_key(owner_key, "the owner's bundle key", membership.OWNER_KEY_ALGS)
+    no_other_role(owner_hex, one.tip, root_key)
+    membership.verify_revocation(owner_alg, owner_hex, message("owner", st), doc["owner_sig"], "owner bundle")
+    return one
 
 
 def quorum(verified):

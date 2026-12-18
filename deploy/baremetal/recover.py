@@ -5,6 +5,11 @@ source when only one other node is left (#199: 2 of {a, b, c, owner}).
     on the node, root at its console:
         python3 -Es -m deploy.baremetal.recover session --config /etc/regalia/node.json
             (prints this operation's session: a fresh nonce and the kernel's boot ID; good for SESSION_TTL seconds)
+    on each other node, root at its console, with what that printed:
+        python3 -Es -m deploy.baremetal.recover export --config /etc/regalia/node.json --site SITE --node-id b --purpose recover \\
+            --session SESSION --session-issued ISSUED --out A.export.json
+    on the owner's machine or the offline laptop: owner.py countersign, once for each export; it writes A.json and C.json
+    back on the node, root at its console:
         python3 -Es -m deploy.baremetal.recover apply --config /etc/regalia/node.json --bundle A.json --bundle C.json
             (or, with one other node left: --bundle A.json --one-source --owner-statement STATEMENT.json)
     on the owner's machine or the offline laptop (owner.py sign-recovery): the owner's statement for --one-source
@@ -359,6 +364,22 @@ def owner_check(node, signed, purpose, peer, now=None, boot_id=None):
     return check
 
 
+def export(node, site_id, target, purpose, session, issued, sign=None, now=None):
+    """This node's published chain for `target`'s recovery, signed with this node's TPM signing key (chainbundle.export): the
+    bytes of the export. `site_id`, `session` and `issued` are what the recovering node's `recover session` printed; its age is
+    judged by this node's own authenticated time. It reads, and changes nothing here."""
+    from deploy.baremetal import chainbundle, node as node_module
+    wanted = chainbundle.session_of(session, issued)
+    manifest = node.manifest()                           # the published chain, judged against this node's TPM anchor
+    chain = node_module.read_published(node.path(node_module.PUBLISHED))
+    root_key = node.cfg["root_key"]
+    require(membership.digest(verify_chain(chain, root_key)) == membership.digest(manifest),
+            "the published chain changed while it was read: export again")
+    seconds = now() if now else _authenticated_now(node)
+    return chainbundle.export(chain, root_key=root_key, site_id=site_id, exporter=node.node_id, target=target, purpose=purpose,
+                              session=wanted, now=seconds, sign=sign or node_module.node_beat_signer(node)._sign)
+
+
 def remains(node):
     """What this node's TPM still holds of its anchor (membership.HighWater.remains), read as root: a lock that made is given
     back to the owner of the state directory, or the node's own sync could not take it (#388)."""
@@ -451,6 +472,14 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="op", required=True)
     s = sub.add_parser("session", help="(root, on the node) a fresh session for this operation")
     s.add_argument("--config", required=True)
+    x = sub.add_parser("export", help="(root, on another node) this node's chain for a node that recovers, signed with this node's key")
+    x.add_argument("--config", required=True)
+    x.add_argument("--site", required=True, help="the recovering node's SITE, as `recover session` printed it there")
+    x.add_argument("--node-id", required=True, help="the node being recovered")
+    x.add_argument("--purpose", required=True, choices=("recover", "reanchor"), help="the command the bundle is for")
+    x.add_argument("--session", required=True, help="the SESSION it printed")
+    x.add_argument("--session-issued", type=int, required=True, help="the ISSUED time it printed")
+    x.add_argument("--out", required=True, help="a new file: carry it to the owner, who countersigns it (owner.py countersign)")
     a = sub.add_parser("apply", help="(root, at the node's console) recover this node's membership from its peers")
     a.add_argument("--config", required=True)
     a.add_argument("--bundle", action="append", default=[], metavar="BUNDLE.json",
@@ -480,10 +509,19 @@ def main(argv=None):
         if args.op == "session":
             with open("/proc/sys/kernel/random/boot_id") as f:
                 # issued by the same authenticated time the statement is later checked by
-                seconds = _authenticated_now(node_module.Node(cfg))
+                node = node_module.Node(cfg)
+                seconds = _authenticated_now(node)
                 session = new_session(os.path.join(cfg["run_dir"], SESSION_FILE), f.read().strip(), now=lambda: seconds)
-            print("SESSION %s ISSUED %d (good for %d s: the owner signs THIS one with owner.py sign-recovery --session SESSION "
-                  "--session-issued ISSUED)" % (session_id(session), session["issued"], SESSION_TTL))
+            print("SESSION %s ISSUED %d SITE %s (good for %d s: give THESE to `recover export` on each other node, and to the owner's "
+                  "countersign and sign-recovery, as --session, --session-issued and --site)"
+                  % (session_id(session), session["issued"], node.site["site"], SESSION_TTL))
+            return 0
+        if args.op == "export":
+            from deploy.baremetal import chainbundle
+            raw = export(node_module.Node(cfg), args.site, args.node_id, args.purpose, args.session, args.session_issued)
+            chainbundle.write(args.out, raw)
+            print("WRITTEN: %s, this node's chain for %s's %s; the owner must countersign it (owner.py countersign) before %s takes it"
+                  % (args.out, args.node_id, args.purpose, args.node_id))
             return 0
         from deploy.baremetal import chainbundle
         bundles = [chainbundle.read(path) for path in args.bundle]
