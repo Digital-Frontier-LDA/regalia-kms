@@ -2836,6 +2836,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         inline = _inline_script(cmd_words)
         if inline:
             script, child = inline
+            raw_script = script
             if mask:
                 script = _mask_cmdsubst(script)
             if cmd_temp_assigns:
@@ -2866,6 +2867,15 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         ))
                         in_rich[("array", vname)] = snaps
                         temp_arr_snaps[("array", vname)] = snaps
+                if mask and raw_script != script:
+                    _scan_code(
+                        raw_script, number, name,
+                        dict(floor_vars),
+                        dict(in_rich),
+                        assigned, findings, depth + 1, functions, call_stack,
+                        loop_stack=[],
+                        mask=False,
+                    )
                 _scan_code(
                     script, number, name,
                     dict(floor_vars),
@@ -2893,6 +2903,15 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         if prior is None:
                             rich_vars[("may_be_unset", vname)] = True
             else:
+                if mask and raw_script != script:
+                    _scan_code(
+                        raw_script, number, name,
+                        dict(floor_vars),
+                        dict(rich_vars),
+                        assigned, findings, depth + 1, functions, call_stack,
+                        loop_stack=[],
+                        mask=False,
+                    )
                 _scan_code(
                     script, number, name,
                     dict(floor_vars),
