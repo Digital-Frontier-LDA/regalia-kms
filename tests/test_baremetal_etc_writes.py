@@ -1707,10 +1707,11 @@ class EtcWrites(unittest.TestCase):
             any(f.path == "(unparsed)" and f.how == "unclosed command substitution" for f in found_unclosed),
             "expected (unparsed) unclosed command substitution, got %r" % (found_unclosed,),
         )
-        # Harmless control: must stay clean
-        self.assertEqual(
-            etc_writes.scan_shell('x="$(printf $\'a\\\')\'; echo ok)"\n', "test.sh"),
-            [],
+        # Under D-20261218-235, any unquoted $'...' in a command reports (unparsed) 'ANSI-C quoting not supported'
+        found_harmless = etc_writes.scan_shell('x="$(printf $\'a\\\')\'; echo ok)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found_harmless),
+            "expected ANSI-C quoting not supported for unquoted $'...' in cmdsubst, got %r" % (found_harmless,),
         )
 
     def test_no8b_double_dollar_before_single_quote(self):
@@ -1766,13 +1767,15 @@ class EtcWrites(unittest.TestCase):
         # Thread PRRT_kwDOUcLtQM7GI4AH (regression vs e1ed73be): escaped ' in $'...' must not hide trailing write
         found = etc_writes.scan_shell('x="$(printf $\'a\\\'\'; touch /etc/regalia/node.json; echo \'\')"\n', "test.sh")
         self.assertTrue(
-            any(f.path == "/etc/regalia/node.json" for f in found),
-            "expected /etc/regalia/node.json after $'a\\'' in cmdsubst, got %r" % (found,),
+            any(f.path == "/etc/regalia/node.json" for f in found)
+            and any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+            "expected /etc/regalia/node.json and ANSI-C quoting not supported, got %r" % (found,),
         )
-        # Clean counter-example
-        self.assertEqual(
-            etc_writes.scan_shell('x="$(printf $\'a\\\'\'; echo safe; echo \'\')"\n', "test.sh"),
-            [],
+        # Under D-20261218-235, even the echo-only $'...' form fails closed as (unparsed)
+        found_echo = etc_writes.scan_shell('x="$(printf $\'a\\\'\'; echo safe; echo \'\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found_echo),
+            "expected ANSI-C quoting not supported, got %r" % (found_echo,),
         )
 
     def test_cr834_nonws_ifs_empty_fields(self):
@@ -1829,69 +1832,39 @@ class EtcWrites(unittest.TestCase):
         )
 
     def test_d219_inline_script_ansic(self):
-        # Regression (D-20261218-219): bash -c $'...' inside $(...) and standalone must unwrap $'...'
-        found_sub = etc_writes.scan_shell('x="$(bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\')"\n', "test.sh")
-        self.assertTrue(
-            any(f.path == "/etc/regalia/node.json" for f in found_sub),
-            "expected /etc/regalia/node.json inside $(bash -c $'...'), got %r" % (found_sub,),
-        )
-        found_plain = etc_writes.scan_shell('bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n', "test.sh")
-        self.assertTrue(
-            any(f.path == "/etc/regalia/node.json" for f in found_plain),
-            "expected /etc/regalia/node.json inside bash -c $'...', got %r" % (found_plain,),
-        )
-        found_eval = etc_writes.scan_shell('eval $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n', "test.sh")
-        self.assertTrue(
-            any(f.path == "/etc/regalia/node.json" for f in found_eval),
-            "expected /etc/regalia/node.json inside eval $'...', got %r" % (found_eval,),
-        )
-        # Unsupported ANSI-C escapes (\x, \u, \c, octal) must fail closed as (unparsed)
-        for esc_cmd in (
+        # D-20261218-219 / D-20261218-235: unquoted $'...' in inline scripts fails closed as ANSI-C quoting not supported
+        for cmd in (
+            'x="$(bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\')"\n',
+            'bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n',
+            'eval $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n',
             'bash -c $\'\\x74ouch /etc/regalia/node.json\'\n',
             'bash -c $\'\\164ouch\'\n',
             'bash -c $\'\\u0074\'\n',
             'bash -c $\'\\cA\'\n',
             'eval $\'\\x41\'\n',
+            'x="$(bash -c $\'echo \\\'a\\\'; echo ok\')"\n',
         ):
-            found_esc = etc_writes.scan_shell(esc_cmd, "test.sh")
+            found = etc_writes.scan_shell(cmd, "test.sh")
             self.assertTrue(
-                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C inline script" for f in found_esc),
-                "expected unparsed ANSI-C inline script for %r, got %r" % (esc_cmd, found_esc),
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
             )
-        # Clean counter-examples (only echo, including simple supported escapes)
-        self.assertEqual(
-            etc_writes.scan_shell('x="$(bash -c $\'echo \\\'a\\\'; echo ok\')"\n', "test.sh"),
-            [],
-        )
-        self.assertEqual(
-            etc_writes.scan_shell('bash -c $\'echo \\\'a\\\'\\necho \\"b\\"\\t\\\\x\'\n', "test.sh"),
-            [],
-        )
-        self.assertEqual(
-            etc_writes.scan_shell('eval $\'echo \\\'a\\\'\'\n', "test.sh"),
-            [],
-        )
 
     def test_d219_inline_python_ansic(self):
-        # python3 -c $'...' must decode supported escapes and scan the Python body
-        found_py = etc_writes.scan_shell('python3 -c $\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n', "test.sh")
-        self.assertTrue(
-            any(f.path == "/etc/regalia/node.json" for f in found_py),
-            "expected /etc/regalia/node.json inside python3 -c $'...', got %r" % (found_py,),
-        )
-        found_esc = etc_writes.scan_shell('python3 -c $\'\\x70rint(1)\'\n', "test.sh")
-        self.assertTrue(
-            any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C python3 -c" for f in found_esc),
-            "expected unparsed ANSI-C python3 -c, got %r" % (found_esc,),
-        )
-        # Clean counter-example
-        self.assertEqual(
-            etc_writes.scan_shell('python3 -c $\'print(\\\'ok\\\')\'\n', "test.sh"),
-            [],
-        )
+        # D-20261218-219 / D-20261218-235: unquoted $'...' in python3 -c fails closed
+        for cmd in (
+            'python3 -c $\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+            'python3 -c $\'\\x70rint(1)\'\n',
+            'python3 -c $\'print(\\\'ok\\\')\'\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
+            )
 
     def test_d230_ansi_c_concat_and_u_inline(self):
-        # Leading, middle, and trailing ANSI-C concatenation in bash -c, eval, and u_inline (D-20261218-230)
+        # D-20261218-230 / D-20261218-235: leading, middle, trailing concat across bash/eval/python/u_inline
         for cmd in (
             'bash -c \'\'$\'touch /etc/regalia/node.json\'\n',
             'eval \'\'$\'touch /etc/regalia/node.json\'\n',
@@ -1900,63 +1873,42 @@ class EtcWrites(unittest.TestCase):
             'bash -c $\'echo ok;\'\';touch /etc/regalia/node.json\'\n',
             'eval $\'echo ok;\'\';touch /etc/regalia/node.json\'\n',
             'f() bash -c \'\'$\'touch /etc/regalia/node.json\'\n',
-        ):
-            found = etc_writes.scan_shell(cmd, "test.sh")
-            self.assertTrue(
-                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C inline script" for f in found),
-                "expected unparsed ANSI-C inline script for %r, got %r" % (cmd, found),
-            )
-        # Same for python3 -c
-        for cmd in (
             'python3 -c \'\'$\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
             'python3 -c \'x=1\'$\'\\n\'\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
             'python3 -c $\'x=1;\'\';open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
         ):
             found = etc_writes.scan_shell(cmd, "test.sh")
             self.assertTrue(
-                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C python3 -c" for f in found),
-                "expected unparsed ANSI-C python3 -c for %r, got %r" % (cmd, found),
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
             )
         # Clean counter-examples: $' inside quotes or after $$ must not trigger
-        self.assertEqual(etc_writes.scan_shell('bash -c "echo $\'ok\'"\n', "test.sh"), [])
+        self.assertEqual(etc_writes.scan_shell('echo "hello $\'world\'"\n', "test.sh"), [])
         self.assertEqual(etc_writes.scan_shell('bash -c \'echo $\'\n', "test.sh"), [])
         self.assertEqual(etc_writes.scan_shell('bash -c $$\'echo ok\'\n', "test.sh"), [])
 
     def test_d230_ansi_c_path_and_command_name(self):
-        # Sentinel regression: x="$(touch $'/etc/regalia/a\'b')"
-        found_path = etc_writes.scan_shell('x="$(touch $\'/etc/regalia/a\\\'b\')"\n', "test.sh")
-        self.assertTrue(
-            any(f.path == "/etc/regalia/a'b" for f in found_path),
-            "expected /etc/regalia/a'b finding for ANSI-C writer path, got %r" % (found_path,),
-        )
-        # Concatenated and unsupported-escape writer paths fail closed as (unparsed)
+        # D-20261218-230 / D-20261218-235: paths, redirections, command names, and Sentinel's $'bash' BLOCK
         for cmd in (
+            'x="$(touch $\'/etc/regalia/a\\\'b\')"\n',
+            'x="$($\'bash\' -c $\'touch /etc/regalia/node.json #\\\'\')"\n',
             'touch \'\'$\'/etc/regalia/node.json\'\n',
             'touch $\'/etc/regalia/\\x6eode.json\'\n',
-        ):
-            found = etc_writes.scan_shell(cmd, "test.sh")
-            self.assertTrue(
-                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C path" for f in found),
-                "expected unparsed ANSI-C path for %r, got %r" % (cmd, found),
-            )
-        # Command names: standalone decoded, concatenated fail closed (including u_inline/function header)
-        found_cmd = etc_writes.scan_shell('$\'touch\' /etc/regalia/node.json\n', "test.sh")
-        self.assertTrue(
-            any(f.path == "/etc/regalia/node.json" for f in found_cmd),
-            "expected /etc/regalia/node.json for $\'touch\', got %r" % (found_cmd,),
-        )
-        for cmd in (
+            'echo x > $\'/etc/regalia/node.json\'\n',
+            '$\'touch\' /etc/regalia/node.json\n',
             '\'\'$\'touch\' /etc/regalia/node.json\n',
             'f() \'\'$\'touch\' /etc/regalia/node.json\n',
+            'D=$\'/etc/regalia/node.json\'\n',
         ):
             found = etc_writes.scan_shell(cmd, "test.sh")
             self.assertTrue(
-                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C command name" for f in found),
-                "expected unparsed ANSI-C command name for %r, got %r" % (cmd, found),
+                any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
+                "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
             )
-        # Clean counter-examples
-        self.assertEqual(etc_writes.scan_shell('touch $\'/tmp/safe\\\'a\'\n', "test.sh"), [])
-        self.assertEqual(etc_writes.scan_shell('$\'echo\' ok\n', "test.sh"), [])
+        # Clean counter-examples: the two exact deploy/ IFS=$'\t' read lines, pure IFS=$'\t', and quoted $'
+        self.assertEqual(etc_writes.scan_shell('IFS=$\'\\t\'\n', "test.sh"), [])
+        self.assertEqual(etc_writes.scan_shell('while IFS=$\'\\t\' read -r p y m u g s n l; do echo "$p"; done\n', "test.sh"), [])
+        self.assertEqual(etc_writes.scan_shell('while IFS=$\'\\t\' read -r s kind; do echo "$s"; done\n', "test.sh"), [])
         self.assertEqual(etc_writes.scan_shell('touch "/tmp/$\'safe\'"\n', "test.sh"), [])
 
 
