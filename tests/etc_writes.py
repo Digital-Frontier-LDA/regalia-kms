@@ -1806,10 +1806,43 @@ def _split_words(text):
     return words
 
 
+_ANSI_C_SIMPLE = {"'": "'", "\\": "\\", '"': '"', "n": "\n", "t": "\t"}
+
+
+def _decode_ansi_c_word(w):
+    """If `w` starts with `$'`, return `(decoded, True)` for a complete ANSI-C word using only
+    `\\'`, `\\\\`, `\\"`, `\\n`, `\\t`; return `(None, False)` for any other escape (e.g. `\\x`,
+    `\\u`, `\\c`, octal), trailing concatenation, or unclosed quote; return `None` otherwise."""
+    if not w.startswith("$'"):
+        return None
+    end, closed = _skip_ansi_c_quoted(w, 0)
+    if not closed or end != len(w):
+        return None, False
+    out, i, inner_end = [], 2, end - 1
+    while i < inner_end:
+        c = w[i]
+        if c == "\\":
+            if i + 1 >= inner_end:
+                return None, False
+            nxt = w[i + 1]
+            if nxt not in _ANSI_C_SIMPLE:
+                return None, False
+            out.append(_ANSI_C_SIMPLE[nxt])
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out), True
+
+
 def _inline_script(words):
     """(script, isolated) a command runs as shell code from its words, or None. A shell's -c argument runs in a child
-    shell (isolated=True); eval's words run in the current shell (isolated=False) (regalia-kms-r1s.7)."""
+    shell (isolated=True); eval's words run in the current shell (isolated=False) (regalia-kms-r1s.7).
+    Returns (None, isolated) when an ANSI-C `$'...'` word contains an unsupported escape or is unclosed."""
     def unquote(w):
+        dec = _decode_ansi_c_word(w)
+        if dec is not None:
+            return dec[0]
         if len(w) >= 2 and w[0] == w[-1] and w[0] == "'":
             return w[1:-1]
         if len(w) >= 2 and w[0] == w[-1] and w[0] == '"':
@@ -1825,7 +1858,10 @@ def _inline_script(words):
     while rest and (rest[0] in WRAPPERS or _ASSIGNMENT.fullmatch(rest[0])):
         rest = rest[1:]
     if rest and rest[0] == "eval":
-        return " ".join(unquote(w) for w in rest[1:]), False
+        parts = [unquote(w) for w in rest[1:]]
+        if any(p is None for p in parts):
+            return None, False
+        return " ".join(parts), False
     return None
 
 
@@ -1841,6 +1877,9 @@ def _inline_python(words, variables, assigned):
         if re.fullmatch(r"-[A-Za-z]*c", w.strip("\"'")) and any(
                 os.path.basename(x.strip("\"'")) in PYTHONS for x in words[:i]):
             raw = words[i + 1]
+            dec = _decode_ansi_c_word(raw)
+            if dec is not None:
+                return ([dec[0]] if dec[1] else [None]), False
             if raw and raw[0] == "'":
                 if len(raw) < 2 or raw[-1] != "'":
                     return [], False
@@ -2972,14 +3011,24 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         u_inline = _inline_script(u_words)
         if u_inline:
             u_script, _ = u_inline
-            _scan_code(u_script, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
-                       functions, call_stack, loop_stack=[])
+            if u_script is None:
+                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed ANSI-C inline script")
+                if f not in findings:
+                    findings.append(f)
+            else:
+                _scan_code(u_script, number, name, dict(floor_vars), dict(rich_vars), assigned, findings, depth + 1,
+                           functions, call_stack, loop_stack=[])
 
     def scan_inline(cmd_words, cmd_temp_assigns):
         # a shell's -c script (sh -c '...', chroot "$R" bash -c "...") runs in a child scope (isolated=True);
         # eval's words run in this same scope (isolated=False), after the command's own redirections are judged
         # (the shell opens redirections before running eval's body, df4f54e read quoted text as code, regalia-kms-r1s.7)
         inline = _inline_script(cmd_words)
+        if inline and inline[0] is None:
+            f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed ANSI-C inline script")
+            if f not in findings:
+                findings.append(f)
+            inline = None
         if inline:
             script, child = inline
             raw_script = script
@@ -3080,6 +3129,11 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
             if f not in findings:
                 findings.append(f)
         for py_body in py_bodies:
+            if py_body is None:
+                f = Finding(name, number, "(unparsed)", "(unparsed)", "unparsed ANSI-C python3 -c")
+                if f not in findings:
+                    findings.append(f)
+                continue
             try:
                 py_findings = scan_python_tree({name: py_body})
             except (AssertionError, SyntaxError, ValueError):
