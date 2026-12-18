@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import unittest.mock
@@ -477,11 +478,16 @@ class Session(Case):
         self.fresh()
         module.consume(self.path, self.session, "boot-1", lambda: T0 + recover.SESSION_TTL + 1)
 
+    def another_session(self):
+        """Another session put at the path by something that does not take the lock."""
+        self.put_in(m.canonical({"nonce": os.urandom(16).hex(), "boot_id": "boot-1", "issued": T0}))
+
     def test_a_session_replaced_while_it_is_consumed_is_not_taken_for_this_one(self):
+        """`recover session` waits for the lock (the next test). The check stays for a writer that does not."""
         fsync = os.fsync
 
         def swapped(fd):
-            recover.new_session(self.path, "boot-1", now=lambda: T0)
+            self.another_session()
             fsync(fd)
 
         def scenario(module):
@@ -491,6 +497,78 @@ class Session(Case):
         self.refused("another session took this one's place", scenario, chainbundle)
         self.assertNotEqual(chainbundle.held(self.path, "boot-1", lambda: T0), self.session)    # the other one is left, unused
         scenario(mutant(("_read(path) == session", "True")))
+
+    def new_session_while(self, boundary):
+        """`recover session` started from inside `boundary(hook)`, which calls `hook` while it holds the session's lock.
+        Returns (the new session, whether it was written before the lock was given back). Nothing here waits for a time:
+        the hook goes on once the writer has asked for the lock, or has written without it."""
+        exclusive, moved, made, early = m._exclusive, threading.Event(), [], []
+
+        def write():
+            try:
+                made.append(recover.new_session(self.path, "boot-1", now=lambda: T0 + 5))
+            finally:
+                moved.set()
+        writer = threading.Thread(target=write, daemon=True)
+
+        def asked(lock_path):
+            if threading.current_thread() is writer:
+                self.assertEqual(lock_path, self.path + ".lock")
+                moved.set()
+            return exclusive(lock_path)
+
+        def hook():
+            if not writer.ident:
+                writer.start()
+                self.assertTrue(moved.wait(60), "recover session neither asked for the lock nor wrote")
+                early.append(bool(made))
+        with unittest.mock.patch.object(m, "_exclusive", side_effect=asked):
+            boundary(hook)
+            writer.join(60)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual((len(made), len(early)), (1, 1))
+        return made[0], early[0]
+
+    def test_a_session_made_between_the_last_check_and_the_removal_is_kept(self):
+        """Without the shared lock the new session lands on the path consume() is about to remove, and is lost with it."""
+        unlink = os.unlink
+
+        def consuming(hook):
+            def removing(path, *args, **kw):
+                if os.fspath(path) == self.path:
+                    hook()
+                return unlink(path, *args, **kw)
+            with unittest.mock.patch.object(os, "unlink", side_effect=removing):
+                chainbundle.consume(self.path, self.session, "boot-1", lambda: T0)
+        first = self.session
+        made, early = self.new_session_while(consuming)
+        self.assertFalse(early, "recover session wrote while consume() held the lock")
+        self.assertEqual(chainbundle.held(self.path, "boot-1", lambda: T0 + 60), made)          # there, whole and unused
+        self.assertEqual(self.marks(), [self.path + chainbundle.USED + "." + first["nonce"]])   # and only the first is used
+
+    def test_a_session_is_never_read_while_it_is_being_written(self):
+        """held() reads under the same lock, so a new session is seen whole or not yet."""
+        read = chainbundle._read
+
+        def holding(hook):
+            def reading(path):
+                hook()
+                return read(path)
+            with unittest.mock.patch.object(chainbundle, "_read", side_effect=reading):
+                self.assertEqual(chainbundle.held(self.path, "boot-1", lambda: T0), self.session)
+        made, early = self.new_session_while(holding)
+        self.assertFalse(early, "recover session wrote while held() had the lock")
+        self.assertEqual(chainbundle.held(self.path, "boot-1", lambda: T0 + 60), made)
+
+    def test_the_session_s_lock_is_never_taken_through_a_link(self):
+        target = os.path.join(self.d, "elsewhere")
+        if os.path.lexists(self.path + ".lock"):
+            os.unlink(self.path + ".lock")
+        os.symlink(target, self.path + ".lock")
+        before = pathlib.Path(self.path).read_bytes()
+        self.refused("is a symbolic link", recover.new_session, self.path, "boot-1", now=lambda: T0 + 5)
+        self.assertFalse(os.path.lexists(target))
+        self.assertEqual(pathlib.Path(self.path).read_bytes(), before)
 
     def test_the_mark_is_read_back_before_the_first_change(self):
         unlink = os.unlink
