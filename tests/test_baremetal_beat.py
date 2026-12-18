@@ -12,6 +12,7 @@ from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
 import tests.test_baremetal_heartbeat as hbt
 from tests.test_baremetal_membership_v4 import NODE_KEYS, OWNER_KEYS, manifest4, nodes4, p256_sig, pub
+from tests.test_baremetal_membership_v5 import single5
 
 T0 = hbt.T0
 
@@ -276,6 +277,41 @@ class Proposing(Case):
         self.assertIsNone(self.proposers["c"].due(man, self.now))
         self.assertNotIn(m.OWNER, beat.counting_nodes(self.man))
         self.assertEqual(len(OWNER_KEYS), 3)
+
+
+class SoleSigner(Case):
+    """regalia-kms-131: under the single-node profile the node alone signs its heartbeats (beat.cosigners_needed
+    0), so its due is the base itself: the jitter exists only to keep several proposers from colliding, and a draw
+    made for a multi-node manifest must not delay the sole signer a later manifest makes it."""
+
+    def proposer(self, man, value):
+        p = self.nodes["a"]
+        return beat.Proposer("a", lambda: man, p.freshness, self.clock, p.signer,
+                             lambda peer, body, signature: None, self.events.append, rand=lambda: value)
+
+    def test_a_sole_signer_is_due_at_the_base_with_no_jitter(self):
+        solo = single5(1, "")
+        for value in (0.0, 0.5, 0.99999):
+            with self.subTest(value):
+                self.assertEqual(self.proposer(solo, value).due(solo, self.now), self.now)
+
+    def test_a_multi_node_still_takes_its_jitter(self):
+        for value in (0.0, 0.5, 0.99999):
+            with self.subTest(value):
+                self.assertEqual(self.proposer(self.man, value).due(self.man, self.now), self.now + int(value * 30))
+
+    def test_a_draw_made_for_a_multi_node_manifest_does_not_delay_the_sole_signer(self):
+        solo = single5(1, "")
+        p = self.proposer(self.man, 0.999)
+        self.assertEqual(p.due(self.man, self.now), self.now + 29)          # the multi-node draw
+        self.assertEqual(p.due(solo, self.now), self.now)                   # the same proposer, alone: no jitter
+
+    def test_a_sole_signer_who_holds_a_heartbeat_is_due_one_interval_after_its_issue(self):
+        solo = single5(1, "")
+        p = self.proposer(solo, 0.999)
+        body = self.body(man=solo, issued=self.now - 100)
+        p.freshness.accept({"heartbeat": body, "signatures": [self.proposal("a", body)]}, solo)
+        self.assertEqual(p.due(solo, self.now), self.now - 100 + beat.BEAT_INTERVAL_S)
 
 
 class FakeStore:

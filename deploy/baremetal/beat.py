@@ -156,12 +156,18 @@ class Proposer:
         return max(1, seconds * self.interval // BEAT_INTERVAL_S)
 
     def due(self, manifest, now):
-        """When this node should propose next (seconds), or None if it never does under `manifest`."""
+        """When this node should propose next (seconds), or None if it never does under `manifest`. The sole signer
+        (beat.cosigners_needed 0) takes no jitter: there is no other proposer to collide with, and its own lease
+        waits on this signature (regalia-kms-131)."""
         order = counting_nodes(manifest)
         if self.node_id not in order:
             return None
-        if self.jitter is None:
-            self.jitter = int(self.rand() * self.scaled(JITTER_S))
+        if cosigners_needed(manifest) == 0:
+            jitter = 0
+        else:
+            if self.jitter is None:
+                self.jitter = int(self.rand() * self.scaled(JITTER_S))
+            jitter = self.jitter
         rank = order.index(self.node_id)
         held = self.freshness.held()
         digest = membership.digest(manifest)
@@ -174,7 +180,7 @@ class Proposer:
             body = None
         if body is not None:
             base = heartbeat.parse_time(body["issued_at"], "issued_at")
-        return max(base + self.interval + rank * self.scaled(TAKEOVER_S) + self.jitter, self.not_before)
+        return max(base + self.interval + rank * self.scaled(TAKEOVER_S) + jitter, self.not_before)
 
     def step(self):
         """Propose if it is this node's turn. Returns the accepted envelope, or None."""
