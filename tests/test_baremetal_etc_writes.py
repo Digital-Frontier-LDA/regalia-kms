@@ -1568,6 +1568,21 @@ class EtcWrites(unittest.TestCase):
                     "unexpected (unparsed) finding for %s: %r" % (label, found),
                 )
 
+    def test_cr5_capped_systemctl_unresolved_root(self):
+        a_vals = " ".join("v%d" % i for i in range(20))
+        b_vals = " ".join("w%d" % i for i in range(20))
+        prefix = "a=(%s)\nb=(%s)\n" % (a_vals, b_vals)
+        found = etc_writes.scan_shell(prefix + 'systemctl --root=/mnt "$X" enable x.service "${a[@]}" "${b[@]}"\n', "test.sh")
+        self.assertTrue(found, "expected finding for capped systemctl with unresolved later word, got []")
+        self.assertEqual(
+            etc_writes.scan_shell(prefix + 'systemctl --root=/mnt "$X" status x.service "${a[@]}" "${b[@]}"\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell(prefix + 'systemctl --root=/mnt --quiet enable x.service "${a[@]}" "${b[@]}"\n', "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
