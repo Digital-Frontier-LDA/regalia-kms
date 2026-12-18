@@ -1582,6 +1582,16 @@ class EtcWrites(unittest.TestCase):
             etc_writes.scan_shell(prefix + 'systemctl --root=/mnt --quiet enable x.service "${a[@]}" "${b[@]}"\n', "test.sh"),
             [],
         )
+        # Array with an unresolved element must still count as possible --root
+        self.assertTrue(
+            etc_writes.scan_shell("a=(%s \"$U\")\nb=(%s)\nsystemctl --root=/mnt --quiet enable x.service \"${a[@]}\" \"${b[@]}\"\n" % (a_vals, b_vals), "test.sh"),
+            "expected finding for capped systemctl with array containing unresolved element",
+        )
+        # Array containing --root=/ must still be reported
+        self.assertTrue(
+            etc_writes.scan_shell("a=(%s --root=/)\nb=(%s)\nsystemctl --root=/mnt --quiet enable x.service \"${a[@]}\" \"${b[@]}\"\n" % (a_vals, b_vals), "test.sh"),
+            "expected finding for capped systemctl with array containing --root=/",
+        )
 
     def test_cr5_inline_masked_child_script(self):
         found = etc_writes.scan_shell('bash -c "echo $(printf x); echo \\"\\$(touch /etc/regalia/node.json)\\""\n', "test.sh")

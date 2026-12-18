@@ -1825,7 +1825,7 @@ def _expanded_choices(word, variables, assigned, _cap=None):
     return choices or [(None,)]
 
 
-def _systemctl_capped_verbs(per_args):
+def _systemctl_capped_verbs(per_args, known_complete=frozenset()):
     """Fail-safe fallback when the RICH systemctl argv product exceeds its cap (regalia-kms-jm0l): return every
     writing verb appearing in any argument choice unless every combination is guaranteed to pass --runtime,
     --image, or a non-root --root= before any -- and with no later --root option. Tracks whether a preceding
@@ -1910,14 +1910,17 @@ def _systemctl_capped_verbs(per_args):
                 seen = True
         return seen and not _is_this_host_root(root)
 
-    def _may_set_root(per_word):
-        return any(any(tok is None or tok == "--root" or tok.startswith("--root=") for tok in w)
-                   for w in per_word)
+    def _may_set_root(per_word, pos):
+        allow_none = pos not in known_complete
+        return any(
+            any((allow_none and tok is None) or (tok is not None and (tok == "--root" or tok.startswith("--root="))) for tok in w)
+            for w in per_word
+        )
 
     states = {False}
     for idx, per_word in enumerate(per_args):
         if (all(_choice_other_root(w, ev) for ev in states for w in per_word)
-                and not any(_may_set_root(pw) for pw in per_args[idx + 1:])):
+                and not any(_may_set_root(pw, j) for j, pw in enumerate(per_args[idx + 1:], idx + 1))):
             return []
         if _may_end_opts(per_word):
             break
@@ -3157,7 +3160,17 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                     break
                 arg_lists = [prefix + list(w) for prefix in arg_lists for w in per_word]
             if capped:
-                verbs.extend(_systemctl_capped_verbs(per_args))
+                known_complete = set()
+                for i, raw in enumerate(words[1:]):
+                    if raw.startswith('"') == raw.endswith('"'):
+                        am = re.fullmatch(r'"?\$\{([A-Za-z_][A-Za-z0-9_]*)\[[@*]\]\}"?', raw)
+                        if am:
+                            arr = rich_vars.get(("array", am.group(1)))
+                            if (arr is not None and not rich_vars.get(("truncated_array", am.group(1)))
+                                    and not rich_vars.get(("truncated", am.group(1)))
+                                    and all(el[1] for snap in arr for slot in snap for el in slot)):
+                                known_complete.add(i)
+                verbs.extend(_systemctl_capped_verbs(per_args, known_complete))
             else:
                 for argv in arg_lists:
                     verbs.append(systemctl_writes(argv))
