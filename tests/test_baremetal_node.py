@@ -18,6 +18,7 @@ from deploy.baremetal import membership as m
 from deploy.baremetal import bootnet, node, sitecfg, wgsvc
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_replacement as rt
+from tests.test_baremetal_membership_v4 import NODE_KEYS, ed25519, pub, typed
 
 ROOT = hbt.pub(hbt.ROOT)
 SITE = {"schema": sitecfg.SCHEMA, "site": "site-a", "host_ipv4": "192.0.2.10", "kms_port": 8443, "ssh_port": 22,
@@ -61,6 +62,29 @@ class Case(unittest.TestCase):
         with self.assertRaises(m.Refused) as caught:
             fn(*args, **kw)
         self.assertIn(reason, str(caught.exception))
+
+
+class OwnerBundleKey(Case):
+    """node.json's owner_bundle_key (regalia-kms-fvg): the one key that passes a membership bundle, pinned as the root is."""
+    KEY = pub(ed25519(77))
+
+    def test_a_node_starts_with_it_and_without_it(self):
+        self.assertNotIn("owner_bundle_key", node.validate(dict(self.cfg)))
+        self.assertEqual(node.validate(dict(self.cfg, owner_bundle_key=self.KEY))["owner_bundle_key"], self.KEY)
+        self.assertEqual(self.node(owner_bundle_key=self.KEY).cfg["owner_bundle_key"], self.KEY)
+
+    def test_anything_but_one_ed25519_key_in_lower_case_hex_is_refused(self):
+        for label, value in (("null", None), ("empty", ""), ("capitals", self.KEY.upper()), ("a digit short", self.KEY[:-1]),
+                             ("a digit more", self.KEY + "0"), ("a line end", self.KEY + "\n"), ("a typed entry", typed(ed25519(77))),
+                             ("a list", [self.KEY]), ("a P-256 key", pub(NODE_KEYS["a"])), ("a number", 7)):
+            with self.subTest(label):
+                self.refused("owner_bundle_key", node.validate, dict(self.cfg, owner_bundle_key=value))
+
+    def test_it_is_not_the_root_key(self):
+        other = pub(ed25519(78))
+        for root in (self.KEY, [other, self.KEY], [self.KEY, typed(NODE_KEYS["a"])]):
+            with self.subTest(root=root):
+                self.refused("owner_bundle_key", node.validate, dict(self.cfg, root_key=root, owner_bundle_key=self.KEY))
 
 
 class Configuration(Case):

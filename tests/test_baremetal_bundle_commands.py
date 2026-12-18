@@ -2,10 +2,12 @@
 
 chainbundle's own tests show what one bundle and a quorum of them must be. These show what the COMMANDS do with it: the
 session is used up after the typed phrase and before the first change, so the same bytes never run twice in one boot; every
-refusal is recorded and changes nothing; and a raw chain from a peer is no longer taken. The cases in Both run for each."""
+refusal is recorded and changes nothing; a raw chain from a peer is no longer taken; and one peer is enough only with the
+owner's own statement beside its bundle (#387). The cases in Both run for each command."""
 import contextlib
 import copy
 import errno
+import hashlib
 import io
 import json
 import os
@@ -21,7 +23,7 @@ from deploy.baremetal import chainbundle, membership as m, reanchor, recover
 import tests.test_baremetal_chainbundle as cb
 from tests.test_baremetal_heartbeat import FakeTpm
 from tests.test_baremetal_membership import ROOT, ROOT_PUB, sign
-from tests.test_baremetal_membership_v4 import OWNER_KEYS, typed
+from tests.test_baremetal_membership_v4 import OWNER_KEYS, STRANGER, manifest4, nodes4, typed
 from tests.test_baremetal_membership_v5 import single5
 
 T0 = cb.T0
@@ -55,6 +57,10 @@ class Fixture(cb.Case):
             self.store.commit(envelope)
         os.unlink(self.membership)
         self.asked, self.at_change, self.kill = [], [], False
+        self.shown, self.said = [], io.StringIO()                  # what stood on the console when each phrase was asked for
+        self.bundle_key = typed(cb.BUNDLE_KEY)["key"]               # node.json's owner_bundle_key; None: the field is not there
+        self.answering = []                                         # the other nodes that answer over the service tunnel
+        pathlib.Path(self.d, "boot_id").write_text("boot-1\n")
         self.new_session()
 
     def highwater(self, policy=None, define_policy=None):
@@ -67,9 +73,27 @@ class Fixture(cb.Case):
         return [name for name in sorted(os.listdir(self.d)) if name.startswith(recover.SESSION_FILE + chainbundle.USED)]
 
     def node(self):
-        cfg = {"node_id": self.NODE, "root_key": ROOT_PUB, "run_dir": self.d, "owner_bundle_key": typed(cb.BUNDLE_KEY)}
+        cfg = {"node_id": self.NODE, "root_key": ROOT_PUB, "run_dir": self.d}
+        if self.bundle_key is not None:
+            cfg["owner_bundle_key"] = self.bundle_key
         return types.SimpleNamespace(node_id=self.NODE, cfg=cfg, site={"site": "site-b"}, store=lambda: self.store,
                                      anchor=lambda **kw: self.hw, path=lambda name: os.path.join(self.d, name))
+
+    @contextlib.contextmanager
+    def host(self):
+        """The node's own parts stood in for: its configuration, the kernel's boot ID, authenticated time and its tunnel."""
+        node, real_open = self.node(), open
+
+        def opened(path, *args, **kw):
+            return real_open(self.d + "/boot_id" if path == "/proc/sys/kernel/random/boot_id" else path, *args, **kw)
+        with unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
+                unittest.mock.patch("deploy.baremetal.node.load", return_value=node.cfg), \
+                unittest.mock.patch("deploy.baremetal.node.publish"), \
+                unittest.mock.patch.object(recover, "_authenticated_now", return_value=NOW), \
+                unittest.mock.patch.object(recover, "second_node_answers", side_effect=lambda *given: list(self.answering)), \
+                unittest.mock.patch("builtins.open", side_effect=opened), \
+                contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said):
+            yield
 
     def first_change(self):
         """Called where the command makes its first change: what the session looks like by then, and the crash."""
@@ -80,6 +104,7 @@ class Fixture(cb.Case):
     def answer(self, phrase):
         def typed_phrase(prompt):
             self.asked.append(prompt.split("Type exactly: ", 1)[1].split("\n", 1)[0])
+            self.shown.append(self.said.getvalue() + prompt)
             return self.asked[-1] if phrase is None else phrase
         return typed_phrase
 
@@ -111,14 +136,11 @@ class RecoverFixture(Fixture):
         return subprocess.CompletedProcess(cmd, 0, json.dumps(out) + "\n", "")
 
     def apply(self, phrase=None, **kw):
-        node = self.node()
-        with unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
-                unittest.mock.patch("deploy.baremetal.node.load", return_value=node.cfg), \
-                unittest.mock.patch("deploy.baremetal.node.publish"):
+        with self.host():
             return recover.apply(CONFIG, {}, typed=self.answer(phrase), run=self.runner, now=lambda: NOW, boot_id="boot-1", **kw)
 
-    def operate(self, raws, phrase=None):
-        self.apply(phrase, bundles=list(raws))
+    def operate(self, raws, phrase=None, signed=None):
+        self.apply(phrase, bundles=list(raws), one_source=signed)
 
     def events(self):
         return self.trail
@@ -136,12 +158,11 @@ class ReanchorFixture(Fixture):
         for directory in (self.esp, self.esp + "/EFI", self.esp + "/EFI/regalia"):
             os.chmod(directory, 0o755)
         pathlib.Path(reanchor.esp_chain_path(self.esp)).write_bytes(m.canonical(self.chain[:2]))
-        pathlib.Path(self.d, "boot_id").write_text("boot-1\n")
 
     def state(self):
         return super().state() + (self.content(reanchor.esp_chain_path(self.esp)),)
 
-    def operate(self, raws, phrase=None):
+    def operate(self, raws, phrase=None, signed=None):
         """The program, its refusal raised with what it said."""
         argv = ["--membership", self.membership, "--root-key", ROOT_PUB, "--tpm-index", "0x1500016", "--node-id", self.NODE,
                 "--audit-log", self.d + "/audit.jsonl", "--esp", self.esp, "--node-config", CONFIG]
@@ -149,7 +170,13 @@ class ReanchorFixture(Fixture):
             path = pathlib.Path(self.d, "bundle-%d.json" % number)
             path.write_bytes(raw)
             argv += ["--bundle", str(path)]
-        node, real_open, write_esp, said = self.node(), open, reanchor.write_esp, io.StringIO()
+        if signed is not None:
+            path = pathlib.Path(self.d, "statement.json")
+            path.write_text(json.dumps(signed))
+            argv += ["--one-source", "--owner-statement", str(path)]
+        write_esp = reanchor.write_esp
+        self.said.seek(0)
+        self.said.truncate()
 
         class OwnerWritten:                                          # the define policy has its own tests (#242)
             def __init__(self, path, node_id):
@@ -164,25 +191,17 @@ class ReanchorFixture(Fixture):
             def reader(self):
                 return reanchor.node_policy(None, "b")()
 
-        def opened(path, *args, **kw):
-            return real_open(self.d + "/boot_id" if path == "/proc/sys/kernel/random/boot_id" else path, *args, **kw)
-
         def written(esp, envelopes):                                 # the ESP is the re-anchor's first change
             self.first_change()
             return write_esp(esp, envelopes)
-        with unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
-                unittest.mock.patch("deploy.baremetal.node.load", return_value=node.cfg), \
-                unittest.mock.patch.object(recover, "_authenticated_now", return_value=NOW), \
-                unittest.mock.patch.object(reanchor, "NodePolicies", OwnerWritten), \
-                unittest.mock.patch.object(reanchor, "write_esp", side_effect=written), \
-                unittest.mock.patch("builtins.open", side_effect=opened), \
-                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        with self.host(), unittest.mock.patch.object(reanchor, "NodePolicies", OwnerWritten), \
+                unittest.mock.patch.object(reanchor, "write_esp", side_effect=written):
             status = reanchor.main(argv, ask=self.answer(phrase), active=lambda: [],
                                    highwater=lambda index, tcti, policy=None, define_policy=None, lock_path=None:
                                    self.highwater(policy, define_policy))
         if status == 1:
-            raise m.Refused(said.getvalue())
-        self.assertEqual(status, 0, said.getvalue())
+            raise m.Refused(self.said.getvalue())
+        self.assertEqual(status, 0, self.said.getvalue())
 
     def events(self):
         raw = self.content(self.d + "/audit.jsonl")
@@ -267,16 +286,117 @@ class Both:
         other = {"recover": "reanchor", "reanchor": "recover"}[self.PURPOSE]
         self.assert_denied("the bundle's purpose is %s" % other, self.state(), 0, self.operate, self.raws(purpose=other))
 
+    # ---- the owner's bundle key, from node.json ----
+
+    def test_the_prompt_shows_the_bundle_key_s_fingerprint(self):
+        """A key someone changed in node.json can be noticed by the operator, who holds the right one on paper."""
+        self.operate(self.raws())
+        self.assertIn(hashlib.sha256(bytes.fromhex(self.bundle_key)).hexdigest(), self.shown[0])
+
+    def test_a_node_without_the_bundle_key_refuses_and_names_the_field(self):
+        raws, before, key = self.raws(), self.state(), self.bundle_key
+        self.bundle_key = None
+        self.assert_denied("owner_bundle_key", before, 0, self.operate, raws)
+        self.assert_denied("owner_bundle_key", before, 0, self.operate, raws[:1], signed=self.statement())
+        self.assertEqual(self.marks(), [])
+        self.bundle_key = key                                        # the control: the same bundles, once it is configured
+        self.operate(raws)
+        self.assert_done()
+
+    def test_a_bundle_key_with_another_role_is_refused(self):
+        self.bundle_key = typed(OWNER_KEYS[0])["key"]
+        raws = [self.bundle(name, purpose=self.PURPOSE, owner=OWNER_KEYS[0]) for name in ("a", "c")]
+        self.assert_denied("already has another role", self.state(), 0, self.operate, raws)
+
+    # ---- one peer, with the owner's own statement (#387) ----
+
+    def statement(self, key=OWNER_KEYS[0], **change):
+        """The owner's statement beside a bundle of a's, signed AFTER `change`, so only the check of that field refuses it."""
+        st = recover.statement(self.PURPOSE, self.NODE, self.m3, recover.session_id(self.session), T0 + 300, peer="a")
+        st.update(change)
+        return {"statement": st, "key": typed(key)["key"], "sig": key.sign(recover.message(st)).hex()}
+
+    def one_peer(self, signed, raws=None, **kw):
+        self.operate(self.raws("a") if raws is None else raws, signed=signed, **kw)
+
+    def test_one_peer_s_bundle_and_the_owner_s_statement_recover_the_node(self):
+        self.one_peer(self.statement())
+        self.assertEqual(self.store.load(), self.m3)
+        self.assertEqual((self.last()["event"], self.last()["outcome"], self.last()["epoch"]), (self.PURPOSE, "ALLOW", 3))
+        self.assertIn("a", self.last()["sources"])
+        self.assertNotIn("c", self.last()["sources"])
+        self.assertTrue("one_source" in self.last() or "owner" in self.last()["sources"])       # recover's way, or reanchor's
+        self.assertEqual((self.at_change, len(self.asked)), ([(False, 1)], 1))
+
+    def test_neither_of_the_two_stands_in_for_the_other(self):
+        before = self.state()
+        self.assert_denied("a majority of the cluster's designed nodes", before, 0, self.operate, self.raws("a"))
+        self.assert_denied("exactly one", before, 0, self.one_peer, self.statement(), raws=[])
+        self.assert_denied("exactly one", before, 0, self.one_peer, self.statement(), raws=self.raws())
+        # the bundle key's signature is no statement, and the owner's approval key does not pass a bundle
+        self.assert_denied("not one of the tip manifest's owner_keys", before, 0, self.one_peer, self.statement(key=cb.BUNDLE_KEY))
+        self.assert_denied("owner bundle", before, 0, self.one_peer, self.statement(),
+                           raws=[self.bundle("a", purpose=self.PURPOSE, owner=OWNER_KEYS[0])])
+        self.assert_denied("peer bundle", before, 0, self.one_peer, self.statement(),
+                           raws=[self.bundle("a", purpose=self.PURPOSE, peer=STRANGER)])
+        self.assertEqual(self.marks(), [])
+        self.one_peer(self.statement())                              # the control: both, and nothing was used up before
+        self.assertEqual(self.store.load(), self.m3)
+
+    def test_the_bundle_and_the_statement_name_the_same_operation(self):
+        """One mismatch at a time, each side validly signed for what it says."""
+        rival = manifest4(3, m.digest(self.m2), nodes4(), issued_at="2026-10-04T11:30:00Z", policy_version="p3")
+        before = self.state()
+        for label, change, reason in (
+                ("peer", {"peer": "c"}, "the statement is for the chain c gave, not a's"),
+                ("target", {"node_id": "c"}, "the statement is for node c"),
+                ("purpose", {"purpose": {"recover": "reanchor", "reanchor": "recover"}[self.PURPOSE]}, "the statement is for re"),
+                ("epoch", {"epoch": 2, "tip_digest": m.digest(self.m2)}, "the statement is over epoch 2"),
+                ("tip", {"tip_digest": m.digest(rival)}, "the statement is over epoch 3"),
+                ("session", {"session": "00ff" * 8 + ":boot-1"}, "the statement is for another operation")):
+            with self.subTest(label):
+                self.assert_denied(reason, before, 0, self.one_peer, self.statement(**change))
+        self.assertEqual(self.marks(), [])
+
+    def test_a_statement_that_names_no_peer_is_refused(self):
+        """The older form: it says which tip, and not who gave it."""
+        st = {k: v for k, v in self.statement()["statement"].items() if k != "peer"}
+        older = {"recover": b"regalia-recover/v1\0", "reanchor": b"regalia-reanchor/v1\0"}[self.PURPOSE] + m.canonical(st)
+        signed = {"statement": st, "key": typed(OWNER_KEYS[0])["key"], "sig": OWNER_KEYS[0].sign(older).hex()}
+        self.assert_denied("the statement names no peer", self.state(), 0, self.one_peer, signed)
+
+    def test_a_second_node_that_answers_refuses_the_one_peer_path(self):
+        before, self.answering = self.state(), ["c"]
+        self.assert_denied("c answers over the service tunnel", before, 0, self.one_peer, self.statement())
+        self.answering = []
+        self.one_peer(self.statement())
+        self.assertEqual(self.store.load(), self.m3)
+
+    def test_the_one_peer_path_uses_up_the_session_too(self):
+        raws, signed, before = self.raws("a"), self.statement(), self.state()
+        self.kill = True
+        with self.assertRaises(Killed):
+            self.one_peer(signed, raws=raws)
+        self.kill = False
+        self.assertEqual((self.at_change, len(self.asked)), ([(False, 1)], 1))
+        self.assert_denied("already used", before, 1, self.one_peer, signed, raws=raws)
+        self.new_session(T0 + 30)
+        self.one_peer(self.statement())
+        self.assertEqual(self.store.load(), self.m3)
+
     def test_a_raw_chain_from_a_peer_is_not_taken(self):
-        """No way around the bundles: a v4 chain cut back to its older part would otherwise come in that way."""
+        """No way around the bundles, with the owner's statement or without: a v4 chain cut back to its older part would
+        otherwise come in that way."""
         module, argv = {"recover": (recover, ["apply", "--config", CONFIG]),
                         "reanchor": (reanchor, ["--membership", self.membership, "--root-key", ROOT_PUB, "--tpm-index", "0x1500016",
                                                 "--node-id", self.NODE])}[self.PURPOSE]
-        said = io.StringIO()
-        with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as stopped:
-            module.main(argv + ["--peer", "a=%s/a.json" % self.d])
-        self.assertEqual(stopped.exception.code, 2)
-        self.assertIn("unrecognized arguments: --peer", said.getvalue())
+        for more in ([], ["--one-source", "--owner-statement", self.d + "/statement.json"]):
+            with self.subTest(more):
+                said = io.StringIO()
+                with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as stopped:
+                    module.main(argv + more + ["--peer", "a=%s/a.json" % self.d])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn("unrecognized arguments: --peer", said.getvalue())
 
 
 class RecoverCommand(Both, RecoverFixture):
