@@ -1828,6 +1828,68 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_d219_inline_script_ansic(self):
+        # Regression (D-20261218-219): bash -c $'...' inside $(...) and standalone must unwrap $'...'
+        found_sub = etc_writes.scan_shell('x="$(bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_sub),
+            "expected /etc/regalia/node.json inside $(bash -c $'...'), got %r" % (found_sub,),
+        )
+        found_plain = etc_writes.scan_shell('bash -c $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_plain),
+            "expected /etc/regalia/node.json inside bash -c $'...', got %r" % (found_plain,),
+        )
+        found_eval = etc_writes.scan_shell('eval $\'echo \\\'a\\\'; touch /etc/regalia/node.json\'\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_eval),
+            "expected /etc/regalia/node.json inside eval $'...', got %r" % (found_eval,),
+        )
+        # Unsupported ANSI-C escapes (\x, \u, \c, octal) must fail closed as (unparsed)
+        for esc_cmd in (
+            'bash -c $\'\\x74ouch /etc/regalia/node.json\'\n',
+            'bash -c $\'\\164ouch\'\n',
+            'bash -c $\'\\u0074\'\n',
+            'bash -c $\'\\cA\'\n',
+            'eval $\'\\x41\'\n',
+        ):
+            found_esc = etc_writes.scan_shell(esc_cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C inline script" for f in found_esc),
+                "expected unparsed ANSI-C inline script for %r, got %r" % (esc_cmd, found_esc),
+            )
+        # Clean counter-examples (only echo, including simple supported escapes)
+        self.assertEqual(
+            etc_writes.scan_shell('x="$(bash -c $\'echo \\\'a\\\'; echo ok\')"\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('bash -c $\'echo \\\'a\\\'\\necho \\"b\\"\\t\\\\x\'\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('eval $\'echo \\\'a\\\'\'\n', "test.sh"),
+            [],
+        )
+
+    def test_d219_inline_python_ansic(self):
+        # python3 -c $'...' must decode supported escapes and scan the Python body
+        found_py = etc_writes.scan_shell('python3 -c $\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_py),
+            "expected /etc/regalia/node.json inside python3 -c $'...', got %r" % (found_py,),
+        )
+        found_esc = etc_writes.scan_shell('python3 -c $\'\\x70rint(1)\'\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C python3 -c" for f in found_esc),
+            "expected unparsed ANSI-C python3 -c, got %r" % (found_esc,),
+        )
+        # Clean counter-example
+        self.assertEqual(
+            etc_writes.scan_shell('python3 -c $\'print(\\\'ok\\\')\'\n', "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
