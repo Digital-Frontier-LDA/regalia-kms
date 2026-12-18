@@ -1744,6 +1744,24 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_no8b_double_dollar_in_comment_and_proc_subst(self):
+        # _has_unquoted_comment: $$'a\' closes at the second quote, so a trailing # comment is unquoted
+        found_comment = etc_writes.scan_shell('echo `printf $$\'a\\\' # comment`\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "command substitution with comment" for f in found_comment),
+            "expected (unparsed) 'command substitution with comment' after $$'...' in backticks, got %r" % (found_comment,),
+        )
+        self.assertFalse(etc_writes._has_unquoted_comment("echo $$$'a\\' # inside ansic'"))
+        self.assertEqual(etc_writes.scan_shell('echo `printf $$\'a\\\' ok`\n', "test.sh"), [])
+
+        # _unparsed_proc_subst: $$'a\' closes at the second quote, so a trailing <(case ...) is visible
+        found_ps = etc_writes.scan_shell('echo $$\'a\\\' <(case x in a) echo ok;; esac)\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "(unparsed)" and f.how == "process substitution with case pattern" for f in found_ps),
+            "expected (unparsed) 'process substitution with case pattern' after $$'...', got %r" % (found_ps,),
+        )
+        self.assertEqual(etc_writes.scan_shell('echo $$\'a\\\' ok\n', "test.sh"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
