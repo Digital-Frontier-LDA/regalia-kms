@@ -2166,6 +2166,9 @@ def _has_unquoted_comment(text):
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
         if ch == "$" and i + 1 < n and text[i + 1] == "'":
             i += 2
             while i < n:
@@ -2214,6 +2217,9 @@ def _unparsed_proc_subst(text, _depth=0):
     while i < n:
         ch = text[i]
         if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "$":
             i += 2
             continue
         if ch == "$" and i + 1 < n and text[i + 1] == "'":
