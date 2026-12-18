@@ -1827,6 +1827,7 @@ def _is_ifs_tab(text, start, i):
         w in WRAPPERS or _ASSIGNMENT.fullmatch(w) for w in _split_words(text[start:word]))
 
 
+@functools.lru_cache(maxsize=None)
 def _double_quoted_ansi_c(text, k):
     """From a '"' at k, (the index just past its closing '"', or None if it never closes; whether an active `$'` is
     inside). `$'` is plain text in a double quote, but not in its $( ), its `...` or its ${ }: bash decodes
@@ -1837,9 +1838,14 @@ def _double_quoted_ansi_c(text, k):
         if c == "\\" or pair == "$$":
             j += 2
             continue
-        if pair == "$(" or c == "`":
-            end, closed = (_skip_substitution_checked if c == "$" else _skip_backticks_checked)(text, j)
-            if _has_active_ansi_c(text[j + (2 if c == "$" else 1):end - 1 if closed else end]):
+        if pair == "$(":
+            j, found = _code_ansi_c(text, j + 2, True)
+            if found or j is None:
+                return j, found
+            continue
+        if c == "`":
+            end, closed = _skip_backticks_checked(text, j)
+            if _has_active_ansi_c(text[j + 1:end - 1 if closed else end]):
                 return end, True
             j = end
             continue
@@ -1867,51 +1873,93 @@ def _double_quoted_ansi_c(text, k):
     return None, False
 
 
+@functools.lru_cache(maxsize=None)
+def _code_ansi_c(text, i, nested):
+    """Read shell code from i: to the ')' that closes it when nested (the body of a $( ), <( ) or >( )), else to the end.
+    (The index just past that ')', or None if there is none; whether an active `$'` is inside.)
+    An unclosed quote is an ordinary character (a line of a multi-line string is also read on its own). A comment is read
+    by itself, so that its apostrophe pairs with nothing after it; a '#' starts one only where a word can start, which
+    is not after an escape, a quote or a $( ) (as _extract_heredocs reads it)."""
+    n, start, word_start = len(text), i, True      # start: where the current command starts
+    cases, params, parens = 0, 0, []               # parens: (a ')' here ends inside a word, cases when it opened)
+    while i < n:
+        c, pair = text[i], text[i:i + 2]
+        if c == "\\":
+            word_start = word_start and pair == "\\\n"       # an escaped newline is no character at all
+            i += 2
+            continue
+        if c == "#" and word_start and not params:
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            if _has_active_ansi_c(text[i + 1:end]):
+                return i, True
+            i = end
+            continue
+        if c in " \t\n;|&":
+            word_start = True
+            i += 1
+            if c in "\n;|&":
+                start = i
+            continue
+        if c == "(":
+            parens.append((i > 0 and text[i - 1] in "=@?*+!", cases))      # a=( ) and @( ) are parts of a word
+            word_start = True
+            i += 1
+            start = i
+            continue
+        if c == ")":
+            i += 1
+            if parens and parens[-1][1] == cases:
+                word_start = not parens.pop()[0]
+            elif cases or not nested:
+                word_start = True                            # it ends a case pattern
+            else:
+                return i, False
+            start = i
+            continue
+        case_word = _CASE_WORD.match(text, i) if c in "ce" else None
+        word_start = False
+        if case_word:
+            cases = cases + 1 if case_word.group(1) == "case" else max(cases - 1, 0)
+            i = case_word.end()
+        elif pair == "$$":
+            i += 2
+        elif pair == "$'":
+            if not _is_ifs_tab(text, start, i):
+                return i, True
+            i += len("$'\\t'")
+        elif pair in ("$(", "<(", ">("):
+            i, found = _code_ansi_c(text, i + 2, True)
+            if found or i is None:
+                return i, found
+        elif c == "'":
+            i = max(text.find("'", i + 1), i) + 1
+        elif c == '"':
+            end, found = _double_quoted_ansi_c(text, i)
+            if found:
+                return end, True
+            i = i + 1 if end is None else end
+        elif c == "`":
+            end, closed = _skip_backticks_checked(text, i)
+            if closed and _has_active_ansi_c(text[i + 1:end - 1]):
+                return end, True
+            i = end if closed else i + 1
+        else:
+            if pair == "${":
+                params += 1
+                i += 1
+            elif c == "}" and params:
+                params -= 1
+            i += 1
+    return None, False
+
+
 def _has_active_ansi_c(text):
     """Whether `text` holds a `$'` that the shell reads as ANSI-C quoting, other than IFS=$'\\t' (_is_ifs_tab). This
     scanner does not decode $'...', so such a text is refused (fail closed).
     It reads the WHOLE text, before anything is cut from it: the helpers that cut a case word, an arm pattern, an
-    array, a function body or a word pair quotes their own way, and a `$'` they cut off or misread would go unseen.
-    Quotes read the same with and without $'...' up to the first one, so that one is always seen.
-    An unclosed quote is an ordinary character (a line of a multi-line string is also read on its own), and a comment is
-    read by itself, so that its apostrophe pairs with nothing after it."""
-    i, n, start = 0, len(text), 0            # start: where the current command starts
-    while i < n:
-        c, pair = text[i], text[i:i + 2]
-        if c == "\\" or pair == "$$":
-            i += 2
-            continue
-        if pair == "$'":
-            if not _is_ifs_tab(text, start, i):
-                return True
-            i += len("$'\\t'")
-            continue
-        if c == "'":
-            i = max(text.find("'", i + 1), i) + 1
-            continue
-        if c == '"':
-            end, found = _double_quoted_ansi_c(text, i)
-            if found:
-                return True
-            i = i + 1 if end is None else end
-            continue
-        if c == "`":
-            end, closed = _skip_backticks_checked(text, i)
-            if closed and _has_active_ansi_c(text[i + 1:end - 1]):
-                return True
-            i = end if closed else i + 1
-            continue
-        if c == "#" and (i == 0 or text[i - 1] in " \t\n;|&("):
-            end = text.find("\n", i)
-            end = n if end < 0 else end
-            if _has_active_ansi_c(text[i + 1:end]):
-                return True
-            i = end
-            continue
-        if c in ";|&()\n":
-            start = i + 1
-        i += 1
-    return False
+    array, a function body or a word pair quotes their own way, and a `$'` they cut off or misread would go unseen."""
+    return _code_ansi_c(text, 0, False)[1]
 
 
 def _inline_script(words):
