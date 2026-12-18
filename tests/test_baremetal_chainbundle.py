@@ -199,6 +199,10 @@ class Quorum(Case):
         self.held_by("1 of the 2", [("min(%s)" % self.COUNT, "len(verified)")],
                      lambda module: self.verify(self.bundle("a"), self.bundle("a"), module=module))
 
+    def test_a_node_that_gave_two_bundles_is_named_once(self):
+        agreed = self.verify(self.bundle("c"), self.bundle("a"), self.bundle("a"))
+        self.assertEqual(agreed.exporters, ("a", "c"))
+
     def test_one_signing_key_counts_once_under_two_names(self):
         def two_names(module):
             one = chainbundle.verify(self.bundle("a"), owner_key=typed(BUNDLE_KEY), root_key=ROOT_PUB, site_id="site-b", target="b",
