@@ -1739,11 +1739,8 @@ class EtcWrites(unittest.TestCase):
             any(f.path == "/etc/regalia/node.json" for f in found),
             "expected /etc/regalia/node.json after $$'...' in cmdsubst, got %r" % (found,),
         )
-        # Harmless control: must stay clean
-        self.assertEqual(
-            etc_writes.scan_shell('x="$(echo $$\'a\\\' \')\'; echo ok)"\n', "test.sh"),
-            [],
-        )
+        # Harmless, but it holds the pair: refused too (D-20261218-281)
+        self.assertEqual(self.not_refused(['x="$(echo $$\'a\\\' \')\'; echo ok)"\n']), [])
 
     def test_no8b_double_dollar_in_comment_and_proc_subst(self):
         # _has_unquoted_comment: $$'a\' closes at the second quote, so a trailing # comment is unquoted
@@ -1753,7 +1750,7 @@ class EtcWrites(unittest.TestCase):
             "expected (unparsed) 'command substitution with comment' after $$'...' in backticks, got %r" % (found_comment,),
         )
         self.assertFalse(etc_writes._has_unquoted_comment("echo $$$'a\\' # inside ansic'"))
-        self.assertEqual(etc_writes.scan_shell('echo `printf $$\'a\\\' ok`\n', "test.sh"), [])
+        self.assertEqual(self.not_refused(['echo `printf $$\'a\\\' ok`\n']), [])
 
         # _unparsed_proc_subst: $$'a\' closes at the second quote, so a trailing <(case ...) is visible
         found_ps = etc_writes.scan_shell('echo $$\'a\\\' <(case x in a) echo ok;; esac)\n', "test.sh")
@@ -1761,7 +1758,7 @@ class EtcWrites(unittest.TestCase):
             any(f.path == "(unparsed)" and f.how == "process substitution with case pattern" for f in found_ps),
             "expected (unparsed) 'process substitution with case pattern' after $$'...', got %r" % (found_ps,),
         )
-        self.assertEqual(etc_writes.scan_shell('echo $$\'a\\\' ok\n', "test.sh"), [])
+        self.assertEqual(self.not_refused(['echo $$\'a\\\' ok\n']), [])
 
     def test_cr834_ansic_quoted_spans_regression(self):
         # Thread PRRT_kwDOUcLtQM7GI4AH (regression vs e1ed73be): escaped ' in $'...' must not hide trailing write
@@ -1882,10 +1879,10 @@ class EtcWrites(unittest.TestCase):
                 any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
                 "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
             )
-        # Clean counter-examples: $' inside quotes or after $$ must not trigger
-        self.assertEqual(etc_writes.scan_shell('echo "hello $\'world\'"\n', "test.sh"), [])
-        self.assertEqual(etc_writes.scan_shell('bash -c \'echo $\'\n', "test.sh"), [])
-        self.assertEqual(etc_writes.scan_shell('bash -c $$\'echo ok\'\n', "test.sh"), [])
+        # Harmless pairs, inside quotes or after $$, are refused too (D-20261218-281)
+        self.assertEqual(self.not_refused(['echo "hello $\'world\'"\n']), [])
+        self.assertEqual(self.not_refused(['bash -c \'echo $\'\n']), [])
+        self.assertEqual(self.not_refused(['bash -c $$\'echo ok\'\n']), [])
 
     def test_d230_ansi_c_path_and_command_name(self):
         # D-20261218-230 / D-20261218-235: paths, redirections, command names, and Sentinel's $'bash' BLOCK
@@ -1905,18 +1902,18 @@ class EtcWrites(unittest.TestCase):
                 any(f.path == "(unparsed)" and f.how == "ANSI-C quoting not supported" for f in found),
                 "expected ANSI-C quoting not supported for %r, got %r" % (cmd, found),
             )
-        # Clean counter-examples: the two exact deploy/ IFS=$'\t' read lines, pure IFS=$'\t', and quoted $'
-        self.assertEqual(etc_writes.scan_shell('IFS=$\'\\t\'\n', "test.sh"), [])
-        self.assertEqual(etc_writes.scan_shell('while IFS=$\'\\t\' read -r p y m u g s n l; do echo "$p"; done\n', "test.sh"), [])
-        self.assertEqual(etc_writes.scan_shell('while IFS=$\'\\t\' read -r s kind; do echo "$s"; done\n', "test.sh"), [])
-        self.assertEqual(etc_writes.scan_shell('touch "/tmp/$\'safe\'"\n', "test.sh"), [])
+        # Harmless pairs are refused too: only deploy/'s six listed lines pass, in their own files (D-20261218-281)
+        self.assertEqual(self.not_refused(['IFS=$\'\\t\'\n']), [])
+        self.assertEqual(self.not_refused(['while IFS=$\'\\t\' read -r p y m u g s n l; do echo "$p"; done\n']), [])
+        self.assertEqual(self.not_refused(['while IFS=$\'\\t\' read -r s kind; do echo "$s"; done\n']), [])
+        self.assertEqual(self.not_refused(['touch "/tmp/$\'safe\'"\n']), [])
 
     ANSI_C_REFUSED = ("(unparsed)", "ANSI-C quoting not supported")
 
-    def not_refused(self, commands):
+    def not_refused(self, commands, name="test.sh"):
         """The commands whose scan does NOT report the unsupported ANSI-C quoting."""
         return [cmd for cmd in commands
-                if self.ANSI_C_REFUSED not in {(f.path, f.how) for f in etc_writes.scan_shell(cmd, "test.sh")}]
+                if self.ANSI_C_REFUSED not in {(f.path, f.how) for f in etc_writes.scan_shell(cmd, name)}]
 
     def test_ansi_c_in_a_case_word_or_pattern_is_reported(self):
         # The case word and the arm pattern are cut off before their command is judged: an escaped ' in their $'...'
@@ -1951,11 +1948,12 @@ class EtcWrites(unittest.TestCase):
             "X=$'\\' y' a=(/etc/regalia/node.json); touch \"${a[0]}\"\n",                # _next_word_end
         ]), [])
 
-    def test_dollar_before_a_closing_quote_is_not_ansi_c(self):
-        for cmd in (
+    def test_harmless_text_with_the_pair_is_refused_too(self):
+        # No $'...' in any of these, but telling so takes a full reading of the shell's quotes and comments, and each
+        # attempt at one missed a write: the pair is refused wherever it stands (D-20261218-281).
+        self.assertEqual(self.not_refused([
             "grep -E '^a$' /tmp/f\n",
             "x='$'\n",
-            "echo \"a$\"'b'\n",
             "echo \"a$'b'\"\n",
             "echo \\$'a'\n",
             "echo $$'a'\n",
@@ -1964,20 +1962,40 @@ class EtcWrites(unittest.TestCase):
             "a=('a$' \"b$\")\n",
             "f() { echo 'a$'; }\nf\n",
             "echo \"${x}$'y'\"\n",
-            "echo \"${x:-'a'}\"\n",
             "echo \"${x%'$'}\"\n",
             "IFS=$'\\t' A=b read -r x\n",
             "case x in a) IFS=$'\\t' read -r x;; esac\n",
-        ):
-            self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
-        # the one allowed form is the whole word IFS=$'\t', alone or on read
-        self.assertEqual(self.not_refused([
             "IFS=$'\\t' touch /tmp/x\n",
             "echo IFS=$'\\t'\n",
             "IFS=$'\\t'x\n",
             "IFS=$'\\n'\n",
             "XIFS=$'\\t'\n",
         ]), [])
+        for cmd in ("echo \"a$\"'b'\n", "echo \"${x:-'a'}\"\n"):      # no pair in these
+            self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
+
+    def test_ansi_c_pair_split_by_an_escaped_newline_is_refused(self):
+        self.assertEqual(self.not_refused([
+            "touch $\\\n'/etc/regalia/node.json'\n",
+            "touch $\\\n\\\n'/etc/regalia/node.json'\n",
+            "bash -c \"touch $\\\n'/etc/regalia/node.json'\"\n",
+            "sh <<-'EOF'\n\ttouch $\\\n\t'/etc/regalia/node.json'\n\tEOF\n",      # joined once <<- drops the tab
+        ]), [])
+
+    def test_only_the_listed_lines_may_hold_the_pair(self):
+        listed = [(rel, line) for rel, kind in etc_writes.deploy_files().items() if kind == "shell"
+                  for line in (ROOT / rel).read_text().split("\n") if "$'" in line]
+        self.assertEqual(len(listed), 6, listed)
+        for rel, line in listed:
+            # as it is, in its own file, at every level it is scanned
+            for text in (line + "\n", "true\n" + line + "\ntrue\n", "sh <<'EOF'\n" + line + "\nEOF\n"):
+                self.assertEqual(self.not_refused([text], rel), [text])
+            # in another file, changed by one character, or joined to another line
+            self.assertEqual(self.not_refused([line + "\n"]), [])
+            self.assertEqual(self.not_refused([line + "\n"], "deploy/baremetal/other.sh"), [])
+            self.assertEqual(self.not_refused([
+                line + " \n", " " + line + "\n", line[1:] + "\n", line[:5] + line[6:] + "\n", line.replace("$'", "$' ", 1) + "\n",
+                "true \\\n" + line + "\n", line + "\\\ntrue\n"], rel), [])
 
     def test_ansi_c_after_a_hash_inside_a_word_is_reported(self):
         # A '#' after an ESCAPED separator is inside a word, so the quote after it spans the newline. Read as a comment,
@@ -1997,13 +2015,13 @@ class EtcWrites(unittest.TestCase):
             "(true) # it's\n" + arm,
             "echo \"$(echo a; (echo b); case x in a) echo c;; esac)\"; " + arm,
             "echo \"$( (case x in a) echo c;; esac) ; " + arm.rstrip("\n") + ")\"\n",
+            "echo a#'b$'\n",                                     # harmless, refused too
+            "echo ok # it's 'a$'\n",
+            "echo \"$( (case x in a) echo 'c$';; esac) )\"\n",
         ]), [])
         for cmd in (
             "echo \\ #'a\nb'; echo ok\n",
-            "echo a#'b$'\n",
-            "echo ok # it's 'a$'\n",
             "bash -c \"echo ok # don't\"\n",
-            "echo \"$( (case x in a) echo 'c$';; esac) )\"\n",
         ):
             self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
 
