@@ -455,7 +455,7 @@ MUTANTS = [
     ("shell function body writing through $1 at call site (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nwrite_to() {\n    echo x > "$1"\n}\nwrite_to /etc/regalia/node.json\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell single-line function definition writing to /etc (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell single-line function definition body naming /etc write (uncalled, jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nput() { rm -f /etc/regalia/node.json; }\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
     ("shell array literal and indexed expansion (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
@@ -503,10 +503,10 @@ MUTANTS = [
     ("shell array assignment followed by scalar assignment (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(foo) b=/etc/regalia/node.json\necho x > "$b"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell local array assignment followed by scalar assignment (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell top-level local array and scalar assignment scanned conservatively (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\nlocal a=(foo) b=/etc/regalia/node.json\necho x > "$b"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell array assignment followed by writing command (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell array-assignment prefix before writing command scanned conservatively (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\na=(foo) rm -f /etc/regalia/node.json\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
     # unparseable inline python3 -c must report (unparsed) instead of raising (jm0l review)
@@ -653,7 +653,7 @@ MUTANTS = [
         '  done\n'
         'done\n'),
      "/etc/regalia", "deploy/baremetal/tpm-lockout.sh"),
-    ("shell cp option-in-variable past 256-combo cap (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+    ("shell cp multi-valued operands past 256-combo cap over-report conservatively (jm0l)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
         '\narr=(-t -a)\na=(' + ' '.join(str(i) for i in range(1, 13)) + ')\nb=(' + ' '.join(str(i) for i in range(1, 13)) + ')\nd=(/etc/regalia/node.json)\n'
         'opt="${arr[@]}"\nx="${a[@]}"\ny="${b[@]}"\ncp "$opt" "$x" "$y" "${d[0]}"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
@@ -901,6 +901,233 @@ MUTANTS = [
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nx=/tmp/a\na=($x)\necho x > "${a[7]}/etc/regalia/node.json"\n'),
      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # command substitutions: words after $(...)/backticks stay attached, and assigned values are unknown (regalia-kms-wrsh.1)
+    ('shell cp with double-quoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "$(cat src)" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell install with double-quoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ninstall -m 0644 "$(cat src)" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell mv with double-quoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmv "$(cat src)" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell cp with backtick source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "`cat src`" /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell cp with unquoted $(...) source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp $(cat src) /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell mv with unquoted backtick source reports destination (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nmv `cat src` /etc/regalia/node.json\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from double-quoted $(...) is unknown in /etc prefix redirection (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(cat f)"; echo x > "/etc/regalia/$X"\n'),
+     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from double-quoted $(...) is unknown before .. in /etc path (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(cat f)"; echo x > "/etc/regalia/$X/../x"\n'),
+     "/etc/regalia/...", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from double-quoted $(...) is unknown as cp argument (guard, wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(cmd)"; cp "$X" /etc/regalia/node.json /tmp/safe\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from backticks is unknown as cp argument (guard, wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX=`cmd`; cp "$X" /etc/regalia/node.json /tmp/safe\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ('shell assignment from unquoted $(...) is unknown as systemctl argument (wrsh.1)', lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nX=$(cmd); systemctl "$X" enable x.service\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # review-814-7b3e873 reproducers: MUST-1 (for/select inline scripts), MUST-2 (writer-named function header),
+    # SHOULD-1 (for-loop after | and with $(...) item list) (regalia-kms-wrsh.2)
+    ("shell for-in item list containing bash -c reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nfor x in bash -c 'rm -f /etc/regalia/node.json'; do :; done\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell select-in item list containing bash -c reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nselect x in bash -c 'rm -f /etc/regalia/node.json'; do :; done\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell function named like writer mkdir reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nmkdir () { echo /etc/regalia/node.json; }\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell for-loop downstream of pipe binds loop variable (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nprintf x | for f in /etc/regalia/node.json; do rm "$f"; done\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell for-loop with $(...) item list invalidates prior variable binding (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nf=/tmp/safe\nfor f in $(find /etc/regalia -name '*.json'); do rm \"$f\"; done\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell piped for-loop with $(...) item list invalidates prior variable binding (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nf=/tmp/safe\nprintf x | for f in $(find /etc/regalia -name '*.json'); do rm \"$f\"; done\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # review-wrsh2-5b81c4c9 reproducers: MUST-A (cp on same line before for-$(...) or writer-named function),
+    # MUST-B (writer-named function with subshell body) (regalia-kms-wrsh.2)
+    ("shell cp before for-loop with $(...) item list still invalidates prior variable binding (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nf=/tmp/safe\ncp a b; for f in $(find /etc/regalia -name '*.json'); do rm \"$f\"; done\n"),
+     "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell cp before writer-named function header still reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\ncp a b; mkdir () { echo /etc/regalia/node.json; }\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell function named like writer mkdir with subshell body reports FLOOR parity (wrsh.2)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        "\nmkdir () ( echo /etc/regalia/node.json )\n"),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # case arm first command pinning mutants (regalia-kms-1ry4)
+    ("shell top-level one-line case arm cp (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in a) cp /tmp/a /etc/regalia/node.json;; esac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell multi-line case arm a|b) install (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase "$1" in\n  a|b) install -m 0644 /tmp/a /etc/regalia/node.json ;;\nesac\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case arm with optional leading paren (a) systemctl (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in (a) systemctl enable foo.service;; esac\n'),
+     "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell two case arms on one line first arm mv (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in a) mv /tmp/a /etc/regalia/x;; b) cp /tmp/b /etc/regalia/y;; esac\n'),
+     "/etc/regalia/x", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell two case arms on one line second arm cp (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\ncase x in a) mv /tmp/a /etc/regalia/x;; b) cp /tmp/b /etc/regalia/y;; esac\n'),
+     "/etc/regalia/y", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case arm inside multi-line function body (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nf() {\n  case x in a) cp /tmp/a /etc/regalia/node.json;; esac\n}\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell case arm inside single-line function body (1ry4)", lambda: mutate("deploy/baremetal/tpm-lockout.sh", None,
+        '\nf() { case x in a) cp /tmp/a /etc/regalia/node.json;; esac; }\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # temporary-binding RHS expansion and array slot-0 override before inline scripts (regalia-kms-wrsh.4)
+    ("shell temporary binding expands left-to-right before bash -c (wrsh.4)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/old\nD=/etc/regalia/node.json E=$D bash -c \'echo x > "$E"\'\n'),
+     "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell scalar temporary binding replaces array slot 0 before bash -c (wrsh.4)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=(/tmp/safe)\nD=/etc/regalia/node.json bash -c \'echo x > "${D[0]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # #816 review reproducers: a temporary binding's array snapshot stays the base an in-body a+=(...) extends
+    # (regalia-kms-wrsh.4), and a piped for-loop's earlier value stays visible in the body (regalia-kms-wrsh.2)
+    ("shell temporary-bound array append reports the appended slot 0 before bash -c (wrsh, #816 review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=()\nA=/tmp/safe bash -c \'unset A; A+=(/etc/regalia/node.json); touch "${A[0]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append keeps the appended slot 1 (wrsh, #816 review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=()\nA=/tmp/safe bash -c \'A+=(/etc/regalia/node.json); touch "${A[1]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell piped for-loop keeps the loop variable's earlier value in the body (wrsh, #816 review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nf=(/etc/regalia/node.json)\nprintf x | for f in "$1"; do touch "$f"; done\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # #816 round-3 review reproducers: += extends every current array snapshot instead of picking one base
+    ("shell temporary-bound array append preserves earlier multi-slot snapshot (wrsh, #816 review r3: dedup last)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(/tmp/old /tmp/tail); A=(/tmp/safe); A=/tmp/safe bash -c \'A+=(/etc/regalia/node.json); touch "${A[2]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append preserves base after duplicate assign (wrsh, #816 review r3: duplicate assign)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(); A=/tmp/safe bash -c \'A=(/tmp/safe); A+=(/etc/regalia/node.json); touch "${A[1]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append tracks all bases across repeated appends (wrsh, #816 review r3: repeated append)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(/tmp/step); A=(); A=/tmp/safe bash -c \'A+=(/tmp/step); unset A; A+=(/etc/regalia/node.json); touch "${A[0]}"\'\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append preserves baseline through nested shells (wrsh, #816 review r3: nested shells)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\n' r"""A=(); A=/tmp/safe bash -c 'A+=(/tmp/step); A=/tmp/next bash -c "A+=(/etc/regalia/node.json); touch \"\${A[2]}\""'""" '\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell temporary-bound array append preserves caller base after eval (wrsh, #816 review r3: eval caller)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(); A=/tmp/safe eval \'A+=(/tmp/step)\'; A+=(/etc/regalia/node.json); touch "${A[2]}"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # capped systemctl fallback skips option values of --root/--image (regalia-kms-wrsh.7)
+    ("shell systemctl capped argv: --root's value --runtime is not a flag (wrsh.7)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'b=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'CMD=enable\n'
+        'systemctl --root --runtime --root=/ "$CMD" x.service "${a[@]}" "${b[@]}"\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # an unset unquoted --root value may supply NO word, so --runtime may be that value (regalia-kms-wrsh.9)
+    ("shell systemctl capped argv: an unset unquoted --root value supplies no word (wrsh.9)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nset +u; unset ROOT_VALUE; CMD=enable\n'
+        'A=(regalia-admission.service); A=(regalia-authtime.service); A=(regalia-sync.service)\n'
+        'systemctl --root $ROOT_VALUE --runtime --root=/ "$CMD" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}" "${A[0]}"\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # the same reading in the UNCAPPED path: an unset unquoted --root value supplies NO word, so the --runtime that
+    # follows is the option's value and the later --root=/ selects this host (regalia-kms-wrsh.9)
+    ("shell systemctl: an unset unquoted --root value supplies no word (uncapped, wrsh.9)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nset +u; unset ROOT_VALUE\n'
+        'systemctl --root $ROOT_VALUE --runtime --root=/ enable x.service\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # two consecutive unset unquoted words after bare --root both supply NO word, so --runtime becomes the option's
+    # value and the later --root=/ selects this host (regalia-kms-wrsh.9)
+    ("shell systemctl: two unset unquoted words after --root supply no word (uncapped, wrsh.9)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nset +u; unset A B\n'
+        'systemctl --root $A $B --runtime --root=/ enable x.service\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # unset unquoted words after two bare --root options both supply NO word, so both --runtime words become option
+    # values and the later --root=/ selects this host (regalia-kms-wrsh.9)
+    ("shell systemctl: unset words after two --root options supply no word (uncapped, wrsh.9)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nset +u; unset A B\n'
+        'systemctl --root $A --runtime --root $B --runtime --root=/ enable x.service\n'),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    # POSIXLY_CORRECT=1: GNU option parsing stops at the first operand, so a value option after the operands
+    # (--suf, an abbreviated --suffix) and the word after it are both operands install -d creates (wrsh.5)
+    ("shell install -d with POSIXLY_CORRECT and an option after the operands (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nPOSIXLY_CORRECT=1 install -d /tmp/review --suf /etc/systemd/system/review.d\n'),
+      "/etc/systemd/system/review.d", "deploy/baremetal/tpm-lockout.sh"),
+    # an assigned IFS (a plain IFS=... statement, not a temporary binding such as `IFS= read`) splits an unquoted
+    # for-list expansion on IFS: the loop variable may take a value no whitespace split produced (wrsh.5)
+    ("shell an assigned IFS does not drop a systemctl for-list write (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\nopt=--root=/\nIFS=:\nopts='--root=/mnt:--'\nfor opt in $opts; do systemctl \"$opt\" enable x.service; done\n"),
+      "/etc/systemd/system", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell an assigned IFS does not drop a for-list redirection write (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\neval 'D=/etc/regalia/node.json'\nIFS=:\npaths=/tmp/out:/etc/regalia/node.json\nfor D in $paths; do echo x > \"$D\"; done\n"),
+      "(unparsed)", "deploy/baremetal/tpm-lockout.sh"),
+    # under an assigned IFS the unknown for-list value is added after the loop cap, so it can never evict a
+    # concrete item the cap kept: with 127 expanded words the concrete path sits at exactly the loop cap (wrsh.5, review)
+    ("shell an assigned IFS keeps a concrete for-list path at the loop cap (wrsh.5, review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\np='" + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + "'\nIFS=:\n"
+        'for f in $p /etc/regalia/node.json; do echo x > "$f"; done\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # the unknown for-list item under an assigned IFS must not enter the loop frame, whose items union with the
+    # in-body values on `done`: at the loop cap it would evict an in-body value the post-loop value must keep
+    # (wrsh.5, review)
+    ("shell an assigned IFS keeps the in-body value after the loop at the cap (wrsh.5, review)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\np='" + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + "'\nIFS=:\n"
+        'for v in $p; do a=(/etc/regalia/node.json); v=${a[0]}; done\necho x > "$v"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # numeric read of a derived array spans shifted flattened positions (regalia-kms-wrsh.8)
+    ("shell numeric read of a derived array spans the shifted flattened positions (wrsh.8)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=(/tmp/x /tmp/y); A=(/tmp/z); A+=(/tmp/new); B=("${A[2]}" /etc/regalia/node.json); touch "${B[2]}"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # choice-list caps keep concrete (complete) values ahead of incomplete ones so an unknown item cannot evict
+    # a concrete path at the cap (regalia-kms-wrsh.10)
+    ("shell a command-substitution for-list keeps the in-body value at the cap (wrsh.10)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        "\np='" + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + "'\n"
+        'for v in $p; do :; done\n'
+        'for v in $(printf x); do a=(/etc/regalia/node.json); v=${a[0]}; done\n'
+        'echo x > "$v"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    # the remaining cap cuts of the same class: the scalar array fallback and the numeric array read's flattened
+    # span must keep the concrete path the partition moved (regalia-kms-wrsh.10, review)
+    ("shell an array assignment keeps the concrete path at the scalar cap (wrsh.10, review A)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nfor a in "$u" ' + ' '.join('/tmp/p%03d' % i for i in range(1, 128)) + '; do :; done\n'
+        'a=(/etc/regalia/node.json)\n'
+        'touch "$a"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
+    ("shell a numeric array read keeps the concrete path the partition moved ahead (wrsh.10, review C)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nA=("$u" /etc/regalia/node.json ' + ' '.join('/tmp/p%03d' % i for i in range(1, 127)) + ')\n'
+        'A=(/tmp/p127)\n'
+        'B=("${A[i]}" /tmp/safe)\n'
+        'touch "${B[1]}"\n'),
+      "/etc/regalia/node.json", "deploy/baremetal/tpm-lockout.sh"),
 ]
 
 # each must leave the scan clean: reads, mentions, the /var names, and writes to /etc paths that are not per-host
@@ -1015,6 +1242,36 @@ NO_OPS = [
     ("shell background list writing only to /tmp passes (wrsh)", lambda: mutate(
         "deploy/baremetal/tpm-lockout.sh", None,
         '\nD=/tmp/a && echo x > "$D" &\n{ D=/tmp/b; echo x > "$D"; } &\n{ for f in /tmp/c; do echo x > "$f"; done; } &\n')),
+    # command substitutions writing only to /tmp or mktemp stay clean (regalia-kms-wrsh.1)
+    ('shell assignment from $(mktemp) writing to its path passes (wrsh.1)', lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nX="$(mktemp)"; echo x > "$X"\n')),
+    ('shell cp with $(...) and backtick sources to /tmp passes (wrsh.1)', lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\ncp "$(cat /tmp/src)" /tmp/dst\ncp "`cat /tmp/src`" /tmp/dst\n')),
+    # temporary bindings before bash -c writing only to /tmp stay clean (regalia-kms-wrsh.4)
+    ("shell temporary bindings before bash -c writing only to /tmp pass (wrsh.4)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nD=/tmp/old\nD=/tmp/new E=$D bash -c \'echo x > "$E"\'\n'
+        'A=(/tmp/safe)\nA=/tmp/other bash -c \'echo x > "${A[0]}"\'\n'
+        'B=(/tmp/safe)\nB=/etc/regalia/node.json bash -c \'echo x > /tmp/ok\'\necho x > "${B[0]}"\n')),
+    # capped systemctl fallback still honors a real --runtime flag after a --root value (regalia-kms-wrsh.7)
+    ("shell systemctl capped argv with real --runtime after --root value passes (wrsh.7)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\na=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'b=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n'
+        'CMD=enable\n'
+        'systemctl --root / --runtime --root=/ "$CMD" x.service "${a[@]}" "${b[@]}"\n')),
+    # POSIXLY_CORRECT=1 with only /tmp operands: the option after the operands and the word after it count as
+    # operands too, but neither is under /etc (wrsh.5)
+    ("shell install -d with POSIXLY_CORRECT and an option after the operands, only /tmp, passes (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nPOSIXLY_CORRECT=1 install -d /tmp/review --suf /tmp/other.d\n')),
+    # IFS as a temporary binding only (IFS= in front of a command) is not an assigned IFS, and the for-list writes
+    # only /tmp (wrsh.5)
+    ("shell IFS as a temporary binding only and a for-list writing only /tmp passes (wrsh.5)", lambda: mutate(
+        "deploy/baremetal/tpm-lockout.sh", None,
+        '\nwhile IFS= read -r line; do echo "$line"; done\nfor f in $FILES; do echo x > "/tmp/$f"; done\n')),
 ]
 
 
@@ -1165,6 +1422,208 @@ class EtcWrites(unittest.TestCase):
     def test_python_syntax_error_fails_closed(self):
         with self.assertRaises(AssertionError):
             etc_writes.scan(overrides=mutate("deploy/baremetal/node.py", None, "\ndef _broken(:\n"))
+
+    def test_systemctl_mixed_keep_drop_readings(self):
+        snippet = 'CMD=enable\nsystemctl --root $A --runtime --root $B --runtime --root "$C" --root=/ "$CMD" x.service\n'
+        found = etc_writes.scan_shell(snippet, "test.sh")
+        self.assertTrue(
+            any(f.path == etc_writes.SYSTEMD_ETC and f.how == "systemctl enable" for f in found),
+            "expected mixed keep/drop systemctl finding, got %r" % (found,),
+        )
+        many_status = ["--root", None, "--runtime"] * 9 + ["--root", None, "--root=/", "status", "x.service"]
+        self.assertIsNone(etc_writes.systemctl_writes(many_status))
+        many_enable = ["--root", None, "--runtime"] * 9 + ["--root", None, "--root=/", "enable", "x.service"]
+        self.assertEqual(etc_writes.systemctl_writes(many_enable), "(unparsed)")
+
+    def test_for_loop_proc_subst_with_space_before_cmdsubst(self):
+        for label, snippet in [
+            ("space_inside_proc_subst", 'for f in <(printf x) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+            ("no_space_control", 'for f in <(:) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'),
+        ]:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(found, "expected finding for %s, got %r" % (label, found))
+
+    def test_multiline_and_unclosed_proc_subst(self):
+        cases = [
+            ("multiline", 'for f in <(printf x\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("nested", 'for f in <(cat <(printf x\n)\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("quoted_parens", 'for f in <(printf \')\'\nprintf ")"\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("comment_paren", 'for f in <(printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done\n', "unclosed process substitution"),
+            ("unclosed_in", "echo hi <(printf x\n", "unclosed process substitution"),
+            ("unclosed_out", "echo hi >(cat\n", "unclosed process substitution"),
+        ]
+        for label, snippet, expected_how in cases:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(
+                    any(f.path == "(unparsed)" and f.how == expected_how for f in found),
+                    "expected (unparsed) %r for %s, got %r" % (expected_how, label, found),
+                )
+
+        for label, snippet in [
+            ("double_quoted", 'echo "<(not a proc subst"\n'),
+            ("single_quoted", "echo '<(not a proc subst'\n"),
+            ("comment_only", "# <(not a proc subst\n"),
+        ]:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("unclosed process substitution" in f.how for f in found),
+                    "unexpected unclosed process substitution for %s: %r" % (label, found),
+                )
+
+    def test_proc_subst_sentinel_block_and_deploy_controls(self):
+        # Sentinel's three BLOCK cases (each pinned to its exact fail-closed reason)
+        unparsed_cases = [
+            ("case_multiline", 'for f in <(\n case x in a) ;; esac\n) /etc/regalia/node.json; do touch "$f"; done\n', "unclosed process substitution"),
+            ("case_singleline", "echo <(case x in a) echo ok;; esac)\n", "process substitution with case pattern"),
+            ("ansi_c_quote", "echo <(printf $'\\')')\n", "process substitution with $'...' quoting"),
+        ]
+        for label, snippet, expected_how in unparsed_cases:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(
+                    any(f.path == "(unparsed)" and f.how == expected_how for f in found),
+                    "expected (unparsed) %r for %s, got %r" % (expected_how, label, found),
+                )
+
+        # Already-caught regression control: nested quotes inside "$(...)" inside <(...)
+        nested_q = 'for f in <(echo "$(echo ")")") $(printf %s /etc/regalia/node.json); do touch "$f"; done\n'
+        with self.subTest(case="already_caught_nested_q"):
+            self.assertTrue(etc_writes.scan_shell(nested_q, "test.sh"), "expected finding for nested quotes in proc subst")
+
+        # Quoted / ANSI-C '<(' outside a real process substitution must NOT trigger false positive
+        for label, snippet in [
+            ("nested_quote_literal_lt", 'echo "$(echo "<(x")"\n'),
+            ("ansi_c_literal_lt", "echo $'\\'<('\n"),
+        ]:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("process substitution" in f.how for f in found),
+                    "unexpected process substitution finding for %s: %r" % (label, found),
+                )
+
+        # Controls covering the real deploy/ process-substitution shapes (must stay clean)
+        deploy_controls = [
+            ("build_rootfs_180", 'mapfile -t PROVIDES < <(sed -n \'s/^PROVIDES //p\' <<< "$SPEC")\n'),
+            ("build_rootfs_397", 'mapfile -t STAGING_UNITS < <(chroot "$ROOT" dpkg -L ${STAGING_PACKAGES//,/ } | sed -n \'s|^/usr/lib/systemd/system/\\([^/]*\\)$|\\1|p\' | sort -u)\n'),
+            ("build_rootfs_404", 'while read -r u; do :; done < <(cd "$ROOT/etc/systemd/system" && find . -type l -printf \'%P\\n\' | sort)\n'),
+            ("repo_git_67", 'while read -r u; do :; done < <(printf \'%s\\n\' "$path/.git" "$path"; d="$path"; while [ "$d" != / ]; do d="$(dirname "$d")"; printf \'%s\\n\' "$d"; done)\n'),
+            ("recovery_key_289", 'cryptsetup luksAddKey --batch-mode --key-file <(printf \'%s\' "$1") "$DEV" <(printf \'%s\' "$2") </dev/null >/dev/null 2>&1\n'),
+            ("seal_hsm_pin_435", 'while read -r u; do :; done < <(opensc-tool -l 2>/dev/null | grep -E \'^[0-9]+[[:space:]]+Yes[[:space:]]\' || true)\n'),
+            ("fd3_cat", 'cmd --out "$SIGNED" 3< <(cat "$TEST_ROOT_PK8")\n'),
+            ("fd3_gpg", 'cmd --credentials-fd 3 3< <(gpg --decrypt creds.json.gpg)\n'),
+        ]
+        for label, snippet in deploy_controls:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("process substitution" in f.how for f in found),
+                    "deploy control %s triggered false positive: %r" % (label, found),
+                )
+
+    def test_proc_subst_inside_cmdsubst_and_backticks(self):
+        # Each case is pinned to its exact fail-closed reason (all 5 fail on 834bf84a)
+        unparsed_cases = [
+            ("sentinel_dq_multiline_comment", 'x="$(for f in <(\n printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done)"\n', "multi-line process substitution"),
+            ("backtick_comment_inline", "echo `printf x # comment`\n", "command substitution with comment"),
+            ("singleline_cmdsubst_case", "echo $(echo <(case x in a) echo ok;; esac))\n", "process substitution with case pattern"),
+            ("backtick_case", "echo `echo <(case x in a) echo ok;; esac)`\n", "process substitution with case pattern"),
+            ("two_level_nested", 'x="$(echo "$(echo <(case x in a) ;; esac))")"\n', "process substitution with case pattern"),
+        ]
+        for label, snippet, expected_how in unparsed_cases:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(
+                    any(f.path == "(unparsed)" and f.how == expected_how for f in found),
+                    "expected (unparsed) %r for %s, got %r" % (expected_how, label, found),
+                )
+
+        # Already-caught control: unquoted comment is blanked by _extract_heredocs so _unclosed_substitutions catches it
+        with self.subTest(case="already_caught_unquoted_cmdsubst_comment"):
+            found = etc_writes.scan_shell("echo $(printf x # )\n)\n", "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "unclosed command substitution" for f in found),
+                "expected already-caught 'unclosed command substitution', got %r" % (found,),
+            )
+
+        # Harmless control: _extract_heredocs blanks '# )' inside "$(...)", leaving balanced printf x
+        with self.subTest(case="dq_multiline_cmdsubst_comment_harmless"):
+            found = etc_writes.scan_shell('x="$(printf x # )\n)"\n', "test.sh")
+            self.assertEqual(found, [], "expected no findings for harmless dq_multiline_cmdsubst_comment, got %r" % (found,))
+
+        clean_controls = [
+            ("dq_literal_in_cmdsubst", 'echo "$(echo "<(literal")"\n'),
+            ("sq_literal_in_cmdsubst", "echo $(echo '<(literal')\n"),
+            ("hash_inside_quotes_in_cmdsubst", "echo $(printf ' # not a comment')\n"),
+            ("param_len_in_cmdsubst", 'echo "$(echo "${#arr[@]}")"\n'),
+        ]
+        for label, snippet in clean_controls:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("process substitution" in f.how or "comment" in f.how for f in found),
+                    "unexpected (unparsed) finding for %s: %r" % (label, found),
+                )
+
+    def test_cr5_capped_systemctl_unresolved_root(self):
+        a_vals = " ".join("v%d" % i for i in range(20))
+        b_vals = " ".join("w%d" % i for i in range(20))
+        prefix = "a=(%s)\nb=(%s)\n" % (a_vals, b_vals)
+        found = etc_writes.scan_shell(prefix + 'systemctl --root=/mnt "$X" enable x.service "${a[@]}" "${b[@]}"\n', "test.sh")
+        self.assertTrue(found, "expected finding for capped systemctl with unresolved later word, got []")
+        self.assertEqual(
+            etc_writes.scan_shell(prefix + 'systemctl --root=/mnt "$X" status x.service "${a[@]}" "${b[@]}"\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell(prefix + 'systemctl --root=/mnt --quiet enable x.service "${a[@]}" "${b[@]}"\n', "test.sh"),
+            [],
+        )
+        # Array with an unresolved element must still count as possible --root
+        self.assertTrue(
+            etc_writes.scan_shell("a=(%s \"$U\")\nb=(%s)\nsystemctl --root=/mnt --quiet enable x.service \"${a[@]}\" \"${b[@]}\"\n" % (a_vals, b_vals), "test.sh"),
+            "expected finding for capped systemctl with array containing unresolved element",
+        )
+        # Array containing --root=/ must still be reported
+        self.assertTrue(
+            etc_writes.scan_shell("a=(%s --root=/)\nb=(%s)\nsystemctl --root=/mnt --quiet enable x.service \"${a[@]}\" \"${b[@]}\"\n" % (a_vals, b_vals), "test.sh"),
+            "expected finding for capped systemctl with array containing --root=/",
+        )
+
+    def test_cr5_inline_masked_child_script(self):
+        found = etc_writes.scan_shell('bash -c "echo $(printf x); echo \\"\\$(touch /etc/regalia/node.json)\\""\n', "test.sh")
+        self.assertTrue(found, "expected finding for escaped cmdsubst inside masked bash -c, got []")
+        self.assertEqual(
+            etc_writes.scan_shell('bash -c "echo $(printf x); echo \\"\\$(touch /tmp/safe)\\""\n', "test.sh"),
+            [],
+        )
+
+    def test_cr5_temp_ifs_eval(self):
+        found = etc_writes.scan_shell("p=/tmp/a:/etc/regalia/node.json; IFS=: eval 'for f in $p; do touch \"$f\"; done'\n", "test.sh")
+        self.assertTrue(found, "expected finding for temporary IFS before eval, got []")
+        self.assertEqual(
+            etc_writes.scan_shell("p=/tmp/a:/etc/regalia/node.json; IFS=: eval 'for f in $p; do echo \"$f\"; done'\n", "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell("p=/tmp/a:/etc/regalia/node.json; IFS=: eval 'true'; for f in $p; do touch \"$f\"; done\n", "test.sh"),
+            [],
+        )
+
+    def test_cr5_temp_scalar_array_index0(self):
+        found = etc_writes.scan_shell("A=/etc/regalia/node.json bash -c 'touch \"${A[0]}\"'\n", "test.sh")
+        self.assertTrue(found, "expected finding for temporary scalar read via ${A[0]}, got []")
+        self.assertEqual(
+            etc_writes.scan_shell("A=/tmp/safe bash -c 'touch \"${A[0]}\"'\n", "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell("A=/etc/regalia/node.json bash -c 'true'; touch \"${A[0]}\"\n", "test.sh"),
+            [],
+        )
 
 
 if __name__ == "__main__":
