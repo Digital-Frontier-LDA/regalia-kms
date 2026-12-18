@@ -870,8 +870,10 @@ class Cluster:
         packaged unit runs it), in front of its raw socket; waited for until it answers."""
         bus_dir = n.bus.parent
         if n.dbus is None or n.dbus.poll() is not None:
-            bus_dir.mkdir(exist_ok=True)
-            os.chmod(bus_dir, 0o755)
+            # tpm2-abrmd and the non-root TPM clients share tss. They need only traverse to the known socket.
+            bus_dir.mkdir(mode=0o700, exist_ok=True)
+            shutil.chown(bus_dir, "root", "tss")
+            os.chmod(bus_dir, 0o710)
             with contextlib.suppress(FileNotFoundError):
                 n.bus.unlink()
             (bus_dir / "bus.conf").write_text(bus_config(n.bus, abrmd_name(n.name)))
@@ -880,7 +882,8 @@ class Cluster:
                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             if until(lambda: n.bus.exists(), 10, 0.2) is not True:      # until() returns an exception it ended on: truthy
                 raise RuntimeError("%s's dbus-daemon made no socket: %s" % (n.name, self._tail(n.dir / "dbus.log")))
-            os.chmod(n.bus, 0o666)                    # every service user of THIS node: the others' have its directory hidden
+            shutil.chown(n.bus, "root", "tss")
+            os.chmod(n.bus, 0o660)
         with self._abrmd_guard():
             n.abrmd = self._abrmd_spawn(n)
             self._abrmd_next_generation(n.name)
