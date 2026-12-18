@@ -209,10 +209,61 @@ func checkRootpinExecUsage(root, relSlash string) []string {
 		return []string{fmt.Sprintf("%s must not import os/exec as %q", relSlash, execAlias)}
 	}
 
+	parents := map[ast.Node]ast.Node{}
+	var stack []ast.Node
+	ast.Inspect(full, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		if len(stack) > 0 {
+			parents[n] = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		return true
+	})
+
+	checkFieldList := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, ident := range field.Names {
+				if ident.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s shadows %s in function signature", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		}
+	}
+
 	commandSelectors := 0
 	commandCalls := 0
+	var commandCall *ast.CallExpr
 	ast.Inspect(full, func(n ast.Node) bool {
 		switch node := n.(type) {
+		case *ast.ValueSpec:
+			for _, ident := range node.Names {
+				if ident.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s must not redeclare %s", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s must not assign or shadow %s", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		case *ast.RangeStmt:
+			for _, expr := range []ast.Expr{node.Key, node.Value} {
+				if id, ok := expr.(*ast.Ident); ok && id.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s must not shadow %s in range", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		case *ast.FuncType:
+			checkFieldList(node.Params)
+			checkFieldList(node.Results)
+		case *ast.FuncDecl:
+			checkFieldList(node.Recv)
 		case *ast.SelectorExpr:
 			id, ok := node.X.(*ast.Ident)
 			if !ok || id.Name != execAlias {
@@ -236,6 +287,7 @@ func checkRootpinExecUsage(root, relSlash string) []string {
 				return true
 			}
 			commandCalls++
+			commandCall = node
 			if len(node.Args) == 0 {
 				violations = append(violations, fmt.Sprintf("%s calls %s.Command with no arguments", relSlash, execAlias))
 				return true
@@ -254,8 +306,84 @@ func checkRootpinExecUsage(root, relSlash string) []string {
 	if commandSelectors != 1 {
 		violations = append(violations, fmt.Sprintf("%s must reference %s.Command exactly once (no aliasing), got %d", relSlash, execAlias, commandSelectors))
 	}
+	if commandCalls == 1 && commandCall != nil {
+		violations = append(violations, checkExecCommandResult(relSlash, commandCall, parents)...)
+	}
 
 	violations = append(violations, checkCryptsetupBinaryConst(root)...)
+	return violations
+}
+
+func containsExpr(list []ast.Expr, target ast.Expr) bool {
+	for _, expr := range list {
+		if expr == target {
+			return true
+		}
+	}
+	return false
+}
+
+func checkExecCommandResult(relSlash string, commandCall *ast.CallExpr, parents map[ast.Node]ast.Node) []string {
+	parent := parents[commandCall]
+	if sel, ok := parent.(*ast.SelectorExpr); ok && sel.X == commandCall && sel.Sel.Name == "Run" {
+		if call, ok := parents[sel].(*ast.CallExpr); ok && call.Fun == sel && len(call.Args) == 0 {
+			return nil
+		}
+		return []string{fmt.Sprintf("%s: chained Run on exec.Command must be a zero-arg call", relSlash)}
+	}
+	assign, ok := parent.(*ast.AssignStmt)
+	if !ok || assign.Tok != token.DEFINE || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 || assign.Rhs[0] != commandCall {
+		return []string{fmt.Sprintf("%s: exec.Command result must only be invoked via .Run() or assigned via single := local variable", relSlash)}
+	}
+	lhsIdent, ok := assign.Lhs[0].(*ast.Ident)
+	if !ok || lhsIdent.Name == "_" {
+		return []string{fmt.Sprintf("%s: exec.Command result must be assigned to a named local variable", relSlash)}
+	}
+	var block *ast.BlockStmt
+	for cur := parents[assign]; cur != nil; cur = parents[cur] {
+		if b, ok := cur.(*ast.BlockStmt); ok {
+			block = b
+			break
+		}
+	}
+	if block == nil {
+		return []string{fmt.Sprintf("%s: exec.Command assignment must be inside a block", relSlash)}
+	}
+	var violations []string
+	ast.Inspect(block, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Name != lhsIdent.Name || id == lhsIdent {
+			return true
+		}
+		p := parents[id]
+		if sel, ok := p.(*ast.SelectorExpr); ok && sel.Sel == id {
+			return true
+		}
+		if kv, ok := p.(*ast.KeyValueExpr); ok && kv.Key == id {
+			return true
+		}
+		sel, ok := p.(*ast.SelectorExpr)
+		if !ok || sel.X != id {
+			violations = append(violations, fmt.Sprintf("%s: disallowed use of %s (may only assign Stdin/Stdout/Stderr or call Run)", relSlash, lhsIdent.Name))
+			return true
+		}
+		gp := parents[sel]
+		switch sel.Sel.Name {
+		case "Stdin", "Stdout", "Stderr":
+			as, ok := gp.(*ast.AssignStmt)
+			if !ok || as.Tok != token.ASSIGN || !containsExpr(as.Lhs, sel) {
+				violations = append(violations, fmt.Sprintf("%s: %s.%s may only be assigned directly", relSlash, lhsIdent.Name, sel.Sel.Name))
+			}
+		case "Run":
+			call, ok := gp.(*ast.CallExpr)
+			if !ok || call.Fun != sel || len(call.Args) != 0 {
+				violations = append(violations, fmt.Sprintf("%s: %s.Run must be called directly with no arguments", relSlash, lhsIdent.Name))
+			}
+		default:
+			violations = append(violations, fmt.Sprintf("%s: disallowed field/method %s.%s on exec.Command result", relSlash, lhsIdent.Name, sel.Sel.Name))
+		}
+		return true
+	})
 	return violations
 }
 
@@ -412,10 +540,98 @@ func TestNoPackageShellsOutRejectsEachEscape(t *testing.T) {
 			wantError: true,
 		},
 		{
+			name: "valid bound cmd with stdio",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc run(args ...string) error { cmd := exec.Command(cryptsetupBinary, args...); cmd.Stdin = nil; cmd.Stdout = nil; cmd.Stderr = nil; return cmd.Run() }\n",
+			},
+			wantError: false,
+		},
+		{
 			name: "aliasing exec.Command forbidden",
 			files: map[string]string{
 				"cmd/regalia-unlock/generator.go": validGen,
 				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { f := exec.Command; _ = f(\"/usr/bin/gpg\"); _ = exec.Command(cryptsetupBinary) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via short var",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cryptsetupBinary := \"/tmp/evil\"; return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via var",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { var cryptsetupBinary = \"/tmp/evil\"; return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via const",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { const cryptsetupBinary = \"/tmp/evil\"; return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via parameter",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a(cryptsetupBinary string) error { return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "mutate cmd.Path",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); cmd.Path = \"/tmp/evil\"; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "mutate cmd.Args",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); cmd.Args = []string{\"/tmp/evil\"}; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "mutate cmd.Env",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); cmd.Env = []string{\"X=1\"}; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "call cmd.Start",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); return cmd.Start() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "escape cmd via alias",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); c2 := cmd; _ = c2; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "read cmd.Stdin",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); _ = cmd.Stdin; return cmd.Run() }\n",
 			},
 			wantError: true,
 		},
