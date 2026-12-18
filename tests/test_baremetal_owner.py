@@ -237,7 +237,7 @@ class SingleNodeRecovery(unittest.TestCase):
     def test_single_node_statement_has_collector_epoch(self):
         """Under single-node with a witness, the statement is v2 and carries collector_epoch."""
         from deploy.baremetal import recover
-        signed = self.do_sign("recover", witnesses=[(None, None, None, None, None)])
+        signed = self.do_sign("recover", witnesses=[(None, None, None, None, "site-a.sync")])
         st = signed["statement"]
         self.assertIn("collector_epoch", st)
         self.assertEqual(st["collector_epoch"], 1)
@@ -249,7 +249,7 @@ class SingleNodeRecovery(unittest.TestCase):
         """A recount statement under single-node derives collector_sequence from the witness
         (the do_sign helper mocks witness_sequence to return 0, so the statement carries 0)."""
         from deploy.baremetal import recover
-        signed = self.do_sign("recount", witnesses=[(None, None, None, None, None)], collector_sequence=None)
+        signed = self.do_sign("recount", witnesses=[(None, None, None, None, "site-a.sync")], collector_sequence=None)
         st = signed["statement"]
         self.assertIn("collector_sequence", st)
         self.assertEqual(st["collector_sequence"], 0)
@@ -263,7 +263,7 @@ class SingleNodeRecovery(unittest.TestCase):
         (the derived path, tested in test_single_node_recount_requires_collector_sequence)."""
         from deploy.baremetal import membership as mm
         self.refused("is not what the collector's witnessed exports hold",
-                     self.do_sign, "recount", witnesses=[(None, None, None, None, None)], collector_sequence=42)
+                     self.do_sign, "recount", witnesses=[(None, None, None, None, "site-a.sync")], collector_sequence=42)
 
     def test_single_node_recount_derives_collector_sequence_from_the_witness(self):
         """A recount under single-node with no collector_sequence given derives it from the witness itself
@@ -333,6 +333,75 @@ class SingleNodeRecovery(unittest.TestCase):
                      owner.sign_recovery, self.chain, self.ROOT_PUB, self.record, "recount", "a", "s-1",
                      lambda: self.key, self.confirm, self.now, witnesses=[w1, w2], counter_epoch=None,
                      say=lambda text: None, issued=self.issued, collector_sequence=3)
+
+    def test_single_node_refuses_witness_for_another_stream(self):
+        """Under single-node, every --witness --stream must be the sole node's own sync stream
+        (site-<node>.sync): another node's stream or another trail's stream is refused."""
+        collector = Ed25519PrivateKey.generate()
+        w_other = self.beat_witness(collector, [1, 3], "site-b.sync", epoch=3)
+        w_wrong_trail = self.beat_witness(collector, [1, 3], "site-a.admission", epoch=3)
+        w_good = self.beat_witness(collector, [1, 3], "site-a.sync", epoch=3)
+        tip = recover.verify_chain(self.chain, self.ROOT_PUB)
+        self.typed = "recover a 3 %s" % m.digest(tip)[:8]
+        for bad_witnesses in ([w_other], [w_wrong_trail], [w_good, w_other]):
+            self.refused("site-a.sync", owner.sign_recovery, self.chain, self.ROOT_PUB, self.record,
+                         "recover", "a", "s-1", lambda: self.key, self.confirm, self.now,
+                         witnesses=bad_witnesses, say=lambda text: None, issued=self.issued)
+        self.assertEqual(self.key.signed, [])
+
+    def _replacement_chain(self):
+        """A single-node chain where node a is revoked at epoch 2 (REVOKED_STOLEN) and replaced by d at
+        epoch 3, so the replacement tip lists the revoked node a BEFORE the live node d."""
+        first = self.v5.single5(1, "", [self.v5.one("a")])
+        first["owner_keys"] = [{"alg": "ed25519", "key": pub(OWNER_KEYS[0])}]
+        e1 = self._sign_fn(first, self.ROOT)
+        cur = m.accept(None, e1, self.ROOT_PUB)
+
+        stolen = self.v5.single5(2, m.digest(cur), [self.v5.one("a", "REVOKED_STOLEN")])
+        stolen["owner_keys"] = [{"alg": "ed25519", "key": pub(OWNER_KEYS[0])}]
+        e2 = self._sign_fn(stolen, self.ROOT)
+        cur = m.accept(cur, e2, self.ROOT_PUB)
+
+        third = self.v5.single5(3, m.digest(cur), [self.v5.one("a", "REVOKED_STOLEN"), self.v5.one("d", i=3)], nid="d")
+        third["owner_keys"] = [{"alg": "ed25519", "key": pub(OWNER_KEYS[0])}]
+        e3 = self._sign_fn(third, self.ROOT)
+        m.accept(cur, e3, self.ROOT_PUB)
+        record = [{"epoch": 1, "digest": m.digest(first), "verified": True}]
+        return [e1, e2, e3], record
+
+    def test_single_node_replacement_tip_requires_live_node_stream(self):
+        """On a replacement tip listing the revoked node first (a REVOKED_STOLEN, d live), sign_recovery
+        selects the sole non-terminal (live) node d: site-d.sync is accepted and site-a.sync is refused."""
+        chain, record = self._replacement_chain()
+        tip = recover.verify_chain(chain, self.ROOT_PUB)
+        self.assertEqual([n["node_id"] for n in tip["nodes"]], ["a", "d"])
+        collector = Ed25519PrivateKey.generate()
+        w_a = self.beat_witness(collector, [1, 3], "site-a.sync", epoch=3)
+        w_d = self.beat_witness(collector, [1, 3], "site-d.sync", epoch=3)
+        self.typed = "recover d 3 %s" % m.digest(tip)[:8]
+        self.refused("site-d.sync", owner.sign_recovery, chain, self.ROOT_PUB, record,
+                     "recover", "d", "s-1", lambda: self.key, self.confirm, self.now,
+                     witnesses=[w_a], say=lambda text: None, issued=self.issued)
+        self.assertEqual(self.key.signed, [])
+        signed = owner.sign_recovery(chain, self.ROOT_PUB, record, "recover", "d", "s-1",
+                                     lambda: self.key, self.confirm, self.now,
+                                     witnesses=[w_d], say=self.said.append, issued=self.issued)
+        self.assertEqual(signed["statement"]["node_id"], "d")
+        self.assertEqual(signed["statement"]["collector_epoch"], 3)
+
+    def test_single_node_tip_with_no_live_node_is_refused(self):
+        """On a single-node tip with no live node (sole node a REVOKED_STOLEN, no replacement yet),
+        sign_recovery refuses rather than accepting site-a.sync."""
+        chain, record = self._replacement_chain()
+        revoked_chain = chain[:2]
+        tip = recover.verify_chain(revoked_chain, self.ROOT_PUB)
+        collector = Ed25519PrivateKey.generate()
+        w_a = self.beat_witness(collector, [1, 2], "site-a.sync", epoch=2)
+        self.typed = "recover a 2 %s" % m.digest(tip)[:8]
+        self.refused("exactly one live node", owner.sign_recovery, revoked_chain, self.ROOT_PUB, record,
+                     "recover", "a", "s-1", lambda: self.key, self.confirm, self.now,
+                     witnesses=[w_a], say=lambda text: None, issued=self.issued)
+        self.assertEqual(self.key.signed, [])
 
     def test_multi_node_keeps_v1_and_no_collector_escape(self):
         """Under a multi-node tip, v1 statements are accepted and the 'no collector' escape works."""
