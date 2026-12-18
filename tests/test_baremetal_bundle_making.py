@@ -2,6 +2,7 @@
 `owner.py sign-recovery` taking the peer's export for the one-peer path (#387). What comes out is judged by the same verifier
 the recovering node uses. The nodes' TPM keys and the owner's tokens are software keys here."""
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -13,8 +14,9 @@ import types
 import unittest
 import unittest.mock
 
-from deploy.baremetal import chainbundle, membership as m, owner, recover
+from deploy.baremetal import chainbundle, membership as m, node as node_module, owner, recover
 import tests.test_baremetal_chainbundle as cb
+from tests.test_baremetal_heartbeat import FakeTpm
 from tests.test_baremetal_membership import ROOT, ROOT_PUB
 from tests.test_baremetal_membership_v4 import K_A, NODE_KEYS, OWNER_KEYS, STRANGER, ed25519, manifest4, nodes4, p256_sig, typed
 from tests.test_baremetal_membership_v5 import single5
@@ -43,7 +45,7 @@ class Making(cb.Case):
         os.makedirs(directory, exist_ok=True)
         pathlib.Path(directory, "chain.json").write_bytes(m.canonical(chain))
         return types.SimpleNamespace(node_id=name, cfg={"root_key": ROOT_PUB}, path=lambda what: os.path.join(directory, what),
-                                     manifest=lambda: chain[-1]["manifest"] if manifest is None else manifest)
+                                     manifest=lambda **kw: chain[-1]["manifest"] if manifest is None else manifest)
 
     def signer(self, key):
         def sign(message):
@@ -118,20 +120,66 @@ class Export(Making):
         """node.manifest() judges the published chain against the anchor; the file is then read again for its bytes."""
         self.refused("changed while it was read", self.export, node=self.node(manifest=self.m2))
 
-    def test_the_command_writes_a_new_file_and_prints_what_to_do_with_it(self):
-        out, said = os.path.join(self.d, "a.export.json"), io.StringIO()
+    def command(self, node, out, said, uid=0):
+        """`recover export` on `node`, to the file `out`: its status."""
         argv = ["export", "--config", "/etc/regalia/node.json", "--site", SITE, "--node-id", "b", "--purpose", "recover",
                 "--session", self.session_id, "--session-issued", str(T0), "--out", out]
-        node = self.node()
+        with unittest.mock.patch("os.geteuid", return_value=uid), unittest.mock.patch("deploy.baremetal.node.load", return_value=node.cfg), \
+                unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
+                unittest.mock.patch("deploy.baremetal.node.node_beat_signer",
+                                    return_value=types.SimpleNamespace(_sign=self.signer(NODE_KEYS["a"]))), \
+                unittest.mock.patch.object(recover, "_authenticated_now", return_value=T0 + 30), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            return recover.main(argv)
 
-        def run(uid=0):
-            with unittest.mock.patch("os.geteuid", return_value=uid), unittest.mock.patch("deploy.baremetal.node.load", return_value=node.cfg), \
-                    unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
-                    unittest.mock.patch("deploy.baremetal.node.node_beat_signer",
-                                        return_value=types.SimpleNamespace(_sign=self.signer(NODE_KEYS["a"]))), \
-                    unittest.mock.patch.object(recover, "_authenticated_now", return_value=T0 + 30), \
-                    contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-                return recover.main(argv)
+    def anchored(self, published):
+        """Node a with its own manifest() over a TPM anchor whose counter is at 3 and whose record is still at 2 (it stopped, or
+        is about to write it), and the first `published` manifests in its published chain."""
+        hw = m.HighWater("0x1500016", lock_path=self.d + "/hw.lock", run=FakeTpm())
+        hw.define()
+        digests = [m.digest(manifest) for manifest in (self.m1, self.m2, self.m3)]
+        hw.anchor(2, lambda epoch: digests[epoch - 1] if epoch else m.HighWater.ZERO)
+        self.assertEqual(hw._write("nvincrement", hw.index).returncode, 0)
+        self.assertEqual((hw.value(), hw._record()), (3, (2, digests[1])))
+        node = self.node(chain=self.chain[:published])
+        node.anchor = lambda **kw: hw
+        node.manifest = functools.partial(node_module.Node.manifest, node, patience=0)
+        return node
+
+    def test_a_chain_that_ends_below_this_node_s_own_counter_is_not_signed(self):
+        """The node accepted epoch 3 and its published chain still ends at 2. Its services may go on with 2 for that moment; an
+        export would give another node, as this one's newest, a chain without the change."""
+        node, out, said = self.anchored(published=2), os.path.join(self.d, "a.export.json"), io.StringIO()
+        self.assertEqual(node.manifest(), self.m2)
+        self.refused("ends at epoch 2, below this node's TPM counter 3", self.export, node=node)
+        self.assertEqual(self.command(node, out, said), 1, said.getvalue())
+        self.assertIn("ends at epoch 2, below this node's TPM counter 3", said.getvalue())
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(self.signed_by_node, [])
+
+    def test_once_the_chain_reaches_the_counter_it_is_signed(self):
+        """The record may still be one behind: the chain holds its manifest too."""
+        doc = json.loads(self.export(node=self.anchored(published=3)))
+        self.assertEqual((doc["statement"]["epoch"], doc["statement"]["tip_digest"]), (3, m.digest(self.m3)))
+
+    def test_the_second_read_of_the_anchor_is_held_to_the_counter_too(self):
+        """A CONFLICT may be a commit racing the read, so the anchor is read once more: by then the counter may have moved."""
+        for counter, reason in ((3, "below this node's TPM counter 3"), (2, None)):
+            with self.subTest(counter):
+                anchor = types.SimpleNamespace(verify=unittest.mock.Mock(side_effect=[m.Refused("CONFLICT: a commit raced the read"), counter]))
+                node = self.node(chain=self.chain[:2])
+                node.anchor = lambda anchor=anchor, **kw: anchor
+                node.manifest = functools.partial(node_module.Node.manifest, node, patience=0)
+                if reason is None:
+                    self.assertEqual(json.loads(self.export(node=node))["statement"]["epoch"], 2)
+                else:
+                    self.refused(reason, self.export, node=node)
+                    self.assertEqual(self.signed_by_node, [])
+                self.assertEqual(anchor.verify.call_count, 2)
+
+    def test_the_command_writes_a_new_file_and_prints_what_to_do_with_it(self):
+        out, said, node = os.path.join(self.d, "a.export.json"), io.StringIO(), self.node()
+        run = functools.partial(self.command, node, out, said)
         self.assertEqual(run(uid=1000), 2)
         self.assertFalse(os.path.exists(out))
         self.assertEqual(run(), 0, said.getvalue())

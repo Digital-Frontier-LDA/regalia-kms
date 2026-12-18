@@ -107,6 +107,21 @@ class Fixture(cb.Case):
         if self.kill:
             raise Killed()
 
+    @contextlib.contextmanager
+    def lock_held_for(self, seconds):
+        """Once the phrase is typed, the session's lock is given only after `seconds` of authenticated time."""
+        exclusive, asked, waits = m._exclusive, len(self.asked), [seconds]
+
+        @contextlib.contextmanager
+        def waited(path):
+            with exclusive(path):
+                if path == self.session_path + ".lock" and len(self.asked) > asked and waits:
+                    self.clock += waits.pop()
+                yield
+        with unittest.mock.patch.object(m, "_exclusive", waited):
+            yield
+        self.assertEqual(waits, [], "the session's lock was not taken after the phrase")
+
     def answer(self, phrase):
         def typed_phrase(prompt):
             if "Type exactly: " not in prompt:                       # the bundle key's fingerprint, asked for first
@@ -434,6 +449,18 @@ class Both:
         self.one_peer(signed, raws=raws)
         self.assertEqual(self.store.load(), self.m3)
 
+    def test_a_statement_that_runs_out_while_the_session_s_lock_is_waited_for_changes_nothing(self):
+        """Another command holds the session's lock past the statement's end: it is judged by the time once the lock is held."""
+        raws, signed, before = self.raws("a"), self.statement(), self.state()
+        with self.lock_held_for(signed["statement"]["expires"] - NOW):
+            self.assert_denied("the owner's statement expired", before, 1, self.one_peer, signed, raws=raws)
+        self.assertEqual(self.marks(), [])
+        self.assertTrue(os.path.exists(self.session_path))
+        self.clock = NOW                                             # the control: one second earlier it still holds
+        with self.lock_held_for(signed["statement"]["expires"] - NOW - 1):
+            self.one_peer(signed, raws=raws)
+        self.assertEqual(self.store.load(), self.m3)
+
     def test_a_raw_chain_from_a_peer_is_not_taken(self):
         """No way around the bundles, with the owner's statement or without: a v4 chain cut back to its older part would
         otherwise come in that way."""
@@ -500,6 +527,16 @@ class SingleNodeRecover(RecoverFixture):
         self.assertEqual([(e["event"], e["outcome"]) for e in self.trail], [("recover", "DENY")])
         self.clock, self.typing = NOW, self.typing - 1
         self.assertEqual(self.owner_chain(signed), 1)
+
+    def test_the_owner_s_statement_that_runs_out_while_the_session_s_lock_is_waited_for_changes_nothing(self):
+        signed, before = self.statement(), self.state()
+        with self.lock_held_for(signed["statement"]["expires"] - NOW):
+            self.refused("the owner's statement expired", self.owner_chain, signed)
+        self.assertEqual((self.state(), self.marks(), len(self.asked)), (before, [], 1))
+        self.assertEqual([(e["event"], e["outcome"]) for e in self.trail], [("recover", "DENY")])
+        self.clock = NOW
+        with self.lock_held_for(signed["statement"]["expires"] - NOW - 1):
+            self.assertEqual(self.owner_chain(signed), 1)
 
 
 if __name__ == "__main__":
