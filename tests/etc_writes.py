@@ -1889,27 +1889,30 @@ def _double_quoted_ansi_c(text, k):
 def _code_ansi_c(text, i, nested):
     """Read shell code from i: to the ')' that closes it when nested (the body of a $( ), <( ) or >( )), else to the end.
     (The index just past that ')', or None if there is none; whether an active `$'` is inside.)
-    An unclosed quote is an ordinary character (a line of a multi-line string is also read on its own). A comment is read
-    by itself, so that its apostrophe pairs with nothing after it; a '#' starts one only where a word can start, which
-    is not after an escape, a quote or a $( ) (as _extract_heredocs reads it). Where a word starts is kept as state,
-    never read from the character before, which may be escaped."""
+    An unclosed quote is an ordinary character (a line of a multi-line string is also read on its own). The comments
+    _extract_heredocs knows are blanked already. Whether a '#' left where a word may start, or right after a ')', is one
+    depends on the syntax around it (a regex group, a subshell, an array), and so does what an apostrophe after it pairs
+    with: so a `$'` anywhere after it is refused. Where a word starts is kept as state, never read from the character
+    before, which may be escaped."""
     n, start, word_start = len(text), i, True      # start, word: where the current command and word start
     word = escaped = i                             # escaped: the index just past the last escape
-    cases, params, parens = 0, 0, []               # parens: (a ')' here ends inside a word, cases when it opened)
+    closed_at = -1                                 # the index just past the last ')'
+    cases, parens = 0, []                          # parens: (a ')' here ends inside a word, cases when it opened)
     while i < n:
         c, pair = text[i], text[i:i + 2]
         if c == "\\":
             if pair != "\\\n":                       # an escaped newline is no character at all
                 word, word_start = (i if word_start else word), False
+            elif closed_at == i:
+                closed_at += 2
             i += 2
             escaped = i
             continue
-        if c == "#" and word_start and not params:
-            end = text.find("\n", i)
-            end = n if end < 0 else end
-            if _has_active_ansi_c(text[i + 1:end]):
+        if c == "#" and (word_start or closed_at == i):
+            if "$'" in text[i:]:
                 return i, True
-            i = end
+            end = text.find("\n", i)
+            i = n if end < 0 else end
             continue
         if c in " \t\n;|&":
             word_start = True
@@ -1926,6 +1929,7 @@ def _code_ansi_c(text, i, nested):
             continue
         if c == ")":
             i += 1
+            closed_at = i
             if parens and parens[-1][1] == cases:
                 word_start = not parens.pop()[0]
             elif cases or not nested:
@@ -1968,11 +1972,6 @@ def _code_ansi_c(text, i, nested):
                 return end, True
             i = end if closed else i + 1
         else:
-            if pair == "${":
-                params += 1
-                i += 1
-            elif c == "}" and params:
-                params -= 1
             i += 1
     return None, False
 
