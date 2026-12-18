@@ -1890,6 +1890,75 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_d230_ansi_c_concat_and_u_inline(self):
+        # Leading, middle, and trailing ANSI-C concatenation in bash -c, eval, and u_inline (D-20261218-230)
+        for cmd in (
+            'bash -c \'\'$\'touch /etc/regalia/node.json\'\n',
+            'eval \'\'$\'touch /etc/regalia/node.json\'\n',
+            'bash -c \'echo ok\'$\'\\n\'\'touch /etc/regalia/node.json\'\n',
+            'eval \'echo ok\'$\'\\n\'\'touch /etc/regalia/node.json\'\n',
+            'bash -c $\'echo ok;\'\';touch /etc/regalia/node.json\'\n',
+            'eval $\'echo ok;\'\';touch /etc/regalia/node.json\'\n',
+            'f() bash -c \'\'$\'touch /etc/regalia/node.json\'\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C inline script" for f in found),
+                "expected unparsed ANSI-C inline script for %r, got %r" % (cmd, found),
+            )
+        # Same for python3 -c
+        for cmd in (
+            'python3 -c \'\'$\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+            'python3 -c \'x=1\'$\'\\n\'\'open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+            'python3 -c $\'x=1;\'\';open(\\\'/etc/regalia/node.json\\\', \\\'w\\\').close()\'\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C python3 -c" for f in found),
+                "expected unparsed ANSI-C python3 -c for %r, got %r" % (cmd, found),
+            )
+        # Clean counter-examples: $' inside quotes or after $$ must not trigger
+        self.assertEqual(etc_writes.scan_shell('bash -c "echo $\'ok\'"\n', "test.sh"), [])
+        self.assertEqual(etc_writes.scan_shell('bash -c \'echo $\'\n', "test.sh"), [])
+        self.assertEqual(etc_writes.scan_shell('bash -c $$\'echo ok\'\n', "test.sh"), [])
+
+    def test_d230_ansi_c_path_and_command_name(self):
+        # Sentinel regression: x="$(touch $'/etc/regalia/a\'b')"
+        found_path = etc_writes.scan_shell('x="$(touch $\'/etc/regalia/a\\\'b\')"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/a'b" for f in found_path),
+            "expected /etc/regalia/a'b finding for ANSI-C writer path, got %r" % (found_path,),
+        )
+        # Concatenated and unsupported-escape writer paths fail closed as (unparsed)
+        for cmd in (
+            'touch \'\'$\'/etc/regalia/node.json\'\n',
+            'touch $\'/etc/regalia/\\x6eode.json\'\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C path" for f in found),
+                "expected unparsed ANSI-C path for %r, got %r" % (cmd, found),
+            )
+        # Command names: standalone decoded, concatenated fail closed (including u_inline/function header)
+        found_cmd = etc_writes.scan_shell('$\'touch\' /etc/regalia/node.json\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_cmd),
+            "expected /etc/regalia/node.json for $\'touch\', got %r" % (found_cmd,),
+        )
+        for cmd in (
+            '\'\'$\'touch\' /etc/regalia/node.json\n',
+            'f() \'\'$\'touch\' /etc/regalia/node.json\n',
+        ):
+            found = etc_writes.scan_shell(cmd, "test.sh")
+            self.assertTrue(
+                any(f.path == "(unparsed)" and f.how == "unparsed ANSI-C command name" for f in found),
+                "expected unparsed ANSI-C command name for %r, got %r" % (cmd, found),
+            )
+        # Clean counter-examples
+        self.assertEqual(etc_writes.scan_shell('touch $\'/tmp/safe\\\'a\'\n', "test.sh"), [])
+        self.assertEqual(etc_writes.scan_shell('$\'echo\' ok\n', "test.sh"), [])
+        self.assertEqual(etc_writes.scan_shell('touch "/tmp/$\'safe\'"\n', "test.sh"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
