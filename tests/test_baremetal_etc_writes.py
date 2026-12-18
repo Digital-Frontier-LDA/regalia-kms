@@ -1529,6 +1529,36 @@ class EtcWrites(unittest.TestCase):
                     "deploy control %s triggered false positive: %r" % (label, found),
                 )
 
+    def test_proc_subst_inside_cmdsubst_and_backticks(self):
+        unparsed_cases = [
+            ("sentinel_dq_multiline_comment", 'x="$(for f in <(\n printf x # )\n) $(printf %s /etc/regalia/node.json); do touch "$f"; done)"\n'),
+            ("singleline_cmdsubst_case", "echo $(echo <(case x in a) echo ok;; esac))\n"),
+            ("backtick_case", "echo `echo <(case x in a) echo ok;; esac)`\n"),
+            ("two_level_nested", 'x="$(echo "$(echo <(case x in a) ;; esac))")"\n'),
+            ("cmdsubst_comment_paren", "echo $(printf x # )\n)\n"),
+        ]
+        for label, snippet in unparsed_cases:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertTrue(
+                    any(f.path == "(unparsed)" and ("process substitution" in f.how or "comment" in f.how) for f in found),
+                    "expected (unparsed) finding for %s, got %r" % (label, found),
+                )
+
+        clean_controls = [
+            ("dq_literal_in_cmdsubst", 'echo "$(echo "<(literal")"\n'),
+            ("sq_literal_in_cmdsubst", "echo $(echo '<(literal')\n"),
+            ("hash_inside_quotes_in_cmdsubst", "echo $(printf ' # not a comment')\n"),
+            ("param_len_in_cmdsubst", 'echo "$(echo "${#arr[@]}")"\n'),
+        ]
+        for label, snippet in clean_controls:
+            with self.subTest(case=label):
+                found = etc_writes.scan_shell(snippet, "test.sh")
+                self.assertFalse(
+                    any("process substitution" in f.how or "comment" in f.how for f in found),
+                    "unexpected (unparsed) finding for %s: %r" % (label, found),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
