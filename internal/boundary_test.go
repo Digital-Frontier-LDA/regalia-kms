@@ -8,11 +8,13 @@
 package internal_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -146,20 +148,299 @@ func TestDecisionPackagesDoNotImportBackendImplementations(t *testing.T) {
 	})
 }
 
+const (
+	// D-20261218-08: cmd/regalia-unlock is the standalone initrd boot-unlock binary (package main,
+	// unimportable by cmd/regalia-kms). rootpin.go is the sole file exempted from the os/exec ban,
+	// strictly AST-pinned to a single exec.Command(cryptsetupBinary, ...) call.
+	rootpinExecExemptFile      = "cmd/regalia-unlock/rootpin.go"
+	rootpinExecPackageDir      = "cmd/regalia-unlock"
+	rootpinCryptsetupConstName = "cryptsetupBinary"
+	rootpinCryptsetupConstPath = "/usr/lib/systemd/systemd-cryptsetup"
+)
+
+func checkNoPackageShellsOut(t *testing.T, root string) []string {
+	t.Helper()
+	var violations []string
+	walkGoFiles(t, root, func(relative string, file *ast.File) {
+		relSlash := filepath.ToSlash(relative)
+		importsExec := false
+		for _, imported := range file.Imports {
+			if strings.Trim(imported.Path.Value, `"`) == "os/exec" {
+				importsExec = true
+			}
+		}
+		if !importsExec {
+			return
+		}
+		if relSlash != rootpinExecExemptFile {
+			violations = append(violations, fmt.Sprintf("%s imports os/exec; the KMS must not invoke external cryptographic tools", relative))
+			return
+		}
+		violations = append(violations, checkRootpinExecUsage(root, relSlash)...)
+	})
+	return violations
+}
+
+func checkRootpinExecUsage(root, relSlash string) []string {
+	var violations []string
+	fileSet := token.NewFileSet()
+	fullPath := filepath.Join(root, filepath.FromSlash(relSlash))
+	full, err := parser.ParseFile(fileSet, fullPath, nil, 0)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: parse error: %v", relSlash, err)}
+	}
+
+	var aliases []string
+	for _, spec := range full.Imports {
+		if strings.Trim(spec.Path.Value, `"`) != "os/exec" {
+			continue
+		}
+		if spec.Name == nil {
+			aliases = append(aliases, "exec")
+		} else {
+			aliases = append(aliases, spec.Name.Name)
+		}
+	}
+	if len(aliases) != 1 {
+		return []string{fmt.Sprintf("%s must import os/exec once, got %d", relSlash, len(aliases))}
+	}
+	execAlias := aliases[0]
+	if execAlias == "." || execAlias == "_" {
+		return []string{fmt.Sprintf("%s must not import os/exec as %q", relSlash, execAlias)}
+	}
+
+	commandSelectors := 0
+	commandCalls := 0
+	ast.Inspect(full, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			id, ok := node.X.(*ast.Ident)
+			if !ok || id.Name != execAlias {
+				return true
+			}
+			switch node.Sel.Name {
+			case "Command":
+				commandSelectors++
+			case "CommandContext", "LookPath", "Cmd":
+				violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s", relSlash, execAlias, node.Sel.Name))
+			default:
+				violations = append(violations, fmt.Sprintf("%s uses disallowed os/exec selector %s.%s", relSlash, execAlias, node.Sel.Name))
+			}
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok || id.Name != execAlias || sel.Sel.Name != "Command" {
+				return true
+			}
+			commandCalls++
+			if len(node.Args) == 0 {
+				violations = append(violations, fmt.Sprintf("%s calls %s.Command with no arguments", relSlash, execAlias))
+				return true
+			}
+			arg0, ok := node.Args[0].(*ast.Ident)
+			if !ok || arg0.Name != rootpinCryptsetupConstName {
+				violations = append(violations, fmt.Sprintf("%s must pass %s as first argument to %s.Command", relSlash, rootpinCryptsetupConstName, execAlias))
+			}
+		}
+		return true
+	})
+
+	if commandCalls != 1 {
+		violations = append(violations, fmt.Sprintf("%s must contain exactly 1 %s.Command call, got %d", relSlash, execAlias, commandCalls))
+	}
+	if commandSelectors != 1 {
+		violations = append(violations, fmt.Sprintf("%s must reference %s.Command exactly once (no aliasing), got %d", relSlash, execAlias, commandSelectors))
+	}
+
+	violations = append(violations, checkCryptsetupBinaryConst(root)...)
+	return violations
+}
+
+func checkCryptsetupBinaryConst(root string) []string {
+	var violations []string
+	pkgDir := filepath.Join(root, filepath.FromSlash(rootpinExecPackageDir))
+	entries, err := os.ReadDir(pkgDir)
+	if err != nil {
+		return []string{fmt.Sprintf("cannot read %s: %v", rootpinExecPackageDir, err)}
+	}
+	fileSet := token.NewFileSet()
+	found := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(fileSet, filepath.Join(pkgDir, name), nil, 0)
+		if err != nil {
+			return []string{fmt.Sprintf("%s/%s: parse error: %v", rootpinExecPackageDir, name, err)}
+		}
+		for _, decl := range parsed.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || (gen.Tok != token.CONST && gen.Tok != token.VAR) {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, ident := range vs.Names {
+					if ident.Name != rootpinCryptsetupConstName {
+						continue
+					}
+					if gen.Tok != token.CONST {
+						violations = append(violations, fmt.Sprintf("%s/%s declares %s as var; must be const", rootpinExecPackageDir, name, rootpinCryptsetupConstName))
+						continue
+					}
+					found++
+					if i >= len(vs.Values) {
+						violations = append(violations, fmt.Sprintf("%s/%s: %s has no explicit literal value", rootpinExecPackageDir, name, rootpinCryptsetupConstName))
+						continue
+					}
+					lit, ok := vs.Values[i].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						violations = append(violations, fmt.Sprintf("%s/%s: %s must be a string literal", rootpinExecPackageDir, name, rootpinCryptsetupConstName))
+						continue
+					}
+					val, err := strconv.Unquote(lit.Value)
+					if err != nil || val != rootpinCryptsetupConstPath {
+						violations = append(violations, fmt.Sprintf("%s/%s: %s = %q, want %q", rootpinExecPackageDir, name, rootpinCryptsetupConstName, val, rootpinCryptsetupConstPath))
+					}
+				}
+			}
+		}
+	}
+	if found != 1 {
+		violations = append(violations, fmt.Sprintf("%s must define const %s exactly once, got %d", rootpinExecPackageDir, rootpinCryptsetupConstName, found))
+	}
+	return violations
+}
+
 // NO PACKAGE MAY SHELL OUT.
 //
 // A local `gpg`, `sops` or `pkcs11-tool` invocation would be a production crypto path outside the
 // KMS — the exact thing ADR §1 removes, and the exact thing that is easy to add "just for this one
-// case". os/exec has no legitimate use in this service.
+// case". os/exec has no legitimate use in this service, except the single AST-pinned
+// systemd-cryptsetup call in cmd/regalia-unlock/rootpin.go (D-20261218-08).
 func TestNoPackageShellsOut(t *testing.T) {
-	root := moduleRoot(t)
-	walkGoFiles(t, root, func(relative string, file *ast.File) {
-		for _, imported := range file.Imports {
-			if strings.Trim(imported.Path.Value, `"`) == "os/exec" {
-				t.Errorf("%s imports os/exec; the KMS must not invoke external cryptographic tools", relative)
+	for _, v := range checkNoPackageShellsOut(t, moduleRoot(t)) {
+		t.Error(v)
+	}
+}
+
+func TestNoPackageShellsOutRejectsEachEscape(t *testing.T) {
+	const (
+		validGen     = "package main\nconst cryptsetupBinary = \"/usr/lib/systemd/systemd-cryptsetup\"\n"
+		validRootpin = "package main\nimport \"os/exec\"\nfunc run(args ...string) error { return exec.Command(cryptsetupBinary, args...).Run() }\n"
+	)
+	cases := []struct {
+		name      string
+		files     map[string]string
+		wantError bool
+	}{
+		{
+			name:      "valid single call",
+			files:     map[string]string{"cmd/regalia-unlock/generator.go": validGen, "cmd/regalia-unlock/rootpin.go": validRootpin},
+			wantError: false,
+		},
+		{
+			name: "second exec.Command call",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = exec.Command(cryptsetupBinary, \"attach\"); _ = exec.Command(cryptsetupBinary, \"detach\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "another program",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = exec.Command(\"/usr/bin/gpg\", \"--version\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "changed constant",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": "package main\nconst cryptsetupBinary = \"/tmp/evil\"\n",
+				"cmd/regalia-unlock/rootpin.go":   validRootpin,
+			},
+			wantError: true,
+		},
+		{
+			name: "import in another file of same package",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   validRootpin,
+				"cmd/regalia-unlock/other.go":     "package main\nimport \"os/exec\"\nvar _ = exec.Command\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "CommandContext forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = exec.CommandContext(nil, cryptsetupBinary) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "LookPath forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _, _ = exec.LookPath(\"gpg\"); _ = exec.Command(cryptsetupBinary) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "exec.Cmd literal forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = &exec.Cmd{Path: \"/usr/bin/gpg\"} }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "dot import forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport . \"os/exec\"\nfunc a() { _ = Command(\"/usr/bin/gpg\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "aliasing exec.Command forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { f := exec.Command; _ = f(\"/usr/bin/gpg\"); _ = exec.Command(cryptsetupBinary) }\n",
+			},
+			wantError: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for rel, content := range tc.files {
+				full := filepath.Join(root, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-	})
+			got := checkNoPackageShellsOut(t, root)
+			if tc.wantError && len(got) == 0 {
+				t.Fatalf("expected violation for %s, got none", tc.name)
+			}
+			if !tc.wantError && len(got) > 0 {
+				t.Fatalf("expected no violation for %s, got %v", tc.name, got)
+			}
+		})
+	}
 }
 
 // THE CLIENT CONTRACT MUST NOT NAME THE OPENPGP APPLET.

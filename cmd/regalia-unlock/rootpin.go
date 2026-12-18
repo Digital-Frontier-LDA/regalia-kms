@@ -36,7 +36,7 @@ type pinEnv struct {
 	writeAtomic  func(dir, name, content string) error
 	open         func(string) (*os.File, error)
 	statFD       func(*os.File) (os.FileInfo, error)
-	runCmd       func(name string, args ...string) error
+	runCmd       func(args ...string) error
 	beforeAttach func() error
 	euid         func() int
 	requireBlock bool
@@ -58,8 +58,8 @@ func realPinEnv(pinPath string, stdout, stderr io.Writer) pinEnv {
 		writeAtomic:  writeFile,
 		open:         os.Open,
 		statFD:       func(f *os.File) (os.FileInfo, error) { return f.Stat() },
-		runCmd: func(name string, args ...string) error {
-			cmd := exec.Command(name, args...)
+		runCmd: func(args ...string) error {
+			cmd := exec.Command(cryptsetupBinary, args...)
 			cmd.Stdin = os.Stdin
 			cmd.Stdout = stdout
 			cmd.Stderr = stderr
@@ -238,7 +238,7 @@ func logRootMappingStatus(volume string, diagnostics io.Writer) {
 }
 
 func detachRootOnVerifyFailure(cause error, env pinEnv) error {
-	if detachErr := env.runCmd(cryptsetupBinary, "detach", "root"); detachErr != nil {
+	if detachErr := env.runCmd("detach", "root"); detachErr != nil {
 		return fmt.Errorf("FATAL: %w; failed to detach root mapping: %w", cause, detachErr)
 	}
 	return cause
@@ -341,7 +341,7 @@ func attachPinnedRootDevice(device string, env pinEnv) error {
 		}
 	}
 	fmt.Fprintf(env.stderr, "regalia-unlock: attaching root from %s (%s)\n", pinnedPath, pin.Rdev)
-	if err := env.runCmd(cryptsetupBinary, "attach", "root", pinnedPath, "none", cryptsetupOptions); err != nil {
+	if err := env.runCmd("attach", "root", pinnedPath, "none", cryptsetupOptions); err != nil {
 		return err
 	}
 	if err := verifyMappingSlave(pin, env); err != nil {

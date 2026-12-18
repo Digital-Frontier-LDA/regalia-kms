@@ -644,18 +644,16 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 	}
 
 	// Cryptsetup attach executes with the exact pinned device path (never the by-uuid symlink).
-	var cmdName string
 	var cmdArgs []string
-	env.runCmd = func(name string, args ...string) error {
-		cmdName = name
+	env.runCmd = func(args ...string) error {
 		cmdArgs = append([]string(nil), args...)
 		return nil
 	}
 	if err := attachPinnedRootDevice(testRootDevice, env); err != nil {
 		t.Fatalf("attachPinnedRootDevice failed: %v", err)
 	}
-	if cmdName != cryptsetupBinary || len(cmdArgs) < 3 || cmdArgs[0] != "attach" || cmdArgs[1] != "root" || cmdArgs[2] != realDisk {
-		t.Fatalf("unexpected runCmd: %s %v", cmdName, cmdArgs)
+	if len(cmdArgs) < 3 || cmdArgs[0] != "attach" || cmdArgs[1] != "root" || cmdArgs[2] != realDisk {
+		t.Fatalf("unexpected runCmd: %v", cmdArgs)
 	}
 	if cmdArgs[2] == testRootDevice {
 		t.Fatalf("attach passed by-uuid symlink %s instead of pinned device", cmdArgs[2])
@@ -752,14 +750,14 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 
 	// Council (1): cryptsetup receives /dev/block/254:6 (never the by-uuid symlink).
 	var cmds [][]string
-	env.runCmd = func(name string, args ...string) error {
-		cmds = append(cmds, append([]string{name}, args...))
+	env.runCmd = func(args ...string) error {
+		cmds = append(cmds, append([]string(nil), args...))
 		return nil
 	}
 	if err := attachPinnedRootDevice(testRootDevice, env); err != nil {
 		t.Fatalf("attachPinnedRootDevice failed on matching slave: %v", err)
 	}
-	if len(cmds) != 1 || cmds[0][0] != cryptsetupBinary || cmds[0][1] != "attach" || cmds[0][2] != "root" || cmds[0][3] != "/dev/block/254:6" {
+	if len(cmds) != 1 || len(cmds[0]) < 3 || cmds[0][0] != "attach" || cmds[0][1] != "root" || cmds[0][2] != "/dev/block/254:6" {
 		t.Fatalf("expected cryptsetup attach on /dev/block/254:6, got %v", cmds)
 	}
 
@@ -800,7 +798,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 	if !strings.Contains(err.Error(), "254:16") || !strings.Contains(err.Error(), "254:6") {
 		t.Fatalf("unexpected mismatch error: %v", err)
 	}
-	if len(cmds) != 2 || cmds[0][1] != "attach" || cmds[1][0] != cryptsetupBinary || cmds[1][1] != "detach" || cmds[1][2] != "root" {
+	if len(cmds) != 2 || cmds[0][0] != "attach" || len(cmds[1]) < 2 || cmds[1][0] != "detach" || cmds[1][1] != "root" {
 		t.Fatalf("expected attach followed by detach root on slave mismatch, got %v", cmds)
 	}
 }
@@ -858,8 +856,8 @@ func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *test
 	// attachPinnedRootDevice MUST refuse before invoking systemd-cryptsetup attach.
 	symlinkTarget = "/dev/vdb"
 	var cmds [][]string
-	env.runCmd = func(name string, args ...string) error {
-		cmds = append(cmds, append([]string{name}, args...))
+	env.runCmd = func(args ...string) error {
+		cmds = append(cmds, append([]string(nil), args...))
 		return nil
 	}
 	if err := attachPinnedRootDevice(testRootDevice, env); err == nil {
@@ -883,7 +881,7 @@ func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *test
 	if err := attachPinnedRootDevice(testRootDevice, env); err == nil {
 		t.Fatal("attachPinnedRootDevice did not refuse when planted disk appeared between check and attach")
 	}
-	if len(cmds) != 2 || cmds[0][1] != "attach" || cmds[1][1] != "detach" || cmds[1][2] != "root" {
+	if len(cmds) != 2 || cmds[0][0] != "attach" || len(cmds[1]) < 2 || cmds[1][0] != "detach" || cmds[1][1] != "root" {
 		t.Fatalf("expected attach then detach root on check-to-attach race, got %v", cmds)
 	}
 }
@@ -935,7 +933,7 @@ func TestAttachAndVerifyFatalDetachOnFailure(t *testing.T) {
 		t.Fatalf("pinRootDevice failed: %v", err)
 	}
 
-	env.runCmd = func(name string, args ...string) error {
+	env.runCmd = func(args ...string) error {
 		if len(args) >= 1 && args[0] == "detach" {
 			return errors.New("EBUSY")
 		}
@@ -995,8 +993,8 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 			t.Fatalf("pinRootDevice failed: %v", err)
 		}
 		var cmds [][]string
-		env.runCmd = func(name string, args ...string) error {
-			cmds = append(cmds, append([]string{name}, args...))
+		env.runCmd = func(args ...string) error {
+			cmds = append(cmds, append([]string(nil), args...))
 			return nil
 		}
 		return pinPath, env, &cmds
@@ -1020,7 +1018,7 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 		if err := verifyPinnedRootDevice(testRootDevice, env); err == nil {
 			t.Fatal("G2 violation: verifyPinnedRootDevice succeeded with missing pin")
 		}
-		if len(*cmds) != 1 || (*cmds)[0][0] != cryptsetupBinary || (*cmds)[0][1] != "detach" || (*cmds)[0][2] != "root" {
+		if len(*cmds) != 1 || len((*cmds)[0]) < 2 || (*cmds)[0][0] != "detach" || (*cmds)[0][1] != "root" {
 			t.Fatalf("G2 violation: missing pin skipped detach, cmds=%v", *cmds)
 		}
 	})
@@ -1036,7 +1034,7 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 		if err := verifyPinnedRootDevice(testRootDevice, env); err == nil {
 			t.Fatal("G2 violation: verifyPinnedRootDevice succeeded with unreadable pin")
 		}
-		if len(*cmds) != 1 || (*cmds)[0][0] != cryptsetupBinary || (*cmds)[0][1] != "detach" || (*cmds)[0][2] != "root" {
+		if len(*cmds) != 1 || len((*cmds)[0]) < 2 || (*cmds)[0][0] != "detach" || (*cmds)[0][1] != "root" {
 			t.Fatalf("G2 violation: unreadable pin skipped detach, cmds=%v", *cmds)
 		}
 	})
@@ -1049,7 +1047,7 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 		if err := verifyPinnedRootDevice(testRootDevice, env); err == nil {
 			t.Fatal("G2 violation: verifyPinnedRootDevice succeeded with malformed pin")
 		}
-		if len(*cmds) != 1 || (*cmds)[0][0] != cryptsetupBinary || (*cmds)[0][1] != "detach" || (*cmds)[0][2] != "root" {
+		if len(*cmds) != 1 || len((*cmds)[0]) < 2 || (*cmds)[0][0] != "detach" || (*cmds)[0][1] != "root" {
 			t.Fatalf("G2 violation: malformed pin skipped detach, cmds=%v", *cmds)
 		}
 	})
@@ -1062,7 +1060,7 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 			}
 			return os.ReadFile(path)
 		}
-		env.runCmd = func(name string, args ...string) error {
+		env.runCmd = func(args ...string) error {
 			return errors.New("EBUSY")
 		}
 		err := verifyPinnedRootDevice(testRootDevice, env)
