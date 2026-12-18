@@ -822,11 +822,16 @@ def fingerprint(root_key):
 
 
 def sole_node_replacement(envelopes, root_key, node_id):
-    """regalia-kms-dx7.19: the node `node_id` replaces when the chain's LAST manifest is the first to name it and is a
-    single-node chain's replacement after the owner's revocation (replacement.check_sole_node_replacement): the
-    manifest before it revoked the only live node of the one before that as REVOKED_STOLEN, and this one, root-signed,
-    enrols `node_id` in its place. None for any other chain: a gap epoch between, or a later tip, which may already
-    carry heartbeats, stays on the usual rules. A chain that looks like one and breaks the rules is refused."""
+    """regalia-kms-dx7.19, regalia-kms-0ws: the node `node_id` replaces when the chain's LAST manifest is the first to
+    name it and is a single-node chain's replacement: either
+      * one-step root-signed replacement (docs/design/single-node.md 4.1, replacement._check_replacement): the manifest
+        before it has one live node, and this one, root-signed, moves it to a terminal state and enrols `node_id` in its
+        place; or
+      * two-step replacement after the owner's revocation (replacement.check_sole_node_replacement): the manifest before
+        it revoked the only live node of the one before that as REVOKED_STOLEN, and this one, root-signed, enrols
+        `node_id` in its place.
+    None for any other chain: a gap epoch between, or a later tip, which may already carry heartbeats, stays on the usual
+    rules. A chain that looks like one and breaks the rules is refused."""
     from deploy.baremetal import replacement
     manifests, current = [], None
     for envelope in envelopes:
@@ -834,13 +839,28 @@ def sole_node_replacement(envelopes, root_key, node_id):
         manifests.append(current)
         if node_id in membership.validate(current):
             break
-    if len(manifests) != len(envelopes) or len(manifests) < 3 or node_id not in membership.validate(manifests[-1]):
+    if len(manifests) != len(envelopes) or len(manifests) < 2 or node_id not in membership.validate(manifests[-1]):
         return None
-    before, revoked, candidate = manifests[-3:]
-    if any(m.get("topology", {}).get("profile") != membership.SINGLE_NODE for m in (before, revoked, candidate)):
+    previous, candidate = manifests[-2], manifests[-1]
+    if any(m.get("topology", {}).get("profile") != membership.SINGLE_NODE for m in (previous, candidate)):
+        return None
+    prev_nodes = membership.validate(previous)
+    live = [n for n, entry in prev_nodes.items() if entry["state"] not in replacement.TERMINAL]
+    if len(live) == 1:
+        if membership.validate(candidate).get(live[0], {}).get("state") not in replacement.TERMINAL:
+            return None
+        try:
+            replacement._check_replacement(previous, candidate, live[0], node_id, policy_version_may_change=True)
+        except membership.Refused as refusal:
+            raise Refused("the replacement of %s by %s is refused: %s" % (live[0], node_id, refusal))
+        return live[0]
+    if len(manifests) < 3:
+        return None
+    before, revoked = manifests[-3], previous
+    if before.get("topology", {}).get("profile") != membership.SINGLE_NODE:
         return None
     live = [n for n, entry in membership.validate(before).items() if entry["state"] not in replacement.TERMINAL]
-    if len(live) != 1 or membership.validate(revoked).get(live[0], {}).get("state") != "REVOKED_STOLEN":
+    if len(live) != 1 or prev_nodes.get(live[0], {}).get("state") != "REVOKED_STOLEN":
         return None
     try:
         replacement.check_sole_node_replacement(before, revoked, candidate, live[0], node_id)
@@ -851,15 +871,22 @@ def sole_node_replacement(envelopes, root_key, node_id):
 
 def _check_replacement_step(envelopes, root_key, node_id, replace):
     """The step of the chain that first names `node_id`: a replacement only with `replace`, and `replace` only for one.
-    Returns the ID of the node it replaces after the owner's revocation (sole_node_replacement), else None."""
+    Returns the ID of the node it replaces in a single-node replacement (sole_node_replacement), else None."""
     from deploy.baremetal import replacement
     sole = sole_node_replacement(envelopes, root_key, node_id)
     if sole is not None:
         epoch = envelopes[-1]["manifest"]["epoch"]
-        require(replace is not None, "the manifest that first names %s (epoch %d) is the replacement of %s after the owner's "
-                "revocation: enrolled only with `commit --replace %s`" % (node_id, epoch, sole, sole))
-        require(replace == sole, "the manifest that first names %s (epoch %d) does not replace %s (it replaces %s after its "
-                "revocation): not the replacement typed" % (node_id, epoch, replace, sole))
+        after_revocation = len(envelopes) >= 3 and membership.validate(envelopes[-2]["manifest"]).get(sole, {}).get("state") == "REVOKED_STOLEN"
+        if after_revocation:
+            require(replace is not None, "the manifest that first names %s (epoch %d) is the replacement of %s after the owner's "
+                    "revocation: enrolled only with `commit --replace %s`" % (node_id, epoch, sole, sole))
+            require(replace == sole, "the manifest that first names %s (epoch %d) does not replace %s (it replaces %s after its "
+                    "revocation): not the replacement typed" % (node_id, epoch, replace, sole))
+        else:
+            require(replace is not None, "the manifest that first names %s (epoch %d) retires %s: it is a replacement, enrolled only "
+                    "with `commit --replace %s`" % (node_id, epoch, sole, sole))
+            require(replace == sole, "the manifest that first names %s (epoch %d) does not replace %s (it retires %s): not the "
+                    "replacement typed" % (node_id, epoch, replace, sole))
         return sole
     previous = None
     for envelope in envelopes:
@@ -925,10 +952,12 @@ def check_manifest(directory, chain, root_key, typed, document, replace=None):
     node = nodes[node_id]
     require(membership.CAPABILITIES[node["state"]] & {"request", "serve"},
             "the manifest names %s %s: a node in that state is not enrolled" % (node_id, node["state"]))
-    # a single-node node enrols at its genesis, or as the replacement the root enrols right after the owner revoked the
-    # only node (regalia-kms-dx7.19): it is then the only signer of its epoch's heartbeat, and its counter starts at 0
-    # (define_first_counter). Any other later one would have no source for its first heartbeat, and commit would stop
-    # after installing (CodeRabbit on #734): refused here, before anything is written.
+    # a single-node node enrols at its genesis (epoch 1), or as a sole-node replacement in one of two forms: the root's
+    # enrolment of a replacement right after the owner's REVOKED_STOLEN of the only node (regalia-kms-dx7.19), or the
+    # root's one-step replacement moving the old node to RETIRED (or another terminal state) and enrolling the new node
+    # ACTIVE in the same epoch (regalia-kms-0ws). In both forms it is the only signer of its epoch's heartbeat, and its
+    # counter starts at 0 (define_first_counter). Everything else after epoch 1 would have no source for its first
+    # heartbeat, and commit would stop after installing (CodeRabbit on #734): refused here, before anything is written.
     require(manifest.get("topology", {}).get("profile") != membership.SINGLE_NODE or manifest["epoch"] == 1 or sole is not None,
             "a single-node manifest enrols its node at epoch 1, or as the replacement that follows the owner's revocation of "
             "its only node, not at epoch %d: its first heartbeat would have no source (regalia-kms-dx7.19). Nothing was written"
@@ -1524,8 +1553,9 @@ def define_first_counter(config_path, manifest, probed, directory, owner_auth, b
     by at most one heartbeat lifetime, within the jump bound by construction; one that returns nothing live makes it
     refuse (regalia-kms-d9). Already defined: adopted only as defined here. Returns the value it was defined at, or None
     when it was there already.
-    `sole_replacement`: the manifest is a single-node chain's replacement after the owner's revocation (check_manifest,
-    sole_node_replacement; regalia-kms-dx7.19). This node is its epoch's only heartbeat signer, so no source can hold a
+    `sole_replacement`: the manifest is a single-node chain's replacement, either one-step root-signed or after the
+    owner's revocation (check_manifest, sole_node_replacement; regalia-kms-dx7.19, regalia-kms-0ws). This node is its
+    epoch's only heartbeat signer, so no source can hold a
     heartbeat under it, and with nothing verified the counter starts at 0 without --bootstrap: a heartbeat binds its
     epoch and manifest digest, nothing signed before this epoch verifies under it, and the node's own first heartbeat,
     sequence 1, is the next one. Adoption on a resume and the half-defined refusal are as for every enrolment."""
@@ -2464,7 +2494,8 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     journal = Journal(directory, _bundle(directory)["node_id"], create=False)
     require(journal.state("identity") == "done", "this host has no identity yet: run `enrol init` first")
     manifest = check_manifest(directory, chain, root_key, typed, document, replace)
-    # regalia-kms-dx7.19: a single-node replacement after the owner's revocation starts its own heartbeat counter
+    # regalia-kms-dx7.19, regalia-kms-0ws: a single-node replacement (one-step root or post-revocation) starts its own
+    # heartbeat counter
     sole = replace is not None and sole_node_replacement(chain if isinstance(chain, list) else [chain], root_key,
                                                          journal.doc["node_id"]) == replace
     # --bootstrap is the network's GENESIS (epoch 1, no replacement): the owner's own first bring-up, where no etcd
