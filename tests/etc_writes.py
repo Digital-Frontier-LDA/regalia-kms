@@ -1811,9 +1811,17 @@ def _expanded_choices(word, variables, assigned, _cap=None):
     `--runtime` or `--root=/mnt` choice from cancelling another choice's systemctl write (regalia-kms-jm0l)."""
     choices = []
     unquoted = _has_unquoted_expansion(word)
+    ifs_assigned = bool(variables.get(("ifs_assigned",)))
+    ifs_raw = variables.get("IFS") if (unquoted and ifs_assigned) else None
+    ifs_list = ifs_raw if isinstance(ifs_raw, list) else ([ifs_raw] if ifs_raw is not None else [])
+    ifs_pats = [re.compile("[" + re.escape(s) + "]+") for s in dict.fromkeys(v for v, c in ifs_list if c and v)]
     for text, complete in _expand_all(word, variables, assigned, _cap=_cap):
         if complete:
             w = tuple(text.split() if unquoted else [text])
+            if unquoted and ifs_assigned:
+                for extra in [(text,)] + [tuple(p for p in pat.split(text) if p) for pat in ifs_pats]:
+                    if extra not in choices:
+                        choices.append(extra)
         elif text.startswith("--root="):
             w = ("--root=",)
         elif text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
@@ -1822,6 +1830,10 @@ def _expanded_choices(word, variables, assigned, _cap=None):
             w = (None,)
         if w not in choices:
             choices.append(w)
+    if unquoted and ifs_assigned:
+        for extra in ((None,), ("--root=",)):
+            if extra not in choices:
+                choices.append(extra)
     return choices or [(None,)]
 
 
@@ -3099,6 +3111,16 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         rich_vars[("truncated", vname)] = True
                     else:
                         rich_vars.pop(("truncated", vname), None)
+                if ("array", vname) in rich_vars:
+                    orig_snaps = list(rich_vars[("array", vname)])
+                    new_slot0 = tuple(vals)
+                    snaps = list(dict.fromkeys(
+                        orig_snaps + [(new_slot0,) + snap[1:] for snap in orig_snaps]
+                    ))
+                    if len(snaps) > 32:
+                        rich_vars[("truncated_array", vname)] = True
+                        snaps = snaps[:16] + snaps[-16:]
+                    rich_vars[("array", vname)] = snaps
                 if vname == "IFS":
                     # a plain IFS=... statement (a command that is nothing but assignments), not a temporary
                     # binding such as `IFS= read`: from this command on, unquoted for-list expansions split on IFS
@@ -3168,6 +3190,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                             arr = rich_vars.get(("array", am.group(1)))
                             if (arr is not None and not rich_vars.get(("truncated_array", am.group(1)))
                                     and not rich_vars.get(("truncated", am.group(1)))
+                                    and not (rich_vars.get(("ifs_assigned",)) and not raw.startswith('"'))
                                     and all(el[1] for snap in arr for slot in snap for el in slot)):
                                 known_complete.add(i)
                 verbs.extend(_systemctl_capped_verbs(per_args, known_complete))
