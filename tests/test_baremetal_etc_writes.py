@@ -1979,6 +1979,34 @@ class EtcWrites(unittest.TestCase):
             "XIFS=$'\\t'\n",
         ]), [])
 
+    def test_ansi_c_after_a_hash_inside_a_word_is_reported(self):
+        # A '#' after an ESCAPED separator is inside a word, so the quote after it spans the newline. Read as a comment,
+        # it left an apostrophe that paired with the one in $'...' and hid the arm's write.
+        arm = "case x in $'\\')' ) touch /etc/regalia/node.json;; esac\n"
+        self.assertEqual(self.not_refused([
+            "echo \\ #'a\nb'; " + arm,
+            "echo \\;#'a\nb'; " + arm,
+            "echo \\(#'a\nb'; " + arm,
+        ]), [])
+
+    def test_hash_and_word_start_controls(self):
+        arm = "case x in $'\\')' ) touch /etc/regalia/node.json;; esac\n"
+        self.assertEqual(self.not_refused([
+            "echo $(true)#'a\nb'; " + arm,
+            "a=(1)#'a\nb'; " + arm,
+            "(true) # it's\n" + arm,
+            "echo \"$(echo a; (echo b); case x in a) echo c;; esac)\"; " + arm,
+            "echo \"$( (case x in a) echo c;; esac) ; " + arm.rstrip("\n") + ")\"\n",
+        ]), [])
+        for cmd in (
+            "echo \\ #'a\nb'; echo ok\n",
+            "echo a#'b$'\n",
+            "echo ok # it's 'a$'\n",
+            "bash -c \"echo ok # don't\"\n",
+            "echo \"$( (case x in a) echo 'c$';; esac) )\"\n",
+        ):
+            self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
