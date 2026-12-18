@@ -44,7 +44,7 @@ def chain(upto, **last):
 
 class Given:
     """chainbundle.Operation stood in for, where a test is about the re-anchor and not about bundles: each --bundle file is
-    {"from": node, "chain": envelopes}, with nothing signed. tests/test_baremetal_bundle_commands.py has the real ones."""
+    {"from": node, "chain": envelopes} and the exporter its statement names, with nothing signed. tests/test_baremetal_bundle_commands.py has the real ones."""
 
     def __init__(self, config_path, node_id):
         pass
@@ -541,7 +541,7 @@ class Command(Case):
     def bundle_file(self, name, envelopes, path=None):
         path = path or "%s/%s.json" % (self.d, name)
         with open(path, "wb") as f:
-            f.write(m.canonical({"from": name, "chain": envelopes}))
+            f.write(m.canonical({"from": name, "chain": envelopes, "statement": {"exporter": name}}))
         return path
 
     def program(self, *extra, typed=None, peers=(OTHER, "c"), upto=3, log="audit.jsonl", ask="given", tty=None, active=lambda: [],
@@ -735,14 +735,15 @@ class Command(Case):
 
     def assert_refused_before_the_plan(self, reason):
         """#340: a refusal because something else may be touching the anchor is recorded, as a DENY with no plan behind it,
-        though nothing was planned or asked: an operator's attempt is an audit event (three-node-reanchor found it unrecorded)."""
+        though nothing was planned or asked: an operator's attempt is an audit event (three-node-reanchor found it unrecorded).
+        No bundle was checked by then, so the nodes they name are recorded as unverified."""
         self.assertTrue(os.path.exists(self.d + "/audit.jsonl"), "no trail line at all: the refusal was not recorded")
         lines = self.audit()
         self.assertEqual([(e["event"], e.get("outcome")) for e in lines], [("reanchor", "DENY")])
         line = lines[0]
         self.assertEqual({k: line[k] for k in ("event", "outcome", "subject", "peer", "epoch", "manifest_digest", "sources")},
                          {"event": "reanchor", "outcome": "DENY", "subject": "b", "peer": "operator", "epoch": 0, "manifest_digest": "",
-                          "sources": [OTHER, "c"]})
+                          "sources": ["unverified:" + OTHER, "unverified:c"]})
         self.assertIn(reason, line["reason"])
         self.assertEqual(trails.verify(self.d + "/audit.jsonl")["chained"], 1)
 

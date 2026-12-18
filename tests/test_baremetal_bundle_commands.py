@@ -311,6 +311,32 @@ class Both:
         other = {"recover": "reanchor", "reanchor": "recover"}[self.PURPOSE]
         self.assert_denied("the bundle's purpose is %s" % other, self.state(), 0, self.operate, self.raws(purpose=other))
 
+    # ---- who a refusal names in the trail ----
+
+    def test_a_refusal_before_the_bundles_hold_names_their_nodes_as_unverified(self):
+        """Never an empty list, and never a name that reads as a checked source: no node ID holds a colon."""
+        before, (a, c) = self.state(), self.raws()
+        renamed = json.loads(a)
+        renamed["statement"]["exporter"] = "a\nb"
+        for label, raws, reason, named in (
+                ("a bundle the owner did not countersign", [self.bundle("a", purpose=self.PURPOSE, owner=ed25519(78)), c],
+                 "owner bundle signature", ["unverified:a", "unverified:c"]),
+                ("one node of the two", [a], "a majority of the cluster's designed nodes", ["unverified:a"]),
+                ("a file that is no bundle", [b"no bundle", c], "not valid JSON", ["unverified:(no name)", "unverified:c"]),
+                ("a name no node can have", [m.canonical(renamed), c], "exporter is malformed", ["unverified:(no name)", "unverified:c"]),
+                ("no bundle at all", [], "at least one ", ["unverified:(no bundle)"])):
+            with self.subTest(label):
+                self.assert_denied(reason, before, 0, self.operate, raws)
+                self.assertEqual(self.last()["sources"], named)
+
+    def test_a_refusal_once_the_bundles_hold_names_their_nodes_as_they_are(self):
+        before = self.state()
+        self.assert_denied("phrase typed is not", before, 1, self.operate, self.raws(), phrase="yes")
+        self.assertEqual(self.last()["sources"], ["a", "c"])
+        # the owner's statement is refused, and the bundle beside it held (recover's trail has the owner in a field of its own)
+        self.assert_denied("not one of the tip manifest's owner_keys", before, 1, self.one_peer, self.statement(key=cb.BUNDLE_KEY))
+        self.assertEqual(self.last()["sources"], {"recover": ["a"], "reanchor": ["a", "owner"]}[self.PURPOSE])
+
     # ---- the owner's bundle key, from node.json ----
 
     def test_the_prompt_shows_the_bundle_key_s_fingerprint(self):
