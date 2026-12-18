@@ -3,6 +3,7 @@
 A case that shows one check is written once and run twice: against the module, which refuses it for the reason given, and
 against the module with that check taken out (a mutant), which takes it. A check nothing here needs would leave its
 mutant refusing for another reason, and the case fails."""
+import errno
 import json
 import os
 import pathlib
@@ -320,6 +321,9 @@ class Session(Case):
     # the two places that know a session was used: the session file is gone, and the used one has its nonce
     MOVE = ("os.rename(path, path + USED)", "__import__('shutil').copyfile(path, path + USED); os.chmod(path + USED, 0o600)")
     NONCE = ('used["nonce"] != session["nonce"]', "True")
+    # the two checks of a session's own mark: looked up before the prompt and at the end, and made only where there is none
+    SPENT = ('not _spent(path, session["nonce"])', "True")
+    EXCLUSIVE = ("os.O_CREAT | os.O_EXCL", "os.O_CREAT | os.O_TRUNC")
 
     def setUp(self):
         super().setUp()
@@ -395,6 +399,60 @@ class Session(Case):
             os.chmod(self.path, 0o600)
             self.operate(raws, module=module)
         self.held_by("already used", [self.NONCE], put_back)
+
+    def put_in(self, raw):
+        """The session file with the bytes `raw`, as a restored copy would leave it."""
+        with open(self.path, "wb") as f:
+            f.write(raw)
+        os.chmod(self.path, 0o600)
+
+    def test_an_earlier_used_session_put_back_after_another_is_still_used(self):
+        """Every session used in this boot stays used, not only the newest."""
+        def put_back(module):
+            self.fresh()
+            raws = self.bundle("a"), self.bundle("c")
+            kept = pathlib.Path(self.path).read_bytes()
+            self.operate(raws, module=module)
+            self.fresh(T0 + 10)
+            self.operate((self.bundle("a"), self.bundle("c")), module=module)
+            self.put_in(kept)
+            self.operate(raws, module=module)
+        self.refused("the recovery session was already used", put_back, chainbundle)
+        self.assertEqual((self.prompts, self.changes), ([3, 3], [3, 3]))            # refused before the prompt
+        self.fresh(T0 + 20)                                                         # the control: a new session is taken
+        self.operate((self.bundle("a"), self.bundle("c")))
+        self.assertEqual(self.changes, [3, 3, 3])
+        put_back(mutant(self.SPENT, self.EXCLUSIVE))
+        self.assertEqual(self.changes, [3] * 6)
+
+    def test_a_lookup_that_fails_never_means_unused(self):
+        """Only "no such file" says a session has no mark: any other answer is a refusal, before the prompt and at the end."""
+        lstat = os.lstat
+
+        def failing(code):
+            def look(path, *args, **kw):
+                if os.fspath(path).startswith(self.path + chainbundle.USED):
+                    raise OSError(code, os.strerror(code))
+                return lstat(path, *args, **kw)
+            return unittest.mock.patch.object(os, "lstat", side_effect=look)
+
+        raws = self.bundle("a"), self.bundle("c")
+        kept = pathlib.Path(self.path).read_bytes()
+        self.operate(raws)
+        for code in (errno.EIO, errno.EACCES, errno.ENOTDIR):
+            self.put_in(kept)                                                       # used, and its mark cannot be looked up
+            with failing(code):
+                self.refused("cannot be shown unused", self.operate, raws)
+            self.assertEqual((self.prompts, self.changes), ([3], [3]))
+        with failing(errno.EIO):
+            self.operate(raws, module=mutant(("except FileNotFoundError:\n        return False", "except OSError:\n        return False"),
+                                             self.EXCLUSIVE))
+        self.assertEqual(self.changes, [3, 3])
+        self.fresh(T0 + 10)
+        with failing(errno.EIO):                                                    # it was readable before the prompt, and is not now
+            self.refused("cannot be shown unused", chainbundle.consume, self.path, self.session, "boot-1", lambda: T0 + 60)
+        self.operate((self.bundle("a"), self.bundle("c")))                          # the control: the same one, once it can be read
+        self.assertEqual(self.changes, [3, 3, 3])
 
     def test_the_session_and_its_window_are_checked_again_when_it_is_consumed(self):
         self.held_by("the recovery session is", [("current = _held(path, boot_id, now())", "current = _read(path)")], self.too_late)
