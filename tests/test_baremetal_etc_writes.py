@@ -1713,6 +1713,37 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_no8b_double_dollar_before_single_quote(self):
+        # Unquoted $$ (PID) before '...' is a plain single-quoted string, not ANSI-C $'...'
+        pid_plain = "$(echo $$'a\\')"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(pid_plain, 0),
+            (len(pid_plain), True),
+        )
+        # Without consuming $$, 'a\' ') ' is misread as ANSI-C quote ending early at ')'
+        pid_bypass = "$(echo $$'a\\' ')'; echo ok)"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(pid_bypass, 0),
+            (len(pid_bypass), True),
+        )
+        # Triple $$$' IS $$ (PID) followed by ANSI-C $'...'
+        triple_dollar = "$(echo $$$'a\\')' ok)"
+        self.assertEqual(
+            etc_writes._skip_substitution_checked(triple_dollar, 0),
+            (len(triple_dollar), True),
+        )
+        # End-to-end: $$'a\' ')' inside "$(...)" must not hide a trailing /etc write
+        found = etc_writes.scan_shell('x="$(echo $$\'a\\\' \')\'; touch /etc/regalia/node.json)"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found),
+            "expected /etc/regalia/node.json after $$'...' in cmdsubst, got %r" % (found,),
+        )
+        # Harmless control: must stay clean
+        self.assertEqual(
+            etc_writes.scan_shell('x="$(echo $$\'a\\\' \')\'; echo ok)"\n', "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
