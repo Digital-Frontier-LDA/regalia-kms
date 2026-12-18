@@ -192,7 +192,7 @@ def quorum(verified):
     have = min(len({one.exporter for one in verified}), len({one.signing_key for one in verified}))
     require(have >= need, "bundles from %d of the %d other nodes this needs: a majority of the cluster's designed nodes, each "
             "counted once" % (have, need))
-    return Agreed(first.epoch, first.digests[-1], first.tip, first.chain, tuple(one.exporter for one in verified))
+    return Agreed(first.epoch, first.digests[-1], first.tip, first.chain, tuple(sorted({one.exporter for one in verified})))
 
 
 def verify_set(raws, **operation):
