@@ -1806,184 +1806,6 @@ def _split_words(text):
     return words
 
 
-# IFS=$'\t' as a whole word that ends its command or is followed, after plain assignments, by read
-_IFS_TAB_USE = re.compile(
-    r"\$'\\t'(?:[ \t]+[A-Za-z_][A-Za-z0-9_]*=[^\s'\"$`\\;&|()<>]*)*"
-    r"(?:[ \t]*(?:$|[;&|)\n])|[ \t]+(?:#|read(?=$|[\s;&|)<>])))"
-)
-# a ${...} whose operator takes a pattern: there a single quote quotes, even inside a double quote
-_PARAM_PATTERN_OP = re.compile(
-    r"\$\{!?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[[^\]]*\])?[#%/^,]"
-)
-
-
-# words a shell keyword may follow in its command (elif, until: not stripped by _scan_code, so not in WRAPPERS)
-_BEFORE_KEYWORD = (WRAPPERS - {"sudo", "env", "command", "exec", "nice", "nohup"}) | {"elif", "until"}
-
-
-def _is_ifs_tab(text, start, word, i):
-    """Whether the `$'` at i is the value of IFS=$'\\t' as a pure assignment or a binding on `read`, in the command that
-    starts at `start` and the word that starts at `word`: the only `$'` form deploy/ uses, and one every quote scanner
-    reads the same way."""
-    return text[word:i] == "IFS=" and bool(_IFS_TAB_USE.match(text, i)) and all(
-        w in WRAPPERS or _ASSIGNMENT.fullmatch(w) for w in _split_words(text[start:word]))
-
-
-def _is_case_keyword(text, start, i, word):
-    """Whether the word case or esac at i, where a word starts, is the shell keyword in the command that starts at
-    `start`, and not an argument or a name."""
-    after = text[i + 4:i + 5]
-    if not (after.isspace() or text.startswith("\\\n", i + 4) or (word == "esac" and after in ("", ";", "&", "|", "(", ")"))):
-        return False
-    before = _split_words(text[start:i])
-    return all(w in _BEFORE_KEYWORD for w in before) or (word == "esac" and before[-1] == "in")
-
-
-@functools.lru_cache(maxsize=None)
-def _double_quoted_ansi_c(text, k):
-    """From a '"' at k, (the index just past its closing '"', or None if it never closes; whether an active `$'` is
-    inside). `$'` is plain text in a double quote, but not in its $( ), its `...` or its ${ }: bash decodes
-    "${x:-$'...'}"."""
-    n, j, params = len(text), k + 1, []      # params: one entry per open ${, True when a single quote quotes in it
-    while j < n:
-        c, pair = text[j], text[j:j + 2]
-        if c == "\\" or pair == "$$":
-            j += 2
-            continue
-        if pair == "$(":
-            j, found = _code_ansi_c(text, j + 2, True)
-            if found or j is None:
-                return j, found
-            continue
-        if c == "`":
-            end, closed = _skip_backticks_checked(text, j)
-            if _has_active_ansi_c(text[j + 1:end - 1 if closed else end]):
-                return end, True
-            j = end
-            continue
-        if pair == "${":
-            params.append(bool(_PARAM_PATTERN_OP.match(text, j)))
-            j += 2
-            continue
-        if params and pair == "$'":
-            return j, True
-        if params and c == "'" and params[-1] and text.find("'", j + 1) >= 0:
-            j = text.find("'", j + 1) + 1
-            continue
-        if params and c == '"':
-            end, found = _double_quoted_ansi_c(text, j)
-            if found:
-                return end, True
-            if end is not None:
-                j = end
-                continue
-        if c == '"':
-            return j + 1, False
-        if params and c == "}":
-            params.pop()
-        j += 1
-    return None, False
-
-
-@functools.lru_cache(maxsize=None)
-def _code_ansi_c(text, i, nested):
-    """Read shell code from i: to the ')' that closes it when nested (the body of a $( ), <( ) or >( )), else to the end.
-    (The index just past that ')', or None if there is none; whether an active `$'` is inside.)
-    An unclosed quote is an ordinary character (a line of a multi-line string is also read on its own). The comments
-    _extract_heredocs knows are blanked already. Whether a '#' left where a word may start, or right after a ')', is one
-    depends on the syntax around it (a regex group, a subshell, an array), and so does what an apostrophe after it pairs
-    with: so a `$'` anywhere after it is refused. Where a word starts is kept as state, never read from the character
-    before, which may be escaped."""
-    n, start, word_start = len(text), i, True      # start, word: where the current command and word start
-    word = escaped = i                             # escaped: the index just past the last escape
-    closed_at = -1                                 # the index just past the last ')'
-    cases, parens = 0, []                          # parens: (a ')' here ends inside a word, cases when it opened)
-    while i < n:
-        c, pair = text[i], text[i:i + 2]
-        if c == "\\":
-            if pair != "\\\n":                       # an escaped newline is no character at all
-                word, word_start = (i if word_start else word), False
-            elif closed_at == i:
-                closed_at += 2
-            i += 2
-            escaped = i
-            continue
-        if c == "#" and (word_start or closed_at == i):
-            if "$'" in text[i:]:
-                return i, True
-            end = text.find("\n", i)
-            i = n if end < 0 else end
-            continue
-        if c in " \t\n;|&":
-            word_start = True
-            i += 1
-            if c in "\n;|&":
-                start = i
-            continue
-        if c == "(":
-            # a=( ) and @( ) are parts of a word
-            parens.append((not word_start and i != escaped and text[i - 1] in "=@?*+!", cases))
-            word_start = True
-            i += 1
-            start = i
-            continue
-        if c == ")":
-            i += 1
-            closed_at = i
-            if parens and parens[-1][1] == cases:
-                word_start = not parens.pop()[0]
-            elif cases or not nested:
-                word_start = True                            # it ends a case pattern
-            else:
-                return i, False
-            start = i
-            continue
-        case_word = _CASE_WORD.match(text, i) if c in "ce" else None
-        if case_word and not (word_start and _is_case_keyword(text, start, i, case_word.group(1))):
-            # no keyword here, but the other scanners take it for one: which ')' closes what is in doubt, so refuse
-            if (nested or parens) and "$'" in text[i:]:
-                return i, True
-            case_word = None
-        if word_start:
-            word, word_start = i, False
-        if case_word:
-            cases = cases + 1 if case_word.group(1) == "case" else max(cases - 1, 0)
-            i = case_word.end()
-        elif pair == "$$":
-            i += 2
-        elif pair == "$'":
-            if not _is_ifs_tab(text, start, word, i):
-                return i, True
-            i += len("$'\\t'")
-        elif pair in ("$(", "<(", ">("):
-            i, found = _code_ansi_c(text, i + 2, True)
-            if found or i is None:
-                return i, found
-        elif c == "'":
-            i = max(text.find("'", i + 1), i) + 1
-        elif c == '"':
-            end, found = _double_quoted_ansi_c(text, i)
-            if found:
-                return end, True
-            i = i + 1 if end is None else end
-        elif c == "`":
-            end, closed = _skip_backticks_checked(text, i)
-            if closed and _has_active_ansi_c(text[i + 1:end - 1]):
-                return end, True
-            i = end if closed else i + 1
-        else:
-            i += 1
-    return None, False
-
-
-def _has_active_ansi_c(text):
-    """Whether `text` holds a `$'` that the shell reads as ANSI-C quoting, other than IFS=$'\\t' (_is_ifs_tab). This
-    scanner does not decode $'...', so such a text is refused (fail closed).
-    It reads the WHOLE text, before anything is cut from it: the helpers that cut a case word, an arm pattern, an
-    array, a function body or a word pair quotes their own way, and a `$'` they cut off or misread would go unseen."""
-    return _code_ansi_c(text, 0, False)[1]
-
-
 def _inline_script(words):
     """(script, isolated) a command runs as shell code from its words, or None. A shell's -c argument runs in a child
     shell (isolated=True); eval's words run in the current shell (isolated=False) (regalia-kms-r1s.7)."""
@@ -2773,6 +2595,44 @@ def scan_shell(text, name):
     return list(_scan_shell_cached(text, name))
 
 
+# The only lines of deploy/ that hold a `$'`, each read by hand: four patterns in single quotes that end in $, and two
+# IFS=$'\t' on read. A new one is rewritten without the pair, or added here in review.
+ANSI_C_LINES = {
+    "deploy/seal-hsm-pin.sh": (
+        r"""BLOB_V2_RE='^regalia-pin-blob v2 tpm2-import nist-p256 sha256=([0-9a-f]{64})$'""",
+    ),
+    "deploy/baremetal/tpm-lockout.sh": (
+        r"""  local printable='^[[:graph:]]+$'""",
+        r"""    printable='^[[:graph:]]{16,32}$'""",
+    ),
+    "deploy/baremetal/recovery-key.sh": (
+        r"""KEY_FORMAT='^([cbdefghijklnrtuv]{8}-){7}[cbdefghijklnrtuv]{8}$'""",
+        r"""' | while IFS=$'\t' read -r s kind; do""",
+    ),
+    "deploy/baremetal/initrd/build-initrd.sh": (
+        r"""(cd "$ROOT/tmp/unpacked" && find . -mindepth 1 -printf '%P\t%y\t%m\t%U\t%G\t%s\t%n\t%l\n' | sort | while IFS=$'\t' read -r p y m u g s n l; do""",
+    ),
+}
+
+
+def _ansi_c_lines(text, name):
+    """The number of each line of `text` (backslash-newline pairs removed) that holds a `$'` and is not one of `name`'s
+    ANSI_C_LINES. This scanner does not decode $'...', and an escaped quote in one moves every quote after it. Whether a
+    `$'` is one depends on the quotes, comments, words and case arms around it, so nothing around it is read: the pair is
+    refused wherever it stands, a comment or a plain string included (fail closed)."""
+    found, line, start = [], "", 1
+    parts = text.split("\n")
+    for number, part in enumerate(parts, 1):
+        if part.endswith("\\") and number < len(parts):
+            line += part[:-1]
+            continue
+        line += part
+        if "$'" in line and line not in ANSI_C_LINES.get(name, ()):
+            found.append(start)
+        line, start = "", number + 1
+    return found
+
+
 def _scan_shell(text, name, depth=0):
     """FAIL-SAFE (regalia-kms-r1s.7): the text is read with here-document bodies and shell comments blanked
     (tracking nested quotes and $(...)) for fail-closed balance checks (unclosed quotes at EOF, unclosed $( or
@@ -2787,6 +2647,8 @@ def _scan_shell(text, name, depth=0):
     code, unterminated, body_lines, heredoc_blocks = _extract_heredocs(text)
     joined = _logical_lines(code)
     findings = _scan_lines(joined, name)
+    for line_no in _ansi_c_lines(text, name):
+        findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", "ANSI-C quoting not supported"))
     for line_no, delimiter in unterminated:
         findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", "unterminated here-document <<%s" % delimiter))
     if joined:
@@ -3323,8 +3185,6 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
         elif loop_trunc:
             rich_vars[("truncated", vname)] = True
 
-    if "$'" in text and _has_active_ansi_c(text):
-        record_cap(["ANSI-C quoting not supported"])
     cmd_pos = 0
     has_func_prefix = bool(_FUNC_PREFIX.search(text))
     for command, isolated, conditional in _commands(text):                           # >| is a redirection, not a pipe
