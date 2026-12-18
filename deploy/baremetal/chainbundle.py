@@ -313,7 +313,8 @@ class Operation:
     """One `purpose` ("recover" or "reanchor") on this node: its session, what its bundles say, and the session used up.
 
     begin() before anything else, so a used session is refused before any prompt; take() for the bundles; compare() once
-    everything else has passed; consume() after the typed phrase and before the first change. `now` and `boot_id` stand in for authenticated time and the kernel's."""
+    everything else has passed; consume() after the typed phrase and before the first change. `now` and `boot_id` stand in for
+    authenticated time and the kernel's."""
 
     def __init__(self, node, purpose, now=None, boot_id=None):
         self.node, self.purpose = node, purpose

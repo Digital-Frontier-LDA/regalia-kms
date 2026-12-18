@@ -145,7 +145,7 @@ class RecoverFixture(Fixture):
 
     def apply(self, phrase=None, **kw):
         with self.host():
-            return recover.apply(CONFIG, {}, typed=self.answer(phrase), run=self.runner, now=lambda: NOW, boot_id="boot-1", **kw)
+            return recover.apply(CONFIG, typed=self.answer(phrase), run=self.runner, now=lambda: NOW, boot_id="boot-1", **kw)
 
     def operate(self, raws, phrase=None, signed=None):
         self.apply(phrase, bundles=list(raws), one_source=signed)
