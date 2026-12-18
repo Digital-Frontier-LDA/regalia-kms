@@ -516,6 +516,12 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
         return begun[-1]
 
     def typed(planned):
+        def answered(prompt):
+            try:
+                return (ask or input)(prompt)
+            except EOFError:
+                return None
+        begun[-1].compare(answered)
         print("TPM: %s, NV index %s." % (tpm, args.tpm_index))
         print("This node's TPM anchor is unusable: %s" % planned["reason"])
         print("The old epoch counter %s." % ("cannot be read" if planned["counter"] is None else "reads epoch %d" % planned["counter"]))
@@ -528,10 +534,7 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
         print("Re-anchoring DELETES this node's membership anchor and defines a new one on this chain.")
         print("Before you type anything: MEMBERSHIP-RECOVERY.md, \"Deciding that the sources are right\".")
         print(begun[-1].shown(), end="")
-        try:
-            return (ask or input)("Type exactly: %s\n> " % phrase(args.node_id, planned))
-        except EOFError:
-            return None
+        return answered("Type exactly: %s\n> " % phrase(args.node_id, planned))
 
     try:
         require(re.fullmatch(r"0x[0-9a-fA-F]{1,8}", args.tpm_index) is not None, "--tpm-index must be 0x and up to 8 hex digits")

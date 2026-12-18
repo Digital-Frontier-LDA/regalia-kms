@@ -312,8 +312,8 @@ def read(path):
 class Operation:
     """One `purpose` ("recover" or "reanchor") on this node: its session, what its bundles say, and the session used up.
 
-    begin() before anything else, so a used session is refused before any prompt; take() for the bundles; consume() after the
-    typed phrase and before the first change. `now` and `boot_id` stand in for authenticated time and the kernel's."""
+    begin() before anything else, so a used session is refused before any prompt; take() for the bundles; compare() once
+    everything else has passed; consume() after the typed phrase and before the first change. `now` and `boot_id` stand in for authenticated time and the kernel's."""
 
     def __init__(self, node, purpose, now=None, boot_id=None):
         self.node, self.purpose = node, purpose
@@ -345,10 +345,21 @@ class Operation:
             return Agreed(one.epoch, one.digests[-1], one.tip, one.chain, (one.exporter,))
         return quorum(verified)
 
+    def compare(self, ask):
+        """The bundle key's fingerprint, typed from the owner's paper record, must be node.json's. Whoever can change that
+        file can countersign with the key they put there, and then nothing the node holds tells the two apart. It is asked for
+        before the node shows its own, and a refusal does not say it: copied from the screen it would prove nothing. Nothing
+        is asked where no bundle was taken (the owner's chain)."""
+        if self.fingerprint is None:
+            return
+        typed = ask("Type the SHA-256 of the owner's bundle key, 64 hex digits, from the owner's PAPER record. This node does "
+                    "not show it first.\n> ")
+        require(re.sub(r"[\s:]", "", typed or "").lower() == self.fingerprint, "the bundle key in node.json is not the one typed: "
+                "either it was mistyped, or someone changed node.json. Nothing was changed")
+
     def shown(self):
-        """The line the operator compares before typing, or nothing where no bundle was taken (the owner's chain)."""
-        return "" if self.fingerprint is None else ("The owner's bundle key in node.json, SHA-256: %s\nCompare it with the owner's "
-                                                    "paper record: another value means someone changed it. Stop then.\n" % self.fingerprint)
+        """The fingerprint as the confirmation shows it, or nothing where no bundle was taken."""
+        return "" if self.fingerprint is None else "The owner's bundle key, SHA-256 %s, is the one typed.\n" % self.fingerprint
 
     def consume(self):
         consume(self.path, self.session, self.boot_id, self.now)

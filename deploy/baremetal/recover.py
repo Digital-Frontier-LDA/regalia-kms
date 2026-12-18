@@ -31,7 +31,7 @@ in for the statement, nor the statement for it. The node checks, before anything
     boot's ID: no replay into another operation or boot) and expires within SESSION_TTL, by authenticated time;
   * no second node that may authorize answers over the service tunnel (else: use two nodes);
   * the operator types the phrase naming the node, the epoch, the digest and the source(s) ("from b and the owner"),
-    at this console's terminal, after the bundle key's fingerprint is shown.
+    at this console's terminal, after typing the fingerprint of the owner's bundle key from the owner's paper record.
 THE SESSION is used once: after the phrase and before the first change (chainbundle.consume), on the owner-chain path too.
 Interrupted after that, the operation starts again from a new session and newly signed bundles.
 Each decision is one event in the node's sync trail (recover), ALLOW or DENY with the reason, written as regalia-sync: a
@@ -421,6 +421,7 @@ def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.r
                 minimum = len(sources)
             phrase = "recover %s to epoch %d %s from %s%s" % (node.node_id, agreed.epoch, agreed.tip_digest[:8],
                                                               "+".join(sorted(sources)), " and the owner" if one_source is not None else "")
+        operation.compare(typed or keyfd.tty_line)
         said = (typed or keyfd.tty_line)("%sType exactly: %s\n> " % (operation.shown(), phrase))
         require(said.strip() == phrase, "the phrase typed is not this recovery's: nothing was changed")
         operation.consume()
