@@ -186,6 +186,15 @@ def refused_before_plan(node_id, sources, refusal, owner=False, owner_chain=Fals
             "sources": listed, "anchor_was": "", "outcome": "DENY", "reason": convergence._printable(refusal)}
 
 
+def _names(named):
+    """What `named()` gives for a trail line. Without it, or where it fails, the line says that nobody could be named: gathering
+    the names never stops a refusal from being recorded, and never takes its place."""
+    try:
+        return [str(name) for name in named()] if named is not None else ["unverified:(no name)"]
+    except Exception:      # noqa: BLE001 - whatever it is, the refusal being recorded is the one to raise
+        return ["unverified:(no name)"]
+
+
 def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None, owner_chain_check=None, prepare=None, before_anchor=None,
              named=None):
     """Plan, record the request, check what the operator typed, re-anchor, record the outcome. Returns
@@ -202,10 +211,10 @@ def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None,
     written to the ESP, write_esp: #410's order, the ESP first): a failure there is a DENY with the anchor unchanged.
     `owner_chain_check` (with `owner_chain`, the owner-check callable: refuses, or returns, given the
     chain's newest manifest) is called by plan() on that tip; a refusal there is a DENY with nothing
-    changed (council 2026-11-24 on PR #778, B1). `named`, needed where `sources` is a callable: gives the names a refused
-    plan is recorded under, marked while no bundle was checked (chainbundle.unverified)."""
+    changed (council 2026-11-24 on PR #778, B1). `named`, for where `sources` is a callable: gives the names a refused
+    plan is recorded under, marked while no bundle was checked (chainbundle.unverified); see _names."""
     def event(kind, planned, **more):
-        default_sources = sorted(map(str, sources)) if isinstance(sources, dict) else named()
+        default_sources = sorted(map(str, sources)) if isinstance(sources, dict) else _names(named)
         if owner is not None:
             default_sources = default_sources + ["owner"]
         if owner_chain is not None:
