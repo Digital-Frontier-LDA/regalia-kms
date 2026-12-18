@@ -37,6 +37,7 @@ on:
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
+      - tests/swtpm_socket.py
       - deploy/systemd/regalia-kms.sysusers.conf
   push:
     branches: [main]
@@ -67,6 +68,7 @@ on:
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
+      - tests/swtpm_socket.py
       - deploy/systemd/regalia-kms.sysusers.conf
 
 permissions:

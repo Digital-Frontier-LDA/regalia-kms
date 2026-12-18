@@ -27,6 +27,7 @@ import unittest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.baremetal import enrol, heartbeat, membership as m, ownerauth
+from tests.swtpm_socket import swtpm_socket
 from tests.test_baremetal_heartbeat import FakeTpm
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -809,7 +810,7 @@ class OnSwtpm(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        sock = self.d + "/swtpm.sock"
+        sock = swtpm_socket(self)
         r = subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock,
                             "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
                             "--pid", "file=%s/pid" % self.d], capture_output=True)
@@ -879,7 +880,7 @@ class OnTheWire(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        sock, self.log = self.d + "/swtpm.sock", self.d + "/swtpm.log"
+        sock, self.log = swtpm_socket(self), self.d + "/swtpm.log"
         r = subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock,
                             "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
                             "--pid", "file=%s/pid" % self.d, "--log", "file=%s,level=20" % self.log], capture_output=True)

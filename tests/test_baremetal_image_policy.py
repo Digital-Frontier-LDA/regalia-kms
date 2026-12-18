@@ -20,6 +20,7 @@ import unittest
 
 from deploy.baremetal import measurements, node, reanchor, rollout, signkey
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_rollout as rt
 from tests.test_baremetal_heartbeat import FakeTpm
@@ -62,7 +63,7 @@ class SharedVectors(unittest.TestCase):
             self.skipTest("needs swtpm and tpm2-tools")
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
-        sock = d + "/swtpm.sock"
+        sock = swtpm_socket(self)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + d, "--server", "type=unixio,path=" + sock, "--ctrl",
                         "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon", "--pid", "file=%s/pid" % d],
                        check=True, capture_output=True)

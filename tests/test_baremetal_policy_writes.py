@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import signed_boot as sb                       # noqa: E402
 from deploy.baremetal import heartbeat, signkey, uki  # noqa: E402
 from deploy.baremetal import membership as m  # noqa: E402
+from tests.swtpm_socket import swtpm_socket  # noqa: E402
 
 DIGEST = lambda epoch: "%02x" % epoch * 32 if epoch else "00" * 32
 OWNER = "owner-secret-of-this-test"
@@ -31,7 +32,7 @@ class PolicyWrites(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        sock = self.d + "/swtpm.sock"
+        sock = swtpm_socket(self)
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock, "--ctrl",
                         "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon", "--pid",
                         "file=%s/pid" % self.d], check=True, capture_output=True)
@@ -148,7 +149,7 @@ class Enrolment(ea.Anchor):
 
     def setUp(self):
         super().setUp()
-        sock = self.d + "/swtpm.sock"
+        sock = swtpm_socket(self)
         os.makedirs(self.d + "/tpm")
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d + "/tpm", "--server", "type=unixio,path=" + sock,
                         "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon", "--pid",

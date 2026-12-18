@@ -19,6 +19,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease, measurements, replacement, rollout
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
 
@@ -1090,10 +1091,12 @@ class OnSwtpm(unittest.TestCase):
             self.skipTest("needs swtpm, tpm2-tools and openssl")
         self.d = tempfile.mkdtemp(dir="/tmp")
         self.addCleanup(shutil.rmtree, self.d, True)
-        self.pid, self.tcti, self.names, self.session, self.image, self.phase, self.boots = {}, {}, {}, {}, {}, {}, 0
+        self.pid, self.sock, self.tcti, self.names, self.session, self.image, self.phase, self.boots = {}, {}, {}, {}, {}, {}, {}, 0
+        for name in self.NODES:
+            self.sock[name] = swtpm_socket(self, "%s.sock" % name)
+            self.tcti[name] = "swtpm:path=" + self.sock[name]
         self.addCleanup(lambda: [self.stop(n) for n in list(self.pid)])
         for name in self.NODES:
-            self.tcti[name] = "swtpm:path=%s/%s.sock" % (self.d, name)
             os.makedirs("%s/tpm-%s" % (self.d, name))
             os.mkdir("%s/%s" % (self.d, name))
             self.boot(name, "image-1")
@@ -1136,7 +1139,7 @@ class OnSwtpm(unittest.TestCase):
     def boot(self, name, image):
         """One boot of `name` into `image`: a new boot session."""
         self.stop(name)
-        sock = "%s/%s.sock" % (self.d, name)
+        sock = self.sock[name]
         subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=%s/tpm-%s" % (self.d, name), "--server", "type=unixio,path=" + sock,
                         "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
                         "--pid", "file=%s/%s.pid" % (self.d, name)], check=True, capture_output=True)
