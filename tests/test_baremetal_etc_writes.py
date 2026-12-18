@@ -1583,6 +1583,14 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_cr5_inline_masked_child_script(self):
+        found = etc_writes.scan_shell('bash -c "echo $(printf x); echo \\"\\$(touch /etc/regalia/node.json)\\""\n', "test.sh")
+        self.assertTrue(found, "expected finding for escaped cmdsubst inside masked bash -c, got []")
+        self.assertEqual(
+            etc_writes.scan_shell('bash -c "echo $(printf x); echo \\"\\$(touch /tmp/safe)\\""\n', "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
