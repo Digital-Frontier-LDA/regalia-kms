@@ -2007,6 +2007,13 @@ class EtcWrites(unittest.TestCase):
         ):
             self.assertEqual(etc_writes.scan_shell(cmd, "test.sh"), [], cmd)
 
+    def test_ansi_c_reader_knows_where_words_and_commands_start(self):
+        self.assertEqual(self.not_refused([
+            "A=b\\ IFS=$'\\t' read -r x\n",                           # one word: not a binding of IFS
+            "echo \"$(echo case)\"; echo $'a' \"x\"\n",              # case as an argument opens no case ... esac
+            "echo \"$(case=1; echo b)\"; echo $'a' \"x\"\n",         # nor does a variable of that name
+        ]), [])
+
 
 if __name__ == "__main__":
     unittest.main()
