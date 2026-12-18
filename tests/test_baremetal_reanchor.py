@@ -1147,7 +1147,7 @@ class OwnerChainReanchor(Case):
         return stub
 
     def owner_chain_program(self, owner_check, upto=3, node_id="a", suffix="", purpose="reanchor",
-                            collector_epoch=None, v1=False, stranger=False):
+                            collector_epoch=None, v1=False, stranger=False, active=None):
         """The command at --owner-chain (independent non-author review of PR #778 at 70398b74: the reanchor
         test had never run main's REAL owner check). The node's disk holds the owner chain's first envelope,
         its anchor is unusable at the chain's tip epoch, and the real reanchor() runs (plan, the owner
@@ -1224,7 +1224,7 @@ class OwnerChainReanchor(Case):
                 unittest.mock.patch("sys.stderr", err):
             rc = reanchor.main(argv, ask=lambda prompt: prompt.split("Type exactly: ", 1)[1].split("\n", 1)[0],
                                owner_check=owner_check,
-                               active=lambda: [],
+                               active=active or (lambda: []),
                                highwater=lambda index, tcti, policy=None, define_policy=None, lock_path=None:
                                m.HighWater(index, lock_path=self.d + "/oc-hw%s.lock" % suffix, run=self.run_tpm,
                                            policy=policy, define_policy=define_policy))
@@ -1316,6 +1316,59 @@ class OwnerChainReanchor(Case):
             self.assertEqual(rc, 1)
             self.assertEqual([(e["event"], e.get("outcome")) for e in trail], [("reanchor", "DENY")])
             self.assertIn("not one of the tip manifest's owner_keys", trail[0]["reason"])
+
+    def test_owner_chain_refusal_records_owner_chain_in_sources(self):
+        """Refusals on the --owner-chain path record ['owner-chain'] in sources (not []), both when
+        reanchor()'s plan() refuses and when main() refuses before plan() (contended units)."""
+        chain = self.single_chain(3)
+        store, _ = self._store_for(chain)
+        events = []
+
+        def refusing_check(tip, single_node=None):
+            raise m.Refused("the statement has expired")
+        self.refused("the statement has expired", reanchor.reanchor, store, {}, "a",
+                     lambda p: reanchor.phrase("a", p), events.append,
+                     owner_chain=chain, owner_chain_check=refusing_check)
+        self.assertEqual(events[0]["outcome"], "DENY")
+        self.assertEqual(events[0]["sources"], ["owner-chain"])
+        # and before plan(): a running service contends the anchor
+        self.boot_id_file()
+        rc, trail, _ = self.owner_chain_program(
+            lambda *args: self.check_ok(), suffix="-contended",
+            active=lambda: ["regalia-sync.service"])
+        self.assertEqual(rc, 1)
+        self.assertEqual([(e["event"], e.get("outcome")) for e in trail], [("reanchor", "DENY")])
+        self.assertEqual(trail[0]["sources"], ["owner-chain"])
+
+    def test_owner_check_refuses_node_config_for_another_node_directly(self):
+        """reanchor._owner_check itself enforces cfg['node_id'] == node_id (reanchor.py:~431): tested
+        directly with real node.Node and without NodePolicies (:404), so neither a faked Node nor :404
+        masks deleting the check at :431."""
+        from tests.test_baremetal_single_node_network import single_site
+        site_path = os.path.join(self.d, "site.json")
+        with open(site_path, "w") as f:
+            json.dump(single_site(), f)
+        with open(os.path.join(os.path.dirname(reanchor.__file__), "node.example.json")) as f:
+            cfg = json.load(f)
+        # node.validate refuses unless state_dir, admission_dir, run_dir and admission_log_dir are four
+        # directories, so state and run each get their own here.
+        for sub in ("state-direct", "run-direct"):
+            os.makedirs(os.path.join(self.d, sub), exist_ok=True)
+        cfg.update(root_key=ROOT_PUB, tcti="device:/dev/tpmrm0",
+                   state_dir=os.path.join(self.d, "state-direct"), run_dir=os.path.join(self.d, "run-direct"),
+                   node_id="a", site=site_path,
+                   nv_epoch="0x01500016", nv_heartbeat="0x01500018", nv_signing="0x0150001c")
+        node_json = os.path.join(self.d, "node-direct.json")
+        with open(node_json, "w") as f:
+            json.dump(cfg, f)
+        stmt_json = os.path.join(self.d, "stmt-direct.json")
+        with open(stmt_json, "w") as f:
+            json.dump({"statement": {}, "key": "00" * 32, "sig": "00" * 64}, f)
+        # matching node_id succeeds through real node.load + statement load + real node.Node(cfg)
+        self.assertTrue(callable(reanchor._owner_check(node_json, "a", stmt_json, "owner-chain")))
+        # mismatched node_id must be refused by _owner_check's own check at :431
+        self.refused("--node-config is a's, not b's",
+                     reanchor._owner_check, node_json, "b", stmt_json, "owner-chain")
 
 
 class OnlyAnOperator(unittest.TestCase):
