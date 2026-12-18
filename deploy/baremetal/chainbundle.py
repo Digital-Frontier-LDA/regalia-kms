@@ -1,0 +1,279 @@
+"""A peer's whole membership chain, carried by hand to a node that recovers without SSH (regalia-kms-fvg).
+
+A node whose membership does not load takes whole chains from its peers (recover.py, reanchor.py). Each chain used to
+come over SSH, and that channel was what said WHICH peer gave it. A bundle says it itself:
+
+    {"schema": "regalia-chain-bundle/v1", "statement": {...}, "chain": [<signed envelopes>], "peer_sig": "<hex>", "owner_sig": "<hex>"}
+
+    statement = {"site_id": the recovering node's site (its site configuration's `site`), "exporter": the peer that gives
+                 the chain, "target": the recovering node, "purpose": "recover" | "reanchor", "boot_id", "nonce", "issued":
+                 the recovering node's session (`recover session`), "epoch", "tip_digest": the chain's newest manifest,
+                 "chain_sha256": SHA-256 of the chain's canonical JSON}
+
+TWO SIGNATURES over the same canonical statement, each in its own domain, both required:
+  peer_sig   by the exporter's `signing_key`, as the chain's own newest manifest names it: which node gave the chain.
+  owner_sig  by the owner's offline bundle key, whose public half the node is given: the owner let this bundle through.
+             It never counts as a peer, and it is not the owner's statement of `--one-source` (recover.verify_owner):
+             the bundle key may not be any key the manifest or the root has.
+
+THE QUORUM is a majority of the DESIGNED nodes (membership.node_floor), so both other nodes of three: never of the bundles
+given, the nodes that answered or the nodes still live. A node and a signing key count once. Every bundle ends at the same
+epoch and manifest, which extends what this node's disk, TPM counter and record slots still hold. One bundle is never
+enough here. A tip of schema v1 to v3 is refused, and so is a single-node one (its source is the owner's chain).
+
+THE SESSION is used once. `held` gives it, `consume` takes it after the operator confirmed and before the first change,
+checking it and its window again. Consuming RENAMES the session file, so there is no used mark apart from the session: were
+the renamed file lost, no session is left either, and a doubt of any kind is a refusal.
+
+WHAT THIS DOES NOT SHOW: that the tip is the newest one. `issued` is the session's time, not the chain's. One compromised
+exporter can withhold a newer revocation, and where the other peer has not received it either, both agree on the older tip.
+
+This module reads and judges. It signs nothing, changes no membership, and no command uses it yet.
+"""
+import collections
+import hashlib
+import os
+import re
+import stat
+
+from deploy.baremetal import membership, recover
+
+Refused, require = membership.Refused, membership.require
+
+SCHEMA = "regalia-chain-bundle/v1"
+DOMAINS = {"peer": b"regalia-chain-bundle-peer/v1\0", "owner": b"regalia-chain-bundle-owner/v1\0"}
+PURPOSES = ("recover", "reanchor")
+BUNDLE_KEYS = ("schema", "statement", "chain", "peer_sig", "owner_sig")
+STATEMENT_KEYS = ("site_id", "exporter", "target", "purpose", "boot_id", "nonce", "issued", "epoch", "tip_digest", "chain_sha256")
+SESSION_KEYS = ("nonce", "boot_id", "issued")
+MAX_BUNDLE_BYTES = membership.MAX_CHAIN_BYTES + 4096         # the chain, and room for the statement and the signatures
+MAX_SESSION_BYTES = 4096
+USED = ".used"                                               # the suffix a consumed session file is renamed to
+NODE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+SITE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+BOOT_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+# one bundle that verified, and what a quorum of them agreed on
+Verified = collections.namedtuple("Verified", "exporter signing_key epoch tip chain digests")
+Agreed = collections.namedtuple("Agreed", "epoch tip_digest tip chain exporters")
+
+
+# ---- the document ----
+
+def chain_digest(chain):
+    return hashlib.sha256(membership.canonical(chain)).hexdigest()
+
+
+def _text(value, pattern, label):
+    require(isinstance(value, str) and pattern.fullmatch(value) is not None, "%s is malformed" % label)
+
+
+def _session_fields(session, label):
+    membership.hex_field(session["nonce"], 32, "%s's nonce" % label)
+    _text(session["boot_id"], BOOT_ID, "%s's boot_id" % label)
+    require(type(session["issued"]) is int and session["issued"] >= 0, "%s's issued must be a time in seconds" % label)
+
+
+def checked(st):
+    """The statement `st`, if it has exactly its fields and each has its form."""
+    membership.exact(st, STATEMENT_KEYS, "the bundle's statement")
+    _text(st["site_id"], SITE_ID, "the bundle's site_id")
+    _text(st["exporter"], NODE_ID, "the bundle's exporter")
+    _text(st["target"], NODE_ID, "the bundle's target")
+    require(st["purpose"] in PURPOSES, "the bundle's purpose is one of %s" % ", ".join(PURPOSES))
+    _session_fields(st, "the bundle")
+    require(type(st["epoch"]) is int and st["epoch"] >= 1, "the bundle's epoch must be an integer from 1")
+    membership.hex_field(st["tip_digest"], 64, "the bundle's tip_digest")
+    membership.hex_field(st["chain_sha256"], 64, "the bundle's chain_sha256")
+    return st
+
+
+def statement(site_id, exporter, target, purpose, session, chain):
+    """What a bundle of `chain` says. The caller has verified the chain: this only names its end."""
+    tip = chain[-1]["manifest"]
+    return checked({"site_id": site_id, "exporter": exporter, "target": target, "purpose": purpose, "boot_id": session["boot_id"],
+                    "nonce": session["nonce"], "issued": session["issued"], "epoch": tip["epoch"],
+                    "tip_digest": membership.digest(tip), "chain_sha256": chain_digest(chain)})
+
+
+def message(role, st):
+    """The bytes `role` ("peer" or "owner") signs: its own domain and the canonical statement."""
+    require(role in DOMAINS, "a bundle is signed as one of %s" % ", ".join(sorted(DOMAINS)))
+    return DOMAINS[role] + membership.canonical(checked(st))
+
+
+def encode(st, chain, peer_sig, owner_sig):
+    return membership.canonical({"schema": SCHEMA, "statement": st, "chain": chain, "peer_sig": peer_sig, "owner_sig": owner_sig})
+
+
+def parse(raw):
+    """The bundle in the bytes `raw`: its size first, then one document in its one form, exact fields."""
+    require(isinstance(raw, bytes), "a bundle is bytes")
+    doc = membership.load(raw, MAX_BUNDLE_BYTES)
+    membership.exact(doc, BUNDLE_KEYS, "the bundle")
+    require(raw == membership.canonical(doc), "the bundle is not in its canonical form")
+    require(doc["schema"] == SCHEMA, "the bundle's schema must be %s" % SCHEMA)
+    require(isinstance(doc["chain"], list) and doc["chain"], "the bundle's chain is a non-empty list of signed envelopes")
+    checked(doc["statement"])
+    return doc
+
+
+# ---- one bundle, and a quorum of them ----
+
+def _in_window(session, now):
+    require(0 <= now - session["issued"] <= recover.SESSION_TTL,
+            "the recovery session is older than %d s, or from the future: make a new one" % recover.SESSION_TTL)
+
+
+def verify(raw, *, owner_key, root_key, site_id, target, purpose, session, now, last_known, counter, records):
+    """The bundle `raw`, if it was made for this operation by a peer the chain lets authorize and passed by the owner.
+
+    `owner_key`: the owner's bundle key, a typed entry ({"alg", "key"}). `site_id`, `target`, `purpose`: this node's site,
+    its node ID and the command. `session`: what `held` gave. `now`: authenticated time, in seconds. `last_known`: the
+    newest manifest this node's disk still holds, or None. `counter`: the TPM counter's epoch, or None where it cannot be
+    read. `records`: the (epoch, manifest digest) of every record slot that still holds a valid record. None of these has a
+    default: a caller that has no floor says so."""
+    doc = parse(raw)
+    st, chain = doc["statement"], doc["chain"]
+    for field, want in (
+            ("site_id", site_id),
+            ("target", target),
+            ("purpose", purpose),
+            ("boot_id", session["boot_id"]),
+            ("nonce", session["nonce"]),
+            ("issued", session["issued"])):
+        require(st[field] == want, "the bundle's %s is %s, not this operation's (%s)" % (field, st[field], want))
+    _in_window(session, now)
+    require(st["exporter"] != target, "%s cannot be a source for its own recovery" % target)
+    require(st["chain_sha256"] == chain_digest(chain), "the bundle's statement is not over the chain it carries")
+    try:
+        tip = recover.verify_chain(chain, root_key, last_known)
+        digests = [membership.digest(envelope["manifest"]) for envelope in chain]
+    except (KeyError, TypeError, ValueError, AttributeError) as malformed:
+        raise Refused("the bundle's chain is malformed (%s)" % type(malformed).__name__) from malformed
+    require(len(chain) == tip["epoch"], "the bundle's chain repeats an epoch")
+    require((st["epoch"], st["tip_digest"]) == (tip["epoch"], digests[-1]), "the bundle names epoch %d, %s..., not its chain's tip (epoch %d)"
+            % (st["epoch"], st["tip_digest"][:16], tip["epoch"]))
+    require(counter is None or tip["epoch"] >= counter, "the bundle's chain ends at epoch %d, below the TPM counter (%s)" % (tip["epoch"], counter))
+    for epoch, recorded in records:
+        if epoch:                                            # a slot as it was defined, epoch 0, names no manifest
+            require(epoch <= len(digests) and digests[epoch - 1] == recorded, "a record slot of the TPM holds another manifest at "
+                    "epoch %d, or a later one than the bundle's chain" % epoch)
+    require(tip["schema"] in membership.QUORUM_SCHEMAS, "the bundle's tip is %s: a chain of schema v1 to v3 names no signing key "
+            "for its nodes, and is not taken" % tip["schema"])
+    require(membership.profile(tip) != membership.SINGLE_NODE, "a single-node chain has no peer: recover it from the owner's chain")
+    nodes = membership.validate(tip)
+    require(target in nodes, "%s is not a node of the bundle's chain" % target)
+    require(membership.may(tip, st["exporter"], "authorize"), "%s may not authorize under the bundle's tip: it is no source" % st["exporter"])
+    alg, key = membership.typed_key(nodes[st["exporter"]].get("signing_key"), "%s's signing_key" % st["exporter"], membership.SIGNING_KEY_ALGS)
+    owner_alg, owner_hex = membership.typed_key(owner_key, "the owner's bundle key", membership.OWNER_KEY_ALGS)
+    taken = {hexkey for _, hexkey in membership.root_entries(root_key)}
+    taken |= {entry["key"] for entry in tip["owner_keys"]} | {tip["anchor_policy_key"]["key"]}
+    taken |= {node["signing_key"]["key"] for node in tip["nodes"] if "signing_key" in node}
+    require(owner_hex not in taken, "the owner's bundle key already has another role in this cluster")
+    membership.verify_revocation(alg, key, message("peer", st), doc["peer_sig"], "peer bundle")
+    membership.verify_revocation(owner_alg, owner_hex, message("owner", st), doc["owner_sig"], "owner bundle")
+    return Verified(st["exporter"], key, tip["epoch"], tip, chain, digests)
+
+
+def quorum(verified):
+    """What the `verified` bundles agree on, if a majority of the designed nodes gave them."""
+    require(verified, "at least one bundle is needed")
+    verified = sorted(verified, key=lambda one: one.exporter)
+    first = verified[0]
+    for other in verified[1:]:
+        for epoch, (ours, theirs) in enumerate(zip(first.digests, other.digests), 1):
+            require(ours == theirs, "CONFLICT: the bundles' chains differ at epoch %d: two manifests were signed for one epoch; "
+                    "nothing is taken; record an incident" % epoch)
+    require(len({one.epoch for one in verified}) == 1, "the bundles end at different epochs (%s): let the nodes sync, and export again"
+            % ", ".join("%s at %d" % (one.exporter, one.epoch) for one in verified))
+    need = membership.node_floor(first.tip)
+    have = min(len({one.exporter for one in verified}), len({one.signing_key for one in verified}))
+    require(have >= need, "bundles from %d of the %d other nodes this needs: a majority of the cluster's designed nodes, each "
+            "counted once" % (have, need))
+    return Agreed(first.epoch, first.digests[-1], first.tip, first.chain, tuple(one.exporter for one in verified))
+
+
+def verify_set(raws, **operation):
+    """verify() of every bundle in `raws` for one operation, then quorum()."""
+    return quorum([verify(raw, **operation) for raw in raws])
+
+
+# ---- the session, used once ----
+
+def _read(path):
+    """The session document at `path`: a regular file with one name, this user's alone, never through a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        held = os.fstat(f.fileno())
+        require(stat.S_ISREG(held.st_mode) and held.st_nlink == 1 and held.st_uid == os.geteuid() and held.st_mode & 0o077 == 0,
+                "%s is not a private file of this user's" % path)
+        session = membership.load(f.read(MAX_SESSION_BYTES + 1), MAX_SESSION_BYTES)
+    membership.exact(session, SESSION_KEYS, "the recovery session")
+    _session_fields(session, "the recovery session")
+    return session
+
+
+def _sync(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _owned_directory(path):
+    where = os.stat(os.path.dirname(path), follow_symlinks=False)
+    require(stat.S_ISDIR(where.st_mode) and where.st_uid == os.geteuid() and where.st_mode & 0o022 == 0,
+            "the directory of %s can be changed by another user" % path)
+
+
+def _held(path, boot_id, now):
+    """The unused session at `path`, of this boot and inside its window. The caller holds the session's lock."""
+    used = None
+    if os.path.lexists(path + USED):
+        try:
+            used = _read(path + USED)
+        except (Refused, OSError) as failure:
+            raise Refused("the used session %s cannot be read, so no session can be shown unused: %s" % (path + USED, failure)) from failure
+    try:
+        session = _read(path)
+    except FileNotFoundError:
+        raise Refused("the recovery session was already used: run `recover session` again, and have new bundles signed" if used else
+                      "no recovery session on this node: run `recover session` first") from None
+    if used:
+        require(used["nonce"] != session["nonce"], "the recovery session was already used: run `recover session` again, and have new "
+                "bundles signed")
+    require(session["boot_id"] == boot_id, "the recovery session is from another boot: make a new one")
+    _in_window(session, now)
+    return session
+
+
+def held(path, boot_id, now):
+    """This operation's unused session, checked before anything is asked. `now` gives authenticated time, in seconds."""
+    path = os.path.abspath(path)
+    try:
+        _owned_directory(path)
+        with membership._exclusive(path + ".lock"):
+            return _held(path, boot_id, now())
+    except OSError as failure:
+        raise Refused("the recovery session cannot be read: %s" % failure) from failure
+
+
+def consume(path, session, boot_id, now):
+    """Uses up `session`, which `held` gave: after the operator confirmed, before the first change. It returns only when the
+    session is gone from `path`, and that is synced; on a refusal nothing may be changed. A process killed after it leaves a
+    used session: the operation starts again from a new one."""
+    path = os.path.abspath(path)
+    try:
+        _owned_directory(path)
+        with membership._exclusive(path + ".lock"):
+            current = _held(path, boot_id, now())
+            require(current == session, "the recovery session is another session than the one this operation checked")
+            os.rename(path, path + USED)
+            _sync(path + USED)
+            _sync(os.path.dirname(path))
+            # `recover session` writes without this lock: what was renamed must still be what was checked
+            require(_read(path + USED) == session, "another session took this one's place while it was consumed")
+    except OSError as failure:
+        raise Refused("the recovery session cannot be marked as used (%s): nothing was changed; make a new one" % failure) from failure
