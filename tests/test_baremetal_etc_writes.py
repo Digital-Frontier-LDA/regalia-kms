@@ -1591,6 +1591,18 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_cr5_temp_ifs_eval(self):
+        found = etc_writes.scan_shell("p=/tmp/a:/etc/regalia/node.json; IFS=: eval 'for f in $p; do touch \"$f\"; done'\n", "test.sh")
+        self.assertTrue(found, "expected finding for temporary IFS before eval, got []")
+        self.assertEqual(
+            etc_writes.scan_shell("p=/tmp/a:/etc/regalia/node.json; IFS=: eval 'for f in $p; do echo \"$f\"; done'\n", "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell("p=/tmp/a:/etc/regalia/node.json; IFS=: eval 'true'; for f in $p; do touch \"$f\"; done\n", "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
