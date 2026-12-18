@@ -1625,6 +1625,53 @@ class EtcWrites(unittest.TestCase):
             [],
         )
 
+    def test_jt67_custom_ifs_expanded_choices(self):
+        # Custom IFS splitting unquoted array/variable can expose --root=/ after --root=/mnt
+        found_arr = etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service ${a[@]}\n', "test.sh")
+        self.assertTrue(found_arr, "expected finding for unquoted array under custom IFS exposing --root=/, got []")
+        # Unknown IFS must also fail closed
+        found_unk = etc_writes.scan_shell('IFS="$U"\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service ${a[@]}\n', "test.sh")
+        self.assertTrue(found_unk, "expected finding for unquoted array under unknown IFS, got []")
+        # Custom IFS splitting out a writing verb as the first operand
+        found_verb = etc_writes.scan_shell('IFS=:\nv="enable:x.service"\nsystemctl $v\n', "test.sh")
+        self.assertTrue(found_verb, "expected finding when custom IFS splits out systemctl write verb, got []")
+        # Harmless controls: quoted expansion does not word-split; read-only verb never writes; after -- ends options
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service "${a[@]}"\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt status x.service ${a[@]}\n', "test.sh"),
+            [],
+        )
+        self.assertEqual(
+            etc_writes.scan_shell('IFS=:\na=("foo:--root=/")\nsystemctl --root=/mnt enable x.service -- ${a[@]}\n', "test.sh"),
+            [],
+        )
+
+    def test_jt67_scalar_overwrite_array_slot0(self):
+        # Plain scalar assignment after array assignment overwrites slot 0 in bash
+        found_etc = etc_writes.scan_shell('a=(/tmp/x)\na=/etc/regalia/node.json\ntouch "${a[0]}"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_etc),
+            "expected /etc/regalia/node.json after scalar overwrite of array slot 0, got %r" % (found_etc,),
+        )
+        found_root = etc_writes.scan_shell('a=(/tmp/x)\na="--root=/"\nsystemctl --root=/mnt enable x.service "${a[0]}"\n', "test.sh")
+        self.assertTrue(found_root, "expected finding after scalar overwrite of array slot 0 with --root=/, got []")
+        found_unk = etc_writes.scan_shell('a=(/tmp/x)\na="$U"\nsystemctl --root="${a[0]}" enable x.service\n', "test.sh")
+        self.assertTrue(found_unk, "expected finding after scalar overwrite of array slot 0 with unknown $U, got []")
+        # Higher elements remain intact
+        found_slot1 = etc_writes.scan_shell('a=(/tmp/x /etc/regalia/node.json)\na=/tmp/safe\ntouch "${a[1]}"\n', "test.sh")
+        self.assertTrue(
+            any(f.path == "/etc/regalia/node.json" for f in found_slot1),
+            "expected slot 1 to remain tracked after scalar overwrite of slot 0, got %r" % (found_slot1,),
+        )
+        # Harmless control: safe array overwritten with safe scalar
+        self.assertEqual(
+            etc_writes.scan_shell('a=(/tmp/x)\na=/tmp/y\ntouch "${a[0]}"\n', "test.sh"),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
