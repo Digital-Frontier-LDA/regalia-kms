@@ -2843,6 +2843,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 in_rich = dict(rich_vars)
                 temp_names = []
                 temp_arr_snaps = {}
+                ifs_sentinel = None
                 for assign_word in cmd_temp_assigns:
                     vname, _, raw_val = assign_word.partition("=")
                     temp_names.append(vname)
@@ -2855,6 +2856,9 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         vals = _cap_keep_concrete(vals, _WORD_CAP)
                     in_rich[vname] = vals[0] if len(vals) == 1 else vals
                     in_rich.pop(("may_be_unset", vname), None)
+                    if vname == "IFS" and not rich_vars.get(("ifs_assigned",)):
+                        ifs_sentinel = object()
+                        in_rich[("ifs_assigned",)] = ifs_sentinel
                     if val_cap:
                         in_rich[("truncated", vname)] = True
                     else:
@@ -2887,7 +2891,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                 if not child:
                     for k, v in in_rich.items():
                         # identity (not ==): skip only the untouched temp-binding list; an in-body mutation builds a new list
-                        if k not in temp_names and temp_arr_snaps.get(k) is not v:
+                        if k not in temp_names and temp_arr_snaps.get(k) is not v and not (k == ("ifs_assigned",) and v is ifs_sentinel):
                             rich_vars[k] = v
                     for vname in temp_names:
                         prior = rich_vars.get(vname)
