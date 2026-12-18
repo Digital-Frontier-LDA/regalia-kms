@@ -1817,14 +1817,26 @@ _PARAM_PATTERN_OP = re.compile(
 )
 
 
-def _is_ifs_tab(text, start, i):
+# words a shell keyword may follow in its command (elif, until: not stripped by _scan_code, so not in WRAPPERS)
+_BEFORE_KEYWORD = (WRAPPERS - {"sudo", "env", "command", "exec", "nice", "nohup"}) | {"elif", "until"}
+
+
+def _is_ifs_tab(text, start, word, i):
     """Whether the `$'` at i is the value of IFS=$'\\t' as a pure assignment or a binding on `read`, in the command that
-    starts at `start`: the only `$'` form deploy/ uses, and one every quote scanner reads the same way."""
-    word = i - 4
-    if word < start or text[word:i] != "IFS=" or not _IFS_TAB_USE.match(text, i):
-        return False
-    return (word == start or text[word - 1].isspace()) and all(
+    starts at `start` and the word that starts at `word`: the only `$'` form deploy/ uses, and one every quote scanner
+    reads the same way."""
+    return text[word:i] == "IFS=" and bool(_IFS_TAB_USE.match(text, i)) and all(
         w in WRAPPERS or _ASSIGNMENT.fullmatch(w) for w in _split_words(text[start:word]))
+
+
+def _is_case_keyword(text, start, i, word):
+    """Whether the word case or esac at i, where a word starts, is the shell keyword in the command that starts at
+    `start`, and not an argument or a name."""
+    after = text[i + 4:i + 5]
+    if not (after.isspace() or text.startswith("\\\n", i + 4) or (word == "esac" and after in ("", ";", "&", "|", "(", ")"))):
+        return False
+    before = _split_words(text[start:i])
+    return all(w in _BEFORE_KEYWORD for w in before) or (word == "esac" and before[-1] == "in")
 
 
 @functools.lru_cache(maxsize=None)
@@ -1879,14 +1891,18 @@ def _code_ansi_c(text, i, nested):
     (The index just past that ')', or None if there is none; whether an active `$'` is inside.)
     An unclosed quote is an ordinary character (a line of a multi-line string is also read on its own). A comment is read
     by itself, so that its apostrophe pairs with nothing after it; a '#' starts one only where a word can start, which
-    is not after an escape, a quote or a $( ) (as _extract_heredocs reads it)."""
-    n, start, word_start = len(text), i, True      # start: where the current command starts
+    is not after an escape, a quote or a $( ) (as _extract_heredocs reads it). Where a word starts is kept as state,
+    never read from the character before, which may be escaped."""
+    n, start, word_start = len(text), i, True      # start, word: where the current command and word start
+    word = escaped = i                             # escaped: the index just past the last escape
     cases, params, parens = 0, 0, []               # parens: (a ')' here ends inside a word, cases when it opened)
     while i < n:
         c, pair = text[i], text[i:i + 2]
         if c == "\\":
-            word_start = word_start and pair == "\\\n"       # an escaped newline is no character at all
+            if pair != "\\\n":                       # an escaped newline is no character at all
+                word, word_start = (i if word_start else word), False
             i += 2
+            escaped = i
             continue
         if c == "#" and word_start and not params:
             end = text.find("\n", i)
@@ -1902,7 +1918,8 @@ def _code_ansi_c(text, i, nested):
                 start = i
             continue
         if c == "(":
-            parens.append((i > 0 and text[i - 1] in "=@?*+!", cases))      # a=( ) and @( ) are parts of a word
+            # a=( ) and @( ) are parts of a word
+            parens.append((not word_start and i != escaped and text[i - 1] in "=@?*+!", cases))
             word_start = True
             i += 1
             start = i
@@ -1918,14 +1935,20 @@ def _code_ansi_c(text, i, nested):
             start = i
             continue
         case_word = _CASE_WORD.match(text, i) if c in "ce" else None
-        word_start = False
+        if case_word and not (word_start and _is_case_keyword(text, start, i, case_word.group(1))):
+            # no keyword here, but the other scanners take it for one: which ')' closes what is in doubt, so refuse
+            if (nested or parens) and "$'" in text[i:]:
+                return i, True
+            case_word = None
+        if word_start:
+            word, word_start = i, False
         if case_word:
             cases = cases + 1 if case_word.group(1) == "case" else max(cases - 1, 0)
             i = case_word.end()
         elif pair == "$$":
             i += 2
         elif pair == "$'":
-            if not _is_ifs_tab(text, start, i):
+            if not _is_ifs_tab(text, start, word, i):
                 return i, True
             i += len("$'\\t'")
         elif pair in ("$(", "<(", ">("):
