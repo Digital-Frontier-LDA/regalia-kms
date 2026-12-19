@@ -9,9 +9,9 @@ That is deliberate. This page says, for each refusal, what happened and how the 
 
 | The node says | What happened | Who can fix it | How |
 |---|---|---|---|
-| `ROLLBACK: the membership on disk is epoch N but the TPM high-water is M` | The file is older than what this node accepted: a restored disk, or the file was lost | The node, from a peer | `python3 -Es -m deploy.baremetal.recover apply --config /etc/regalia/node.json --peer b=B.json`: one source is enough while the record names the manifest at the anchored epoch |
-| `CONFLICT: the manifest at epoch N is not the one this node's TPM recorded` | The file holds another validly signed chain: a substituted disk, and a key that signed twice for one epoch | The node, from a peer, **and an incident** | `recover apply --peer b=B.json`, as for ROLLBACK; if the disk still holds the other chain the restore refuses it too: record the incident, keep the file as evidence, remove it, recover |
-| `recovery needs whole chains from 2 different sources` | A crash fell between the counter and the record; the record names the epoch below | The node, from two sources | `recover apply --peer a=A.json --peer c=C.json`: the chains of two other nodes the manifest lets authorize (#199: there is no authority to be the second source). With only one such node left (the other revoked or down), nothing goes on by itself: the OWNER is the second source (#387, below, "One other node and the owner") |
+| `ROLLBACK: the membership on disk is epoch N but the TPM high-water is M` | The file is older than what this node accepted: a restored disk, or the file was lost | **An operator**, from two other nodes | `python3 -Es -m deploy.baremetal.recover apply --config /etc/regalia/node.json --bundle A.json --bundle C.json`, with a bundle from each of two other nodes ("Bundles", below), also while the record names the manifest at the anchored epoch |
+| `CONFLICT: the manifest at epoch N is not the one this node's TPM recorded` | The file holds another validly signed chain: a substituted disk, and a key that signed twice for one epoch | **An operator**, from two other nodes, **and an incident** | `recover apply`, as for ROLLBACK; if the disk still holds the other chain the restore refuses it too: record the incident, keep the file as evidence, remove it, recover |
+| `recovery needs whole chains from 2 different sources` | A crash fell between the counter and the record; the record names the epoch below | **An operator**, from two sources | `recover apply`, as for ROLLBACK: the chains of two other nodes the manifest lets authorize (#199: there is no authority to be the second source). With only one such node left (the other revoked or down), nothing goes on by itself: the OWNER is the second source (#387, below, "One other node and the owner") |
 | `cannot write the record index …` / `did not take the write` | The TPM refused a write, or power was lost during one | Nobody needs to | Start the service again: `load()` completes it. A record write that was cut half-way damages one slot only; the other still holds the epoch before |
 | `the fetched chain ends at epoch N, below the TPM high-water M` | The peer asked is itself behind | The node | Ask another peer |
 | `epoch jump N exceeds the bound 1000: anomaly` | The chain offered is more than 1000 epochs ahead of this node's anchor | The node, in steps; an operator to look first | Manifests change rarely, so first find out why a node is so far behind. Then: a node whose chain on disk is intact catches up through `convergence.catch_up`, which applies at most 1000 envelopes a message and commits them one by one. A node whose chain is lost restores the chain cut at its anchored epoch + 1000 (`Store.restore` of the first epochs), then catches up the rest the same way. Nothing is anchored more than 1000 epochs at a time, and nothing needs a re-anchor |
@@ -30,13 +30,54 @@ That is deliberate. This page says, for each refusal, what happened and how the 
 
 **Moving a chain to v4 (#242 B3, regalia-kms-ed).** Under a v4 tip the anchor is written by policy only. A node whose anchor
 is owner-written (a v1-v3 lab node) cannot take the root's v3 -> v4 step: the commit is judged by the NEW tip and refused
-before the disk is written, so the node stays at v3, its anchor as it was. Re-anchor such a node by policy first, with
-`--node-config` and an image whose signed measurements name its system-phase key; then it takes the v4 step. Production
+before the disk is written, so the node stays at v3, its anchor as it was. Such a node is enrolled
+again, which defines its anchor by policy. It cannot be re-anchored first: a bundle's chain must already be v4. Production
 networks start at a v4 genesis, so their nodes are enrolled by policy from the beginning and never meet this.
 
-Everything above the line "An operator" is automatic or needs only a peer. The rows that are repaired
+The rows that say "Nobody" or "The node" need no operator. The rows that are repaired
 by re-anchoring have one thing in common: the TPM answered, and what it holds can no longer say which
 chain this node accepted, so no chain a peer sends can be checked against it.
+
+## Bundles: how another node's chain reaches this one
+
+`recover apply` and `reanchor` take no bare chain: nothing in one says who gave it. They take **bundles**, each with the whole
+chain of ONE other node, signed for this one operation twice: by that node's own TPM key, and by the owner's **bundle key**,
+which lives on its own token off the nodes and has no other role (`chainbundle.py`). A majority of the cluster's designed
+nodes must give one, so both others of three, and all must end at the same epoch.
+
+**Before you start: the servers and the offline machine are all in one place.** Step 4 must end within 15 minutes of step 1,
+carrying the files to each server and to the offline machine included. That limit was decided for machines in one place. If
+yours are not, do not start: rehearse the whole procedure first, time it, and have the limit (`recover.SESSION_TTL`) set from
+that, the same on every node. The nodes cannot check where the machines are, so this is yours to confirm.
+
+Here b is the node being repaired:
+
+```sh
+# 1. on b, root at its console: this operation's session (a fresh nonce and the boot ID, 15 minutes). It prints SESSION, ISSUED and SITE
+python3 -Es -m deploy.baremetal.recover session --config /etc/regalia/node.json
+# 2. on a, and the same on c, root at its console: its chain for THAT session, signed by its TPM (--purpose reanchor for a re-anchor)
+python3 -Es -m deploy.baremetal.recover export --config /etc/regalia/node.json --site SITE --node-id b --purpose recover \
+    --session SESSION --session-issued ISSUED --out a.export.json
+# 3. on the owner's machine or the offline laptop, for each export: check it, then sign it with the bundle key
+python3 -Es -m deploy.baremetal.owner countersign --export a.export.json --root-key "$ROOT_KEY_HEX" --record signing-record.jsonl \
+    --purpose recover --node-id b --session SESSION --session-issued ISSUED \
+    --module /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so --serial BUNDLE_KEY_SERIAL --out a.bundle.json
+# 4. back on b, root at its console, within the same 15 minutes
+python3 -Es -m deploy.baremetal.recover apply --config /etc/regalia/node.json --bundle a.bundle.json --bundle c.bundle.json
+```
+
+- Give steps 2 and 3 what **b's own console** shows, not what an export says: that is what ties the files to this operation.
+- `countersign` refuses an export whose chain or node signature does not verify, that is for another session, node or command, or
+  that ends below what this machine's signing record holds. It shows the tip, every change above the record and the bundle
+  key's fingerprint, and signs only after the line it prints is typed.
+- Before anything changes, b asks for the **SHA-256 of the bundle key, typed from the owner's paper record**, and compares it
+  with `owner_bundle_key` in its `node.json`. A mismatch changes nothing and does not say the expected value: find out who
+  changed `node.json` before going on. A node with no `owner_bundle_key` takes no bundle; the key comes with its
+  configuration, never at a recovery.
+- **The session is used once.** It is used up after the phrase and before the first change. If the command is refused before
+  that, the same bundles can be given again while the session lasts. After it, start again from step 1.
+- Root on a node can already sign with that node's TPM key, so one taken over node can give a bundle for a chain of its choice
+  that the root signed. That is why one node is never enough, and why the owner checks each export.
 
 ## Re-anchoring
 
@@ -49,8 +90,8 @@ believes the chain it was given, exactly as a newly enrolled node does. So:
   every epoch and **ending at the same epoch** (#199: there is no authority host, so no single source is
   trusted more than another; the trust is the nodes' quorum, as for heartbeats and revocations). One node
   alone is refused, the node being re-anchored is not accepted as its own peer, and chains that end at
-  different epochs are refused: the newest epochs of the longer one would rest on that node alone. Fetch
-  each node's current chain again, after the newest epoch has reached both;
+  different epochs are refused: the newest epochs of the longer one would rest on that node alone. Let the
+  nodes sync, and export again once the newest epoch has reached both;
 - it refuses when the anchor is usable (that case is `recover`'s, under the anchor as it is), and when
   the TPM does not answer (nothing is known about the anchor then);
 - **nothing the TPM still holds is forgotten**: the chain must reach the old counter's epoch while it
@@ -69,12 +110,13 @@ believes the chain it was given, exactly as a newly enrolled node does. So:
 gpg --decrypt ownerauth-b.yk.gpg | sudo python3 -Es -m deploy.baremetal.reanchor \
     --membership /var/lib/regalia-sync/membership.json --root-key "$ROOT_KEY_HEX" \
     --tpm-index 0x1500016 --tcti device:/dev/tpmrm0 --node-id b --node-config /etc/regalia/node.json \
-    --peer a=a-chain.json --peer c=c-chain.json --ownerauth ownerauth.record.json
+    --bundle a.bundle.json --bundle c.bundle.json --ownerauth ownerauth.record.json
 ```
 
 The membership file is the node's sync store (`state_dir` in `node.json`); the root key, the index and the
-TPM are `node.json`'s `root_key`, `nv_epoch` and `tcti`. `--node-config` is needed on every node whose anchor
-is written by its approved-image policy (#242): all of them since then. The audit log defaults to the
+TPM are `node.json`'s `root_key`, `nv_epoch` and `tcti`. The bundles are made as above, with `--purpose reanchor`.
+`--node-config` is always needed with them: the session and the owner's bundle key are found by it, as is the approved-image
+policy the anchor is written by (#242). The audit log defaults to the
 reanchor trail (`trails.py`). Run as root, it writes the membership file as root; when it is done (or
 INCOMPLETE) it gives that file, and any lock it made, back to the owner of the state directory
 (`regalia-sync`, as `enrol` made it), or the node's own sync could not read its chain (#388). The lock it
@@ -102,22 +144,20 @@ be computed from the chain files.
 | Exit status | Audit line | Meaning | What to do |
 |---|---|---|---|
 | 0 | `ALLOW` | Done | Start the service |
-| 1 | `DENY` (also for a run refused before any plan because the node's units run or regalia-esp-advance holds its lock: epoch 0, no manifest; #340), or none if the arguments were refused | Refused. Nothing was changed in the TPM or the chain. If the refusal came after the phrase (a TPM refusing the redefinition before it began), the ESP may already hold the new chain: ahead of the anchor, which the initrd accepts. A lock the run made as root is given back too, as at status 0 | Read the reason. If it also says a lock or file could not be given back, do as for status 5 |
+| 1 | `DENY` (also for a run refused before any plan because the node's units run or regalia-esp-advance holds its lock: epoch 0, no manifest; #340. Until the bundles were checked, `sources` gives the nodes they name as `unverified:NAME`. A plain `owner` or `owner-chain` there says only which path was used: the owner's statement may not have been checked yet), or none if the arguments were refused | Refused. Nothing was changed in the TPM or the chain. If the refusal came after the phrase (a TPM refusing the redefinition before it began), the ESP may already hold the new chain: ahead of the anchor, which the initrd accepts. A lock the run made as root is given back too, as at status 0 | Read the reason. If it also says a lock or file could not be given back, do as for status 5 |
 | 2 | none | The command line itself is wrong (a missing or unknown option). Nothing was read or changed | Correct the arguments |
-| 3 | `INCOMPLETE` | The re-anchor had begun and a step failed (the chain file could not be written, or a TPM command was refused). The verified chain may or may not be on disk yet; the node's membership does not load | If the reason is a storage error (disk full, read-only), fix that first. Then **run the same command again with the same chains**: it completes from wherever it stopped. A shorter or different chain is refused: the file on disk, if it was written, and whatever the TPM still holds bind the second attempt |
-| none | a `reanchor-requested` line with no outcome after it | The process was killed or the power was lost while it ran: there is no exit status and no outcome line. Anything from nothing changed to finished is possible | The same as status 3: run the same command again with the same chains. If the anchor is already usable, it says so and changes nothing; start the service |
+| 3 | `INCOMPLETE` | The re-anchor had begun and a step failed (the chain file could not be written, or a TPM command was refused). The verified chain may or may not be on disk yet; the node's membership does not load | If the reason is a storage error (disk full, read-only), fix that first. Then **run the same command again, with a new session and new bundles of the same chains** (the session was used): it completes from wherever it stopped. A shorter or different chain is refused: the file on disk, if it was written, and whatever the TPM still holds bind the second attempt |
+| none | a `reanchor-requested` line with no outcome after it | The process was killed or the power was lost while it ran: there is no exit status and no outcome line. Anything from nothing changed to finished is possible | The same as status 3. If the anchor is already usable, it says so and changes nothing; start the service |
 | 4 | request line only | Done, but the outcome could not be written to the audit log | Record it by hand; the message gives the epoch and digest |
 | 5 | `ALLOW` | Done, but the membership file could not be given back to the owner of the state directory | Run the `chown -h --reference=… -- …` command the message prints, then start the service. Until then the node's sync cannot read its chain. If the message says **do NOT chown it** (a link, a second name, or another user's file in regalia-sync's directory), it prints no command: chowning it could give away what the entry names. Look at it with `ls -l`, find out what made it, and remove the entry by name before running again |
 
 ### Deciding that the sources are right
 
-The command checks signatures, the chain, and that the sources agree. It cannot check that the files
-are what the two peers really hold. That is the operator's part, before typing the phrase:
+The command checks the signatures, the chain, and that the sources agree. It cannot check that a chain is the
+newest one: a node that withholds a later epoch signs an older chain as readily. That is the operator's part, before typing the phrase:
 
-1. **Fetch each chain yourself, from its holder**, over the channel you already trust for that host
-   (each peer over SSH under its manifest-pinned host key, `SSH.md`). Do not
-   take both files from one place, and never from the node being re-anchored. The command refuses the
-   node as its own peer by name; it cannot tell that two files with different names came from one place.
+1. **Make each export yourself, at its own node's console**, and read SESSION, ISSUED and SITE from the console of the
+   node being repaired. Two exports cannot come from one node: each is signed by its own node's TPM key.
 2. **Compare the epoch and digest the command prints with what a healthy peer reports for itself**
    (`python3 -Es -m deploy.baremetal.rollout epoch --membership … --root-key … --tpm-index 0x1500016` on that
    peer: it checks the peer's chain against the peer's own TPM). The digest must be the same.
@@ -143,25 +183,33 @@ machines included. That limit was decided for machines in one place. If yours ar
 procedure first, time it, and have the limit (`recover.SESSION_TTL`) set from that, with the minute added. Set the same
 value on the node and on the offline machine: each reads its own copy. The node cannot check where the machines are, so
 this is yours to confirm. A statement that has run out when the node checks it is refused and nothing is changed: begin
-again with a new session and a new statement. The node checks it before it asks for the phrase and not again after, so do
-not leave that prompt open: past the 14 minutes, do not type the phrase.
+again with a new session and a new statement. The node checks it before it asks for the phrase
+and again after.
 
 ```sh
 # 1. on the node, root at its console: this operation's session (a fresh nonce and the boot ID, 15 minutes)
 python3 -Es -m deploy.baremetal.recover session --config /etc/regalia/node.json
-# 2. on the owner's machine or the offline laptop, with the ONE peer's chain fetched as in step 1 above,
-#    the laptop's manifest signing record, and the audit collector's export and receipt of each node's sync stream
+# 2. on the ONE other node, root at its console: `recover export`, as in "Bundles" above
+# 3. on the owner's machine or the offline laptop: `owner countersign` of that export, as above, with the BUNDLE key; and the
+#    owner's own statement over the same export, with an APPROVAL key, the manifest signing record, and the audit collector's export and receipt of each node's sync stream
 python3 -Es -m deploy.baremetal.owner sign-recovery --purpose recover --node-id b --session SESSION --session-issued ISSUED \
-    --chain a-chain.json --root-key "$ROOT_KEY_HEX" --record signing-record.jsonl \
+    --export a.export.json --root-key "$ROOT_KEY_HEX" --record signing-record.jsonl \
     --witness a-sync.json:a-receipt.json --stream site-a.sync [--witness ... --stream ...] \
     --receipt-keys collector-keys.json --collector-identity ID [--counter-epoch N] \
     --module /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so --serial SERIAL --out statement.json
-# 3. back on the node, root at its console
-python3 -Es -m deploy.baremetal.recover apply --config /etc/regalia/node.json --peer a=a-chain.json \
+# 4. back on the node, root at its console
+python3 -Es -m deploy.baremetal.recover apply --config /etc/regalia/node.json --bundle a.bundle.json \
     --one-source --owner-statement statement.json
-#    or, for an unusable anchor: reanchor ... --peer a=a-chain.json --one-source --owner-statement statement.json \
+#    or, for an unusable anchor: reanchor ... --bundle a.bundle.json --one-source --owner-statement statement.json \
 #        --node-config /etc/regalia/node.json      (with sign-recovery --purpose reanchor)
 ```
+
+`--stream` is the name the collector holds that node's sync trail under: `<SITE>.sync`, with the `SITE` of the node's
+`/etc/regalia/audit-ship.env`. `site-a.sync` here is an example. `SITE` is free text and need not hold the node ID, so the tool
+cannot tell from the name whose stream it is. Before you type the line it shows, for each witness, the stream, the identity of
+the certificate that shipped it, and the highest epoch in it. Check that they are that node's: `regalia-audit-ship check` on the
+node prints its site and its identity. Under a single-node tip, a witness that names no epoch is refused, and so is a recount
+whose witnesses hold no heartbeat sequence.
 
 The owner's tool refuses, and signs nothing, when the peer's tip is below the highest epoch the laptop's
 signing record holds a verified signature for, or the chain does not hold that exact manifest there; when
@@ -170,11 +218,13 @@ signed record of any node's sync stream shows a higher epoch (a revocation withh
 above the signing record with its changes, says the record is a lower bound, and asks the operator to type
 a line naming the purpose, node, epoch and digest; with no collector consulted the line must end in
 `no collector`. The statement is signed with an approval key that must be one of the TIP manifest's
-`owner_keys`, over `regalia-recover/v1\0` or `regalia-reanchor/v1\0` and the canonical statement.
+`owner_keys`, over `regalia-recover/v3\0` or `regalia-reanchor/v3\0` and the canonical statement, which names the peer that
+signed the export. Neither owner signature stands in for the other: the bundle's lets the chain through, the statement
+is the second source.
 
 The node refuses, and changes nothing, unless: the chain verifies from the pinned root and extends the
 manifest the node's own disk still holds (same digest at that epoch: no fork); the statement is over that
-tip, names this node, this purpose and the session it printed in THIS boot, and has not expired by
+tip, names this node, the peer whose bundle it is, this purpose and the session it printed in THIS boot, and has not expired by
 authenticated time; its key is one of the tip's `owner_keys` and the signature verifies; and no second node
 that may authorize answers over the service tunnel (if one does, use the two nodes). Then the operator types
 the phrase at the console's terminal: it names the node, the epoch, the digest and the sources
@@ -210,10 +260,8 @@ they are opened by hand too. Rehearsed end to end on three nodes by `e2e/three-n
    (the PIN card and the host cards, [PIN-CUSTODY.md](../../PIN-CUSTODY.md)): the outage runbook's first step, done on both. Once
    both run, they sign each other's heartbeats; the owner's hand recovery (`owner.py beat`) is needed only if
    one of them runs alone.
-3. **Take each one's chain from it:** `/var/lib/regalia-sync/chain.json` (`node.PUBLISHED`: the chain its
-   sync verified and published), copied from a, and from c, over SSH under each one's manifest-pinned host
-   key. Never both from one place, never from b. Both must end at the same epoch; if
-   one is behind, let them sync and take both again.
+3. **Let the two sync** until both hold the same epoch (`regalia-node check` on each): their bundles must end at the same one.
+   They are made in step 5, once b can print its session.
 4. **Check the sources** ("Deciding that the sources are right", above): each peer's own `rollout epoch`,
    the last signing record, and why b's anchor is unusable.
 5. **Open b by hand** with its own recovery key. It boots, and its services start by themselves: its sync
@@ -222,8 +270,9 @@ they are opened by hand too. Rehearsed end to end on three nodes by `e2e/three-n
    with `systemctl is-active` that all four are inactive, so that nothing but the command touches the anchor
    (`regalia-esp-advance` is the node's one run-time writer of it, #410, under a lock of its own). The
    command checks it too: it refuses while any of the four runs, and holds `regalia-esp-advance`'s own lock for
-   its whole run, so an advance started meanwhile waits for it. Then run the command above at b's console
-   as root, with `--peer a=a-chain.json --peer c=c-chain.json`. Read what it prints, then type the phrase.
+   its whole run, so an advance started meanwhile waits for it. Then, within 15 minutes: make b's session, a's and c's
+   exports and the owner's bundles ("Bundles", above, with `--purpose reanchor`), and run the command above at b's console
+   as root. Type the bundle key's fingerprint from paper, read what it prints, then type the phrase.
 6. **Status 0: start b's services** (`systemctl start regalia-sync regalia-admission regalia-esp-advance.path`),
    then **`systemctl start regalia-esp-advance`** and check that `regalia-node check` shows `anchor` equal to
    `epoch`. The command already wrote the ESP before the anchor, so the advance finds it right and agrees; it is
@@ -251,10 +300,9 @@ the owner", above, #387). Both peers gone remains a root ceremony.
   rehearsed only in `tests/test_baremetal_reanchor.py`. A replaced TPM is a node replacement, not this path.
 - **"Opened by hand" is the fixture's `cryptsetup open` with the recovery key**, on a loop device, as root on the
   runner: not the initrd's prompt at a physical console, and the node does not boot through its initrd.
-- **The operator's checks are not run.** The chains are copied as local files, not fetched over SSH under pinned host
-  keys. Neither each peer's `rollout epoch` nor the comparison with the signing record ("Deciding that the sources
-  are right") is exercised. a and c stay stopped while their chains are taken; on hosts they run, and the
-  same-epoch rule is what keeps their two copies consistent.
+- **The operator's checks are not run.** The exports and bundles are passed on as local files, not carried between machines, so
+  the 15 minutes are not tried. Each peer's `rollout epoch` ("Deciding that the sources are right") is not exercised.
+- **The owner's bundle key is a software key**, and its paper record a variable: no token, PIN or touch.
 - **The terminal is a pty** driving `systemd-run --pty` in b's namespace. It shows the command needs a terminal and
   reads the phrase from it, but not a physical console.
 - **A set TPM owner authorization is not rehearsed.** The fixture's software TPMs keep an empty one, and the
@@ -280,7 +328,7 @@ fetch its current export during the operation.
 
 **Re-anchor** (`reanchor --owner-chain`): under a single-node tip the owner's chain alone is a valid
 source. It goes through the same floor, records and extends-disk checks but skips the "may authorize"
-check (the owner is not a node). No `--peer` with it.
+check (the owner is not a node). No `--bundle` with it.
 
 **Recount** (`recount --owner-statement`): the owner's v2 recount statement (purpose `recount`, with
 `collector_sequence`) is a floor source beside the heartbeats. The owner makes it with
