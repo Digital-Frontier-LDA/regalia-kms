@@ -1359,10 +1359,19 @@ class TheCheckItself(unittest.TestCase):
         for line in ("env " + "-uX " * 22 + "\x00\n", "env " + "-i " * 40 + "-u X " * 40 + "\x00\n", "timeout " + "-k 5 " * 40 + "-\n",
                      "nice " + "-n 5 " * 40 + "-\n", "exec " + "-a x " * 40 + "-\n", "env " + "--unset=X " * 40 + "-S\n",
                      # a lookup behind a loop: its arguments are no chain of prefixes to take apart
-                     "while command -v " + "nice -5 " * 32 + "x; do :; done\n"):
+                     "while command -v " + "nice -5 " * 32 + "x; do :; done\n",
+                     # a chain of prefixes inside a string, behind a loop: one word to the shell
+                     'while env LANG="a ' + "nice -5 " * 32 + 'x" false; do :; done\n', 'while timeout "a ' + "nice -5 " * 32 + "\n",
+                     'while env LANG="a ' + "nice -n " * 32 + 'x" false; do :; done\n'):
             t0 = time.perf_counter()
             self.problems(line)
             self.assertLess(time.perf_counter() - t0, 1.0, line[:40])
+
+    def test_a_command_with_a_long_chain_of_prefixes_is_refused_unread(self):
+        for line in ('while env LANG="a ' + "nice -5 " * 32 + 'x" false; do :; done\n', 'while timeout "a ' + "nice -5 " * 32 + "\n"):
+            self.assertIn("too many prefixes", " ".join(self.problems(line)), line[:40])
+        for line in ('while env LANG="a nice -5 x" false; do :; done\n', "while sudo -n timeout -k 5 30 env -u A -u B -u C LANG=C x; do :; done\n"):
+            self.assertEqual(self.problems(line), [], line)
 
     def test_a_command_that_runs_another_is_refused(self):
         # #688: each wrapper 65 measured, and the issue named, ahead of a refused export and ahead of a plain tool
