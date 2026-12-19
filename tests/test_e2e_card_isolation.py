@@ -562,9 +562,10 @@ def script_problems(text, script=None):
 # clears a line. Each command of a line is cut out and handed to the same checks as a line of its own, so a command behind
 # another one, a prefix, a loop's condition or a case label is judged as it would be alone.
 MORE_WRAPPERS = re.compile(r"(?:/[\w.+-]+)*/?(?:runcon|aa-exec|envdir|setuidgid|gosu|su-exec|chronic|systemd-inhibit)")
-# One prefix at a time, so that no option is ever read as another prefix's by backtracking
-ONE_PREFIX = re.compile(r"(?:" + PREFIXES + "|" + SUDO_PREFIX + r"|[A-Za-z_]\w*=(?:" + LEXED_WORD + r")?)\s+(?:-\S+\s+)*")
+# One prefix at a time, so that no option is ever read as another prefix's by backtracking. "command -v x" looks x up: no prefix.
+ONE_PREFIX = re.compile(r"(?!command\s+-p?[vV]\b)(?:" + PREFIXES + "|" + SUDO_PREFIX + r"|[A-Za-z_]\w*=(?:" + LEXED_WORD + r")?)\s+(?:-\S+\s+)*")
 LOOP = re.compile(r"(?:while|until)\s+(?:!\s+)?")
+OPTIONAL_SETTING = re.compile(r'\$\{([A-Za-z_]\w*):\+\1="[^"]*"\}\s+')      # env's ${X:+X="$X"}: set only if it is already
 CASE_LABEL = re.compile(r"[ \t]*[\w.*?=-]+(?:[ \t]*\|[ \t]*[\w.*?=-]+)*[ \t]*\)(?!\")[ \t]*")
 MOST_COMMANDS = 40          # on one line: more are refused, not read, so the work on a line stays bounded
 PREFIX_FLAGS = {"sudo": ("ugCDhpRrtTU", SUDO_LONGS), "env": ("uCS", ("unset", "chdir", "split-string")),
@@ -643,9 +644,11 @@ def all_problems(text, script=None):
                 if MORE_WRAPPERS.fullmatch(plain):
                     more.append((n, "%s runs another command: what it runs is not checked (not on the allow-list)" % plain.rsplit("/", 1)[-1]))
                 loop = LOOP.match(lexed, start, end)
-                step = loop or ONE_PREFIX.match(lexed, start, end)
+                setting = OPTIONAL_SETTING.match(lexed, start, end)
+                step = loop or setting or ONE_PREFIX.match(lexed, start, end)
                 # a prefix is judged with a plain command in place of what follows, which is judged next
                 part = "" if loop else line[start:step.end()] + "true" if step else line[start:end]
+                part = "env " + part if setting else part
                 if part and part != line:
                     # a PIN as an argument is read from the whole line above: cut out, a drill's own functions are unknown
                     more += [(n, why) for _, why in script_problems(part, script) if not why.startswith("a PIN on argv")]
