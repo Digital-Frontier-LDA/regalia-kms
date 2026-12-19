@@ -383,11 +383,15 @@ def export(node, site_id, target, purpose, session, issued, sign=None, now=None)
 
 def remains(node):
     """What this node's TPM still holds of its anchor (membership.HighWater.remains), read as root: a lock that made is given
-    back to the owner of the state directory, or the node's own sync could not take it (#388)."""
+    back to the owner of the state directory, or the node's own sync could not take it (#388). One that cannot be given back
+    is a refusal, which apply() records."""
     try:
         return node.anchor().remains()
     finally:
-        membership.hand_back(node.path("membership.json"))
+        try:
+            membership.hand_back(node.path("membership.json"))
+        except OSError as failure:                          # ELOOP: a link, never followed
+            raise Refused("the membership file or a lock could not be given back to the owner of the state directory: %s" % failure) from failure
 
 
 def apply(config_path, bundles=(), one_source=None, typed=None, run=subprocess.run, now=None,

@@ -328,7 +328,7 @@ def hand_back(membership_path, euid=os.geteuid, chown=os.fchown):
     changed = []
     for path in (os.path.abspath(membership_path), os.path.abspath(membership_path) + ".lock", anchor_lock(membership_path)):
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)      # a pipe is refused below, not waited on
         except FileNotFoundError:
             continue
         try:
