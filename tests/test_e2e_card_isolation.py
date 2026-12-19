@@ -1355,7 +1355,9 @@ class TheCheckItself(unittest.TestCase):
         import time
         # "-uX" is a word an option-with-argument and a catch-all flag could both match, if they overlapped.
         for line in ("env " + "-uX " * 22 + "\x00\n", "env " + "-i " * 40 + "-u X " * 40 + "\x00\n", "timeout " + "-k 5 " * 40 + "-\n",
-                     "nice " + "-n 5 " * 40 + "-\n", "exec " + "-a x " * 40 + "-\n", "env " + "--unset=X " * 40 + "-S\n"):
+                     "nice " + "-n 5 " * 40 + "-\n", "exec " + "-a x " * 40 + "-\n", "env " + "--unset=X " * 40 + "-S\n",
+                     # a lookup behind a loop: its arguments are no chain of prefixes to take apart
+                     "while command -v " + "nice -5 " * 32 + "x; do :; done\n"):
             t0 = time.perf_counter()
             self.problems(line)
             self.assertLess(time.perf_counter() - t0, 1.0, line[:40])
