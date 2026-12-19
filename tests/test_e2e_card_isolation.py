@@ -29,7 +29,7 @@ TOOLS = re.compile(r"(?<![\w/.-])(pkcs11-tool|sc-hsm-tool|opensc-tool|pkcs15-too
 PIN = re.compile(r"--login\b|--pin\b|--so-pin\b|--new-pin\b|--change-pin\b|--unlock-pin\b|--unblock-pin\b|--puk\b"
                  r"|--init-token\b|--initialize\b|--pin-file\b|--wrap-key\b|--unwrap-key\b|\bpkcs15-init\b|\bopensc-explorer\b"
                  r"|sc-hsm-pty\.py|\"\$SEAL\"|LoadCredential(Encrypted)?="
-                 r"|\bsystemctl\s+(re)?start\b|\bsystemctl\s+enable\s+--now\b|--verify-pin\b"
+                 r"|\bsystemctl\s+(re)?start\s+(?!pcscd\.(?:socket|service)\s*(?:\d*>>?(?:&-|&\d+|[^\s&]\S*)\s*)*(?:$|[;&|]))|\bsystemctl\s+enable\s+--now\b|--verify-pin\b"
                  r"|\b(pkcs11-tool|\$P11|\$\{P11\})\b[^;|&]*\s-l\b|\s-p\s+env:")
 # A PIN handed to one command in its environment, in ANY variable whose name has PIN as a word (NK_PIN, SO_PIN,
 # REGALIA_X_PIN, PIN; not KEYPIN), not only REGALIA_*: a Go test or a unit reads it from there (#225). Searched
@@ -109,8 +109,6 @@ def softhsm_only(text):
 ALLOWED_LINES = {
     ("kms-two-token-systemd.sh", "sudo sh -c 'for f in \"$1\"/*.pin; do [ -f \"$f\" ] && shred -u \"$f\"; done' sh \"$ETC\" 2>/dev/null"):
         "shreds the PIN files this drill wrote under /etc: a fixed literal, its only input the directory as $1",
-    ("kms-two-token-systemd.sh", "if sudo sh -c 'ls /etc/polkit-1/rules.d/ /usr/share/polkit-1/rules.d/ 2>/dev/null' | grep -q qubes; then"):
-        "lists two fixed polkit directories as root: a fixed literal, no input",
     ("nitrokey-pin-import-drill.sh", "| grep -oE 'SW1=0x63, SW2=0xC[0-9A-F]' | tail -1 | sed 's/.*0xC//' | xargs -I{} printf '%d' 0x{}; }"):
         "xargs turns the counter's one hex digit, as grep matched it, into decimal through printf's fixed format (#688)",
 }
@@ -1021,6 +1019,15 @@ class TheCheckItself(unittest.TestCase):
 
     def test_starting_a_service_is_a_pin_use(self):
         self.assertEqual(self.ungated("true\nsudo systemctl start kms.service\n"), ["sudo systemctl start kms.service"])
+        self.assertEqual(self.ungated("true\nsudo systemctl start pcscd.socket kms.service\n"),
+                         ["sudo systemctl start pcscd.socket kms.service"])
+        self.assertEqual(self.ungated("true\nsudo systemctl start pcscd.socket 2>/dev/null kms.service\n"),
+                         ["sudo systemctl start pcscd.socket 2>/dev/null kms.service"])
+        for ok in ("sudo systemctl start pcscd.socket || die x",
+                   "sudo systemctl restart pcscd.socket 2>/dev/null",
+                   "sudo systemctl start pcscd.service 2>/dev/null"):
+            with self.subTest(ok=ok):
+                self.assertEqual(self.ungated("true\n" + ok + "\n"), [])
 
     def test_a_helper_that_calls_a_gated_helper_is_gated(self):
         script = 'g(){ bench_gate "$1" || exit 1; }\nw(){ g "$1"; sc-hsm-tool --initialize; }\n' + "true\n" * 6 + "w S\n"
@@ -1274,9 +1281,9 @@ class TheCheckItself(unittest.TestCase):
             with self.subTest(fine):
                 self.assertEqual(self.problems(fine), [])
         # an allow-listed line passes only in its own script
-        line = "sudo sh -c 'ls /etc/polkit-1/rules.d/ /usr/share/polkit-1/rules.d/ 2>/dev/null' | grep -q qubes\n"
+        line = "sudo sh -c 'for f in \"$1\"/*.pin; do [ -f \"$f\" ] && shred -u \"$f\"; done' sh \"$ETC\" 2>/dev/null\n"
         self.assertTrue(self.problems(line))
-        self.assertEqual(self.problems("if " + line.rstrip("\n") + "; then\n", "kms-two-token-systemd.sh"), [])
+        self.assertEqual(self.problems(line, "kms-two-token-systemd.sh"), [])
 
     def test_a_secret_in_any_variable_before_a_command_is_a_pin_line(self):
         for line in ('NK_PIN="$P" go test ./x', "PIN=1234 ./cmd", 'MY_SO_PIN="$S" ./tool --x', "pin=1 ./cmd",
