@@ -562,8 +562,9 @@ def script_problems(text, script=None):
 # clears a line. Each command of a line is cut out and handed to the same checks as a line of its own, so a command behind
 # another one, a prefix, a loop's condition or a case label is judged as it would be alone.
 MORE_WRAPPERS = re.compile(r"(?:/[\w.+-]+)*/?(?:runcon|aa-exec|envdir|setuidgid|gosu|su-exec|chronic|systemd-inhibit)")
-# One prefix at a time, so that no option is ever read as another prefix's by backtracking. "command -v x" looks x up: no prefix.
-ONE_PREFIX = re.compile(r"(?!command\s+-p?[vV]\b)(?:" + PREFIXES + "|" + SUDO_PREFIX + r"|[A-Za-z_]\w*=(?:" + LEXED_WORD + r")?)\s+(?:-\S+\s+)*")
+# One prefix at a time, so that no option is ever read as another prefix's by backtracking.
+LOOKUP = re.compile(r"command\s+-p?[vV]\b")         # "command -v x" looks x up: it runs nothing, so nothing after it is read
+ONE_PREFIX = re.compile(r"(?:" + PREFIXES + "|" + SUDO_PREFIX + r"|[A-Za-z_]\w*=(?:" + LEXED_WORD + r")?)\s+(?:-\S+\s+)*")
 LOOP = re.compile(r"(?:while|until)\s+(?:!\s+)?")
 OPTIONAL_SETTING = re.compile(r'\$\{([A-Za-z_]\w*):\+\1="[^"]*"\}\s+')      # env's ${X:+X="$X"}: set only if it is already
 CASE_LABEL = re.compile(r"[ \t]*[\w.*?=-]+(?:[ \t]*\|[ \t]*[\w.*?=-]+)*[ \t]*\)(?!\")[ \t]*")
@@ -636,7 +637,7 @@ def all_problems(text, script=None):
             continue
         for start in starts:
             end = command_end(lexed, start)
-            while start < end and (lexed[start] == line[start]):     # else inside a string that began on a line above
+            while start < end and (lexed[start] == line[start]) and not LOOKUP.match(lexed, start, end):     # else inside a string that began on a line above
                 if flag := grouped_flags(line, start, end):
                     more.append((n, "grouped flags %s take an argument this check cannot read" % flag))
                 word = SHELL_WORD_AS_WRITTEN.match(line, start, end)
@@ -653,7 +654,8 @@ def all_problems(text, script=None):
                     # a PIN as an argument is read from the whole line above: cut out, a drill's own functions are unknown
                     more += [(n, why) for _, why in script_problems(part, script) if not why.startswith("a PIN on argv")]
                 start = step.end() if step else end
-    return found + [problem for problem in dict.fromkeys(more) if problem not in found]
+    seen = set(found)
+    return found + [problem for problem in dict.fromkeys(more) if problem not in seen]
 
 
 def strip_strings(line, blank=True, every=False):
