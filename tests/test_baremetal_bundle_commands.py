@@ -503,7 +503,12 @@ class Both:
 
 
 class RecoverCommand(Both, RecoverFixture):
-    pass
+    def test_a_file_that_cannot_be_given_back_is_a_recorded_refusal(self):
+        """A link in place of a lock: O_NOFOLLOW refuses it with an OSError, which must be in the trail as any refusal is."""
+        before = self.state()
+        planted = OSError(errno.ELOOP, "Too many levels of symbolic links", self.membership + ".lock")
+        with unittest.mock.patch.object(m, "hand_back", side_effect=planted):
+            self.assert_denied("could not be given back", before, 0, self.operate, self.raws())
 
 
 class ReanchorCommand(Both, ReanchorFixture):

@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -1585,6 +1586,25 @@ class HandBack(unittest.TestCase):
         os.symlink(os.path.join(self.d, "highwater.lock"), self.path)
         with self.owned_by(os.getuid(), 4343), self.assertRaises(OSError):
             self.hand_back()
+        self.assertEqual(self.chowned, [])
+
+    def test_a_pipe_in_place_of_a_file_is_refused_and_never_waited_on(self):
+        """Opened for reading, a pipe nobody writes to blocks: root's recovery would stand still before its prompt."""
+        def late(number, frame):
+            raise AssertionError("hand_back waits on a pipe")
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, late))
+        self.addCleanup(signal.alarm, 0)
+        for name in ("membership.json", "membership.json.lock", "highwater.lock"):
+            with self.subTest(name):
+                path = os.path.join(self.d, name)
+                os.unlink(path)
+                os.mkfifo(path)
+                signal.alarm(5)
+                with self.owned_by(os.getuid(), os.getgid()), self.assertRaisesRegex(m.Refused, "not a regular file"):
+                    self.hand_back()
+                signal.alarm(0)
+                os.unlink(path)
+                pathlib.Path(path).write_text("x")
         self.assertEqual(self.chowned, [])
 
     def test_a_lock_is_never_opened_or_created_through_a_link(self):
