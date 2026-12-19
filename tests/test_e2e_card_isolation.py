@@ -1218,7 +1218,8 @@ class TheCheckItself(unittest.TestCase):
                           ("while declare x=$(export BAD=1; echo ok); do break; done", "exports BAD"),
                           ('while env echo "$(export BAD=1; echo ok)"; do break; done', "exports BAD"),
                           ("until bounded $(unset -f die) unset X; do break; done", "unset of a function"),
-                          ('while bounded $(trap "$BAD" EXIT) trap cleanup EXIT; do break; done', "trap with code")):
+                          ('while bounded $(trap "$BAD" EXIT) trap cleanup EXIT; do break; done', "trap with code"),
+                          ('sudo -u root env LANG=C ${BAD:+BAD="$BAD"} x', "exports BAD"), ('sudo command "$CMD"', "used as a command")):
             self.assertIn(why, " ".join(self.problems(line + "\n")), line)
 
     def test_a_loop_and_a_backtick_start_commands(self):
@@ -1242,6 +1243,8 @@ class TheCheckItself(unittest.TestCase):
 
     def test_what_is_no_command_is_not_read_as_one(self):
         for script in ('if [[ "$a" == x || "$b" == y ]]; then :; fi', 'A=("$x" "$y")', "n=$(($a - $b)); m=$(( $n | 1 ))",
+                       'command -v "$t" >/dev/null || exit 2', 'sudo command -V "$t"',
+                       'sudo env LANG=C ${OPENSC_CONF:+OPENSC_CONF="$OPENSC_CONF"} \\\n  x',
                        'x=$(tool a \\\n   "$B" c)', "x=$(awk '\n  { if ($1) print }' f)", 'f(){ case "$1" in "$A"|"$B") :;; esac; }'):
             self.assertEqual(self.problems(script + "\n"), [], script)
 
