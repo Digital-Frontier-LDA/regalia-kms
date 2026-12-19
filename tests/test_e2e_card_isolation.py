@@ -569,6 +569,10 @@ LOOP = re.compile(r"(?:while|until)\s+(?:!\s+)?")
 OPTIONAL_SETTING = re.compile(r'\$\{([A-Za-z_]\w*):\+\1="[^"]*"\}\s+')      # env's ${X:+X="$X"}: set only if it is already
 CASE_LABEL = re.compile(r"[ \t]*[\w.*?=-]+(?:[ \t]*\|[ \t]*[\w.*?=-]+)*[ \t]*\)(?!\")[ \t]*")
 MOST_COMMANDS = 40          # on one line: more are refused, not read, so the work on a line stays bounded
+# A chain of prefixes with options can be divided in two ways at each option, and the checks above try them all. ONE_PREFIX takes
+# a chain apart, except inside a string: there the chain is counted, as written, and a long one is refused.
+PREFIX_WORD = re.compile(r"(?<!\S)(?:builtin|command|exec|nohup|time|nice|timeout|bounded|bench_bounded|env|sudo)(?=\s)")
+MOST_PREFIX_WORDS = 8       # the prefixes and the options of one command, where it has more than one prefix
 PREFIX_FLAGS = {"sudo": ("ugCDhpRrtTU", SUDO_LONGS), "env": ("uCS", ("unset", "chdir", "split-string")),
                 "nice": ("n", ("adjustment",)), "timeout": ("ks", ("kill-after", "signal")), "exec": ("a", ())}
 PREFIX_OPTION = re.compile(r"\s+(" + OPTION_ARGUMENT + ")")
@@ -621,6 +625,12 @@ def grouped_flags(line, start, end):
     return None
 
 
+def too_many_prefixes(part):
+    """Whether PART, as written, starts with a prefix and holds more of them and their options than the checks above may be given."""
+    prefixes = len(PREFIX_WORD.findall(part))
+    return prefixes > 1 and prefixes + len(re.findall(r"(?<!\S)-", part)) > MOST_PREFIX_WORDS and ONE_PREFIX.match(part) is not None
+
+
 def all_problems(text, script=None):
     """script_problems() first, whole and unchanged, then what it finds in each command of a line read alone."""
     found = script_problems(text, script)
@@ -648,12 +658,16 @@ def all_problems(text, script=None):
                 setting = OPTIONAL_SETTING.match(lexed, start, end)
                 step = loop or setting or ONE_PREFIX.match(lexed, start, end)
                 # a prefix is judged with a plain command in place of what follows, which is judged next
-                part = "" if loop else line[start:step.end()] + "true" if step else line[start:end]
+                stop = step.end() if step else end
+                part = "" if loop else line[start:stop] + ("true" if step else "")
                 part = "env " + part if setting else part
-                if part and part != line:
+                if part and too_many_prefixes(part):
+                    more.append((n, "too many prefixes in one command: not read"))
+                # cut out, it must read as it does in its line: a string that began on a line above would turn inside out
+                elif part and part != line and quoted_blanked([line[start:stop]])[0] == lexed[start:stop]:
                     # a PIN as an argument is read from the whole line above: cut out, a drill's own functions are unknown
                     more += [(n, why) for _, why in script_problems(part, script) if not why.startswith("a PIN on argv")]
-                start = step.end() if step else end
+                start = stop
     seen = set(found)
     return found + [problem for problem in dict.fromkeys(more) if problem not in seen]
 
