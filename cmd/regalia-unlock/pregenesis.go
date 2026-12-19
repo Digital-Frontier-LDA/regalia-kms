@@ -88,6 +88,46 @@ func runConsumerCheck(arguments []string, diagnostics io.Writer) int {
 	return 1
 }
 
+// runPreGenesisCheck gates the pre-genesis LABEL=regalia-root fallback unit (C3): it succeeds (0)
+// ONLY when renderCondition has proven pre-genesis and published the root-owned empty 0600 marker.
+func runPreGenesisCheck(arguments []string, diagnostics io.Writer) int {
+	if len(arguments) != 1 {
+		fmt.Fprintln(diagnostics, "regalia-unlock: usage: -pregenesis-check")
+		return 1
+	}
+	info, err := os.Lstat(preGenesisMarker)
+	if err != nil {
+		fmt.Fprintf(diagnostics, "regalia-unlock: refusing label fallback: pre-genesis not proven (%v)\n", err)
+		return 1
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 || stat.Uid != uint32(os.Geteuid()) {
+		fmt.Fprintln(diagnostics, "regalia-unlock: refusing label fallback: invalid pre-genesis decision marker")
+		return 1
+	}
+	return 0
+}
+
+// runCryptsetupRefuse is executed by the refusing systemd-cryptsetup@root.service emitted when
+// the kernel command line does not match the baked UKI copy, /etc/fstab has non-comment lines (G1),
+// or regalia.site.cred is invalid/unreadable or stub enrolment state is present without a valid site (C3).
+func runCryptsetupRefuse(arguments []string, diagnostics io.Writer) int {
+	reason := ""
+	if len(arguments) >= 2 {
+		reason = arguments[1]
+	}
+	switch reason {
+	case "cmdline-mismatch":
+		fmt.Fprintln(diagnostics, "regalia-unlock: root volume unlock refused: kernel command line mismatch")
+	case "non-empty-fstab":
+		fmt.Fprintln(diagnostics, "regalia-unlock: root volume unlock refused: non-empty /etc/fstab")
+	default:
+		fmt.Fprintln(diagnostics, "regalia-unlock: root volume unlock refused: invalid or unauthorized site credential; label fallback is disabled")
+	}
+	logRootMappingStatus("/dev/mapper/root", diagnostics)
+	return 1
+}
+
 // A missing site alone proves nothing. Only absent ESP/stub enrolment artifacts AND a successful
 // TPM inventory with none of the reader's four anchor indices prove the expected initial state.
 func preGenesis(env renderEnv) (bool, error) {

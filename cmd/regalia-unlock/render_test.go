@@ -138,7 +138,7 @@ func chainBytes(v map[string]any, name string, n int) []byte {
 func siteFor(node string) []byte {
 	peers := []any{map[string]any{"node_id": "n2", "underlay": "198.51.100.7", "address": "10.89.0.2"},
 		map[string]any{"node_id": "n3", "underlay": "198.51.100.9", "address": "10.89.0.3"}}
-	return membership.Canonical(map[string]any{"schema": bootcfg.SiteSchema, "host_ipv4": "192.0.2.10", "device": "/dev/disk/by-partlabel/regalia-root",
+	return membership.Canonical(map[string]any{"schema": bootcfg.SiteSchema, "host_ipv4": "192.0.2.10", "device": testRootDevice,
 		"boot_mesh": map[string]any{"node_id": node, "interface": "wg-unlock", "listen_port": 51820, "address": "10.89.0.1", "unlock_port": 7443,
 			"nic_mac": "52:54:00:ab:cd:02", "prefix": 32, "gateway": nil, "peers": peers}})
 }

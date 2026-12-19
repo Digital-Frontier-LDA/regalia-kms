@@ -292,7 +292,8 @@ say "LUKS2 on $VAR_DEV (argon2id), its volume key from this host; ext4 regalia-v
 printf '%s' "$PASSPHRASE" | cryptsetup luksFormat --type luks2 --pbkdf argon2id --batch-mode --label regalia-root --key-file - "$VAR_DEV"
 printf '%s' "$PASSPHRASE" | cryptsetup open --key-file - "$VAR_DEV" "$MAPPED"
 mkfs.ext4 -q -L regalia-var "/dev/mapper/$MAPPED"
-LUKS_UUID="$(cryptsetup luksUUID "$VAR_DEV")"
+LUKS_UUID="$(cryptsetup luksUUID "$VAR_DEV" | tr '[:upper:]' '[:lower:]')"
+[[ "$LUKS_UUID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || die "unexpected LUKS2 UUID: $LUKS_UUID"
 cryptsetup close "$MAPPED"
 
 # 6. the ESP: the UKI at its own place and at the removable-media fallback, nothing else, read back against its digest

@@ -8,8 +8,8 @@
 // the maximum for none). An agent answers by sending one datagram to that socket: "+" and the password,
 // with nothing stripped by the requester (so no newline), or "-" to decline. The requester takes an answer
 // only from root (SCM_CREDENTIALS) and removes the file when it has one. systemd-cryptsetup names its
-// request "cryptsetup:" and the volume's source device (crypttab's second field, as the generator resolves
-// it): the root volume's is cryptsetup:/dev/disk/by-partlabel/regalia-root.
+// request "cryptsetup:" and the volume's source device (for an enrolled host, the pinned block path
+// cryptsetup:/dev/block/<maj>:<min> resolved from the validated regalia.site.cred LUKS2 UUID).
 //
 // Only that request is ever answered: matched by its Id= exactly, never the first request seen (another
 // volume's, a PIN prompt), and only through a socket that is root's, in the protocol's directory.
@@ -35,11 +35,16 @@ import (
 const (
 	// Dir is where requesters write their requests.
 	Dir = "/run/systemd/ask-password"
-	// RootID is the root volume's request: systemd-cryptsetup's id for crypttab's source device.
-	RootID       = "cryptsetup:/dev/disk/by-partlabel/regalia-root"
-	maxAskBytes  = 16 << 10
-	maxPassBytes = 2048 // the requester reads at most LINE_MAX
+	// RequestPrefix is systemd-cryptsetup's ask-password Id= prefix.
+	RequestPrefix = "cryptsetup:"
+	maxAskBytes   = 16 << 10
+	maxPassBytes  = 2048 // the requester reads at most LINE_MAX
 )
+
+// RequestID derives systemd-cryptsetup's ask-password Id= from the validated root device path (C1).
+func RequestID(device string) string {
+	return RequestPrefix + device
+}
 
 // Request is one ask.* file, read.
 type Request struct {
