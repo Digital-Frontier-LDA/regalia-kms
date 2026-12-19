@@ -34,6 +34,7 @@ on:
       - e2e/three-node-replace.py
       - cmd/regalia-unlock/**
       - e2e/lib/threenode.py
+      - e2e/lib/lease_watch.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
@@ -64,6 +65,7 @@ on:
       - e2e/three-node-replace.py
       - cmd/regalia-unlock/**
       - e2e/lib/threenode.py
+      - e2e/lib/lease_watch.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
