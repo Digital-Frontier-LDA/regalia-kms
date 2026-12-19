@@ -1084,6 +1084,76 @@ class TheCheckItself(unittest.TestCase):
     def problems(self, script, name=None):
         return [why for _, why in script_problems(script, name)]
 
+    def test_a_path_that_ends_like_a_shell_stays_refused(self):
+        # #692 asks to clear /x/fresh. Every looser pattern tried lost a real shell (pwsh, bin//newsh, ''/elvish): the false alarm
+        # stays, and a drill that needs such a path gets its exact line allowed, with the reason.
+        for line in ("/x/fresh -c x", "/bin/mksh -c true", "/usr/bin/pwsh -Command x", "bin//newsh -c true", "/usr/bin/''/elvish -c true"):
+            self.assertIn("invokes a shell", " ".join(self.problems(line + "\n")), line)
+
+    def test_each_wrapper_is_refused_by_name(self):
+        # #700: a wider list, decided against refusing every unknown command with a card tool in its arguments: that would
+        # refuse the drills' own terminal helper. This copy is independent: a name dropped from either list fails here.
+        for name in """stdbuf setsid ionice chrt taskset unshare nsenter flock setpriv runuser chroot xargs doas su sg newgrp
+                       watch parallel faketime strace ltrace unbuffer script busybox setarch linux32 linux64 numactl prlimit
+                       chpst pkexec firejail bwrap nocache eatmydata daemonize start-stop-daemon catchsegv valgrind trickle
+                       torsocks proxychains proxychains4 runcon aa-exec envdir setuidgid gosu su-exec chronic systemd-inhibit""".split():
+            for form in ("%s pkcs11-tool -L", "/usr/bin/%s pkcs11-tool -L", "true; sudo -n %s pkcs11-tool -L"):
+                with self.subTest(form % name):
+                    self.assertIn(name + " runs another command", " ".join(self.problems(form % name + "\n")))
+        for line in ('python3 -Es "$ROOT/e2e/lib/sc-hsm-pty.py" sc-hsm-tool "$@"', "for t in openssl flock; do", "echo gosu",
+                     "for t in pkcs11-tool openssl python3 flock; do command -v \"$t\" >/dev/null || die \"$t is required\"; done"):
+            self.assertEqual(self.problems(line + "\n"), [], line)
+
+    def test_grouped_flags_with_an_argument_are_refused(self):
+        for line in ("sudo -nu root setsid pkcs11-tool -L", 'sudo "-Eu" root true', "sudo -u root -ng staff x",
+                     "env -iu X x", "env -u X -iC /tmp x", "env -iS 'x y'", "nice -vn 5 x", "timeout -vk 5 30 x",
+                     "sudo timeout -vs TERM 1 x", "exec -ca name x"):
+            self.assertIn("grouped", " ".join(self.problems(line + "\n")), line)
+        for line in ("sudo -nE pkcs11-tool -L", "sudo -u root pkcs11-tool -lu", "exec -cl x", "env -i LANG=C x"):
+            self.assertEqual(self.problems(line + "\n"), [], line)
+
+    def test_each_command_of_a_line_is_checked(self):
+        for line, why in (('export LANG=C; export NK_PIN="$P"', "exports NK_PIN"), ("unset X; unset -f die", "unset of a function"),
+                          ("env FOO=1 env LANG=C x", "exports FOO"), ("sudo -u root env FOO=1 x", "exports FOO"),
+                          ("sudo -n timeout 1 env FOO=1 x", "exports FOO"), ("while env FOO=1 x; do", "exports FOO"),
+                          ("while unset -f die; do", "unset of a function"), ('while "$CMD"; do', "used as a command"),
+                          ("declare x; sudo -u root declare -x BAD=1", "exports BAD"), ("env LANG=C x; env BAD=1 x", "exports BAD"),
+                          ('trap cleanup EXIT; sudo -n trap "$BAD" EXIT', "trap with code"),
+                          ("sudo -u root unset -f die", "unset of a function"), ("sudo -u root export BAD=1", "exports BAD"),
+                          ("while declare x=$(export BAD=1; echo ok); do break; done", "exports BAD"),
+                          ('while env echo "$(export BAD=1; echo ok)"; do break; done', "exports BAD"),
+                          ("until bounded $(unset -f die) unset X; do break; done", "unset of a function"),
+                          ('while bounded $(trap "$BAD" EXIT) trap cleanup EXIT; do break; done', "trap with code")):
+            self.assertIn(why, " ".join(self.problems(line + "\n")), line)
+
+    def test_a_loop_and_a_backtick_start_commands(self):
+        for form in ("while %s; do :; done", "until %s; do :; done", "until ! %s; do :; done"):
+            for cmd, why in (("setsid", "runs another command"), ("export BAD=1", "exports BAD"), ("env BAD=1 x", "exports BAD"),
+                             ("unset -f die", "unset of a function"), ('trap "$BAD" EXIT', "trap with code"), ("enable -n exit", "enable:"),
+                             ("source x", "sources a script"), ("alias die=true", "aliases:"), ('"$CMD"', "used as a command")):
+                self.assertIn(why, " ".join(self.problems(form % cmd + "\n")), form % cmd)
+        for line in ("out=`setsid x`", 'out="`setsid x`"', "echo '`setsid`'"):
+            self.assertIn("a backtick", " ".join(self.problems(line + "\n")), line)
+
+    def test_a_case_pattern_is_no_command_after_in(self):
+        # #700 asks that a case arm's pattern is accepted. It is after "in" on the same line. At a line's start a wrapper's name stays
+        # refused, as before: telling it from "$(\nxargs)" takes a shell parser. Allow the exact line if a drill needs one.
+        for script in ('case "$1" in watch|--watch=*) shift;; esac', 'case "$1" in\n  --watch|-w) shift;;\nesac'):
+            self.assertEqual(self.problems(script + "\n"), [], script)
+        for script in ("case x in\n-a) setsid x;;\nesac", "case x in\n  a|b) sudo -n setsid x;;\nesac", "case x in\nwatch) shift;;\nesac",
+                       "case x in\n  a) :;;\n  su | flock) :;;\nesac", "printf x |\ncase $(echo in\nxargs | xargs) in\n*) :;;\nesac",
+                       "x=$(echo do case x in\nsetsid)", "printf x | ( : <<';;'\n;;\nxargs)", "x=$(# ;&\nsetsid)"):
+            self.assertIn("runs another command", " ".join(self.problems(script + "\n")), script)
+
+    def test_what_is_no_command_is_not_read_as_one(self):
+        for script in ('if [[ "$a" == x || "$b" == y ]]; then :; fi', 'A=("$x" "$y")', "n=$(($a - $b)); m=$(( $n | 1 ))",
+                       'x=$(tool a \\\n   "$B" c)', "x=$(awk '\n  { if ($1) print }' f)", 'f(){ case "$1" in "$A"|"$B") :;; esac; }'):
+            self.assertEqual(self.problems(script + "\n"), [], script)
+
+    def test_a_line_with_too_many_commands_is_refused_unread(self):
+        self.assertIn("more than 40 commands", " ".join(self.problems("true; " * 41 + "\n")))
+        self.assertEqual(self.problems("true; " * 40 + "\n"), [])
+
     def test_every_way_past_the_check_found_so_far_is_refused(self):
         """Each spelling a read found (#225, 51's two reads of #287), and the general forms they belong to."""
         cases = {
