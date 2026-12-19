@@ -558,6 +558,120 @@ def script_problems(text, script=None):
     return found
 
 
+# More refusals, beside the checks above and never instead of them (#700): script_problems() stays as it is, and nothing here
+# clears a line. Each command of a line is cut out and handed to the same checks as a line of its own, so a command behind
+# another one, a prefix, a loop's condition or a case label is judged as it would be alone.
+MORE_WRAPPERS = re.compile(r"(?:/[\w.+-]+)*/?(?:runcon|aa-exec|envdir|setuidgid|gosu|su-exec|chronic|systemd-inhibit)")
+# One prefix at a time, so that no option is ever read as another prefix's by backtracking.
+LOOKUP = re.compile(r"command\s+-p?[vV]\b")         # "command -v x" looks x up: it runs nothing, so nothing after it is read
+ONE_PREFIX = re.compile(r"(?:" + PREFIXES + "|" + SUDO_PREFIX + r"|[A-Za-z_]\w*=(?:" + LEXED_WORD + r")?)\s+(?:-\S+\s+)*")
+LOOP = re.compile(r"(?:while|until)\s+(?:!\s+)?")
+OPTIONAL_SETTING = re.compile(r'\$\{([A-Za-z_]\w*):\+\1="[^"]*"\}\s+')      # env's ${X:+X="$X"}: set only if it is already
+CASE_LABEL = re.compile(r"[ \t]*[\w.*?=-]+(?:[ \t]*\|[ \t]*[\w.*?=-]+)*[ \t]*\)(?!\")[ \t]*")
+MOST_COMMANDS = 40          # on one line: more are refused, not read, so the work on a line stays bounded
+# A chain of prefixes with options can be divided in two ways at each option, and the checks above try them all. ONE_PREFIX takes
+# a chain apart, except inside a string: there the chain is counted, as written, and a long one is refused.
+PREFIX_WORD = re.compile(r"(?<!\S)(?:builtin|command|exec|nohup|time|nice|timeout|bounded|bench_bounded|env|sudo)(?=\s)")
+MOST_PREFIX_WORDS = 8       # the prefixes and the options of one command, where it has more than one prefix
+PREFIX_FLAGS = {"sudo": ("ugCDhpRrtTU", SUDO_LONGS), "env": ("uCS", ("unset", "chdir", "split-string")),
+                "nice": ("n", ("adjustment",)), "timeout": ("ks", ("kill-after", "signal")), "exec": ("a", ())}
+PREFIX_OPTION = re.compile(r"\s+(" + OPTION_ARGUMENT + ")")
+
+
+def command_starts(lexed, continued):
+    """Where a command starts on a line, on the view with its strings blanked. A line that continues the one above starts
+    with that command's arguments. An array's "(" and arithmetic's "((" start no command."""
+    view = re.sub(r"\[\[.*?\]\]", lambda m: "_" * len(m.group(0)), lexed)
+    starts = []
+    for m in re.finditer(CALL_START + r"(?=[^\s;&|()}])", view):
+        at = m.start()
+        if view[at] == "(" and (view[at + 1:at + 2] == "(" or (at and view[at - 1] not in "$ \t;&|")):
+            continue
+        if not (continued and at == 0 and view[0] not in ";&|({"):
+            starts.append(m.end())
+    label = None if continued else CASE_LABEL.match(view)
+    if label and label.end() < len(view):
+        starts.append(label.end())
+    return list(dict.fromkeys(starts))
+
+
+def command_end(lexed, start):
+    """The end of the command list at START: past the ")" that closes what it stands in, or the line's end."""
+    depth = 0
+    for m in re.finditer(r"\\.|[()]", lexed[start:]):
+        depth += {"(": 1, ")": -1}.get(m.group(0), 0)
+        if depth < 0:
+            return start + m.end()
+    return len(lexed)
+
+
+def grouped_flags(line, start, end):
+    """Short flags of a prefix written together, the last one taking an argument (sudo -nu root …): the grammar above reads
+    them as a flag alone, and the argument as the command."""
+    m = re.compile(r"(sudo|env|nice|timeout|exec)\b").match(line, start, end)
+    if not m:
+        return None
+    short, long = PREFIX_FLAGS[m.group(1)]
+    while m := PREFIX_OPTION.match(line, m.end(), end):
+        flag = m.group(1).strip("'\"")
+        if not flag.startswith("-") or flag == "--":
+            return None
+        if re.match(r"-[A-Za-z]+[" + short + "]", flag) and flag[1] not in short:
+            return flag
+        if (len(flag) == 2 and flag[1] in short) or (flag.startswith("--") and flag[2:] in long):
+            m = PREFIX_OPTION.match(line, m.end(), end)
+            if not m:
+                return None
+    return None
+
+
+def too_many_prefixes(part):
+    """Whether PART, as written, starts with a prefix and holds more of them and their options than the checks above may be given."""
+    prefixes = len(PREFIX_WORD.findall(part))
+    return prefixes > 1 and prefixes + len(re.findall(r"(?<!\S)-", part)) > MOST_PREFIX_WORDS and ONE_PREFIX.match(part) is not None
+
+
+def all_problems(text, script=None):
+    """script_problems() first, whole and unchanged, then what it finds in each command of a line read alone."""
+    found = script_problems(text, script)
+    lines = code_lines(text)
+    more = []
+    for n, (line, lexed) in enumerate(zip(lines, quoted_blanked(lines)), 1):
+        if not line.strip() or (script, line.strip()) in ALLOWED_LINES:
+            continue
+        if "`" in line:
+            more.append((n, "a backtick: write $(…), which this check reads"))
+        starts = command_starts(lexed, n > 1 and lines[n - 2].rstrip().endswith("\\"))
+        if len(starts) > MOST_COMMANDS:
+            more.append((n, "more than %d commands on one line: not read" % MOST_COMMANDS))
+            continue
+        for start in starts:
+            end = command_end(lexed, start)
+            while start < end and (lexed[start] == line[start]) and not LOOKUP.match(lexed, start, end):     # else inside a string that began on a line above
+                if flag := grouped_flags(line, start, end):
+                    more.append((n, "grouped flags %s take an argument this check cannot read" % flag))
+                word = SHELL_WORD_AS_WRITTEN.match(line, start, end)
+                plain = re.sub(r"\\(.)|'([^']*)'|\"([^\"]*)\"", lambda m: "".join(g or "" for g in m.groups()), word.group(0)) if word else ""
+                if MORE_WRAPPERS.fullmatch(plain):
+                    more.append((n, "%s runs another command: what it runs is not checked (not on the allow-list)" % plain.rsplit("/", 1)[-1]))
+                loop = LOOP.match(lexed, start, end)
+                setting = OPTIONAL_SETTING.match(lexed, start, end)
+                step = loop or setting or ONE_PREFIX.match(lexed, start, end)
+                # a prefix is judged with a plain command in place of what follows, which is judged next
+                stop = step.end() if step else end
+                part = "" if loop else line[start:stop] + ("true" if step else "")
+                part = "env " + part if setting else part
+                if part and too_many_prefixes(part):
+                    more.append((n, "too many prefixes in one command: not read"))
+                # cut out, it must read as it does in its line: a string that began on a line above would turn inside out
+                elif part and part != line and quoted_blanked([line[start:stop]])[0] == lexed[start:stop]:
+                    # a PIN as an argument is read from the whole line above: cut out, a drill's own functions are unknown
+                    more += [(n, why) for _, why in script_problems(part, script) if not why.startswith("a PIN on argv")]
+                start = stop
+    seen = set(found)
+    return found + [problem for problem in dict.fromkeys(more) if problem not in seen]
+
+
 def strip_strings(line, blank=True, every=False):
     """The line with any trailing comment removed and, with blank, the contents of every quoted string
     that holds whitespace (a message: a gate's name or a flag in a message is not a call). A string with
@@ -832,7 +946,7 @@ def unscannable(paths):
     failed = []
     for path in paths:
         try:
-            script_problems(path.read_text(), path.name)
+            all_problems(path.read_text(), path.name)
         except Exception as e:
             failed.append((str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else path.name, f"{type(e).__name__}: {e}"))
     return failed
@@ -944,7 +1058,7 @@ class RealCardScriptsAreIsolatedAndGated(unittest.TestCase):
 
     def test_no_real_card_script_has_a_way_past_the_gate_check(self):
         for path, text, _ in real_card_scripts():
-            for number, why in script_problems(text, path.name):
+            for number, why in all_problems(text, path.name):
                 with self.subTest(script=path.name, line=number):
                     self.fail(f"{path.name}:{number}: {why}")
 
@@ -1082,7 +1196,80 @@ class TheCheckItself(unittest.TestCase):
         self.assertEqual(self.ungated(yk + 'yk_gate S || exit\nsystemd-run -p LoadCredentialEncrypted=x.pin:/c t\n'), [])
 
     def problems(self, script, name=None):
-        return [why for _, why in script_problems(script, name)]
+        return [why for _, why in all_problems(script, name)]
+
+    def test_a_path_that_ends_like_a_shell_stays_refused(self):
+        # #692 asks to clear /x/fresh. Every looser pattern tried lost a real shell (pwsh, bin//newsh, ''/elvish): the false alarm
+        # stays, and a drill that needs such a path gets its exact line allowed, with the reason.
+        for line in ("/x/fresh -c x", "/bin/mksh -c true", "/usr/bin/pwsh -Command x", "bin//newsh -c true", "/usr/bin/''/elvish -c true"):
+            self.assertIn("invokes a shell", " ".join(self.problems(line + "\n")), line)
+
+    def test_each_wrapper_is_refused_by_name(self):
+        # #700: a wider list, decided against refusing every unknown command with a card tool in its arguments: that would
+        # refuse the drills' own terminal helper. This copy is independent: a name dropped from either list fails here.
+        for name in """stdbuf setsid ionice chrt taskset unshare nsenter flock setpriv runuser chroot xargs doas su sg newgrp
+                       watch parallel faketime strace ltrace unbuffer script busybox setarch linux32 linux64 numactl prlimit
+                       chpst pkexec firejail bwrap nocache eatmydata daemonize start-stop-daemon catchsegv valgrind trickle
+                       torsocks proxychains proxychains4 runcon aa-exec envdir setuidgid gosu su-exec chronic systemd-inhibit""".split():
+            for form in ("%s pkcs11-tool -L", "/usr/bin/%s pkcs11-tool -L", "true; sudo -n %s pkcs11-tool -L"):
+                with self.subTest(form % name):
+                    self.assertIn(name + " runs another command", " ".join(self.problems(form % name + "\n")))
+        for line in ('python3 -Es "$ROOT/e2e/lib/sc-hsm-pty.py" sc-hsm-tool "$@"', "for t in openssl flock; do", "echo gosu",
+                     "for t in pkcs11-tool openssl python3 flock; do command -v \"$t\" >/dev/null || die \"$t is required\"; done"):
+            self.assertEqual(self.problems(line + "\n"), [], line)
+
+    def test_grouped_flags_with_an_argument_are_refused(self):
+        for line in ("sudo -nu root setsid pkcs11-tool -L", 'sudo "-Eu" root true', "sudo -u root -ng staff x",
+                     "env -iu X x", "env -u X -iC /tmp x", "env -iS 'x y'", "nice -vn 5 x", "timeout -vk 5 30 x",
+                     "sudo timeout -vs TERM 1 x", "exec -ca name x"):
+            self.assertIn("grouped", " ".join(self.problems(line + "\n")), line)
+        for line in ("sudo -nE pkcs11-tool -L", "sudo -u root pkcs11-tool -lu", "exec -cl x", "env -i LANG=C x"):
+            self.assertEqual(self.problems(line + "\n"), [], line)
+
+    def test_each_command_of_a_line_is_checked(self):
+        for line, why in (('export LANG=C; export NK_PIN="$P"', "exports NK_PIN"), ("unset X; unset -f die", "unset of a function"),
+                          ("env FOO=1 env LANG=C x", "exports FOO"), ("sudo -u root env FOO=1 x", "exports FOO"),
+                          ("sudo -n timeout 1 env FOO=1 x", "exports FOO"), ("while env FOO=1 x; do", "exports FOO"),
+                          ("while unset -f die; do", "unset of a function"), ('while "$CMD"; do', "used as a command"),
+                          ("declare x; sudo -u root declare -x BAD=1", "exports BAD"), ("env LANG=C x; env BAD=1 x", "exports BAD"),
+                          ('trap cleanup EXIT; sudo -n trap "$BAD" EXIT', "trap with code"),
+                          ("sudo -u root unset -f die", "unset of a function"), ("sudo -u root export BAD=1", "exports BAD"),
+                          ("while declare x=$(export BAD=1; echo ok); do break; done", "exports BAD"),
+                          ('while env echo "$(export BAD=1; echo ok)"; do break; done', "exports BAD"),
+                          ("until bounded $(unset -f die) unset X; do break; done", "unset of a function"),
+                          ('while bounded $(trap "$BAD" EXIT) trap cleanup EXIT; do break; done', "trap with code"),
+                          ('sudo -u root env LANG=C ${BAD:+BAD="$BAD"} x', "exports BAD"), ('sudo command "$CMD"', "used as a command")):
+            self.assertIn(why, " ".join(self.problems(line + "\n")), line)
+
+    def test_a_loop_and_a_backtick_start_commands(self):
+        for form in ("while %s; do :; done", "until %s; do :; done", "until ! %s; do :; done"):
+            for cmd, why in (("setsid", "runs another command"), ("export BAD=1", "exports BAD"), ("env BAD=1 x", "exports BAD"),
+                             ("unset -f die", "unset of a function"), ('trap "$BAD" EXIT', "trap with code"), ("enable -n exit", "enable:"),
+                             ("source x", "sources a script"), ("alias die=true", "aliases:"), ('"$CMD"', "used as a command")):
+                self.assertIn(why, " ".join(self.problems(form % cmd + "\n")), form % cmd)
+        for line in ("out=`setsid x`", 'out="`setsid x`"', "echo '`setsid`'"):
+            self.assertIn("a backtick", " ".join(self.problems(line + "\n")), line)
+
+    def test_a_case_pattern_is_no_command_after_in(self):
+        # #700 asks that a case arm's pattern is accepted. It is after "in" on the same line. At a line's start a wrapper's name stays
+        # refused, as before: telling it from "$(\nxargs)" takes a shell parser. Allow the exact line if a drill needs one.
+        for script in ('case "$1" in watch|--watch=*) shift;; esac', 'case "$1" in\n  --watch|-w) shift;;\nesac'):
+            self.assertEqual(self.problems(script + "\n"), [], script)
+        for script in ("case x in\n-a) setsid x;;\nesac", "case x in\n  a|b) sudo -n setsid x;;\nesac", "case x in\nwatch) shift;;\nesac",
+                       "case x in\n  a) :;;\n  su | flock) :;;\nesac", "printf x |\ncase $(echo in\nxargs | xargs) in\n*) :;;\nesac",
+                       "x=$(echo do case x in\nsetsid)", "printf x | ( : <<';;'\n;;\nxargs)", "x=$(# ;&\nsetsid)"):
+            self.assertIn("runs another command", " ".join(self.problems(script + "\n")), script)
+
+    def test_what_is_no_command_is_not_read_as_one(self):
+        for script in ('if [[ "$a" == x || "$b" == y ]]; then :; fi', 'A=("$x" "$y")', "n=$(($a - $b)); m=$(( $n | 1 ))",
+                       'command -v "$t" >/dev/null || exit 2', 'sudo command -V "$t"',
+                       'sudo env LANG=C ${OPENSC_CONF:+OPENSC_CONF="$OPENSC_CONF"} \\\n  x',
+                       'x=$(tool a \\\n   "$B" c)', "x=$(awk '\n  { if ($1) print }' f)", 'f(){ case "$1" in "$A"|"$B") :;; esac; }'):
+            self.assertEqual(self.problems(script + "\n"), [], script)
+
+    def test_a_line_with_too_many_commands_is_refused_unread(self):
+        self.assertIn("more than 40 commands", " ".join(self.problems("true; " * 41 + "\n")))
+        self.assertEqual(self.problems("true; " * 40 + "\n"), [])
 
     def test_every_way_past_the_check_found_so_far_is_refused(self):
         """Each spelling a read found (#225, 51's two reads of #287), and the general forms they belong to."""
@@ -1184,10 +1371,21 @@ class TheCheckItself(unittest.TestCase):
         import time
         # "-uX" is a word an option-with-argument and a catch-all flag could both match, if they overlapped.
         for line in ("env " + "-uX " * 22 + "\x00\n", "env " + "-i " * 40 + "-u X " * 40 + "\x00\n", "timeout " + "-k 5 " * 40 + "-\n",
-                     "nice " + "-n 5 " * 40 + "-\n", "exec " + "-a x " * 40 + "-\n", "env " + "--unset=X " * 40 + "-S\n"):
+                     "nice " + "-n 5 " * 40 + "-\n", "exec " + "-a x " * 40 + "-\n", "env " + "--unset=X " * 40 + "-S\n",
+                     # a lookup behind a loop: its arguments are no chain of prefixes to take apart
+                     "while command -v " + "nice -5 " * 32 + "x; do :; done\n",
+                     # a chain of prefixes inside a string, behind a loop: one word to the shell
+                     'while env LANG="a ' + "nice -5 " * 32 + 'x" false; do :; done\n', 'while timeout "a ' + "nice -5 " * 32 + "\n",
+                     'while env LANG="a ' + "nice -n " * 32 + 'x" false; do :; done\n'):
             t0 = time.perf_counter()
             self.problems(line)
             self.assertLess(time.perf_counter() - t0, 1.0, line[:40])
+
+    def test_a_command_with_a_long_chain_of_prefixes_is_refused_unread(self):
+        for line in ('while env LANG="a ' + "nice -5 " * 32 + 'x" false; do :; done\n', 'while timeout "a ' + "nice -5 " * 32 + "\n"):
+            self.assertIn("too many prefixes", " ".join(self.problems(line)), line[:40])
+        for line in ('while env LANG="a nice -5 x" false; do :; done\n', "while sudo -n timeout -k 5 30 env -u A -u B -u C LANG=C x; do :; done\n"):
+            self.assertEqual(self.problems(line), [], line)
 
     def test_a_command_that_runs_another_is_refused(self):
         # #688: each wrapper 65 measured, and the issue named, ahead of a refused export and ahead of a plain tool
