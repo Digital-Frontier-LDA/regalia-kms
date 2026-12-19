@@ -558,6 +558,101 @@ def script_problems(text, script=None):
     return found
 
 
+# More refusals, beside the checks above and never instead of them (#700): script_problems() stays as it is, and nothing here
+# clears a line. Each command of a line is cut out and handed to the same checks as a line of its own, so a command behind
+# another one, a prefix, a loop's condition or a case label is judged as it would be alone.
+MORE_WRAPPERS = re.compile(r"(?:/[\w.+-]+)*/?(?:runcon|aa-exec|envdir|setuidgid|gosu|su-exec|chronic|systemd-inhibit)")
+# One prefix at a time, so that no option is ever read as another prefix's by backtracking
+ONE_PREFIX = re.compile(r"(?:" + PREFIXES + "|" + SUDO_PREFIX + r"|[A-Za-z_]\w*=(?:" + LEXED_WORD + r")?)\s+(?:-\S+\s+)*")
+LOOP = re.compile(r"(?:while|until)\s+(?:!\s+)?")
+CASE_LABEL = re.compile(r"[ \t]*[\w.*?=-]+(?:[ \t]*\|[ \t]*[\w.*?=-]+)*[ \t]*\)(?!\")[ \t]*")
+MOST_COMMANDS = 40          # on one line: more are refused, not read, so the work on a line stays bounded
+PREFIX_FLAGS = {"sudo": ("ugCDhpRrtTU", SUDO_LONGS), "env": ("uCS", ("unset", "chdir", "split-string")),
+                "nice": ("n", ("adjustment",)), "timeout": ("ks", ("kill-after", "signal")), "exec": ("a", ())}
+PREFIX_OPTION = re.compile(r"\s+(" + OPTION_ARGUMENT + ")")
+
+
+def command_starts(lexed, continued):
+    """Where a command starts on a line, on the view with its strings blanked. A line that continues the one above starts
+    with that command's arguments. An array's "(" and arithmetic's "((" start no command."""
+    view = re.sub(r"\[\[.*?\]\]", lambda m: "_" * len(m.group(0)), lexed)
+    starts = []
+    for m in re.finditer(CALL_START + r"(?=[^\s;&|()}])", view):
+        at = m.start()
+        if view[at] == "(" and (view[at + 1:at + 2] == "(" or (at and view[at - 1] not in "$ \t;&|")):
+            continue
+        if not (continued and at == 0 and view[0] not in ";&|({"):
+            starts.append(m.end())
+    label = None if continued else CASE_LABEL.match(view)
+    if label and label.end() < len(view):
+        starts.append(label.end())
+    return list(dict.fromkeys(starts))
+
+
+def command_end(lexed, start):
+    """The end of the command list at START: past the ")" that closes what it stands in, or the line's end."""
+    depth = 0
+    for m in re.finditer(r"\\.|[()]", lexed[start:]):
+        depth += {"(": 1, ")": -1}.get(m.group(0), 0)
+        if depth < 0:
+            return start + m.end()
+    return len(lexed)
+
+
+def grouped_flags(line, start, end):
+    """Short flags of a prefix written together, the last one taking an argument (sudo -nu root …): the grammar above reads
+    them as a flag alone, and the argument as the command."""
+    m = re.compile(r"(sudo|env|nice|timeout|exec)\b").match(line, start, end)
+    if not m:
+        return None
+    short, long = PREFIX_FLAGS[m.group(1)]
+    while m := PREFIX_OPTION.match(line, m.end(), end):
+        flag = m.group(1).strip("'\"")
+        if not flag.startswith("-") or flag == "--":
+            return None
+        if re.match(r"-[A-Za-z]+[" + short + "]", flag) and flag[1] not in short:
+            return flag
+        if (len(flag) == 2 and flag[1] in short) or (flag.startswith("--") and flag[2:] in long):
+            m = PREFIX_OPTION.match(line, m.end(), end)
+            if not m:
+                return None
+    return None
+
+
+def all_problems(text, script=None):
+    """script_problems() first, whole and unchanged, then what it finds in each command of a line read alone."""
+    found = script_problems(text, script)
+    lines = code_lines(text)
+    more = []
+    for n, (line, lexed) in enumerate(zip(lines, quoted_blanked(lines)), 1):
+        if not line.strip() or (script, line.strip()) in ALLOWED_LINES:
+            continue
+        if "`" in line:
+            more.append((n, "a backtick: write $(…), which this check reads"))
+        starts = command_starts(lexed, n > 1 and lines[n - 2].rstrip().endswith("\\"))
+        if len(starts) > MOST_COMMANDS:
+            more.append((n, "more than %d commands on one line: not read" % MOST_COMMANDS))
+            continue
+        for start in starts:
+            end = command_end(lexed, start)
+            while start < end and (lexed[start] == line[start]):     # else inside a string that began on a line above
+                if flag := grouped_flags(line, start, end):
+                    more.append((n, "grouped flags %s take an argument this check cannot read" % flag))
+                word = SHELL_WORD_AS_WRITTEN.match(line, start, end)
+                plain = re.sub(r"\\(.)|'([^']*)'|\"([^\"]*)\"", lambda m: "".join(g or "" for g in m.groups()), word.group(0)) if word else ""
+                if MORE_WRAPPERS.fullmatch(plain):
+                    more.append((n, "%s runs another command: what it runs is not checked (not on the allow-list)" % plain.rsplit("/", 1)[-1]))
+                loop = LOOP.match(lexed, start, end)
+                step = loop or ONE_PREFIX.match(lexed, start, end)
+                # a prefix is judged with a plain command in place of what follows, which is judged next
+                part = "" if loop else line[start:step.end()] + "true" if step else line[start:end]
+                if part and part != line:
+                    # a PIN as an argument is read from the whole line above: cut out, a drill's own functions are unknown
+                    more += [(n, why) for _, why in script_problems(part, script) if not why.startswith("a PIN on argv")]
+                start = step.end() if step else end
+    return found + [problem for problem in dict.fromkeys(more) if problem not in found]
+
+
 def strip_strings(line, blank=True, every=False):
     """The line with any trailing comment removed and, with blank, the contents of every quoted string
     that holds whitespace (a message: a gate's name or a flag in a message is not a call). A string with
@@ -832,7 +927,7 @@ def unscannable(paths):
     failed = []
     for path in paths:
         try:
-            script_problems(path.read_text(), path.name)
+            all_problems(path.read_text(), path.name)
         except Exception as e:
             failed.append((str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else path.name, f"{type(e).__name__}: {e}"))
     return failed
@@ -944,7 +1039,7 @@ class RealCardScriptsAreIsolatedAndGated(unittest.TestCase):
 
     def test_no_real_card_script_has_a_way_past_the_gate_check(self):
         for path, text, _ in real_card_scripts():
-            for number, why in script_problems(text, path.name):
+            for number, why in all_problems(text, path.name):
                 with self.subTest(script=path.name, line=number):
                     self.fail(f"{path.name}:{number}: {why}")
 
@@ -1082,7 +1177,7 @@ class TheCheckItself(unittest.TestCase):
         self.assertEqual(self.ungated(yk + 'yk_gate S || exit\nsystemd-run -p LoadCredentialEncrypted=x.pin:/c t\n'), [])
 
     def problems(self, script, name=None):
-        return [why for _, why in script_problems(script, name)]
+        return [why for _, why in all_problems(script, name)]
 
     def test_a_path_that_ends_like_a_shell_stays_refused(self):
         # #692 asks to clear /x/fresh. Every looser pattern tried lost a real shell (pwsh, bin//newsh, ''/elvish): the false alarm
