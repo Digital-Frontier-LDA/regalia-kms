@@ -194,6 +194,44 @@ class SwtpmSocketTests(unittest.TestCase):
         self.assertTrue(dummy.doCleanups())
         self.assertFalse(os.path.exists(outer))
 
+    def test_a_state_below_an_inherited_directory_is_kept_too(self):
+        """Enrolment's own directory, and its removal, come from a base class that knows nothing of swtpm."""
+        from tests.test_baremetal_policy_writes import Enrolment
+        self.stand_in(DEAF)
+        survives = mock.patch.object(subprocess.Popen, "kill", lambda proc: None)
+        unreadable = mock.patch.object(subprocess.Popen, "wait", side_effect=PermissionError("its state cannot be read"))
+        for what, patch in (("it survived SIGKILL", survives), ("its state is unknown", unreadable)):
+            with self.subTest(what), mock.patch.object(helper, "STOP_SECONDS", 0.3):
+                case = Enrolment()
+                case.setUp()
+                swtpm = helper._not_ended[-1]
+                for d in swtpm.dirs:
+                    self.addCleanup(helper.shutil.rmtree, d, True)
+                try:
+                    with patch:
+                        self.assertFalse(case.doCleanups())
+                    self.assertEqual([os.path.isdir(d) for d in swtpm.dirs], [True, True])
+                finally:
+                    self.forget(swtpm)
+
+    def test_a_state_whose_removal_is_not_guarded_is_refused_before_the_start(self):
+        self.stand_in()
+        rmtree = helper.shutil.rmtree
+        for what, removals in (("removed by rmtree", [rmtree]), ("not removed", []), ("by both", [rmtree, remove_dir])):
+            with self.subTest(what):
+                dummy, outer = unittest.TestCase(), tempfile.mkdtemp()
+                self.addCleanup(rmtree, outer, True)
+                for removal in removals:
+                    dummy.addCleanup(removal, outer)
+                os.mkdir(outer + "/tpm")
+                sock = swtpm_socket(dummy)
+                try:
+                    with self.assertRaisesRegex(AssertionError, "remove_dir"):
+                        start_swtpm(dummy, outer + "/tpm", sock)
+                    self.assertFalse(os.path.exists(outer + "/tpm/started"))
+                finally:
+                    dummy.doCleanups()
+
     def test_a_directory_that_cannot_be_removed_is_reported(self):
         def busy(path, ignore_errors=False, **_):
             if not ignore_errors:
