@@ -32,6 +32,13 @@ PROMPT, SLOW, DEAF = "lambda *a: sys.exit(0)", "lambda *a: (time.sleep(1), sys.e
 
 
 class SwtpmSocketTests(unittest.TestCase):
+    def setUp(self):
+        def end_leftovers(before=tuple(helper._not_ended)):   # whatever a failing test here left running
+            for swtpm in [s for s in helper._not_ended if s not in before]:
+                self.forget(swtpm)
+
+        self.addCleanup(end_leftovers)
+
     def stand_in(self, on_term=PROMPT, ready=True):
         """Put the stand-in first on the PATH. Not `ready`: it never writes its pid file, as a start that hangs."""
         d = tempfile.mkdtemp()
@@ -194,14 +201,15 @@ class SwtpmSocketTests(unittest.TestCase):
         self.assertTrue(dummy.doCleanups())
         self.assertFalse(os.path.exists(outer))
 
+    @unittest.skipUnless(helper.shutil.which("swtpm") and helper.shutil.which("tpm2_policyauthorize"), "needs swtpm and tpm2-tools")
     def test_a_state_below_an_inherited_directory_is_kept_too(self):
         """Enrolment's own directory, and its removal, come from a base class that knows nothing of swtpm."""
         from tests.test_baremetal_policy_writes import Enrolment
-        self.stand_in(DEAF)
         survives = mock.patch.object(subprocess.Popen, "kill", lambda proc: None)
         unreadable = mock.patch.object(subprocess.Popen, "wait", side_effect=PermissionError("its state cannot be read"))
         for what, patch in (("it survived SIGKILL", survives), ("its state is unknown", unreadable)):
-            with self.subTest(what), mock.patch.object(helper, "STOP_SECONDS", 0.3):
+            with self.subTest(what), mock.patch.object(helper, "STOP_SECONDS", 0.3), \
+                    mock.patch.object(subprocess.Popen, "terminate", lambda proc: None):
                 case = Enrolment()
                 case.setUp()
                 swtpm = helper._not_ended[-1]
