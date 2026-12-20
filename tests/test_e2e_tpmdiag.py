@@ -18,8 +18,9 @@ import threenode  # noqa: E402  regalia-kms-257p: close() keeps the logs and the
 
 class BoundedSource:
     """An opened log that refuses to be read whole, and can fail once `fail_at` bytes were read."""
-    def __init__(self, data, fail_at=None):
+    def __init__(self, data, fail_at=None, failure=None):
         self.data, self.fail_at, self.at, self.sizes, self.closed = data, fail_at, 0, [], False
+        self.failure = failure or OSError("injected read failure")
 
     def __enter__(self):
         return self
@@ -32,7 +33,7 @@ class BoundedSource:
             raise AssertionError("the log is read whole, not in bounded pieces (size %s)" % size)
         self.sizes.append(size)
         if self.fail_at is not None and self.at >= self.fail_at:
-            raise OSError("injected read failure")
+            raise self.failure
         piece = self.data[self.at:self.at + size]
         self.at += len(piece)
         return piece
@@ -275,6 +276,69 @@ class TpmDiag(unittest.TestCase):
                 tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ=ci)
         for words in (root + "/run1/tpm.log", "incomplete", "No space left", "injected removal failure"):
             self.assertIn(words, str(caught.exception))
+
+    def test_an_interrupted_copy_leaves_no_incomplete_log(self):
+        """regalia-kms-257p: half a log is as misleading after Ctrl-C as after a failed read, and the interrupt goes on."""
+        _, log, root, ci = self.a_run()
+        interrupt = KeyboardInterrupt("injected interrupt")
+        source = BoundedSource(self.LOG, fail_at=100_000, failure=interrupt)
+        with mock.patch.object(tpmdiag, "open", lambda path, mode: source, create=True):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ=ci)
+        self.assertIs(caught.exception, interrupt)
+        self.assertGreater(len(source.sizes), 1, "the first read failed: no piece was written before it")
+        self.assertEqual(os.listdir(root + "/run1"), [])
+
+    def test_an_interrupted_copy_that_cannot_be_removed_is_named_and_stays_an_interrupt(self):
+        """close() goes on after a RuntimeError: an interrupt turned into one would be lost there."""
+        import contextlib
+        import io
+        _, log, root, ci = self.a_run()
+        interrupt = KeyboardInterrupt("injected interrupt")
+        source = BoundedSource(self.LOG, fail_at=100_000, failure=interrupt)
+        err = io.StringIO()
+        with mock.patch.object(tpmdiag, "open", lambda path, mode: source, create=True), \
+                mock.patch.object(tpmdiag.os, "unlink", side_effect=PermissionError("injected removal failure")), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ=ci)
+        self.assertIs(caught.exception, interrupt)
+        for words in (root + "/run1/tpm.log", "incomplete", "injected removal failure"):
+            self.assertIn(words, err.getvalue())
+
+    def in_a_working_directory(self):
+        """Work in a fresh directory, where a relative root belongs. The walk starts at "/", so a relative path that
+        reaches it is refused here, before anything could be created there. Returns the directory."""
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(d)
+        walk = tpmdiag._evidence_dir
+
+        def absolute_only(path):
+            self.assertTrue(os.path.isabs(path), "%s would be created under /" % path)
+            return walk(path)
+
+        patched = mock.patch.object(tpmdiag, "_evidence_dir", absolute_only)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return os.getcwd()
+
+    def test_keep_takes_a_relative_root_from_the_working_directory(self):
+        _, log, _, ci = self.a_run()
+        with open(log, "wb") as f:
+            f.write(b"swtpm level 20\n")
+        d = self.in_a_working_directory()
+        self.assertEqual(tpmdiag.keep({"tpm.log": log}, "run1", root="kept", environ=ci), [d + "/kept/run1/tpm.log"])
+        with open(d + "/kept/run1/tpm.log", "rb") as f:
+            self.assertEqual(f.read(), b"swtpm level 20\n")
+
+    def test_keep_deaths_takes_a_relative_root_from_the_working_directory(self):
+        d = self.in_a_working_directory()
+        path = tpmdiag.keep_deaths([{"node": "c"}], "run1", root="kept", environ={"RUNNER_ENVIRONMENT": "github-hosted"})
+        self.assertEqual(path, d + "/kept/run1/" + tpmdiag.DEATHS)
+        self.assertTrue(os.path.isfile(path))
 
     def test_keep_deaths_refuses_a_planted_symlink_at_the_deaths_path(self):
         import tempfile
