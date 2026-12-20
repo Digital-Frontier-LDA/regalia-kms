@@ -310,6 +310,12 @@ def root_pin(said):
     return fields if required <= fields.keys() else None
 
 
+def attach_unit(said):
+    """What systemd says of the attach unit on the running host, from e2e-report; None if it did not answer."""
+    found = re.search(r"REGALIA-E2E-ATTACH unit:([^\r\n]*)", said)
+    return dict(field.split("=", 1) for field in found[1].split() if "=" in field) if found else None
+
+
 def root_slaves(said):
     """Parse the live /sys/block/dm-*/slaves line reported by e2e-report (regalia-kms-dc7)."""
     found = re.search(r"REGALIA-E2E-ROOT-SLAVES dm=(\S+) slaves=(\S+)", said)
@@ -438,6 +444,13 @@ class VerityReport(unittest.TestCase):
         self.assertIsNone(in_initrd_root_mapping(
             "[the test's time limit of 90 s was reached: the guest was killed]\n"
             "regalia-unlock: root mapping /dev/mapper/root=absent\n"))
+
+    def test_the_attach_unit_line(self):
+        """The report prints its prefix also when systemctl fails: only the unit's properties count as a report."""
+        self.assertEqual(attach_unit("REGALIA-E2E-ATTACH unit: LoadState=not-found ActiveState=inactive FragmentPath= SourcePath=\n"),
+                         {"LoadState": "not-found", "ActiveState": "inactive", "FragmentPath": "", "SourcePath": ""})
+        self.assertIsNone(attach_unit("REGALIA-E2E-ATTACH unit: Failed to connect to bus: No such file or directory\n"))
+        self.assertIsNone(attach_unit("REGALIA-E2E-ATTACH unit: \n"))
 
     def test_the_exporter_state_and_probes(self):
         """regalia-kms-r1s.17: the exporter's lines, as e2e-report writes them. The skipped line is a unit whose

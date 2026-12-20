@@ -1255,6 +1255,37 @@ class OwnerCommands(Case):
                      listener, say=lambda line: None, serve_for=0.2)
 
 
+class BorrowedFromThePeers(unittest.TestCase):
+    """OnSwtpm below needs root, so few runs reach it: what it takes from the peers' class is there, without root."""
+
+    def test_the_configuration_and_the_native_client_name_the_volume_by_its_uuid(self):
+        import tests.test_baremetal_unlock as peers
+
+        class Reached(Exception):
+            pass
+
+        case = OnSwtpm("test_the_owner_unlocks_the_single_node_host_and_the_tpm_alone_never_does")
+        self.addCleanup(case.doCleanups)
+        case.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, case.d, True)
+        case.device, case.m1, asked = case.d + "/disk.img", None, []
+
+        def fake_run(argv, **kw):
+            asked.append(argv)
+            if argv == ["cryptsetup", "luksUUID", case.device]:
+                return subprocess.CompletedProcess(argv, 0, os.path.basename(TEST_ROOT_DEVICE).upper() + "\n", "")
+            raise Reached                                      # past the UUID: the first command on the volume itself
+
+        with unittest.mock.patch.object(peers, "run", fake_run), unittest.mock.patch.object(peers.os.path, "lexists", return_value=True), \
+                unittest.mock.patch.object(unlock, "boot_config", lambda manifest, node, device, pcrs, endpoints: {"device": device, **endpoints}):
+            config = case.config("127.0.0.1:1")
+            self.assertEqual(json.loads(config), {"device": TEST_ROOT_DEVICE, "owner": "127.0.0.1:1"})
+            asked.clear()
+            with self.assertRaises(Reached):
+                case.native(None, config_text=config)
+            self.assertEqual(asked[0], ["cryptsetup", "luksUUID", case.device])
+
+
 class OnSwtpm(unittest.TestCase):
     """The rehearsal: node a on a software TPM (real EK, AK and quotes over PCRs 7 and 11), its local half sealed by
     systemd-creds, a real LUKS2 volume, the owner key on SoftHSM (Ed25519, CKM_EDDSA), the owner served over TCP by
