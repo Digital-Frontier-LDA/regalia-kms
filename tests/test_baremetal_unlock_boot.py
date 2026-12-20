@@ -1162,6 +1162,19 @@ class OnQemu(tub.OnSwtpm):
         self.assertIn("root volume unlock refused", said)
         self.assertNotRegex(said, PROMPT.pattern.decode())
 
+        # ... and with NO credential and no chain on the ESP, the TPM's anchor alone shows an enrolled host: the label
+        # fallback is refused before it attaches or asks, and the boot ends by itself rather than waiting for the volume
+        chain, self.chain = self.chain, None
+        try:
+            said = self.boot("1c-anchor-only", {}, recovery=False)
+        finally:
+            self.chain = chain
+        self.assertIn("missing site credential on an enrolled node: TPM anchor state is present; boot render refused", said)
+        self.assertNotIn("[the test's time limit", said)
+        self.assertNotRegex(said, PROMPT.pattern.decode())
+        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        no_shell(self, said)
+
         # boot 1b, A SEALED CREDENTIAL THAT DOES NOT DECRYPT (another machine's, or damaged): the client cannot
         # start, and the console asks, promptly: it asks from the start whatever the client does (#66, #70)
         broken = dict(credentials, **{"regalia.unlock-local": b"bm90IGEgY3JlZGVudGlhbA==\n"})

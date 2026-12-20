@@ -535,6 +535,8 @@ func TestGeneratorPreGenesisFallbackRequiresProvenMarkerC3(t *testing.T) {
 	unit := string(raw)
 	for _, want := range []string{
 		"After=regalia-boot-render.service",
+		"OnFailure=emergency.target", // a refused check ends the boot
+		"TimeoutSec=infinity",        // a person at the console has no time limit
 		"ExecStartPre=/usr/bin/regalia-unlock -pregenesis-check",
 		"ExecStart=/usr/lib/systemd/systemd-cryptsetup attach 'root' '/dev/disk/by-label/regalia-root' 'none' 'luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0'",
 	} {

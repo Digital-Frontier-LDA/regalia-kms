@@ -291,10 +291,12 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 	if !preGenesis {
 		b.WriteString("Requires=" + pinRootDeviceUnitName + "\n")
 		b.WriteString("After=" + deviceUnit + " " + pinRootDeviceUnitName + "\n")
-		b.WriteString("OnFailure=emergency.target\n")
 	} else {
 		b.WriteString("After=" + deviceUnit + "\n")
 	}
+	// A refused or failed attach ends the boot (rd.emergency=reboot). Without this, a label fallback that the
+	// pre-genesis check refuses would leave the mount of /dev/mapper/root waiting without end.
+	b.WriteString("OnFailure=emergency.target\n")
 	b.WriteString("IgnoreOnIsolate=true\n")
 	b.WriteString("Conflicts=umount.target\n")
 	b.WriteString("Before=umount.target\n\n")
