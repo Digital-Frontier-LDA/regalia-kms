@@ -125,6 +125,37 @@ class SwtpmSocketTests(unittest.TestCase):
             self.assertFalse(dummy.doCleanups())              # a test's cleanup reports it too
             self.assertEqual(ended(p), -signal.SIGKILL)
 
+    def test_an_unrelated_process_naming_the_same_socket_survives(self):
+        dummy = unittest.TestCase()
+        sock = swtpm_socket(dummy)
+        bystander = self.simulator(sock)                      # nothing tells the helper that this test started it as its swtpm
+        dummy.doCleanups()
+        self.assertIsNone(ended(bystander))
+
+    def test_a_simulator_that_survives_sigkill_keeps_its_directory(self):
+        with mock.patch.object(helper, "STOP_SECONDS", 0.3), mock.patch.object(helper.os, "kill", lambda pid, signum: None):
+            with self.assertRaisesRegex(RuntimeError, "still running"):
+                with swtpm_socket_ctx() as sock:
+                    self.addCleanup(helper.shutil.rmtree, os.path.dirname(sock), True)
+                    p = self.simulator(sock, DEAF)
+            self.assertIsNone(ended(p))
+        self.assertTrue(os.path.isdir(os.path.dirname(sock)))
+
+    def test_a_process_state_that_cannot_be_read_is_not_taken_for_an_exit(self):
+        real = open
+
+        def unreadable(path, *args, **kwargs):
+            if str(path).startswith("/proc/"):
+                raise PermissionError(13, "unreadable", path)
+            return real(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", unreadable):
+            with self.assertRaises((RuntimeError, OSError)):
+                with swtpm_socket_ctx() as sock:
+                    self.addCleanup(helper.shutil.rmtree, os.path.dirname(sock), True)
+                    self.simulator(sock)
+        self.assertTrue(os.path.isdir(os.path.dirname(sock)))
+
     def test_a_directory_that_cannot_be_removed_is_reported(self):
         real = helper.shutil.rmtree
 
