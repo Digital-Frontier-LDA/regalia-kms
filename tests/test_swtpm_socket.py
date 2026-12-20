@@ -33,11 +33,18 @@ PROMPT, SLOW, DEAF = "lambda *a: sys.exit(0)", "lambda *a: (time.sleep(1), sys.e
 
 class SwtpmSocketTests(unittest.TestCase):
     def setUp(self):
-        def end_leftovers(before=tuple(helper._not_ended)):   # whatever a failing test here left running
-            for swtpm in [s for s in helper._not_ended if s not in before]:
-                self.forget(swtpm)
+        self.before = tuple(helper._not_ended)
 
-        self.addCleanup(end_leftovers)
+    def end_leftovers(self):
+        """End whatever this test left running."""
+        for swtpm in [s for s in helper._not_ended if s not in self.before]:
+            self.forget(swtpm)
+
+    def clean_up_after(self, case, dirs):
+        """Whatever happens next: `case`'s own cleanups, then what they left running, then `dirs`, guarded too."""
+        self.addCleanup(lambda: [remove_dir(d) for d in dirs if os.path.exists(d)])
+        self.addCleanup(self.end_leftovers)
+        self.addCleanup(case.doCleanups)
 
     def stand_in(self, on_term=PROMPT, ready=True):
         """Put the stand-in first on the PATH. Not `ready`: it never writes its pid file, as a start that hangs."""
@@ -53,16 +60,17 @@ class SwtpmSocketTests(unittest.TestCase):
     def set_up(self, dummy):
         """As the swtpm tests do: the state directory, then the socket."""
         state = tempfile.mkdtemp()
-        self.addCleanup(helper.shutil.rmtree, state, True)
+        dirs = [state]
+        self.clean_up_after(dummy, dirs)
         dummy.addCleanup(remove_dir, state)
         sock = swtpm_socket(dummy)
-        self.addCleanup(helper.shutil.rmtree, os.path.dirname(sock), True)
+        dirs.append(os.path.dirname(sock))
         return state, sock
 
     def forget(self, swtpm):
         """End a swtpm the helper was made to fail on, with nothing patched."""
         swtpm.proc.kill()
-        swtpm.proc.wait()
+        swtpm.proc.wait(10)                                   # or raise, and its directories stay
         swtpm.stderr.close()
         if swtpm in helper._not_ended:
             helper._not_ended.remove(swtpm)
@@ -210,11 +218,11 @@ class SwtpmSocketTests(unittest.TestCase):
         for what, patch in (("it survived SIGKILL", survives), ("its state is unknown", unreadable)):
             with self.subTest(what), mock.patch.object(helper, "STOP_SECONDS", 0.3), \
                     mock.patch.object(subprocess.Popen, "terminate", lambda proc: None):
-                case = Enrolment()
+                case, dirs = Enrolment(), []
+                self.clean_up_after(case, dirs)
                 case.setUp()
                 swtpm = helper._not_ended[-1]
-                for d in swtpm.dirs:
-                    self.addCleanup(helper.shutil.rmtree, d, True)
+                dirs.extend(swtpm.dirs)
                 try:
                     with patch:
                         self.assertFalse(case.doCleanups())
@@ -228,7 +236,7 @@ class SwtpmSocketTests(unittest.TestCase):
         for what, removals in (("removed by rmtree", [rmtree]), ("not removed", []), ("by both", [rmtree, remove_dir])):
             with self.subTest(what):
                 dummy, outer = unittest.TestCase(), tempfile.mkdtemp()
-                self.addCleanup(rmtree, outer, True)
+                self.clean_up_after(dummy, [outer])
                 for removal in removals:
                     dummy.addCleanup(removal, outer)
                 os.mkdir(outer + "/tpm")

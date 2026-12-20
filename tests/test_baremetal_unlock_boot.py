@@ -671,7 +671,7 @@ class OnQemu(tub.OnSwtpm):
         self.chain = None                                   # boot 1 has neither ESP membership nor a TPM anchor
         # the guest's TPM is `a`: provisioned above through its socket, from here on QEMU's
         self.on("a", attest.tpm2, "shutdown", "-c")
-        os.kill(self.pids.pop("a"), 15)
+        self.tpms.pop("a").stop()                           # returns once it has ended, so its state is free
         self.namespaces, self.processes = [], []
         self.addCleanup(self.teardown_network)
         self.network()
