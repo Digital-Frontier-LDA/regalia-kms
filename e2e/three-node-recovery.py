@@ -51,8 +51,9 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
 import threenode                                     # noqa: E402
+from lease_watch import retry_after, valid_leases    # noqa: E402
 from threenode import sh, until                      # noqa: E402
-from deploy.baremetal import sync                     # noqa: E402
+from deploy.baremetal import lease, sync             # noqa: E402
 
 passed, failed = 0, 0
 SERVICES = ("sync", "wg-apply", "admission")
@@ -150,14 +151,19 @@ def scenario(cluster):
         if done.returncode != 0:
             raise RuntimeError("update.py's live leases on a failed (%d): %s" % (done.returncode, (done.stderr or done.stdout).strip()[-600:]))
         return json.loads(done.stdout)
+    # A held lease on each node need not mean both issuers have watched etcd for a full lease.
+    # Allow five seconds for rounding and the first collection. Ask both again together so the
+    # leases verify at the same instant. Retry only once as nonce and lease each spend a rate token.
+    watch_deadline = time.monotonic() + lease.MAX_LIFETIME + 5
     got = live_leases()
-    if got["refused"] and all("RATE:" in r for r in got["refused"].values()):
-        # a's own admission may have spent its lease requests at b during the bootstrap (6 a minute, sync.RATE): the
-        # limit doing its job, not this call's. Once the window has passed, the call is made again, once
-        time.sleep(61)
+    delay = retry_after(got, watch_deadline - time.monotonic())
+    if delay is not None:
+        print("  asking both peers again in %d s: %s" % (delay, got["refused"]), flush=True)
+        time.sleep(delay)
         got = live_leases()
-    ok(sorted(got["leases"]) == ["b", "c"] and not got["refused"], "a got a lease from b and from c, each asked once (%s)" % got.get("refused"), got)
-    ok(all(v["node_id"] == "a" and v["issuer"] == p and v["this_session"] and v["left"] > 0 for p, v in got["leases"].items()),
+    ok(sorted(got["leases"]) == ["b", "c"] and not got["refused"],
+       "a got a lease from b and from c in one collection, each asked once per collection (%s)" % got.get("refused"), got)
+    ok(valid_leases(got["leases"]),
        "each names a as subject, its peer as issuer, a's boot session, and verifies under a's manifest now", got)
     ok(got["private_left"] == [], "the leases' private directory under /run is gone when the collection returns", got)
 

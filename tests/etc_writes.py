@@ -983,6 +983,19 @@ def _expand(word, variables, assigned):
     return _expand_all(word, variables, assigned)[0]
 
 
+def _skip_ansi_c_quoted(text, k):
+    """From '$' at k starting $'...', return (index just past closing "'", closed?)."""
+    n, j = len(text), k + 2
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "'":
+            return j + 1, True
+        j += 1
+    return n, False
+
+
 def _quoted_spans(text):
     """The spans of QUOTED DATA in a text: a single-quoted string (all of it is data) and the data parts of a
     double-quoted string. A command substitution -- $( ... ) or `...` -- EXECUTES even inside a double quote, so it
@@ -994,6 +1007,17 @@ def _quoted_spans(text):
         c = text[i]
         if c == "\\":
             i += 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'":
+            end, closed = _skip_ansi_c_quoted(text, i)
+            if closed:
+                spans.append((i, end))
+                i = end
+            else:
+                i += 1
             continue
         if c == "'":
             end = text.find("'", i + 1)
@@ -1014,6 +1038,9 @@ def _quoted_spans(text):
                     continue
                 if text[j] == '"':
                     break
+                if text[j] == "$" and j + 1 < n and text[j + 1] == "$":
+                    j += 2
+                    continue
                 if text[j] == "$" and j + 1 < n and text[j + 1] == "(":
                     if j > data_start:
                         pending.append((data_start, j))
@@ -1063,6 +1090,15 @@ def _skip_substitution_checked(text, j):
                     cases -= 1
                 k = m.end()
                 continue
+        if c == "$" and k + 1 < n and text[k + 1] == "$":
+            k += 2
+            continue
+        if c == "$" and k + 1 < n and text[k + 1] == "'":
+            end, closed = _skip_ansi_c_quoted(text, k)
+            if not closed:
+                return n, False
+            k = end
+            continue
         if c == "'":
             end = text.find("'", k + 1)
             if end < 0:
@@ -1103,6 +1139,9 @@ def _skip_double_quoted(text, k):
             continue
         if text[j] == '"':
             return j + 1
+        if text[j] == "$" and j + 1 < n and text[j + 1] == "$":
+            j += 2
+            continue
         if text[j] == "$" and j + 1 < n and text[j + 1] == "(":
             j = _skip_substitution(text, j)
             continue
@@ -1143,6 +1182,8 @@ def _unclosed_substitutions(text):
             if c == '"':
                 in_double = False
                 i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "$":
+                i += 2
             elif c == "$" and i + 1 < n and text[i + 1] == "(":
                 end, closed = _skip_substitution_checked(text, i)
                 if not closed:
@@ -1155,6 +1196,15 @@ def _unclosed_substitutions(text):
                 i = end
             else:
                 i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'":
+            end, closed = _skip_ansi_c_quoted(text, i)
+            if not closed:
+                break
+            i = end
             continue
         if c == "'":
             end = text.find("'", i + 1)
@@ -1198,6 +1248,9 @@ def _mask_cmdsubst(text):
                 in_double = False
                 out.append(c)
                 i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "$":
+                out.append(text[i:i + 2])
+                i += 2
             elif c == "$" and i + 1 < n and text[i + 1] == "(":
                 # also masks $(( )) arithmetic to unknown (additive pass by design)
                 end, closed = _skip_substitution_checked(text, i)
@@ -1218,6 +1271,18 @@ def _mask_cmdsubst(text):
             else:
                 out.append(c)
                 i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "$":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'":
+            end, closed = _skip_ansi_c_quoted(text, i)
+            if not closed:
+                out.append(text[i:])
+                break
+            out.append(text[i:end])
+            i = end
             continue
         if c == "'":
             end = text.find("'", i + 1)
@@ -1407,6 +1472,8 @@ def _extract_substitutions(text):
             if c == '"':
                 in_double = False
                 i += 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "$":
+                i += 2
             elif c == "$" and i + 1 < n and text[i + 1] == "(":
                 end = _skip_substitution(text, i)
                 closed = end - 1 >= i + 2 and text[end - 1] == ")"
@@ -1423,6 +1490,13 @@ def _extract_substitutions(text):
                 i = end
             else:
                 i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'":
+            end, closed = _skip_ansi_c_quoted(text, i)
+            i = end if closed else i + 1
             continue
         if c == "'":
             end = text.find("'", i + 1)
@@ -1684,6 +1758,19 @@ def _split_words(text):
             cur.append(text[i:i + 2])
             i += 2
             continue
+        if c == "$" and i + 1 < n and text[i + 1] == "$":
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'":
+            end, closed = _skip_ansi_c_quoted(text, i)
+            if not closed:
+                cur.append(c)
+                i += 1
+            else:
+                cur.append(text[i:end])
+                i = end
+            continue
         if c == "'":
             end = text.find("'", i + 1)
             if end < 0:
@@ -1804,6 +1891,32 @@ def _has_unquoted_expansion(word):
     return False
 
 
+def _ifs_split(text, ifs_str):
+    """POSIX-style IFS field split (preserves empty fields for consecutive non-whitespace delimiters)."""
+    if not ifs_str:
+        return (text,)
+    ws = "".join(c for c in ifs_str if c in " \t\n")
+    nws = "".join(c for c in ifs_str if c not in " \t\n")
+    if not nws:
+        return tuple(p for p in re.split("[" + re.escape(ws) + "]+", text) if p)
+    trimmed = text.strip(ws) if ws else text
+    if not trimmed:
+        return ()
+    if trimmed[-1] in nws:
+        trimmed = trimmed[:-1]
+    ws_pat = re.compile("[" + re.escape(ws) + "]+") if ws else None
+    out = []
+    for chunk in re.split("[" + re.escape(nws) + "]", trimmed):
+        c = chunk.strip(ws) if ws else chunk
+        if not c:
+            out.append("")
+        elif ws_pat:
+            out.extend(p for p in ws_pat.split(c) if p)
+        else:
+            out.append(c)
+    return tuple(out)
+
+
 def _expanded_choices(word, variables, assigned, _cap=None):
     """Alternative word tuples for a single shell word under RICH, one per `_expand_all` choice (an unquoted
     expansion splits on whitespace, as the shell does; an unresolved word yields `(None,)` so an unresolved --root
@@ -1811,9 +1924,28 @@ def _expanded_choices(word, variables, assigned, _cap=None):
     `--runtime` or `--root=/mnt` choice from cancelling another choice's systemctl write (regalia-kms-jm0l)."""
     choices = []
     unquoted = _has_unquoted_expansion(word)
+    ifs_assigned = bool(variables.get(("ifs_assigned",)))
+    ifs_raw = variables.get("IFS") if (unquoted and ifs_assigned) else None
+    ifs_list = ifs_raw if isinstance(ifs_raw, list) else ([ifs_raw] if ifs_raw is not None else [])
+    ifs_vals = list(dict.fromkeys(v for v, c in ifs_list if c))
+    ifs_unknown = ifs_assigned and (
+        not ifs_list
+        or any(not c for _, c in ifs_list)
+        or bool(variables.get(("truncated", "IFS")))
+        or bool(variables.get(("may_be_unset", "IFS")))
+    )
     for text, complete in _expand_all(word, variables, assigned, _cap=_cap):
         if complete:
             w = tuple(text.split() if unquoted else [text])
+            if unquoted and ifs_assigned:
+                extras = [(text,)] + [_ifs_split(text, s) for s in ifs_vals if s]
+                if ifs_unknown:
+                    for verb in SYSTEMCTL_WRITES:
+                        if verb in text:
+                            extras.append(("--root=", verb))
+                for extra in extras:
+                    if extra not in choices:
+                        choices.append(extra)
         elif text.startswith("--root="):
             w = ("--root=",)
         elif text.startswith("--image=") and not (unquoted and any(c.isspace() for c in text)):
@@ -1822,6 +1954,10 @@ def _expanded_choices(word, variables, assigned, _cap=None):
             w = (None,)
         if w not in choices:
             choices.append(w)
+    if unquoted and ifs_assigned:
+        for extra in ((None,), ("--root=",)):
+            if extra not in choices:
+                choices.append(extra)
     return choices or [(None,)]
 
 
@@ -2023,6 +2159,9 @@ def _extract_heredocs(text):
                     at_word_start = False
                     i += 1
                     continue
+                if c == "$" and i + 1 < n and line[i + 1] == "$":
+                    i += 2
+                    continue
                 if c == "$" and i + 1 < n and line[i + 1] == "(":
                     stack.append(["$(", 0, 0])
                     at_word_start = True
@@ -2138,16 +2277,11 @@ def _has_unquoted_comment(text):
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+        if ch == "$" and i + 1 < n and text[i + 1] == "$":
             i += 2
-            while i < n:
-                if text[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == "'":
-                    i += 1
-                    break
-                i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            i, _ = _skip_ansi_c_quoted(text, i)
             continue
         if ch == "'":
             end = text.find("'", i + 1)
@@ -2188,16 +2322,11 @@ def _unparsed_proc_subst(text, _depth=0):
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+        if ch == "$" and i + 1 < n and text[i + 1] == "$":
             i += 2
-            while i < n:
-                if text[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == "'":
-                    i += 1
-                    break
-                i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            i, _ = _skip_ansi_c_quoted(text, i)
             continue
         if ch == "'":
             end = text.find("'", i + 1)
@@ -2215,6 +2344,9 @@ def _unparsed_proc_subst(text, _depth=0):
                 if dc == '"':
                     i += 1
                     break
+                if text[i:i + 2] == "$$":
+                    i += 2
+                    continue
                 if text[i:i + 2] == "$(":
                     end, closed = _skip_substitution_checked(text, i)
                     if not closed:
@@ -2318,11 +2450,22 @@ def _open_quote(text):
         if double_depth > 0:
             if c == '"':
                 double_depth -= 1
+            elif c == "$" and i + 1 < n and text[i + 1] == "$":
+                i += 1
             elif c == "$" and i + 1 < n and text[i + 1] == "(":
                 i = _skip_substitution(text, i) - 1
             elif c == "`":
                 i = _skip_backticks(text, i) - 1
             i += 1
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and text[i + 1] == "'":
+            end, closed = _skip_ansi_c_quoted(text, i)
+            if not closed:
+                in_single = True
+            i = end
             continue
         if c == "'":
             in_single = True
@@ -2452,6 +2595,44 @@ def scan_shell(text, name):
     return list(_scan_shell_cached(text, name))
 
 
+# The only lines of deploy/ that hold a `$'`, each read by hand: four patterns in single quotes that end in $, and two
+# IFS=$'\t' on read. A new one is rewritten without the pair, or added here in review.
+ANSI_C_LINES = {
+    "deploy/seal-hsm-pin.sh": (
+        r"""BLOB_V2_RE='^regalia-pin-blob v2 tpm2-import nist-p256 sha256=([0-9a-f]{64})$'""",
+    ),
+    "deploy/baremetal/tpm-lockout.sh": (
+        r"""  local printable='^[[:graph:]]+$'""",
+        r"""    printable='^[[:graph:]]{16,32}$'""",
+    ),
+    "deploy/baremetal/recovery-key.sh": (
+        r"""KEY_FORMAT='^([cbdefghijklnrtuv]{8}-){7}[cbdefghijklnrtuv]{8}$'""",
+        r"""' | while IFS=$'\t' read -r s kind; do""",
+    ),
+    "deploy/baremetal/initrd/build-initrd.sh": (
+        r"""(cd "$ROOT/tmp/unpacked" && find . -mindepth 1 -printf '%P\t%y\t%m\t%U\t%G\t%s\t%n\t%l\n' | sort | while IFS=$'\t' read -r p y m u g s n l; do""",
+    ),
+}
+
+
+def _ansi_c_lines(text, name):
+    """The number of each line of `text` (backslash-newline pairs removed) that holds a `$'` and is not one of `name`'s
+    ANSI_C_LINES. This scanner does not decode $'...', and an escaped quote in one moves every quote after it. Whether a
+    `$'` is one depends on the quotes, comments, words and case arms around it, so nothing around it is read: the pair is
+    refused wherever it stands, a comment or a plain string included (fail closed)."""
+    found, line, start = [], "", 1
+    parts = text.split("\n")
+    for number, part in enumerate(parts, 1):
+        if part.endswith("\\") and number < len(parts):
+            line += part[:-1]
+            continue
+        line += part
+        if "$'" in line and line not in ANSI_C_LINES.get(name, ()):
+            found.append(start)
+        line, start = "", number + 1
+    return found
+
+
 def _scan_shell(text, name, depth=0):
     """FAIL-SAFE (regalia-kms-r1s.7): the text is read with here-document bodies and shell comments blanked
     (tracking nested quotes and $(...)) for fail-closed balance checks (unclosed quotes at EOF, unclosed $( or
@@ -2466,6 +2647,8 @@ def _scan_shell(text, name, depth=0):
     code, unterminated, body_lines, heredoc_blocks = _extract_heredocs(text)
     joined = _logical_lines(code)
     findings = _scan_lines(joined, name)
+    for line_no in _ansi_c_lines(text, name):
+        findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", "ANSI-C quoting not supported"))
     for line_no, delimiter in unterminated:
         findings.append(Finding(name, line_no, "(unparsed)", "(unparsed)", "unterminated here-document <<%s" % delimiter))
     if joined:
@@ -3099,6 +3282,16 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                         rich_vars[("truncated", vname)] = True
                     else:
                         rich_vars.pop(("truncated", vname), None)
+                if ("array", vname) in rich_vars:
+                    orig_snaps = list(rich_vars[("array", vname)])
+                    new_slot0 = tuple(vals)
+                    snaps = list(dict.fromkeys(
+                        orig_snaps + [(new_slot0,) + snap[1:] for snap in orig_snaps]
+                    ))
+                    if len(snaps) > 32:
+                        rich_vars[("truncated_array", vname)] = True
+                        snaps = snaps[:16] + snaps[-16:]
+                    rich_vars[("array", vname)] = snaps
                 if vname == "IFS":
                     # a plain IFS=... statement (a command that is nothing but assignments), not a temporary
                     # binding such as `IFS= read`: from this command on, unquoted for-list expansions split on IFS
@@ -3168,6 +3361,7 @@ def _scan_code(text, number, name, floor_vars, rich_vars, assigned, findings, de
                             arr = rich_vars.get(("array", am.group(1)))
                             if (arr is not None and not rich_vars.get(("truncated_array", am.group(1)))
                                     and not rich_vars.get(("truncated", am.group(1)))
+                                    and not (rich_vars.get(("ifs_assigned",)) and not raw.startswith('"'))
                                     and all(el[1] for snap in arr for slot in snap for el in slot)):
                                 known_complete.add(i)
                 verbs.extend(_systemctl_capped_verbs(per_args, known_complete))

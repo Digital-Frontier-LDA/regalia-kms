@@ -34,6 +34,7 @@ on:
       - e2e/three-node-replace.py
       - cmd/regalia-unlock/**
       - e2e/lib/threenode.py
+      - e2e/lib/lease_watch.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
@@ -64,6 +65,7 @@ on:
       - e2e/three-node-replace.py
       - cmd/regalia-unlock/**
       - e2e/lib/threenode.py
+      - e2e/lib/lease_watch.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
@@ -483,8 +485,8 @@ jobs:
             python3 -Es e2e/three-node-reanchor.py | tee "$RUNNER_TEMP/reanchor.log"
           grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/reanchor.log" || {
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
-          grep -q '^three-node-reanchor: 29 passed, 0 failed$' "$RUNNER_TEMP/reanchor.log" || {
-            echo "::error::the three-node re-anchor test did not pass all 29 checks" >&2; exit 1; }
+          grep -q '^three-node-reanchor: 31 passed, 0 failed$' "$RUNNER_TEMP/reanchor.log" || {
+            echo "::error::the three-node re-anchor test did not pass all 31 checks" >&2; exit 1; }
       - name: A recorded tpm2-abrmd death keeps the TPM logs on a passing run too (regalia-q84)
         id: abrmd-deaths
         if: always()
