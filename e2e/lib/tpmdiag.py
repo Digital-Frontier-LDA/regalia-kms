@@ -17,6 +17,7 @@ import subprocess
 
 LOG_LEVEL = 20
 KEEP_DIR = "/tmp/regalia-tpm-diagnostics"   # outlives a harness that removes its work directory; the CI action reads /tmp
+COPY_PIECE = 64 * 1024                      # a kept log is copied in pieces of this many bytes: at level 20 it can be large
 # regalia-q84 (review F2 on #800): written beside the kept logs when a fixture tpm2-abrmd died, even on a run that passed;
 # the jobs' "A recorded tpm2-abrmd death" step finds it (at most two levels under KEEP_DIR) and runs the diagnostics step
 DEATHS = "abrmd-deaths.json"
@@ -83,6 +84,23 @@ def _fresh_file(directory, dir_fd, base):
     return fd, base
 
 
+def _copy(source, directory, dir_fd, base):
+    """Copy the open `source` to a fresh `base` in the held directory, COPY_PIECE bytes at a time. A copy that fails
+    part way is removed, so no incomplete log is left under the name the CI scans take for a whole one, and the failure
+    is raised; one that cannot be removed is named in it. Returns the name."""
+    file_fd, created = _fresh_file(directory, dir_fd, base)
+    try:
+        with os.fdopen(file_fd, "wb") as kept_file:
+            shutil.copyfileobj(source, kept_file, COPY_PIECE)
+    except OSError as error:
+        try:
+            os.unlink(created, dir_fd=dir_fd)
+        except OSError as left:
+            raise RuntimeError("the evidence file %s/%s is incomplete (%s) and could not be removed: %s" % (directory, created, error, left)) from error
+        raise
+    return created
+
+
 def keep(files, label, root=KEEP_DIR, environ=None):
     """Copy {relative name: path} under root/label, so a harness that removes its work directory (the three-node
     scripts do, in their `finally`) still leaves its TPM logs for the CI action. Only in CI (RUNNER_ENVIRONMENT, which
@@ -99,14 +117,11 @@ def keep(files, label, root=KEEP_DIR, environ=None):
         if os.path.isfile(path):
             directory, base = os.path.split(os.path.join(root, label, name))
             with open(path, "rb") as source:
-                data = source.read()
-            fd = _evidence_dir(directory)
-            try:
-                file_fd, created = _fresh_file(directory, fd, base)
-            finally:
-                os.close(fd)
-            with os.fdopen(file_fd, "wb") as kept_file:
-                kept_file.write(data)
+                fd = _evidence_dir(directory)
+                try:
+                    created = _copy(source, directory, fd, base)
+                finally:
+                    os.close(fd)
             kept.append(os.path.join(directory, created))
     return kept
 
