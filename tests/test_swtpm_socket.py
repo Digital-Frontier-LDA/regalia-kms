@@ -253,9 +253,9 @@ class SwtpmSocketTests(unittest.TestCase):
     def test_a_failed_start_says_why(self):
         self.stand_in()
         dummy = unittest.TestCase()
-        _, sock = self.set_up(dummy)
+        state, sock = self.set_up(dummy)
         with self.assertRaisesRegex(RuntimeError, r"(?s)did not start \(exit status 1\).*No such file"):
-            start_swtpm(dummy, "/nonexistent/state", sock)
+            start_swtpm(dummy, state + "/missing", sock)
         self.assertTrue(dummy.doCleanups())
 
     def test_the_vector_makers_leave_no_simulator_or_state_after_a_failure(self):

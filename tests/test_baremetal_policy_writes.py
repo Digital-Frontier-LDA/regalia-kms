@@ -142,9 +142,10 @@ class Enrolment(ea.Anchor):
 
     def setUp(self):
         super().setUp()
+        state = tempfile.mkdtemp()                            # not below self.d, which the base class removes whatever happens
+        self.addCleanup(remove_dir, state)
         sock = swtpm_socket(self)
-        os.makedirs(self.d + "/tpm")
-        start_swtpm(self, self.d + "/tpm", sock)
+        start_swtpm(self, state, sock)
         self.tcti = "swtpm:path=" + sock
         self.cfg["tcti"] = self.tcti
         # this node.json names a swtpm socket, a test fixture's TPM to node.validate: the switch, for these tests only

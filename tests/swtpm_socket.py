@@ -70,11 +70,16 @@ class Swtpm:
             raise RuntimeError("swtpm (pid %d) did not end within %s s of SIGTERM; killed" % (self.proc.pid, STOP_SECONDS))
 
 
+def _holds(d, path):
+    """Whether `path` is `d` or below it."""
+    d = os.path.realpath(d)
+    return os.path.commonpath((d, os.path.realpath(path))) == d
+
+
 def remove_dir(d):
     """Remove `d`, unless a swtpm whose exit was not seen has its state or socket in it: then keep it and raise."""
-    real = os.path.realpath(d)
     for s in _not_ended:
-        if any(os.path.commonpath((real, os.path.realpath(used))) == real for used in s.dirs):
+        if any(_holds(d, used) for used in s.dirs):
             raise RuntimeError("kept %s: swtpm (pid %d) may still use it" % (d, s.proc.pid))
     shutil.rmtree(d)
 
@@ -90,8 +95,18 @@ def swtpm_socket(test, name="s"):
     return sock
 
 
+def _require_guarded(test, state):
+    """Refuse a state directory that `test`'s cleanups would remove without asking remove_dir. They may come from a
+    base class that knows nothing of swtpm: then give swtpm a directory of its own."""
+    removals = {f for f, args, _ in test._cleanups if f in (shutil.rmtree, remove_dir) and _holds(args[0], state)}
+    if removals != {remove_dir}:
+        raise AssertionError("the swtpm state %s must be removed by remove_dir, and by nothing else: register it first" % state)
+
+
 def start_swtpm(test, state, sock, *extra):
     """Start a swtpm and return it once it listens. `test`'s cleanup stops it, also if this raises."""
+    if hasattr(test, "_cleanups"):                            # a TestCase; running_swtpm registers its own
+        _require_guarded(test, state)
     swtpm = Swtpm(state, sock, *extra)
     test.addCleanup(swtpm.stop)
     swtpm.wait_until_ready()
