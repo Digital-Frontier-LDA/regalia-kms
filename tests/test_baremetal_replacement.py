@@ -7,16 +7,14 @@ import inspect
 import json
 import os
 import shutil
-import subprocess
 import tempfile
-import time
 import unittest
 import unittest.mock
 
 from deploy.baremetal import attest, lease, replacement
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
-from tests.swtpm_socket import swtpm_socket
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
 
@@ -397,10 +395,9 @@ class OnSwtpm(unittest.TestCase):
                 self.fail("swtpm, tpm2-tools and openssl are expected here and were not found")
             self.skipTest("needs swtpm, tpm2-tools and openssl")
         self.d = tempfile.mkdtemp(dir="/tmp")
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_dir, self.d)
         self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "a2", "b")}
-        self.pids, self.tcti, self.names = [], {}, {}
-        self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids])
+        self.tcti, self.names = {}, {}
         for i, name in enumerate(("a", "a2", "b")):
             self.tcti[name] = self.boot(name)
             os.mkdir("%s/%s" % (self.d, name))
@@ -421,12 +418,7 @@ class OnSwtpm(unittest.TestCase):
     def boot(self, name):
         state, sock = "%s/tpm-%s" % (self.d, name), self.socks[name]
         os.makedirs(state)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                        "--pid", "file=%s/%s.pid" % (self.d, name)], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open("%s/%s.pid" % (self.d, name)) as f:
-            self.pids.append(int(f.read()))
+        start_swtpm(self, state, sock)
         return "swtpm:path=" + sock
 
     def on(self, tpm, fn, *args, **kw):

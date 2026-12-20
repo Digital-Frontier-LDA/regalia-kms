@@ -10,12 +10,11 @@ import socket
 import struct
 import subprocess
 import tempfile
-import time
 import unittest
 import unittest.mock
 
 from deploy.baremetal import membership, signkey
-from tests.swtpm_socket import swtpm_socket
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 
 NO_SLOT = "WARNING:esys:...: Esys_StartAuthSession(0x903) - tpm:warn(2.0): out of memory for session contexts"
 SESSION_MEMORY = "out of memory for session contexts"
@@ -95,23 +94,10 @@ class OnSwtpm(unittest.TestCase):
                 self.fail("swtpm and tpm2-tools are expected here and were not found")
             self.skipTest("needs swtpm and tpm2-tools")
         self.d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/tmp"))
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_dir, self.d)
         state, self.sock = self.d + "/tpm", swtpm_socket(self)
         os.mkdir(state)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + self.sock,
-                        "--ctrl", "type=unixio,path=" + self.sock + ".ctrl", "--flags", "not-need-init,startup-clear",
-                        "--daemon", "--pid", "file=%s/pid" % self.d], check=True, capture_output=True)
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                with open(self.d + "/pid") as f:
-                    pid = int(f.read())
-                break
-            except (FileNotFoundError, ValueError):
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.05)
-        self.addCleanup(lambda: os.kill(pid, 15))
+        start_swtpm(self, state, self.sock)
         self.tcti = "swtpm:path=" + self.sock
         self.env = dict(os.environ, TPM2TOOLS_TCTI=self.tcti)
 

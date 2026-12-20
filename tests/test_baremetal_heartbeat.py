@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
-from tests.swtpm_socket import swtpm_socket
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 
 T0 = 1790000000   # 2026-09-21T13:33:20Z
 ROOT, REVOKE, OTHER = (Ed25519PrivateKey.generate() for _ in range(3))
@@ -1011,15 +1011,10 @@ class OnSwtpm(unittest.TestCase):
                 self.fail("swtpm and tpm2-tools are expected here and were not found")
             self.skipTest("needs swtpm and tpm2-tools")
         self.d = tempfile.mkdtemp(dir="/tmp")   # short: a unix socket path is at most 107 bytes
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_dir, self.d)
         os.mkdir(self.d + "/tpm")
         sock = swtpm_socket(self)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d + "/tpm", "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                        "--pid", "file=" + self.d + "/pid"], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open(self.d + "/pid") as f:
-            self.addCleanup(os.kill, int(f.read()), 15)
+        start_swtpm(self, self.d + "/tpm", sock)
         self.tcti = "swtpm:path=" + sock
         self.epochs = m.HighWater("0x1500016", lock_path=self.d + "/lock", tcti=self.tcti)    # with its base at 0x1500017
         self.epochs.define()

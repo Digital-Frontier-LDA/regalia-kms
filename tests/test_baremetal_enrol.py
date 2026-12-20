@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import unittest.mock
 
@@ -21,7 +20,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from deploy.baremetal import attest, enrol, membership, signkey
-from tests.swtpm_socket import swtpm_socket
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 
 
 def _rsa_pem():
@@ -47,24 +46,10 @@ class InitOnSwtpm(unittest.TestCase):
                 self.fail("swtpm, tpm2-tools, wireguard-tools and openssl are expected here and were not found")
             self.skipTest("needs swtpm, tpm2-tools, wireguard-tools and openssl")
         self.d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/tmp"))
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_dir, self.d)
         state, sock = self.d + "/tpm", swtpm_socket(self)
         os.mkdir(state)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear",
-                        "--daemon", "--pid", "file=%s/pid" % self.d], check=True, capture_output=True)
-        # swtpm --daemon writes its pid file after the fork: wait for it (a loaded runner can take more than 0.5 s)
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                with open(self.d + "/pid") as f:
-                    pid = int(f.read())
-                break
-            except (FileNotFoundError, ValueError):
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.05)
-        self.addCleanup(lambda: os.kill(pid, 15))
+        start_swtpm(self, state, sock)
         # a swtpm node.json is a test's only (regalia-afi, b9 on #596): the switch no shipped file sets
         patcher = unittest.mock.patch.dict(os.environ, {"TPM2TOOLS_TCTI": "swtpm:path=" + sock, "REGALIA_TCTI_ALLOW_SIMULATOR": "1"})
         patcher.start()

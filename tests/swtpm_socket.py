@@ -1,81 +1,110 @@
-"""Short UnixIO socket paths for swtpm in tests (regalia-kms-0jav), and a cleanup that leaves no swtpm behind.
+"""swtpm for tests (regalia-kms-0jav): a short UnixIO socket path, and a simulator the test owns from start to exit.
 
 Unix domain socket paths (sun_path) are bounded at ~108 bytes; a long TMPDIR or working directory
 pushes sockets placed under a test's own temp dir past that limit and swtpm fails to start.
 Only the socket lives under /tmp/sw*; --tpmstate stays in the test's own directory.
 
-The cleanup stops the swtpm on the socket and waits for its exit before it removes anything. It finds it by
-the socket in its arguments, so a setUp that failed before it read the pid file is covered too. Ask for the
-socket after registering the state directory's removal: cleanups run in reverse, so the state outlives swtpm."""
+start_swtpm runs swtpm in the foreground, as a child of this process: the cleanup signals that child and nothing
+else, and the child's exit status is the proof that it ended. Until there is one, remove_dir refuses to remove
+the directories it uses. Cleanups run in reverse, so register them as: remove_dir, swtpm_socket, start_swtpm."""
 import contextlib
 import os
 import shutil
-import signal
+import subprocess
 import tempfile
 import time
+import types
 
 MAX_CTRL_BYTES = 100
+START_SECONDS = 30
 STOP_SECONDS = 10
+_not_ended = []                                               # every Swtpm whose exit has not been seen
 
 
-def _make(name="s"):
+class Swtpm:
+    """A swtpm this process started, on `sock`, with its state in `state`."""
+
+    def __init__(self, state, sock, *extra):
+        self.dirs, self.pid_file = (state, os.path.dirname(sock)), sock + ".pid"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.pid_file)                          # an earlier start's, on the same socket
+        self.stderr = tempfile.TemporaryFile()
+        self.proc = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
+                                      "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear",
+                                      "--pid", "file=" + self.pid_file, *extra], stdout=subprocess.DEVNULL, stderr=self.stderr)
+        _not_ended.append(self)
+
+    def wait_until_ready(self):
+        """swtpm writes its pid file once it listens on both sockets."""
+        deadline = time.monotonic() + START_SECONDS
+        while True:
+            with contextlib.suppress(FileNotFoundError, ValueError):
+                with open(self.pid_file) as f:
+                    if int(f.read()) == self.proc.pid:
+                        return
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                self.stderr.seek(0)
+                raise RuntimeError("swtpm did not start (exit status %s): %s" % (
+                    self.proc.returncode, self.stderr.read().decode(errors="replace")))
+            time.sleep(0.02)
+
+    def stop(self):
+        """SIGTERM, and return once it has ended. Raises if it had to be killed, or if its exit was not seen."""
+        if self not in _not_ended:
+            return
+        killed = False
+        self.proc.terminate()                                 # Popen signals only a child it has not reaped
+        try:
+            self.proc.wait(STOP_SECONDS)
+        except subprocess.TimeoutExpired:
+            killed = True
+            self.proc.kill()
+            try:
+                self.proc.wait(STOP_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("swtpm (pid %d) is still running after SIGKILL; kept %s" % (
+                    self.proc.pid, " and ".join(self.dirs))) from None
+        _not_ended.remove(self)
+        self.stderr.close()
+        if killed:
+            raise RuntimeError("swtpm (pid %d) did not end within %s s of SIGTERM; killed" % (self.proc.pid, STOP_SECONDS))
+
+
+def remove_dir(d):
+    """Remove `d`, unless a swtpm whose exit was not seen has its state or socket in it: then keep it and raise."""
+    real = os.path.realpath(d)
+    for s in _not_ended:
+        if any(os.path.commonpath((real, os.path.realpath(used))) == real for used in s.dirs):
+            raise RuntimeError("kept %s: swtpm (pid %d) may still use it" % (d, s.proc.pid))
+    shutil.rmtree(d)
+
+
+def swtpm_socket(test, name="s"):
+    """Return a short UnixIO socket path in a fresh /tmp/sw* dir and register its removal on `test`."""
     d = tempfile.mkdtemp(prefix="sw", dir="/tmp")
     sock = os.path.join(d, name)
     if len((sock + ".ctrl").encode("utf-8")) >= MAX_CTRL_BYTES:
         shutil.rmtree(d, ignore_errors=True)
         raise AssertionError("swtpm socket path %r (+ .ctrl) is not under %d bytes" % (sock, MAX_CTRL_BYTES))
-    return d, sock
-
-
-def _running(sock):
-    """The processes with `sock` as a socket argument (type=unixio,path=...). One that has ended but is not reaped
-    yet has no arguments, so it does not count. Read from /proc: without one (not Linux) nothing is found."""
-    want, pids = os.fsencode("path=" + sock), []
-    for entry in os.listdir("/proc") if os.path.isdir("/proc") else ():
-        if entry.isdigit():
-            with contextlib.suppress(OSError):                # it ended meanwhile
-                with open("/proc/%s/cmdline" % entry, "rb") as f:
-                    if any(want in arg.split(b",") for arg in f.read().split(b"\0")):
-                        pids.append(int(entry))
-    return pids
-
-
-def _signal_and_wait(sock, signum):
-    """Send `signum` to what runs on `sock` and wait for its exit: what still runs after STOP_SECONDS."""
-    deadline = time.monotonic() + STOP_SECONDS
-    for pid in _running(sock):
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signum)
-    while (left := _running(sock)) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    return left
-
-
-def _stop_and_remove(d, sock):
-    """Stop the swtpm on `sock`, then remove its directory. Raises if it had to be killed or the directory stays."""
-    stuck = _signal_and_wait(sock, signal.SIGTERM)
-    left = _signal_and_wait(sock, signal.SIGKILL) if stuck else []
-    try:
-        shutil.rmtree(d)
-    finally:
-        if stuck:
-            raise RuntimeError("swtpm on %s did not end within %s s of SIGTERM (pid %s); %s" % (
-                sock, STOP_SECONDS, stuck, "still running after SIGKILL: %s" % left if left else "killed"))
-
-
-def swtpm_socket(test, name="s"):
-    """Return a short UnixIO socket path in a fresh /tmp/sw* dir; `test`'s cleanup stops its swtpm and removes it."""
-    d, sock = _make(name)
-    test.addCleanup(_stop_and_remove, d, sock)
+    test.addCleanup(remove_dir, d)
     return sock
 
 
+def start_swtpm(test, state, sock, *extra):
+    """Start a swtpm and return it once it listens. `test`'s cleanup stops it, also if this raises."""
+    swtpm = Swtpm(state, sock, *extra)
+    test.addCleanup(swtpm.stop)
+    swtpm.wait_until_ready()
+    return swtpm
+
+
 @contextlib.contextmanager
-def swtpm_socket_ctx(name="s"):
-    """Context manager yielding a short UnixIO socket path in a fresh /tmp/sw* dir; on exit its swtpm is stopped
-    and the dir removed. Open the state directory outside it."""
-    d, sock = _make(name)
-    try:
-        yield sock
-    finally:
-        _stop_and_remove(d, sock)
+def running_swtpm():
+    """For a script: a running swtpm as (its state directory, its socket path), stopped and removed on exit."""
+    with contextlib.ExitStack() as stack:
+        owner = types.SimpleNamespace(addCleanup=stack.callback)
+        state = tempfile.mkdtemp()
+        owner.addCleanup(remove_dir, state)
+        sock = swtpm_socket(owner)
+        start_swtpm(owner, state, sock)
+        yield state, sock

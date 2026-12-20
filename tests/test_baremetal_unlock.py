@@ -27,7 +27,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease, replacement, unlock
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
-from tests.swtpm_socket import swtpm_socket
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_convergence as ct
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
@@ -1091,10 +1091,9 @@ class OnSwtpm(unittest.TestCase):
                           % (", ".join(missing) or "none", os.geteuid()))
             self.skipTest("needs root (systemd-creds seals to a TPM only as root), swtpm, tpm2-tools, systemd-creds and cryptsetup")
         self.d = tempfile.mkdtemp(dir="/tmp")
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_dir, self.d)
         self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "b", "c")}
-        self.pids, self.tcti, self.names = {}, {}, {}
-        self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids.values()])
+        self.tpms, self.tcti, self.names = {}, {}, {}
         for name in ("a", "b", "c"):
             self.start(name)
             os.mkdir("%s/%s" % (self.d, name))
@@ -1144,12 +1143,7 @@ class OnSwtpm(unittest.TestCase):
         for leftover in (sock, sock + ".ctrl"):
             if os.path.exists(leftover):
                 os.unlink(leftover)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                        "--pid", "file=%s/%s.pid" % (self.d, name)], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open("%s/%s.pid" % (self.d, name)) as f:
-            self.pids[name] = int(f.read())
+        self.tpms[name] = start_swtpm(self, state, sock)
         self.tcti[name] = "swtpm:path=" + sock
 
     def reboot(self, name, image):
@@ -1157,8 +1151,7 @@ class OnSwtpm(unittest.TestCase):
         TPM2_Shutdown first: a power cut counts as a failed authorization try, and after a few of them a TPM
         with default settings is in lockout and quotes nothing (deploy/baremetal/tpm-lockout.sh, #57)."""
         self.on(name, attest.tpm2, "shutdown", "-c")
-        os.kill(self.pids[name], 15)
-        time.sleep(0.5)
+        self.tpms[name].stop()
         self.start(name)
         self.measure(name, image)
 
