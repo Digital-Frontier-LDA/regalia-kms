@@ -870,8 +870,10 @@ class Cluster:
         packaged unit runs it), in front of its raw socket; waited for until it answers."""
         bus_dir = n.bus.parent
         if n.dbus is None or n.dbus.poll() is not None:
-            bus_dir.mkdir(exist_ok=True)
-            os.chmod(bus_dir, 0o755)
+            # tpm2-abrmd and the non-root TPM clients share tss. They need only traverse to the known socket.
+            bus_dir.mkdir(mode=0o700, exist_ok=True)
+            shutil.chown(bus_dir, "root", "tss")
+            os.chmod(bus_dir, 0o710)
             with contextlib.suppress(FileNotFoundError):
                 n.bus.unlink()
             (bus_dir / "bus.conf").write_text(bus_config(n.bus, abrmd_name(n.name)))
@@ -880,7 +882,8 @@ class Cluster:
                                           stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
             if until(lambda: n.bus.exists(), 10, 0.2) is not True:      # until() returns an exception it ended on: truthy
                 raise RuntimeError("%s's dbus-daemon made no socket: %s" % (n.name, self._tail(n.dir / "dbus.log")))
-            os.chmod(n.bus, 0o666)                    # every service user of THIS node: the others' have its directory hidden
+            shutil.chown(n.bus, "root", "tss")
+            os.chmod(n.bus, 0o660)
         with self._abrmd_guard():
             n.abrmd = self._abrmd_spawn(n)
             self._abrmd_next_generation(n.name)
@@ -3086,10 +3089,16 @@ class Cluster:
             except subprocess.TimeoutExpired:
                 print("e2e3: a rejected tpm2-abrmd replacement (pid %s) outlived SIGKILL at close" % getattr(proc, "pid", None), flush=True)
         # regalia-zga: the scripts remove the work directory after this; in CI each node's swtpm log is kept first
-        tpmdiag.keep({"%s/%s" % (n.name, log): str(n.dir / log) for n in self.members() for log in KEPT_LOGS},
-                     self.work.name)
-        if self.__dict__.get("abrmd_evidence"):       # regalia-q84 (F2): a recorded death keeps those logs on a green run too
-            tpmdiag.keep_deaths(self.abrmd_evidence, self.work.name)
+        try:
+            tpmdiag.keep({"%s/%s" % (n.name, log): str(n.dir / log) for n in self.members() for log in KEPT_LOGS},
+                         self.work.name)
+        except (OSError, RuntimeError) as error:      # regalia-kms-257p: a refusal or a failed keep is said on stderr and
+            print("evidence not kept: %s" % error, file=sys.stderr, flush=True)   # never stops the teardown or hides the report
+        if self.__dict__.get("abrmd_evidence"):       # regalia-q84 (F2): a recorded death keeps those logs on a green run too,
+            try:                                     # on its own (regalia-kms-257p): a failed log keep must not skip the
+                tpmdiag.keep_deaths(self.abrmd_evidence, self.work.name)           # marker, which is written where the log read may not reach
+            except (OSError, RuntimeError) as error:
+                print("evidence not kept: %s" % error, file=sys.stderr, flush=True)
         if self.single:
             self.owner.in_ns("ip", "link", "del", "wg-boot", check=False)
             sh("ip", "netns", "del", self.owner.ns, check=False)
