@@ -51,28 +51,20 @@ def tpm_check(pem_path, env, work):
 def main():
     if not shutil.which("swtpm"):
         raise SystemExit("make-pcr-key-policy-v1: swtpm is needed: every vector is checked against a real TPM before it is written")
-    with swtpm_socket_ctx() as sock:
-        work = tempfile.mkdtemp()
-        try:
-            subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + work, "--server", "type=unixio,path=" + sock,
-                            "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                            "--pid", "file=%s/pid" % work], check=True, capture_output=True)
-            time.sleep(0.5)
-            env = dict(os.environ, TPM2TOOLS_TCTI="swtpm:path=" + sock)
-            cases = []
-            for path in sorted(KEYS.glob("*.pub.pem")):
-                pem = path.read_bytes()
-                name, policy, pkfp = signkey.pcr_key_name(pem).hex(), signkey.policy(pem).hex(), signkey.pcr_key_fingerprint(pem)
-                seen = tpm_check(path, env, work)
-                if (seen["default"], seen["explicit"], seen["policy"]) != (name, name, policy):
-                    raise SystemExit("%s: the TPM disagrees with signkey: %s, signkey name %s policy %s" % (path.name, seen, name, policy))
-                cases.append({"name": path.name, "pem": pem.decode("ascii"), "tpm_name": name, "pkfp": pkfp, "policy": policy})
-        finally:
-            try:
-                os.kill(int(pathlib.Path(work + "/pid").read_text()), 15)
-            except (OSError, ValueError):
-                pass
-            shutil.rmtree(work, ignore_errors=True)
+    with tempfile.TemporaryDirectory() as work, swtpm_socket_ctx() as sock:     # the context stops swtpm, then its state goes
+        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + work, "--server", "type=unixio,path=" + sock,
+                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
+                        "--pid", "file=%s/pid" % work], check=True, capture_output=True)
+        time.sleep(0.5)
+        env = dict(os.environ, TPM2TOOLS_TCTI="swtpm:path=" + sock)
+        cases = []
+        for path in sorted(KEYS.glob("*.pub.pem")):
+            pem = path.read_bytes()
+            name, policy, pkfp = signkey.pcr_key_name(pem).hex(), signkey.policy(pem).hex(), signkey.pcr_key_fingerprint(pem)
+            seen = tpm_check(path, env, work)
+            if (seen["default"], seen["explicit"], seen["policy"]) != (name, name, policy):
+                raise SystemExit("%s: the TPM disagrees with signkey: %s, signkey name %s policy %s" % (path.name, seen, name, policy))
+            cases.append({"name": path.name, "pem": pem.decode("ascii"), "tpm_name": name, "pkfp": pkfp, "policy": policy})
     print(json.dumps({"about": __doc__.strip().split("\n\n")[0], "cases": cases}, indent=1, sort_keys=True))
 
 
