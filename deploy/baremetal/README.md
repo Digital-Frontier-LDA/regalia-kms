@@ -718,7 +718,7 @@ Proven on software TPMs and a real dm-crypt volume (`e2e/peer-unlock-swtpm.sh`):
   (an undecryptable or absent credential), hangs, crashes, or no peer helps, the prompt is up all the
   same and takes the recovery key. **A blackout ends by itself:** a host that boots while every peer is
   down waits at the prompt with its client still asking, and unlocks unattended when a peer comes
-  back, however long that takes. Neither waits forever by accident: crypttab says `tries=0,timeout=0`
+  back, however long that takes. Neither waits forever by accident: the unit that opens the volume says `tries=0,timeout=0`
   (ask again after a wrong key, no time limit on the prompt) and `x-systemd.device-timeout=0`, and the
   image's signed command line mounts `/var` from it with `x-systemd.device-timeout=0` (#61: `/` is a
   tmpfs, and the volume is `/var`, `systemd.mount-extra=`; its mount waits for the volume without limit; systemd's default is 90 s, after which the boot would fail into the
@@ -759,9 +759,10 @@ the client are on the console with no kernel argument. It is not secret. When a 
 - **The initrd** is built with dracut and the module `deploy/baremetal/initrd/dracut/90regalia-unlock`
   (`dracut --add regalia-unlock`): the client and its unit, `regalia-wg-boot.service` with its
   script (the initrd ruleset first, then the declared address, then WireGuard with the WG-BOOT key
-  systemd unsealed), `ip`, `wg`, `nft`, the network drivers, and one crypttab line, the same on every
-  host: `root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0` (the root
-  volume is the GPT partition labelled `regalia-root`). **The image holds nothing per host**, so one
+  systemd unsealed), `ip`, `wg`, `nft`, the network drivers, and a crypttab with no active
+  line. `regalia-cryptsetup-generator` (the client under another name) writes the unit that opens the root volume,
+  by the LUKS2 UUID in the measured `regalia.site.cred`. Only a host shown to be before its genesis is opened by its
+  LUKS2 label, `regalia-root`; anything else refuses the boot. **The image holds nothing per host**, so one
   image has one PCR 11 for every host (it does pin one thing that is the same for every host of a
   deployment: the membership root it trusts, `/usr/lib/regalia/root-key.json`, a build input,
   `build-initrd.sh --root-key`, held byte for byte by the image's review, #156). What differs per host
@@ -1004,9 +1005,10 @@ the client are on the console with no kernel argument. It is not secret. When a 
   rebuilt since the last edit. So it is checked on the image, before the image is approved:
   ```sh
   lsinitrd IMAGE | grep -E 'regalia|etc/crypttab|etc/cmdline\.d|usr/bin/(wg|nft)$'   # what it holds
-  lsinitrd -f etc/crypttab IMAGE          # one entry: root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0
+  lsinitrd -f etc/crypttab IMAGE | grep -v '^#'   # prints nothing: no active entry
+  lsinitrd IMAGE | grep regalia-cryptsetup-generator   # a link to /usr/bin/regalia-unlock
   ```
-  No file under `etc/cmdline.d` may configure LUKS (`rd.luks.*`), no other crypttab entry may name
+  No file under `etc/cmdline.d` may configure LUKS (`rd.luks.*`), no crypttab entry may name
   the root volume, and nothing may be under `etc/regalia`.
 - **Enrolment** is an operator step between two running hosts; the recovery key authorizes adding the
   keyslot. Order: enrol the recovery key, enrol both peer paths, reboot once and see a peer unlock the

@@ -6,7 +6,7 @@
 # What it puts in the initrd: the unlock client (a password agent, enabled beside systemd-cryptsetup) and
 # its unit, the unit that renders the boot configuration from the signed membership chain (the same
 # binary, -render; #66 B3), the boot mesh unit and its script, the three tools the script runs (ip, wg,
-# nft), the FAT driver the ESP is read with, one crypttab line, and the membership root it trusts
+# nft), the FAT driver the ESP is read with, a crypttab with no active line, and the membership root it trusts
 # (/usr/lib/regalia/root-key.json, a build input: deploy/baremetal/initrd/build-initrd.sh --root-key, #156).
 # The image is the same for every host: what differs per host comes at boot from the ESP: the measured
 # site document and the two TPM-sealed credentials as system credentials through systemd-stub, and the
@@ -39,7 +39,7 @@ check() {
         derror "regalia-unlock: libtss2-tcti-device is not installed: systemd could not unseal the boot credentials"
         return 1
     fi
-    # The module is two files: without its crypttab line the image would build and open nothing.
+    # The module is two files: its crypttab, with no active line, replaces any the build machine would give.
     if [ ! -s "${moddir:?}/crypttab" ]; then
         derror "regalia-unlock: $moddir/crypttab is missing: install the whole module directory"
         return 1
@@ -92,7 +92,7 @@ install() {
     for unit in regalia-boot-render.service regalia-unlock.service regalia-wg-boot.service; do
         inst_simple "${systemdsystemunitdir:?}/$unit"
     done
-    # The one crypttab line, the same on every host: the root partition is found by its GPT label. Nothing
+    # The crypttab with no active line, the same on every host: the generator below opens the root volume. Nothing
     # per host is taken from the machine that builds the image (not /etc/regalia, not its /etc/crypttab):
     # what differs per host comes as system credentials at boot (the units say which).
     # (in place of any other: dracut's crypt modules copy the build machine's in hostonly mode)

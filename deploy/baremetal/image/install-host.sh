@@ -22,7 +22,7 @@
 # the same space A has. The four usr partitions carry the spec's read-only flag (GPT attribute 60). The PARTUUIDs of
 # usr-a and usr-a-verity are what systemd-veritysetup-generator derives from `usrhash=` (the UKI's command line), so
 # the UKI finds its own /usr pair with no fstab; usr-b's are random until the updater writes B and sets B's.
-# PARTLABEL regalia-root is kept: the initrd's crypttab opens it (deploy/baremetal/initrd/dracut/90regalia-unlock).
+# The LUKS2 label regalia-root is what the initrd opens before genesis; after it, only the LUKS2 UUID (README.md).
 #
 # In order, refusing at the first failure, nothing written before step 3:
 #   1. the inputs: the UKI's sha256 is its record's signed.image_sha256; rootfs-build.json's "usr" is read whole (the
@@ -68,7 +68,7 @@
 #     operator compares the printed root hash and UKI digest with the ceremony's.
 #   * /var IS CONFIDENTIAL, NOT INTEGRITY-PROTECTED: LUKS2 keeps it secret, not unaltered (the design's limitation).
 #   * /var's PARTUUID is random: systemd-gpt-auto-generator mounts a var-type partition only if its UUID is derived
-#     from the machine ID, so it is opened and mounted by the initrd's crypttab (PARTLABEL=regalia-root) and fstab,
+#     from the machine ID, so it is opened by the initrd's own unit (regalia-cryptsetup-generator) and mounted by the UKI's command line,
 #     never by its type alone.
 #   * usr-b IS RESERVED, NOT CLEARED: only its first MiB (where erofs and verity keep their superblocks) is zeroed.
 #   * A MIRROR (--disk twice, #544) IS REFUSED: the verity layout on two disks would put the same PARTUUIDs on both,

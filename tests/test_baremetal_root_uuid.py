@@ -1,6 +1,6 @@
 """Tests for Option C (regalia-kms-dc7): LUKS2 UUID root identity in PCR-12-measured regalia.site.cred.
 
-Covers council conditions C1 (strict /dev/disk/by-uuid/<canonical lowercase uuid> match and dynamic
+Covers conditions C1 (strict /dev/disk/by-uuid/<canonical lowercase uuid> match and dynamic
 ask-password Id derivation), C2 (generator pinning and UKI cmdline invariants), and C3 (no label
 fallback once site.cred exists; site_advance preserves host UUID).
 """

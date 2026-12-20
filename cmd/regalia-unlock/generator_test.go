@@ -748,7 +748,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 		t.Fatalf("pin.Rdev = %q, want 254:6", pin.Rdev)
 	}
 
-	// Council (1): cryptsetup receives /dev/block/254:6 (never the by-uuid symlink).
+	// cryptsetup receives /dev/block/254:6 (never the by-uuid symlink).
 	var cmds [][]string
 	env.runCmd = func(args ...string) error {
 		cmds = append(cmds, append([]string(nil), args...))
@@ -761,7 +761,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 		t.Fatalf("expected cryptsetup attach on /dev/block/254:6, got %v", cmds)
 	}
 
-	// Council (1): agent opens /dev/block/254:6 and derives its ask-password request ID from it.
+	// The agent opens /dev/block/254:6 and derives its ask-password request ID from it.
 	openedPaths = nil
 	f, effective, err := openRootDeviceForAgent(testRootDevice, pinPath, env)
 	if err != nil {
@@ -778,7 +778,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 		t.Fatalf("askpass.RequestID = %q, want cryptsetup:/dev/block/254:6", got)
 	}
 
-	// Council (2): when the dm mapping's slave major:minor does NOT match the pin,
+	// When the dm mapping's slave major:minor does NOT match the pin,
 	// attachPinnedRootDevice MUST close the mapping (detach root) and refuse.
 	if err := os.RemoveAll(filepath.Join(sysfsRoot, "block", "dm-0", "slaves")); err != nil {
 		t.Fatal(err)

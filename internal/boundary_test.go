@@ -157,7 +157,7 @@ func TestDecisionPackagesDoNotImportBackendImplementations(t *testing.T) {
 }
 
 const (
-	// D-20261218-08: cmd/regalia-unlock is the standalone initrd boot-unlock binary (package main,
+	// cmd/regalia-unlock is the standalone initrd boot-unlock binary (package main,
 	// unimportable by cmd/regalia-kms). rootpin.go is the sole file exempted from the os/exec ban,
 	// strictly AST-pinned to a single exec.Command(cryptsetupBinary, ...) call.
 	rootpinExecExemptFile      = "cmd/regalia-unlock/rootpin.go"
@@ -181,7 +181,7 @@ var (
 		},
 	}
 
-	// D-20261218-18 / D-20261218-23: do not empty cmd.Env in rootpin.go (systemd-cryptsetup may need
+	// Do not empty cmd.Env in rootpin.go (systemd-cryptsetup may need
 	// systemd vars); instead ban environment mutation across all non-test Go files in the module
 	// (outside adapters/). Raw syscalls (e.g. syscall.Syscall/unix.Syscall) and //go:linkname stay
 	// out of scope of this AST guard.
@@ -579,7 +579,7 @@ func checkCryptsetupBinaryConst(root string) []string {
 // A local `gpg`, `sops` or `pkcs11-tool` invocation would be a production crypto path outside the
 // KMS — the exact thing ADR §1 removes, and the exact thing that is easy to add "just for this one
 // case". os/exec has no legitimate use in this service, except the single AST-pinned
-// systemd-cryptsetup call in cmd/regalia-unlock/rootpin.go (D-20261218-08).
+// systemd-cryptsetup call in cmd/regalia-unlock/rootpin.go.
 func TestNoPackageShellsOut(t *testing.T) {
 	for _, v := range checkNoPackageShellsOut(t, moduleRoot(t)) {
 		t.Error(v)
