@@ -1171,6 +1171,7 @@ class OnQemu(tub.OnSwtpm):
             self.chain = chain
         self.assertIn("missing site credential on an enrolled node: TPM anchor state is present; boot render refused", said)
         self.assertNotIn("[the test's time limit", said)
+        self.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
         self.assertNotRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
         no_shell(self, said)
