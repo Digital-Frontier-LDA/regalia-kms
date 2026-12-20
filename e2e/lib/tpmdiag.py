@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 
 LOG_LEVEL = 20
 KEEP_DIR = "/tmp/regalia-tpm-diagnostics"   # outlives a harness that removes its work directory; the CI action reads /tmp
@@ -29,7 +30,7 @@ def log_arg(path):
 
 
 def _evidence_dir(path):
-    """regalia-kms-257p: walk `path` one component at a time from "/" (the only trusted directory), holding each
+    """regalia-kms-257p: walk the absolute `path` one component at a time from "/" (the only trusted directory), holding each
     level by fd and descending through it, so a planted symlink anywhere in the chain — base or intermediate — is
     refused, never followed: an O_NOFOLLOW open of the leaf alone would let a symlinked ancestor redirect the
     mkdirs and the writes. Each level is created 0o700 (tolerating that it is already there), opened without
@@ -85,18 +86,22 @@ def _fresh_file(directory, dir_fd, base):
 
 
 def _copy(source, directory, dir_fd, base):
-    """Copy the open `source` to a fresh `base` in the held directory, COPY_PIECE bytes at a time. A copy that fails
-    part way is removed, so no incomplete log is left under the name the CI scans take for a whole one, and the failure
-    is raised; one that cannot be removed is named in it. Returns the name."""
+    """Copy the open `source` to a fresh `base` in the held directory, COPY_PIECE bytes at a time. A copy that stops
+    part way, on an interrupt too, is removed, so no incomplete log is left under the name the CI scans take for a whole
+    one, and what stopped it is raised again. One that cannot be removed is named: in the error raised, or on stderr when
+    the copy was stopped by anything but an OSError, which keeps its type. Returns the name."""
     file_fd, created = _fresh_file(directory, dir_fd, base)
     try:
         with os.fdopen(file_fd, "wb") as kept_file:
             shutil.copyfileobj(source, kept_file, COPY_PIECE)
-    except OSError as error:
+    except BaseException as error:
         try:
             os.unlink(created, dir_fd=dir_fd)
         except OSError as left:
-            raise RuntimeError("the evidence file %s/%s is incomplete (%s) and could not be removed: %s" % (directory, created, error, left)) from error
+            said = "the evidence file %s/%s is incomplete (%s) and could not be removed: %s" % (directory, created, str(error) or type(error).__name__, left)
+            if isinstance(error, OSError):
+                raise RuntimeError(said) from error
+            print(said, file=sys.stderr, flush=True)
         raise
     return created
 
@@ -112,6 +117,7 @@ def keep(files, label, root=KEEP_DIR, environ=None):
     environ = os.environ if environ is None else environ
     if not (environ.get("RUNNER_ENVIRONMENT") or environ.get("REGALIA_KEEP_TPM_LOGS") == "1"):
         return []
+    root = os.path.abspath(root)                # _evidence_dir walks from "/": a relative root belongs to the working directory
     kept = []
     for name, path in sorted(files.items()):
         if os.path.isfile(path):
@@ -133,7 +139,7 @@ def keep_deaths(evidence, label, root=KEEP_DIR, environ=None):
     environ = os.environ if environ is None else environ
     if not evidence or not (environ.get("RUNNER_ENVIRONMENT") or environ.get("REGALIA_KEEP_TPM_LOGS") == "1"):
         return None
-    directory = os.path.join(root, label)
+    directory = os.path.join(os.path.abspath(root), label)
     data = json.dumps(evidence, indent=1, sort_keys=True).encode()
     fd = _evidence_dir(directory)
     try:
