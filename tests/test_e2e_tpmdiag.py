@@ -5,6 +5,7 @@ by fd, so a pre-planted symlink anywhere in the chain — base, intermediate or 
 refused as well (the per-run directory is fresh; the CI scans keep the exact names, so a suffix would be kept
 nowhere), and close() keeps both the logs and the deaths, saying "evidence not kept" on stderr and finishing the
 teardown when it cannot."""
+import errno
 import os
 import sys
 import unittest
@@ -13,6 +14,48 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
 import tpmdiag  # noqa: E402
 import threenode  # noqa: E402  regalia-kms-257p: close() keeps the logs and the deaths
+
+
+class BoundedSource:
+    """An opened log that refuses to be read whole, and can fail once `fail_at` bytes were read."""
+    def __init__(self, data, fail_at=None):
+        self.data, self.fail_at, self.at, self.sizes, self.closed = data, fail_at, 0, [], False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *failure):
+        self.closed = True
+
+    def read(self, size=-1):
+        if size is None or size < 0 or size > 1 << 20:
+            raise AssertionError("the log is read whole, not in bounded pieces (size %s)" % size)
+        self.sizes.append(size)
+        if self.fail_at is not None and self.at >= self.fail_at:
+            raise OSError("injected read failure")
+        piece = self.data[self.at:self.at + size]
+        self.at += len(piece)
+        return piece
+
+
+class FullDisk:
+    """A file on a disk with `room` bytes left: what fits is really written, then the write fails."""
+    def __init__(self, file, room):
+        self.file, self.room = file, room
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *failure):
+        self.file.close()
+
+    def write(self, data):
+        fits = data[:self.room]
+        self.file.write(fits)
+        self.room -= len(fits)
+        if len(fits) < len(data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return len(data)
 
 
 class TpmDiag(unittest.TestCase):
@@ -164,6 +207,74 @@ class TpmDiag(unittest.TestCase):
         with open(root + "/run1/tpm.log") as f:
             self.assertEqual(f.read(), "first\n")                                                          # the existing target is untouched
         self.assertEqual(os.listdir(root + "/run1"), ["tpm.log"])
+
+    LOG = (bytes(range(256)) * 782)[:200_003]                          # every byte value, several pieces and a short tail
+
+    def a_run(self):
+        """One real, empty log in a fresh directory: (the directory, the log's path, the kept root, CI's environment)."""
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        log = os.path.join(d, "tpm.log")
+        with open(log, "wb"):
+            pass
+        return d, log, d + "/kept", {"RUNNER_ENVIRONMENT": "github-hosted"}
+
+    def test_keep_copies_a_long_log_in_bounded_pieces(self):
+        """regalia-kms-257p: a level-20 log grows with the run, so it is never held in memory whole."""
+        _, log, root, ci = self.a_run()
+        source = BoundedSource(self.LOG)
+        with mock.patch.object(tpmdiag, "open", lambda path, mode: source, create=True):
+            kept = tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ=ci)
+        self.assertEqual(kept, [root + "/run1/tpm.log"])
+        with open(kept[0], "rb") as f:
+            self.assertEqual(f.read(), self.LOG)
+        self.assertGreater(len(source.sizes), 3, "the log was not read in several pieces: this checks nothing")
+        self.assertTrue(source.closed)
+
+    def test_keep_keeps_an_empty_log(self):
+        _, log, root, ci = self.a_run()
+        kept = tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ=ci)
+        self.assertEqual(kept, [root + "/run1/tpm.log"])
+        self.assertEqual(os.path.getsize(kept[0]), 0)
+
+    def test_a_read_that_fails_part_way_leaves_no_incomplete_log(self):
+        """The CI action uploads what it finds by name: half a log there would read as the whole one."""
+        _, log, root, ci = self.a_run()
+        source = BoundedSource(self.LOG, fail_at=100_000)
+        with mock.patch.object(tpmdiag, "open", lambda path, mode: source, create=True):
+            with self.assertRaisesRegex(OSError, "injected read failure"):
+                tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ=ci)
+        self.assertGreater(len(source.sizes), 1, "the first read failed: no piece was written before it")
+        self.assertEqual(os.listdir(root + "/run1"), [])
+        self.assertTrue(source.closed)
+
+    def test_a_write_that_fails_leaves_no_incomplete_log_and_the_earlier_ones_whole(self):
+        d, log, root, ci = self.a_run()
+        with open(log, "wb") as f:
+            f.write(self.LOG)
+        first = os.path.join(d, "first.log")
+        with open(first, "wb") as f:
+            f.write(b"first\n")
+        fdopen = os.fdopen
+        with mock.patch.object(tpmdiag.os, "fdopen", lambda fd, mode: FullDisk(fdopen(fd, mode), 100_000)):
+            with self.assertRaisesRegex(OSError, "No space left"):
+                tpmdiag.keep({"a/tpm.log": first, "b/tpm.log": log}, "run1", root=root, environ=ci)
+        with open(root + "/run1/a/tpm.log", "rb") as f:
+            self.assertEqual(f.read(), b"first\n")
+        self.assertEqual(os.listdir(root + "/run1/b"), [])
+
+    def test_an_incomplete_log_that_cannot_be_removed_is_named(self):
+        _, log, root, ci = self.a_run()
+        with open(log, "wb") as f:
+            f.write(self.LOG)
+        fdopen = os.fdopen
+        with mock.patch.object(tpmdiag.os, "fdopen", lambda fd, mode: FullDisk(fdopen(fd, mode), 100_000)), \
+                mock.patch.object(tpmdiag.os, "unlink", side_effect=PermissionError("injected removal failure")):
+            with self.assertRaises((OSError, RuntimeError)) as caught:
+                tpmdiag.keep({"tpm.log": log}, "run1", root=root, environ=ci)
+        for words in (root + "/run1/tpm.log", "incomplete", "No space left", "injected removal failure"):
+            self.assertIn(words, str(caught.exception))
 
     def test_keep_deaths_refuses_a_planted_symlink_at_the_deaths_path(self):
         import tempfile
