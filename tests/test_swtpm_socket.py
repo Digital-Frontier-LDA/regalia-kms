@@ -240,6 +240,70 @@ class SwtpmSocketTests(unittest.TestCase):
                 finally:
                     dummy.doCleanups()
 
+    def test_the_privileged_setups_start_and_restart_their_simulators(self):
+        """They need root, so few runs reach them: here up to the first TPM command, then a reboot. The owner's borrows
+        the peers' start and reboot."""
+        from tests import test_baremetal_owner_unlock, test_baremetal_p11sign, test_baremetal_unlock
+
+        class Reached(Exception):
+            pass
+
+        self.stand_in()
+        for module in (test_baremetal_unlock, test_baremetal_owner_unlock):
+            with self.subTest(module.__name__):
+                case = module.OnSwtpm()
+                self.addCleanup(case.doCleanups)
+                with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(module.shutil, "which", return_value="/found"), \
+                        mock.patch.multiple(test_baremetal_p11sign, PyKCS11=True, SOFTHSM="/found"), \
+                        mock.patch.object(case, "on", side_effect=Reached), self.assertRaises(Reached):
+                    case.setUp()
+                first = case.tpms["a"]
+                with mock.patch.object(case, "on"), mock.patch.object(case, "measure"):
+                    case.reboot("a", "an image")
+                self.assertEqual((first.proc.returncode, case.tpms["a"].proc.poll()), (0, None))
+                self.assertTrue(case.doCleanups())
+                self.assertEqual((case.tpms["a"].proc.returncode, os.path.exists(case.d)), (0, False))
+
+    def test_a_helper_test_that_fails_removes_nothing_under_a_running_simulator(self):
+        """This file's own set_up: a failure before the stop, and an exit that is not seen."""
+        outer = self
+
+        class Failing(SwtpmSocketTests):
+            def runTest(self):
+                self.stand_in()
+                self.dirs = self.set_up(dummy := unittest.TestCase())
+                self.swtpm = start_swtpm(dummy, *self.dirs)
+                self.dirs = self.swtpm.dirs
+                if self.unseen:
+                    patch = mock.patch.object(self.swtpm.proc, "wait", side_effect=PermissionError("its state cannot be read"))
+                    patch.start()
+                    outer.addCleanup(patch.stop)
+                self.fail("before the stop")
+
+        real = helper.shutil.rmtree
+        for unseen in (False, True):
+            with self.subTest(unseen=unseen):
+                case, result, early = Failing(), unittest.TestResult(), []
+                case.unseen = unseen
+
+                def rmtree(d, *a, case=case, early=early):
+                    if d in getattr(case, "dirs", ()) and case.swtpm.proc.returncode is None:
+                        early.append(d)
+                    real(d, *a)
+
+                with mock.patch.object(helper.shutil, "rmtree", rmtree):
+                    case.run(result)
+                mock.patch.stopall()
+                try:
+                    self.assertIn("before the stop", result.failures[0][1])
+                    self.assertEqual(early, [])
+                    self.assertEqual([os.path.isdir(d) for d in case.dirs], [unseen, unseen])
+                    self.assertEqual(bool(result.errors), unseen)     # what was kept is reported
+                finally:
+                    self.forget(case.swtpm)
+                    for d in case.dirs:
+                        real(d, True)
+
     def test_a_directory_that_cannot_be_removed_is_reported(self):
         def busy(path, ignore_errors=False, **_):
             if not ignore_errors:

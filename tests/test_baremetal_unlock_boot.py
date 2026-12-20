@@ -610,7 +610,8 @@ class PreGenesisFixture(unittest.TestCase):
 
             fixture = OnQemu()
             fixture.d, fixture.m1 = directory, {}
-            fixture.tcti, fixture.pids = {"a": "synthetic"}, {"a": 123}
+            guest_tpm = Mock()
+            fixture.tcti, fixture.tpms = {"a": "synthetic"}, {"a": guest_tpm}
             fixture.partition = Mock(return_value=("/dev/loop-test", "/dev/loop-testp1"))
             fixture.network = Mock()
             fixture.on = Mock()
@@ -619,10 +620,12 @@ class PreGenesisFixture(unittest.TestCase):
             # Exercise the real QEMU setup and ESP writer over an ordinary directory.
             with (patch.object(sys.modules[__name__], "BOOT", directory),
                   patch.object(sys.modules[__name__], "run", return_value=Mock(stdout="YWJj", returncode=0)),
-                  patch.object(tub.OnSwtpm, "setUp"), patch.object(os, "kill"),
+                  patch.object(tub.OnSwtpm, "setUp"),
                   patch.object(membership, "HighWater") as high_water,
                   patch.object(membership, "accept_chain"), patch.object(membership.Store, "_digests")):
                 fixture.setUp()
+                guest_tpm.stop.assert_called_once_with()    # its state is QEMU's from here on
+                self.assertEqual(fixture.tpms, {})
                 self.assertEqual(fixture.esp({}), {})
 
             with self.subTest(evidence="TPM"):
