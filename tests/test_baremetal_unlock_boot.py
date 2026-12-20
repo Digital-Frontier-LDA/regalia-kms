@@ -313,7 +313,8 @@ def root_pin(said):
 def attach_unit(said):
     """What systemd says of the attach unit on the running host, from e2e-report; None if it did not answer."""
     found = re.search(r"REGALIA-E2E-ATTACH unit:([^\r\n]*)", said)
-    return dict(field.split("=", 1) for field in found[1].split() if "=" in field) if found else None
+    fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field) if found else {}
+    return fields if "LoadState" in fields else None
 
 
 def root_slaves(said):
@@ -1438,8 +1439,9 @@ class OnQemu(tub.OnSwtpm):
         # boot 7b (regalia-kms-dc7, C2): LIVE simultaneous LUKS2 UUID collision. Both the guest's real root
         # partition (vda6) and the second LUKS2 disk (vdb, attacker passphrase, no peer tokens) carry the
         # SAME enrolled LUKS2 UUID at the same time — do NOT displace the real disk's UUID. Assert from LIVE
-        # metadata (systemctl show of the attach unit via REGALIA-E2E-ATTACH, /sys/block/dm-*/slaves via
-        # REGALIA-E2E-ROOT-SLAVES, and /run/regalia-root-device via REGALIA-E2E-ROOT-PIN), not from a
+        # metadata (/sys/block/dm-*/slaves via REGALIA-E2E-ROOT-SLAVES, /run/regalia-root-device via
+        # REGALIA-E2E-ROOT-PIN, and the verify unit's journal line; the attach unit is not loaded after switch-root,
+        # so REGALIA-E2E-ATTACH only shows that systemd was asked and answered), not from a
         # hard-coded wrapper log: whichever disk udev picked, either the real disk unlocks (with live pin
         # and dm slave matching the real disk, never vdb) or the plant refuses with live in-initrd mapper
         # evidence before any bounded wait expires, and an answer NEVER reaches the plant.
@@ -1462,7 +1464,7 @@ class OnQemu(tub.OnSwtpm):
         if "REGALIA-E2E-ROOT-UP root=yes" in said:
             # udev picked the real disk: live metadata must prove which disk was pinned (the pin file),
             # the mapping's slave maj:min, the post-attach verify unit, and that all equal the real disk.
-            self.assertIn("REGALIA-E2E-ATTACH unit:", said)
+            self.assertIsNotNone(attach_unit(said), "systemd did not answer for the attach unit")
             pin = root_pin(said)
             self.assertIsNotNone(pin, "missing live REGALIA-E2E-ROOT-PIN line")
             self.assertEqual(pin, real_pin)

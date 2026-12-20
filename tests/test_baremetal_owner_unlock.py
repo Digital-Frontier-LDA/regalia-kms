@@ -1295,6 +1295,7 @@ class OnSwtpm(unittest.TestCase):
 
     from tests.test_baremetal_unlock import OnSwtpm as _Peers
     start, reboot, measure, on, pcr, native = _Peers.start, _Peers.reboot, _Peers.measure, _Peers.on, _Peers.pcr, _Peers.native
+    uuid_device = _Peers.uuid_device
     del _Peers
 
     def setUp(self):

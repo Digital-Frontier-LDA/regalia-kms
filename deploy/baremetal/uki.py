@@ -120,8 +120,8 @@ KEY_BITS = 2048
 KEY_SOURCES = ("file", "engine:pkcs11", "fd")      # fd: the offline keys from offline-keys.py (ADR-0002 D28, keyfd.py)
 MAX_IMAGE = 512 * 1024 * 1024
 # Words that have no place on a KMS host's command line. NOT a review: it catches the obvious.
-#   rd.luks*, luks*   every form, rd.luks=0 included: the root volume is opened from the image's crypttab
-#                     through the unlock client's socket, and no command-line word may change how
+#   rd.luks*, luks*   every form, rd.luks=0 included: the root volume is opened by the unit regalia-cryptsetup-generator
+#                     writes, and no command-line word may change how
 #   rd.break, rd.shell, systemd.debug_shell, init=, systemd.unit=, emergency, rescue, single
 #                     a shell or another target before the disk is judged (also dracut's older
 #                     spellings rdbreak and rdshell, which its getarg still reads)
@@ -174,7 +174,7 @@ CMDLINE_HARDENING = r"(rd\.shell|(rd\.)?systemd\.debug[-_]shell)=(0|no|false|off
 # recovery key or the unlock client opens, is infinite (fstab-generator writes it from rootflags= as
 # JobRunningTimeoutSec=infinity on that device; 0 is infinity). Without it systemd's default 90 s would end
 # in emergency, and so in a reboot, under an operator still typing (#70). The partition's own wait is
-# crypttab's x-systemd.device-timeout=0. rootflags= is compared as ONE key: an image that needs other
+# infinite too, by the drop-in regalia-cryptsetup-generator writes for its device unit. rootflags= is compared as ONE key: an image that needs other
 # root mount flags puts them in this same word, comma-separated.
 # UNDER root=tmpfs (#61) / is a tmpfs, which waits for no device, so rootflags= no longer bounds anything and is no
 # longer required (a word that carries it is harmless: fstab-generator passes x-systemd.* to no filesystem). The volume
@@ -184,8 +184,8 @@ CMDLINE_HARDENING = r"(rd\.shell|(rd\.)?systemd\.debug[-_]shell)=(0|no|false|off
 # host rather than handing a program an I/O error and running on half-verified (systemd-veritysetup sets the option
 # only when asked). With usrhash= (exactly one, 64 hex: cmdline_text) these three come from the /usr record, never
 # from --cmdline (image_cmdline).
-# VAR_MOUNT (#61 K61V-4): /var is the LUKS2 volume the initrd's crypttab opens as /dev/mapper/root (PARTLABEL
-# regalia-root, 90regalia-unlock), mounted BY THE INITRD at /sysroot/var: systemd-fstab-generator reads
+# VAR_MOUNT (#61 K61V-4): /var is the LUKS2 volume the initrd opens as /dev/mapper/root (the unit that
+# regalia-cryptsetup-generator writes, 90regalia-unlock), mounted BY THE INITRD at /sysroot/var: systemd-fstab-generator reads
 # systemd.mount-extra= in the initrd and, with x-initrd.mount, prefixes /sysroot and orders the mount before
 # initrd-fs.target (systemd 257, src/fstab-generator: add_mounts_from_cmdline, mount_in_initrd). So PID 1 starts with
 # /var there: the machine ID kept on it (etc-inventory.txt [boot]) is read before any unit. After switch-root the
