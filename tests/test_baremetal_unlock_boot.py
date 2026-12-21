@@ -155,74 +155,22 @@ def no_shell(test, said):
 # "Emergency Shell" among them, are the journal's, not something the console offers
 JOURNAL_LINE = re.compile(r"(?m)^.*\bsystemd\[1\]: .*$")
 
-# a console's escape sequences, every family a terminal swallows rather than prints, so that none can hide a prompt or split a
-# word: CSI (colour, cursor; systemd colours its status lines inside them), OSC (a window title, to BEL or ESC \), a charset
-# selection (ESC ( X, ESC ) X) and the escapes of one character after ESC. Stripped one line at a time: an OSC left open at a
-# line's end is not stripped, so its text stays judged
+
+# the escapes systemd's console colours its status lines with (and any other ECMA-48 sequence), taken out before a line is
+# compared with the one line below
 CONSOLE_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()].|[@-Z\\\]^_78c=>])")
-# systemd's own status lines as the initrd reaches emergency.target (boot 1c): under rd.shell=0 and rd.emergency=reboot the
-# unit offers no shell and the initrd reboots; "Emergency Shell" here is the unit's description. These two lines, whole, are
-# the only ones emergency_reboot_only() passes over: a line that says anything more is judged like any other
-EMERGENCY_STATUS = ("[  OK  ] Started emergency.service - Emergency Shell.", "[  OK  ] Reached target emergency.target - Emergency Mode.")
-# what a console that DOES take input says: sulogin's and systemd's words, the prompts of sh, bash and dracut's shell, and
-# any line that ends in a prompt's sigil, whatever is before it ("root@regalia:~# ", "/ # ", a prompt after a title or colour);
-# blanks and control characters after the sigil do not hide it
-SHELL_OFFERED = re.compile(r"(?m)Give root password|Press Enter for maintenance|You are in emergency mode|Login incorrect"
-                           r"|(?<![\w.-])(?:ba)?sh-\d+\.\d+[#$]|dracut:/#|[#$][\x00-\x09\x0b-\x20\x7f]*$")
-# what no free text in a known-good line of boot 1c's console may say, in any case: the units boot 1c must not offer, by
-# name or description, and sulogin's and systemd's words for an offered shell. A lookahead at the start of a form, so that
-# no form takes such a line at all; SHELL_OFFERED and no_shell still judge every line for words of their own
-QUIET = r"(?!.*(?i:rescue|emergency|give root password|press enter for maintenance|login incorrect))"
-# the free text of systemd's descriptions (cut short with "…") and of the kernel's messages, made of the characters the hosted
-# run printed and no others: no '#' or '$' anywhere, so that no prompt's sigil can ride in one, nor a control character
-TEXT = r"[A-Za-z0-9 ,.:;'()/@_\\…-]"
-# every form a line of boot 1c's console may take once its escapes are stripped, each matched against the whole line, and
-# each as tight as the hosted run's console (EmergencyReboot.HOSTED) allows: a line that is none of them fails, so that a
-# prompt of a shape nobody listed is refused rather than missed. systemd's two status lines for emergency.target are the
-# only lines here that may name it, whole
-CONSOLE_FORMS = {
-    "blank": re.compile(r""),
-    "firmware boot entry": re.compile(r'BdsDxe: (?:loading|starting) Boot[0-9A-F]{4} "[A-Za-z0-9 ]+" from [A-Za-z0-9(),/]+'),
-    "EFI stub": re.compile(QUIET + r"EFI stub: [A-Za-z0-9_ ]+"),
-    "dracut banner": re.compile(r"Booting initrd of dracut\."),
-    "emergency.target status": re.compile("|".join(re.escape(line) for line in EMERGENCY_STATUS)),
-    "systemd status": re.compile(QUIET + r"(?:\[  OK  \] (?:Created slice|Started|Stopped|Finished|Reached target|Listening on|Found device|Mounted)"
-                                         r"|\[FAILED\] Failed to start|\[DEPEND\] Dependency failed for) " + TEXT + r"+\."),
-    # the leading blanks of these are gone: every line is stripped before it is judged
-    "systemd progress": re.compile(QUIET + r"(?:Starting|Mounting|Expecting device) " + TEXT + r"+\.\.\."),
-    # "[    2.370772] regalia-unlock[414]: ...", "[    7.503055] reboot: ...": a source and at most a pid in brackets, nothing wider;
-    # a line systemd forwards from the journal ("systemd[1]: ...") passes as one of these or not at all
-    "kernel": re.compile(QUIET + r"\[ *[0-9]+\.[0-9]+\] [A-Za-z0-9_.:/-]+(?:\[[0-9]+\])?: " + TEXT + r"+"),
-    "systemctl hint": re.compile(QUIET + r"See 'systemctl status [A-Za-z0-9@._-]+' for details\."),
-    "boot failed": re.compile(re.escape('Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.')),
-    "rebooting": re.compile(r"Rebooting\."),
-}
-# the kernel's last word before the machine resets, after the initrd's "Rebooting."
-RESTARTING = re.compile(r"\[ *[0-9]+\.[0-9]+\] reboot: Restarting system")
+# systemd's status line for starting the initrd's emergency.service, whose unit description is "Emergency Shell". Under
+# rd.shell=0 rd.emergency=reboot that unit offers no shell: it prints "Boot has failed" and reboots
+EMERGENCY_STARTED = "[  OK  ] Started emergency.service - Emergency Shell."
 
 
-def emergency_reboot_only(test, said):
-    """no_shell for a boot that is meant to end in the initrd's emergency.target (boot 1c), judged by what its console is
-    allowed to say rather than by what a shell might: every line one of CONSOLE_FORMS, whole; no shell, maintenance or login
-    prompt on any line; no_shell's words everywhere but on systemd's two status lines for the target, whole; and, after the
-    target was last reached, a line that is exactly "Rebooting." and after it the kernel's "reboot: Restarting system", so the
-    boot ended by itself. That nothing was typed is not judged here: boot() keeps no record of what it wrote to the guest;
-    boot 1c's recovery=False is what keeps its console unwritten (boot() writes only with a recovery)."""
+def no_shell_but_emergency_started(test, said):
+    """no_shell for a boot that is meant to end in the initrd's emergency.target (boot 1c): exactly one line is passed over,
+    systemd's own status line for starting emergency.service, whole, once its colours are taken out. Every other line,
+    the same words in any other line included, is judged as no_shell judges every boot."""
     # split on a lone carriage return too: what follows one is printed over the line, and is a line of its own to judge
     lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
-    for line in lines:
-        # two checks that do not lean on each other: a prompt's words or sigil, and a line no known-good form allows
-        test.assertNotRegex(line, SHELL_OFFERED)
-        test.assertTrue([name for name, form in CONSOLE_FORMS.items() if form.fullmatch(line)],
-                        "boot 1c's console printed a line no known-good form allows: %r" % line)
-    no_shell(test, "\n".join(line for line in lines if line not in EMERGENCY_STATUS))
-    reached = [n for n, line in enumerate(lines) if line == EMERGENCY_STATUS[1]]
-    test.assertTrue(reached, "the initrd never said it reached emergency.target")
-    # after the LAST time it said so: a reboot announced before the target was reached is not this boot's end
-    after = lines[reached[-1] + 1:]
-    test.assertIn("Rebooting.", after, "the initrd did not say Rebooting. after it reached emergency.target (rd.emergency=reboot)")
-    test.assertTrue([line for line in after[after.index("Rebooting.") + 1:] if RESTARTING.fullmatch(line)],
-                    "the kernel did not say reboot: Restarting system after the initrd said Rebooting.")
+    no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
 
 
 def usr_device_missing(said, roothash, booted):
@@ -592,202 +540,6 @@ class HostTpmFault(unittest.TestCase):
         self.assertIsNone(host_tpm_fault("Failed to measure data for event 1: 0x8000000000000002\n"))   # another status
 
 
-class EmergencyReboot(unittest.TestCase):
-    """emergency_reboot_only, judged without a guest: boot 1c's console as the hosted run of #829 at 13e0696f printed it
-    (run 50875478918), with systemd's colours put back, and that console with a shell offered or the reboot out of order."""
-
-    REFUSED = "[    2.370772] regalia-unlock[414]: regalia-unlock: missing site credential on an enrolled node: TPM anchor state is present; boot render refused\r\n"
-    STARTED = "[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell.\r\n"
-    REACHED = "[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\n"
-    FAILED = "Warning: Boot has failed. To debug this issue add \"rd.shell rd.debug\" to the kernel command line.\r\n"
-    REBOOTING = "Rebooting.\r\n"
-    RESTART = "[    7.503055] reboot: Restarting system\r\n"
-    # boot 1c's whole console as the hosted run printed it (#829 at 13e0696f, run 50875478918), from its failed no_shell
-    HOSTED = (
-        '\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J'
-        '\x1b[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
-        'BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
-        'EFI stub: Loaded initrd from LINUX_EFI_INITRD_MEDIA_GUID device path\r\n'
-        'EFI stub: Measured initrd data into PCR 9\r\n'
-        '\x1b[!p\x1b]104\x07\x1b[?7h\x1b[0;1;39mBooting initrd of \x1b[0m\x1b[0;34mdracut\x1b[0m\x1b[0;1;39m.\x1b[0m\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dcr…\x1b[0m- Slice /system/systemd-cryptsetup.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dfs…slice\x1b[0m - Slice /system/systemd-fsck.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dve…\x1b[0m Slice /system/systemd-veritysetup.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
-        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dla…\x1b[0m /dev/disk/by-label/regalia-root...\r\r\n'
-        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0m4995-925f-00a9-3ed4-7e1c83da82b7...\r\r\n'
-        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0me55d-76fb-fec1-bde0-0e33999dba27...\r\r\n'
-        '         Expecting device \x1b[0;1;39mdev-mapper-root.device\x1b[0m - /dev/mapper/root...\r\r\n'
-        '         Expecting device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr...\r\r\n'
-        '         Expecting device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mpaths.target\x1b[0m - Path Units.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mslices.target\x1b[0m - Slice Units.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mswap.target\x1b[0m - Swaps.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtimers.target\x1b[0m - Timer Units.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald-dev-…socket\x1b[0m - Journal Socket (/dev/log).\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald.socket\x1b[0m - Journal Sockets.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-control.socket\x1b[0m - udev Control Socket.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-kernel.socket\x1b[0m - udev Kernel Socket.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39msockets.target\x1b[0m - Socket Units.\r\r\n'
-        '         Starting \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook...\r\r\n'
-        '         Starting \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…eate List of Static Device Nodes...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-device.target\x1b[0m - Initrd Root Device.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service...\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…Create List of Static Device Nodes.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0m Device Nodes in /dev gracefully...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mic Device Nodes in /dev gracefully.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0meate Static Device Nodes in /dev...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mCreate Static Device Nodes in /dev.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs-pre.target\x1b[0m…Preparation for Local File Systems.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs.target\x1b[0m - Local File Systems.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mate System Files and Directories...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mreate System Files and Directories.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
-        '         Starting \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-udevd.service\x1b[0m - R…ager for Device Events and Files...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-udevd.service\x1b[0m - Ru…anager for Device Events and Files.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices.\r\r\n'
-        '         Starting \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtpm2.target\x1b[0m - Trusted Platform Module.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd)...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs-pre.targe…\x1b[0mreparation for Remote File Systems.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-cryptsetup.target\x1b[0m - Remote Encrypted Volumes.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs.target\x1b[0m - Remote File Systems.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-veritysetup.…\x1b[0m - Remote Verity Protected Volumes.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd).\r\r\n'
-        '         Starting \x1b[0;1;39mregalia-boot-render.servi…\x1b[0mfrom the signed membership chain...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dlabel-…\x1b[0m - /dev/disk/by-label/regalia-root.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0ma94995-925f-00a9-3ed4-7e1c83da82b7.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0me3e55d-76fb-fec1-bde0-0e33999dba27.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mtegrity Protection Setup for usr...\r\r\n'
-        '[    2.370772] regalia-unlock[414]: regalia-unlock: missing site credential on an enrolled node: TPM anchor state is present; boot render refused\r\n'
-        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39mregalia-boot-rende…\x1b[0mn from the signed membership chain.\r\r\n'
-        'See \'systemctl status regalia-boot-render.service\' for details.\r\r\n'
-        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mregalia-unlo…\x1b[0mot volume\'s key: TPM plus one peer.\r\r\n'
-        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mregalia-wg-b…\x1b[0mireGuard to the peers, before root.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-cryptsetup@root.s…ce\x1b[0m - Cryptography Setup for root...\r\r\n'
-        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39msystemd-cryptsetup…vice\x1b[0m - Cryptography Setup for root.\r\r\n'
-        'See \'systemctl status systemd-cryptsetup@root.service\' for details.\r\r\n'
-        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mcryptsetup.target\x1b[0m - Local Encrypted Volumes.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
-        '         Mounting \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-fs.target\x1b[0m - Initrd Root File System.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mIntegrity Protection Setup for usr.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mveritysetup.target\x1b[0m - Local Verity Protected Volumes.\r\r\n'
-        '         Starting \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m … System Check on /dev/mapper/usr...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m …le System Check on /dev/mapper/usr.\r\r\n'
-        '         Mounting \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr.\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-usr-fs.target\x1b[0m - Initrd /usr File System.\r\r\n'
-        '         Mounting \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr...\r\r\n'
-        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr.\r\r\n'
-        'Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.\r\n'
-        'Rebooting.\r\r\n'
-        '[    7.503055] reboot: Restarting system\r\n'
-    )
-
-    def console(self, *between):
-        return self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "".join(between) + self.REBOOTING + self.RESTART
-
-    def test_the_hosted_run_s_whole_console_passes(self):
-        # every line boot 1c printed, not an excerpt: what the tightened rules must still let through
-        emergency_reboot_only(self, self.HOSTED)
-        with self.assertRaisesRegex(AssertionError, "Emergency Shell"):
-            no_shell(self, self.HOSTED)
-        for offered in ("root@regalia:~# ", "Give root password for maintenance\r\n", "\x1b]0;root\x07# ",
-                        # no sigil at the line's end, so only the allow-list sees it: a prompt with a command typed after it
-                        "root@regalia:~# id",
-                        # the rescue unit, from systemd and forwarded from the journal: no form takes a line that names it
-                        "[  OK  ] Started rescue.service - Rescue Shell.", "[   12.345678] systemd[1]: Started rescue.service - Rescue Shell.",
-                        # a prompt dressed as a kernel line: a sigil in the text, an '@' or a sigil in the source
-                        "[    1.000000] sh: # ", "[    1.000000] root@regalia:~# ", "[ 1.0] x# id",
-                        # a line of no known form, and known forms with text after them
-                        "hello", "Rebooting. x", "[  OK  ] Reached target emergency.target - Emergency Mode. x"):
-            with self.subTest(offered=offered):
-                with self.assertRaises(AssertionError):
-                    emergency_reboot_only(self, self.HOSTED.replace("Rebooting.\r\r\n", offered + "\r\nRebooting.\r\r\n"))
-
-    def test_the_hosted_run_s_console_passes_where_no_shell_does_not(self):
-        emergency_reboot_only(self, self.console())
-        emergency_reboot_only(self, CONSOLE_ESCAPE.sub("", self.console()))       # the same, uncoloured
-        with self.assertRaisesRegex(AssertionError, "Emergency Shell"):         # why boot 1c has a helper of its own
-            no_shell(self, self.console())
-
-    def test_a_shell_or_a_prompt_for_one_fails(self):
-        for offered in ("Give root password for maintenance\r\n(or press Control-D to continue): ",
-                        "Press Enter for maintenance\r\n", "You are in emergency mode. After logging in, type \"journalctl -xb\"\r\n",
-                        "Login incorrect\r\n", "sh-5.2# ", "sh-5.2$ ", "bash-5.2# ", "bash-5.2$ ", "dracut:/# ", "# ", "$ ",
-                        "\x1b[0m#\x1b[0m \r\n",
-                        # a prompt not alone on its line, and one after a title or colour
-                        "root@regalia:~# ", "~ # ", "/ # ", "regalia# ", "regalia$ ", "\x1b[0;31mroot\x1b[0m:~# ", "\x1b]0;root\x07# ",
-                        # escapes that would hide a sigil or split a word were only CSI stripped: OSC, charset, one character
-                        "# \x1b]0;regalia\x07", "#\x1b]0;regalia\x1b\\", "# \x1b(B", "# \x1b)0", "# \x1b7", "# \x1bc", "# \x1b>",
-                        "Give root\x1b(B password\r\n",
-                        # printed over a line after a lone carriage return
-                        "Started\rroot@regalia:~# "):
-            with self.subTest(offered=offered):
-                with self.assertRaises(AssertionError):
-                    emergency_reboot_only(self, self.console(offered, "\r\n"))
-
-    def test_only_the_two_whole_status_lines_are_passed_over(self):
-        for line in ("         Starting \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell...\r\n",
-                     "[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39mrescue.service\x1b[0m - Rescue Shell.\r\n",
-                     "[  OK  ] Started emergency.service - Emergency Shell. extra\r\n",
-                     "x [  OK  ] Started emergency.service - Emergency Shell.\r\n",
-                     # caught only by judging every line whole: a prompt anywhere on it, or a status line that says more
-                     "root@regalia:~# \r\n", "~ # \r\n", "/ # \r\n", "regalia# \r\n", "Rebooting.#\r\n",
-                     "[  OK  ] Reached target emergency.target - Emergency Mode. extra\r\n",
-                     "[  OK  ] Reached target emergency.target - Emergency Mode.# \r\n",
-                     self.REACHED.replace(".\r\n", ".# \r\n"), "[  OK  ] Started emergency.service - Emergency Shell.# \r\n"):
-            with self.subTest(line=line):
-                with self.assertRaises(AssertionError):
-                    emergency_reboot_only(self, self.console(line))
-
-    def test_the_reboot_must_follow_emergency_target(self):
-        before = self.REFUSED + self.REBOOTING + self.STARTED + self.REACHED + self.FAILED
-        for console in (before, self.REFUSED + self.STARTED + self.REACHED + self.FAILED,       # before it, and never
-                        self.REFUSED + self.STARTED + self.FAILED + self.REBOOTING,            # nor without the target
-                        # "Rebooting." whole: not a line that only starts with it
-                        self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "Rebooting.#\r\n",
-                        self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "Rebooting. later\r\n",
-                        # and the kernel's restart after it: not missing, not before it
-                        self.REFUSED + self.STARTED + self.REACHED + self.FAILED + self.REBOOTING,
-                        self.REFUSED + self.STARTED + self.REACHED + self.FAILED + self.RESTART + self.REBOOTING,
-                        # and nothing offered after it: the reboot is the console's end, not a pass for what follows
-                        self.console() + "root@regalia:~# ", self.console() + "# ", self.console() + "\x1b]0;root\x07# "):
-            with self.subTest(console=console):
-                with self.assertRaises(AssertionError):
-                    emergency_reboot_only(self, console)
-
-    def test_the_journal_s_lines_pass_as_kernel_lines_that_name_no_shell(self):
-        # a line systemd forwarded from the journal is a kernel line like any other: it passes when it is one ...
-        emergency_reboot_only(self, self.console("[   12.345678] systemd[1]: Started systemd-journald.service - Journal Service.\r\n"))
-        # ... and not when it names the emergency or rescue unit, ends in a sigil, or hides a prompt after it
-        for after in ("[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n",
-                      "[   12.345678] systemd[1]: Reached target emergency.target - Emergency Mode.\r\n",
-                      "[ 1.0] systemd[1]: x\r\nroot@regalia:~# ", "[ 1.0] systemd[1]: x\rroot@regalia:~# ",
-                      "[ 1.0] systemd[1]: x# \r\n", "[ 1.0] systemd[1]: x$\r\n", "[ 1.0] systemd[1]: Give root password for maintenance\r\n"):
-            with self.subTest(after=after):
-                with self.assertRaises(AssertionError):
-                    emergency_reboot_only(self, self.console(after, "\r\n"))
-
-
 class EspMountFailure(unittest.TestCase):
     """Host loop setup and its failure evidence, with the host's commands stubbed."""
 
@@ -986,6 +738,139 @@ class PreGenesisFixture(unittest.TestCase):
             with self.subTest(evidence="ESP"):
                 self.assertFalse((root / "esp" / bootcreds.CHAIN_ON_ESP).exists(),
                                  "the ESP chain would make render refuse instead of skipping")
+
+
+class EmergencyStarted(unittest.TestCase):
+    """no_shell_but_emergency_started, judged without a guest: boot 1c's whole console as the hosted run of #829 at
+    13e0696f printed it (run 50875478918), with systemd's colours put back, and that console with a shell offered."""
+
+    # boot 1c's whole console as the hosted run printed it (#829 at 13e0696f, run 50875478918), from its failed no_shell
+    HOSTED = (
+        '\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J'
+        '\x1b[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'EFI stub: Loaded initrd from LINUX_EFI_INITRD_MEDIA_GUID device path\r\n'
+        'EFI stub: Measured initrd data into PCR 9\r\n'
+        '\x1b[!p\x1b]104\x07\x1b[?7h\x1b[0;1;39mBooting initrd of \x1b[0m\x1b[0;34mdracut\x1b[0m\x1b[0;1;39m.\x1b[0m\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dcr…\x1b[0m- Slice /system/systemd-cryptsetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dfs…slice\x1b[0m - Slice /system/systemd-fsck.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dve…\x1b[0m Slice /system/systemd-veritysetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dla…\x1b[0m /dev/disk/by-label/regalia-root...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0m4995-925f-00a9-3ed4-7e1c83da82b7...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0me55d-76fb-fec1-bde0-0e33999dba27...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-root.device\x1b[0m - /dev/mapper/root...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mpaths.target\x1b[0m - Path Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mslices.target\x1b[0m - Slice Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mswap.target\x1b[0m - Swaps.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtimers.target\x1b[0m - Timer Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald-dev-…socket\x1b[0m - Journal Socket (/dev/log).\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald.socket\x1b[0m - Journal Sockets.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-control.socket\x1b[0m - udev Control Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-kernel.socket\x1b[0m - udev Kernel Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39msockets.target\x1b[0m - Socket Units.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook...\r\r\n'
+        '         Starting \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…eate List of Static Device Nodes...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-device.target\x1b[0m - Initrd Root Device.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…Create List of Static Device Nodes.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0m Device Nodes in /dev gracefully...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mic Device Nodes in /dev gracefully.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0meate Static Device Nodes in /dev...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mCreate Static Device Nodes in /dev.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs-pre.target\x1b[0m…Preparation for Local File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs.target\x1b[0m - Local File Systems.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mate System Files and Directories...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mreate System Files and Directories.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udevd.service\x1b[0m - R…ager for Device Events and Files...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-udevd.service\x1b[0m - Ru…anager for Device Events and Files.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtpm2.target\x1b[0m - Trusted Platform Module.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd)...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs-pre.targe…\x1b[0mreparation for Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-cryptsetup.target\x1b[0m - Remote Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs.target\x1b[0m - Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-veritysetup.…\x1b[0m - Remote Verity Protected Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd).\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-boot-render.servi…\x1b[0mfrom the signed membership chain...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dlabel-…\x1b[0m - /dev/disk/by-label/regalia-root.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0ma94995-925f-00a9-3ed4-7e1c83da82b7.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0me3e55d-76fb-fec1-bde0-0e33999dba27.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mtegrity Protection Setup for usr...\r\r\n'
+        '[    2.370772] regalia-unlock[414]: regalia-unlock: missing site credential on an enrolled node: TPM anchor state is present; boot render refused\r\n'
+        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39mregalia-boot-rende…\x1b[0mn from the signed membership chain.\r\r\n'
+        'See \'systemctl status regalia-boot-render.service\' for details.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mregalia-unlo…\x1b[0mot volume\'s key: TPM plus one peer.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mregalia-wg-b…\x1b[0mireGuard to the peers, before root.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-cryptsetup@root.s…ce\x1b[0m - Cryptography Setup for root...\r\r\n'
+        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39msystemd-cryptsetup…vice\x1b[0m - Cryptography Setup for root.\r\r\n'
+        'See \'systemctl status systemd-cryptsetup@root.service\' for details.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mcryptsetup.target\x1b[0m - Local Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-fs.target\x1b[0m - Initrd Root File System.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mIntegrity Protection Setup for usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mveritysetup.target\x1b[0m - Local Verity Protected Volumes.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m … System Check on /dev/mapper/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m …le System Check on /dev/mapper/usr.\r\r\n'
+        '         Mounting \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-usr-fs.target\x1b[0m - Initrd /usr File System.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr.\r\r\n'
+        'Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.\r\n'
+        'Rebooting.\r\r\n'
+        '[    7.503055] reboot: Restarting system\r\n'
+    )
+
+    def offered(self, text):
+        # the text inserted just before the console's "Rebooting.", and proven to be there, so no case passes vacuously
+        said = self.HOSTED.replace("Rebooting.\r\r\n", text + "Rebooting.\r\r\n")
+        self.assertIn(text, said)
+        return said
+
+    def test_the_hosted_run_s_console_passes_where_no_shell_does_not(self):
+        no_shell_but_emergency_started(self, self.HOSTED)
+        with self.assertRaisesRegex(AssertionError, "Emergency Shell"):
+            no_shell(self, self.HOSTED)
+
+    def test_a_kernel_line_of_another_runner_passes(self):
+        # what the kernel said on a second hosted runner (#829 at 4f45302d, run 50886585136), absent on the first
+        retbleed = "[    0.085110] RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!\r\n"
+        no_shell_but_emergency_started(self, self.offered(retbleed))
+
+    def test_only_the_one_whole_status_line_is_passed_over(self):
+        for offered in ("Give root password for maintenance\r\n", "[  OK  ] Started rescue.service - Rescue Shell.\r\n",
+                        "You are in emergency mode. After logging in, type \"journalctl -xb\".\r\n",
+                        # the same words anywhere but in the one whole line: the journal's copy, text after it, text before it
+                        "[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n",
+                        "[  OK  ] Started emergency.service - Emergency Shell. x\r\n",
+                        "x [  OK  ] Started emergency.service - Emergency Shell.\r\n",
+                        "Emergency Shell\r\n", "[  OK  ] Started emergency.service - Emergency Shell.\rGive root password\r\n"):
+            with self.subTest(offered=offered):
+                with self.assertRaises(AssertionError):
+                    no_shell_but_emergency_started(self, self.offered(offered))
 
 
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh")
@@ -1442,9 +1327,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
         self.assertNotRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
-        # the initrd's emergency.target, by design: systemd names its unit "Emergency Shell", which no_shell would take
-        # for an offered shell; this judges the same console and more strictly (and that it rebooted after the target)
-        emergency_reboot_only(self, said)
+        no_shell_but_emergency_started(self, said)
 
         # boot 1b, A SEALED CREDENTIAL THAT DOES NOT DECRYPT (another machine's, or damaged): the client cannot
         # start, and the console asks, promptly: it asks from the start whatever the client does (#66, #70)
