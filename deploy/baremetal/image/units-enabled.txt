@@ -93,3 +93,4 @@ timers.target | regalia-audit-prune@survivor.timer | /etc/regalia/audit-ship.env
 # unit (in the image's /usr/lib/systemd/system) | why the image masks it (a link to /dev/null in its place, under /usr)
 chronyd-restricted.service | chrony's other way to run chronyd: chrony.service (units/chrony.service.d) must be the only one setting the clock (README.md, authenticated time)
 chrony-dnssrv@.timer | chrony's servers from DNS SRV records: the servers are this site's, from enrolment's /etc/chrony/regalia.conf only
+polkit.service | Debian trixie's pcscd depends on polkitd (and dbus), so the packages remain installed, but polkit plays no part in pcscd's authorization or activation (units/pcscd.service, regalia-kms-r1s.20)

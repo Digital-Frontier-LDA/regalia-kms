@@ -202,28 +202,28 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
   connected to pcscd must be the KMS binary. Measured: `token_clients_root_only`. A KMS user that
   brings its own client is caught by the pcscd check only while it is connected.
-- **pcscd admits the KMS user and root, and nobody else.** The image carries
-  `deploy/polkit/50-regalia-kms-pcscd.rules` as `/usr/share/polkit-1/rules.d/50-regalia-kms-pcscd.rules`
-  (`image/build-rootfs.sh`, under the verity `/usr`, the same on every host; regalia-kms-r1s.9), byte for
-  byte, `root:root`, mode `0644` (polkitd reads it as its own user: a file only root can read is silently
-  not loaded). The operator installs nothing, and puts no rules file under `/etc/polkit-1/rules.d`: `/etc`
-  is a tmpfs, and a file there of the same name would shadow the image's (the control refuses any).
-  **It is required, not an extra:** Debian's pcscd asks polkit, and its
-  policy lets in only a user with an active local session. The daemon's user has none, so without the
-  rule pcscd refuses it and the daemon reaches neither the HSM nor the YubiKey: it starts, is never
-  ready, and every key is unavailable (measured with pcscd 2.3.3 under the shipped unit,
-  `e2e/kms-two-token-systemd.sh`). The same rule is written to refuse every other user, an operator
-  at the console included, because whoever can talk to pcscd can present PINs and spend retry
-  counters; that refusal follows from the rule and from no other rules file deciding first, and has
-  been observed only for users without a session. polkit runs every rules file in one shared
-  JavaScript context, in name order, and the first answer wins: any other rules file could grant
-  first or rewrite polkit under the KMS rule. **So a KMS host carries no polkit rules file but the
-  distribution's own and this one.** Measured: `kms_pcscd_access_rule` (the file is the shipped one
-  byte for byte, root's, readable by polkitd; every other rules file in the four polkit directories
-  is one of the distribution's, by path and sha256 as measured on Debian 13, and each of those
-  directories that exists, and its parent, is root's alone to change; and `pkcheck` says polkit admits the running daemon to both of pcscd's actions). A
-  distribution update that changes one of those files fails the control until its digest is renewed
-  in `os_probe.KNOWN_RULES_FILES`.
+- **pcscd admits the KMS user and root, and nobody else.** The image drops polkit from pcscd's
+  authorization and activation path (`units/pcscd.service` replaces Debian's vendor unit to drop
+  `Requires=polkit.service`, runs `/usr/sbin/pcscd --foreground --auto-exit --disable-polkit`,
+  sets `RefuseManualStart=yes` and `Requires=pcscd.socket`; `polkit.service` is masked in
+  `units-enabled.txt` and `/etc/init.d/pcscd` is removed at build, while `polkitd`/`dbus` remain
+  installed only as transitive Debian dependencies of `pcscd`) and enforces access in the kernel at
+  `connect()` via unix-socket DAC (`units/pcscd.socket.d/regalia.conf`: `SocketUser=root`,
+  `SocketGroup=regalia-pcscd`, `SocketMode=0660`, `DirectoryMode=0750`; `units/regalia.tmpfiles.conf`
+  and `pcscd.socket`'s `ExecStartPre` create `/run/pcscd` as `root:regalia-pcscd` `0750` by
+  construction; regalia-kms-r1s.20). The `regalia-pcscd` group is declared in
+  `units/regalia.sysusers.conf` with no members in `/etc/group` and no password in `/etc/gshadow`,
+  and joined solely through `SupplementaryGroups=regalia-pcscd` on the image-only drop-in
+  `units/regalia-kms.service.d/pcscd.conf`. `udev/71-regalia-no-ccid-uaccess.rules` neutralises
+  systemd's `uaccess` tag on CCID/smartcard USB nodes. Measured: `kms_pcscd_access_rule`
+  (`polkit.service` is masked/inactive; `pcscd.socket` is active and `pcscd.service` carries
+  `--disable-polkit --auto-exit`, `RefuseManualStart=yes`, `Requires=pcscd.socket`, no polkit
+  dependency, `/etc/init.d/pcscd` absent, and pcscd has started at least once
+  (`ExecMainStartTimestampMonotonic` is set); the real auto-exit and socket re-activation are observed
+  in the two-token bench, `e2e/kms-two-token-systemd.sh`, section 6; live `/run/pcscd` is `0750` and
+  `/run/pcscd/pcscd.comm` is `0660`, both `root:regalia-pcscd`; no
+  other user, group alias or unit carries `regalia-pcscd`'s numeric GID; and no USB device node
+  under `/dev/bus/usb` has a non-root write mode, `uaccess` tag, or write POSIX ACL).
 - **AppArmor.** The unit asks for the profile by name (`AppArmorProfile=regalia-kms` in
   `regalia-kms-hardening.conf.example`) and does not start without it. The image binds it itself
   (`units/regalia-kms.service.d/apparmor.conf`, under `/usr`): the profile with no `-`, `AssertSecurity=apparmor`

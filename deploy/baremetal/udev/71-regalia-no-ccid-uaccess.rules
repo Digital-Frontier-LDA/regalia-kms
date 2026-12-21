@@ -1,0 +1,7 @@
+# /usr/lib/udev/rules.d/71-regalia-no-ccid-uaccess.rules (regalia-kms-r1s.20, C3):
+# Neutralise systemd's 70-uaccess.rules for USB smartcard/CCID readers and security tokens
+# before 73-seat-late.rules applies seat ACLs, so no active seat user receives a write ACL on
+# /dev/bus/usb/... nodes (direct CCID bypasses pcscd).
+SUBSYSTEM=="usb", ENV{ID_SMARTCARD_READER}=="?*", TAG-="uaccess"
+SUBSYSTEM=="usb", ENV{ID_USB_INTERFACES}=="*:0b????:*", TAG-="uaccess"
+SUBSYSTEM=="usb", ENV{ID_SECURITY_TOKEN}=="?*", TAG-="uaccess"

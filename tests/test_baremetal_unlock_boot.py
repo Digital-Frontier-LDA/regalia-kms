@@ -221,12 +221,12 @@ def firewall_state(said):
     return dict(zip(("table", "input-policy", "ruleset-file"), found.groups())) if found else None
 
 
-def polkit_rule(said):
-    """The REGALIA-E2E-POLKIT line (regalia-kms-r1s.9) as {"sha256", "owner-mode", "etc-rules"}, or None: the image's pcscd
-    rule under /usr/share/polkit-1/rules.d (its sha256, or "absent"; uid:gid:mode) and how many rules files
-    /etc/polkit-1/rules.d holds (none: the rule is the image's, and os_probe refuses any file there)."""
-    found = re.search(r"REGALIA-E2E-POLKIT sha256=(\S+) owner-mode=(\S+) etc-rules=(\d+)", said)
-    return dict(zip(("sha256", "owner-mode", "etc-rules"), found.groups())) if found else None
+def pcscd_dac(said):
+    """The REGALIA-E2E-PCSCD line (regalia-kms-r1s.20) as {"socket", "exec", "dir", "comm", "polkit", "members"}, or None:
+    pcscd.socket active, pcscd.service running with --disable-polkit, /run/pcscd 0750 and /run/pcscd/pcscd.comm 0660
+    owned by root:regalia-pcscd, polkit.service masked/inactive, and /etc/group listing no members for regalia-pcscd."""
+    found = re.search(r"REGALIA-E2E-PCSCD socket=(\S+) exec=(\S+) dir=(\S+) comm=(\S+) polkit=(\S+) members=(\S+)", said)
+    return dict(zip(("socket", "exec", "dir", "comm", "polkit", "members"), found.groups())) if found else None
 
 
 def kms_unit(said):
@@ -330,12 +330,14 @@ class VerityReport(unittest.TestCase):
         self.assertIsNone(firewall_state("nothing"))
         self.assertIsNone(kms_unit("nothing"))
 
-    def test_the_polkit_rule(self):
-        said = "REGALIA-E2E-POLKIT sha256=" + "cd" * 32 + " owner-mode=0:0:644 etc-rules=0\r\n"
-        self.assertEqual(polkit_rule(said), {"sha256": "cd" * 32, "owner-mode": "0:0:644", "etc-rules": "0"})
-        self.assertEqual(polkit_rule("REGALIA-E2E-POLKIT sha256=absent owner-mode=none etc-rules=1\n"),
-                         {"sha256": "absent", "owner-mode": "none", "etc-rules": "1"})
-        self.assertIsNone(polkit_rule("nothing"))
+    def test_pcscd_dac(self):
+        said = ("REGALIA-E2E-PCSCD socket=active exec=disable-polkit dir=root:regalia-pcscd:750 "
+                "comm=root:regalia-pcscd:660 polkit=masked/inactive members=none\r\n")
+        self.assertEqual(pcscd_dac(said), {"socket": "active", "exec": "disable-polkit", "dir": "root:regalia-pcscd:750",
+                                           "comm": "root:regalia-pcscd:660", "polkit": "masked/inactive", "members": "none"})
+        self.assertEqual(pcscd_dac("REGALIA-E2E-PCSCD socket=inactive exec=other dir=absent comm=absent polkit=loaded/active members=regalia-kms\n"),
+                         {"socket": "inactive", "exec": "other", "dir": "absent", "comm": "absent", "polkit": "loaded/active", "members": "regalia-kms"})
+        self.assertIsNone(pcscd_dac("nothing"))
 
     def test_the_machine_and_the_entry(self):
         self.assertEqual(machine(self.SAID)["etc-links"], "0")
@@ -1487,6 +1489,7 @@ class OnQemuVerity(OnQemu):
     KMS_DROPINS = ("/usr/lib/systemd/system/regalia-kms.service.d/10-restore-pending.conf",
                    "/usr/lib/systemd/system/regalia-kms.service.d/apparmor.conf", "/usr/lib/systemd/system/regalia-kms.service.d/firewall.conf",
                    "/usr/lib/systemd/system/regalia-kms.service.d/hardening.conf", "/usr/lib/systemd/system/regalia-kms.service.d/memlock.conf",
+                   "/usr/lib/systemd/system/regalia-kms.service.d/pcscd.conf",
                    "/run/systemd/generator/regalia-kms.service.d/50-regalia-credentials.conf")
 
     def per_host_files(self):
@@ -1743,10 +1746,11 @@ class OnQemuVerity(OnQemu):
         self.assertRegex(said, r"REGALIA-E2E-APPARMOR enabled=Y regalia-kms=regalia-kms \(enforce\) etc-passwd=present")
         # chronyd confined by its profile in enforce mode while it reads /etc/chrony/regalia.conf through the link to /var
         self.assertRegex(said, r"REGALIA-E2E-CHRONYD confined=\S*chronyd\S* \(enforce\)")
-        # the pcscd polkit rule is the image's (regalia-kms-r1s.9): on the verified /usr, byte for byte the shipped one,
-        # root's and readable by polkitd, and no rules file under /etc (a tmpfs: nothing an operator put there survives)
-        self.assertEqual(polkit_rule(said), {"sha256": os_probe.PCSCD_RULE_SHA256, "owner-mode": "0:0:644", "etc-rules": "0"},
-                         "the image's pcscd rule, as the verity boot reads it")
+        # pcscd socket DAC (regalia-kms-r1s.20): pcscd.socket active, --disable-polkit, root:regalia-pcscd 0750/0660,
+        # polkit.service masked/inactive, and /etc/group lists no members for regalia-pcscd
+        self.assertEqual(pcscd_dac(said), {"socket": "active", "exec": "disable-polkit", "dir": "root:regalia-pcscd:750",
+                                           "comm": "root:regalia-pcscd:660", "polkit": "masked/inactive", "members": "none"},
+                         "pcscd socket DAC, as the verity boot reads it")
 
     def exporter_skipped(self, said, units=None):
         """regalia-kms-r1s.17, AC1: the enabled exporter, with its per-host EnvironmentFile absent (the L+ link to

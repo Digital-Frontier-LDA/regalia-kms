@@ -54,7 +54,23 @@ print(hits[0] if len(hits) == 1 else "")' "$1"; }
 
 bench_gate(){ # <serial> [slot]
   [ "${#BENCH_CARDS[@]}" -gt 0 ] || { echo "bench_gate: bench_isolate was not called: no PIN" >&2; return 97; }
-  bench_bounded 30 pkcs11-tool --module "$BENCH_MODULE" -L 2>/dev/null | python3 -I -c '
+  local list_out
+  if [ -n "${BENCH_GATE_USER:-}" ]; then
+    local -a sd_args=(-p "User=$BENCH_GATE_USER")
+    [ -n "${BENCH_GATE_SUPPLEMENTARY_GROUP:-}" ] && sd_args+=(-p "SupplementaryGroups=$BENCH_GATE_SUPPLEMENTARY_GROUP")
+    [ -n "${OPENSC_CONF:-}" ] && sd_args+=(-E "OPENSC_CONF=$OPENSC_CONF")
+    list_out="$(bench_bounded 30 sudo systemd-run --quiet --wait --pipe --collect "${sd_args[@]}" \
+      pkcs11-tool --module "$BENCH_MODULE" -L 2>/dev/null)" || {
+      echo "bench_gate: the card enumeration as $BENCH_GATE_USER failed or timed out (exit $?): no PIN" >&2
+      return 97
+    }
+  else
+    list_out="$(bench_bounded 30 pkcs11-tool --module "$BENCH_MODULE" -L 2>/dev/null)" || {
+      echo "bench_gate: the card enumeration failed or timed out (exit $?): no PIN" >&2
+      return 97
+    }
+  fi
+  printf '%s\n' "$list_out" | python3 -I -c '
 import re, sys
 serial, want_slot, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cur, slots, hits = None, 0, []
