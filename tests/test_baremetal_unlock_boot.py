@@ -843,6 +843,101 @@ class EmergencyStarted(unittest.TestCase):
         'Rebooting.\r\r\n'
         '[    7.503055] reboot: Restarting system\r\n'
     )
+    # boot 7's whole console (the refused branch) as the hosted run printed it (#829 at 8de2ca9b, run 50895305001)
+    HOSTED_7 = (
+        '\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J'
+        '\x1b[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'EFI stub: Loaded initrd from LINUX_EFI_INITRD_MEDIA_GUID device path\r\n'
+        'EFI stub: Measured initrd data into PCR 9\r\n'
+        '\x1b[!p\x1b]104\x07\x1b[?7h\x1b[0;1;39mBooting initrd of \x1b[0m\x1b[0;34mdracut\x1b[0m\x1b[0;1;39m.\x1b[0m\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dcr…\x1b[0m- Slice /system/systemd-cryptsetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dfs…slice\x1b[0m - Slice /system/systemd-fsck.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dve…\x1b[0m Slice /system/systemd-veritysetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0m09b8-9a87-2381-2556-cee63b7f2c6e...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0mc75b-b154-49f6-e947-95768d9a0f9f...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-root.device\x1b[0m - /dev/mapper/root...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mpaths.target\x1b[0m - Path Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mslices.target\x1b[0m - Slice Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mswap.target\x1b[0m - Swaps.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtimers.target\x1b[0m - Timer Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald-dev-…socket\x1b[0m - Journal Socket (/dev/log).\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald.socket\x1b[0m - Journal Sockets.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-control.socket\x1b[0m - udev Control Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-kernel.socket\x1b[0m - udev Kernel Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39msockets.target\x1b[0m - Socket Units.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook...\r\r\n'
+        '         Starting \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…eate List of Static Device Nodes...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-device.target\x1b[0m - Initrd Root Device.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-cryptsetup@root.s…\x1b[0mography Setup for root (REFUSED)...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…Create List of Static Device Nodes.\r\r\n'
+        '[    1.444775] systemd[1]: Failed to start systemd-cryptsetup@root.service - Cryptography Setup for root (REFUSED).\r\n'
+        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39msystemd-cryptsetup…\x1b[0mptography Setup for root (REFUSED).\r\r\n'
+        'See \'systemctl status systemd-cryptsetup@root.service\' for details.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mcryptsetup.target\x1b[0m - Local Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs-pre.targe…\x1b[0mreparation for Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-cryptsetup.target\x1b[0m - Remote Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs.target\x1b[0m - Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-veritysetup.…\x1b[0m - Remote Verity Protected Volumes.\r\r\n'
+        '[    1.503820] regalia-unlock[220]: regalia-unlock: root volume unlock refused: kernel command line mismatch\r\n'
+        '[    1.513801] regalia-unlock[220]: regalia-unlock: root mapping /dev/mapper/root=absent\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0m Device Nodes in /dev gracefully...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mic Device Nodes in /dev gracefully.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0meate Static Device Nodes in /dev...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mCreate Static Device Nodes in /dev.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs-pre.target\x1b[0m…Preparation for Local File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs.target\x1b[0m - Local File Systems.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mate System Files and Directories...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udevd.service\x1b[0m - R…ager for Device Events and Files...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mreate System Files and Directories.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-fs.target\x1b[0m - Initrd Root File System.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-udevd.service\x1b[0m - Ru…anager for Device Events and Files.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtpm2.target\x1b[0m - Trusted Platform Module.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd)...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd).\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-boot-render.servi…\x1b[0mfrom the signed membership chain...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0maac75b-b154-49f6-e947-95768d9a0f9f.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0m1b09b8-9a87-2381-2556-cee63b7f2c6e.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mtegrity Protection Setup for usr...\r\r\n'
+        '[    2.204499] regalia-unlock[342]: regalia-unlock: rendered the boot configuration of a under manifest epoch 1 (TPM high-water 1)\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mregalia-boot-render.servi…\x1b[0mn from the signed membership chain.\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-wg-boot.service\x1b[0m -…eGuard to the peers, before root...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mIntegrity Protection Setup for usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mveritysetup.target\x1b[0m - Local Verity Protected Volumes.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m … System Check on /dev/mapper/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m …le System Check on /dev/mapper/usr.\r\r\n'
+        '         Mounting \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-usr-fs.target\x1b[0m - Initrd /usr File System.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mregalia-wg-boot.service\x1b[0m -…ireGuard to the peers, before root.\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-unlock.service\x1b[0m - … volume\'s key: TPM plus one peer...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39mregalia-unlock.service\x1b[0m - G…ot volume\'s key: TPM plus one peer.\r\r\n'
+        '[    4.539950] regalia-unlock[486]: regalia-unlock: initrd PCR 11 (sha256) = dad19749ba3bfc20dd24eedee313f1bd5937bcdd345ac699e822f3e5526b8de7\r\n'
+        'Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.\r\n'
+        'Rebooting.\r\r\n'
+        '[    6.576363] reboot: Restarting system\r\n'
+    )
 
     def offered(self, text):
         # the text inserted just before the console's "Rebooting.", and proven to be there, so no case passes vacuously
@@ -859,6 +954,19 @@ class EmergencyStarted(unittest.TestCase):
         # what the kernel said on a second hosted runner (#829 at 4f45302d, run 50886585136), absent on the first
         retbleed = "[    0.085110] RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!\r\n"
         no_shell_but_emergency_started(self, self.offered(retbleed))
+
+    def test_boot_7_s_console_passes_where_no_shell_does_not(self):
+        # boot 7a and the refused branch of boot 7 end the same way as boot 1c (G1: the initrd refuses before attach and
+        # reboots); this is what boot 7 printed on a hosted runner
+        no_shell_but_emergency_started(self, self.HOSTED_7)
+        with self.assertRaisesRegex(AssertionError, "Emergency Shell"):
+            no_shell(self, self.HOSTED_7)
+        for offered in ("Give root password for maintenance\r\n", "[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n"):
+            with self.subTest(offered=offered):
+                said = self.HOSTED_7.replace("Rebooting.\r\r\n", offered + "Rebooting.\r\r\n")
+                self.assertIn(offered, said)
+                with self.assertRaises(AssertionError):
+                    no_shell_but_emergency_started(self, said)
 
     def test_only_the_one_whole_status_line_is_passed_over(self):
         for offered in ("Give root password for maintenance\r\n", "[  OK  ] Started rescue.service - Rescue Shell.\r\n",
@@ -1573,7 +1681,7 @@ class OnQemu(tub.OnSwtpm):
             self.assertNotIn("regalia-unlock: attaching root from", said)
             self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
             self.assertFalse(allowed)
-            no_shell(self, said)
+            no_shell_but_emergency_started(self, said)
             print("boot 7: the stub appended the SMBIOS command line; the initrd refused before attach (G1)", file=sys.stderr)
         else:
             cmdline = re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1)
@@ -1601,7 +1709,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertNotIn("regalia-unlock: attaching root from", said)
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertNotIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
-        no_shell(self, said)
+        no_shell_but_emergency_started(self, said)
 
         # boot 7b (regalia-kms-dc7, C2): LIVE simultaneous LUKS2 UUID collision. Both the guest's real root
         # partition (vda6) and the second LUKS2 disk (vdb, attacker passphrase, no peer tokens) carry the
