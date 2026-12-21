@@ -155,6 +155,32 @@ def no_shell(test, said):
 # "Emergency Shell" among them, are the journal's, not something the console offers
 JOURNAL_LINE = re.compile(r"(?m)^.*\bsystemd\[1\]: .*$")
 
+# a console's escape sequences (colour, cursor): systemd colours its status lines inside them, around "OK" and the unit's name
+CONSOLE_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# systemd's own status lines as the initrd reaches emergency.target (boot 1c): under rd.shell=0 and rd.emergency=reboot the
+# unit offers no shell and the initrd reboots; "Emergency Shell" here is the unit's description. These two lines, whole, are
+# the only ones emergency_reboot_only() passes over: a line that says anything more is judged like any other
+EMERGENCY_STATUS = ("[  OK  ] Started emergency.service - Emergency Shell.", "[  OK  ] Reached target emergency.target - Emergency Mode.")
+# what a console that DOES take input says: sulogin's and systemd's words, and the prompts of sh, bash and dracut's shell
+SHELL_OFFERED = re.compile(r"(?m)Give root password|Press Enter for maintenance|You are in emergency mode|Login incorrect"
+                           r"|(?<![\w.-])(?:ba)?sh-\d+\.\d+[#$]|dracut:/#|^[#$]$")
+
+
+def emergency_reboot_only(test, said):
+    """no_shell for a boot that is meant to end in the initrd's emergency.target (boot 1c): systemd's two status lines for it
+    are passed over, nothing else; no shell, maintenance or login prompt anywhere; and "Rebooting." after the target was
+    reached, so the boot ended by itself. That nothing was typed is not judged here: boot() keeps no record of what it wrote
+    to the guest; boot 1c's recovery=False is what keeps its console unwritten (boot() writes only with a recovery)."""
+    lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
+    rest = "\n".join(line for line in lines if line not in EMERGENCY_STATUS)
+    no_shell(test, rest)
+    test.assertNotRegex(rest, SHELL_OFFERED)
+    reached = [n for n, line in enumerate(lines) if line == EMERGENCY_STATUS[1]]
+    test.assertTrue(reached, "the initrd never said it reached emergency.target")
+    # after the LAST time it said so: a reboot announced before the target was reached is not this boot's end
+    test.assertTrue([line for line in lines[reached[-1] + 1:] if line.startswith("Rebooting.")],
+                    "the initrd did not say Rebooting. after it reached emergency.target (rd.emergency=reboot)")
+
 
 def usr_device_missing(said, roothash, booted):
     """What the console of a boot whose usrhash= is `roothash` lacks of the proof that it failed BECAUSE its /usr is not
@@ -521,6 +547,52 @@ class HostTpmFault(unittest.TestCase):
     def test_a_good_boot_and_another_error_are_not_it(self):
         self.assertIsNone(host_tpm_fault("EFI stub: Measured initrd data into PCR 9.\nWelcome to Debian\n"))
         self.assertIsNone(host_tpm_fault("Failed to measure data for event 1: 0x8000000000000002\n"))   # another status
+
+
+class EmergencyReboot(unittest.TestCase):
+    """emergency_reboot_only, judged without a guest: boot 1c's console as the hosted run of #829 at 13e0696f printed it
+    (run 50875478918), with systemd's colours put back, and that console with a shell offered or the reboot out of order."""
+
+    REFUSED = "[    2.370772] regalia-unlock[414]: regalia-unlock: missing site credential on an enrolled node: TPM anchor state is present; boot render refused\r\n"
+    STARTED = "[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell.\r\n"
+    REACHED = "[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\n"
+    FAILED = "Warning: Boot has failed. To debug this issue add \"rd.shell rd.debug\" to the kernel command line.\r\n"
+    REBOOTING = "Rebooting.\r\n"
+
+    def console(self, *between):
+        return self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "".join(between) + self.REBOOTING
+
+    def test_the_hosted_run_s_console_passes_where_no_shell_does_not(self):
+        emergency_reboot_only(self, self.console())
+        emergency_reboot_only(self, CONSOLE_ESCAPE.sub("", self.console()))       # the same, uncoloured
+        with self.assertRaisesRegex(AssertionError, "Emergency Shell"):         # why boot 1c has a helper of its own
+            no_shell(self, self.console())
+
+    def test_a_shell_or_a_prompt_for_one_fails(self):
+        for offered in ("Give root password for maintenance\r\n(or press Control-D to continue): ",
+                        "Press Enter for maintenance\r\n", "You are in emergency mode. After logging in, type \"journalctl -xb\"\r\n",
+                        "Login incorrect\r\n", "sh-5.2# ", "sh-5.2$ ", "bash-5.2# ", "bash-5.2$ ", "dracut:/# ", "# ", "$ ",
+                        "\x1b[0m#\x1b[0m \r\n"):
+            with self.subTest(offered=offered):
+                with self.assertRaises(AssertionError):
+                    emergency_reboot_only(self, self.console(offered, "\r\n"))
+
+    def test_only_the_two_whole_status_lines_are_passed_over(self):
+        for line in ("         Starting \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell...\r\n",
+                     "[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39mrescue.service\x1b[0m - Rescue Shell.\r\n",
+                     "[  OK  ] Started emergency.service - Emergency Shell. extra\r\n",
+                     "x [  OK  ] Started emergency.service - Emergency Shell.\r\n"):
+            with self.subTest(line=line):
+                with self.assertRaises(AssertionError):
+                    emergency_reboot_only(self, self.console(line))
+
+    def test_the_reboot_must_follow_emergency_target(self):
+        before = self.REFUSED + self.REBOOTING + self.STARTED + self.REACHED + self.FAILED
+        for console in (before, self.REFUSED + self.STARTED + self.REACHED + self.FAILED,       # before it, and never
+                        self.REFUSED + self.STARTED + self.FAILED + self.REBOOTING):           # nor without the target
+            with self.subTest(console=console):
+                with self.assertRaises(AssertionError):
+                    emergency_reboot_only(self, console)
 
 
 class EspMountFailure(unittest.TestCase):
@@ -1177,7 +1249,9 @@ class OnQemu(tub.OnSwtpm):
         self.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
         self.assertNotRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
-        no_shell(self, said)
+        # the initrd's emergency.target, by design: systemd names its unit "Emergency Shell", which no_shell would take
+        # for an offered shell; this judges the same console and more strictly (and that it rebooted after the target)
+        emergency_reboot_only(self, said)
 
         # boot 1b, A SEALED CREDENTIAL THAT DOES NOT DECRYPT (another machine's, or damaged): the client cannot
         # start, and the console asks, promptly: it asks from the start whatever the client does (#66, #70)
