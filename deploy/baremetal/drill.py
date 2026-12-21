@@ -370,7 +370,7 @@ def power_on_by_hand(node):
     raise Refused("the Redfish client is not built yet: power %s on through its iLO by hand, then run restore again" % node)
 
 
-# q-20 (#791 delta review, GA ruling): a production host runs no sshd, so this drill's SSH runner reaches only the STAGING
+# q-20 (#791 delta review): a production host runs no sshd, so this drill's SSH runner reaches only the STAGING
 # variant's operator sshd. Run over SSH it refuses unless --staging says the targets are staging hosts; the console
 # procedure for production is regalia-kms-bpb.
 STAGING_ONLY = ("drill: STAGING ONLY. Its partition, unpartition and restore reach a server over SSH, and a production host runs "

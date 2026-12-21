@@ -132,19 +132,69 @@ TPM2_PT_NV_WRITE_RECOVERY: 0x0
 """
 GETCAP_CMD = ("tpm2_getcap", "properties-variable")
 USB = "/sys/bus/usb/devices"
-# nft -j list table inet regalia_kms, trimmed (captured from the rendered table in a network namespace)
-NFT_JSON = json.dumps({"nftables": [
-    {"table": {"family": "inet", "name": "regalia_kms"}},
-    {"chain": {"family": "inet", "table": "regalia_kms", "name": "input", "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
-    {"chain": {"family": "inet", "table": "regalia_kms", "name": "forward", "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}},
-    {"chain": {"family": "inet", "table": "regalia_kms", "name": "output", "type": "filter", "hook": "output", "prio": 0, "policy": "drop"}}]})
-# as firewall.py renders it: the table with all three base chains on policy drop (the persisted check requires it)
-PERSISTED_RULESET = ("table inet regalia_kms {\n"
-                     "  chain input {\n    type filter hook input priority filter; policy drop;\n"
-                     "    ip daddr 192.0.2.10 tcp dport 8443 ip saddr { 198.51.100.0/24 } accept comment \"kms\"\n"
-                     "    ip saddr { 203.0.113.0/28 } icmp type echo-request accept comment \"ping: admin only\"\n  }\n"
-                     "  chain forward {\n    type filter hook forward priority filter; policy drop;\n  }\n"
-                     "  chain output {\n    type filter hook output priority filter; policy drop;\n  }\n}\n")
+NFT_LIST = ("nft", "-j", "list", "table", "inet", "regalia_kms")
+
+
+def on(protocol, field, right, op="=="):
+    """One match of nft -j's, on a header field."""
+    return {"match": {"op": op, "left": {"payload": {"protocol": protocol, "field": field}}, "right": right}}
+
+
+def meta(key, right):
+    return {"match": {"op": "==", "left": {"meta": {"key": key}}, "right": right}}
+
+
+def ct(right, op="=="):
+    return {"match": {"op": op, "left": {"ct": {"key": "state"}}, "right": right}}
+
+
+def net(addr, bits):
+    return {"prefix": {"addr": addr, "len": bits}}
+
+
+ACCEPT, DROP = {"accept": None}, {"drop": None}
+SYN = {"match": {"op": "==", "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, {"|": ["fin", "syn", "rst", "ack"]}]}, "right": "syn"}}
+PMTU = [on("icmp", "type", {"set": ["destination-unreachable", "time-exceeded"]}), ACCEPT]
+
+
+def nft_rules(mesh="wg-svc"):
+    """{chain: [rule expressions]}: what firewall.py renders for a host with a service mesh, as nft -j lists it."""
+    inside = [on("ip6", "saddr", net("fd00:80::", 48)), on("ip6", "daddr", net("fd00:80::", 48))]
+    settled = [[meta("nfproto", "ipv6"), DROP], [ct("invalid", "in"), DROP], [ct(["established", "related"], "in"), ACCEPT]]
+
+    def tunnel(key):
+        name = meta(key, mesh)
+        return [[name, *inside, on("tcp", "dport", 7444), SYN, ct("new", "in"), ACCEPT],
+                [name, *inside, on("tcp", "dport", 7444), ct("established", "in"), ACCEPT],
+                [name, *inside, on("tcp", "sport", 7444), ct("established", "in"), ACCEPT],
+                [name, DROP]]
+    return {
+        "input": [[meta("iif", "lo"), ACCEPT], *tunnel("iifname"), *settled,
+                  [on("ip", "daddr", "192.0.2.10"), on("tcp", "dport", 8443),
+                   on("ip", "saddr", {"set": [net("198.51.100.0", 24), "203.0.113.128"]}), ACCEPT],
+                  [on("ip", "saddr", {"set": [net("203.0.113.0", 28)]}), on("icmp", "type", "echo-request"), ACCEPT], PMTU],
+        "forward": [],
+        "output": [[meta("oif", "lo"), ACCEPT], *tunnel("oifname"), *settled,
+                   [on("ip", "daddr", "203.0.113.192"), on("tcp", "dport", 6514), ACCEPT],
+                   [on("ip", "daddr", "203.0.113.194"), on("udp", "dport", 53), ACCEPT], PMTU]}
+
+
+def nft_listing(rules=None, handle=1, comment="rendered", policy="drop", extra=()):
+    """What nft -j list table inet regalia_kms prints for those rules; the handles are the kernel's, from "handle" on."""
+    rules = nft_rules() if rules is None else rules
+    items = [{"metainfo": {"version": "1.1.3", "json_schema_version": 1}}, {"table": {"family": "inet", "name": "regalia_kms", "handle": handle}}]
+    for name in rules:
+        handle += 1
+        items.append({"chain": {"family": "inet", "table": "regalia_kms", "name": name, "handle": handle, "type": "filter", "hook": name,
+                                "prio": 0, "policy": policy}})
+    for name, held in rules.items():
+        for expr in held:
+            handle += 1
+            items.append({"rule": {"family": "inet", "table": "regalia_kms", "chain": name, "handle": handle, "comment": comment, "expr": expr}})
+    return json.dumps({"nftables": items + list(extra)})
+
+
+NFT_JSON = nft_listing()
 SITE_JSON = (pathlib.Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "site.example.json").read_text(encoding="utf-8")
 # cryptsetup luksDump --dump-json-metadata, trimmed: the TPM2 slot 1 with the token
 # systemd-cryptenroll --tpm2-device --tpm2-pcrlock writes (NV-backed: the one shape today under which
@@ -223,8 +273,6 @@ class FakeHost:
             # sealed to the host key and the TPM under PCR 7 and the signed PCR 11 policy (#198 requires it)
             PIN_FILE: cred("host-pk-7-11.cred"),
             host_probe.PCRLOCK_POLICY: json.dumps(PCRLOCK),
-            # the per-host fragment every boot reloads, as firewall.py renders it since q-20: no SSH rule
-            host_probe.PERSISTED_FIREWALL: PERSISTED_RULESET,
             host_probe.SITE_CONFIG: SITE_JSON,
         }
         self.bytes = {host_probe.SECURE_BOOT_VAR: SB_ON, host_probe.DB_VAR: DB, host_probe.KMS_BINARY: KMS_BYTES}
@@ -237,6 +285,8 @@ class FakeHost:
         self.boot_where = {}
         self.tools = {"tpm2_readpublic", "tpm2_getcap", "opensc-tool", "pkcs11-tool"}
         self.stats = {"/usr/bin/opensc-tool": (0, 0, 0o100700), "/usr/bin/pkcs11-tool": (0, 0, 0o100700)}
+        # what nft lists in a network namespace of its own, once it has loaded the rendered ruleset, and the persisted file
+        self.rendered, self.persisted, self.rendered_text = (0, nft_listing(handle=40)), (0, nft_listing(handle=70)), None
         self.runs = {
             # LVM on LUKS: the root is a logical volume whose ancestor is the crypt device
             ("findmnt", "-n", "-o", "SOURCE", "/"): (0, "/dev/mapper/vg-root\n"),
@@ -246,7 +296,7 @@ class FakeHost:
             ("cryptsetup", "luksDump", "--dump-json-metadata", "/dev/sda3"): (0, LUKS_JSON),
             ("tpm2_readpublic", "-Q", "-c", host_probe.IMPORT_HANDLE, "-f", "pem", "-o", "/dev/stdout"): (0, PEM),
             ("ss", "-xpn"): (0, ""),
-            ("nft", "-j", "list", "table", "inet", "regalia_kms"): (0, NFT_JSON),
+            NFT_LIST: (0, NFT_JSON),
             GETCAP_CMD: (0, GETCAP),
             OPEN_PIN: (0, ""),
             # "/", the host key and the credstore are all on the one LUKS volume under the root filesystem
@@ -265,7 +315,14 @@ class FakeHost:
     def readlink(self, path): return None
     def stat(self, path): return self.stats.get(path)
     def which_all(self, tool): return [p for p in self.stats if p.rsplit("/", 1)[1] == tool]
-    def run(self, argv): return self.runs.get(tuple(argv), (1, ""))
+
+    def run(self, argv):
+        if argv[:5] == ["unshare", "--net", "/bin/sh", "-c", host_probe.NFT_TEXT]:
+            self.rendered_text = argv[6]
+            return self.rendered
+        if argv == ["unshare", "--net", "/bin/sh", "-c", host_probe.NFT_FILE, "sh", host_probe.PERSISTED_FIREWALL]:
+            return self.persisted
+        return self.runs.get(tuple(argv), (1, ""))
 
 
 def probe(host, name):
@@ -302,7 +359,7 @@ class HostProbe(unittest.TestCase):
             "pin_credentials_sealed_as_recorded": (lambda h: h.files.__setitem__(PIN_FILE, cred("host.cred")), "the host key alone (bench only)"),
             "hsm_token_attached": (lambda h: h.files.__setitem__(USB + "/1-1.4/idProduct", "4108\n"), "no Nitrokey HSM"),
             "token_clients_root_only": (lambda h: h.stats.__setitem__("/usr/bin/opensc-tool", (0, 0, 0o100755)), "others can run or change"),
-            "firewall_default_deny": (lambda h: h.runs.pop(("nft", "-j", "list", "table", "inet", "regalia_kms")), "not loaded"),
+            "firewall_default_deny": (lambda h: h.runs.pop(NFT_LIST), "not loaded"),
             "tpm_lockout_policy": (lambda h: h.runs.__setitem__(GETCAP_CMD, (0, GETCAP.replace("MAX_AUTH_FAIL: 0x20", "MAX_AUTH_FAIL: 0x3"))), "not the commissioned ones"),
         }
         for name, (breakit, reason) in cases.items():
@@ -1035,8 +1092,8 @@ class HostProbe(unittest.TestCase):
     def test_a_dormant_table_fails_the_firewall(self):
         h = FakeHost()
         d = json.loads(NFT_JSON)
-        d["nftables"][0]["table"]["flags"] = "dormant"     # the shape nft -j prints (captured)
-        h.runs[("nft", "-j", "list", "table", "inet", "regalia_kms")] = (0, json.dumps(d))
+        d["nftables"][1]["table"]["flags"] = "dormant"     # the shape nft -j prints (captured)
+        h.runs[NFT_LIST] = (0, json.dumps(d))
         value, why = host_probe.firewall(h)
         self.assertFalse(value)
         self.assertIn("DORMANT", why)
@@ -1049,7 +1106,7 @@ class HostProbe(unittest.TestCase):
                 for c in d["nftables"]:
                     if c.get("chain", {}).get("hook") == hook:
                         c["chain"]["policy"] = "accept"
-                h.runs[("nft", "-j", "list", "table", "inet", "regalia_kms")] = (0, json.dumps(d))
+                h.runs[NFT_LIST] = (0, json.dumps(d))
                 value, why = host_probe.firewall(h)
                 self.assertFalse(value)
                 self.assertIn(hook, why)
@@ -2374,659 +2431,171 @@ class SignedEvidence(unittest.TestCase):
         self.assertIn("recorded fingerprint", " ".join(report["evidence_problems"]))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class FirewallIsTheRenderedOne(unittest.TestCase):
+    """firewall_default_deny (q-20, regalia-kms-r1s.12): the loaded table, and the fragment on /var that every boot reloads,
+    are what firewall.py renders from this host's site.json. nft lists all three as JSON and the listings are compared, so
+    no rule is ever read out of nft's text. The listings here are fixtures; e2e/baremetal-firewall-netns.sh, section 7,
+    runs the same probe with the real nft and the kernel."""
 
+    # a host enrolled before q-20 keeps this rule, loaded and persisted, until its fragment is rendered again
+    OLD_SSH = [on("ip", "daddr", "192.0.2.10"), on("tcp", "dport", 22), on("ip", "saddr", {"set": [net("203.0.113.0", 28)]}), ACCEPT]
 
-class FirewallAfterQ20(unittest.TestCase):
-    """#791 independent review (MUST 5): a host enrolled before q-20 keeps its old "ssh: admin only" rule loaded and in
-    the fragment on /var that every boot reloads, until the fragment is re-rendered. firewall_default_deny fails while
-    either still admits TCP :22, in any form, and passes once both are the q-20 ruleset."""
-
-    OLD_RULE = 'ip daddr 192.0.2.10 tcp dport 22 ip saddr { 203.0.113.0/28 } accept comment "ssh: admin only"'
-
-    def nft_with(self, *rules):
-        d = json.loads(NFT_JSON)
-        d["nftables"] += [{"rule": dict({"family": "inet", "table": "regalia_kms", "chain": "input", "handle": 7 + i}, **r)}
-                          for i, r in enumerate(rules)]
-        return 0, json.dumps(d)
-
-    @staticmethod
-    def dport(right, comment=None, op="=="):
-        rule = {"expr": [{"match": {"op": op, "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": right}},
-                         {"accept": None}]}
-        if comment:
-            rule["comment"] = comment
-        return rule
-
-    def test_the_q20_host_passes(self):
+    def judge(self, loaded=None, persisted=None, rendered=None):
+        """The verdict on a host whose loaded and persisted rules are these; a rule set left out is the rendered one."""
         h = FakeHost()
-        h.runs[NFT_LIST] = self.nft_with(self.dport(8443, "kms"))
+        if rendered is not None:
+            h.rendered = 0, nft_listing(rendered, handle=40)
+        h.runs[NFT_LIST] = 0, nft_listing(rendered if loaded is None else loaded)
+        h.persisted = 0, nft_listing(rendered if persisted is None else persisted, handle=70)
+        return host_probe.firewall(h)
+
+    def both_refuse(self, rules, *reasons, rendered=None):
+        for where, verdict in (("the loaded inet regalia_kms", self.judge(loaded=rules, rendered=rendered)),
+                               ("the persisted ruleset", self.judge(persisted=rules, rendered=rendered))):
+            with self.subTest(where=where):
+                self.assertFalse(verdict[0], verdict[1])
+                for reason in (where,) + reasons:
+                    self.assertIn(reason, verdict[1])
+
+    def test_the_rendered_ruleset_passes_whatever_its_handles_and_comments(self):
+        h = FakeHost()
+        h.persisted = 0, nft_listing(handle=500, comment="worded otherwise")
         value, why = host_probe.firewall(h)
         self.assertTrue(value, why)
-        self.assertIn("admitted neither", why)
+        self.assertIn("no TCP :22", why)
 
-    def test_a_loaded_rule_that_admits_22_fails_it_in_every_form(self):
-        for label, rule in {"the old rule": self.dport(22, "ssh: admin only"), "22 alone": self.dport(22),
-                            "22 in a set": self.dport({"set": [8443, 22]}), "a range holding 22": self.dport({"range": [20, 30]}),
-                            "the old comment on another port": self.dport(2222, "ssh: admin only")}.items():
-            with self.subTest(label):
-                h = FakeHost()
-                h.runs[NFT_LIST] = self.nft_with(rule)
-                value, why = host_probe.firewall(h)
-                self.assertFalse(value)
-                self.assertIn("the loaded inet regalia_kms still admits TCP :22", why)
-        # a drop on 22, or an accept on a port that only contains 22, is not an admission
-        h = FakeHost()
-        h.runs[NFT_LIST] = self.nft_with({"expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
-                                                               "right": 22}}, {"drop": None}]}, self.dport(2222), self.dport({"range": [23, 30]}))
-        self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
-
-    def test_a_persisted_fragment_that_admits_22_fails_it_though_the_kernel_is_clean(self):
-        for label, line in {"the old rule": self.OLD_RULE, "22 in a set": "tcp dport { 8443, 22 } accept",
-                            "a range holding 22": "tcp dport 20-30 accept", "the old comment": 'tcp dport 2222 accept comment "ssh: admin only"'}.items():
-            with self.subTest(label):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                value, why = host_probe.firewall(h)
-                self.assertFalse(value)
-                self.assertIn("would load it back", why)
-        h = FakeHost()
-        h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    tcp dport 2222 accept\n    tcp dport 22 drop\n  }\n  chain forward {")
-        self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
-
-    def test_a_loaded_rule_is_judged_by_its_operator(self):
-        """#791 CodeRabbit: != and the comparisons decide what a tcp dport match lets through; an operand this cannot
-        compare (a named set, a variable) admits 22, so it fails closed."""
-        for label, (op, right, admits) in {
-                "!= 8443 lets 22 in": ("!=", 8443, True), "< 1024 lets 22 in": ("<", 1024, True),
-                "<= 22 lets 22 in": ("<=", 22, True), ">= 22 lets 22 in": (">=", 22, True),
-                "a named set is not known not to hold 22": ("==", "@admin_ports", True),
-                "!= over a named set is not known to leave 22 out": ("!=", "@admin_ports", True),
-                "an operator it does not know": ("~", 8443, True),
-                "!= 22 keeps 22 out": ("!=", 22, False), "!= a set holding 22 keeps 22 out": ("!=", {"set": [22, 2222]}, False),
-                "> 1024 keeps 22 out": (">", 1024, False), "< 22 keeps 22 out": ("<", 22, False)}.items():
-            with self.subTest(label):
-                h = FakeHost()
-                h.runs[NFT_LIST] = self.nft_with(self.dport(right, op=op))
-                value, why = host_probe.firewall(h)
-                self.assertEqual(value, not admits, why)
-
-    def test_a_persisted_rule_is_read_whole_and_by_its_operator(self):
-        """#791 CodeRabbit: a backslash continues a rule on the next line, and != and the comparisons decide what it lets
-        through. A name in place of a port (a service, a set, a variable) admits 22: unknown is not closed."""
-        admits = {"continued over two lines": "tcp dport 22 \\\n      accept",
-                  "the comment on the next line": "tcp dport 2222 \\\n      accept comment \"ssh: admin only\"",
-                  "!= 8443": "tcp dport != 8443 accept", "ne 8443": "tcp dport ne 8443 accept", "< 1024": "tcp dport < 1024 accept",
-                  "the service name": "tcp dport ssh accept", "a named set": "tcp dport @admin_ports accept",
-                  "a variable": "tcp dport $ADMIN accept", "a set with a name in it": "tcp dport { 8443, ssh } accept"}
-        keeps_out = {"!= 22": "tcp dport != 22 accept", "> 1024": "tcp dport > 1024 accept",
-                     "!= a set holding 22": "tcp dport != { 22, 2222 } accept", "a continued drop": "tcp dport 22 \\\n      drop"}
-        for label, line in list(admits.items()) + list(keeps_out.items()):
-            with self.subTest(label):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                value, why = host_probe.firewall(h)
-                self.assertEqual(value, label in keeps_out, why)
-                if label in admits:
-                    self.assertIn("would load it back", why)
-
-    def test_a_jump_goto_or_th_dport_to_22_fails_it(self):
-        """#791 delta review (GA ruling): a check that claims to fail closed missed "tcp dport 22 jump/goto" (the target
-        chain may accept) and "th dport 22" (the transport header matches TCP too). Both, loaded or persisted, fail it;
-        the same rules on another port, or a th/tcp 22 that drops, do not."""
-        def loaded(proto, verdict, right=22):
-            return {"expr": [{"match": {"op": "==", "left": {"payload": {"protocol": proto, "field": "dport"}}, "right": right}},
-                             verdict]}
-        for label, rule in {"tcp 22 jump": loaded("tcp", {"jump": {"target": "admin"}}),
-                            "tcp 22 goto": loaded("tcp", {"goto": {"target": "admin"}}),
-                            "th 22 accept": loaded("th", {"accept": None}),
-                            "th 22 jump": loaded("th", {"jump": {"target": "admin"}}),
-                            "th in a set holding 22": loaded("th", {"accept": None}, {"set": [8443, 22]})}.items():
-            with self.subTest("loaded: " + label):
-                h = FakeHost()
-                h.runs[NFT_LIST] = self.nft_with(rule)
-                value, why = host_probe.firewall(h)
-                self.assertFalse(value, why)
-                self.assertIn("the loaded inet regalia_kms still admits TCP :22", why)
-        for label, line in {"tcp 22 jump": "tcp dport 22 jump admin", "tcp 22 goto": "tcp dport 22 goto admin",
-                            "th 22 accept": "meta l4proto tcp th dport 22 accept", "th 22 jump": "th dport 22 jump admin",
-                            "a th range holding 22": "th dport 20-30 accept", "continued, jump on the next line": "tcp dport 22 \\\n      jump admin"}.items():
-            with self.subTest("persisted: " + label):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                value, why = host_probe.firewall(h)
-                self.assertFalse(value, why)
-                self.assertIn("would load it back", why)
-        h = FakeHost()
-        h.runs[NFT_LIST] = self.nft_with(loaded("th", {"jump": {"target": "admin"}}, 2222), loaded("th", {"drop": None}))
-        h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace(
-            "  }\n  chain forward {", "    th dport 2222 jump admin\n    tcp dport 22 drop\n    th dport != 22 goto admin\n  }\n  chain forward {")
-        self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
-
-    def test_a_rule_that_does_not_provably_exclude_22_fails_it(self):
-        """#791 CodeRabbit + council: a rule that lets packets through admits TCP :22 unless it provably excludes it. An
-        address-only accept, ct state new, another interface, a verdict map or a queue admits it, loaded and persisted.
-        The rendered ruleset's own forms do not: loopback, ct state established/related, the mesh's established answers,
-        typed ICMP, and UDP (WireGuard)."""
-        def m(left, right, op="=="):
-            return {"match": {"op": op, "left": left, "right": right}}
-        saddr = m({"payload": {"protocol": "ip", "field": "saddr"}}, "203.0.113.1")
-        loaded_admits = {
-            "an address-only accept": [saddr, {"accept": None}],
-            "ct state new": [m({"ct": {"key": "state"}}, "new"), {"accept": None}],
-            "ct state established,new": [m({"ct": {"key": "state"}}, ["established", "new"], "in"), {"accept": None}],
-            "another interface": [m({"meta": {"key": "iifname"}}, "eth0"), {"accept": None}],
-            "not loopback": [m({"meta": {"key": "iif"}}, "lo", "!="), {"accept": None}],
-            "a verdict map on tcp dport": [{"vmap": {"key": {"payload": {"protocol": "tcp", "field": "dport"}},
-                                                     "data": {"set": [[22, {"accept": None}]]}}}],
-            "a queue": [saddr, {"queue": {"num": 0}}],
-            "an address-only jump": [saddr, {"jump": {"target": "admin"}}]}
-        loaded_keeps_out = {
-            "loopback": [m({"meta": {"key": "iif"}}, "lo"), {"accept": None}],
-            "ct state established,related": [m({"ct": {"key": "state"}}, ["established", "related"], "in"), {"accept": None}],
-            "a mesh answer": [m({"meta": {"key": "iifname"}}, "wg-svc"), m({"payload": {"protocol": "tcp", "field": "sport"}}, 2379),
-                              m({"ct": {"key": "state"}}, "established"), {"accept": None}],
-            "typed ICMP": [saddr, m({"payload": {"protocol": "icmp", "field": "type"}}, "echo-request"), {"accept": None}],
-            "UDP": [m({"payload": {"protocol": "udp", "field": "dport"}}, 51820), {"accept": None}],
-            "meta l4proto udp": [m({"meta": {"key": "l4proto"}}, "udp"), saddr, {"accept": None}]}
-        for label, exprs in list(loaded_admits.items()) + list(loaded_keeps_out.items()):
-            with self.subTest("loaded: " + label):
-                h = FakeHost()
-                h.runs[NFT_LIST] = self.nft_with({"expr": exprs})
-                value, why = host_probe.firewall(h)
-                self.assertEqual(value, label in loaded_keeps_out, why)
-                if label in loaded_admits:
-                    self.assertIn("the loaded inet regalia_kms still admits TCP :22", why)
-        persisted_admits = {"an address-only accept": "ip saddr 203.0.113.1 accept",
-                            "an address-only accept with a comment": 'ip saddr { 203.0.113.0/28 } accept comment "admin"',
-                            "ct state new": "ct state new accept", "another interface": 'iifname "eth0" accept',
-                            "not loopback": 'iif != "lo" accept', "a ct state verdict map": "ct state vmap { established : accept, new : accept }",
-                            "a queue": "ip saddr 203.0.113.1 queue num 0", "an address-only jump": "ip saddr 203.0.113.1 jump admin",
-                            "a drop whose comment says accept is not one, but this accept is": 'ip saddr 203.0.113.1 accept comment "drop"',
-                            "an exclusion inside a comment is not one": 'ip saddr 203.0.113.1 accept comment "not ct state established here"'}
-        persisted_keeps_out = {"loopback": 'iif "lo" accept', "ct state established,related": "ct state established,related accept",
-                               "ct state as a set": "ct state { established, related } accept",
-                               "a mesh answer": 'iifname "wg-svc" ip6 saddr fd00::2 ip6 daddr fd00::1 tcp sport 2379 ct state established accept comment "service mesh: answers"',
-                               "typed ICMP": 'ip saddr { 203.0.113.0/28 } icmp type echo-request accept comment "ping: admin only"',
-                               "typed ICMP in a set": 'icmp type { destination-unreachable, time-exceeded } accept comment "path MTU discovery"',
-                               "UDP": 'ip daddr 192.0.2.10 udp dport 51820 ip saddr { 198.51.100.2 } accept comment "boot mesh: WireGuard"',
-                               "a drop whose comment says accept": 'ip saddr 203.0.113.1 drop comment "we never accept here"'}
-        for label, line in list(persisted_admits.items()) + list(persisted_keeps_out.items()):
-            with self.subTest("persisted: " + label):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                value, why = host_probe.firewall(h)
-                self.assertEqual(value, label in persisted_keeps_out, why)
-                if label in persisted_admits:
-                    self.assertIn("would load it back", why)
-
-    def test_only_a_positive_pin_to_a_non_tcp_protocol_excludes_22(self):
-        """#791 council ACs: L4 excludes :22 only when a POSITIVE equality pins it to a known non-TCP value (icmp/icmpv6
-        type; udp dport/sport on a port or a set of ports; meta l4proto / ip protocol / ip6 nexthdr == udp, icmp or
-        ipv6-icmp, a set only of those). A negation, a range, a set holding tcp or an unknown element, a th match or an
-        unreadable operand admits it (fail closed). A UDP pin beside a TCP-capable match excludes it: nft ANDs a rule."""
-        def m(left, right, op="=="):
-            return {"match": {"op": op, "left": left, "right": right}}
-        def p(proto, field):
-            return {"payload": {"protocol": proto, "field": field}}
-        l4, saddr = {"meta": {"key": "l4proto"}}, m(p("ip", "saddr"), "203.0.113.1")
-        loaded_admits = {
-            "meta l4proto { tcp, udp }": [m(l4, {"set": ["tcp", "udp"]}), {"accept": None}],
-            "meta l4proto != icmp": [m(l4, "icmp", "!="), {"accept": None}],
-            "meta l4proto tcp": [m(l4, "tcp"), {"accept": None}],
-            "meta l4proto { udp, sctp }": [m(l4, {"set": ["udp", "sctp"]}), {"accept": None}],
-            "ip protocol tcp": [m(p("ip", "protocol"), "tcp"), {"accept": None}],
-            "ip protocol != udp": [m(p("ip", "protocol"), "udp", "!="), {"accept": None}],
-            "ip6 nexthdr tcp": [m(p("ip6", "nexthdr"), "tcp"), {"accept": None}],
-            "udp dport != 53": [m(p("udp", "dport"), 53, "!="), {"accept": None}],
-            "a udp port range": [m(p("udp", "dport"), {"range": [1, 65535]}), {"accept": None}],
-            "icmp type != echo-request": [m(p("icmp", "type"), "echo-request", "!="), {"accept": None}],
-            "th sport 53 (th covers TCP)": [m(p("th", "sport"), 53), {"accept": None}],
-            "an l4proto that is a variable": [m(l4, {"range": ["udp", "tcp"]}), {"accept": None}]}
-        loaded_keeps_out = {
-            "meta l4proto { udp, icmp }": [m(l4, {"set": ["udp", "icmp"]}), saddr, {"accept": None}],
-            "ip protocol icmp": [m(p("ip", "protocol"), "icmp"), {"accept": None}],
-            "ip6 nexthdr ipv6-icmp": [m(p("ip6", "nexthdr"), "ipv6-icmp"), {"accept": None}],
-            "udp dport { 53, 123 }": [m(p("udp", "dport"), {"set": [53, 123]}), {"accept": None}],
-            "a udp pin beside th dport 22": [m(l4, "udp"), m(p("th", "dport"), 22), {"accept": None}],
-            "icmpv6 type": [m(p("icmpv6", "type"), {"set": ["nd-neighbor-solicit", "nd-neighbor-advert"]}), {"accept": None}]}
-        for label, exprs in list(loaded_admits.items()) + list(loaded_keeps_out.items()):
-            with self.subTest("loaded: " + label):
-                h = FakeHost()
-                h.runs[NFT_LIST] = self.nft_with({"expr": exprs})
-                value, why = host_probe.firewall(h)
-                self.assertEqual(value, label in loaded_keeps_out, why)
-        persisted_admits = {"meta l4proto { tcp, udp }": "meta l4proto { tcp, udp } accept",
-                            "meta l4proto != icmp": "meta l4proto != icmp accept", "meta l4proto ne udp": "meta l4proto ne udp accept",
-                            "meta l4proto tcp": "meta l4proto tcp accept", "a set with an unknown element": "meta l4proto { udp, sctp } accept",
-                            "ip protocol tcp": "ip protocol tcp accept", "ip protocol != udp": "ip protocol != udp accept",
-                            "ip6 nexthdr tcp": "ip6 nexthdr tcp accept", "udp dport != 53": "udp dport != 53 accept",
-                            "a udp port range": "udp dport 1-65535 accept", "a udp port variable": "udp dport $DNS accept",
-                            "a named udp port set": "udp dport @dns accept", "icmp type != echo-request": "icmp type != echo-request accept", "icmp type ne echo-request": "icmp type ne echo-request accept",
-                            "th sport 53 (th covers TCP)": "th sport 53 accept", "an l4proto variable": "meta l4proto $L4 accept",
-                            "meta l4proto { tcp, udp } th dport 22": "meta l4proto { tcp, udp } th dport 22 accept"}
-        persisted_keeps_out = {"meta l4proto { udp, icmp }": "meta l4proto { udp, icmp } ip saddr 203.0.113.1 accept",
-                               "meta l4proto == udp": "meta l4proto == udp accept", "ip protocol icmp": "ip protocol icmp accept",
-                               "ip6 nexthdr ipv6-icmp": "ip6 nexthdr ipv6-icmp accept", "udp dport { 53, 123 }": "udp dport { 53, 123 } accept",
-                               "a udp pin beside th dport 22": "meta l4proto udp th dport 22 accept",
-                               "icmpv6 type in a set": "icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept"}
-        for label, line in list(persisted_admits.items()) + list(persisted_keeps_out.items()):
-            with self.subTest("persisted: " + label):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                value, why = host_probe.firewall(h)
-                self.assertEqual(value, label in persisted_keeps_out, why)
-
-    def test_ct_state_excludes_only_established_and_related(self):
-        """#791 council: ct state excludes :22 only when its set is exactly {established}, {related} or {established,
-        related}: any of new, untracked or invalid in it, a negation, or a list a comma continues admits it."""
-        def ct(right, op="=="):
-            return [{"match": {"op": op, "left": {"ct": {"key": "state"}}, "right": right}}, {"accept": None}]
-        loaded = {"established": (ct("established"), True), "related": (ct("related"), True),
-                  "{established, related}": (ct({"set": ["established", "related"]}), True),
-                  "[established, related] by in": (ct(["established", "related"], "in"), True),
-                  "new": (ct("new"), False), "untracked": (ct("untracked"), False), "invalid": (ct("invalid"), False),
-                  "{established, new}": (ct({"set": ["established", "new"]}), False),
-                  "{related, untracked}": (ct({"set": ["related", "untracked"]}), False),
-                  "{established, invalid}": (ct(["established", "invalid"], "in"), False),
-                  "!= established": (ct("established", "!="), False), "!= {new}": (ct({"set": ["new"]}, "!="), False),
-                  "an empty set": (ct({"set": []}), False)}
-        for label, (exprs, closed) in loaded.items():
-            with self.subTest("loaded: " + label):
-                h = FakeHost()
-                h.runs[NFT_LIST] = self.nft_with({"expr": exprs})
-                self.assertEqual(host_probe.firewall(h)[0], closed, host_probe.firewall(h)[1])
-        persisted = {"ct state established accept": True, "ct state related accept": True,
-                     "ct state established,related accept": True, "ct state { related, established } accept": True,
-                     "ct state == established accept": True,
-                     "ct state new accept": False, "ct state untracked accept": False, "ct state invalid accept": False,
-                     "ct state established,new accept": False, "ct state established, new accept": False,
-                     "ct state established ,new accept": False, "ct state { established, untracked } accept": False,
-                     "ct state established,related,invalid accept": False, "ct state != established accept": False,
-                     "ct state ne related accept": False, "ct state != { new } accept": False,
-                     "meta l4proto udp ,tcp accept": False}
-        for line, closed in persisted.items():
-            with self.subTest("persisted: " + line):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                self.assertEqual(host_probe.firewall(h)[0], closed, host_probe.firewall(h)[1])
-
-    def test_a_comment_or_a_string_is_never_read_as_a_match(self):
-        """#791 CodeRabbit: nft reads everything after a "#" outside a string as a comment, and a log prefix (or any other
-        quoted string) as data. Neither may supply an exclusion: an accept whose only "exclusion" sits there admits :22.
-        A commented-out rule is no rule; a "#" inside a string comments nothing out; iifname "lo" still reads."""
-        persisted = {"tcp dport 22 accept # udp dport 53": False,
-                     "ip saddr 203.0.113.1 accept # ct state established": False,
-                     "ip saddr 203.0.113.1 accept #iif lo": False,
-                     'ip saddr 203.0.113.1 log prefix "audit ct state established packet " accept': False,
-                     'ip saddr 203.0.113.1 log prefix "tcp dport 80 " accept': False,
-                     'ip saddr 203.0.113.1 log prefix "udp dport 53" accept': False,
-                     'ip saddr 203.0.113.1 log prefix "#" accept': False,
-                     "# tcp dport 22 accept": True,
-                     "  #ip saddr 203.0.113.1 accept": True,
-                     'ct state established log prefix "in # out " accept': True,
-                     'iifname "lo" accept': True,
-                     'ip saddr 203.0.113.1 log prefix "accept ssh " drop': True}
-        for line, closed in persisted.items():
-            with self.subTest(persisted=line):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                self.assertEqual(host_probe.firewall(h)[0], closed, host_probe.firewall(h)[1])
-        self.assertEqual(host_probe._logical_rules('a # b; c\nd "x # y" e\n# f\ng "#"'), ["a", 'd "x # y" e', "", 'g "#"'])
-
-    def test_a_semicolon_ends_a_rule_and_a_continuation_does_not(self):
-        """#791 council: ";" and continuation lines never merge two rules into one or split one into two, in both
-        directions: an admitting rule beside a UDP one on the same line fails it, in either order; one rule continued
-        over lines, or one whose quoted comment holds a ";", is judged whole."""
-        admits = {"an address-only accept, then a UDP one": "ip saddr 203.0.113.1 accept; udp dport 53 accept",
-                  "a UDP accept, then an address-only one": "udp dport 53 accept; ip saddr 203.0.113.1 accept",
-                  "a UDP accept, then tcp dport 22": "udp dport 53 accept ; tcp dport 22 accept",
-                  "continued: an address-only accept": "ip saddr 203.0.113.1 \\\n      accept",
-                  "a quoted ; does not hide the next rule": 'udp dport 53 accept comment "a; b"; ip saddr 203.0.113.1 accept'}
-        keeps_out = {"a tcp dport 22 drop, then a UDP accept": "tcp dport 22 drop; ip saddr 203.0.113.1 udp dport 53 accept",
-                     "continued: a UDP pin on the next line": "ip saddr 203.0.113.1 \\\n      udp dport 53 accept",
-                     "continued: the accept on the next line of a UDP rule": "udp dport 53 \\\n      accept",
-                     "a ; inside a quoted comment is not a rule": 'udp dport 53 accept comment "x; ip saddr 203.0.113.1 accept"'}
-        for label, line in list(admits.items()) + list(keeps_out.items()):
-            with self.subTest(label):
-                h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = PERSISTED_RULESET.replace("  }\n  chain forward {", "    %s\n  }\n  chain forward {" % line)
-                value, why = host_probe.firewall(h)
-                self.assertEqual(value, label in keeps_out, why)
-        self.assertEqual(host_probe._logical_rules('a; b "c; d"\ne\\\nf'), ["a", 'b "c; d"', "e f"])
-
-    def test_the_rendered_ruleset_of_every_host_role_passes(self):
-        """#791 council: what firewall.py renders for each host role passes the persisted check: the plain example, a
-        single-node host, each of a, b and c with the boot mesh only, and with the boot mesh and the service mesh."""
+    def test_nft_is_given_this_hosts_own_ruleset(self):
+        """What the two tables are held against is firewall.py's render of the site.json on this host, for every role."""
         from deploy.baremetal import firewall, sitecfg
         from tests.test_baremetal_bootnet import site
         from tests.test_baremetal_single_node_network import single_site
-        example = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "site.example.json"
-        roles = {"the plain example": json.loads(example.read_text()), "single-node": single_site()}
-        for node in "abc":
-            roles["%s, boot mesh" % node] = site(node)
-            roles["%s, boot and service mesh" % node] = dict(site(node), service_mesh={"interface": "wg-svc", "listen_port": 51821,
-                                                                                         "sync_port": 7444})
+        roles = {"the plain example": json.loads(SITE_JSON), "single-node": single_site()}
+        for name in "abc":
+            roles["%s, boot mesh" % name] = site(name)
+            roles["%s, boot and service mesh" % name] = dict(site(name), service_mesh={"interface": "wg-svc", "listen_port": 51821, "sync_port": 7444})
         for role, doc in roles.items():
             with self.subTest(role):
-                text = firewall.render(sitecfg.validate(doc))
                 h = FakeHost()
                 h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
-                h.files[host_probe.PERSISTED_FIREWALL] = text
                 value, why = host_probe.firewall(h)
                 self.assertTrue(value, why)
-                if "service" in role:
-                    self.assertIn("ct state established accept", text)        # the mesh answers are in what was judged
+                self.assertEqual(h.rendered_text, firewall.render(sitecfg.validate(doc)))
 
-    def test_a_persisted_fragment_that_cannot_be_read_fails_it(self):
-        h = FakeHost()
-        del h.files[host_probe.PERSISTED_FIREWALL]
-        value, why = host_probe.firewall(h)
-        self.assertFalse(value)
-        self.assertIn("cannot be read", why)
+    def test_a_rule_that_is_not_rendered_fails_it(self):
+        """The rule of before q-20, TCP :22 in any other form, a way out to an undeclared destination, a jump, a verdict map."""
+        for label, chain, expr in (
+            ("the old SSH rule", "input", self.OLD_SSH),
+            ("22 in a range", "input", [on("tcp", "dport", {"range": [20, 30]}), ACCEPT]),
+            ("everything but 443", "input", [on("tcp", "dport", 443, "!="), ACCEPT]),
+            ("a jump", "input", [on("tcp", "dport", 22), {"jump": {"target": "admin"}}]),
+            ("a verdict map", "input", [{"vmap": {"key": {"payload": {"protocol": "tcp", "field": "dport"}}, "data": {"set": [[22, ACCEPT]]}}}]),
+            ("an undeclared destination", "output", [on("ip", "daddr", "198.51.100.99"), on("tcp", "dport", 443), ACCEPT]),
+            ("a declared destination on another port", "output", [on("ip", "daddr", "203.0.113.192"), on("tcp", "dport", 443), ACCEPT]),
+        ):
+            for at in (0, None):                       # first in the chain, or last
+                with self.subTest(label, first=at == 0):
+                    rules = nft_rules()
+                    rules[chain].insert(len(rules[chain]) if at is None else at, expr)
+                    self.both_refuse(rules, "the %s chain holds a rule that is not rendered" % chain)
 
-    def test_the_rendered_ruleset_passes_the_persisted_check(self):
-        """What firewall.py renders today, written to /var, is what the check accepts (no drift between the two)."""
-        from deploy.baremetal import firewall, sitecfg
-        example = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "site.example.json"
-        h = FakeHost()
-        h.files[host_probe.PERSISTED_FIREWALL] = firewall.render(sitecfg.validate(json.loads(example.read_text())))
-        self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
+    def test_a_mesh_rule_that_lost_a_guard_fails_it(self):
+        """The sync port's rule without its SYN match, without its conntrack state or without both would let in a new flow
+        that the rendered one drops; the answers' rule without its state would let one out to any port."""
+        for chain in ("input", "output"):
+            for label, at, lost in (("no SYN", 1, (SYN,)), ("no state", 1, (ct("new", "in"),)), ("neither", 1, (SYN, ct("new", "in"))),
+                                    ("answers with no state", 3, (ct("established", "in"),))):
+                with self.subTest(label, chain=chain):
+                    rules = nft_rules()
+                    kept = [e for e in rules[chain][at] if e not in lost]
+                    self.assertEqual(len(kept), len(rules[chain][at]) - len(lost))
+                    rules[chain][at] = kept
+                    self.both_refuse(rules, "the %s chain lacks the rendered rule" % chain)
 
-    def test_a_persisted_fragment_that_keeps_no_table_fails_it(self):
-        """#791 CodeRabbit: every boot flushes the ruleset and then includes this file (README "Host firewall"), so a
-        fragment that does not declare the table inet regalia_kms with the input, output and forward chains on
-        policy drop leaves the next boot without its filter, whatever the kernel holds now: an empty or table-less
-        fragment fails, the same as an unreadable one. A fragment that declares the table on policy drop passes."""
-        full = ("table inet regalia_kms {\n"
-                "  chain input {\n    type filter hook input priority filter; policy drop;\n"
-                "    ip daddr 192.0.2.10 tcp dport 8443 ip saddr { 198.51.100.0/24 } accept comment \"kms\"\n  }\n"
-                "  chain forward {\n    type filter hook forward priority filter; policy drop;\n  }\n"
-                "  chain output {\n    type filter hook output priority filter; policy drop;\n  }\n}\n")
-        cases = {
-            "an empty fragment": "",
-            "comments only": "# no rules on this host\n",
-            "a rule with no table": "tcp dport 8443 accept\n",
-            "a bare table with no chains": "table inet regalia_kms\n",
-            "the table without its output chain": full.replace(
-                "  chain output {\n    type filter hook output priority filter; policy drop;\n  }\n", ""),
-            "an output chain on policy accept": full.replace("policy drop;\n  }\n}\n", "policy accept;\n  }\n}\n"),
-            "an unclosed table": "table inet regalia_kms {\n  chain input {\n    policy drop;\n",
-        }
-        for label, fragment in cases.items():
-            with self.subTest(label=label):
+    def test_an_interface_named_after_an_nft_keyword_passes(self):
+        """sitecfg takes any wg-…: "counter" in the name is a name, and its drop is still seen, or missed, as a drop."""
+        named = nft_rules("wg-counter")
+        value, why = self.judge(rendered=named)
+        self.assertTrue(value, why)
+        without = nft_rules("wg-counter")
+        self.assertEqual(without["input"].pop(4), [meta("iifname", "wg-counter"), DROP])
+        self.both_refuse(without, "the input chain lacks the rendered rule", rendered=named)
+
+    def test_a_rule_moved_past_a_drop_fails_it(self):
+        for label, chain, source, to in (("established before the tunnel's drop", "input", 7, 1), ("loopback after the IPv6 drop", "output", 0, 5),
+                                         ("path MTU before the invalid drop", "output", -1, 6)):
+            with self.subTest(label):
+                rules = nft_rules()
+                rules[chain].insert(to, rules[chain].pop(source))
+                self.both_refuse(rules, "the %s chain holds the rendered rules in another order" % chain)
+
+    def test_a_rule_missing_or_twice_and_an_emptied_chain_fail_it(self):
+        rules = nft_rules()
+        rules["output"].insert(4, rules["output"][4])
+        self.both_refuse(rules, "or one of them twice")
+        self.both_refuse(dict(nft_rules(), output=[]), "the output chain lacks the rendered rule")
+
+    def test_the_order_of_accepts_and_of_a_sets_elements_does_not_matter(self):
+        """site.json's outbound, time.nts or CIDR entries reordered after the ruleset was loaded: the same packets pass."""
+        rules = nft_rules()
+        rules["output"][8], rules["output"][9] = rules["output"][9], rules["output"][8]
+        rules["input"][8][2] = on("ip", "saddr", {"set": ["203.0.113.128", net("198.51.100.0", 24)]})
+        self.assertNotEqual(rules, nft_rules())
+        value, why = self.judge(loaded=rules, persisted=rules)
+        self.assertTrue(value, why)
+
+    def test_a_chain_or_an_object_that_is_not_rendered_fails_it(self):
+        renamed = nft_rules()
+        renamed["egress"] = renamed.pop("output")
+        for label, listing, reason in (
+            ("another base chain", nft_listing(dict(nft_rules(), prerouting=[])), "chain prerouting is"),
+            ("a chain on another priority", NFT_JSON.replace('"prio": 0', '"prio": 10'), "chain input is"),
+            ("a named set", nft_listing(extra=[{"set": {"family": "inet", "table": "regalia_kms", "name": "s", "type": "inet_service", "handle": 90}}]),
+             "neither a chain nor a rule"),
+            ("a counter on a rule", NFT_JSON.replace('{"drop": null}', '{"counter": {"packets": 0, "bytes": 0}}, {"drop": null}', 1), "not rendered"),
+        ):
+            with self.subTest(label):
+                self.assertNotEqual(listing, NFT_JSON)
                 h = FakeHost()
-                h.files[host_probe.PERSISTED_FIREWALL] = fragment
+                h.persisted = 0, listing
                 value, why = host_probe.firewall(h)
                 self.assertFalse(value, why)
-                self.assertIn("does not keep the next boot default-deny", why)
-        h = FakeHost()
-        h.files[host_probe.PERSISTED_FIREWALL] = full
-        self.assertTrue(host_probe.firewall(h)[0], host_probe.firewall(h)[1])
+                self.assertIn(reason, why)
+        self.assertFalse(self.judge(persisted=renamed)[0])
 
+    def test_a_persisted_fragment_that_leaves_no_table_fails_it(self):
+        """nft refuses the file (missing, empty of the table, not nft's language), or loads it and finds no table to list: a
+        later "flush ruleset" or "delete table", its name quoted or not. A listing that is none fails the same way."""
+        for answer in ((1, ""), (127, ""), (0, ""), (0, "{}"), (0, '{"nftables": [1]}'), (0, '{"nftables": [{"rule": {}}]}')):
+            with self.subTest(answer=answer):
+                h = FakeHost()
+                h.persisted = answer
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn("the next boot would have no filter", why)
 
-class FirewallEgress(unittest.TestCase):
-    """Council rescope (design:791-q20, C4 & C5, regalia-kms-r1s.12):
-    - Egress is limited to the rendered /etc/regalia/site.json outbound + NTS (+ service_mesh) entries,
-      both loaded (nft -j) and persisted (/var/lib/regalia-etc/nftables.d/regalia-kms.nft), so a reverse
-      tunnel to an undeclared host/port fails.
-    - Ordering-independent: reordering equivalent outbound or time.nts entries in /etc/regalia/site.json
-      never fails a semantically valid firewall (resolving round-2 MUST host_probe.py:1448)."""
+    def test_the_persisted_file_is_checked_loaded_and_listed_by_nft(self):
+        self.assertEqual(host_probe.NFT_FILE.split(" && "), ['nft -c -f "$1"', 'nft -f "$1"', "exec " + " ".join(NFT_LIST)])
+        self.assertEqual(host_probe.NFT_TEXT.split(" && "), ['printf %s "$1" | nft -f -', "exec " + " ".join(NFT_LIST)])
 
-    def _site(self):
-        example = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "site.example.json"
-        return json.loads(example.read_text(encoding="utf-8"))
-
-    def _nft_output(self, *rules):
-        d = json.loads(NFT_JSON)
-        d["nftables"] += [{"rule": dict({"family": "inet", "table": "regalia_kms", "chain": "output", "handle": 20 + i}, **r)}
-                          for i, r in enumerate(rules)]
-        return 0, json.dumps(d)
-
-    @staticmethod
-    def _egress_rule(daddr, proto, port):
-        return {"expr": [
-            {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": daddr}},
-            {"match": {"op": "==", "left": {"payload": {"protocol": proto, "field": "dport"}}, "right": port}},
-            {"accept": None},
-        ]}
-
-    def test_loaded_egress_outside_site_json_fails(self):
-        site = self._site()
-        # declared audit destination passes
-        h = FakeHost()
-        h.files["/etc/regalia/site.json"] = json.dumps(site)
-        h.runs[NFT_LIST] = self._nft_output(self._egress_rule("203.0.113.192", "tcp", 6514))
-        ok, why = host_probe.firewall(h)
-        self.assertTrue(ok, why)
-        # undeclared reverse-tunnel destination, wrong port, wrong proto, or broad CIDR fails
-        for label, rule in (
-            ("undeclared host", self._egress_rule("198.51.100.99", "tcp", 443)),
-            ("wrong port on audit host", self._egress_rule("203.0.113.192", "tcp", 443)),
-            ("wrong proto on audit host", self._egress_rule("203.0.113.192", "udp", 6514)),
-            ("0.0.0.0/0", self._egress_rule({"prefix": {"addr": "0.0.0.0", "len": 0}}, "tcp", 6514)),
-            ("jump in output", {"expr": [{"jump": {"target": "tunnel"}}]}),
-        ):
+    def test_without_a_rendered_ruleset_to_compare_with_it_fails(self):
+        site = json.loads(SITE_JSON)
+        for label, text in (("no site.json", None), ("not JSON", "{"), ("refused by sitecfg", json.dumps(dict(site, kms_port=22))),
+                            ("a field given twice", SITE_JSON.replace('"kms_port": 8443,', '"kms_port": 8443, "kms_port": 8444,'))):
             with self.subTest(label):
                 h = FakeHost()
-                h.files["/etc/regalia/site.json"] = json.dumps(site)
-                h.runs[NFT_LIST] = self._nft_output(rule)
-                ok, why = host_probe.firewall(h)
-                self.assertFalse(ok, why)
-                self.assertIn("egress", why)
-                self.assertNotIn("still admits TCP :22", why)
-
-    def test_persisted_egress_outside_site_json_fails(self):
-        from deploy.baremetal import firewall, sitecfg
-        site = self._site()
-        rendered = firewall.render(sitecfg.validate(site))
-        for label, extra in (
-            ("reverse tunnel", "ip daddr 198.51.100.99/32 tcp dport 443 accept"),
-            ("wrong port", "ip daddr 203.0.113.192/32 tcp dport 443 accept"),
-            ("broad outbound", "tcp dport 443 accept"),
-            ("jump", "ip daddr 203.0.113.192/32 tcp dport 6514 jump tunnel"),
-        ):
-            with self.subTest(label):
+                h.files[host_probe.SITE_CONFIG] = text
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn(host_probe.SITE_CONFIG, why)
+                self.assertIsNone(h.rendered_text)
+        for answer in ((1, ""), (0, "nonsense")):
+            with self.subTest(answer=answer):
                 h = FakeHost()
-                h.files["/etc/regalia/site.json"] = json.dumps(site)
-                h.files[host_probe.PERSISTED_FIREWALL] = rendered.replace("  }\n}\n", f"    {extra}\n  }}\n}}\n")
-                ok, why = host_probe.firewall(h)
-                self.assertFalse(ok, why)
-                self.assertIn("egress", why)
-
-    def test_reordered_site_json_entries_still_pass(self):
-        """Round-2 MUST host_probe.py:1448: reordering equivalent outbound or time.nts entries in
-        /etc/regalia/site.json after firewall installation must not fail a correct host."""
-        from deploy.baremetal import firewall, sitecfg
-        original = self._site()
-        rendered = firewall.render(sitecfg.validate(original))
-        reordered = json.loads(json.dumps(original))
-        reordered["outbound"] = list(reversed(reordered["outbound"]))
-        reordered["time"]["nts"] = list(reversed(reordered["time"]["nts"]))
-        h = FakeHost()
-        h.files["/etc/regalia/site.json"] = json.dumps(reordered)
-        h.files[host_probe.PERSISTED_FIREWALL] = rendered
-        h.runs[NFT_LIST] = self._nft_output(
-            self._egress_rule("203.0.113.192", "tcp", 6514),
-            self._egress_rule("203.0.113.194", "udp", 53),
-            self._egress_rule("203.0.113.194", "tcp", 53),
-            self._egress_rule({"set": [{"prefix": {"addr": "194.58.200.0", "len": 24}}]}, "tcp", 4460),
-        )
-        ok, why = host_probe.firewall(h)
-        self.assertTrue(ok, why)
-
-    def test_missing_site_json_fails_closed(self):
-        h = FakeHost()
-        h.files.pop("/etc/regalia/site.json", None)
-        ok, why = host_probe.firewall(h)
-        self.assertFalse(ok, why)
-        self.assertIn("/etc/regalia/site.json", why)
-
-    def test_declared_outbound_tcp_22_passes_while_inbound_22_still_fails(self):
-        """sitecfg.py allows an explicit outbound TCP 22 destination; inbound-22 check must ignore output chains."""
-        from deploy.baremetal import firewall, sitecfg
-        site = self._site()
-        site["outbound"].append({"name": "sftp-backup", "cidr": "203.0.113.200/32", "proto": "tcp", "port": 22})
-        rendered = firewall.render(sitecfg.validate(site))
-        h = FakeHost()
-        h.files[host_probe.SITE_CONFIG] = json.dumps(site)
-        h.files[host_probe.PERSISTED_FIREWALL] = rendered
-        h.runs[NFT_LIST] = self._nft_output(self._egress_rule("203.0.113.200", "tcp", 22))
-        ok, why = host_probe.firewall(h)
-        self.assertTrue(ok, why)
-        # An inbound TCP 22 rule still fails
-        d = json.loads(h.runs[NFT_LIST][1])
-        d["nftables"].append({"rule": {"family": "inet", "table": "regalia_kms", "chain": "input", "handle": 99,
-                                       "expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}},
-                                                {"accept": None}]}})
-        h.runs[NFT_LIST] = (0, json.dumps(d))
-        ok, why = host_probe.firewall(h)
-        self.assertFalse(ok, why)
-        self.assertIn("still admits TCP :22", why)
-
-    def test_renamed_output_hook_chain_is_checked_for_egress(self):
-        """C4: output chains must be identified by hook (type filter hook output), not literal chain name."""
-        from deploy.baremetal import firewall, sitecfg
-        site = self._site()
-        # Loaded: renamed output-hook chain with undeclared destination fails
-        d = json.loads(NFT_JSON)
-        for item in d["nftables"]:
-            if "chain" in item and item["chain"].get("hook") == "output":
-                item["chain"]["name"] = "egress_custom"
-        d["nftables"].append({"rule": dict(
-            {"family": "inet", "table": "regalia_kms", "chain": "egress_custom", "handle": 30},
-            **self._egress_rule("198.51.100.99", "tcp", 443),
-        )})
-        h = FakeHost()
-        h.files[host_probe.SITE_CONFIG] = json.dumps(site)
-        h.runs[NFT_LIST] = (0, json.dumps(d))
-        ok, why = host_probe.firewall(h)
-        self.assertFalse(ok, why)
-        self.assertIn("egress", why)
-        # Persisted: renamed output-hook chain with undeclared destination fails
-        rendered = firewall.render(sitecfg.validate(site)).replace("chain output {", "chain egress_custom {")
-        rendered = rendered.replace("  }\n}\n", "    ip daddr 198.51.100.99/32 tcp dport 443 accept\n  }\n}\n")
-        h = FakeHost()
-        h.files[host_probe.SITE_CONFIG] = json.dumps(site)
-        h.files[host_probe.PERSISTED_FIREWALL] = rendered
-        ok, why = host_probe.firewall(h)
-        self.assertFalse(ok, why)
-        self.assertIn("egress", why)
-
-    def test_persisted_rules_outside_chain_block_and_later_flush_or_delete_fail(self):
-        """Persisted check catches top-level add/insert rule outside the chain block and later flush/delete."""
-        from deploy.baremetal import firewall, sitecfg
-        site = self._site()
-        rendered = firewall.render(sitecfg.validate(site))
-        for label, tail, expect in (
-            ("add rule output outside block",
-             "add rule inet regalia_kms output ip daddr 198.51.100.99/32 tcp dport 443 accept\n", "egress"),
-            ("insert rule output outside block",
-             "insert rule inet regalia_kms output ip daddr 198.51.100.99/32 tcp dport 443 accept\n", "egress"),
-            ("add rule input tcp 22 outside block",
-             "add rule inet regalia_kms input tcp dport 22 accept\n", "still admits TCP :22"),
-            ("later flush ruleset", "flush ruleset\n", "default-deny"),
-            ("later flush chain output", "flush chain inet regalia_kms output\n", "default-deny"),
-            ("later delete table", "delete table inet regalia_kms\n", "default-deny"),
-            ("later delete chain input", "delete chain inet regalia_kms input\n", "default-deny"),
-        ):
-            with self.subTest(label):
-                h = FakeHost()
-                h.files[host_probe.SITE_CONFIG] = json.dumps(site)
-                h.files[host_probe.PERSISTED_FIREWALL] = rendered + tail
-                ok, why = host_probe.firewall(h)
-                self.assertFalse(ok, why)
-                self.assertIn(expect, why)
-
-    def test_output_rule_placement_relative_to_drops_and_mesh_sport_loophole(self):
-        """Loopback, established/related and PMTU ICMP must sit in the same position relative to the
-        interface and IPv6 drops as firewall.render() emits them; mesh sync sport requires ct state established."""
-        from deploy.baremetal import firewall, sitecfg
-        from tests.test_baremetal_bootnet import site as mesh_site
-        doc = dict(mesh_site("a"), service_mesh={"interface": "wg-svc", "listen_port": 51821, "sync_port": 7444})
-        rendered = firewall.render(sitecfg.validate(doc))
-
-        # Helper nft -j rules
-        lo_rule = {"expr": [{"match": {"op": "==", "left": {"meta": {"key": "oif"}}, "right": "lo"}}, {"accept": None}]}
-        svc_drop = {"expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "wg-svc"}}, {"drop": None}]}
-        v6_drop = {"expr": [{"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv6"}}, {"drop": None}]}
-        ct_est = {"expr": [{"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}, {"accept": None}]}
-        pmtu = {"expr": [{"match": {"op": "==", "left": {"payload": {"protocol": "icmp", "field": "type"}},
-                                    "right": {"set": ["destination-unreachable", "time-exceeded"]}}}, {"accept": None}]}
-        mesh_sport_new = {"expr": [
-            {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "wg-svc"}},
-            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}},
-                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
-            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "daddr"}},
-                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
-            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "sport"}}, "right": 7444}},
-            {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": "new"}},
-            {"accept": None},
-        ]}
-        mesh_sport_est = {"expr": [
-            {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "wg-svc"}},
-            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}},
-                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
-            {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "daddr"}},
-                       "right": {"prefix": {"addr": "fd00::", "len": 8}}}},
-            {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "sport"}}, "right": 7444}},
-            {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": "established"}},
-            {"accept": None},
-        ]}
-
-        # Correct loaded ordering passes
-        h = FakeHost()
-        h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
-        h.files[host_probe.PERSISTED_FIREWALL] = rendered
-        h.runs[NFT_LIST] = self._nft_output(lo_rule, mesh_sport_est, svc_drop, v6_drop, ct_est, pmtu)
-        ok, why = host_probe.firewall(h)
-        self.assertTrue(ok, why)
-
-        # Misplaced loaded rules and mesh sport loophole fail
-        for label, rules in (
-            ("ct established before ipv6 drop", (lo_rule, svc_drop, ct_est, v6_drop)),
-            ("ct established before wg-svc drop", (lo_rule, ct_est, svc_drop, v6_drop)),
-            ("pmtu before wg-svc drop", (lo_rule, pmtu, svc_drop, v6_drop)),
-            ("pmtu before ipv6 drop", (lo_rule, svc_drop, pmtu, v6_drop)),
-            ("loopback after ipv6 drop", (svc_drop, v6_drop, lo_rule)),
-            ("mesh sport new flow", (lo_rule, mesh_sport_new, svc_drop, v6_drop)),
-        ):
-            with self.subTest(loaded=label):
-                h = FakeHost()
-                h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
-                h.files[host_probe.PERSISTED_FIREWALL] = rendered
-                h.runs[NFT_LIST] = self._nft_output(*rules)
-                ok, why = host_probe.firewall(h)
-                self.assertFalse(ok, why)
-                self.assertIn("egress", why)
-
-        # Persisted misplacement and mesh sport loophole fail
-        head, out_block = rendered.split("  chain output {", 1)
-        for label, mut_out in (
-            ("ct established before ipv6 drop",
-             out_block.replace("    meta nfproto ipv6 drop\n    ct state invalid drop\n    ct state established,related accept\n",
-                               "    ct state established,related accept\n    meta nfproto ipv6 drop\n    ct state invalid drop\n")),
-            ("pmtu before wg-svc drop",
-             out_block.replace('    oifname "wg-svc" drop comment "service mesh: nothing else leaves by the tunnel"\n',
-                               '    icmp type { destination-unreachable, time-exceeded } accept\n    oifname "wg-svc" drop comment "service mesh: nothing else leaves by the tunnel"\n')),
-            ("loopback after ipv6 drop",
-             out_block.replace('    oif "lo" accept\n', '').replace("    meta nfproto ipv6 drop\n",
-                                                                    '    meta nfproto ipv6 drop\n    oif "lo" accept\n')),
-            ("mesh sport new flow",
-             out_block.replace("tcp sport 7444 ct state established accept",
-                               "tcp sport 7444 ct state new accept")),
-            ("mesh sport to unrelated port",
-             out_block.replace("tcp sport 7444 ct state established accept",
-                               "tcp sport 7444 tcp dport 4444 accept")),
-        ):
-            with self.subTest(persisted=label):
-                h = FakeHost()
-                h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
-                h.files[host_probe.PERSISTED_FIREWALL] = head + "  chain output {" + mut_out
-                ok, why = host_probe.firewall(h)
-                self.assertFalse(ok, why)
-                self.assertIn("egress", why)
+                h.rendered = answer
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn("does not load and list", why)
 
 
-NFT_LIST = ("nft", "-j", "list", "table", "inet", "regalia_kms")
+if __name__ == "__main__":
+    unittest.main()

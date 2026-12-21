@@ -10,7 +10,7 @@ One table, `inet regalia_kms`, default-deny in BOTH directions:
   input   loopback; established/related; kms_port from client and monitoring CIDRs; node_exporter (TCP
           9100, mutual TLS) from monitoring CIDRs only (#305); ping from admin CIDRs; the ICMP
           errors path MTU discovery needs; nothing else (IPv6 dropped). NO SSH, from any zone: a production
-          KMS host runs no sshd (q-20: ABSENT, GA ruling under owner delegation 2026-11-25; SSH.md), and
+          KMS host runs no sshd (q-20: ABSENT, ruled under owner delegation 2026-11-25; SSH.md), and
           os_probe.py's sshd_absent measures that. ssh_port stays in the site config as the port
           network_probe.py checks is closed from every zone
   output  loopback; established/related; each `outbound` destination on its one port and protocol;

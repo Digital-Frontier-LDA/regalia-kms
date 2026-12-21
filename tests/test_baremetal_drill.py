@@ -289,7 +289,7 @@ class Journal(unittest.TestCase):
         self.assertEqual((server.table, server.timer, drill.Journal(self.path).pending()), (False, False, []))
 
     def test_over_ssh_it_refuses_unless_the_targets_are_staging_hosts(self):
-        """q-20 (#791 delta review, GA ruling): a production host runs no sshd, so the SSH runner reaches only staging
+        """q-20 (#791 delta review): a production host runs no sshd, so the SSH runner reaches only staging
         hosts. Without --staging, each SSH operation refuses (exit 2) before ssh runs or the journal is written."""
         import contextlib
         import io

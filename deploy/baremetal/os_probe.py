@@ -81,11 +81,11 @@ and that the daemon, and only the daemon, may talk to pcscd (regalia#541):
                               and pkcheck must say polkit admits the running daemon. That a user WITH a
                               console session is refused is not measured: it follows from the rule
 
-and that a production KMS host runs no SSH server (q-20: ABSENT, GA ruling under owner delegation 2026-11-25;
+and that a production KMS host runs no SSH server (q-20: ABSENT, ruled under owner delegation 2026-11-25;
 regalia-kms-r1s.12). Administration goes through the console or the iLO and the owner-run flows:
 
-  sshd_absent                 no remote-shell server on a production KMS host (rescoped by council PASS-design-COND,
-                              design:791-q20): (C1) no remote-shell server package (openssh-server, dropbear, tinyssh,
+  sshd_absent                 no remote-shell server on a production KMS host (regalia-kms-r1s.12):
+                              (C1) no remote-shell server package (openssh-server, dropbear, tinyssh,
                               lsh-server, ...) in the host's dpkg database (/usr/lib/sysimage/dpkg/status) and no
                               remote-shell binary on the host; (C2) /usr is the verity-protected image (usrhash= on
                               /proc/cmdline matches veritysetup status usr, verified, mounted ro) and every writable
@@ -96,9 +96,8 @@ regalia-kms-r1s.12). Administration goes through the console or the iLO and the 
                               a key-only operator sshd (image/staging/): it fails this control by design and names the
                               variant in its reason
 
-Standard library only.
+Standard library only, but for the membership chain's verification (Host.approved_usrhashes), which needs cryptography.
 """
-import base64
 import errno
 import hashlib
 import json
@@ -239,6 +238,28 @@ class Host:
 
     def realpath(self, path):
         return os.path.realpath(path)
+
+    def namespace(self, path):
+        """The identity of the namespace a /proc/<pid>/ns/ link leads to, (device, inode), or None when it cannot be read."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return st.st_dev, st.st_ino
+
+    def approved_usrhashes(self, config):
+        """(policy_version, {usr_roothash, ...}) approved for the node of `config` (node.json). The chain file proves
+        nothing by itself: root on the host can replace it, and the measurements with it. So its tip counts only as
+        rollout.anchored_manifest accepts it: signed from the pinned root, and the manifest this host's TPM records. Raises."""
+        from deploy.baremetal import attest, measurements, node, rollout    # here: no other control needs a third-party module
+        cfg = node.load(config)
+        # the anchor the host boots by, in the host's own TPM: node.json may not send this check to another index or a simulator
+        if int(cfg["nv_epoch"], 16) != ANCHOR_INDEX or not cfg["tcti"].startswith("device:"):
+            raise ValueError("%s names the anchor %s on %s, not index 0x%x of the host's TPM" % (config, cfg["nv_epoch"], cfg["tcti"], ANCHOR_INDEX))
+        manifest = rollout.anchored_manifest(os.path.join(cfg["state_dir"], node.PUBLISHED), cfg["root_key"], cfg["nv_epoch"], cfg["tcti"], config)
+        document = measurements.held(os.path.join(cfg["state_dir"], measurements.STORE_DIR), manifest)
+        accepted = measurements.validate(document).get(cfg["node_id"], [])
+        return manifest["policy_version"], {entry[attest.USR_KEY] for entry in accepted if attest.USR_KEY in entry}
 
 
 def unit_properties(host, *names, service=SERVICE):
@@ -890,8 +911,7 @@ def separate_users(host):
                   f"(uid {b_uid}, gid {b_gid}); neither process holds the other's group")
 
 
-# q-20: ABSENT, GA ruling under owner delegation 2026-11-25; rescoped by council PASS-design-COND
-# (design:791-q20, regalia-kms-r1s.12): no remote-shell server on a production KMS host.
+# q-20: ABSENT, ruled under owner delegation 2026-11-25 (regalia-kms-r1s.12): no remote-shell server on a production KMS host.
 SSHD_BINARIES = (
     "/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd", "/usr/local/bin/sshd",
     "/usr/lib/openssh/sshd-session", "/usr/lib/openssh/sshd-auth", "/usr/libexec/openssh/sshd-session",
@@ -916,9 +936,10 @@ DPKG_STATUS = "/usr/lib/sysimage/dpkg/status"        # build-rootfs.sh moves dpk
 VAR_DPKG_STATUS = "/var/lib/dpkg/status"              # unused on a verity host; checked if present
 SITE_CONFIG = "/etc/regalia/site.json"
 NODE_CONFIG = "/etc/regalia/node.json"
-MEASUREMENTS_STORE_DIR = "measurements"
-MEASUREMENTS_VERSION_PREFIX = "m1-"
-MEASUREMENTS_VERSION_CHARS = 29
+ANCHOR_INDEX = 0x1500016            # the membership anchor's NV index, the one the initrd reads (cmd/regalia-unlock HighWaterIndex)
+# The inode of the first PID namespace, fixed by the kernel (PROC_PID_INIT_INO, include/linux/proc_ns.h). Any other PID
+# namespace gets one from another range, so a process can tell by it that it is in the host's, whatever /proc shows.
+INIT_PID_NS_INODE = 0xEFFFFFFC
 MOUNTINFO = "/proc/self/mountinfo"
 SSH_PORT = 22
 NODE_EXPORTER_PORT = 9100
@@ -931,7 +952,7 @@ PSEUDO_FS_TYPES = frozenset({
     "rpc_pipefs", "nsfs", "sockfs", "pipefs", "anon_inodefs", "selinuxfs",
 })
 PROC_TCP_TABLES = ("/proc/net/tcp", "/proc/net/tcp6")   # the listeners as the kernel holds them, beside ss's answer
-# each table's header: the kernel spells the remote column rem_address in tcp and remote_address in tcp6 (#791, CodeRabbit)
+# each table's header: the kernel spells the remote column rem_address in tcp and remote_address in tcp6 (#791)
 PROC_TCP_HEADER = {"/proc/net/tcp": ("sl", "local_address", "rem_address", "st"),
                    "/proc/net/tcp6": ("sl", "local_address", "remote_address", "st")}
 # one row of /proc/net/tcp (8 hex digits of address) or tcp6 (32): "sl: local:port remote:port st ..."
@@ -1024,80 +1045,15 @@ def _parse_mountinfo(text):
     return mounts if mounts else None
 
 
-def _measurements_version(digest_hex):
-    return (MEASUREMENTS_VERSION_PREFIX
-            + base64.urlsafe_b64encode(bytes.fromhex(digest_hex)).decode("ascii")[:MEASUREMENTS_VERSION_CHARS])
-
-
 def _approved_usrhashes(host):
-    """(approved_set, policy_version, problems): ceremony-approved usr_roothash values for this node from the
-    measurements document committed to by chain.json's tip manifest (design:791-q20-scope, fail closed)."""
-    node_text = host.read(NODE_CONFIG)
-    if node_text is None:
-        return None, None, [f"{NODE_CONFIG} cannot be read (approved usrhash unknown)"]
+    """(approved_set, policy_version, problems): the usr_roothash values the ceremony approved for this node, from the
+    measurements document that the TPM-anchored tip of its membership chain commits to. Fails closed."""
     try:
-        node_cfg = json.loads(node_text)
-    except ValueError:
-        return None, None, [f"{NODE_CONFIG} is not valid JSON (approved usrhash unknown)"]
-    if not isinstance(node_cfg, dict):
-        return None, None, [f"{NODE_CONFIG} is not a JSON object (approved usrhash unknown)"]
-    node_id = node_cfg.get("node_id")
-    state_dir = node_cfg.get("state_dir")
-    if not (isinstance(node_id, str) and node_id and isinstance(state_dir, str) and state_dir.startswith("/")):
-        return None, None, [f"{NODE_CONFIG} lacks valid node_id or state_dir (approved usrhash unknown)"]
-    chain_path = os.path.join(state_dir, "chain.json")
-    chain_text = host.read(chain_path)
-    if chain_text is None:
-        return None, None, [f"{chain_path} cannot be read (approved usrhash unknown)"]
-    try:
-        chain = json.loads(chain_text)
-    except ValueError:
-        return None, None, [f"{chain_path} is not valid JSON (approved usrhash unknown)"]
-    if not isinstance(chain, list) or not chain or not isinstance(chain[-1], dict):
-        return None, None, [f"{chain_path} holds no tip manifest (approved usrhash unknown)"]
-    manifest = chain[-1].get("manifest")
-    policy_version = manifest.get("policy_version") if isinstance(manifest, dict) else None
-    if not (isinstance(policy_version, str) and policy_version.startswith(MEASUREMENTS_VERSION_PREFIX)):
-        return None, None, [f"{chain_path} tip manifest has no valid policy_version (approved usrhash unknown)"]
-    store_dir = os.path.join(state_dir, MEASUREMENTS_STORE_DIR)
-    names = host.entries(store_dir)
-    if names is None:
-        return None, policy_version, [f"{store_dir} cannot be listed (approved usrhash unknown)"]
-    match_name = None
-    for name in names:
-        if re.fullmatch(r"[0-9a-f]{64}\.json", name) and _measurements_version(name[:64]) == policy_version:
-            match_name = name
-            break
-    if match_name is None:
-        return None, policy_version, [f"{store_dir} has no measurements document for policy_version {policy_version}"]
-    doc_path = os.path.join(store_dir, match_name)
-    raw = host.read_bytes(doc_path)
-    if raw is None:
-        return None, policy_version, [f"{doc_path} cannot be read (approved usrhash unknown)"]
-    digest_hex = match_name[:64]
-    if hashlib.sha256(raw).hexdigest() != digest_hex:
-        return None, policy_version, [f"{doc_path} content digest does not match its filename"]
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None, policy_version, [f"{doc_path} is not valid JSON"]
-    if not isinstance(doc, dict) or doc.get("schema") != "regalia.measurements/v1":
-        return None, policy_version, [f"{doc_path} is not a regalia.measurements/v1 document"]
-    canon = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-    if _measurements_version(hashlib.sha256(canon).hexdigest()) != policy_version:
-        return None, policy_version, [f"{doc_path} canonical digest does not match policy_version {policy_version}"]
-    nodes = doc.get("nodes")
-    entry = nodes.get(node_id) if isinstance(nodes, dict) else None
-    accepted = entry.get("accepted") if isinstance(entry, dict) else None
-    if not isinstance(accepted, list) or not accepted:
-        return None, policy_version, [f"{doc_path} has no accepted image sets for node {node_id}"]
-    hashes = {
-        s["usr_roothash"] for s in accepted
-        if isinstance(s, dict) and isinstance(s.get("usr_roothash"), str)
-        and re.fullmatch(r"[0-9a-f]{64}", s["usr_roothash"])
-    }
+        policy_version, hashes = host.approved_usrhashes(NODE_CONFIG)
+    except Exception as error:      # a refusal, a file or a TPM that does not answer: whatever it is, nothing is approved
+        return None, None, [f"the ceremony-approved usrhash cannot be established from {NODE_CONFIG}, the chain and the TPM: {error}"]
     if not hashes:
-        return None, policy_version, [f"{doc_path} accepted sets for node {node_id} carry no valid usr_roothash"]
+        return None, policy_version, [f"measurements {policy_version} approve no usr_roothash for this node"]
     return hashes, policy_version, []
 
 
@@ -1250,46 +1206,61 @@ def _check_listeners_and_netns(host):
         named = [line.split()[0] for line in out.splitlines() if line.strip()]
         if named:
             found.append("extra named network namespace(s) exist: " + ", ".join(named))
-    root_ns = host.readlink("/proc/1/ns/net")
-    self_ns = host.readlink("/proc/self/ns/net")
-    root_pid_ns = host.readlink("/proc/1/ns/pid")
-    self_pid_ns = host.readlink("/proc/self/ns/pid")
-    if not root_pid_ns:
-        found.append("/proc/1/ns/pid cannot be read (PID namespace unknown)")
-    if not self_pid_ns:
-        found.append("/proc/self/ns/pid cannot be read (probe PID namespace unknown)")
-    elif root_pid_ns and self_pid_ns != root_pid_ns:
-        found.append(f"probe is not in PID 1's PID namespace (/proc/self/ns/pid is {self_pid_ns}, /proc/1/ns/pid is {root_pid_ns})")
-    if not self_ns:
+    found += _not_the_hosts_procfs(host)
+    root_ns, self_ns = host.namespace("/proc/1/ns/net"), host.namespace("/proc/self/ns/net")
+    if self_ns is None:
         found.append("/proc/self/ns/net cannot be read (probe network namespace unknown)")
-    elif root_ns and self_ns != root_ns:
+    elif root_ns is not None and self_ns != root_ns:
         found.append(f"probe is not in PID 1's network namespace (/proc/self/ns/net is {self_ns}, /proc/1/ns/net is {root_ns})")
-    if not root_ns:
+    if root_ns is None:
         found.append("/proc/1/ns/net cannot be read (network namespace unknown)")
-    else:
-        procs = host.entries("/proc")
-        if procs is None:
-            found.append("/proc cannot be listed (network namespaces unknown)")
+        return found
+    procs = host.entries("/proc")
+    if procs is None:
+        found.append("/proc cannot be listed (network namespaces unknown)")
+        return found
+    extra_ns = {}
+    for entry in procs:
+        if not entry.isdigit():
+            continue
+        ns = host.namespace(f"/proc/{entry}/ns/net")
+        if ns is None:
+            state, _ = host.lookup(f"/proc/{entry}")
+            if state != "missing":
+                found.append(f"/proc/{entry}/ns/net cannot be read")
+        elif ns != root_ns:
+            extra_ns.setdefault(ns, entry)
+    for ns, pid in sorted(extra_ns.items()):
+        rc, out = host.run(["nsenter", f"--net=/proc/{pid}/ns/net", "ss", "-Hltnu"])
+        if rc != 0:
+            found.append(f"non-root network namespace {ns} (pid {pid}) cannot be inspected (nsenter failed)")
         else:
-            extra_ns = {}
-            for entry in procs:
-                if not entry.isdigit():
-                    continue
-                ns = host.readlink(f"/proc/{entry}/ns/net")
-                if ns is None:
-                    state, _ = host.lookup(f"/proc/{entry}")
-                    if state != "missing":
-                        found.append(f"/proc/{entry}/ns/net cannot be read")
-                elif ns != root_ns and ns not in extra_ns:
-                    extra_ns[ns] = entry
-            for ns, pid in sorted(extra_ns.items()):
-                rc, out = host.run(["nsenter", f"--net=/proc/{pid}/ns/net", "ss", "-Hltnu"])
-                if rc != 0:
-                    found.append(f"non-root network namespace {ns} (pid {pid}) cannot be inspected (nsenter failed)")
-                else:
-                    for line in out.splitlines():
-                        if line.strip():
-                            found.append(f"listener in non-root network namespace {ns} (pid {pid}): {line.strip()}")
+            found += [f"listener in non-root network namespace {ns} (pid {pid}): {line.strip()}" for line in out.splitlines() if line.strip()]
+    return found
+
+
+def _not_the_hosts_procfs(host):
+    """Why /proc is not shown to be the host's, or []. Comparing /proc/self with /proc/1 is not enough: in a PID namespace of
+    its own, with a procfs mounted there, a probe finds that namespace's PID 1, and the two agree. The kernel's fixed inode
+    settles it: a probe in the first PID namespace reads /proc/self only through that namespace's own procfs (through
+    another's, /proc/self leads nowhere), so /proc/1 is then the host's PID 1."""
+    found = []
+    self_pid_ns, root_pid_ns = host.namespace("/proc/self/ns/pid"), host.namespace("/proc/1/ns/pid")
+    if self_pid_ns is None:
+        found.append("/proc/self/ns/pid cannot be read (probe PID namespace unknown)")
+    elif self_pid_ns[1] != INIT_PID_NS_INODE:
+        found.append(f"probe is not in the host's PID namespace (/proc/self/ns/pid is inode {self_pid_ns[1]}, the host's is always {INIT_PID_NS_INODE})")
+    if root_pid_ns is None:
+        found.append("/proc/1/ns/pid cannot be read (PID namespace unknown)")
+    elif self_pid_ns is not None and self_pid_ns != root_pid_ns:
+        found.append(f"probe is not in PID 1's PID namespace (/proc/self/ns/pid is {self_pid_ns}, /proc/1/ns/pid is {root_pid_ns})")
+    mounts = _parse_mountinfo(host.read(MOUNTINFO)) or []
+    on_proc = [fstype for mountpoint, _, fstype, _, _ in mounts if mountpoint == "/proc"]
+    if on_proc != ["proc"]:
+        found.append(f"/proc is not one procfs mount, so its namespaces are not shown to be the host's (mounted there: {', '.join(on_proc) or 'nothing'})")
+    over = sorted(m[0] for m in mounts if re.match(r"/proc/(self|thread-self|[0-9]+)(/|$)", m[0]))
+    if over:
+        found.append("something is mounted over a process's entry in /proc: " + ", ".join(over))
     return found
 
 

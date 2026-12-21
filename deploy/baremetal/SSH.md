@@ -2,7 +2,7 @@
 
 ## Decided: a production KMS host has no sshd (q-20)
 
-**q-20: ABSENT, GA ruling under owner delegation 2026-11-25** (regalia-kms-r1s.12). The owner question was whether
+**q-20: ABSENT, ruled under owner delegation 2026-11-25** (regalia-kms-r1s.12). The owner question was whether
 a production KMS host runs an sshd at all, and if so only inside WireGuard. The ruling is that it runs none:
 
 - **No sshd in any production image.** `image/packages.txt` has no SSH server, and `imagevariant.py` refuses a
@@ -13,10 +13,12 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
 - **Measured on the running host.** `os_probe.py`'s `sshd_absent` is in MEASURED, so the signed evidence carries it.
   It fails when a remote-shell server package is present in the dpkg database or a remote-shell binary is present on
   disk or `PATH` (OpenSSH, Dropbear, TinySSH, lsh, shellinabox, telnetd, rshd), when `/usr` is not an active,
-  verified dm-verity mount matching `/proc/cmdline`'s `usrhash=` and the ceremony-approved measurements document or any
-  writable mount (including `devtmpfs`) lacks `noexec`, or when `ss -Hltnu` / `/proc/net/tcp{,6}` shows any listener
-  outside the `/etc/regalia/site.json` allowlist, the probe is not in PID 1's `net` and `pid` namespaces, or any
-  non-root network namespace holds a listener.
+  verified dm-verity mount matching `/proc/cmdline`'s `usrhash=` and the ceremony-approved measurements document (the
+  one the tip of this node's membership chain commits to, that tip signed from the pinned root and recorded by the
+  host's TPM: a file alone approves nothing) or any writable mount (including `devtmpfs` and `/tmp`) lacks `noexec`,
+  or when `ss -Hltnu` / `/proc/net/tcp{,6}` shows any listener outside the `/etc/regalia/site.json` allowlist, the
+  probe is not in PID 1's `net` and `pid` namespaces or `/proc` is not the host's own procfs (told by the inode the
+  kernel fixes for the first PID namespace), or any non-root network namespace holds a listener.
 
   A renamed daemon inside `/usr` is a supply-chain case, not a runtime probe concern: `/usr` is built only from
   `packages.txt` and reviewed commits, sealed by dm-verity, and bound to the approved release by code review, the
@@ -203,7 +205,7 @@ not the administrator being certified.
   effect on software keys, so what it refuses has to be shown with tokens.
 - **Not tested: a `Match` block or an earlier drop-in on a real host.** The example's header says what
   can defeat it; `host_probe.py` will have to measure the effective configuration with `sshd -T -C`.
-- **Whether there is an sshd at all is decided: there is none** (q-20: ABSENT, GA ruling under owner delegation
+- **Whether there is an sshd at all is decided: there is none** (q-20: ABSENT, ruled under owner delegation
   2026-11-25; the first section). The production firewall admits SSH from no zone. `tests/test_baremetal_firewall.py`
   checks the rendered ruleset, and `e2e/baremetal-firewall-netns.sh` checks that a listener on :22 answers no zone.
   `os_probe.py`'s `sshd_absent` measures the running host. `tests/test_baremetal_os_probe.py` gives it fake hosts

@@ -126,7 +126,7 @@ class Render(unittest.TestCase):
         self.assertIn('ip saddr { 203.0.113.0/28 } icmp type echo-request accept comment "ping: admin only"', self.text)
 
     def test_no_zone_is_admitted_to_ssh(self):
-        """q-20: ABSENT, GA ruling under owner delegation 2026-11-25 (regalia-kms-r1s.12): a production KMS host runs no
+        """q-20: ABSENT, ruled under owner delegation 2026-11-25 (regalia-kms-r1s.12): a production KMS host runs no
         sshd, and its firewall admits SSH from no zone, admin_cidrs included. The admin zone keeps ping and nothing else."""
         input_chain = re.search(r"chain input \{\n(.*?)\n  \}", self.text, re.S).group(1)
         self.assertNotIn("dport %d" % self.cfg["ssh_port"], self.text)

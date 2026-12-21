@@ -10,7 +10,7 @@ network_probe.py checks the result from each zone, so the two can never describe
       "kms_port": 8443, "ssh_port": 22,             # ssh_port: closed from every zone (q-20: no sshd; network_probe checks it)
       "client_cidrs": ["198.51.100.0/24"],          # may reach kms_port
       "monitoring_cidrs": ["203.0.113.128/32"],     # may reach kms_port (health, metrics)
-      "admin_cidrs": ["203.0.113.0/28"],            # may ping; no SSH (q-20: ABSENT, GA ruling under owner delegation 2026-11-25)
+      "admin_cidrs": ["203.0.113.0/28"],            # may ping; no SSH (q-20: ABSENT, ruled under owner delegation 2026-11-25)
       "outbound": [                                  # the ONLY destinations the host may reach
         {"name": "audit", "cidr": "203.0.113.192/32", "proto": "tcp", "port": 6514},
         {"name": "dns", "cidr": "203.0.113.194/32", "proto": "udp", "port": 53},     # this host's resolver: resolv.conf
@@ -377,9 +377,13 @@ def _unique(pairs):
     return out
 
 
+def parse(text):
+    try:
+        return validate(json.loads(text, object_pairs_hook=_unique))
+    except json.JSONDecodeError as error:
+        raise InvalidSite("not valid JSON: %s" % error)
+
+
 def load(path):
     with open(path, encoding="utf-8") as f:
-        try:
-            return validate(json.load(f, object_pairs_hook=_unique))
-        except json.JSONDecodeError as error:
-            raise InvalidSite("not valid JSON: %s" % error)
+        return parse(f.read())

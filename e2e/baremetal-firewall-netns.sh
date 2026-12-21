@@ -16,6 +16,9 @@
 #   5  the service tunnel (#80), with real WireGuard: IPv6 is carried only on wg-svc, only between addresses
 #      of the tunnel's prefix, only to the sync port; nothing else gets in or out by the tunnel, a zone's
 #      address inside it included; a valid key at an undeclared address gets no handshake
+#   6  a single-node host's ruleset opens no mesh port
+#   7  host_probe.py's firewall_default_deny, with the real nft: the rendered ruleset passes, loaded and persisted; one
+#      that differs from it fails (regalia-kms-r1s.12)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"; BM="$HERE/deploy/baremetal"
 pass=0; fail=0
@@ -321,6 +324,56 @@ if x kms nft -f "$T/single.nft" && tcpok client "${IP[kms]}" 8443; then
 else
   F "the single-node ruleset did not load, or the KMS port no longer answers"
 fi
+
+hdr "7  host_probe's firewall_default_deny, by the real nft: the loaded and the persisted ruleset are the rendered one"
+s0=$pass   # liveness: this section must pass all 12 of its checks
+# judge SITE FRAGMENT: the probe's verdict in the KMS namespace, on that site.json and that persisted fragment
+judge(){ x kms python3 -I - "$HERE" "$1" "$2" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from deploy.baremetal import host_probe
+host_probe.SITE_CONFIG, host_probe.PERSISTED_FIREWALL = sys.argv[2:4]
+ok, why = host_probe.firewall(host_probe.Host())
+print(why)
+sys.exit(0 if ok else 1)
+PY
+}
+# refused LABEL REASON SITE FRAGMENT: the probe fails, and for that reason
+refused(){
+  local out rc; out="$(judge "$3" "$4" 2>&1)"; rc=$?
+  if [ "$rc" = 1 ] && grep -qF -- "$2" <<< "$out"; then P "refused: $1"; else F "$1 (rc=$rc): $out"; fi
+}
+reload(){ x kms nft flush ruleset && x kms nft -f "$1"; }
+# "counter" is a word of nft's language and a valid part of an interface's name
+sed 's/"wg-svc"/"wg-counter"/' "$T/site-mesh.json" > "$T/site-judge.json"
+python3 -Es "$BM/firewall.py" "$T/site-judge.json" > "$T/judge.nft"
+grep -q 'iifname "wg-counter" drop' "$T/judge.nft" && reload "$T/judge.nft" && P "a ruleset with both meshes is loaded, its service interface wg-counter" || F "the ruleset to judge did not load"
+out="$(judge "$T/site-judge.json" "$T/judge.nft" 2>&1)" && P "the rendered ruleset, loaded and persisted, passes" || F "the rendered ruleset fails the probe: $out"
+python3 -I - "$T/site-judge.json" > "$T/site-reordered.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+doc["time"]["nts"].reverse()
+json.dump(doc, sys.stdout)
+PY
+cmp -s <(python3 -Es "$BM/firewall.py" "$T/site-reordered.json") "$T/judge.nft" && F "the reordered site.json renders the same text: the next check would prove nothing" || P "control: a reordered site.json renders another text"
+out="$(judge "$T/site-reordered.json" "$T/judge.nft" 2>&1)" && P "and the ruleset rendered before the reorder still passes" || F "a reordered time.nts fails the probe: $out"
+# the persisted fragment: nft reads it, so nothing in its spelling hides what the next boot would load
+{ cat "$T/judge.nft"; echo 'delete table inet "regalia_kms"'; } > "$T/bad-delete.nft"
+refused "a fragment that ends by deleting the table, its name quoted" "the next boot would have no filter" "$T/site-judge.json" "$T/bad-delete.nft"
+sed 's/ tcp flags & (fin | syn | rst | ack) == syn ct state new accept/ accept/' "$T/judge.nft" > "$T/bad-guard.nft"
+cmp -s "$T/bad-guard.nft" "$T/judge.nft" && F "the guards were not removed: the checks below would prove nothing" || P "control: the mesh rules without their SYN and conntrack guards"
+refused "a fragment whose mesh rules lost their guards" "the persisted ruleset" "$T/site-judge.json" "$T/bad-guard.nft"
+echo 'not a ruleset' > "$T/bad-text.nft"
+refused "a fragment nft does not take" "the next boot would have no filter" "$T/site-judge.json" "$T/bad-text.nft"
+refused "a fragment that is not there" "the next boot would have no filter" "$T/site-judge.json" "$T/absent.nft"
+# the loaded table
+reload "$T/bad-guard.nft"
+refused "the same lost guards in the loaded table" "the loaded inet regalia_kms" "$T/site-judge.json" "$T/judge.nft"
+reload "$T/judge.nft"; x kms nft insert rule inet regalia_kms input tcp dport 22 accept
+refused "a loaded rule that admits TCP 22" "the input chain holds a rule that is not rendered" "$T/site-judge.json" "$T/judge.nft"
+reload "$T/judge.nft"
+out="$(judge "$T/site-judge.json" "$T/judge.nft" 2>&1)" && P "loaded again as rendered, it passes again" || F "the ruleset loaded again fails the probe: $out"
+n=$((pass - s0)); [ "$n" = 12 ] && P "liveness: section 7 ran and passed all 12 of its checks" || F "liveness: section 7 passed $n of its 12 checks"
 
 echo; echo "baremetal-firewall-netns: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -195,7 +195,7 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   group. Measured: `bootstrap_and_kms_users_separate`, from the units, from `getent` and from the kernel for each
   running main process. It needs two users, neither root, with different uids and different primary groups. Each
   process's uids must be its own user's, and neither process may hold the other's primary group.
-- **No SSH** (q-20: ABSENT, GA ruling under owner delegation 2026-11-25; regalia-kms-r1s.12). A production KMS
+- **No SSH** (q-20: ABSENT, ruled under owner delegation 2026-11-25; regalia-kms-r1s.12). A production KMS
   host runs no sshd: the image ships none (`image/packages.txt`), the host firewall admits SSH from no zone, and
   administration goes through the console or the iLO and the owner-run flows (`SSH.md`). Measured: `sshd_absent`.
   It fails on an SSH server binary, on a unit file an SSH server brings (enabled or not), and on anything listening
@@ -433,8 +433,11 @@ grep -nE 'dport (22|\{[^}]*\b22\b)|comment "ssh' /var/lib/regalia-etc/nftables.d
 # then re-measure the host as at commissioning (host_probe.py): firewall_default_deny reads both, and fails while either admits :22
 ```
 
-`host_probe.py`'s `firewall_default_deny` fails on such a host until both are clean (the loaded rules from `nft -j`, the
-persisted fragment from `/var`), so its commissioning or re-commissioning evidence cannot pass with the old rule in place.
+`host_probe.py`'s `firewall_default_deny` fails on such a host until both are clean, so its commissioning or
+re-commissioning evidence cannot pass with the old rule in place. It accepts one ruleset only: the one `firewall.py` renders
+from this host's `/etc/regalia/site.json`. It has nft load that ruleset, and the persisted fragment (after `nft -c -f`), each
+in a network namespace of its own, and compares their `nft -j` listings with the loaded table's. Handles, comments, the order
+of a set's elements and the order of neighbouring accept rules do not count; any other difference fails, and is named.
 
 It must also survive a reboot, and the KMS must never start without it. **The image does both; the file above is the
 only thing the operator writes** (regalia-kms-r1s.8: on a verity host `/etc` is made from the image at every boot, so

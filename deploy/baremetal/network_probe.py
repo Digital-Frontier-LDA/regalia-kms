@@ -12,7 +12,7 @@ config says, 1 when the firewall differs, 2 when the probe itself is refused (ba
   unauthorized         both closed
 
 ssh_port is closed from EVERY zone: a production KMS host runs no sshd and its firewall admits no SSH (q-20: ABSENT,
-GA ruling under owner delegation 2026-11-25; SSH.md).
+ruled under owner delegation 2026-11-25; SSH.md).
 """
 import argparse
 import datetime
