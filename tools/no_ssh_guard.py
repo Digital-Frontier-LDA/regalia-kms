@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Refuse SSH as a way into a production host, in every production runbook and tool (regalia-kms-fvg (d)).
+
+A production KMS host runs no sshd, so a runbook step or a tool that needs one is a step nobody can take on the day it is
+needed. Break-glass is the host's console (deploy/baremetal/README.md, "2a. Break-glass").
+
+    python3 -Es -m tools.no_ssh_guard        # exit 1 on a finding; CI runs it (.github/workflows/ci.yml)
+
+PRODUCTION is every tracked file except NOT_PRODUCTION below, so a new runbook, tool or directory is read from its first
+commit. Comments and docstrings count: they are where a tool's operator is told how to run it.
+
+A USE is a line that names ssh, sshd, scp, sftp, rsync (its remote form runs over ssh) or an SSH library, in any case and as
+part of an identifier (ssh_runner). What is left once IDENTITY is taken out of the line is what is judged: a public key's
+format, a host's key in the manifest and the site file's port field are data, not a way in.
+
+ALLOWED gives a file the exact NUMBER of lines it may have, with the reason. One more is a new use, and fails. One fewer, or a
+file that is gone, is a stale entry, and fails too: the list can only shrink with the code.
+
+NOT SEEN: a use swapped for another in an allow-listed file (the count is the same), and a command put together at run time.
+Standard library only."""
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+USE = re.compile(r"(?<![A-Za-z0-9])(?:sshd?|scp|sftp|rsync|paramiko|asyncssh|sshpass|sshfs|autossh|openssh)(?![A-Za-z0-9])", re.I)
+IDENTITY = re.compile(r"(?:sk-)?ssh-(?:ed25519|rsa)(?![A-Za-z0-9])|(?:/etc/ssh/)?ssh_host_(?:pub|key|ed25519_key)|ssh-keygen|ssh_port|ssh host keys?", re.I)
+
+# What never tells anyone how to reach a production host. A path ending in "/" is the directory; the others are one file.
+NOT_PRODUCTION = (
+    "tests/", "e2e/", "lab/",               # fixtures, and the QEMU, namespace and bench harnesses
+    ".github/",                             # the CI's own runners
+    "docs/design/", "docs/reviews/",        # decision records and past reviews: what was thought then, not a procedure
+    "deploy/baremetal/image/staging/",      # the staging variant's sources: imagevariant.py refuses them in a production build
+    "deploy/baremetal/testgenesis.py",      # TEST genesis material, for a staging box only
+    "TESTING.md",                           # how the tests are run
+    "tools/no_ssh_guard.py",                # this file
+)
+NOT_PRODUCTION_NAME = re.compile(r"_test\.go$|(?:^|/)testdata/")
+
+# The production SSH that is left in the drills. regalia-kms-fvg (c) replaces it with drills run from the console: each
+# entry goes with its code, and this dict with the last one.
+DRILLS = {
+    "deploy/baremetal/drill.py": (17, "regalia-kms-fvg (c): ssh_runner cuts and restores a server's network from the workstation"),
+    "deploy/baremetal/redfish.py": (1, "regalia-kms-fvg (c): the module text sends a graceful restart over SSH"),
+    "deploy/baremetal/image/packages.txt": (2, "regalia-kms-fvg (c): the drill runner's row (the other row is ssh_trust's, regalia-kms-r1s.12)"),
+}
+
+# Administrator SSH, designed before production was decided to have no sshd: regalia-kms-r1s.12 removes the firewall's admission
+# and settles what is left of the design. Nothing here opens a session, and the image has no sshd to answer one.
+NOT_REMOVED_YET = {
+    "deploy/baremetal/SSH.md": (32, "regalia-kms-r1s.12: the administrator SSH design"),
+    "deploy/baremetal/ssh_trust.py": (32, "regalia-kms-r1s.12: writes an administrator's known_hosts from the manifest"),
+    "deploy/baremetal/sshd-regalia-kms.conf.example": (14, "regalia-kms-r1s.12: that design's server side, installed by nothing"),
+    "deploy/baremetal/firewall.py": (5, "regalia-kms-r1s.12: admits the admin zone to ssh_port"),
+    "deploy/baremetal/network_probe.py": (3, "regalia-kms-r1s.12: probes the port the firewall admits"),
+    "deploy/baremetal/sitecfg.py": (7, "regalia-kms-r1s.12: validates that port against the others"),
+}
+
+# Lines that name it and are no way into a host.
+NOT_ACCESS = {
+    "CONFIGURATIONS.md": (1, "who expects Ed25519 signatures"),
+    "LIMITATIONS.md": (3, "the owner cards' signing keys"),
+    "OPENBAO-COMPATIBILITY.md": (1, "a secrets engine that is not claimed"),
+    "OPENPGP-COMPATIBILITY.md": (1, "signature consumers"),
+    "README.md": (1, "a signature type the service makes"),
+    "api/openapi.json": (2, "a signature format and its media type"),
+    "cmd/regalia-unlock/bootcfg/bootcfg.go": (1, "says the boot configuration has no such port"),
+    "deploy/baremetal/README.md": (10, "says there is none in the image or the tunnels, the firewall's port, and TEST key files"),
+    "deploy/baremetal/attest.py": (1, "a host key kept by someone never verifies"),
+    "deploy/baremetal/bootnet.py": (1, "says the boot network admits none"),
+    "deploy/baremetal/cardrecord.py": (12, "the owner cards' signing keys, in the card record"),
+    "deploy/baremetal/chainbundle.py": (2, "says the bundles replaced it (regalia-kms-fvg (b))"),
+    "deploy/baremetal/enrol.py": (7, "the host key as an identity in the manifest"),
+    "deploy/baremetal/image/build-rootfs.sh": (12, "the staging variant's sshd, and host keys removed from the image"),
+    "deploy/baremetal/image/etc-inventory.txt": (4, "the host key's /etc path, and that no sshd reads it"),
+    "deploy/baremetal/imagevariant.py": (8, "the check that refuses an sshd in a production image"),
+    "deploy/baremetal/units/00-regalia-etc.tmpfiles.conf": (3, "the host key's link to /var"),
+    "tools/custody_manifest.py": (1, "a private key header it refuses in a manifest"),
+}
+
+ALLOWED = {**DRILLS, **NOT_REMOVED_YET, **NOT_ACCESS}
+
+
+def is_production(name):
+    return not (any(name.startswith(p) if p.endswith("/") else name == p for p in NOT_PRODUCTION) or NOT_PRODUCTION_NAME.search(name))
+
+
+def tracked(root):
+    """The checkout's tracked files, relative to root."""
+    listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout
+    return [name for name in listed.decode("utf-8").split("\0") if name]
+
+
+def uses(root, name):
+    """[(line number, line)] of the lines of a file that name a use."""
+    # a byte that is not UTF-8 is replaced, never a reason to skip the file
+    with open(os.path.join(str(root), name), encoding="utf-8", errors="replace") as f:
+        return [(number, line.strip()) for number, line in enumerate(f, 1) if USE.search(IDENTITY.sub(" ", line))]
+
+
+def problems(root, names, allowed):
+    """What is wrong with these files under this allow-list; an empty list is a pass."""
+    production = [name for name in names if is_production(name)]
+    if not production:
+        return ["no production file to read: the scan would prove nothing"]
+    out, seen = [], {}
+    for name in production:
+        try:
+            found = uses(root, name)
+        except OSError as e:
+            out.append("%s: cannot read it (%s)" % (name, e.strerror))
+            continue
+        seen[name] = len(found)
+        if name not in allowed:
+            out += ["%s:%d: names SSH for a production host: %s" % (name, number, line[:160]) for number, line in found]
+        elif len(found) > allowed[name][0]:
+            out.append("%s: %d lines name SSH and its entry allows %d (lines %s)"
+                       % (name, len(found), allowed[name][0], ", ".join(str(number) for number, _ in found)))
+    for name, (count, _) in sorted(allowed.items()):
+        if name not in production:
+            out.append("stale allow-list entry: %s is not a tracked production file: remove it" % name)
+        elif name in seen and seen[name] < count:
+            out.append("stale allow-list entry: %s has %d such lines, not %d: %s" % (name, seen[name], count, "lower it" if seen[name] else "remove it"))
+    return out
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="python3 -Es -m tools.no_ssh_guard", description=__doc__.splitlines()[0])
+    p.add_argument("--root", default=ROOT, help="the checkout to read (default: this one)")
+    a = p.parse_args(argv)
+    names = tracked(a.root)
+    found = problems(a.root, names, ALLOWED)
+    for line in found:
+        print("no-ssh-guard: " + line, file=sys.stderr)
+    if found:
+        print("no-ssh-guard: a production host has no sshd: use its console (deploy/baremetal/README.md, 2a). ALLOWED in tools/no_ssh_guard.py holds "
+              "the exceptions, each with its reason", file=sys.stderr)
+        return 1
+    print("no-ssh-guard: %d production files, no use of SSH outside the allow-list (%d entries)" % (sum(map(is_production, names)), len(ALLOWED)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

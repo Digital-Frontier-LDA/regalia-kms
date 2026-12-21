@@ -130,6 +130,21 @@ acknowledges at genesis, and a test keeps the two equal. **supported**: the guar
 | Key backup and restore (DKEK, Shamir) | supported | supported | Unchanged. With no peer, a restore onto a replacement node is the recovery path |
 | Latency of stateful operations | supported | supported | No majority round trip: faster than 3 nodes |
 
+## Break-glass access
+
+**A production host has no remote shell.** When the normal paths fail, an operator works at the host's console: the
+physical one, or the iLO's virtual serial console. The owner decided the terms:
+
+- **An enabled iLO is mandatory at every production site**, on a dedicated out-of-band network, never the service network.
+  Without a working iLO a site has on-site-only break-glass, which is a fault to repair and not a posture to choose.
+- **Break-glass is the one exception to "no manual change in production"**: used only when the automated path cannot do the
+  work, every session audited, and every change brought back into the infrastructure code by a pull request within a stated time.
+- **The owner holds the production iLO credentials**, encrypted with SOPS, never on a host. No automated agent holds or uses them.
+
+**Not built yet** (tracked in regalia-kms-fvg): a console login (every account in the image is locked), the serial console (so
+the iLO gives no shell), the strong authentication that login must have, and the forwarding of console and iLO sessions to the
+audit collector. Details: [`deploy/baremetal/README.md`](deploy/baremetal/README.md#2a-break-glass-the-console-on-site-or-through-the-ilo).
+
 ## Why self-hosted — the trade, stated honestly
 
 Two HSMs you buy once, on hosts you already run, instead of a metered cloud service:
@@ -174,7 +189,7 @@ strict JSON object (≤32 KiB) with **no** fields for PINs, credentials, or key 
 | `adapters/gpgsign/` | `regalia-sign`: OpenPGP release, commit and tag signatures from a KMS-held key (separate Go module) |
 | `api/` | OpenAPI contract |
 | `config/` | Example configs and the custody-manifest JSON schema |
-| `tools/` | Developer tooling (mutation-guard enumerator, inventory, PKCS#11 throughput benchmark) |
+| `tools/` | Developer tooling (mutation-guard enumerator, inventory, the production remote-access guard, PKCS#11 throughput benchmark) |
 | `*.md` | Per-component design docs (`API`, `IDENTITY`, `POLICY`, `ENVELOPE`, `AUDIT`, `OBSERVABILITY`, `FENCING`, `PIN-CUSTODY`, `SOPS-TRANSPORT`, `COSMOS-SUPPORT`, `CONFIGURATIONS`, `OPENPGP-COMPATIBILITY`, `OPENBAO-COMPATIBILITY`, `CERTIFICATES`, `TESTING`, `LIMITATIONS`) |
 
 ## Security

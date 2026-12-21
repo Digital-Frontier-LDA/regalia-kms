@@ -1,0 +1,157 @@
+"""tools/no_ssh_guard.py: no production runbook or tool reaches a host over SSH (regalia-kms-fvg (d)).
+
+The guard's rule on trees made here (a new use fails, an allow-listed one passes, what is not production is not read, an
+entry that no longer matches fails), then on this checkout, where every allow-list entry must still be earned."""
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tools import no_ssh_guard as guard
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+TOOL = "deploy/baremetal/newtool.py"
+RUNBOOK = "deploy/baremetal/RUNBOOK.md"
+# each way a production file could name it, one per line
+USES = ("ssh root@node-a systemctl reboot", 'subprocess.run(["ssh", host])', "scp chain.json node-a:/run/", "sftp node-a",
+        "ssh://root@node-a", "rsync -e ssh out/ node-a:/var/", "rsync out/ node-a:/var/", "import paramiko", "ansible_connection=ssh",
+        "/usr/bin/ssh node-a", "def ssh_runner(host):", "restart it over SSH", "Log in with SSH.", "systemctl start sshd", "apt install openssh-server")
+# what is not a way in: the format of a public key, a host's identity in the manifest, the site file's port field
+IDENTITY = ("ssh-ed25519 AAAA", "sk-ssh-ed25519@example", '"ssh_host_pub": "00"', "/etc/ssh/ssh_host_ed25519_key.pub", "ssh-keygen -t ed25519",
+            '"ssh_port": 22', "the SSH host key the manifest names", "ApprovalsSHA256", "libssh2.so.1", "crosshatch")
+
+
+class Tree(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = d.name
+
+    def problems(self, files, allowed=None):
+        for name, text in files.items():
+            path = os.path.join(self.root, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        return guard.problems(self.root, sorted(files), allowed or {})
+
+
+class TheRule(Tree):
+    def test_each_use_in_a_production_file_fails_and_names_the_line(self):
+        for name in (TOOL, RUNBOOK, "OPERATOR.md", "tools/new.sh", "cmd/regalia-kms/main.go", "a-new-directory/runbook.md"):
+            for use in USES:
+                with self.subTest(name=name, use=use):
+                    found = self.problems({name: "clean\n%s\n" % use})
+                    self.assertEqual(len(found), 1, found)
+                    self.assertTrue(found[0].startswith("%s:2: " % name), found[0])
+
+    def test_a_key_format_or_a_host_identity_is_not_a_use(self):
+        self.assertEqual(self.problems({TOOL: "\n".join(IDENTITY) + "\n"}), [])
+
+    def test_an_identity_on_the_line_does_not_hide_a_use(self):
+        self.assertEqual(len(self.problems({TOOL: "ssh-keygen -F node-a && ssh node-a\n"})), 1)
+
+    def test_what_is_not_production_is_not_read(self):
+        for name in ("tests/test_x.py", "tests/fixtures/x.md", "e2e/three-node.sh", "lab/recovery/run.sh", ".github/workflows/ci.yml",
+                     "docs/design/old.md", "docs/reviews/2026-01-01-x.md", "deploy/baremetal/image/staging/sshd_config",
+                     "deploy/baremetal/testgenesis.py", "TESTING.md", "internal/audit/x_test.go", "internal/policy/testdata/x.txt"):
+            with self.subTest(name=name):
+                self.assertEqual(self.problems({name: "ssh root@node-a\n", TOOL: "clean\n"}), [])
+
+    def test_a_name_that_only_resembles_an_excluded_one_is_production(self):
+        for name in ("testsuite/x.md", "deploy/tests/x.md", "docs/designs.md", "deploy/baremetal/image/staging.md", "deploy/TESTING.md"):
+            with self.subTest(name=name):
+                self.assertEqual(len(self.problems({name: "ssh root@node-a\n"})), 1)
+
+
+class TheAllowList(Tree):
+    ALLOWED = {TOOL: (2, "regalia-kms-fvg (c)")}
+
+    def test_an_allow_listed_file_passes(self):
+        self.assertEqual(self.problems({TOOL: "ssh a\nclean\nscp b\n"}, self.ALLOWED), [])
+
+    def test_one_more_line_in_an_allow_listed_file_fails(self):
+        found = self.problems({TOOL: "ssh a\nscp b\nssh c\n"}, self.ALLOWED)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("3 lines", found[0])
+        self.assertIn("allows 2", found[0])
+
+    def test_an_entry_covers_its_own_file_only(self):
+        found = self.problems({TOOL: "ssh a\nscp b\n", RUNBOOK: "ssh a\n"}, self.ALLOWED)
+        self.assertEqual([f.split(":")[0] for f in found], [RUNBOOK])
+
+    def test_a_stale_entry_fails(self):
+        for label, files in (("the file no longer names it", {TOOL: "clean\n"}), ("the file names it less", {TOOL: "ssh a\n"}),
+                             ("the file is gone", {RUNBOOK: "clean\n"})):
+            with self.subTest(label):
+                found = self.problems(files, self.ALLOWED)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("stale", found[0])
+                self.assertIn(TOOL, found[0])
+
+    def test_an_entry_for_a_file_that_is_not_production_is_stale(self):
+        found = self.problems({"tests/x.py": "ssh a\n", TOOL: "clean\n"}, {"tests/x.py": (1, "why")})
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("stale", found[0])
+
+
+class FailClosed(Tree):
+    def test_no_production_file_is_a_failure(self):
+        for files in ({}, {"tests/x.py": "clean\n"}):
+            with self.subTest(files=files):
+                self.assertEqual(len(self.problems(files)), 1)
+
+    def test_a_listed_file_that_cannot_be_read_is_a_failure(self):
+        found = guard.problems(self.root, [TOOL], {})
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("cannot read", found[0])
+
+    def test_bytes_that_are_not_utf8_do_not_hide_a_line(self):
+        path = os.path.join(self.root, "notes.md")
+        with open(path, "wb") as f:
+            f.write(b"\xff\xfe\nssh node-a\n")
+        self.assertEqual(len(guard.problems(self.root, ["notes.md"], {})), 1)
+
+    def test_the_command_reads_the_tracked_files_and_its_exit_status_says_so(self):
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        self.problems({TOOL: "clean\n"})
+        with mock.patch.object(guard, "ALLOWED", {}), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            subprocess.run(["git", "-C", self.root, "add", "-A"], check=True)
+            self.assertEqual(guard.main(["--root", self.root]), 0)
+            self.problems({TOOL: "ssh node-a\n"})
+            self.assertEqual(guard.main(["--root", self.root]), 1)
+
+
+class ThisCheckout(unittest.TestCase):
+    def test_it_passes(self):
+        names = guard.tracked(ROOT)
+        self.assertGreater(len(names), 100, "git ls-files listed almost nothing: the scan would prove nothing")
+        self.assertEqual(guard.problems(ROOT, names, guard.ALLOWED), [])
+
+    def test_an_added_line_in_a_real_runbook_or_tool_fails(self):
+        names = guard.tracked(ROOT)
+        for name in ("deploy/baremetal/MEMBERSHIP-RECOVERY.md", "KERNEL-UPDATE.md", "deploy/baremetal/drill.py"):
+            with self.subTest(name=name):
+                real = guard.uses
+                with mock.patch.object(guard, "uses", lambda root, n: real(root, n) + ([(9999, "ssh node-a")] if n == name else [])):
+                    self.assertTrue(guard.problems(ROOT, names, guard.ALLOWED))
+
+    def test_every_entry_gives_a_count_and_a_reason_that_names_its_bead_or_says_it_is_no_way_in(self):
+        self.assertEqual(set(guard.DRILLS) & set(guard.NOT_REMOVED_YET) | set(guard.DRILLS) & set(guard.NOT_ACCESS)
+                         | set(guard.NOT_REMOVED_YET) & set(guard.NOT_ACCESS), set(), "a file in two lists")
+        for entries, says in ((guard.DRILLS, r"regalia-kms-fvg \(c\)"), (guard.NOT_REMOVED_YET, r"regalia-kms-r1s\.12"), (guard.NOT_ACCESS, r"\S")):
+            for name, (count, reason) in entries.items():
+                with self.subTest(name=name):
+                    self.assertGreater(count, 0)
+                    self.assertRegex(reason, says)
+
+    def test_ci_runs_it(self):
+        self.assertRegex(WORKFLOW.read_text(), re.compile(r"^ +run: python3 -Es -m tools\.no_ssh_guard$", re.M))
+
+
+if __name__ == "__main__":
+    unittest.main()

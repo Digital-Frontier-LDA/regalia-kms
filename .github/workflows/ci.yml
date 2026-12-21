@@ -128,6 +128,11 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends nftables iproute2 wireguard-tools
           sudo --preserve-env=GITHUB_ACTIONS bash e2e/baremetal-firewall-netns.sh
 
+      - name: No production runbook or tool names SSH for a production host (regalia-kms-fvg)
+        # A production host runs no sshd: break-glass is its console. The scope and the allow-list, each entry with its
+        # reason, are in tools/no_ssh_guard.py. A stale entry fails too.
+        run: python3 -Es -m tools.no_ssh_guard
+
       - name: python guards (deploy, custody manifest, alert rules, e2e wiring)
         # The Go suite does not cover the deployment tooling, the custody-manifest validator, the
         # alert rules or the documentation contracts — those are Python, and they gate the same

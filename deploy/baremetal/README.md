@@ -51,7 +51,7 @@ Commissioning has two halves:
 | AC power recovery ("Automatic Power-On") | **Restore last state / always on** | attested: `ac_power_recovery` |
 | Power supplies | both fitted, on **A and B feeds** where the datacenter offers them | attested: `redundant_power_supplies` |
 | Chassis intrusion | the detection kit **fitted and armed** (it is optional on Gen9: check) | attested: `chassis_intrusion_armed` |
-| iLO 4 | default password changed; on an **isolated management network**, or disabled | attested: `ilo_isolated_or_disabled` |
+| iLO 4 | default password changed; **enabled**, on a **dedicated out-of-band network**, never the service network (2a, below) | attested: `ilo_isolated_or_disabled`, which still accepts a disabled iLO: that the iLO is enabled is checked by hand |
 | Internal USB port | the **Nitrokey HSM 2** goes here, inside the chassis | measured: `hsm_token_attached` (USB 20a0:4230 in sysfs; path pinned in the evidence) |
 
 **Our certificate in db (kms#543).** Nothing boots through a shim: `install-host.sh` makes the firmware
@@ -73,6 +73,56 @@ still refused). So:
 
 Rotating the Secure Boot signing key is then a console visit per host. Owning PK and KEK too would make it
 an authenticated update from the OS, at the cost of a key ceremony; it is not part of this step.
+
+## 2a. Break-glass: the console, on site or through the iLO
+
+Break-glass is an operator working on a host by hand because the normal paths do not work: a recovery
+key at the disk prompt, a membership recovery, a re-anchor. A production host runs **no sshd**, so it
+has two ways in, and both are its console:
+
+| Way in | What it needs | Available when |
+|---|---|---|
+| **Physical console** | a person at the server, with a screen and a keyboard | always |
+| **iLO virtual serial console** | the out-of-band network and the iLO credentials, which the owner holds | the iLO is reachable |
+
+The rules (the owner decided):
+
+- **An enabled iLO is mandatory at every production site.** A site whose iLO is disabled or unreachable has
+  on-site-only break-glass: nobody can work on that host, or reset it (KERNEL-UPDATE.md, step 3.6), without
+  travelling to it. That is a fault to repair, not a posture to choose.
+- **The iLO is on a dedicated out-of-band network only**, never the service network: whoever holds its
+  console holds the host's. Its address and firewall rules are in
+  [THREE-SITE-THREAT-MODEL.md](../../THREE-SITE-THREAT-MODEL.md#break-glass-access).
+- **The console's shell needs the same strong local authentication as the disk unlock**: the owner's card, or
+  an equivalent. Never a password-only root login, over the virtual serial console above all.
+- **The owner holds the production iLO credentials**, encrypted with SOPS, never on a host. No automated agent
+  holds or uses them.
+- **Every console and iLO session is logged to the audit collector**, the iLO's by forwarding its event log.
+- **Break-glass is the one exception to "no manual change in production".** It is used only when the automated
+  path cannot do the work, and every change it made is brought back into the infrastructure code by a pull
+  request within a stated time (still to be set).
+
+What holds this today, and what does not (what is not built is tracked in regalia-kms-fvg):
+
+- **Enforced:** a production image with an sshd is refused at build (`imagevariant.py`, run by
+  `image/build-rootfs.sh` and in CI), and CI refuses a production runbook or tool that names SSH as a way
+  in (`tools/no_ssh_guard.py`; its allow-list holds what is left, the drills first of all).
+- **Enforced:** the image starts a login prompt on the physical console (`getty@tty1.service`,
+  `image/units-enabled.txt`).
+- **Attested only:** the iLO's isolation, its firmware version and its changed default password. Nothing on
+  the host can read them.
+- **Not built: a console login.** The image sets no password, so every account is locked
+  (`image/etc-inventory.txt`) and the prompt on tty1 admits nobody yet.
+- **Not built: the strong authentication** that login must have.
+- **Not built: the serial console.** The image enables no getty on a serial line, and nothing under
+  `deploy/` sets the `console=` kernel argument that would make systemd start one. Until that is built and
+  shown on the hardware, the iLO path gives the firmware's screens and not a shell.
+- **Not built: the session audit.** Neither console sessions nor the iLO's event log reach the audit collector.
+- **Not built: a check that a break-glass change was brought back** into the infrastructure code.
+- **Not measured:** that the running host has no sshd (regalia-kms-r1s.12).
+
+A login at each console, and its session at the audit collector, are part of the hardware acceptance
+(docs/design/single-node.md, slice dx7.13).
 
 ## 3. Operating system (Debian 13)
 
@@ -195,8 +245,9 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   group. Measured: `bootstrap_and_kms_users_separate`, from the units, from `getent` and from the kernel for each
   running main process. It needs two users, neither root, with different uids and different primary groups. Each
   process's uids must be its own user's, and neither process may hold the other's primary group.
-- **SSH.** The image has no sshd (`image/packages.txt`). Whether a KMS host ever runs one, and if so whether it is
-  bound to WireGuard only, is an open owner question (q-20, regalia-kms-r1s.5). Nothing measures sshd yet.
+- **SSH.** A production host runs no sshd: the image has none (`image/packages.txt`), and a build that has one is
+  refused (`imagevariant.py`). Operators work at the console (2a). Not yet measured on the running host
+  (regalia-kms-r1s.12).
 - **Token clients root-only.** This host seals and re-seals its own PINs, so
   `seal-hsm-pin.sh` needs `opensc-tool` and `pkcs11-tool` here. They must be `root:root`, mode `0700`
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
@@ -874,7 +925,7 @@ the client are on the console with no kernel argument. It is not secret. When a 
   (regalia-kms-bcw); a failed or missing mount still fails it at setup, by the document's path.
   - Seen as `RegaliaSiteMismatch` (`regalia_site_check_ok == 0`: it ran and refused) or
     `RegaliaSiteCheckMetricsMissing` (no `site-check.prom` since boot: it never ran). Both are `warning` for now.
-  - **Recovering a refused node**, at its console or over SSH (the tunnels are down, the host is not):
+  - **Recovering a refused node**, at its console (the tunnels are down, the host is not):
     `journalctl -u regalia-site-check` names the differing keys and both files. After a move, the ESP's
     document is the new site's: replace `/etc/regalia`'s site configuration with the new site's (the move
     sheet's). Then refresh the three files `enrol commit` rendered once from the old site — `resolv.conf`,
