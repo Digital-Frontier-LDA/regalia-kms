@@ -9,9 +9,11 @@ only on a GitHub-hosted runner, or on a throwaway host whose /etc/machine-id is 
 
 The procedure it holds to (deploy/baremetal/MEMBERSHIP-RECOVERY.md, "In a total outage"): every server is down and b's
 TPM anchor is unusable. Without an authority host, `reanchor` needs whole chains from two OTHER nodes, so the other two
-are opened by hand too, each with its own recovery key; their published chain.json is taken from each, by its holder;
-`reanchor --peer a=… --peer c=…` runs on b, as root at b's console, its phrase typed at the terminal; then the three
-start and b serves again. A server whose two peers are both destroyed has no such path: that is a root ceremony.
+are opened by hand too, each with its own recovery key, and run. b's console prints this operation's session; a and c each
+export their chain for it, signed with their own key (`recover export`); the owner countersigns both off the nodes
+(`owner.py countersign`); `reanchor --bundle … --bundle …` runs on b, as root at b's console, the bundle key's fingerprint
+and the phrase typed at the terminal; then the three start and b serves again. A server whose two peers are both destroyed
+has no such path: that is a root ceremony.
 
   1  three nodes, a second epoch delivered by the root (deliver.py, to a running node), every node leased on it
   1b b down; a third epoch to a and c: b's store, anchor and ESP stay at epoch 2 (so the re-anchor gives it a chain
@@ -19,11 +21,11 @@ start and b serves again. A server whose two peers are both destroyed has no suc
   2  the total outage: all three powered off
   3  b's anchor made unusable: its epoch counter undefined in its TPM (a record slot still holds epoch 2): b's own
      membership no longer loads, and says why
-  4  a and c opened by hand with their recovery keys; their chain.json taken, one from each
-  5  b opened by hand; its services, started by its boot, refuse its membership and are stopped; the refusals, each
-     changing nothing (b's files, its TPM's NV indices, their public areas and contents): one peer only; b's own chain
-     as a peer; the phrase mistyped; regalia-esp-advance running (its lock held), refused before the phrase
-  6  the re-anchor from a's and c's chains: typed at the terminal, done, recorded ALLOW; b's anchor at epoch 3 and its
+  4  a and c opened by hand with their recovery keys, and started
+  5  b opened by hand; its services, started by its boot, refuse its membership and are stopped; its session; one bundle
+     from each of a and c for it; the refusals, each changing nothing (b's files, its TPM's NV indices, their public areas
+     and contents): one peer only; an export the owner did not countersign; the phrase mistyped; regalia-esp-advance running (its lock held), refused before the phrase
+  6  the re-anchor from a's and c's bundles: typed at the terminal, done, recorded ALLOW; b's anchor at epoch 3 and its
      ESP both at 3 as it ends (the chain written to the ESP before the anchor moved: never a ROLLBACK window); b's
      membership loads at epoch 3
      under the new anchor, and the file is regalia-sync's again (#388: written by root, given back); run again, it is
@@ -32,36 +34,41 @@ start and b serves again. A server whose two peers are both destroyed has no suc
      nodes signed and a lease, and issues one: it serves again
   8  #340: every line of every node's sync, admission and ESP-advance trail, and b's re-anchor trail, is in the audit
      collector (the nodes' real shippers, Cluster(audit=True); the re-anchor's as regalia-audit-ship@reanchor ships it),
-     and b's re-anchor decisions are there by name in b's reanchor stream: every refusal of step 5 (one peer only, its
-     own chain as a peer, the phrase mistyped, regalia-esp-advance's lock held: refused before any plan, and recorded
+     and b's re-anchor decisions are there by name in b's reanchor stream: every refusal of step 5 (one peer only, an
+     export without the owner's signature, the phrase mistyped, regalia-esp-advance's lock held: refused before any plan, and recorded
      since #340 found it was not), the request at epoch 3 and its ALLOW, and the refusal of a run on a usable anchor
 
 NOT SHOWN HERE (MEMBERSHIP-RECOVERY.md, "What the rehearsal does not show"):
   * a physical TPM: these are software TPMs, and power is never cut during the redefinition here;
   * other kinds of damage: one only, the epoch counter undefined with a record slot still valid;
   * a real console: "by hand" is the fixture's cryptsetup with the recovery key, and the terminal is a pty;
-  * the operator's checks: the chains are copied as local files, not fetched over SSH under pinned host keys, and
-    neither the peers' `rollout epoch` nor the signing record is compared;
+  * the operator's checks: the files are passed on one machine, not carried by hand, and the peers' `rollout epoch` is not
+    compared; the owner's bundle key is a software key here, and its paper record a variable;
   * a set TPM owner authorization: the software TPMs keep an empty one, so reanchor runs without --ownerauth;
   * one peer left (the owner as the second source, #387) and both peers destroyed (a root ceremony).
 """
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
 import pty
 import pwd
+import re
 import select
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import types
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
 import threenode                                     # noqa: E402
 from threenode import sh, until                      # noqa: E402
-from deploy.baremetal import membership, node        # noqa: E402
+from deploy.baremetal import membership, node, owner  # noqa: E402
 
 passed, failed = 0, 0
 SERVICES = ("sync", "wg-apply", "admission")
@@ -91,11 +98,12 @@ def refusal(fn):
     return None
 
 
-def at_console(cluster, name, argv, answer=None, timeout=180):
+def at_console(cluster, name, argv, answer=None, paper=None, timeout=180):
     """`argv` run as root at `name`'s console: a transient unit in its namespace, with what a booted host's systemd-stub
     gives (the node's PCR signatures and system-phase key, bound where the node's own services read them), on a terminal
     (systemd-run --pty, itself driven through a pty here). `answer`: what the operator types at the "Type exactly:" prompt
-    (True: the phrase as printed; a string: that string; None: nothing). Returns (exit status, what the terminal showed).
+    (True: the phrase as printed; a string: that string; None: nothing); `paper`: what they type before it, when asked for the
+    bundle key's fingerprint. Returns (exit status, what the terminal showed).
     No TPM2TOOLS_TCTI reaches it: the unit's environment is its own."""
     identity = set(cluster.identity("sync"))
     props = [p for p in cluster.properties(name, "sync") if p.split("=", 1)[0] not in identity]   # root's, not regalia-sync's
@@ -104,7 +112,8 @@ def at_console(cluster, name, argv, answer=None, timeout=180):
     pid, fd = pty.fork()
     if pid == 0:                                                       # the child: systemd-run on the pty's terminal
         os.execvp(command[0], command)
-    shown, typed, deadline = b"", False, time.monotonic() + timeout
+    asked = [(b"Type the SHA-256 of the owner's bundle key", paper), (b"Type exactly: ", answer)]
+    shown, deadline = b"", time.monotonic() + timeout
     while time.monotonic() < deadline:
         ready, _, _ = select.select([fd], [], [], 2)
         if not ready:
@@ -116,10 +125,11 @@ def at_console(cluster, name, argv, answer=None, timeout=180):
         if not data:
             break
         shown += data
-        if answer is not None and not typed and b"Type exactly: " in shown and b"\n> " in shown.replace(b"\r", b""):
-            phrase = shown.replace(b"\r", b"").split(b"Type exactly: ", 1)[1].split(b"\n", 1)[0]
-            os.write(fd, (phrase if answer is True else answer.encode()) + b"\n")
-            typed = True
+        for prompt, reply in list(asked):
+            _, found, rest = shown.replace(b"\r", b"").partition(prompt)
+            if reply is not None and found and b"\n> " in rest:
+                os.write(fd, (rest.split(b"\n", 1)[0] if reply is True else reply.encode()) + b"\n")
+                asked.remove((prompt, reply))
     else:
         os.kill(pid, 9)                                                # the client only: the unit is stopped below, so that
         sh("systemctl", "stop", unit, check=False)                     # no next step races it in the node's namespace
@@ -135,6 +145,13 @@ def scenario(cluster, work):
 
     header("1  three nodes, a second epoch from the root, every node leased on it")
     cluster.build()
+    # the owner's bundle key, which has no other role: its public half in every node's node.json, as enrolment leaves it
+    bundle_key = Ed25519PrivateKey.generate()
+    bundle_pub = bundle_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    on_paper = hashlib.sha256(bundle_pub).hexdigest()
+    for name in names:
+        path = cluster.nodes[name].cfg_path
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), owner_bundle_key=bundle_pub.hex())))      # in place: its owner and mode stay
     for name in names:
         cluster.disk(name)
     for name in names:
@@ -175,22 +192,21 @@ def scenario(cluster, work):
        "b's epoch counter %s undefined in its TPM: b's own membership no longer loads (%s)" % (index, (said or "it loads")[:120]),
        gone.stderr[-300:])
 
-    header("4  a and c opened by hand, each with its own recovery key; their chains taken, one from each")
+    header("4  a and c opened by hand, each with its own recovery key, and started")
     d = work / "reanchor"
     d.mkdir(mode=0o700)
-    chains = {}
     for name in (a, c):
         got = cluster.recover(name)
         ok(got["rc"] == 0 and got["peer"] is None and got["marker"],
            "%s's volume opened by hand with its recovery key (keyslot %s, no peer's) and read back" % (name, got["slot"]), got)
-        chains[name] = d / ("%s-chain.json" % name)
-        shutil.copyfile(cluster.nodes[name].state / node.PUBLISHED, chains[name])
-    held = {n: membership.load(chains[n].read_bytes(), membership.MAX_CHAIN_BYTES) for n in (a, c)}
+    for name in (a, c):
+        cluster.start(name, SERVICES)
+    held = {n: node.read_published(cluster.nodes[n].state / node.PUBLISHED) for n in (a, c)}
     ok(all(len(held[n]) == 3 for n in (a, c)) and membership.digest(held[a][-1]["manifest"]) == membership.digest(held[c][-1]["manifest"]),
        "a's and c's published chains both end at epoch 3, at one manifest",
        {n: [e["manifest"]["epoch"] for e in held[n]] for n in (a, c)})
 
-    header("5  b opened by hand, its services stopped; what is refused, changing nothing")
+    header("5  b opened by hand, its services stopped; its session, a's and c's bundles for it; what is refused, changing nothing")
     got = cluster.recover(b)
     ok(got["rc"] == 0 and got["peer"] is None and got["marker"], "b's volume opened by hand with its recovery key", got)
     # it boots, and its services start by themselves; they are stopped before anything touches the anchor (the procedure's
@@ -209,18 +225,53 @@ def scenario(cluster, work):
     ok(seen is True and all(v != "active" for v in states.values()) and (refused_at_start is None or reason in refused_at_start),
        "b's services, started by its boot, refuse its membership (%r); stopped, and inactive (%s), before the re-anchor" % (reason, states),
        {"sync": cluster.journal(b, "sync")[-400:], "start": (refused_at_start or "")[-600:]})
-    shutil.copyfile(cluster.nodes[b].state / node.PUBLISHED, d / "b-chain.json")
+
+    def on_node(name, label, *argv):
+        """A command of recover.py as root at `name`'s console that asks for nothing, until it succeeds or 60 s have gone."""
+        tries = []
+
+        def once():
+            tries.append(cluster.as_root(name, "%s-%d" % (label, time.monotonic_ns()), ["/usr/bin/python3", "-Es", "-m", "deploy.baremetal.recover",
+                                                                                     *argv, "--config", str(cluster.nodes[name].cfg_path)], in_ns=True))
+            return tries[-1].returncode == 0
+        until(once, 60, 3)                             # its authenticated time may still be on its way after the boot
+        return tries[-1]
+    said_session = on_node(b, "recover-session", "session")
+    found = re.search(r"SESSION (\S+) ISSUED (\d+) SITE (\S+)", said_session.stdout)
+    ok(said_session.returncode == 0 and found is not None, "b's console prints this operation's session, its time and b's site",
+       said_session.stdout[-300:] + said_session.stderr[-300:])
+    if found is None:
+        raise RuntimeError("no session: nothing after this can run")
+    session, issued_at, site = found.group(1), found.group(2), found.group(3)
+    # the owner's machine: what it signed (its signing record), and the bundle key on its own token (a software key here)
+    record = [{"verified": True, "epoch": e["manifest"]["epoch"], "digest": membership.digest(e["manifest"])} for e in cluster.chain]
+    token = types.SimpleNamespace(public=bundle_pub.hex, sign=bundle_key.sign)
+
+    def as_printed(text):
+        return text.rsplit("Type exactly: ", 1)[1].split("\n", 1)[0]
+    exports, bundles, why = {}, {}, {}
+    for name in (a, c):
+        exports[name], bundles[name] = d / ("%s.export.json" % name), d / ("%s.bundle.json" % name)
+        done = on_node(name, "recover-export", "export", "--site", site, "--node-id", b, "--purpose", "reanchor", "--session", session,
+                       "--session-issued", issued_at, "--out", str(exports[name]))
+        why[name] = done.stdout[-300:] + done.stderr[-300:]
+        if done.returncode == 0:
+            bundles[name].write_bytes(owner.countersign(exports[name].read_bytes(), cfg["root_key"], record, "reanchor", b, session, int(issued_at),
+                                                        lambda: token, as_printed, say=lambda text: None))
+    ok(all(bundles[n].exists() for n in (a, c)), "a and c each export their chain for that session, signed by their own TPM; the owner countersigns both", why)
+    for name in (a, c):
+        cluster.stop(name, power=None)                 # so that step 7 is the start of all three
     trail = cluster.ship_tool_trail(b, "reanchor")                 # b's /var/log/regalia/reanchor.jsonl, shipped as on a host (#340)
     esp_lock = cluster.nodes[b].run / "esp-advance.lock"          # the lock the fixture's regalia-esp-advance takes (_esp_args)
 
-    def reanchor(peers, answer=None):
+    def reanchor(given, answer=None):
         argv = ["/usr/bin/python3", "-Es", "-m", "deploy.baremetal.reanchor", "--membership", str(cluster.node(b).path("membership.json")),
                 "--root-key", cfg["root_key"], "--tpm-index", index, "--tcti", cluster.nodes[b].tcti, "--node-id", b,
                 "--node-config", str(cluster.nodes[b].cfg_path), "--audit-log", str(trail), "--esp-lock", str(esp_lock),
                 "--esp", str(cluster.esp(b))]
-        for peer, path in peers:
-            argv += ["--peer", "%s=%s" % (peer, path)]
-        return at_console(cluster, b, argv, answer)
+        for path in given:
+            argv += ["--bundle", str(path)]
+        return at_console(cluster, b, argv, answer, paper=on_paper)
 
     def snapshot():
         """What a refusal must leave as it was: b's membership file (its bytes) and locks (their metadata), the NV indices
@@ -249,29 +300,30 @@ def scenario(cluster, work):
 
     def unchanged():
         return snapshot() == before and refusal(lambda: cluster.node(b).store().load()) is not None
-    rc, shown = reanchor([(a, chains[a])])
+    both = [bundles[a], bundles[c]]
+    rc, shown = reanchor([bundles[a]])
     # not vacuous (regalia-kms-1e): the snapshot read what at least one index of b's anchor holds
     read = sorted("0x%x" % i for i, (code, data) in before[3].items() if code == 0 and data)
-    ok(rc == 1 and "at least two other nodes" in shown and unchanged() and read,
-       "one peer's chain only: refused (status %s), nothing changed (anchor indices read: %s)" % (rc, ", ".join(read) or "none"), shown[-400:])
-    rc, shown = reanchor([(a, chains[a]), (b, d / "b-chain.json")])
-    ok(rc == 1 and "cannot be a source for its own re-anchor" in shown and unchanged(),
-       "b's own chain given as a peer's: refused (status %s), nothing changed" % rc, shown[-400:])
-    rc, shown = reanchor([(a, chains[a]), (c, chains[c])], answer="re-anchor b")
+    ok(rc == 1 and "bundles from 1 of the 2 other nodes" in shown and unchanged() and read,
+       "one peer's bundle only: refused (status %s), nothing changed (anchor indices read: %s)" % (rc, ", ".join(read) or "none"), shown[-400:])
+    rc, shown = reanchor([bundles[a], exports[c]])
+    ok(rc == 1 and "fields mismatch" in shown and unchanged(),
+       "c's export, which the owner did not countersign, given as a bundle: refused (status %s), nothing changed" % rc, shown[-400:])
+    rc, shown = reanchor(both, answer="re-anchor b")
     ok(rc == 1 and "not confirmed" in shown and unchanged(), "the phrase mistyped at the terminal: refused (status %s), nothing changed" % rc,
        shown[-400:])
     # regalia-esp-advance running (its lock held, as between two of its anchor calls): refused before anything is asked
     fd = os.open(esp_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        rc, shown = reanchor([(a, chains[a]), (c, chains[c])], answer=True)
+        rc, shown = reanchor(both, answer=True)
     finally:
         os.close(fd)
-    ok(rc == 1 and "regalia-esp-advance holds the anchor's lock" in shown and "Type exactly" not in shown and unchanged(),
+    ok(rc == 1 and "regalia-esp-advance holds the anchor's lock" in shown and "Type " not in shown and unchanged(),
        "regalia-esp-advance running (its lock held): refused (status %s) before the phrase, nothing changed" % rc, shown[-400:])
 
-    header("6  the re-anchor from a's and c's chains, typed at b's terminal")
-    rc, shown = reanchor([(a, chains[a]), (c, chains[c])], answer=True)
+    header("6  the re-anchor from a's and c's bundles, typed at b's terminal")
+    rc, shown = reanchor(both, answer=True)
     digest = membership.digest(held[a][-1]["manifest"])
     ok(rc == 0 and ("reanchor: done. b now holds epoch 3, manifest %s" % digest) in shown,
        "done (status %s): b holds epoch 3, manifest %s..., under a new anchor" % (rc, digest[:16]), shown[-800:])
@@ -290,7 +342,7 @@ def scenario(cluster, work):
     held_by = os.stat(cluster.node(b).path("membership.json"))
     ok((held_by.st_uid, held_by.st_gid) == (sync.pw_uid, sync.pw_gid),
        "the membership file root wrote is regalia-sync's again (#388), as its directory is", (held_by.st_uid, held_by.st_gid))
-    rc, shown = reanchor([(a, chains[a]), (c, chains[c])], answer=True)
+    rc, shown = reanchor(both, answer=True)
     ok(rc == 1 and "the TPM anchor is usable" in shown, "run again, it is refused (status %s): a usable anchor is never reset" % rc, shown[-400:])
 
     header("7  the three start: b serves again")
@@ -323,8 +375,8 @@ def scenario(cluster, work):
                  ("reanchor-requested", None), ("reanchor", "ALLOW"), ("reanchor", "DENY")],
        "b's reanchor stream holds its decisions in order: two refused plans, a request refused for the phrase, the refusal "
        "with the ESP lock held, a request and its ALLOW, then the refused run on a usable anchor", shape)
-    named = {"one peer only": bool(cluster.audit_has(b, "reanchor", event="reanchor", outcome="DENY", reason=has("at least two other nodes"))),
-             "its own chain": bool(cluster.audit_has(b, "reanchor", event="reanchor", outcome="DENY", reason=has("cannot be a source for its own re-anchor"))),
+    named = {"one peer only": bool(cluster.audit_has(b, "reanchor", event="reanchor", outcome="DENY", reason=has("bundles from 1 of the 2 other nodes"))),
+             "not countersigned": bool(cluster.audit_has(b, "reanchor", event="reanchor", outcome="DENY", reason=has("fields mismatch"))),
              "phrase mistyped": bool(cluster.audit_has(b, "reanchor", event="reanchor", outcome="DENY", reason=has("not confirmed"))),
              "ESP lock held": bool(cluster.audit_has(b, "reanchor", event="reanchor", outcome="DENY", epoch=0,
                                                      reason=has("regalia-esp-advance holds the anchor's lock"))),

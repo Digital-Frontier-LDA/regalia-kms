@@ -867,10 +867,12 @@ class AbrmdSupervision(unittest.TestCase):
         return c
 
     def test_close_fails_the_run_when_a_daemon_was_given_up(self):
-        """Review F4 on #800: close() itself reports, last, and raises: the logs are kept first."""
+        """Review F4 on #800: close() itself reports, last, and raises: the logs are kept first. Both evidence
+        keeps are mocked (keep and keep_deaths alike), so nothing is ever written under /tmp."""
         c = self.close_cluster()
         c.abrmd_given_up = [("b", None, "death 3 is past the bound of 2 restarts per node per scenario: not restarted")]
-        with unittest.mock.patch.object(threenode, "sh"), unittest.mock.patch.object(threenode.tpmdiag, "keep") as keep:
+        with unittest.mock.patch.object(threenode, "sh"), unittest.mock.patch.object(threenode.tpmdiag, "keep") as keep, \
+                unittest.mock.patch.object(threenode.tpmdiag, "keep_deaths"):  # regalia-kms-257p: no real evidence write under /tmp
             with self.assertRaisesRegex(RuntimeError, "fixture tpm2-abrmd supervision failed .*b: death 3 is past the bound"):
                 self.said(c.close)
         keep.assert_called_once()
@@ -942,6 +944,23 @@ class AbrmdSpawnAndProbe(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
+    def test_only_root_and_tss_can_reach_the_node_bus(self):
+        bus = self.n.bus
+
+        def start(argv, **kwargs):
+            if argv[0] == "dbus-daemon":
+                self.assertEqual(bus.parent.stat().st_mode & 0o777, 0o710)
+                bus.touch()
+            return object()
+
+        with unittest.mock.patch.object(threenode.shutil, "chown") as chown, \
+                unittest.mock.patch.object(threenode.subprocess, "Popen", side_effect=start), \
+                unittest.mock.patch.object(self.c, "abrmd_answers", return_value=True), \
+                unittest.mock.patch.object(self.c, "_abrmd_watch_start"):
+            self.c._abrmd_up(self.n)
+        chown.assert_has_calls([unittest.mock.call(bus.parent, "root", "tss"), unittest.mock.call(bus, "root", "tss")])
+        self.assertEqual(bus.stat().st_mode & 0o777, 0o660)
 
     def test_a_restart_flushes_what_the_dead_daemon_held_and_a_first_start_does_not(self):
         with unittest.mock.patch.object(threenode.subprocess, "Popen") as popen:
