@@ -21,12 +21,12 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.baremetal import enrol, heartbeat, membership as m, ownerauth
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 from tests.test_baremetal_heartbeat import FakeTpm
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -808,15 +808,9 @@ class OnSwtpm(unittest.TestCase):
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.d, True)
-        sock = self.d + "/swtpm.sock"
-        r = subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock,
-                            "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                            "--pid", "file=%s/pid" % self.d], capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stderr.decode(errors="replace"))
-        with open(self.d + "/pid") as f:
-            self.addCleanup(os.kill, int(f.read()), 15)
-        time.sleep(0.5)
+        self.addCleanup(remove_dir, self.d)
+        sock = swtpm_socket(self)
+        start_swtpm(self, self.d, sock)
         self.tcti = "swtpm:path=" + sock
         # a value with 0x00 bytes: tpm2-tools would cut a raw one at the first (#242's probe); the hex form is whole
         self.auth = ownerauth.Auth(bytes.fromhex("00aa00bb00cc00dd00ee00ff001122334455667788990000aabbccddeeff0000"))
@@ -878,15 +872,9 @@ class OnTheWire(unittest.TestCase):
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.d, True)
-        sock, self.log = self.d + "/swtpm.sock", self.d + "/swtpm.log"
-        r = subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock,
-                            "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                            "--pid", "file=%s/pid" % self.d, "--log", "file=%s,level=20" % self.log], capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stderr.decode(errors="replace"))
-        with open(self.d + "/pid") as f:
-            self.addCleanup(os.kill, int(f.read()), 15)
-        time.sleep(0.5)
+        self.addCleanup(remove_dir, self.d)
+        sock, self.log = swtpm_socket(self), self.d + "/swtpm.log"
+        start_swtpm(self, self.d, sock, "--log", "file=%s,level=20" % self.log)
         self.tcti = "swtpm:path=" + sock
         self.env = dict(os.environ, TPM2TOOLS_TCTI=self.tcti)
         self.auth = ownerauth.Auth(bytes.fromhex("5a5a5a5aa5a5a5a5" + "11223344556677889900aabbccddeeff" + "c3c3c3c3c3c3c3c3"))

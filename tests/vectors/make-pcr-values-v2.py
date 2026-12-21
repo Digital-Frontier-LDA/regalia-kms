@@ -11,48 +11,41 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from deploy.baremetal import attest  # noqa: E402
+from tests.swtpm_socket import running_swtpm  # noqa: E402
 
-with tempfile.TemporaryDirectory() as d:
-    tcti = "swtpm:path=%s/tpm.sock" % d
-    tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + d, "--server", "type=unixio,path=%s/tpm.sock" % d,
-                            "--ctrl", "type=unixio,path=%s/tpm.sock.ctrl" % d, "--flags", "not-need-init,startup-clear"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        env = dict(os.environ, TPM2TOOLS_TCTI=tcti)
-        def run(*argv):
-            done = subprocess.run(list(argv), env=env, capture_output=True, cwd=d)
-            if done.returncode:
-                raise SystemExit("%s: %s" % (argv[0], done.stderr.decode(errors="replace").strip()))
-            return done
-        for _ in range(50):
-            if subprocess.run(["tpm2_pcrread", "sha256:7"], env=env, capture_output=True).returncode == 0:
-                break
-            time.sleep(0.1)
-        run("tpm2_createek", "-c", "ek.ctx", "-G", "ecc", "-u", "ek.pub")
-        run("tpm2_createak", "-C", "ek.ctx", "-c", "ak.ctx", "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", "ak.pub", "-n", "ak.name")
-        run("tpm2_flushcontext", "-t")                                # (no resource manager in front of swtpm)
-        run("tpm2_flushcontext", "-s")
-        for pcr, what in ((7, b"secure boot state"), (11, b"the image"), (12, b"the credentials")):
-            run("tpm2_pcrextend", "%d:sha256=%s" % (pcr, hashlib.sha256(what).hexdigest()))
-        qualifying = hashlib.sha256(b"regalia pcr-values-v2 vector").hexdigest()
-        run("tpm2_quote", "-c", "ak.ctx", "-l", "sha256:7,11,12", "-q", qualifying, "-m", "quote.msg", "-s", "quote.sig", "-g", "sha256")
-        read = run("tpm2_pcrread", "sha256:7,11,12").stdout.decode()
-        values = {}
-        for line in read.splitlines():
-            line = line.strip()
-            if ":" in line and line.split(":")[0].strip().isdigit():
-                index, value = line.split(":", 1)
-                values[index.strip()] = value.strip().lower().removeprefix("0x")
-        with open(os.path.join(d, "quote.msg"), "rb") as f:
-            quote = f.read()
-    finally:
-        tpm.terminate()
-        tpm.wait(10)
+with running_swtpm() as (d, sock):
+    tcti = "swtpm:path=" + sock
+    env = dict(os.environ, TPM2TOOLS_TCTI=tcti)
+    def run(*argv):
+        done = subprocess.run(list(argv), env=env, capture_output=True, cwd=d)
+        if done.returncode:
+            raise SystemExit("%s: %s" % (argv[0], done.stderr.decode(errors="replace").strip()))
+        return done
+    for _ in range(50):
+        if subprocess.run(["tpm2_pcrread", "sha256:7"], env=env, capture_output=True).returncode == 0:
+            break
+        time.sleep(0.1)
+    run("tpm2_createek", "-c", "ek.ctx", "-G", "ecc", "-u", "ek.pub")
+    run("tpm2_createak", "-C", "ek.ctx", "-c", "ak.ctx", "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", "ak.pub", "-n", "ak.name")
+    run("tpm2_flushcontext", "-t")                                # (no resource manager in front of swtpm)
+    run("tpm2_flushcontext", "-s")
+    for pcr, what in ((7, b"secure boot state"), (11, b"the image"), (12, b"the credentials")):
+        run("tpm2_pcrextend", "%d:sha256=%s" % (pcr, hashlib.sha256(what).hexdigest()))
+    qualifying = hashlib.sha256(b"regalia pcr-values-v2 vector").hexdigest()
+    run("tpm2_quote", "-c", "ak.ctx", "-l", "sha256:7,11,12", "-q", qualifying, "-m", "quote.msg", "-s", "quote.sig", "-g", "sha256")
+    read = run("tpm2_pcrread", "sha256:7,11,12").stdout.decode()
+    values = {}
+    for line in read.splitlines():
+        line = line.strip()
+        if ":" in line and line.split(":")[0].strip().isdigit():
+            index, value = line.split(":", 1)
+            values[index.strip()] = value.strip().lower().removeprefix("0x")
+    with open(os.path.join(d, "quote.msg"), "rb") as f:
+        quote = f.read()
 
 q = attest.parse_quote(quote)
 selection = q["pcrs"]
