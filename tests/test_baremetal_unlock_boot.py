@@ -170,6 +170,8 @@ def no_shell_but_emergency_started(test, said):
     the same words in any other line included, is judged as no_shell judges every boot."""
     # split on a lone carriage return too: what follows one is printed over the line, and is a line of its own to judge
     lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
+    # exactly one: none means the boot did not end in emergency.target as designed, two is not one such boot
+    test.assertEqual(lines.count(EMERGENCY_STARTED), 1, "expected systemd's emergency.service status line exactly once")
     no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
 
 
@@ -968,6 +970,19 @@ class EmergencyStarted(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     no_shell_but_emergency_started(self, said)
 
+    def test_a_console_without_the_status_line_fails(self):
+        # the helper is for a boot that is meant to reach emergency.target: a console that never started emergency.service
+        # did not end the way the boot was designed to, so it must not pass merely because nothing else matched
+        kept = [line for line in self.HOSTED.splitlines(True) if CONSOLE_ESCAPE.sub("", line).strip() != EMERGENCY_STARTED]
+        self.assertEqual(len(self.HOSTED.splitlines(True)) - len(kept), 1)
+        with self.assertRaisesRegex(AssertionError, "emergency.service"):
+            no_shell_but_emergency_started(self, "".join(kept))
+
+    def test_a_console_with_the_status_line_twice_fails(self):
+        # emergency.service starts once in a boot that reboots from it: a second copy is not that boot
+        with self.assertRaisesRegex(AssertionError, "emergency.service"):
+            no_shell_but_emergency_started(self, self.offered(EMERGENCY_STARTED + "\r\n"))
+
     def test_only_the_one_whole_status_line_is_passed_over(self):
         for offered in ("Give root password for maintenance\r\n", "[  OK  ] Started rescue.service - Rescue Shell.\r\n",
                         "You are in emergency mode. After logging in, type \"journalctl -xb\".\r\n",
@@ -1684,19 +1699,15 @@ class OnQemu(tub.OnSwtpm):
             no_shell_but_emergency_started(self, said)
             print("boot 7: the stub appended the SMBIOS command line; the initrd refused before attach (G1)", file=sys.stderr)
         else:
+            # past the initrd's check, the only acceptable outcome is that the stub ignored the extra: an appended command line
+            # that got this far means G1 did not refuse it, whatever PCR 12 and the peers then did
             cmdline = re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1)
+            self.assertNotIn("systemd.import_credentials=yes", cmdline.split())
             shown = booted_pcrs(said).groups()
-            if "systemd.import_credentials=yes" in cmdline.split():
-                self.assertNotEqual(shown[2].lower(), expected["pcr12"])             # appended: measured, and refused
-                self.assertFalse(allowed)
-                self.assertRegex(said, PROMPT.pattern.decode())
-                print("boot 7: the stub appended the SMBIOS command line; PCR 12 moved and the peers refused", file=sys.stderr)
-            else:
-                self.assertEqual(shown[2].lower(), expected["pcr12"])                # ignored: nothing changed, and still no import
-                self.assertIn("REGALIA-E2E-IMPORT credentials-imported=no", said)
-                self.assertTrue(allowed)                                             # nothing changed: the unlock goes on
-                print("boot 7: the stub ignored the SMBIOS command line; the unlock went on (%s)" % ("allowed" if allowed else "refused"),
-                      file=sys.stderr)
+            self.assertEqual(shown[2].lower(), expected["pcr12"])                    # ignored: nothing changed, and still no import
+            self.assertIn("REGALIA-E2E-IMPORT credentials-imported=no", said)
+            self.assertTrue(allowed)                                                 # nothing changed: the unlock goes on
+            print("boot 7: the stub ignored the SMBIOS command line; the unlock went on", file=sys.stderr)
 
         # boot 7a (regalia-kms-dc7, G1 by construction): an SMBIOS io.systemd.stub.kernel-cmdline-extra carrying
         # systemd.mount-extra MUST make the initrd refuse the boot BEFORE root attach (emergency reboot, no attach).
