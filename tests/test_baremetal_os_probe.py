@@ -273,6 +273,9 @@ class FakeHost:
             return "error", self.lookup_errors[path]
         if path in self.present:
             return "present", self.present[path]
+        # a tool which() finds on PATH is a file there: the two views of one fake host must agree
+        if path.startswith("/usr/bin/") and path[len("/usr/bin/"):] in self.installed:
+            return "present", "regular file"
         return ("present", "regular file") if path in self.files else ("missing", None)
 
     def entries(self, path):
