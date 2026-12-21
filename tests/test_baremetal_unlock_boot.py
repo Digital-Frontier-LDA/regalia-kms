@@ -169,32 +169,60 @@ EMERGENCY_STATUS = ("[  OK  ] Started emergency.service - Emergency Shell.", "[ 
 # blanks and control characters after the sigil do not hide it
 SHELL_OFFERED = re.compile(r"(?m)Give root password|Press Enter for maintenance|You are in emergency mode|Login incorrect"
                            r"|(?<![\w.-])(?:ba)?sh-\d+\.\d+[#$]|dracut:/#|[#$][\x00-\x09\x0b-\x20\x7f]*$")
-# the two units named on a line that is not one of their two status lines, whole: a status line that says more than systemd's
-# (no_shell's words miss "Emergency Mode"), or a line about them that boot 1c is not expected to print
-EMERGENCY_UNIT = re.compile(r"emergency\.(?:service|target)|Emergency Mode")
+# what no free text in a known-good line of boot 1c's console may say, in any case: the units boot 1c must not offer, by
+# name or description, and sulogin's and systemd's words for an offered shell. A lookahead at the start of a form, so that
+# no form takes such a line at all; SHELL_OFFERED and no_shell still judge every line for words of their own
+QUIET = r"(?!.*(?i:rescue|emergency|give root password|press enter for maintenance|login incorrect))"
+# the free text of systemd's descriptions (cut short with "…") and of the kernel's messages, made of the characters the hosted
+# run printed and no others: no '#' or '$' anywhere, so that no prompt's sigil can ride in one, nor a control character
+TEXT = r"[A-Za-z0-9 ,.:;'()/@_\\…-]"
+# every form a line of boot 1c's console may take once its escapes are stripped, each matched against the whole line, and
+# each as tight as the hosted run's console (EmergencyReboot.HOSTED) allows: a line that is none of them fails, so that a
+# prompt of a shape nobody listed is refused rather than missed. systemd's two status lines for emergency.target are the
+# only lines here that may name it, whole
+CONSOLE_FORMS = {
+    "blank": re.compile(r""),
+    "firmware boot entry": re.compile(r'BdsDxe: (?:loading|starting) Boot[0-9A-F]{4} "[A-Za-z0-9 ]+" from [A-Za-z0-9(),/]+'),
+    "EFI stub": re.compile(QUIET + r"EFI stub: [A-Za-z0-9_ ]+"),
+    "dracut banner": re.compile(r"Booting initrd of dracut\."),
+    "emergency.target status": re.compile("|".join(re.escape(line) for line in EMERGENCY_STATUS)),
+    "systemd status": re.compile(QUIET + r"(?:\[  OK  \] (?:Created slice|Started|Stopped|Finished|Reached target|Listening on|Found device|Mounted)"
+                                         r"|\[FAILED\] Failed to start|\[DEPEND\] Dependency failed for) " + TEXT + r"+\."),
+    # the leading blanks of these are gone: every line is stripped before it is judged
+    "systemd progress": re.compile(QUIET + r"(?:Starting|Mounting|Expecting device) " + TEXT + r"+\.\.\."),
+    # "[    2.370772] regalia-unlock[414]: ...", "[    7.503055] reboot: ...": a source and at most a pid in brackets, nothing wider;
+    # a line systemd forwards from the journal ("systemd[1]: ...") passes as one of these or not at all
+    "kernel": re.compile(QUIET + r"\[ *[0-9]+\.[0-9]+\] [A-Za-z0-9_.:/-]+(?:\[[0-9]+\])?: " + TEXT + r"+"),
+    "systemctl hint": re.compile(QUIET + r"See 'systemctl status [A-Za-z0-9@._-]+' for details\."),
+    "boot failed": re.compile(re.escape('Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.')),
+    "rebooting": re.compile(r"Rebooting\."),
+}
+# the kernel's last word before the machine resets, after the initrd's "Rebooting."
+RESTARTING = re.compile(r"\[ *[0-9]+\.[0-9]+\] reboot: Restarting system")
 
 
 def emergency_reboot_only(test, said):
-    """no_shell for a boot that is meant to end in the initrd's emergency.target (boot 1c): no shell, maintenance or login
-    prompt on any line; no_shell's words everywhere but on systemd's two status lines for the target, whole, and on the lines
-    systemd forwarded from the journal; and a line that is exactly "Rebooting." after the target was last reached, so the boot
-    ended by itself. That nothing was typed is not judged here: boot() keeps no record of what it wrote to the guest; boot
-    1c's recovery=False is what keeps its console unwritten (boot() writes only with a recovery)."""
+    """no_shell for a boot that is meant to end in the initrd's emergency.target (boot 1c), judged by what its console is
+    allowed to say rather than by what a shell might: every line one of CONSOLE_FORMS, whole; no shell, maintenance or login
+    prompt on any line; no_shell's words everywhere but on systemd's two status lines for the target, whole; and, after the
+    target was last reached, a line that is exactly "Rebooting." and after it the kernel's "reboot: Restarting system", so the
+    boot ended by itself. That nothing was typed is not judged here: boot() keeps no record of what it wrote to the guest;
+    boot 1c's recovery=False is what keeps its console unwritten (boot() writes only with a recovery)."""
     # split on a lone carriage return too: what follows one is printed over the line, and is a line of its own to judge
     lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
     for line in lines:
-        # every line, the passed-over ones too: a status or journal line with a prompt after it offers a shell all the same
+        # two checks that do not lean on each other: a prompt's words or sigil, and a line no known-good form allows
         test.assertNotRegex(line, SHELL_OFFERED)
-    # JOURNAL_LINE as boot v3 strips it, but line by line: on the whole console its ".*" runs past a lone carriage return
-    # and would take a prompt printed after one for the journal's
-    words = "\n".join(line for line in lines if line not in EMERGENCY_STATUS and not JOURNAL_LINE.search(line))
-    no_shell(test, words)
-    test.assertNotRegex(words, EMERGENCY_UNIT)
+        test.assertTrue([name for name, form in CONSOLE_FORMS.items() if form.fullmatch(line)],
+                        "boot 1c's console printed a line no known-good form allows: %r" % line)
+    no_shell(test, "\n".join(line for line in lines if line not in EMERGENCY_STATUS))
     reached = [n for n, line in enumerate(lines) if line == EMERGENCY_STATUS[1]]
     test.assertTrue(reached, "the initrd never said it reached emergency.target")
-    # after the LAST time it said so: a reboot announced before the target was reached is not this boot's end; and the
-    # line whole, so that nothing printed on it after the word goes unjudged
-    test.assertIn("Rebooting.", lines[reached[-1] + 1:], "the initrd did not say Rebooting. after it reached emergency.target (rd.emergency=reboot)")
+    # after the LAST time it said so: a reboot announced before the target was reached is not this boot's end
+    after = lines[reached[-1] + 1:]
+    test.assertIn("Rebooting.", after, "the initrd did not say Rebooting. after it reached emergency.target (rd.emergency=reboot)")
+    test.assertTrue([line for line in after[after.index("Rebooting.") + 1:] if RESTARTING.fullmatch(line)],
+                    "the kernel did not say reboot: Restarting system after the initrd said Rebooting.")
 
 
 def usr_device_missing(said, roothash, booted):
@@ -573,6 +601,7 @@ class EmergencyReboot(unittest.TestCase):
     REACHED = "[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\n"
     FAILED = "Warning: Boot has failed. To debug this issue add \"rd.shell rd.debug\" to the kernel command line.\r\n"
     REBOOTING = "Rebooting.\r\n"
+    RESTART = "[    7.503055] reboot: Restarting system\r\n"
     # boot 1c's whole console as the hosted run printed it (#829 at 13e0696f, run 50875478918), from its failed no_shell
     HOSTED = (
         '\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J'
@@ -674,14 +703,22 @@ class EmergencyReboot(unittest.TestCase):
     )
 
     def console(self, *between):
-        return self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "".join(between) + self.REBOOTING
+        return self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "".join(between) + self.REBOOTING + self.RESTART
 
     def test_the_hosted_run_s_whole_console_passes(self):
         # every line boot 1c printed, not an excerpt: what the tightened rules must still let through
         emergency_reboot_only(self, self.HOSTED)
         with self.assertRaisesRegex(AssertionError, "Emergency Shell"):
             no_shell(self, self.HOSTED)
-        for offered in ("root@regalia:~# ", "Give root password for maintenance\r\n", "\x1b]0;root\x07# "):
+        for offered in ("root@regalia:~# ", "Give root password for maintenance\r\n", "\x1b]0;root\x07# ",
+                        # no sigil at the line's end, so only the allow-list sees it: a prompt with a command typed after it
+                        "root@regalia:~# id",
+                        # the rescue unit, from systemd and forwarded from the journal: no form takes a line that names it
+                        "[  OK  ] Started rescue.service - Rescue Shell.", "[   12.345678] systemd[1]: Started rescue.service - Rescue Shell.",
+                        # a prompt dressed as a kernel line: a sigil in the text, an '@' or a sigil in the source
+                        "[    1.000000] sh: # ", "[    1.000000] root@regalia:~# ", "[ 1.0] x# id",
+                        # a line of no known form, and known forms with text after them
+                        "hello", "Rebooting. x", "[  OK  ] Reached target emergency.target - Emergency Mode. x"):
             with self.subTest(offered=offered):
                 with self.assertRaises(AssertionError):
                     emergency_reboot_only(self, self.HOSTED.replace("Rebooting.\r\r\n", offered + "\r\nRebooting.\r\r\n"))
@@ -729,17 +766,23 @@ class EmergencyReboot(unittest.TestCase):
                         # "Rebooting." whole: not a line that only starts with it
                         self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "Rebooting.#\r\n",
                         self.REFUSED + self.STARTED + self.REACHED + self.FAILED + "Rebooting. later\r\n",
+                        # and the kernel's restart after it: not missing, not before it
+                        self.REFUSED + self.STARTED + self.REACHED + self.FAILED + self.REBOOTING,
+                        self.REFUSED + self.STARTED + self.REACHED + self.FAILED + self.RESTART + self.REBOOTING,
                         # and nothing offered after it: the reboot is the console's end, not a pass for what follows
                         self.console() + "root@regalia:~# ", self.console() + "# ", self.console() + "\x1b]0;root\x07# "):
             with self.subTest(console=console):
                 with self.assertRaises(AssertionError):
                     emergency_reboot_only(self, console)
 
-    def test_the_journal_s_lines_are_its_own_but_hide_no_prompt(self):
-        # a line systemd forwarded from the journal names emergency.service by its description; that is not an offer
-        emergency_reboot_only(self, self.console("[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n"))
-        for after in ("[ 1.0] systemd[1]: x\r\nroot@regalia:~# ", "[ 1.0] systemd[1]: x\rroot@regalia:~# ",
-                      "[ 1.0] systemd[1]: x# \r\n", "[ 1.0] systemd[1]: Give root password for maintenance\r\n"):
+    def test_the_journal_s_lines_pass_as_kernel_lines_that_name_no_shell(self):
+        # a line systemd forwarded from the journal is a kernel line like any other: it passes when it is one ...
+        emergency_reboot_only(self, self.console("[   12.345678] systemd[1]: Started systemd-journald.service - Journal Service.\r\n"))
+        # ... and not when it names the emergency or rescue unit, ends in a sigil, or hides a prompt after it
+        for after in ("[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n",
+                      "[   12.345678] systemd[1]: Reached target emergency.target - Emergency Mode.\r\n",
+                      "[ 1.0] systemd[1]: x\r\nroot@regalia:~# ", "[ 1.0] systemd[1]: x\rroot@regalia:~# ",
+                      "[ 1.0] systemd[1]: x# \r\n", "[ 1.0] systemd[1]: x$\r\n", "[ 1.0] systemd[1]: Give root password for maintenance\r\n"):
             with self.subTest(after=after):
                 with self.assertRaises(AssertionError):
                     emergency_reboot_only(self, self.console(after, "\r\n"))
