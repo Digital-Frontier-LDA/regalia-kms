@@ -2,6 +2,7 @@
 The statement is domain-separated and bound to this node, this operation and this tip, for minutes; the node checks
 it against the tip's owner_keys and that the chain extends what it last knew; the owner's tool judges the tip
 against its own signing record, the node's counter and the audit collector's signed witness."""
+import contextlib
 import hashlib
 import json
 import os
@@ -40,9 +41,9 @@ class Case(unittest.TestCase):
         self.session = "00ff" * 8 + ":boot-1"
         self.key = Key(OWNER_KEYS[0])
 
-    def signed(self, purpose="recover", node="b", session=None, tip=None, expires=None, key=None):
+    def signed(self, purpose="recover", node="b", session=None, tip=None, expires=None, key=None, peer="a"):
         tip = tip or self.m3
-        st = recover.statement(purpose, node, tip, session or self.session, expires if expires is not None else T0 + 300)
+        st = recover.statement(purpose, node, tip, session or self.session, expires if expires is not None else T0 + 300, peer=peer)
         signer = key or OWNER_KEYS[0]
         return {"statement": st, "key": pub(signer), "sig": signer.sign(recover.message(st)).hex()}
 
@@ -61,11 +62,19 @@ class Statement(Case):
         for prefix in (m.DOMAIN, heartbeat.DOMAIN):
             self.assertFalse(raw.startswith(prefix))
         self.refused("the purpose is one of", recover.message, dict(st, purpose="other"))
+        named = recover.statement("recover", "b", self.m3, self.session, T0, peer="a")          # the form that names a peer
+        self.assertTrue(recover.message(named).startswith(b"regalia-recover/v3\0"))
+        self.assertTrue(recover.message(dict(named, purpose="reanchor")).startswith(b"regalia-reanchor/v3\0"))
+        self.refused("names no peer", recover.message, dict(named, purpose="recount"))
+        self.refused("fields mismatch", recover.message, dict(named, collector_epoch=3))
+        self.refused("names a peer", recover.statement, "recover", "b", self.m3, self.session, T0, collector_epoch=3, peer="a")
 
     def test_the_node_takes_only_this_tip_this_node_this_operation_for_minutes(self):
-        ok = recover.verify_owner(self.m3, self.signed(), "recover", "b", self.session, T0)
+        ok = recover.verify_owner(self.m3, self.signed(), "recover", "b", self.session, T0, peer="a")
         self.assertEqual(ok["epoch"], 3)
         cases = [("is for node a", self.signed(node="a")),
+                 ("is for the chain c gave, not a's", self.signed(peer="c")),
+                 ("the statement names no peer", self.signed(peer=None)),
                  ("is for another operation", self.signed(session="11ee" * 8 + ":boot-1")),
                  ("is for reanchor, not recover", self.signed(purpose="reanchor")),
                  ("not the peer's tip", self.signed(tip=self.m2)),
@@ -74,11 +83,21 @@ class Statement(Case):
                  ("not one of the tip manifest's owner_keys", self.signed(key=STRANGER))]
         for reason, statement in cases:
             with self.subTest(reason):
-                self.refused(reason, recover.verify_owner, self.m3, statement, "recover", "b", self.session, T0)
+                self.refused(reason, recover.verify_owner, self.m3, statement, "recover", "b", self.session, T0, peer="a")
         forged = dict(self.signed(), sig=self.signed(node="a")["sig"])
-        self.refused("does not verify", recover.verify_owner, self.m3, forged, "recover", "b", self.session, T0)
+        self.refused("does not verify", recover.verify_owner, self.m3, forged, "recover", "b", self.session, T0, peer="a")
+        # one form's signature never passes as another's: the name added to an older statement, or taken out of this one
+        older, named = self.signed(peer=None), self.signed()
+        self.refused("does not verify", recover.verify_owner, self.m3, dict(older, statement=dict(older["statement"], peer="a")),
+                     "recover", "b", self.session, T0, peer="a")
+        stripped = dict(named, statement={k: v for k, v in named["statement"].items() if k != "peer"})
+        self.refused("names no peer", recover.verify_owner, self.m3, stripped, "recover", "b", self.session, T0, peer="a")
+        with self.assertRaises(m.Refused):
+            m.verify_revocation("ed25519", named["key"], recover.message(stripped["statement"]), named["sig"], "stripped")
+        # a caller that does not say whose chain this is gets no answer
+        self.refused("is for the chain a gave", recover.verify_owner, self.m3, self.signed(), "recover", "b", self.session, T0)
         # either owner key of the tip will do (ADR-0002 D30)
-        recover.verify_owner(self.m3, self.signed(key=OWNER_KEYS[1]), "recover", "b", self.session, T0)
+        recover.verify_owner(self.m3, self.signed(key=OWNER_KEYS[1]), "recover", "b", self.session, T0, peer="a")
 
     def test_a_malformed_statement_is_a_refusal_not_a_traceback(self):
         """message() on a statement that is not a mapping is a REFUSAL (council 2026-11-24 on PR #778, M1):
@@ -203,7 +222,7 @@ class OwnerSide(Witness):
 
     def sign_recovery(self, typed, **kw):
         args = dict(peer_chain=self.chain, root_key=ROOT_PUB, record_lines=self.record(2, self.m2), purpose="recover", node_id="b",
-                    session=self.session, open_signer=lambda: self.key, confirm=lambda text: (self.shown.append(text), typed)[1], now=T0)
+                    session=self.session, open_signer=lambda: self.key, confirm=lambda text: (self.shown.append(text), typed)[1], now=T0, peer="a")
         args.update(kw)
         return owner.sign_recovery(say=lambda text: None, **args)
 
@@ -212,24 +231,28 @@ class OwnerSide(Witness):
         self.shown = []
 
     def test_judged_against_this_machine_s_record_and_signed_for_this_operation(self):
-        st = self.sign_recovery("recover b 3 %s no collector" % m.digest(self.m3)[:8])
-        self.assertEqual(recover.verify_owner(self.m3, st, "recover", "b", self.session, T0)["epoch"], 3)
+        st = self.sign_recovery("recover b from a 3 %s no collector" % m.digest(self.m3)[:8])
+        self.assertEqual(recover.verify_owner(self.m3, st, "recover", "b", self.session, T0, peer="a")["epoch"], 3)
         text = self.shown[0]
+        self.assertIn("given by a", text)
         self.assertIn("a LOWER BOUND", text)
         self.assertIn("NOT CONSULTED", text)
         self.assertIn('policy_version: "p1" -> "p2"', text)
         self.assertIn("any later revocation", text)
         self.assertIn("a revocation two nodes signed after epoch 2 is invisible here", text)
-        late = self.sign_recovery("recover b 3 %s no collector" % m.digest(self.m3)[:8], now=T0 + 7200, issued=T0)
+        late = self.sign_recovery("recover b from a 3 %s no collector" % m.digest(self.m3)[:8], now=T0 + 7200, issued=T0)
         self.assertEqual(late["statement"]["expires"], T0 + recover.SESSION_TTL - 60)     # the node's time, not the laptop's
 
     def test_nothing_is_signed_below_the_record_or_the_counter_or_off_its_chain_or_mistyped(self):
-        line = "recover b 3 %s no collector" % m.digest(self.m3)[:8]
+        line = "recover b from a 3 %s no collector" % m.digest(self.m3)[:8]
         self.refused("below what this machine signed (epoch 3)", self.sign_recovery, line, record_lines=self.record(3, self.m3), peer_chain=self.chain[:2])
         other = manifest4(2, m.digest(self.m1), nodes4(a="QUARANTINED"), issued_at="2026-10-04T10:00:00Z")
         self.refused("does not hold, at epoch 2, the manifest this machine signed", self.sign_recovery, line, record_lines=self.record(2, other))
         self.refused("below the node's counter (4)", self.sign_recovery, line, counter_epoch=4)
-        self.refused("is not this recover's: nothing is signed", self.sign_recovery, "recover b 3 %s" % m.digest(self.m3)[:8])
+        self.refused("is not this recover's: nothing is signed", self.sign_recovery, "recover b from a 3 %s" % m.digest(self.m3)[:8])
+        self.refused("names that peer", self.sign_recovery, line, peer=None)
+        for no_source in ("b", "c"):                              # the node itself, and one its chain holds in quarantine
+            self.refused("it is no source", self.sign_recovery, line, peer=no_source)
         self.refused("no verified signature", self.sign_recovery, line, record_lines=[{"epoch": 3, "digest": "00", "verified": False}])
         self.refused("not one of the tip manifest's owner_keys", self.sign_recovery, line, open_signer=lambda: Key(STRANGER))
         self.assertEqual(self.key.signed, [])
@@ -239,10 +262,10 @@ class OwnerSide(Witness):
         export, chain, last = self.export([1, 2, 3, 4])                     # some node took epoch 4: the peer's tip is 3
         witness = (export, self.receipt(export, chain, last, collector), [pub(collector)], "id" * 32, "site-b.sync")
         self.refused("the audit collector saw epoch 4, above the peer's tip (epoch 3): a revocation withheld", self.sign_recovery,
-                     "recover b 3 %s" % m.digest(self.m3)[:8], witnesses=[witness])
+                     "recover b from a 3 %s" % m.digest(self.m3)[:8], witnesses=[witness])
         export, chain, last = self.export([1, 2, 3])
         witness = (export, self.receipt(export, chain, last, collector), [pub(collector)], "id" * 32, "site-b.sync")
-        st = self.sign_recovery("recover b 3 %s" % m.digest(self.m3)[:8], witnesses=[witness])     # consulted: no acknowledgement needed
+        st = self.sign_recovery("recover b from a 3 %s" % m.digest(self.m3)[:8], witnesses=[witness])     # consulted: no acknowledgement needed
         self.assertIn("saw at most epoch 3", self.shown[-1])
         self.assertEqual(st["statement"]["epoch"], 3)
 
@@ -297,7 +320,7 @@ class Node(unittest.TestCase):
         import unittest.mock
         with unittest.mock.patch.object(recover.os, "geteuid", return_value=1000), unittest.mock.patch("sys.stderr"):
             self.assertEqual(recover.main(["session", "--config", "/nonexistent/node.json"]), 2)
-            self.assertEqual(recover.main(["apply", "--config", "/nonexistent/node.json", "--peer", "a=x.json"]), 2)
+            self.assertEqual(recover.main(["apply", "--config", "/nonexistent/node.json", "--bundle", "x.json"]), 2)
 
 
 class Session(unittest.TestCase):
@@ -328,7 +351,7 @@ import subprocess                                                               
 import types                                                                       # noqa: E402
 import unittest.mock                                                               # noqa: E402
 
-from deploy.baremetal import convergence                                          # noqa: E402
+from deploy.baremetal import chainbundle, convergence                             # noqa: E402
 import tests.test_baremetal_convergence as ct                                      # noqa: E402
 import tests.test_baremetal_replacement as rt                                      # noqa: E402
 
@@ -336,7 +359,9 @@ import tests.test_baremetal_replacement as rt                                   
 class Recovers(ct.Case):
     """#387's acceptance: the COMMAND recovers, through apply() and its hand-over to regalia-sync, for each state
     MEMBERSHIP-RECOVERY.md sends to it, and every decision (the root half's refusals too) is a line in the sync trail.
-    The hand-over is runuser in production; here `run` calls _restore's half in this process."""
+    The hand-over is runuser in production; here `run` calls _restore's half in this process. Bundles and the session are
+    stood in for (a "bundle" is a (node, chain) pair that verifies if its chain does): these chains are older than the
+    signing keys a bundle needs. tests/test_baremetal_bundle_commands.py runs the command on real ones."""
 
     def setUp(self):
         super().setUp()
@@ -351,7 +376,8 @@ class Recovers(ct.Case):
 
     def node(self, store):
         d = self.d
-        return types.SimpleNamespace(node_id="c", cfg={"root_key": ct.ROOT, "run_dir": d}, store=lambda: store,
+        return types.SimpleNamespace(node_id="c", cfg={"root_key": ct.ROOT, "run_dir": d, "owner_bundle_key": "5a" * 32},
+                                     site={"site": "site-c"}, store=lambda: store, anchor=lambda: store.hw,
                                      path=lambda name: store.path if name == "membership.json" else os.path.join(d, name))
 
     def runner(self, store):
@@ -367,6 +393,21 @@ class Recovers(ct.Case):
             return subprocess.CompletedProcess(cmd, 0, json.dumps(out) + "\n", "")
         return run
 
+    def verified(self, raw, root_key=None, last_known=None, **operation):
+        """chainbundle.verify for a (node, chain) pair: the chain is verified as it is in production."""
+        name, chain = raw
+        tip = recover.verify_chain(chain, root_key, last_known)
+        return chainbundle.Verified(name, "the key of " + name, tip["epoch"], tip, chain, [m.digest(e["manifest"]) for e in chain])
+
+    @contextlib.contextmanager
+    def stood_in(self):
+        session = {"nonce": "aa" * 16, "boot_id": "boot-1", "issued": T0}
+        with unittest.mock.patch.object(chainbundle, "verify", side_effect=self.verified), \
+                unittest.mock.patch.object(chainbundle, "held", return_value=session), \
+                unittest.mock.patch.object(chainbundle.Operation, "compare"), \
+                unittest.mock.patch.object(chainbundle, "consume") as self.consumed:
+            yield
+
     def apply(self, store, peers, one_source=None, phrase=None, answers=()):
         """recover apply on c, typing `phrase` (default: exactly the one asked for)."""
         asked = []
@@ -378,9 +419,11 @@ class Recovers(ct.Case):
         with unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
                 unittest.mock.patch("deploy.baremetal.node.load", return_value={}), \
                 unittest.mock.patch("deploy.baremetal.node.publish"), \
+                self.stood_in(), \
                 unittest.mock.patch.object(recover, "owner_check", side_effect=self.owner_check(answers)):
             try:
-                return recover.apply("/etc/regalia/node.json", peers, one_source, typed=typed, run=self.runner(store))
+                return recover.apply("/etc/regalia/node.json", list(peers.items()), one_source, typed=typed, run=self.runner(store),
+                                     now=lambda: T0, boot_id="boot-1")
             finally:
                 self.asked = asked
 
@@ -396,27 +439,41 @@ class Recovers(ct.Case):
         return check
 
     def statement(self):
-        st = recover.statement("recover", "c", self.e3["manifest"], "00ff" * 8 + ":boot-1", T0 + 300)
+        st = recover.statement("recover", "c", self.e3["manifest"], "00ff" * 8 + ":boot-1", T0 + 300, peer="b")
         return {"statement": st, "key": "11" * 32, "sig": "22" * 64}
 
     def outcomes(self):
         return [(e["event"], e["outcome"]) for e in self.trail]
 
+    def both(self):
+        return {name: self.stores[name].envelopes() for name in ("a", "b")}
+
     # ---- the recoveries ----
 
-    def test_rollback_from_one_peer(self):
+    def test_rollback_from_both_peers(self):
         c = self.stores["c"]
         with open(c.path, "wb") as f:
             f.write(m.canonical([self.e1]))                                     # a restored disk: epoch 1 under a counter at 3
         self.refused("ROLLBACK", c.load)
-        self.assertEqual(self.apply(c, {"b": self.stores["b"].envelopes()}), 3)
+        self.assertEqual(self.apply(c, self.both()), 3)
+        self.assertEqual(self.consumed.call_count, 1)
         self.assertEqual(c.load()["epoch"], 3)
-        self.assertEqual(self.asked, ["recover c to epoch 3 %s from b" % m.digest(self.e3["manifest"])[:8]])
+        self.assertEqual(self.asked, ["recover c to epoch 3 %s from a+b" % m.digest(self.e3["manifest"])[:8]])
         self.assertEqual(self.outcomes(), [("recover", "ALLOW")])
-        self.assertEqual((self.trail[0]["sources"], self.trail[0]["minimum"], self.trail[0]["epoch"]), (["b"], None, 3))
+        self.assertEqual((self.trail[0]["sources"], self.trail[0]["minimum"], self.trail[0]["epoch"]), (["a", "b"], 2, 3))
         self.assertNotIn("one_source", self.trail[0])
 
-    def test_conflict_from_one_peer_and_a_forked_source_refused_and_recorded(self):
+    def test_one_peer_is_not_enough_while_the_record_still_names_the_manifest(self):
+        """It was, until a chain came in a bundle: nobody then said which peer had given it."""
+        c = self.stores["c"]
+        with open(c.path, "wb") as f:
+            f.write(m.canonical([self.e1]))
+        self.assertTrue(c.pinned())
+        self.refused("a majority of the cluster's designed nodes", self.apply, c, {"b": self.stores["b"].envelopes()})
+        self.assertEqual((self.outcomes(), self.asked, self.consumed.call_count), ([("recover", "DENY")], [], 0))
+        self.refused("ROLLBACK", c.load)
+
+    def test_conflict_and_a_fork_both_sources_give_refused_and_recorded(self):
         c = self.stores["c"]
         rival2 = rt.sign(self.chain(self.m1, [self.entry("a"), self.entry("b"), self.entry("c", "DRAINING")]))
         rival3 = rt.sign(self.chain(rival2["manifest"], [self.entry("a"), self.entry("b"), self.entry("c")]))
@@ -425,10 +482,10 @@ class Recovers(ct.Case):
             f.write(m.canonical(fork))                                           # a substituted disk: another validly signed chain
         self.refused("CONFLICT", c.load)
         os.unlink(c.path)                                                        # the procedure: keep it as evidence, remove it, recover
-        self.refused("CONFLICT: the manifest at epoch 3 is not the one this node's TPM recorded", self.apply, c, {"b": fork})
+        self.refused("CONFLICT: the manifest at epoch 3 is not the one this node's TPM recorded", self.apply, c, {"a": fork, "b": fork})
         self.assertEqual(self.outcomes(), [("recover", "DENY")])
         self.assertIn("CONFLICT", self.trail[0]["reason"])
-        self.assertEqual(self.apply(c, {"b": self.stores["b"].envelopes()}), 3)
+        self.assertEqual(self.apply(c, self.both()), 3)
         self.assertEqual(self.outcomes(), [("recover", "DENY"), ("recover", "ALLOW")])
 
     def crash_window(self):
@@ -441,7 +498,7 @@ class Recovers(ct.Case):
 
     def test_the_crash_window_from_two_peers_and_one_peer_refused_and_recorded(self):
         c = self.crash_window()
-        self.refused("recovery needs whole chains from 2 different sources that agree (1 given)", self.apply, c, {"b": self.stores["b"].envelopes()})
+        self.refused("a majority of the cluster's designed nodes", self.apply, c, {"b": self.stores["b"].envelopes()})
         self.assertEqual(self.outcomes(), [("recover", "DENY")])
         self.assertEqual(self.apply(c, {"a": self.stores["a"].envelopes(), "b": self.stores["b"].envelopes()}), 3)
         self.assertEqual(self.asked[-1], "recover c to epoch 3 %s from a+b" % m.digest(self.e3["manifest"])[:8])
@@ -480,7 +537,7 @@ class Recovers(ct.Case):
 
     def test_one_source_takes_exactly_one_peer_recorded(self):
         c = self.crash_window()
-        self.refused("--one-source takes exactly one --peer", self.apply, c,
+        self.refused("--one-source takes exactly one --bundle", self.apply, c,
                      {"a": self.stores["a"].envelopes(), "b": self.stores["b"].envelopes()}, one_source=self.statement())
         self.assertEqual(self.outcomes(), [("recover", "DENY")])
 
@@ -491,7 +548,7 @@ class Recovers(ct.Case):
             return subprocess.CompletedProcess(cmd, 1, "", "REFUSED: cannot write the trail")
         with unittest.mock.patch.object(self, "runner", return_value=broken):
             with self.assertRaises(m.Refused) as caught:
-                self.apply(c, {"b": self.stores["b"].envelopes()}, phrase="wrong")
+                self.apply(c, self.both(), phrase="wrong")
         said = str(caught.exception)
         self.assertTrue(said.startswith("the phrase typed is not this recovery's: nothing was changed; "), said)   # the reason first, kept whole
         self.assertIn("and the refusal could not be recorded in the sync trail: REFUSED: cannot write the trail", said)
@@ -558,18 +615,22 @@ class SingleNodeStatement(Witness):
         self.refused("the collector's witnessed epoch 99 is above the tip's epoch 3",
                      recover.verify_owner, self.m3, v2, "recover", "b", self.session, T0, single_node=True)
 
-    def test_verify_owner_under_multi_node_accepts_v1(self):
-        """Under single_node=False (multi-node), v1 statements are accepted as before."""
-        v1 = self.signed()
-        self.assertEqual(recover.verify_owner(self.m3, v1, "recover", "b", self.session, T0,
-                                              single_node=False)["epoch"], 3)
+    def test_verify_owner_under_multi_node_takes_only_a_statement_that_names_the_peer(self):
+        """Under single_node=False (multi-node) neither older form is taken: v1 and v2 name no peer."""
+        self.assertEqual(recover.verify_owner(self.m3, self.signed(), "recover", "b", self.session, T0,
+                                              single_node=False, peer="a")["epoch"], 3)
+        for older in (self.signed(peer=None), self.v2_statement(3, node="b")):
+            self.refused("the statement names no peer", recover.verify_owner, self.m3, older, "recover", "b", self.session, T0,
+                         single_node=False, peer="a")
 
 
 class SingleNodeCommand(Recovers):
     """The single-node owner-chain path at the COMMAND (docs/design/single-node.md 4.7):
-    `recover apply --owner-chain CHAIN.json --owner-statement ST.json`, no --peer: main() loads the statement
+    `recover apply --owner-chain CHAIN.json --owner-statement ST.json`, no --bundle: main() loads the statement
     and hands the owner chain over, apply() verifies the chain and the v2 statement over the tip, and the restore
     runs as regalia-sync. The owner chain is refused under a multi-node tip."""
+
+    nonce = "aa" * 16                             # the session single_v2 signs for
 
     def single_tip(self):
         import tests.test_baremetal_membership_v5 as v5
@@ -580,7 +641,7 @@ class SingleNodeCommand(Recovers):
 
     def single_v2(self, tip, node="c", collector_epoch=1, session=None, purpose="recover", key=None):
         from tests.test_baremetal_membership_v4 import OWNER_KEYS as O, pub as p
-        st = recover.statement(purpose, node, tip["manifest"], session or "aa" * 8 + ":boot-x", T0 + 300,
+        st = recover.statement(purpose, node, tip["manifest"], session or self.nonce + ":boot-x", T0 + 300,
                                collector_epoch=collector_epoch)
         signer = key or O[0]
         return {"statement": st, "key": p(signer), "sig": signer.sign(recover.message(st)).hex()}
@@ -608,11 +669,12 @@ class SingleNodeCommand(Recovers):
         with unittest.mock.patch("deploy.baremetal.node.Node", return_value=node), \
                 unittest.mock.patch("deploy.baremetal.node.load", return_value={}), \
                 unittest.mock.patch("deploy.baremetal.node.publish"), \
+                self.stood_in(), \
                 unittest.mock.patch.object(recover, "owner_check",
                                            side_effect=lambda n, s, p, peer, now=None, boot_id=None:
                                            (lambda tip, single_node=None: s["statement"])):
             try:
-                return recover.apply("/etc/regalia/node.json", peers or {}, one_source, typed=typed,
+                return recover.apply("/etc/regalia/node.json", list((peers or {}).items()), one_source, typed=typed,
                                      run=self.single_runner(store), owner_chain=owner_chain)
             finally:
                 self.asked = asked
@@ -641,7 +703,7 @@ class SingleNodeCommand(Recovers):
             self.assertEqual(apply_mock.call_count, 1)
             args, kw = apply_mock.call_args
             self.assertEqual(args[0], os.path.join(self.d, "node.json"))
-            self.assertEqual(args[1], {})                                          # no peer
+            self.assertEqual(args[1], [])                                          # no bundle
             self.assertEqual(args[2]["statement"], signed["statement"])             # the statement, loaded
             self.assertEqual(kw["owner_chain"], [tip])                              # and the owner chain
 
@@ -718,14 +780,14 @@ class SingleNodeCommand(Recovers):
                     unittest.mock.patch("deploy.baremetal.node.load", return_value={}), \
                     unittest.mock.patch("deploy.baremetal.node.publish"):
                 try:
-                    return recover.apply("/etc/regalia/node.json", {}, one_source, typed=typed,
+                    return recover.apply("/etc/regalia/node.json", [], one_source, typed=typed,
                                          run=self.single_runner(fresh), owner_chain=[tip],
                                          boot_id="boot-x", now=lambda: T0)
                 finally:
                     self.asked = asked
         # the boot's session file, where the node's run_dir holds it
-        with open(os.path.join(self.d, recover.SESSION_FILE), "w") as f:
-            json.dump({"nonce": "aa" * 8, "boot_id": "boot-x", "issued": T0 - 60}, f)
+        session_path = os.path.join(self.d, recover.SESSION_FILE)
+        recover.new_session(session_path, "boot-x", rand=lambda n: b"\xaa" * n, now=lambda: T0 - 60)
         # 1) the good statement: v2, purpose recover, this tip, this boot's session -- ALLOW, the disk restored.
         #    The check that runs is recover.owner_check directly (unpatched): apply() calls it with the
         #    statement and the tip's purpose and single-node profile, and it reads the session from the node's
@@ -739,6 +801,12 @@ class SingleNodeCommand(Recovers):
                          % m.digest(tip["manifest"])[:8])
         self.assertEqual(self.outcomes()[-1], ("recover", "ALLOW"))
         self.assertEqual(self.trail[-1]["sources"], ["owner-chain"])
+        # that used the session up, so the same statement is refused; each statement below is for a new one, which a
+        # refusal leaves unused
+        self.refused("already used", apply_with, self.single_v2(tip, key=OWNER_KEYS[0]))
+        self.assertEqual(self.outcomes()[-1], ("recover", "DENY"))
+        self.nonce = "bb" * 16
+        recover.new_session(session_path, "boot-x", rand=lambda n: b"\xbb" * n, now=lambda: T0 - 60)
         # 2) a statement of ANOTHER purpose (reanchor): the module's own check -- with purpose "recover" as the
         #    path gives it -- refuses the reanchor statement's own purpose line: a recorded DENY. A mutant that
         #    flips the call's purpose survives no line of the path: the good statement above would then refuse
@@ -760,7 +828,7 @@ class SingleNodeCommand(Recovers):
         self.assertIn("not the peer's tip", self.trail[-1]["reason"])
         # 4) a v1-shaped statement under single-node (no collector_epoch): the collector is mandatory
         #    (decision Q4) -- the check's single-node requirement refuses: a recorded DENY
-        st = recover.statement("recover", "c", tip["manifest"], "aa" * 8 + ":boot-x", T0 + 300)
+        st = recover.statement("recover", "c", tip["manifest"], self.nonce + ":boot-x", T0 + 300)
         v1 = {"statement": st, "key": pub(OWNER_KEYS[0]), "sig": OWNER_KEYS[0].sign(recover.message(st)).hex()}
         # A v1-shaped statement under single-node is a RECORDED DENY on the check's own line. The assertion asks
         # for recover.Refused specifically: any other exception the path raises is a named FAIL (GA ruling

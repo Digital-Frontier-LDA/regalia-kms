@@ -15,11 +15,11 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 
 from deploy.baremetal import measurements, node, reanchor, rollout, signkey
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_rollout as rt
 from tests.test_baremetal_heartbeat import FakeTpm
@@ -61,13 +61,9 @@ class SharedVectors(unittest.TestCase):
                 self.fail("REGALIA_EXPECT_SWTPM is set and swtpm or tpm2-tools is missing")
             self.skipTest("needs swtpm and tpm2-tools")
         d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        sock = d + "/swtpm.sock"
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + d, "--server", "type=unixio,path=" + sock, "--ctrl",
-                        "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon", "--pid", "file=%s/pid" % d],
-                       check=True, capture_output=True)
-        time.sleep(0.5)
-        self.addCleanup(lambda: os.kill(int(pathlib.Path(d + "/pid").read_text()), 15))
+        self.addCleanup(remove_dir, d)
+        sock = swtpm_socket(self)
+        start_swtpm(self, d, sock)
         env = dict(os.environ, TPM2TOOLS_TCTI="swtpm:path=" + sock)
         tpm = lambda *argv: subprocess.run(["tpm2_" + argv[0], *argv[1:]], env=env, capture_output=True, check=True)
         pathlib.Path(d + "/zero").write_bytes(bytes(32))

@@ -610,7 +610,8 @@ class PreGenesisFixture(unittest.TestCase):
 
             fixture = OnQemu()
             fixture.d, fixture.m1 = directory, {}
-            fixture.tcti, fixture.pids = {"a": "synthetic"}, {"a": 123}
+            guest_tpm = Mock()
+            fixture.tcti, fixture.tpms = {"a": "synthetic"}, {"a": guest_tpm}
             fixture.partition = Mock(return_value=("/dev/loop-test", "/dev/loop-testp1"))
             fixture.network = Mock()
             fixture.on = Mock()
@@ -619,10 +620,12 @@ class PreGenesisFixture(unittest.TestCase):
             # Exercise the real QEMU setup and ESP writer over an ordinary directory.
             with (patch.object(sys.modules[__name__], "BOOT", directory),
                   patch.object(sys.modules[__name__], "run", return_value=Mock(stdout="YWJj", returncode=0)),
-                  patch.object(tub.OnSwtpm, "setUp"), patch.object(os, "kill"),
+                  patch.object(tub.OnSwtpm, "setUp"),
                   patch.object(membership, "HighWater") as high_water,
                   patch.object(membership, "accept_chain"), patch.object(membership.Store, "_digests")):
                 fixture.setUp()
+                guest_tpm.stop.assert_called_once_with()    # its state is QEMU's from here on
+                self.assertEqual(fixture.tpms, {})
                 self.assertEqual(fixture.esp({}), {})
 
             with self.subTest(evidence="TPM"):
@@ -668,7 +671,7 @@ class OnQemu(tub.OnSwtpm):
         self.chain = None                                   # boot 1 has neither ESP membership nor a TPM anchor
         # the guest's TPM is `a`: provisioned above through its socket, from here on QEMU's
         self.on("a", attest.tpm2, "shutdown", "-c")
-        os.kill(self.pids.pop("a"), 15)
+        self.tpms.pop("a").stop()                           # returns once it has ended, so its state is free
         self.namespaces, self.processes = [], []
         self.addCleanup(self.teardown_network)
         self.network()
@@ -857,7 +860,7 @@ class OnQemu(tub.OnSwtpm):
             shutil.copyfile(OVMF + "/OVMF_VARS_4M.fd", variables)
         kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
         timeout = timeout or (600 if kvm else 2400)
-        ctrl = self.d + "/a.ctrl"
+        ctrl = os.path.join(os.path.dirname(self.socks["a"]), "a.ctrl")
         if os.path.exists(ctrl):
             os.unlink(ctrl)
         # regalia-a0y's cause was in this swtpm's log at level 20 (an answered PCR_Extend, then CMD_CANCEL_TPM_CMD): written in
@@ -1427,7 +1430,7 @@ class OnQemu(tub.OnSwtpm):
     def anchor_guest(self, envelopes, initial=False):
         """The guest's TPM anchor moved to the tip of `envelopes` while the guest is off (what regalia-esp-advance
         does on a running host, after the ESP holds the chain: node.esp_advance)."""
-        sock = self.d + "/a-off.sock"
+        sock = os.path.join(os.path.dirname(self.socks["a"]), "a-off.sock")
         tpm_log = self.d + "/swtpm-anchor.log"
         tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=%s/tpm-a" % self.d, "--server", "type=unixio,path=" + sock,
                                 "--ctrl", "type=unixio,path=%s.ctrl" % sock, "--flags", "not-need-init,startup-clear",

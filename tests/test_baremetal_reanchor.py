@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -40,6 +41,32 @@ def chain(upto, **last):
         cur = m.accept(cur, env, ROOT_PUB)
         envs.append(env)
     return envs
+
+
+class Given:
+    """chainbundle.Operation stood in for, where a test is about the re-anchor and not about bundles: each --bundle file is
+    {"from": node, "chain": envelopes} and the exporter its statement names, with nothing signed. tests/test_baremetal_bundle_commands.py has the real ones."""
+
+    def __init__(self, config_path, node_id):
+        pass
+
+    def begin(self):
+        return self
+
+    def take(self, raws, *, root_key, last_known, counter, records, one_source):
+        from deploy.baremetal import chainbundle
+        m.require(not one_source or len(raws) == 1, "--one-source takes exactly one --bundle (%d given)" % len(raws))
+        docs = [json.loads(raw) for raw in raws]
+        return chainbundle.Agreed(None, None, None, docs[0]["chain"], tuple(doc["from"] for doc in docs))
+
+    def compare(self, ask):
+        pass
+
+    def shown(self):
+        return ""
+
+    def consume(self, statement=None):
+        pass
 
 
 class PowerLost(Exception):
@@ -407,6 +434,30 @@ class Command(Case):
         self.denied("re-anchoring needs whole chains from at least two other nodes (0 source given)", {})
         self.denied("sources must map each source to the chain it gave", [self.envs[:3], self.envs[:3]])
 
+    def test_a_refusal_is_recorded_even_where_its_sources_cannot_be_named(self):
+        """Gathering the names never stops the DENY from being written, and never takes the refusal's place."""
+        def unheld(counter, records, last_known):
+            raise m.Refused("the bundles do not hold")
+
+        def failing(failure):
+            def named():
+                raise failure
+            return named
+        self.lose_record()
+        for label, reason, sources, more in (
+                ("a list, and no names", "sources must map each source to the chain it gave", [self.envs[:3], self.envs[:3]], {}),
+                ("a callable, and no names", "the bundles do not hold", unheld, {}),
+                ("a callable, and its names are refused", "the bundles do not hold", unheld, {"named": failing(m.Refused("no names"))}),
+                ("a callable, and its names fail", "the bundles do not hold", unheld, {"named": failing(RuntimeError("no names"))})):
+            with self.subTest(label):
+                before, events = self.state(), []
+                with self.assertRaises(m.Refused) as caught:
+                    reanchor.reanchor(self.store, sources, "b", lambda planned: self.fail("asked"), events.append, **more)
+                self.assertEqual(str(caught.exception), reason)
+                self.assertEqual([(e["event"], e["outcome"], e["reason"], e["sources"]) for e in events],
+                                 [("reanchor", "DENY", reason, ["unverified:(no name)"])])
+                self.assertEqual(self.state(), before)
+
     def test_the_node_is_not_a_source_for_its_own_re_anchor(self):
         """51's finding 6: {a source, b} re-anchored node b: the "peer" was the node itself."""
         self.lose_record()
@@ -512,17 +563,20 @@ class Command(Case):
         with open(reanchor.esp_chain_path(self.esp()), "rb") as f:
             return f.read()
 
+    def bundle_file(self, name, envelopes, path=None):
+        path = path or "%s/%s.json" % (self.d, name)
+        with open(path, "wb") as f:
+            f.write(m.canonical({"from": name, "chain": envelopes, "statement": {"exporter": name}}))
+        return path
+
     def program(self, *extra, typed=None, peers=(OTHER, "c"), upto=3, log="audit.jsonl", ask="given", tty=None, active=lambda: [],
                 owner_check=reanchor._owner_check):
         if "--esp" not in extra:
             extra = ("--esp", self.esp()) + tuple(extra)
-        for name in peers:
-            with open("%s/%s.json" % (self.d, name), "wb") as f:
-                f.write(m.canonical(self.envs[:upto]))
         argv = ["--membership", self.path, "--root-key", ROOT_PUB, "--tpm-index", "0x1500016", "--node-id", "b",
                 "--audit-log", "%s/%s" % (self.d, log)]
         for name in peers:
-            argv += ["--peer", "%s=%s/%s.json" % (name, self.d, name)]
+            argv += ["--bundle", self.bundle_file(name, self.envs[:upto])]
         asked = []
 
         def answer(prompt):
@@ -534,7 +588,7 @@ class Command(Case):
             return typed if typed is not None else prompt.split("Type exactly: ")[1].split("\n")[0]
         self.said = io.StringIO()
         with contextlib.redirect_stderr(self.said), contextlib.redirect_stdout(self.said):
-            rc = reanchor.main(argv + list(extra), ask=answer if ask == "given" else None, tty=tty, active=active, owner_check=owner_check,
+            rc = reanchor.main(argv + list(extra), ask=answer if ask == "given" else None, tty=tty, active=active, owner_check=owner_check, operation=Given,
                                highwater=lambda index, tcti, policy=None, define_policy=None, lock_path=None: m.HighWater(index, lock_path=self.d + "/hw.lock", run=self.run_tpm, policy=policy, define_policy=define_policy))
         return rc, asked
 
@@ -591,9 +645,8 @@ class Command(Case):
         self.assertEqual(self.audit()[-1]["outcome"], "DENY")
         # the disk still holds epochs 1..3 of ANOTHER chain: the peer's is a fork of it, refused whatever the owner says
         fork = chain(3, c="DRAINING")
-        with open("%s/fork.json" % self.d, "wb") as f:
-            f.write(m.canonical(fork))
-        rc, asked = self.one_source(lambda tip: None, peers=(), extra=("--peer", "%s=%s/fork.json" % (OTHER, self.d)))
+        given = self.bundle_file(OTHER, fork, self.d + "/fork.json")
+        rc, asked = self.one_source(lambda tip: None, peers=(), extra=("--bundle", given))
         self.assertEqual((rc, asked), (1, []))
         self.assertIn("does not extend this node's last known manifest", self.said.getvalue())
         self.assertEqual(self.state(), before)
@@ -707,14 +760,15 @@ class Command(Case):
 
     def assert_refused_before_the_plan(self, reason):
         """#340: a refusal because something else may be touching the anchor is recorded, as a DENY with no plan behind it,
-        though nothing was planned or asked: an operator's attempt is an audit event (three-node-reanchor found it unrecorded)."""
+        though nothing was planned or asked: an operator's attempt is an audit event (three-node-reanchor found it unrecorded).
+        No bundle was checked by then, so the nodes they name are recorded as unverified."""
         self.assertTrue(os.path.exists(self.d + "/audit.jsonl"), "no trail line at all: the refusal was not recorded")
         lines = self.audit()
         self.assertEqual([(e["event"], e.get("outcome")) for e in lines], [("reanchor", "DENY")])
         line = lines[0]
         self.assertEqual({k: line[k] for k in ("event", "outcome", "subject", "peer", "epoch", "manifest_digest", "sources")},
                          {"event": "reanchor", "outcome": "DENY", "subject": "b", "peer": "operator", "epoch": 0, "manifest_digest": "",
-                          "sources": [OTHER, "c"]})
+                          "sources": ["unverified:" + OTHER, "unverified:c"]})
         self.assertIn(reason, line["reason"])
         self.assertEqual(trails.verify(self.d + "/audit.jsonl")["chained"], 1)
 
@@ -833,10 +887,7 @@ class Command(Case):
                 ("one node only", {"peers": ("c",)}, (), ["DENY"], "NOT DONE, nothing was changed: re-anchoring needs whole chains from at least two other nodes (1 source given)"),
                 ("the node as its own peer", {"peers": (OTHER, "b")}, (), ["DENY"], "b cannot be a source for its own re-anchor"),
                 ("a chain that is behind", {"upto": 2}, (), ["DENY"], "a fetched chain ends at epoch 2, below the TPM high-water 3"),
-                ("a peer named twice", {}, ("--peer", "c=%s/c.json" % self.d), [], "--peer names c twice"),
-                ("a peer without a file", {}, ("--peer", "a"), [], "--peer takes NODE=CHAIN.json, not 'a'"),
-                ("a peer without a name", {}, ("--peer", "=%s/c.json" % self.d), [], "--peer takes NODE=CHAIN.json, not"),
-                ("a peer file that is absent", {}, ("--peer", "d=%s/absent.json" % self.d), [], "No such file or directory")):
+                ("a bundle file that is absent", {}, ("--bundle", "%s/absent.json" % self.d), [], "No such file or directory")):
             with self.subTest(label):
                 log = "audit-%d.jsonl" % len(label)
                 self.assertEqual(self.program(*extra, log=log, **kw)[0], 1)
@@ -1096,36 +1147,16 @@ class OwnerChainReanchor(Case):
         # nothing was changed: the anchor still reads the old epoch
         self.assertEqual(hw.value(), 3)
 
-    def test_main_refuses_a_peer_named_the_owner(self):
-        """At the command, --peer takes a node ID only: the reserved name "__owner__" is refused before anything
-        is read (review defcc750, finding 1: it used to reach plan() and skip the 'may authorize' check)."""
-        import io as io_mod
-        import json as json_mod
+    def test_no_bundle_is_from_the_owner(self):
+        """The reserved name "__owner__" skips the 'may authorize' check in convergence.agreed (review defcc750, finding 1).
+        A bundle whose statement gives it as the exporter is refused as malformed, before its chain is looked at."""
+        from deploy.baremetal import chainbundle
         chain = self.multi_chain(3)
-        peer_path = self.d + "/owner-chain.json"
-        with open(peer_path, "wb") as f:
-            f.write(json_mod.dumps(chain).encode())
-        real_open = open
-        opened = []
-
-        def refusing_open(path, *args, **kwargs):
-            opened.append(path)
-            if path == peer_path:
-                raise OSError("not opened: the name was refused")
-            return real_open(path, *args, **kwargs)
-
-        err = io_mod.StringIO()
-        with unittest.mock.patch("deploy.baremetal.reanchor.check_esp"), \
-                unittest.mock.patch("deploy.baremetal.reanchor.active_units", return_value=[]), \
-                unittest.mock.patch("builtins.open", side_effect=refusing_open), \
-                unittest.mock.patch("sys.stderr", err):
-            rc = reanchor.main(["--membership", self.path, "--root-key", ROOT_PUB,
-                                "--tpm-index", "0x1500100", "--node-id", "a",
-                                "--peer", "__owner__=" + peer_path],
-                               ask=lambda phrase: None)
-        self.assertEqual(rc, 1, err.getvalue())
-        self.assertIn("not a node ID", err.getvalue())
-        self.assertNotIn(peer_path, opened)
+        session = {"nonce": "aa" * 16, "boot_id": "boot-1", "issued": 1790000000}
+        st = chainbundle.statement("site-a", "b", "a", "reanchor", session, chain)
+        raw = chainbundle.encode(dict(st, exporter="__owner__"), chain, "00" * 64, "00" * 64)
+        self.refused("the bundle's exporter is malformed", chainbundle.parse, raw)
+        self.assertEqual(chainbundle.parse(chainbundle.encode(st, chain, "00" * 64, "00" * 64))["statement"]["exporter"], "b")
 
     def boot_id_file(self):
         """The kernel's boot ID, on a host without /proc: read from the fixture directory (the node's
@@ -1168,7 +1199,9 @@ class OwnerChainReanchor(Case):
         with open(self.d + "/oc-chain.json", "w") as f:
             json.dump(chain, f)
         tip = chain[-1]["manifest"]
-        st = recover.statement(purpose, node_id, tip, "aa" * 8 + ":boot-1",
+        # this run's own session, as `recover session` makes it: a re-anchor that goes through uses it up
+        session = recover.new_session(self.d + "/recovery-session.json", "boot-1", now=lambda: 1790000000 - 60)
+        st = recover.statement(purpose, node_id, tip, recover.session_id(session),
                                1790000300 + upto,
                                collector_epoch=collector_epoch if collector_epoch is not None else upto)
         key = self.owner_key
@@ -1262,11 +1295,8 @@ class OwnerChainReanchor(Case):
         from tests.test_baremetal_recover import T0
         import types
         from deploy.baremetal import recover
-        # the boot's session, where the node's run_dir (the program's self.d) holds it: the kernel's boot ID
-        # (open_stub, the program's "boot-1") and this operation's nonce, issued inside the TTL
+        # the kernel's boot ID (open_stub, the program's "boot-1"); the program makes a session of its own for each run
         self.boot_id_file()
-        with open(self.d + "/recovery-session.json", "w") as f:
-            json.dump({"nonce": "aa" * 8, "boot_id": "boot-1", "issued": T0 - 60}, f)
         # node.Node needs the one thing only the host's TPM gives (its clock and key); the check never uses
         # either -- the time is pinned and the session is held -- so a stand-in for the Node object is the
         # narrowest of the program's mocks (the cfg is what the program writes to node.json: a full node
@@ -1411,7 +1441,7 @@ class OnSwtpm(_Swtpm):
         self.assertEqual(self.hw.remains(), (3, []))
         for name in (OTHER, "c"):
             with open("%s/%s.json" % (self.d, name), "wb") as f:
-                f.write(m.canonical(envs))
+                f.write(m.canonical({"from": name, "chain": envs}))
         esp = self.d + "/esp"                                                     # as enrolment left it: the chain to epoch 3
         os.makedirs(esp + "/EFI/regalia")
         for directory in (esp, esp + "/EFI", esp + "/EFI/regalia"):
@@ -1419,14 +1449,15 @@ class OnSwtpm(_Swtpm):
         with open(reanchor.esp_chain_path(esp), "wb") as f:
             f.write(m.canonical(envs[:3]))
         argv = ["--membership", path, "--root-key", ROOT_PUB, "--tpm-index", "0x1500016", "--node-id", "b",
-                "--peer", "a=%s/a.json" % self.d, "--peer", "c=%s/c.json" % self.d, "--audit-log", self.d + "/audit.jsonl", "--tcti", self.tcti,
+                "--bundle", "%s/%s.json" % (self.d, OTHER), "--bundle", "%s/c.json" % self.d, "--audit-log", self.d + "/audit.jsonl", "--tcti", self.tcti,
                 "--esp", esp]
         os.environ.pop("TPM2TOOLS_TCTI", None)
         make = lambda index, tcti, policy=None, define_policy=None, lock_path=None: m.HighWater(index, tcti=tcti, lock_path=self.d + "/hw.lock", policy=policy, define_policy=define_policy)
         with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(reanchor.main(argv, ask=lambda prompt: "no", highwater=make, active=lambda: []), 1)
+            self.assertEqual(reanchor.main(argv, ask=lambda prompt: "no", highwater=make, active=lambda: [], operation=Given), 1)
             self.assertEqual(self.hw.slots(), [None, None])                          # refused: the TPM as it was
-            self.assertEqual(reanchor.main(argv, ask=lambda prompt: prompt.split("Type exactly: ")[1].split("\n")[0], highwater=make, active=lambda: []), 0)
+            self.assertEqual(reanchor.main(argv, ask=lambda prompt: prompt.split("Type exactly: ")[1].split("\n")[0], highwater=make, active=lambda: [],
+                                           operation=Given), 0)
         digest4 = m.digest(envs[3]["manifest"])
         self.assertEqual((self.hw.value(), self.hw.slots(), self.hw.pinned(), self.hw.unusable()), (4, [(4, digest4)] * 2, True, None))
         with open(reanchor.esp_chain_path(esp), "rb") as f:
@@ -1555,6 +1586,25 @@ class HandBack(unittest.TestCase):
         os.symlink(os.path.join(self.d, "highwater.lock"), self.path)
         with self.owned_by(os.getuid(), 4343), self.assertRaises(OSError):
             self.hand_back()
+        self.assertEqual(self.chowned, [])
+
+    def test_a_pipe_in_place_of_a_file_is_refused_and_never_waited_on(self):
+        """Opened for reading, a pipe nobody writes to blocks: root's recovery would stand still before its prompt."""
+        def late(number, frame):
+            raise AssertionError("hand_back waits on a pipe")
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, late))
+        self.addCleanup(signal.alarm, 0)
+        for name in ("membership.json", "membership.json.lock", "highwater.lock"):
+            with self.subTest(name):
+                path = os.path.join(self.d, name)
+                os.unlink(path)
+                os.mkfifo(path)
+                signal.alarm(5)
+                with self.owned_by(os.getuid(), os.getgid()), self.assertRaisesRegex(m.Refused, "not a regular file"):
+                    self.hand_back()
+                signal.alarm(0)
+                os.unlink(path)
+                pathlib.Path(path).write_text("x")
         self.assertEqual(self.chowned, [])
 
     def test_a_lock_is_never_opened_or_created_through_a_link(self):
