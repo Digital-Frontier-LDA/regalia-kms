@@ -1081,7 +1081,7 @@ the single-site baseline (initramfs-tools, TPM-only crypttab); they change when 
 ## 8. The node's running services (three-site, #80): not commissioned yet
 
 Six systemd units in `deploy/baremetal/units/`, all run from one configuration, `/etc/regalia/node.json`
-(`deploy/baremetal/node.py`; schema `regalia.node/v1`, every field required):
+(`deploy/baremetal/node.py`; schema `regalia.node/v1`, every field required but `owner_bundle_key`, below):
 
 **On the verity-`/usr` image there is nothing to enable** (regalia-kms-r1s.8). The image enables these units, with
 `regalia-site-check`, `regalia-esp-advance` and `regalia-etcd`, under `/usr` (`image/units-enabled.txt`,
@@ -1098,6 +1098,16 @@ writes on /var: before enrolment they are skipped, and from the next boot on the
 | `regalia-sync` | `regalia-sync` | none; the TPM through `tss` | answers peers and booting nodes, pulls manifests and heartbeats, keeps the membership store (never moving the TPM anchor), runs the heartbeat watch |
 | `regalia-esp-advance` (+ `.path`) | root | none, no network; the TPM through `tss`; writes `/efi` only | on each new published chain: writes it to the ESP (`EFI/regalia/membership.json`), then moves the TPM anchor to it (§7, #66 B3) |
 
+- **`owner_bundle_key`, the one optional field** of `node.json`: the public half of the owner's Ed25519 bundle key, 64 lowercase
+  hex. That key countersigns a peer's exported chain for `recover` and `reanchor` (MEMBERSHIP-RECOVERY.md); it must not be
+  the root key.
+  - **Not in `node.example.json`**, so that no node is enrolled with a key that is not its owner's. JSON has no comments, and any
+    other field is refused, so the note is here.
+  - **Set it at enrolment:** add it to a copy of the example and give that copy to `enrol commit --example`. Enrolment copies it
+    into `node.json`; it does not ask for it, and does not say when it is missing.
+  - **Without it** the services run as before, but the node takes no bundle: `recover` and `reanchor` refuse every one.
+  - **On a node already enrolled** it is a change of `/etc/regalia/node.json`, made ahead of time and never during a recovery.
+    `enrol rerender-site` keeps it.
 - **One writer of the membership chain.** `regalia-sync` owns the store and publishes the verified chain
   (`/var/lib/regalia-sync/chain.json`, 0644). The other services (wg-apply, admission) verify that copy
   themselves against the root key and the TPM anchor: a `regalia-sync` that withholds or rolls back makes them refuse, so the node
