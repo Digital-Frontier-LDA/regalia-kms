@@ -1277,6 +1277,7 @@ nothing to enable, and nothing under `/etc/systemd/system`, which a verity host 
 ```sh
 systemctl start \
     regalia-audit-ship@admission \
+    regalia-audit-ship@drill \
     regalia-audit-ship@enrol \
     regalia-audit-ship@esp-advances \
     regalia-audit-ship@reanchor \

@@ -8,6 +8,7 @@ import socket
 import ssl
 import tempfile
 import threading
+import types
 import unittest
 
 from cryptography import x509
@@ -21,6 +22,17 @@ from deploy.baremetal.membership import Refused
 ILO4_TYPES = ["On", "ForceOff", "ForceRestart", "Nmi", "PushPowerButton"]
 
 
+ESP = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+UKI = "HD(1,GPT,%s,0x800,0x100000)/\\EFI\\Linux\\kms-7.efi" % ESP
+ELSEWHERE = ("PciRoot(0x0)/Pci(0x1D,0x0)/USB(0x2,0x0)/" + UKI, "MAC(3863BB000000,0x0)/IPv4(0.0.0.0)", "Uri(http://192.0.2.1/kms-7.efi)",
+             "HD(1,MBR,0x1,0x800,0x100000)/\\EFI\\Linux\\kms-7.efi", "CDROM(0x1,0x800,0x100000)/\\EFI\\Linux\\kms-7.efi",
+             UKI.replace("Linux", "BOOT"), UKI.replace("kms-7", "..\\BOOT\\x"), UKI + " init=/bin/sh", UKI + "\n", "", None)
+
+
+def override(**change):
+    return {"Boot": dict({"BootSourceOverrideEnabled": "Once", "BootSourceOverrideTarget": "UefiTarget", "UefiTargetBootSourceOverride": UKI}, **change)}
+
+
 class StandIn:
     """A Redfish service as iLO 4 answers: a system that turns Off (or On) `lag` polls after a reset."""
 
@@ -28,6 +40,8 @@ class StandIn:
         self.serial, self.power, self.firmware, self.lag, self.reset_status = serial, power, firmware, lag, reset_status
         self.types = ILO4_TYPES if types is None else types
         self.posts, self.pending = [], None
+        self.secure = {"SecureBootEnable": True, "SecureBootCurrentState": True}
+        self.boot, self.patches, self.takes = {"BootSourceOverrideEnabled": "Disabled"}, [], True
 
     def request(self, method, path, body=None):
         # The iLO's own spelling, NOT redfish.SYSTEM: comparing against the constant would accept whatever it says.
@@ -43,9 +57,16 @@ class StandIn:
             if self.types is not False:
                 action["ResetType@Redfish.AllowableValues"] = self.types
             return 200, {"SerialNumber": self.serial, "Model": "ProLiant DL360 Gen9", "Manufacturer": "HPE", "PowerState": self.power,
-                         "Actions": {"#ComputerSystem.Reset": action}}
+                         "Boot": dict(self.boot, BootSourceOverrideSupported=["None", "UefiTarget"]), "Actions": {"#ComputerSystem.Reset": action}}
         if method == "GET" and path == "/redfish/v1/Managers/1/":
             return 200, {"FirmwareVersion": self.firmware}
+        if method == "GET" and path == "/redfish/v1/Systems/1/SecureBoot/":
+            return 200, self.secure
+        if method == "PATCH" and path == "/redfish/v1/Systems/1/":
+            self.patches.append(body)
+            if self.takes:
+                self.boot.update(body["Boot"])
+            return 200, None
         if method == "POST" and path.endswith("ComputerSystem.Reset/"):
             self.posts.append(body)
             if self.reset_status == 200:
@@ -203,6 +224,126 @@ class Refusals(unittest.TestCase):
         os.symlink(path, os.path.join(d, "link"))
         with self.assertRaisesRegex(Refused, "mode 0600"):
             redfish.read_password(os.path.join(d, "link"))
+
+
+class Allowed(unittest.TestCase):
+    """regalia-kms-fvg: with the same credentials an iLO boots a server from media it is given, or opens its console. This client
+    asks for power and for one boot of an image on a disk, whatever its caller or the iLO says, and refuses the rest before it connects."""
+    RESET = "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset/"
+
+    def setUp(self):
+        self.connected = []
+
+        def connect():
+            self.connected.append(1)
+            raise OSError("connected")
+        self.transport = redfish.PinnedHTTPS("127.0.0.1", "00" * 32, "fence", "pw")
+        self.transport._connect = connect
+
+    def test_reads_and_the_three_resets_are_sent(self):
+        for request in (("GET", redfish.SYSTEM), ("GET", "/redfish/v1/AccountService/Accounts/")) + tuple(
+                ("POST", path, {"ResetType": kind}) for path in (self.RESET, self.RESET[:-1]) for kind in ("On", "ForceOff", "ForceRestart")):
+            with self.subTest(request=request), self.assertRaisesRegex(OSError, "connected"):
+                self.transport.request(*request)
+        self.assertEqual(len(self.connected), 8)
+
+    def test_one_boot_of_an_image_on_a_disk_is_sent_and_no_other_boot(self):
+        for body in (override(), redfish.CLEARED):
+            with self.subTest(body=body), self.assertRaisesRegex(OSError, "connected"):
+                self.transport.request("PATCH", redfish.SYSTEM, body)
+        del self.connected[:]
+        for name, body in [("path " + path, override(UefiTargetBootSourceOverride=path)) for path in ELSEWHERE] + [
+                ("target " + str(t), override(BootSourceOverrideTarget=t)) for t in ("Cd", "Usb", "Pxe", "UefiHttp", "UefiShell", "Hdd", "BiosSetup", None)] + [
+                ("for good", override(BootSourceOverrideEnabled="Continuous")), ("a mode too", override(BootSourceOverrideMode="Legacy")),
+                ("a setting too", dict(override(), AssetTag="x")), ("no path", {"Boot": {"BootSourceOverrideEnabled": "Once", "BootSourceOverrideTarget": "UefiTarget"}})]:
+            with self.subTest(name), self.assertRaisesRegex(Refused, "is not sent"):
+                self.transport.request("PATCH", redfish.SYSTEM, body)
+        self.assertEqual(self.connected, [])
+
+    def test_everything_else_is_refused_before_the_connection(self):
+        boot = {"Boot": {"BootSourceOverrideTarget": "Cd", "BootSourceOverrideEnabled": "Once"}}
+        for request in (("PATCH", redfish.SYSTEM, boot), ("PATCH", redfish.SYSTEM + "Bios/Settings/", {"SecureBoot": "Disabled"}),
+                        ("PUT", redfish.SYSTEM, boot), ("DELETE", "/redfish/v1/AccountService/Accounts/1/"),
+                        ("POST", "/redfish/v1/Managers/1/Actions/Manager.Reset/", {"ResetType": "ForceRestart"}),
+                        ("POST", "/redfish/v1/Managers/1/VirtualMedia/2/Actions/Oem/Hp/HpiLOVirtualMedia.InsertVirtualMedia/", {"Image": "http://192.0.2.1/x.iso"}),
+                        ("POST", "/redfish/v1/AccountService/Accounts/", {"UserName": "x"}), ("POST", self.RESET + "../x", {"ResetType": "On"}),
+                        ("POST", self.RESET, {"ResetType": "Nmi"}), ("POST", self.RESET, {"ResetType": "PushPowerButton"}),
+                        ("POST", self.RESET, dict(boot, ResetType="On")), ("POST", self.RESET, None), ("GET", "/rest/v1/", None),
+                        ("GET", redfish.SYSTEM, boot)):
+            with self.subTest(request=request), self.assertRaisesRegex(Refused, "nothing was sent|is not sent"):
+                self.transport.request(*request)
+        self.assertEqual(self.connected, [])
+
+    def test_an_ilo_that_names_another_action_as_the_reset_is_refused(self):
+        service = StandIn()
+        real = service.request
+
+        def lying(method, path, body=None):
+            status, answer = real(method, path, body)
+            if path == redfish.SYSTEM:
+                answer["Actions"]["#ComputerSystem.Reset"]["target"] = "/redfish/v1/Managers/1/Actions/Manager.Reset/"
+            return status, answer
+        service.request = lying
+        with self.assertRaisesRegex(Refused, "no ComputerSystem.Reset action of this system"):
+            client(service).force_off()
+        self.assertEqual(service.posts, [])
+
+
+class BootSigned(unittest.TestCase):
+    """The one boot override (regalia-kms-fvg): the signed image, once, under Secure Boot."""
+
+    def refused(self, reason, service, *args, patches=()):
+        with self.assertRaisesRegex(Refused, reason):
+            client(service).boot_signed(*args)
+        self.assertEqual(service.patches, list(patches))
+
+    def test_the_signed_image_is_set_for_the_next_boot_and_read_back(self):
+        service = StandIn()
+        record = client(service).boot_signed("kms-7", ESP.upper(), UKI)
+        self.assertEqual((record["action"], record["image"], record["serial"]), ("boot-signed", "kms-7", "CZJ1234567"))
+        self.assertEqual((service.patches, service.posts), ([override()], []))                 # set, and nothing was reset
+
+    def test_nothing_is_set_unless_secure_boot_is_on_now_and_at_the_next_boot(self):
+        for secure in ({}, {"SecureBootEnable": True}, {"SecureBootEnable": True, "SecureBootCurrentState": False},
+                       {"SecureBootEnable": False, "SecureBootCurrentState": True}, {"SecureBootEnable": "true", "SecureBootCurrentState": 1}):
+            with self.subTest(secure=secure):
+                service = StandIn()
+                service.secure = secure
+                self.refused("does not say that Secure Boot is on", service, "kms-7", ESP, UKI)
+
+    def test_another_medium_partition_or_image_is_refused(self):
+        for path in ELSEWHERE:
+            with self.subTest(path=path):
+                self.refused("never names removable, network or HTTP media", StandIn(), "kms-7", ESP, path)
+        self.refused("not on the server's ESP", StandIn(), "kms-7", ESP.replace("0f", "1f"), UKI)
+        self.refused("not the signed image", StandIn(), "kms-8", ESP, UKI)
+        self.refused("serial|server", StandIn(serial="CZJ7654321"), "kms-7", ESP, UKI)
+
+    def test_an_override_that_reads_back_otherwise_is_cleared_and_refused(self):
+        service = StandIn()
+        service.takes = False
+        self.refused("reads back another boot override", service, "kms-7", ESP, UKI, patches=[override(), redfish.CLEARED])
+
+    def test_each_check_is_what_refuses(self):
+        """The module with one check taken out does what the check stops."""
+        with open(redfish.__file__) as f:
+            text = f.read()
+
+        def without(old):
+            self.assertEqual(text.count(old), 1, old)
+            made = types.ModuleType("redfish_mutant")
+            exec(compile(text.replace(old, "True"), "redfish_mutant.py", "exec"), made.__dict__)
+            return made
+        service, clock = StandIn(), Clock()
+        service.secure = {"SecureBootEnable": False, "SecureBootCurrentState": False}
+        mutant = without('secure.get("SecureBootEnable") is True and secure.get("SecureBootCurrentState") is True')
+        mutant.Client(service, "CZJ1234567", "ilo-b.mgmt", "ab" * 32, clock=clock, sleep=clock.sleep).boot_signed("kms-7", ESP, UKI)
+        self.assertEqual(service.patches, [override()])
+        mutant = without('UEFI_UKI.fullmatch(boot["UefiTargetBootSourceOverride"]) is not None')
+        usb = override(UefiTargetBootSourceOverride=ELSEWHERE[0])
+        mutant.allowed("PATCH", redfish.SYSTEM, usb)
+        with self.assertRaisesRegex(Refused, "is not sent"):
+            redfish.allowed("PATCH", redfish.SYSTEM, usb)
 
 
 class PasswordFd(unittest.TestCase):

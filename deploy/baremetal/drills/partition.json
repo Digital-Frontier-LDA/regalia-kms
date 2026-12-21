@@ -1,0 +1,5 @@
+{
+  "schema": "regalia-drill-script/v1",
+  "name": "partition",
+  "parameters": {"hold_s": 300, "ttl_s": 600}
+}

@@ -15,7 +15,12 @@ The mainstream reference is Pacemaker's fence_redfish: reset, then poll PowerSta
     Model, the Reset action's target and its ResetType@Redfish.AllowableValues) and the iLO's firmware
     (/redfish/v1/Managers/1/). A ResetType the iLO does not list is refused before anything is sent. iLO 4 (the Gen9s)
     is expected to list On, ForceOff, ForceRestart, Nmi and PushPowerButton, and no GracefulRestart (iLO 5's): a
-    graceful restart is in-band (systemctl reboot over SSH), not this client's.
+    graceful restart is the operating system's (systemctl reboot, at the server's own console), not this client's.
+  * POWER AND ONE BOOT ONLY, enforced at the transport (allowed): it reads, it posts On, ForceOff or ForceRestart to the one
+    Reset action, and it sets (or clears) the next boot's override to a UKI on a disk's ESP. Nothing else leaves it: no removable,
+    network or HTTP boot, no permanent override, no virtual media, console, account, Secure Boot or iLO setting.
+  * THE OVERRIDE (boot_signed) names one file: the image of a signed build record (uki.py), on the ESP partition given. It is
+    refused unless Secure Boot is on now AND set to stay on: the firmware then runs that file only if the image key signed it.
   * THE RIGHT BOX. The iLO's SerialNumber must be the --serial given: fencing the wrong server is the classic failure.
   * PINNED TLS. iLOs present self-signed certificates: the peer certificate's SHA-256 must be --cert-sha256, recorded at
     commissioning. There is no "insecure" switch.
@@ -62,6 +67,15 @@ class WrongServer(Refused):
 SYSTEM = "/redfish/v1/Systems/1/"
 MANAGER = "/redfish/v1/Managers/1/"
 RESET_ACTION = "#ComputerSystem.Reset"
+RESET_TARGET = SYSTEM + "Actions/ComputerSystem.Reset"   # with or without a trailing slash, as the iLO spells it
+RESET_TYPES = ("On", "ForceOff", "ForceRestart")
+SECURE_BOOT = SYSTEM + "SecureBoot/"
+GUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+# a UKI on a GPT partition, from the first character to the last: whatever comes before a disk's path (a USB, MAC or Uri node)
+# makes it another path, and refused
+UEFI_UKI = re.compile(r"HD\(([1-9][0-9]{0,2}),GPT,(" + GUID + r"),0x[0-9a-fA-F]{1,16},0x[0-9a-fA-F]{1,16}\)"
+                      r"/\\EFI\\Linux\\([A-Za-z0-9][A-Za-z0-9._-]{0,47})\.efi")
+CLEARED = {"Boot": {"BootSourceOverrideEnabled": "Disabled"}}
 MIN_FIRMWARE = (2, 30)                      # iLO 4: Redfish from 2.30
 POWER_TIMEOUT_S = {"Off": 60, "On": 120}
 POLL_S = 2
@@ -72,6 +86,32 @@ HOST = re.compile(r"[A-Za-z0-9.-]{1,253}")    # a name or IPv4 on the management
 
 def now_ms():
     return int(time.time() * 1000)
+
+
+def _one_boot(body):
+    """Whether `body` sets the NEXT boot only, to a UKI on a disk's ESP, and nothing else; or clears that."""
+    if body == CLEARED:
+        return True
+    boot = body.get("Boot") if isinstance(body, dict) and set(body) == {"Boot"} else None
+    return (isinstance(boot, dict) and set(boot) == {"BootSourceOverrideEnabled", "BootSourceOverrideTarget", "UefiTargetBootSourceOverride"}
+            and boot["BootSourceOverrideEnabled"] == "Once" and boot["BootSourceOverrideTarget"] == "UefiTarget"
+            and isinstance(boot["UefiTargetBootSourceOverride"], str) and UEFI_UKI.fullmatch(boot["UefiTargetBootSourceOverride"]) is not None)
+
+
+def allowed(method, path, body):
+    """Refused unless the request reads, is one of RESET_TYPES at the system's own Reset action, or is _one_boot. The iLO can do far
+    more with the same credentials (boot from media it is given, open a console, reset itself), and it names its own action
+    targets: what this client may ask is said here, not by the iLO."""
+    if method == "GET":
+        require(isinstance(path, str) and path.startswith("/redfish/v1/") and body is None, "a Redfish read is a GET under /redfish/v1/: nothing was sent")
+        return
+    if method == "PATCH" and path == SYSTEM:
+        require(_one_boot(body), "Redfish is used for power, and for one boot of an image on a disk: this change is not sent")
+        return
+    require(method == "POST" and isinstance(path, str) and path in (RESET_TARGET, RESET_TARGET + "/"),
+            "Redfish is used for power and one boot only: %s %s is not sent" % (method, path))
+    require(isinstance(body, dict) and set(body) == {"ResetType"} and body["ResetType"] in RESET_TYPES,
+            "Redfish is used for power (%s) and one boot only: this reset is not sent" % ", ".join(RESET_TYPES))
 
 
 # ---- the transport: HTTPS with the peer certificate pinned --------------------------------------------------------
@@ -101,6 +141,7 @@ class PinnedHTTPS:
         return connection, seen
 
     def request(self, method, path, body=None):
+        allowed(method, path, body)                       # before the connection, so before the credentials
         connection, _ = self._connect()
         try:
             headers = {"Authorization": self.auth, "Accept": "application/json", "OData-Version": "4.0"}
@@ -158,7 +199,7 @@ class Client:
         action = (system.get("Actions") or {}).get(RESET_ACTION) or {}
         target = action.get("target")
         types = action.get("ResetType@Redfish.AllowableValues")
-        require(isinstance(target, str) and target.startswith("/redfish/v1/"), "the iLO at %s lists no ComputerSystem.Reset action" % self.ilo)
+        require(target in (RESET_TARGET, RESET_TARGET + "/"), "the iLO at %s lists no ComputerSystem.Reset action of this system" % self.ilo)
         require(isinstance(types, list) and all(isinstance(t, str) for t in types),
                 "the iLO at %s lists no ResetType@Redfish.AllowableValues: nothing is assumed" % self.ilo)
         power = system.get("PowerState")
@@ -227,6 +268,32 @@ class Client:
         return self._reset_and_wait("power-cycle", "ForceRestart", "On", always=True)
 
 
+    def boot_signed(self, name, esp_partuuid, uefi_path):
+        """The next boot, once, from the signed image `name` on the ESP `esp_partuuid`: `uefi_path` is its UEFI device path, as the
+        firmware lists it, and must say both. Read back before it is said to be set; cleared again if it reads otherwise."""
+        said = UEFI_UKI.fullmatch(uefi_path) if isinstance(uefi_path, str) else None
+        require(said is not None, "%r is not an image on a disk's ESP: a boot override never names removable, network or HTTP media" % (uefi_path,))
+        require(isinstance(esp_partuuid, str) and said.group(2).lower() == esp_partuuid.lower(), "the path is on partition %s, not on the server's ESP %s"
+                % (said.group(2), esp_partuuid))
+        require(said.group(3) == name, "the path names the image %s, not the signed image %s" % (said.group(3), name))
+        found = self.discover()                                                       # the right server, before anything is set
+        secure = self._get(SECURE_BOOT)
+        # SecureBootEnable is the next boot's, SecureBootCurrentState this one's (HPE's iLO 4 reference): both, and an iLO that
+        # does not say is refused
+        require(secure.get("SecureBootEnable") is True and secure.get("SecureBootCurrentState") is True, "the iLO at %s does not say that Secure "
+                "Boot is on, now and at the next boot: no boot override is set without it" % self.ilo)
+        boot = {"BootSourceOverrideEnabled": "Once", "BootSourceOverrideTarget": "UefiTarget", "UefiTargetBootSourceOverride": uefi_path}
+        status, _ = self.transport.request("PATCH", SYSTEM, {"Boot": boot})
+        require(status in (200, 202, 204), "the iLO at %s refused the boot override with HTTP %s" % (self.ilo, status))
+        try:
+            now = self._get(SYSTEM).get("Boot")
+            require(isinstance(now, dict) and {k: now.get(k) for k in boot} == boot, "the iLO at %s reads back another boot override" % self.ilo)
+        except Refused as failure:
+            status, _ = self.transport.request("PATCH", SYSTEM, CLEARED)
+            raise Refused("%s; clearing it was answered with HTTP %s: check the next boot on the iLO before any reset" % (failure, status)) from None
+        return dict(self._record(found, "boot-signed", None, status, [], "set for the next boot"), image=name, boot=boot)
+
+
 def undoers(client_for):
     """The drill journal's replay for power (drill.py, #498): {"power-on": node -> record, "power-cycle": node -> record}."""
     return {"power-on": lambda node: client_for(node).power_on(), "power-cycle": lambda node: client_for(node).force_restart()}
@@ -276,20 +343,33 @@ def read_password_fd(fd):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python3 -Es -m deploy.baremetal.redfish", description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("status", "off", "on"))
+    parser.add_argument("command", choices=("status", "off", "on", "boot-signed"))
     parser.add_argument("--ilo", required=True, help="the iLO's address on the management network")
     parser.add_argument("--serial", required=True, help="the server's serial number, which the iLO must report")
     parser.add_argument("--cert-sha256", required=True, help="the iLO certificate's SHA-256, recorded at commissioning")
-    parser.add_argument("--user", required=True, help="the iLO account (Login and Virtual Power and Reset only)")
+    parser.add_argument("--user", required=True, help="the iLO account (Login and Virtual Power and Reset only; what boot-signed needs more is unmeasured)")
     secret = parser.add_mutually_exclusive_group()
     secret.add_argument("--password-fd", type=int, help="a descriptor holding the password: a pipe or a sealed memfd, as "
                         "3< <(gpg --decrypt ...) gives (#520)")
     secret.add_argument("--password-file", help="a 0600 file holding the password (else it is typed)")
+    parser.add_argument("--signed-record", help="boot-signed: the image's NAME.signed.json (uki.py sign)")
+    parser.add_argument("--esp-partuuid", help="boot-signed: the GPT partition GUID of the server's ESP")
+    parser.add_argument("--uefi-path", help="boot-signed: the image's UEFI device path, as the server's firmware lists it")
     args = parser.parse_args(argv)
+    boot = (args.signed_record, args.esp_partuuid, args.uefi_path)
+    if (args.command == "boot-signed") != all(boot) or (args.command != "boot-signed" and any(boot)):
+        parser.error("--signed-record, --esp-partuuid and --uefi-path are boot-signed's: all three there, none elsewhere")
     try:
+        if args.command == "boot-signed":
+            from deploy.baremetal import uki
+            with open(args.signed_record, "rb") as f:                 # before the password: a bad record asks for none
+                image = uki.load_record(f.read(1024 * 1024 + 1), signed=True)["name"]
         transport = PinnedHTTPS(args.ilo, args.cert_sha256, args.user, read_password(args.password_file, args.password_fd))
         client = Client(transport, args.serial, args.ilo, args.cert_sha256)
-        result = client.discover() if args.command == "status" else client.force_off() if args.command == "off" else client.power_on()
+        if args.command == "boot-signed":
+            result = client.boot_signed(image, args.esp_partuuid, args.uefi_path)
+        else:
+            result = client.discover() if args.command == "status" else client.force_off() if args.command == "off" else client.power_on()
     except (Refused, OSError) as refusal:
         print("redfish: %s refused: %s" % (args.command, refusal), file=sys.stderr)
         return 1

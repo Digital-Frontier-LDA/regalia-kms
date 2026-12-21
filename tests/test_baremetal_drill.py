@@ -1,5 +1,6 @@
 """deploy/baremetal/drill.py (#495): the partition's order and its read-backs, preflight, the runner's abort and
-restore, and the report."""
+restore, and the report. A drill at a node's console is tests/test_baremetal_drill_console.py's, and the lab's runner
+tests/test_drill_lab.py's."""
 import json
 import os
 import shutil
@@ -12,7 +13,7 @@ from deploy.baremetal import drill, membership as m
 
 
 class FakeServer:
-    """One server's nftables table and systemd timer, as `ssh(node, argv, input)` sees them."""
+    """One server's nftables table and systemd timer, as `runner(node, argv, input)` sees them."""
 
     def __init__(self, fail=None):
         self.table = self.timer = False
@@ -60,7 +61,7 @@ class Partition(unittest.TestCase):
         rules = drill.ruleset()
         self.assertEqual(rules.count("drop"), 4)
         self.assertEqual(rules.count("udp dport 51821 drop") + rules.count("udp sport 51821 drop"), 4)
-        self.assertNotIn("51820", rules)                  # the boot mesh, SSH and the collector stay up
+        self.assertNotIn("51820", rules)                  # the boot mesh and the collector stay up
         self.assertNotIn("policy drop", rules)
         self.assertIn("table inet %s" % drill.TABLE, rules)
 
@@ -268,25 +269,6 @@ class Journal(unittest.TestCase):
                     + b"\nnot json\n" + m.canonical({"kind": "undone", "id": 1}) + b"\n")
         with self.assertRaisesRegex(m.Refused, "unreadable line 2 that is neither its last nor marked torn"):
             drill.Journal(bad).entries()
-
-    def test_the_fault_is_on_disk_before_the_cut_and_restore_undoes_it(self):
-        # the journal line exists before the server is touched at all
-        seen = []
-        server = FakeServer()
-
-        def ssh(node, argv, input=None):
-            if not seen:
-                seen.append([e["kind"] for e in drill.Journal(self.path).entries()])
-            return server(node, argv, input)
-        import contextlib
-        import io
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(drill.main(["partition", "--node", "b", "--journal", self.path], ssh=ssh), 0)
-        self.assertEqual(seen, [["fault"]])
-        self.assertTrue(server.table)
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(drill.main(["restore", "--journal", self.path], ssh=server), 0)
-        self.assertEqual((server.table, server.timer, drill.Journal(self.path).pending()), (False, False, []))
 
 
 class Canary(unittest.TestCase):
