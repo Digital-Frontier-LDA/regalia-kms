@@ -262,7 +262,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     node stops lease renewals until the owner quarantines the dead one, because of the boot rule. An
     alert after a set number of minutes unreachable prompts the owner.
 - **Recovery with only one surviving peer: built (#387), not measured.** `recover apply --one-source`
-  and `reanchor --one-source` take one peer's chain and a short-lived statement that the owner signs off
+  and `reanchor --one-source` take one peer's chain, in a bundle that peer and the owner's bundle key signed, and a short-lived statement that the owner signs off
   the nodes (`owner.py sign-recovery`). They are unit-tested only: no three-node scenario runs the one-source path yet (#391 rehearsed
   the total-outage re-anchor; the one-source case follows this PR), and nothing has run with a real YubiKey or on
   a DL360 TPM. With **both** peers gone, recovery is a new

@@ -181,11 +181,15 @@ class SingleNodeRecovery(unittest.TestCase):
         """A verified collector receipt over a beat-propose export (no mocks): what witness_epoch and
         witness_sequence run against in the derivation tests. The epoch the witness holds is `epoch`
         (default: the highest sequence, as in the single-witness test)."""
-        out, chain = [], trails.LINE_CHAIN_START
         top = epoch if epoch is not None else max(sequences)
-        for i, sequence in enumerate(sequences):
-            line = json.dumps({"event": "beat-propose", "outcome": "ALLOW", "sequence": sequence,
-                               "epoch": top, "at": T0 + i}, sort_keys=True)
+        return self.witness_of(collector, [{"event": "beat-propose", "outcome": "ALLOW", "sequence": sequence, "epoch": top}
+                                           for sequence in sequences], stream, identity, T0)
+
+    def witness_of(self, collector, events, stream="site-a.sync", identity="id" * 32, T0=1790000000):
+        """A verified collector receipt over an export of `events`, the lines of one trail."""
+        out, chain = [], trails.LINE_CHAIN_START
+        for i, event in enumerate(events):
+            line = json.dumps(dict(event, at=T0 + i), sort_keys=True)
             raw = line.encode() + b"\n"
             out.append({"sequence": i + 1, "detail": {"line": line, "line_sha256": hashlib.sha256(raw).hexdigest()}})
             chain = trails.line_chain(chain, raw)
@@ -209,9 +213,9 @@ class SingleNodeRecovery(unittest.TestCase):
             mock_ctx.enter_context(
                 unittest.mock.patch("deploy.baremetal.recover.witness_epoch", return_value=1))
             # witness_sequence is called for recount; for recover/reanchor it is not, so patch it
-            # to a no-op that returns 0 so the test can pass an explicit collector_sequence
+            # to return 7: a witnessed sequence of 0 is refused
             mock_ctx.enter_context(
-                unittest.mock.patch("deploy.baremetal.recover.witness_sequence", return_value=0))
+                unittest.mock.patch("deploy.baremetal.recover.witness_sequence", return_value=7))
         else:
             mock_ctx = contextlib.ExitStack()
             mock_ctx.enter_context(
@@ -237,7 +241,7 @@ class SingleNodeRecovery(unittest.TestCase):
     def test_single_node_statement_has_collector_epoch(self):
         """Under single-node with a witness, the statement is v2 and carries collector_epoch."""
         from deploy.baremetal import recover
-        signed = self.do_sign("recover", witnesses=[(None, None, None, None, None)])
+        signed = self.do_sign("recover", witnesses=[(None, None, None, None, "site-a.sync")])
         st = signed["statement"]
         self.assertIn("collector_epoch", st)
         self.assertEqual(st["collector_epoch"], 1)
@@ -247,23 +251,22 @@ class SingleNodeRecovery(unittest.TestCase):
 
     def test_single_node_recount_requires_collector_sequence(self):
         """A recount statement under single-node derives collector_sequence from the witness
-        (the do_sign helper mocks witness_sequence to return 0, so the statement carries 0)."""
+        (the do_sign helper mocks witness_sequence to return 7, so the statement carries 7)."""
         from deploy.baremetal import recover
-        signed = self.do_sign("recount", witnesses=[(None, None, None, None, None)], collector_sequence=None)
+        signed = self.do_sign("recount", witnesses=[(None, None, None, None, "site-a.sync")], collector_sequence=None)
         st = signed["statement"]
         self.assertIn("collector_sequence", st)
-        self.assertEqual(st["collector_sequence"], 0)
+        self.assertEqual(st["collector_sequence"], 7)
         raw = recover.message(st)
         self.assertTrue(raw.startswith(b"regalia-recount/v2\0"))
 
     def test_single_node_recount_with_a_collector_sequence_the_witness_does_not_hold_is_refused(self):
         """The operator cannot pass a collector_sequence the witness does not hold: the value is witnessed,
-        never free (review defcc750, finding 2). The do_sign helper mocks witness_sequence to return 0, so a
-        passed 42 is refused, and the statement is refused too when it omits the field and the witness holds 0
-        (the derived path, tested in test_single_node_recount_requires_collector_sequence)."""
+        never free (review defcc750, finding 2). The do_sign helper mocks witness_sequence to return 7, so a
+        passed 42 is refused."""
         from deploy.baremetal import membership as mm
         self.refused("is not what the collector's witnessed exports hold",
-                     self.do_sign, "recount", witnesses=[(None, None, None, None, None)], collector_sequence=42)
+                     self.do_sign, "recount", witnesses=[(None, None, None, None, "site-a.sync")], collector_sequence=42)
 
     def test_single_node_recount_derives_collector_sequence_from_the_witness(self):
         """A recount under single-node with no collector_sequence given derives it from the witness itself
@@ -334,8 +337,123 @@ class SingleNodeRecovery(unittest.TestCase):
                      lambda: self.key, self.confirm, self.now, witnesses=[w1, w2], counter_epoch=None,
                      say=lambda text: None, issued=self.issued, collector_sequence=3)
 
-    def test_multi_node_keeps_v1_and_no_collector_escape(self):
-        """Under a multi-node tip, v1 statements are accepted and the 'no collector' escape works."""
+    def sign_with(self, *witnesses, purpose="recover"):
+        tip = recover.verify_chain(self.chain, self.ROOT_PUB)
+        self.typed = "%s a 3 %s" % (purpose, m.digest(tip)[:8])
+        return owner.sign_recovery(self.chain, self.ROOT_PUB, self.record, purpose, "a", "s-1", lambda: self.key, self.confirm,
+                                   self.now, witnesses=list(witnesses), say=lambda text: None, issued=self.issued)
+
+    def test_single_node_takes_the_sync_stream_whatever_the_host_calls_its_site(self):
+        """The shipper's stream is <SITE>.sync, and SITE is the host's own setting (audit-ship.env; "sitea" in the unit's
+        example): it need not hold the node ID, so a rule on the name would refuse the owner's recovery of a real host."""
+        collector = Ed25519PrivateKey.generate()
+        for stream in ("sitea.sync", "e2e3-a.sync", "site-a.sync", "kms.north-1.sync"):
+            with self.subTest(stream=stream):
+                st = self.sign_with(self.beat_witness(collector, [1, 3], stream, epoch=3))["statement"]
+                self.assertEqual((st["node_id"], st["collector_epoch"]), ("a", 3))
+
+    def test_single_node_refuses_a_witness_of_another_trail(self):
+        """Every witness is of a sync stream: that trail holds the epochs. Another trail's, a name with no site, and one the
+        collector could not hold are refused before anything is shown or signed, beside a good one too."""
+        collector = Ed25519PrivateKey.generate()
+        good = self.beat_witness(collector, [1, 3], "sitea.sync", epoch=3)
+        for stream in ("sitea.admission", "sitea.sync.enrol", "sitea-sync", "sync", ".sync", "", "site a.sync", "sitea.sync\n", "s" * 60 + ".sync"):
+            bad = self.beat_witness(collector, [1, 3], stream, epoch=3)
+            for witnesses in ([bad], [good, bad]):
+                with self.subTest(stream=stream, witnesses=len(witnesses)):
+                    self.refused("a sync stream", self.sign_with, *witnesses)
+        self.refused("a sync stream", self.sign_with, good[:4])                     # no stream named at all
+        self.assertEqual(self.key.signed, [])
+
+    def test_single_node_refuses_a_witness_that_names_no_epoch(self):
+        """The collector's word is mandatory here. A stream with no ALLOW line that names an epoch says nothing: counted as
+        epoch 0 it would pass, alone or behind a good one."""
+        collector = Ed25519PrivateKey.generate()
+        good = self.beat_witness(collector, [1, 3], "site-a.sync", epoch=3)
+        for case, event in (("denied", {"event": "beat-propose", "outcome": "DENY", "epoch": 3}),
+                            ("no epoch", {"event": "sync-apply", "outcome": "ALLOW"}),
+                            ("no manifest", {"event": "sync-apply", "outcome": "ALLOW", "epoch": 0})):
+            silent = self.witness_of(collector, [event])
+            for witnesses in ([silent], [good, silent]):
+                with self.subTest(case=case, witnesses=len(witnesses)):
+                    self.refused("names no epoch", self.sign_with, *witnesses)
+        self.assertEqual(len(self.key.signed), 0)
+
+    def test_a_recount_refuses_a_witnessed_sequence_of_zero(self):
+        """The sequence is the recount's floor: a witness that holds no heartbeat of the node gives none."""
+        collector = Ed25519PrivateKey.generate()
+        for case, event in (("no heartbeat", {"event": "sync-apply", "outcome": "ALLOW", "epoch": 3}),
+                            ("denied", {"event": "beat-propose", "outcome": "DENY", "epoch": 3, "sequence": 9})):
+            witness = self.witness_of(collector, [{"event": "sync-apply", "outcome": "ALLOW", "epoch": 3}, event])
+            with self.subTest(case=case):
+                self.refused("hold no heartbeat sequence", self.sign_with, witness, purpose="recount")
+        self.assertEqual(len(self.key.signed), 0)
+
+    def test_the_owner_is_shown_each_witness_before_typing(self):
+        """Two hosts may have the same SITE, and the highest epoch hides a stream that is behind: each witness is shown with
+        its stream, the identity of the certificate that shipped it, and its own highest epoch."""
+        collector, shown = Ed25519PrivateKey.generate(), []
+        confirm = self.confirm
+        self.confirm = lambda text: shown.append(text) or confirm(text)
+        self.sign_with(self.beat_witness(collector, [1], "site-a.sync", identity="aa" * 32, epoch=2),
+                       self.beat_witness(collector, [3], "site-a.sync", identity="bb" * 32, epoch=3))
+        self.assertEqual(len(shown), 1)
+        self.assertIn("saw at most epoch 3", shown[0])
+        for identity, epoch in (("aa" * 32, 2), ("bb" * 32, 3)):
+            with self.subTest(epoch=epoch):
+                self.assertTrue("\n    site-a.sync, shipped by %s: epoch %d\n" % (identity, epoch) in shown[0])
+
+    def _replacement_chain(self):
+        """A single-node chain where node a is revoked at epoch 2 (REVOKED_STOLEN) and replaced by d at
+        epoch 3, so the replacement tip lists the revoked node a BEFORE the live node d."""
+        first = self.v5.single5(1, "", [self.v5.one("a")])
+        first["owner_keys"] = [{"alg": "ed25519", "key": pub(OWNER_KEYS[0])}]
+        e1 = self._sign_fn(first, self.ROOT)
+        cur = m.accept(None, e1, self.ROOT_PUB)
+
+        stolen = self.v5.single5(2, m.digest(cur), [self.v5.one("a", "REVOKED_STOLEN")])
+        stolen["owner_keys"] = [{"alg": "ed25519", "key": pub(OWNER_KEYS[0])}]
+        e2 = self._sign_fn(stolen, self.ROOT)
+        cur = m.accept(cur, e2, self.ROOT_PUB)
+
+        third = self.v5.single5(3, m.digest(cur), [self.v5.one("a", "REVOKED_STOLEN"), self.v5.one("d", i=3)], nid="d")
+        third["owner_keys"] = [{"alg": "ed25519", "key": pub(OWNER_KEYS[0])}]
+        e3 = self._sign_fn(third, self.ROOT)
+        m.accept(cur, e3, self.ROOT_PUB)
+        record = [{"epoch": 1, "digest": m.digest(first), "verified": True}]
+        return [e1, e2, e3], record
+
+    def test_single_node_replacement_tip_is_signed_for_the_live_node(self):
+        """A replacement tip lists the revoked node first (a REVOKED_STOLEN, d live): it has one live node, and d's statement is
+        signed over d's witness."""
+        chain, record = self._replacement_chain()
+        tip = recover.verify_chain(chain, self.ROOT_PUB)
+        self.assertEqual([n["node_id"] for n in tip["nodes"]], ["a", "d"])
+        self.typed = "recover d 3 %s" % m.digest(tip)[:8]
+        signed = owner.sign_recovery(chain, self.ROOT_PUB, record, "recover", "d", "s-1",
+                                     lambda: self.key, self.confirm, self.now,
+                                     witnesses=[self.beat_witness(Ed25519PrivateKey.generate(), [1, 3], "sitea.sync", epoch=3)],
+                                     say=self.said.append, issued=self.issued)
+        self.assertEqual(signed["statement"]["node_id"], "d")
+        self.assertEqual(signed["statement"]["collector_epoch"], 3)
+
+    def test_single_node_tip_with_no_live_node_is_refused(self):
+        """On a single-node tip with no live node (sole node a REVOKED_STOLEN, no replacement yet),
+        sign_recovery refuses whatever the witness."""
+        chain, record = self._replacement_chain()
+        revoked_chain = chain[:2]
+        tip = recover.verify_chain(revoked_chain, self.ROOT_PUB)
+        collector = Ed25519PrivateKey.generate()
+        w_a = self.beat_witness(collector, [1, 2], "site-a.sync", epoch=2)
+        self.typed = "recover a 2 %s" % m.digest(tip)[:8]
+        self.refused("exactly one live node", owner.sign_recovery, revoked_chain, self.ROOT_PUB, record,
+                     "recover", "a", "s-1", lambda: self.key, self.confirm, self.now,
+                     witnesses=[w_a], say=lambda text: None, issued=self.issued)
+        self.assertEqual(self.key.signed, [])
+
+    def test_multi_node_names_the_peer_and_keeps_the_no_collector_escape(self):
+        """Under a multi-node tip the statement names the node that gave the chain (v3; regalia-kms-fvg): without a name
+        nothing is signed. The 'no collector' escape works, and the statement holds no collector_epoch."""
         from tests.test_baremetal_membership import sign, ROOT, ROOT_PUB
         import deploy.baremetal.membership as mm
         import tests.test_baremetal_membership_v5 as v5
@@ -351,14 +469,19 @@ class SingleNodeRecovery(unittest.TestCase):
         record = [{"epoch": 1, "digest": mm.digest(chain[0]["manifest"]), "verified": True}]
         from deploy.baremetal import recover
         tip = recover.verify_chain(chain, ROOT_PUB)
-        self.typed = "recover a 3 %s no collector" % m.digest(tip)[:8]
-        signed = owner.sign_recovery(chain, ROOT_PUB, record, "recover", "a", "s-1",
-                                     lambda: self.key, self.confirm, self.now,
-                                     witnesses=None, say=self.said.append, issued=self.issued)
-        st = signed["statement"]
+
+        def signing(**peer):
+            return owner.sign_recovery(chain, ROOT_PUB, record, "recover", "a", "s-1",
+                                       lambda: self.key, self.confirm, self.now,
+                                       witnesses=None, say=self.said.append, issued=self.issued, **peer)
+        for line in ("recover a 3 %s no collector", "recover a from b 3 %s no collector"):        # whatever is typed
+            self.typed = line % m.digest(tip)[:8]
+            self.refused("names that peer", signing)
+        self.assertEqual((self.said, self.key.signed), ([], []))             # refused before anything is shown or signed
+        st = signing(peer="b")["statement"]
+        self.assertEqual(st["peer"], "b")
         self.assertNotIn("collector_epoch", st)
-        msg = recover.message(st)
-        self.assertIn(b"v1", msg)
+        self.assertTrue(recover.message(st).startswith(b"regalia-recover/v3\0"))
 
 
 if __name__ == "__main__":

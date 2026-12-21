@@ -12,13 +12,13 @@ import shutil
 import struct
 import subprocess
 import tempfile
-import time
 import unittest
 import unittest.mock
 
 from deploy.baremetal import attest, lease
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_heartbeat as hbt   # FakeTpm, beat, pub, REVOKE: the heartbeat fixtures
 
 T0 = hbt.T0
@@ -1030,9 +1030,9 @@ class OnSwtpm(unittest.TestCase):
                 self.fail("swtpm, tpm2-tools and openssl are expected here and were not found")
             self.skipTest("needs swtpm, tpm2-tools and openssl")
         self.d = tempfile.mkdtemp(dir="/tmp")            # short: unix socket paths
-        self.addCleanup(shutil.rmtree, self.d, True)
-        self.pids = {}
-        self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids.values()])
+        self.addCleanup(remove_dir, self.d)
+        self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "b")}
+        self.tpms = {}
         self.tcti = {name: self.boot(name) for name in ("a", "b")}
         for name in ("a", "b"):
             os.mkdir(self.d + "/" + name)
@@ -1079,17 +1079,11 @@ class OnSwtpm(unittest.TestCase):
 
     def boot(self, name):
         """Start (or restart) a node's TPM: TPM2_Startup(CLEAR), as a reboot does."""
-        if name in self.pids:
-            os.kill(self.pids.pop(name), 15)
-            time.sleep(0.3)
-        state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+        if name in self.tpms:
+            self.tpms[name].stop()
+        state, sock = "%s/tpm-%s" % (self.d, name), self.socks[name]
         os.makedirs(state, exist_ok=True)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                        "--pid", "file=%s/%s.pid" % (self.d, name)], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open("%s/%s.pid" % (self.d, name)) as f:
-            self.pids[name] = int(f.read())
+        self.tpms[name] = start_swtpm(self, state, sock)
         return "swtpm:path=" + sock
 
     def on(self, name, fn, *args, **kw):

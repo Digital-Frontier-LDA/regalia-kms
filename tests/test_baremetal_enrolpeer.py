@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from deploy.baremetal import attest, enrolpeer, sync, unlock
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_lease as lt
 import tests.test_baremetal_sync as st
 
@@ -282,24 +283,16 @@ class OnSwtpm(unittest.TestCase):
 
     def setUp(self):
         import shutil
-        import subprocess
         import tempfile
-        import time
         if not all(shutil.which(t) for t in ("swtpm", "tpm2_createek")):
             if os.environ.get("REGALIA_EXPECT_SWTPM") == "1":
                 self.fail("swtpm and tpm2-tools are expected here and were not found")
             self.skipTest("needs swtpm and tpm2-tools")
         self.d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/tmp"))
-        self.addCleanup(shutil.rmtree, self.d, True)
-        state, sock = self.d + "/tpm", self.d + "/tpm.sock"
+        self.addCleanup(remove_dir, self.d)
+        state, sock = self.d + "/tpm", swtpm_socket(self)
         os.mkdir(state)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear",
-                        "--daemon", "--pid", "file=%s/pid" % self.d], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open(self.d + "/pid") as f:
-            pid = int(f.read())
-        self.addCleanup(lambda: os.kill(pid, 15))
+        start_swtpm(self, state, sock)
         self.tcti = "swtpm:path=" + sock
         # node_init flushes its transient objects only when the TCTI it sees is a simulator's (no resource manager)
         patcher = unittest.mock.patch.dict(os.environ, TPM2TOOLS_TCTI=self.tcti)

@@ -7,15 +7,14 @@ import copy
 import os
 import re
 import shutil
-import subprocess
 import tempfile
-import time
 import unittest
 import unittest.mock
 
 from deploy.baremetal import convergence, lease, replacement
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
 import tests.test_baremetal_replacement as rt
@@ -683,19 +682,14 @@ class OnSwtpm(unittest.TestCase):
                 self.fail("swtpm and tpm2-tools are expected here and were not found")
             self.skipTest("needs swtpm and tpm2-tools")
         self.d = tempfile.mkdtemp(dir="/tmp")
-        self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(remove_dir, self.d)
         self.now = lt.T0 + 60
         clock = lambda: (self.now, True)
         self.stores, self.fresh = {}, {}
         for name in ("b", "c"):
-            state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+            state, sock = "%s/tpm-%s" % (self.d, name), swtpm_socket(self, "%s.sock" % name)
             os.makedirs(state)
-            subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
-                            "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                            "--pid", "file=%s/%s.pid" % (self.d, name)], check=True, capture_output=True)
-            time.sleep(0.5)
-            with open("%s/%s.pid" % (self.d, name)) as f:
-                self.addCleanup(os.kill, int(f.read()), 15)
+            start_swtpm(self, state, sock)
             tcti = "swtpm:path=" + sock
             anchor = m.HighWater("0x1500016", tcti=tcti, lock_path="%s/%s-hw.lock" % (self.d, name))
             anchor.define()

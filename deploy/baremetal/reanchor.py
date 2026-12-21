@@ -14,15 +14,17 @@ so it is the one an attacker would want, and it is fenced accordingly:
 
   * AN OPERATOR, ON THE HOST. It is this command, run by hand. Nothing calls reanchor() from a service, and
     the code that talks to peers (convergence.py) has no re-anchor in it.
-  * TWO OTHER NODES. Whole chains from at least two other nodes, each one the newest manifest lets
+  * TWO OTHER NODES. Whole chains from at least two other nodes, each in a bundle that node and the owner's offline
+    bundle key signed for this one operation (chainbundle.py, regalia-kms-fvg), each one the newest manifest lets
     authorize, agreeing at every epoch, and ALL ending at the same epoch: a node that is ahead of the others
     is refused, since its newest epochs would rest on that node alone. Two nodes are the quorum everything
     else in the cluster rests on (#199: there is no authority host any more; two compromised nodes could
     already sign heartbeats and revocations, which is the accepted trade-off on #199). None may be the node
     being re-anchored.
     ONE OTHER NODE AND THE OWNER (--one-source, #387): when only one other node is left, the owner is the
-    second source, by a statement signed off the nodes (owner.py sign-recovery --purpose reanchor) over that
-    node's tip, for this node and this operation's session, for minutes (recover.py says what is checked). The
+    second source, by a statement signed off the nodes (owner.py sign-recovery --purpose reanchor) beside that node's
+    bundle, naming that node and its tip, for this node and this operation's session, for minutes (recover.py says what
+    is checked). The
     TPM no longer bounds a re-anchor from below, so the owner's tool does: it refuses a tip below what the
     owner's machine signed, or below what the audit collector saw. The chain must extend the manifest this
     node's disk still holds, and no second node that may authorize may answer (else: use two).
@@ -30,7 +32,10 @@ so it is the one an attacker would want, and it is fenced accordingly:
     tip, the owner's whole chain is the sole source: it goes through the same floor, records and extends-disk
     checks but skips the "may authorize" check (the owner is not a node). The owner's v2 statement (with
     collector_epoch) is checked over the chain's tip, and second_node_answers is not consulted (there are no
-    other nodes). Refused under a multi-node tip; no --peer with it.
+    other nodes). Refused under a multi-node tip; no --bundle with it.
+  * ONE SESSION, USED ONCE. After the phrase and before the first change the operation's session is used up, so the same
+    bundles or statement never run twice in one boot. Interrupted after that, run it again from a new session (`recover
+    session`), with newly signed bundles of the same chains.
   * A USABLE ANCHOR IS NEVER RESET. If the counter reads and the record is valid and in step, this refuses.
   * A TPM THAT DOES NOT ANSWER IS NOT RE-ANCHORED. "The index is not defined", said by the TPM, is an
     unusable anchor. A TPM or a tool that fails says nothing about the anchor, and this refuses.
@@ -54,7 +59,7 @@ so it is the one an attacker would want, and it is fenced accordingly:
 
     python3 -Es -m deploy.baremetal.reanchor --membership /var/lib/regalia-sync/membership.json --root-key HEX \\
         --tpm-index 0x1500016 --tcti device:/dev/tpmrm0 --node-id b --node-config /etc/regalia/node.json \\
-        --peer a=a-chain.json --peer c=c-chain.json
+        --bundle a-bundle.json --bundle c-bundle.json
 
 It needs the TPM's owner authorization, as defining the anchor did at commissioning.
 """
@@ -72,11 +77,12 @@ import time
 from deploy.baremetal import convergence, membership, ownerauth, trails
 
 Refused, require = membership.Refused, membership.require
+anchor_lock, hand_back = membership.anchor_lock, membership.hand_back
 
 
 class Incomplete(Exception):
     """The anchor was being replaced and the operation did not finish. Not a refusal: something changed.
-    Run the command again."""
+    Run the command again, from a new session."""
 
 
 class Unrecorded(Exception):
@@ -85,6 +91,14 @@ class Unrecorded(Exception):
     def __init__(self, summary, failure):
         super().__init__(str(failure))
         self.summary = summary
+
+
+def _unusable(store):
+    """Why the anchor is unusable. Refused where it is usable, and where the TPM does not answer."""
+    reason = store.hw.unusable()
+    require(reason is not None, "the TPM anchor is usable: it is not reset. A chain that is rolled back, lost or substituted is "
+            "restored under the anchor it has (convergence.recover)")
+    return reason
 
 
 def plan(store, sources, node_id, owner=None, owner_chain=None, owner_chain_check=None):
@@ -103,11 +117,18 @@ def plan(store, sources, node_id, owner=None, owner_chain=None, owner_chain_chec
     (main builds it), called on `newest` with `single_node` judged from the tip. The owner chain is not a
     source until the statement is checked (council 2026-11-24 on PR #778, B1): under single-node the
     statement must be v2 (with collector_epoch), and a bad or expired statement is a refusal, not a
-    re-anchor."""
+    re-anchor.
+
+    `sources` may also be a callable: given the old counter, the records and the newest manifest this node's disk still
+    holds, it verifies the bundles and returns the mapping (main's way, chainbundle.Operation.take)."""
     require(isinstance(node_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", node_id) is not None, "node_id must be a node ID")
+    if callable(sources):
+        from deploy.baremetal import recover
+        _unusable(store)                                 # before the bundles: a usable anchor is refused whatever they say
+        sources = sources(*store.hw.remains(), recover.last_known(store.path, store.root_key))
     require(isinstance(sources, dict), "sources must map each source to the chain it gave")
     if owner_chain is not None:
-        require(not sources, "--owner-chain takes the owner's chain alone, with no --peer (single-node re-anchor)")
+        require(not sources, "--owner-chain takes the owner's chain alone, with no --bundle (single-node re-anchor)")
         require(owner is None, "--owner-chain and --one-source are mutually exclusive")
         require(owner_chain_check is not None,
                 "--owner-chain takes a checked owner statement (its owner-check, from --owner-statement and --node-config): "
@@ -120,9 +141,7 @@ def plan(store, sources, node_id, owner=None, owner_chain=None, owner_chain_chec
         require(len(sources) == 1, "--one-source takes exactly one other node's chain (%d given): with two, re-anchor from both" % len(sources))
         minimum = 1
     require(node_id not in sources, "%s cannot be a source for its own re-anchor: the peer's chain comes from another node" % node_id)
-    reason = store.hw.unusable()             # Refused, not a reason, when the TPM does not answer
-    require(reason is not None, "the TPM anchor is usable: it is not reset. A chain that is rolled back, lost or substituted is "
-            "restored under the anchor it has (convergence.recover)")
+    reason = _unusable(store)
     counter, records = store.hw.remains()
     floor = max([counter or 0] + [epoch for epoch, _ in records])
     longest, newest = convergence.agreed(store.root_key, sources, minimum, floor, owner_chain=owner_chain)
@@ -154,15 +173,30 @@ def phrase(node_id, planned):
     return "re-anchor %s at epoch %d %s" % (node_id, planned["epoch"], planned["manifest_digest"][:8])
 
 
-def refused_before_plan(node_id, sources, refusal):
+def refused_before_plan(node_id, sources, refusal, owner=False, owner_chain=False):
     """The DENY main() records when it refuses before reanchor() plans (#340): something else may be touching the anchor
     (the node's units running, regalia-esp-advance holding its lock). reanchor()'s own events' shape, with no plan behind
-    it: epoch 0, no manifest, the sources the operator named."""
+    it: epoch 0, no manifest, the sources the operator named, marked as unverified (chainbundle.unverified)."""
+    listed = sorted(map(str, sources))
+    if owner:
+        listed.append("owner")
+    if owner_chain:
+        listed.append("owner-chain")
     return {"event": "reanchor", "subject": convergence._printable(node_id), "peer": "operator", "epoch": 0, "manifest_digest": "",
-            "sources": sorted(map(str, sources)), "anchor_was": "", "outcome": "DENY", "reason": convergence._printable(refusal)}
+            "sources": listed, "anchor_was": "", "outcome": "DENY", "reason": convergence._printable(refusal)}
 
 
-def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None, owner_chain_check=None, prepare=None, before_anchor=None):
+def _names(named):
+    """What `named()` gives for a trail line. Without it, or where it fails, the line says that nobody could be named: gathering
+    the names never stops a refusal from being recorded, and never takes its place."""
+    try:
+        return [str(name) for name in named()] if named is not None else ["unverified:(no name)"]
+    except Exception:      # noqa: BLE001 - whatever it is, the refusal being recorded is the one to raise
+        return ["unverified:(no name)"]
+
+
+def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None, owner_chain_check=None, prepare=None, before_anchor=None,
+             named=None):
     """Plan, record the request, check what the operator typed, re-anchor, record the outcome. Returns
     {"epoch", "manifest_digest"} of what the node now holds.
 
@@ -177,11 +211,17 @@ def reanchor(store, sources, node_id, typed, sink, owner=None, owner_chain=None,
     written to the ESP, write_esp: #410's order, the ESP first): a failure there is a DENY with the anchor unchanged.
     `owner_chain_check` (with `owner_chain`, the owner-check callable: refuses, or returns, given the
     chain's newest manifest) is called by plan() on that tip; a refusal there is a DENY with nothing
-    changed (council 2026-11-24 on PR #778, B1)."""
+    changed (council 2026-11-24 on PR #778, B1). `named`, for where `sources` is a callable: gives the names a refused
+    plan is recorded under, marked while no bundle was checked (chainbundle.unverified); see _names."""
     def event(kind, planned, **more):
+        default_sources = sorted(map(str, sources)) if isinstance(sources, dict) else _names(named)
+        if owner is not None:
+            default_sources = default_sources + ["owner"]
+        if owner_chain is not None:
+            default_sources = default_sources + ["owner-chain"]
         return dict({"event": kind, "subject": convergence._printable(node_id), "peer": "operator",
                      "epoch": planned.get("epoch", 0), "manifest_digest": planned.get("manifest_digest", ""),
-                     "sources": planned.get("sources", sorted(map(str, sources)) if isinstance(sources, dict) else []),
+                     "sources": planned.get("sources", default_sources),
                      "anchor_was": convergence._printable(planned.get("reason", ""))}, **more)
 
     try:
@@ -231,45 +271,6 @@ def _chain(path):
 def _highwater(index, tcti, policy=None, define_policy=None, owner_auth=None, lock_path=None):
     return membership.HighWater(index, tcti=tcti, policy=policy, define_policy=define_policy, owner_auth=owner_auth,
                                 lock_path=lock_path)
-
-
-def anchor_lock(membership_path):
-    """The anchor's lock, where the node's own services take it (node.Node.anchor: highwater.lock in the state directory,
-    which holds the membership file): a re-anchor and the node's sync then serialize on the same file."""
-    return os.path.join(os.path.dirname(os.path.abspath(membership_path)), "highwater.lock")
-
-
-def hand_back(membership_path, euid=os.geteuid, chown=os.fchown):
-    """The membership file and the locks a re-anchor run as root may have made, given back to the owner of the directory
-    that holds them (regalia-sync's state directory, enrol._hand_over): written by root, mkstemp's 0600 would leave the
-    node's own sync unable to read its chain (#388). Each is opened without following a link and must be a regular file
-    with one name (a hard link could name another file: regalia-sync controls the directory's entries), owned by root or
-    by the directory's owner already, never a third user's; only one whose owner is not the directory's is changed, and
-    only when root runs this and the directory is not root's. Returns the paths changed."""
-    directory = os.path.dirname(os.path.abspath(membership_path))
-    try:
-        owner = os.stat(directory)
-    except FileNotFoundError:                       # refused before anything was made: nothing to give back
-        return []
-    if euid() != 0 or owner.st_uid == 0:
-        return []
-    changed = []
-    for path in (os.path.abspath(membership_path), os.path.abspath(membership_path) + ".lock", anchor_lock(membership_path)):
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except FileNotFoundError:
-            continue
-        try:
-            held = os.fstat(fd)
-            require(stat.S_ISREG(held.st_mode) and held.st_nlink == 1, "%s is not a regular file with one name: it is not given back" % path)
-            require(held.st_uid in (0, owner.st_uid), "%s belongs to uid %d, neither root nor the owner of %s: it is not given back"
-                    % (path, held.st_uid, directory))
-            if (held.st_uid, held.st_gid) != (owner.st_uid, owner.st_gid):
-                chown(fd, owner.st_uid, owner.st_gid)
-                changed.append(path)
-        finally:
-            os.close(fd)
-    return changed
 
 
 # The node's one run-time writer of the anchor (#410) and what starts it, with the services that read it: reanchor runs only
@@ -434,16 +435,26 @@ def _owner_check(config_path, node_id, statement_path, peer, boot_id=None):
     return recover.owner_check(node.Node(cfg), signed, "reanchor", peer, boot_id=boot_id)
 
 
-def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner_check, active=active_units):
+def _operation(config_path, node_id):
+    """This re-anchor's session and bundles (chainbundle.Operation), from this node's node.json."""
+    from deploy.baremetal import chainbundle, node
+    require(config_path, "--bundle needs --node-config: this node's session and the owner's bundle key are found by it")
+    cfg = node.load(config_path)
+    require(cfg["node_id"] == node_id, "--node-config is %s's, not %s's" % (cfg["node_id"], node_id))
+    return chainbundle.Operation(node.Node(cfg), "reanchor")
+
+
+def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner_check, active=active_units, operation=_operation):
     """Exit status: 0 done; 1 refused, nothing changed; 2 usage; 3 INCOMPLETE, the anchor was being replaced:
-    run it again; 4 done, but the outcome could not be written to the audit log; 5 done, but the membership file could not
-    be given back to the owner of its directory (hand_back: the command to run is printed)."""
+    run it again, from a new session; 4 done, but the outcome could not be written to the audit log; 5 done, but the membership
+    file could not be given back to the owner of its directory (hand_back: the command to run is printed)."""
     ap = argparse.ArgumentParser(prog="python3 -Es -m deploy.baremetal.reanchor", description=__doc__.splitlines()[0])
     ap.add_argument("--membership", required=True, help="this node's membership file")
     ap.add_argument("--root-key", required=True, help="the pinned membership root key, 64 hex")
     ap.add_argument("--tpm-index", required=True, help="the NV index of this node's epoch counter (0x1500016)")
     ap.add_argument("--node-id", required=True, help="this node's ID")
-    ap.add_argument("--peer", action="append", default=[], metavar="NODE=CHAIN.json", help="the whole chain ANOTHER node gave; at least two")
+    ap.add_argument("--bundle", action="append", default=[], metavar="BUNDLE.json", help="the whole chain ANOTHER node gave, signed "
+                    "for this session by that node and by the owner's bundle key; at least two (needs --node-config)")
     ap.add_argument("--audit-log", default=trails.where("reanchor"),
                     help="the audit trail (default %(default)s, its place in trails.py's registry)")
     ap.add_argument("--tcti", help="the TPM to re-anchor, as a TCTI (e.g. device:/dev/tpmrm0); default: tpm2-tools' default TPM")
@@ -451,12 +462,13 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
                     "before the anchor moves, as regalia-esp-advance does")
     ap.add_argument("--esp-lock", default=ESP_LOCK, help="regalia-esp-advance's lock, held for the whole re-anchor "
                     "(default %(default)s, its RuntimeDirectory's; the three-node fixture gives each node its own)")
-    ap.add_argument("--node-config", help="this node's node.json: needed when its anchor is written by its approved-image policy (#242)")
+    ap.add_argument("--node-config", help="this node's node.json: its session, the owner's bundle key, and the approved-image "
+                    "policy its anchor is written by (#242)")
     ownerauth.add_arguments(ap)
-    ap.add_argument("--one-source", action="store_true", help="ONE other node, the owner the second source (needs --owner-statement, --node-config)")
+    ap.add_argument("--one-source", action="store_true", help="ONE --bundle, the owner the second source (needs --owner-statement, --node-config)")
     ap.add_argument("--owner-statement", help="the owner's statement (owner.py sign-recovery --purpose reanchor)")
     ap.add_argument("--owner-chain", help="the owner's whole chain (single-node re-anchor, docs/design/single-node.md 4.7; "
-                    "refused under a multi-node tip; no --peer with it; needs --owner-statement and --node-config)")
+                    "refused under a multi-node tip; no --bundle with it; needs --owner-statement and --node-config)")
     args = ap.parse_args(argv)
     # The TPM is named on the command line or is the default, never taken from the environment: a
     # TPM2TOOLS_TCTI left over in the shell would re-anchor ANOTHER TPM, which would truthfully say that the
@@ -469,7 +481,20 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
         except trails.Refused as refused:  # an unwritable trail, as an OSError from the file would be
             raise OSError(str(refused)) from refused
 
+    begun = []                         # this operation, once its session was found unused
+
+    def begin():
+        begun.append(operation(args.node_config, args.node_id))
+        begun[-1].begin()
+        return begun[-1]
+
     def typed(planned):
+        def answered(prompt):
+            try:
+                return (ask or input)(prompt)
+            except EOFError:
+                return None
+        begun[-1].compare(answered)
         print("TPM: %s, NV index %s." % (tpm, args.tpm_index))
         print("This node's TPM anchor is unusable: %s" % planned["reason"])
         print("The old epoch counter %s." % ("cannot be read" if planned["counter"] is None else "reads epoch %d" % planned["counter"]))
@@ -481,10 +506,8 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
             print("    %-32s %s" % (node["node_id"], node["state"]))
         print("Re-anchoring DELETES this node's membership anchor and defines a new one on this chain.")
         print("Before you type anything: MEMBERSHIP-RECOVERY.md, \"Deciding that the sources are right\".")
-        try:
-            return (ask or input)("Type exactly: %s\n> " % phrase(args.node_id, planned))
-        except EOFError:
-            return None
+        print(begun[-1].shown(), end="")
+        return answered("Type exactly: %s\n> " % phrase(args.node_id, planned))
 
     try:
         require(re.fullmatch(r"0x[0-9a-fA-F]{1,8}", args.tpm_index) is not None, "--tpm-index must be 0x and up to 8 hex digits")
@@ -500,30 +523,50 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
         if owner_auth is not None and ask is None:
             ask = ownerauth.console
         require(ask is not None or (tty or sys.stdin.isatty)(), "the phrase must be typed at a terminal: standard input is not one")
-        sources = {}
-        for item in args.peer:
-            node_id, sep, path = item.partition("=")
-            require(sep and node_id and path, "--peer takes NODE=CHAIN.json, not %r" % item)
-            require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", node_id) is not None,
-                    "--peer names %r: it is not a node ID" % node_id)
-            require(node_id not in sources, "--peer names %s twice" % node_id)
-            sources[node_id] = _chain(path)
+        from deploy.baremetal import chainbundle
+        raws = [chainbundle.read(path) for path in args.bundle]
+        exporters, approved = [], []                     # who gave the chain, and the owner's statement once checked
+
+        def sources(counter, records, last_known):
+            """The bundles' chains, judged once the plan has read what the TPM and the disk still hold."""
+            agreed = begin().take(raws, root_key=args.root_key, last_known=last_known, counter=counter, records=records,
+                                  one_source=args.one_source)
+            exporters.extend(agreed.exporters)
+            return {name: agreed.chain for name in agreed.exporters}
+
+        def named():
+            """Who gave the bundles, for a refusal's line: as they say it, and marked so, until take() has checked them."""
+            return list(exporters) if exporters or args.owner_chain else chainbundle.unverified(raws)
         owner = None
         owner_chain_doc = None
         owner_chain_check = None
         if args.owner_chain:
             require(not args.one_source, "--owner-chain and --one-source are mutually exclusive")
+            require(not raws, "--owner-chain takes the owner's chain alone, with no --bundle (single-node re-anchor)")
             require(args.owner_statement and args.node_config, "--owner-chain needs --owner-statement and --node-config (single-node)")
             owner_chain_doc = _chain(args.owner_chain)
+            sources = {}
             # the owner's statement is checked over the chain's own tip, by the SAME owner-check callable
             # plan() calls (council 2026-11-24 on PR #778, B1): this node, this boot's session, by
             # authenticated time, with purpose reanchor; under single-node the statement must be v2
             # (with collector_epoch) and second_node_answers is not consulted (there are no other nodes).
             # A bad or expired statement is a refusal the re-anchor records, not an anchor reset.
-            owner_chain_check = owner_check(args.node_config, args.node_id, args.owner_statement, "owner-chain")
+            check = owner_check(args.node_config, args.node_id, args.owner_statement, "owner-chain")
+
+            def owner_chain_check(tip, single_node=None):
+                begin()
+                approved.append(check(tip, single_node=single_node))
+                return approved[-1]
         if args.one_source:
             require(args.owner_statement and args.node_config, "--one-source needs --owner-statement and --node-config")
-            owner = owner_check(args.node_config, args.node_id, args.owner_statement, sorted(sources)[0] if sources else "")
+
+            def owner(tip):                              # called once the bundle has said which node gave this tip
+                approved.append(owner_check(args.node_config, args.node_id, args.owner_statement, exporters[0])(tip))
+                return approved[-1]
+
+        def first_change(planned):
+            begun[-1].consume(approved[-1] if approved else None)     # after the phrase and before the first change, the ESP
+            write_esp(args.esp, planned["chain"])
         # a node configuration that cannot be loaded, or another node's, refuses here; its define policy is resolved
         # from the manifest being anchored, after the plan and before anything changes (NodePolicies.prepare)
         policies = NodePolicies(args.node_config, args.node_id)
@@ -541,7 +584,8 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
                 held.enter_context(esp_lock_held(args.esp_lock))
             except Refused as contended:
                 try:
-                    record(refused_before_plan(args.node_id, sources, contended))
+                    record(refused_before_plan(args.node_id, named(), contended,
+                                               owner=owner is not None, owner_chain=owner_chain_doc is not None))
                 except OSError as unwritten:
                     raise Refused("%s; and the refusal could not be recorded in the audit log: %s" % (contended, unwritten)) from contended
                 raise
@@ -551,10 +595,11 @@ def main(argv=None, ask=None, highwater=_highwater, tty=None, owner_check=_owner
             now_at = reanchor(store, sources, args.node_id, typed, record, owner=owner, owner_chain=owner_chain_doc,
                               owner_chain_check=owner_chain_check,
                               prepare=policies.prepare,
-                              before_anchor=lambda planned: write_esp(args.esp, planned["chain"]))
+                              before_anchor=first_change, named=named)
     except Incomplete as failure:
         print("reanchor: INCOMPLETE: the anchor was being replaced and it did not finish: %s\nRun this command again with the same "
-              "chains. Until it completes, this node's membership does not load." % failure, file=sys.stderr)
+              "chains: its session is used, so make a new one (`recover session`) and have new bundles signed. Until it completes, "
+              "this node's membership does not load." % failure, file=sys.stderr)
         _give_back(args.membership)
         return 3
     except Unrecorded as failure:
