@@ -129,11 +129,63 @@ def sign_manifest(current, proposal, open_signer, confirm, say=print):
 
 # ---- the owner as the second source of a recovery (#387; recover.py): off the nodes ----
 
+def signed_floor(tip, chain, record_lines):
+    """(the newest line of this machine's signing record that holds a verified signature, the chain's manifests by epoch), if
+    `chain` reaches that line's epoch and holds its very manifest there. `chain` has verified, and `tip` is its end."""
+    signed = [line for line in record_lines if isinstance(line, dict) and line.get("verified") is True and isinstance(line.get("epoch"), int)]
+    require(signed, "this machine's signing record holds no verified signature: there is no floor to judge the tip by")
+    floor = max(signed, key=lambda line: line["epoch"])
+    require(tip["epoch"] >= floor["epoch"], "the peer's tip (epoch %d) is below what this machine signed (epoch %d): refused, an old chain"
+            % (tip["epoch"], floor["epoch"]))
+    by_epoch = {e["manifest"]["epoch"]: e["manifest"] for e in chain}       # verify_chain held each epoch once, in order
+    require(floor["epoch"] in by_epoch and membership.digest(by_epoch[floor["epoch"]]) == floor["digest"],
+            "the peer's chain does not hold, at epoch %d, the manifest this machine signed (%s...): another chain" % (floor["epoch"], floor["digest"][:16]))
+    return floor, by_epoch
+
+
+def above_the_record(tip, floor, by_epoch):
+    """The lines that show the record's floor: `signed_floor`'s, and every change above it."""
+    from deploy.baremetal import manifest as manifest_tool
+    changes = ["    epoch %d: %s" % (i + 1, "; ".join(manifest_tool.diff(by_epoch[i], by_epoch[i + 1]))) for i in range(floor["epoch"], tip["epoch"])]
+    return (["  this machine signed  up to epoch %d (%s), a LOWER BOUND: the nodes may have made restrictive changes since" % (floor["epoch"], floor["digest"])],
+            ["  epochs above what this machine signed:"] + (changes or ["    none"]))
+
+
+def countersign(raw, root_key, record_lines, purpose, node_id, session, issued, open_signer, confirm, say=print):
+    """The owner's signature that lets one peer's chain through to `node_id` (regalia-kms-fvg): the bundle's bytes. `raw` is what
+    the peer's `recover export` wrote; `session` and `issued` what `node_id`'s own console printed. The key is the owner's
+    BUNDLE key, which has no other role, on its own token. It approves no recovery by itself: the node still needs a majority
+    of its peers, or beside one peer the owner's separate statement (sign_recovery, #387)."""
+    from deploy.baremetal import chainbundle
+    doc, one = chainbundle.opened(raw, root_key=root_key, target=node_id, purpose=purpose, session=chainbundle.session_of(session, issued))
+    st, tip = doc["statement"], one.tip
+    floor, by_epoch = signed_floor(tip, one.chain, record_lines)
+    signer = open_signer()
+    key = signer.public()
+    chainbundle.no_other_role(key, tip, root_key)
+    record, above = above_the_record(tip, floor, by_epoch)
+    lines = ["A CHAIN from %s, for the %s of %s at %s:" % (one.exporter, purpose.upper(), node_id, st["site_id"]),
+             "  its tip              epoch %d, %s" % (tip["epoch"], membership.digest(tip)),
+             "  the session          %s, issued %d: both must be what %s's console shows now" % (session, issued, node_id)] + record + above + [
+             "  this bundle key      SHA-256 %s" % hashlib.sha256(bytes.fromhex(key)).hexdigest(),
+             "  Is that the fingerprint on your paper record? Do you know of any later revocation? If in doubt, stop here."]
+    want = "countersign %s for %s %s %d %s" % (one.exporter, node_id, purpose, tip["epoch"], membership.digest(tip)[:8])
+    require((confirm("\n".join(lines) + "\nType exactly: %s\n> " % want) or "").strip() == want,
+            "the line typed is not this countersignature's: nothing is signed")
+    say("Touch the key now (it signs when touched).")
+    message = chainbundle.message("owner", st)
+    sig = signer.sign(message).hex()
+    membership.verify_revocation("ed25519", key, message, sig, "owner bundle")
+    return chainbundle.encode(st, doc["chain"], doc["peer_sig"], sig)
+
+
 def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session, open_signer, confirm, now,
                   witnesses=None, counter_epoch=None, say=print, issued=None,
-                  collector_sequence=None):
+                  collector_sequence=None, peer=None):
     """The owner's statement over ONE peer's chain, for recover.py --one-source (or reanchor's), after the owner has judged
-    its tip (regalia-kms-d9's conditions, adopted on #387). The counter does not protect a re-anchor, so this does:
+    its tip (regalia-kms-d9's conditions, adopted on #387). `peer` is the node that gave the chain, as its bundle says: the
+    statement names it, and the node takes it only beside that node's bundle (regalia-kms-fvg). The counter does not protect a
+    re-anchor, so this does:
       * the tip is not below the highest epoch this machine's manifest signing record (`record_lines`, manifest.py's
         signing-record.jsonl) holds a verified signature for, and the chain holds THAT manifest's exact digest there;
       * where the node's counter is still readable (`counter_epoch`), the tip is not below it;
@@ -147,33 +199,45 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     Under a single-node tip (the owner-chain path, docs/design/single-node.md 4.7): the collector is MANDATORY
     (decision Q4): a witness is required (no "no collector" escape), the statement is v2 with
     `collector_epoch` bound into it, and `collector_sequence` is also bound (for the recount floor).
-    The statement is v2 only under single-node; multi-node keeps v1 and its "no collector" escape.
+    The statement is v2 only under single-node; a multi-node one names its peer (v3) and keeps the "no collector" escape.
 
     The statement expires SESSION_TTL - 60 s after the session was `issued` (the node's authenticated time, which
     `recover session` prints), not by this machine's clock, which an offline laptop may have wrong (d9's read).
     Returns {"statement", "key", "sig"} for the node."""
-    from deploy.baremetal import manifest as manifest_tool, recover
+    from deploy.baremetal import recover, trails
     require(purpose in recover.PURPOSES, "the purpose is one of %s" % ", ".join(recover.PURPOSES))
     tip = recover.verify_chain(peer_chain, root_key)
     is_single = membership.profile(tip) == membership.SINGLE_NODE
-    signed = [line for line in record_lines if isinstance(line, dict) and line.get("verified") is True and isinstance(line.get("epoch"), int)]
-    require(signed, "this machine's signing record holds no verified signature: there is no floor to judge the tip by")
-    floor = max(signed, key=lambda line: line["epoch"])
-    require(tip["epoch"] >= floor["epoch"], "the peer's tip (epoch %d) is below what this machine signed (epoch %d): refused, an old chain"
-            % (tip["epoch"], floor["epoch"]))
-    by_epoch = {e["manifest"]["epoch"]: e["manifest"] for e in peer_chain}       # verify_chain held each epoch once, in order
-    require(floor["epoch"] in by_epoch and membership.digest(by_epoch[floor["epoch"]]) == floor["digest"],
-            "the peer's chain does not hold, at epoch %d, the manifest this machine signed (%s...): another chain" % (floor["epoch"], floor["digest"][:16]))
+    named = not is_single and purpose in recover.PREFIX_V3
+    require(not named or peer is not None, "a %s from one peer names that peer: give the node whose bundle holds this chain" % purpose)
+    require(not named or (peer != node_id and membership.may(tip, peer, "authorize")), "%s may not authorize under its chain's tip, or is the "
+            "node being recovered: it is no source" % peer)
+    floor, by_epoch = signed_floor(tip, peer_chain, record_lines)
     if counter_epoch is not None:
         require(tip["epoch"] >= counter_epoch, "the peer's tip (epoch %d) is below the node's counter (%d)" % (tip["epoch"], counter_epoch))
-    seen = None
-    if witnesses:
-        seen = max(recover.witness_epoch(*w) for w in witnesses)
-        require(seen <= tip["epoch"], "the audit collector saw epoch %d, above the peer's tip (epoch %d): a revocation withheld" % (seen, tip["epoch"]))
-    if is_single and seen is None:
-        # under single-node the collector is MANDATORY (decision Q4): no "no collector" escape
-        require(False, "under single-node the audit collector is mandatory (docs/design/single-node.md 4.7, decision Q4): "
+    seen, epochs = None, []
+    if is_single:
+        # under single-node the collector is MANDATORY (decision Q4): no "no collector" escape, and every
+        # witness must be of a sync stream, the trail that holds the epochs. Its name is <SITE>.sync, and SITE is the
+        # host's own setting (audit-ship.env), not its node ID: which host a stream is of, the owner reads below
+        require(witnesses, "under single-node the audit collector is mandatory (docs/design/single-node.md 4.7, decision Q4): "
                 "give a --witness (the collector's export and receipt) for this node's sync stream")
+        live = [n["node_id"] for n in tip["nodes"] if n["state"] not in membership.TERMINAL]
+        require(len(live) == 1,
+                "under single-node the tip must have exactly one live node (not RETIRED or REVOKED_STOLEN), found %d"
+                % len(live))
+        for w in witnesses:
+            stream = w[4] if len(w) > 4 else None
+            require(isinstance(stream, str) and trails.STREAM.fullmatch(stream) is not None and re.fullmatch(r".+\.sync", stream) is not None,
+                    "under single-node --stream must be a sync stream, <SITE>.sync with the SITE of the node's audit-ship.env, not %r" % (stream,))
+    if witnesses:
+        epochs = [recover.witness_epoch(*w) for w in witnesses]
+        for w, epoch in zip(witnesses, epochs):
+            # an export with no ALLOW line that names an epoch reads as 0: here, where the collector is the only other
+            # witness, that is no answer, and it is never taken for "nothing above the tip"
+            require(not is_single or epoch >= 1, "the collector's export of %s names no epoch: it witnesses nothing" % w[4])
+        seen = max(epochs)
+        require(seen <= tip["epoch"], "the audit collector saw epoch %d, above the peer's tip (epoch %d): a revocation withheld" % (seen, tip["epoch"]))
     if is_single and purpose == "recount":
         # for recount, the collector's sequence (the highest beat-propose ALLOW) is ALSO witnessed, over ALL of
         # the verified --witness exports the epoch came from -- never taken from the operator (review defcc750,
@@ -181,27 +245,26 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
         # must raise the floor (council 2026-11-24 on PR #778, M2). An explicit collector_sequence (its caller
         # already derived it) must equal what the witnesses hold.
         witnessed = max(recover.witness_sequence(*w) for w in witnesses)
+        require(witnessed >= 1, "the collector's exports hold no heartbeat sequence of this node: they give a recount no floor")
         if collector_sequence is not None:
             require(collector_sequence == witnessed,
                     "collector_sequence %d is not what the collector's witnessed exports hold (%d)" % (collector_sequence, witnessed))
         else:
             collector_sequence = witnessed
+    record, above = above_the_record(tip, floor, by_epoch)
     lines = ["A %s of node %s%s:" % (purpose.upper(), node_id,
              ", the owner the second source" if not is_single else " from the owner's chain (single-node)"),
-             "  the peer's tip       epoch %d, %s" % (tip["epoch"], membership.digest(tip)),
-             "  this machine signed  up to epoch %d (%s), a LOWER BOUND: the nodes may have made restrictive changes since" % (floor["epoch"], floor["digest"]),
+             "  the peer's tip       epoch %d, %s%s" % (tip["epoch"], membership.digest(tip), ", given by %s" % peer if named else ""),
+             *record,
              "  the audit collector  %s" % ("saw at most epoch %d" % seen if seen is not None else "NOT CONSULTED: type 'no collector' below to go on"),
-             "  epochs above what this machine signed:"]
-    for i in range(floor["epoch"], tip["epoch"]):
-        lines.append("    epoch %d: %s" % (i + 1, "; ".join(manifest_tool.diff(by_epoch[i], by_epoch[i + 1]))))
-    if tip["epoch"] == floor["epoch"]:
-        lines.append("    none")
+             *["    %s, shipped by %s: epoch %d" % (w[4], w[3], epoch) for w, epoch in zip(witnesses or [], epochs)],
+             *above]
     if seen is None and not is_single:
         lines.append("  WITHOUT THE COLLECTOR, a revocation two nodes signed after epoch %d is invisible here: the root never signs it,"
                      % floor["epoch"])
         lines.append("  so it is in no record this machine holds; the peer's tip may be from before it")
     lines.append("  Do you know of any later revocation? If so, stop here.")
-    want = "%s %s %d %s%s" % (purpose, node_id, tip["epoch"], membership.digest(tip)[:8],
+    want = "%s %s%s %d %s%s" % (purpose, node_id, " from %s" % peer if named else "", tip["epoch"], membership.digest(tip)[:8],
                               "" if (seen is not None or is_single) else " no collector")
     require((confirm("\n".join(lines) + "\nType exactly: %s\n> " % want) or "").strip() == want,
             "the line typed is not this %s's: nothing is signed" % purpose)
@@ -210,7 +273,8 @@ def sign_recovery(peer_chain, root_key, record_lines, purpose, node_id, session,
     require(signer.public() in owners, "the token's key is not one of the tip manifest's owner_keys: nothing is signed")
     st = recover.statement(purpose, node_id, tip, session, (now if issued is None else issued) + recover.SESSION_TTL - 60,
                             collector_epoch=seen if is_single else None,
-                            collector_sequence=collector_sequence if (is_single and purpose == "recount") else None)
+                            collector_sequence=collector_sequence if (is_single and purpose == "recount") else None,
+                            peer=peer if named else None)
     say("Touch the key now (it signs when touched).")
     return {"statement": st, "key": signer.public(), "sig": signer.sign(recover.message(st)).hex()}
 
@@ -415,7 +479,8 @@ def main(argv=None):
         k.add_argument(flag, **kw)                  # the same token options as `beat`
     v = sub.add_parser("sign-recovery", help="(off the nodes) the owner as the second source of a one-peer recovery, re-anchor, "
                                              "or the single-node recount floor (docs/design/single-node.md 4.7; #387)")
-    v.add_argument("--chain", required=True, help="the ONE peer's signed chain, as the node exported it (for recount: this node's own chain)")
+    v.add_argument("--export", help="the ONE peer's chain, as its `recover export` wrote it: the statement names that peer")
+    v.add_argument("--chain", help="single-node only, instead of --export: the owner's own signed chain (a JSON list of envelopes)")
     v.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
     v.add_argument("--record", required=True, help="this machine's manifest signing record (manifest.py's signing-record.jsonl)")
     v.add_argument("--purpose", required=True, choices=("recover", "reanchor", "recount"))
@@ -427,11 +492,24 @@ def main(argv=None):
                    help="the audit collector's export of a node's sync stream and its signed receipt")
     v.add_argument("--receipt-keys", help="the collector's pinned receipt keys (a JSON list of hex Ed25519 keys)")
     v.add_argument("--collector-identity", help="the collector's identity the receipts name")
-    v.add_argument("--stream", action="append", default=[], help="the stream each --witness is of, in order (site-<node>.sync)")
+    v.add_argument("--stream", action="append", default=[],
+                   help="the stream each --witness is of, in order: <SITE>.sync, with the SITE of that node's audit-ship.env")
     v.add_argument("--out", required=True)
     for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                      ("--opensc-conf", {}), ("--pin-env", {})):
         v.add_argument(flag, **kw)
+    cs = sub.add_parser("countersign", help="(off the nodes) the owner's bundle key over one peer's exported chain, for a recover or a reanchor")
+    cs.add_argument("--export", required=True, help="what the peer's `recover export` wrote")
+    cs.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
+    cs.add_argument("--record", required=True, help="this machine's manifest signing record (manifest.py's signing-record.jsonl)")
+    cs.add_argument("--purpose", required=True, choices=("recover", "reanchor"))
+    cs.add_argument("--node-id", required=True, help="the node being recovered")
+    cs.add_argument("--session", required=True, help="the SESSION that node printed (`recover session`)")
+    cs.add_argument("--session-issued", type=int, required=True, help="the ISSUED time it printed")
+    cs.add_argument("--out", required=True, help="the bundle, a new file: the node takes it as --bundle")
+    for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True, "help": "the token that holds the owner's BUNDLE key"}),
+                     ("--key-id", {}), ("--key-label", {}), ("--opensc-conf", {}), ("--pin-env", {})):
+        cs.add_argument(flag, **kw)
     w = sub.add_parser("sign-survivor", help="(off the nodes) the owner's ONE authorization for a lone survivor (D32.6, survivor.py)")
     w.add_argument("--chain", required=True, help="the survivor's signed chain; its tip is the quarantine epoch")
     w.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
@@ -636,9 +714,22 @@ def main(argv=None):
                 json.dump(envelope, f, sort_keys=True)
             print("WRITTEN: %s, signed by the owner; import it on a node (revoke.py import)" % args.out)
             return 0
+        if args.op == "countersign":
+            off_the_nodes()
+            from deploy.baremetal import cardrecord, chainbundle, manifest as manifest_tool
+
+            def confirm_bundle(text):
+                print(text)
+                return keyfd.tty_line("> ")                 # the console's terminal, never standard input
+            raw = countersign(chainbundle.read(args.export), manifest_tool.root_key(args.root_key), cardrecord.read_signing_record(args.record),
+                              args.purpose, args.node_id, args.session, args.session_issued, open_signer, confirm_bundle)
+            chainbundle.write(args.out, raw)
+            print("WRITTEN: %s; give it to %s as --bundle, in this session" % (args.out, args.node_id))
+            return 0
         if args.op == "sign-recovery":
             off_the_nodes()
             from deploy.baremetal import manifest as manifest_tool
+            require((args.export is None) != (args.chain is None), "give --export or --chain, and not both")
             witnesses = []
             require(len(args.stream) == len(args.witness), "one --stream for each --witness")
             if args.witness:
@@ -654,9 +745,17 @@ def main(argv=None):
             def confirm_line(text):
                 print(text)
                 return keyfd.tty_line("> ")                 # the console's terminal, never standard input
-            signed = sign_recovery(manifest_tool.read_json(args.chain, 4 * 1024 * 1024), manifest_tool.root_key(args.root_key), record,
+            root, peer = manifest_tool.root_key(args.root_key), None
+            if args.export is not None:
+                from deploy.baremetal import chainbundle
+                _, one = chainbundle.opened(chainbundle.read(args.export), root_key=root, target=args.node_id, purpose=args.purpose,
+                                            session=chainbundle.session_of(args.session, args.session_issued))
+                chain, peer = one.chain, one.exporter
+            else:
+                chain = manifest_tool.read_json(args.chain, 4 * 1024 * 1024)
+            signed = sign_recovery(chain, root, record,
                                    args.purpose, args.node_id, args.session, open_signer, confirm_line, int(time.time()),
-                                   witnesses=witnesses, counter_epoch=args.counter_epoch, issued=args.session_issued)
+                                   witnesses=witnesses, counter_epoch=args.counter_epoch, issued=args.session_issued, peer=peer)
             fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             with os.fdopen(fd, "w") as f:
                 json.dump(signed, f, sort_keys=True)

@@ -19,6 +19,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease, measurements, replacement, rollout
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
 
@@ -1089,11 +1090,12 @@ class OnSwtpm(unittest.TestCase):
                 self.fail("swtpm, tpm2-tools and openssl are expected here and were not found")
             self.skipTest("needs swtpm, tpm2-tools and openssl")
         self.d = tempfile.mkdtemp(dir="/tmp")
-        self.addCleanup(shutil.rmtree, self.d, True)
-        self.pid, self.tcti, self.names, self.session, self.image, self.phase, self.boots = {}, {}, {}, {}, {}, {}, 0
-        self.addCleanup(lambda: [self.stop(n) for n in list(self.pid)])
+        self.addCleanup(remove_dir, self.d)
+        self.tpms, self.sock, self.tcti, self.names, self.session, self.image, self.phase, self.boots = {}, {}, {}, {}, {}, {}, {}, 0
         for name in self.NODES:
-            self.tcti[name] = "swtpm:path=%s/%s.sock" % (self.d, name)
+            self.sock[name] = swtpm_socket(self, "%s.sock" % name)
+            self.tcti[name] = "swtpm:path=" + self.sock[name]
+        for name in self.NODES:
             os.makedirs("%s/tpm-%s" % (self.d, name))
             os.mkdir("%s/%s" % (self.d, name))
             self.boot(name, "image-1")
@@ -1124,24 +1126,16 @@ class OnSwtpm(unittest.TestCase):
     # ---- the machines ----
 
     def stop(self, name):
-        pid = self.pid.pop(name, None)
-        if pid:
+        tpm = self.tpms.pop(name, None)
+        if tpm:
             subprocess.run(["tpm2_shutdown", "-c"], env=dict(os.environ, TPM2TOOLS_TCTI=self.tcti[name]), capture_output=True)
-            try:
-                os.kill(pid, 15)
-            except ProcessLookupError:
-                pass
-            time.sleep(0.3)
+            tpm.stop()
 
     def boot(self, name, image):
         """One boot of `name` into `image`: a new boot session."""
         self.stop(name)
-        sock = "%s/%s.sock" % (self.d, name)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=%s/tpm-%s" % (self.d, name), "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                        "--pid", "file=%s/%s.pid" % (self.d, name)], check=True, capture_output=True)
-        with open("%s/%s.pid" % (self.d, name)) as f:
-            self.pid[name] = int(f.read())
+        sock = self.sock[name]
+        self.tpms[name] = start_swtpm(self, "%s/tpm-%s" % (self.d, name), sock)
         # not a fixed sleep: on a busy machine the TPM may take longer to answer than it usually does
         for _ in range(50):
             if self.on(name, subprocess.run, ["tpm2_pcrread", "sha256:7"], capture_output=True).returncode == 0:

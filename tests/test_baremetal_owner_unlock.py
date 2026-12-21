@@ -35,6 +35,7 @@ from deploy.baremetal import attest, enrol, enrolpeer, measurements, owner, owne
 from deploy.baremetal import membership as m
 from deploy.baremetal import node as node_module
 import tests.test_baremetal_enrol_paths as ept
+from tests.swtpm_socket import remove_dir, swtpm_socket
 import tests.test_baremetal_lease as lt
 from tests.test_baremetal_membership_v4 import OWNER_KEYS, STRANGER, pub, typed
 from tests.test_baremetal_membership_v5 import MULTI, manifest5, one, single5
@@ -1273,9 +1274,8 @@ class OnSwtpm(unittest.TestCase):
         import gc
         gc.collect()
         self.d = tempfile.mkdtemp(dir="/tmp")
-        self.addCleanup(shutil.rmtree, self.d, True)
-        self.pids, self.tcti = {}, {}
-        self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids.values()])
+        self.addCleanup(remove_dir, self.d)
+        self.socks, self.tpms, self.tcti = {"a": swtpm_socket(self, "a.sock")}, {}, {}
         self.start("a")
         os.mkdir(self.d + "/a")
         self.on("a", attest.node_init, self.d + "/a")
