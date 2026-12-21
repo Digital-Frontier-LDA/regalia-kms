@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 import unittest.mock
 
@@ -17,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.baremetal import membership as m
 from deploy.baremetal import replacement
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 from tests.test_baremetal_heartbeat import FakeTpm
 
 
@@ -381,18 +381,11 @@ class _Swtpm(unittest.TestCase):
 
     def setUp(self):
         self.d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.d, True)
-        # Unix sockets in the test's own directory. With TCP the control port was the server's + 1, which
+        self.addCleanup(remove_dir, self.d)
+        # Unix sockets in a short /tmp dir. With TCP the control port was the server's + 1, which
         # nothing reserved: on a busy runner five tries in a row found it taken (CI on #146).
-        sock = self.d + "/swtpm.sock"
-        r = subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock,
-                            "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                            "--pid", "file=%s/pid" % self.d], capture_output=True)
-        self.assertEqual(r.returncode, 0, "swtpm did not start: %s" % r.stderr.decode(errors="replace"))
-        with open(self.d + "/pid") as f:
-            pid = int(f.read())
-        self.addCleanup(os.kill, pid, 15)
-        time.sleep(0.5)
+        sock = swtpm_socket(self)
+        start_swtpm(self, self.d, sock)
         self.tcti = "swtpm:path=" + sock
         self.env = dict(os.environ, TPM2TOOLS_TCTI=self.tcti)
         self.hw = m.HighWater("0x1500016", tcti=self.tcti, lock_path=self.d + "/hw.lock")

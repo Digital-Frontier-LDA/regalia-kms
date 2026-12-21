@@ -125,7 +125,9 @@ def scenario(cluster):
             # the next beat is the nodes' own again (6 h), with no owner, once the owner's is due for renewal (its issue
             # plus beat_interval_s): the emergency credential is not needed any more. Once, not for every first node
             back = cluster.fresh(names, timeout=900)
-            ok(all(back.values()), "the nodes sign their own heartbeats again, with no owner (%s)" % back, {n: recent(cluster, n) for n in names})
+            signed = all(back.values())
+            ok(signed, "the nodes sign their own heartbeats again, with no owner (%s)" % back,
+               "" if signed else {n: {"recent": recent(cluster, n), "sync active": cluster.running(n), "sync journal": cluster.journal(n, "sync", 12)} for n in names})
         windows[first] = (began, time.time())
         outage(cluster, names)
 
