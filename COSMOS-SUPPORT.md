@@ -8,7 +8,14 @@ not a claim of general Cosmos SDK compatibility.
 The KMS accepts `application/vnd.cosmos.tx+protobuf` only for a canonical Cosmos SDK
 `tx.v1beta1.SignDoc`. The parser requires exactly one each of `body_bytes`, `auth_info_bytes`,
 `chain_id`, and `account_number`, rejects unknown fields and wrong wire types, and rejects repeated
-scalar fields. `TxBody` must contain at least one message encoded as `google.protobuf.Any`.
+scalar fields. It also rejects non-canonical field ordering: at every nesting level it walks
+(`SignDoc`, `AuthInfo`, `SignerInfo`, `Fee`, `TxBody`, `Any`, `MsgSend`, `MsgDelegate`, `Coin`),
+field numbers must appear in ascending order, so a field with a number below the most recently
+seen one is refused. Repeated fields (the same number, e.g. a `MsgSend`'s `amount` coins) are
+legal and still accepted. This is what makes the digest a function of transaction content rather
+than wire order: the digest is over the raw bytes, so reordering changes it on its own, and the
+ordering refusal is what stops a non-canonical ordering from being signed over different bytes.
+`TxBody` must contain at least one message encoded as `google.protobuf.Any`.
 
 Only the canonical encoding is accepted: the four fields in field-number order, every tag, length
 and varint in its minimal form, and a field holding its zero value (`account_number` 0, an empty
