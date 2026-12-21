@@ -2,7 +2,10 @@ package policy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -255,7 +258,7 @@ func TestEvaluateAllowsExactPolicyAndReservesReplayAndQuota(t *testing.T) {
 	if !decision.Allowed || decision.Code != CodeAllowed || decision.PolicyID != "cosmos-hot-wallet" {
 		t.Fatalf("decision = %#v", decision)
 	}
-	if len(state.reservations) != 1 || state.reservations[0].Amounts["uatom"] != 900_000 {
+	if len(state.reservations) != 1 || state.reservations[0].Amounts["uatom"] != 901_000 {
 		t.Fatalf("reservations = %#v", state.reservations)
 	}
 }
@@ -442,5 +445,282 @@ func TestOneObjectCanHaveDistinctWrapAndUnwrapPolicies(t *testing.T) {
 		if decision := engine.Evaluate(context.Background(), request); !decision.Allowed {
 			t.Fatalf("%s decision = %#v", operation, decision)
 		}
+	}
+}
+
+// A zero-value message moves no coins, so its transaction fee is the only spend it makes. Once
+// fees alone exhaust the day's cap, further zero-value messages must be refused with quota
+// (regalia-kms-t71i).
+func TestZeroValueMessageRefusedOnceFeesExhaustDailyCap(t *testing.T) {
+	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	configured := loadConsolePolicy(t)
+	configured.Cosmos.MaxPerTransaction["uakt"] = 10_000
+	configured.Cosmos.MaxPerDay["uakt"] = 10_000
+	engine, err := New([]Policy{configured}, state, func() time.Time { return consoleNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, seq := range []uint64{7, 8} {
+		req := consoleRequest(t, "msgclosedeployment")
+		req.RequestID = "018f0000-0000-7000-8000-00000000f00" + string(rune('1'+i))
+		req.Nonce = "nonce_zero_val_fee_000" + string(rune('1'+i))
+		req.Cosmos.Sequence = seq
+		if decision := engine.Evaluate(context.Background(), req); !decision.Allowed {
+			t.Fatalf("zero-value request %d (fee 5000 uakt) was refused within 10000 uakt daily cap: %#v", i+1, decision)
+		}
+	}
+
+	third := consoleRequest(t, "msgclosedeployment")
+	third.RequestID = "018f0000-0000-7000-8000-00000000f003"
+	third.Nonce = "nonce_zero_val_fee_0003"
+	third.Cosmos.Sequence = 9
+	decision := engine.Evaluate(context.Background(), third)
+	if decision.Allowed || decision.Code != CodeLimitExceeded || decision.Rule != "quota" {
+		t.Fatalf("DEFECT: zero-value message after fees exhausted daily cap produced %#v; want LIMIT_EXCEEDED/quota", decision)
+	}
+	if got := engine.QuotaRejections(); got != 1 {
+		t.Fatalf("QuotaRejections = %d, want 1", got)
+	}
+}
+
+// Fee and moved coins in the same denomination are summed against max_per_day: a request whose
+// moved amount and fee each fit on their own but whose sum crosses the day's cap is refused, both
+// on a single transaction and across cumulative transactions in the same UTC day (regalia-kms-t71i).
+func TestFeeAndMovedCoinsInSameDenomSumAgainstDailyCap(t *testing.T) {
+	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("single transaction over daily cap in sum", func(t *testing.T) {
+		state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = state.Close() })
+		configured := basePolicy()
+		configured.Cosmos.MaxPerTransaction["uatom"] = 1_000_000
+		configured.Cosmos.MaxFee["uatom"] = 10_000
+		configured.Cosmos.MaxPerDay["uatom"] = 1_000_000
+		engine, err := New([]Policy{configured}, state, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := baseRequest(now)
+		req.Cosmos.Messages[0].Amounts[0].Amount = 995_000
+		req.Cosmos.Fee[0].Amount = 10_000
+		decision := engine.Evaluate(context.Background(), req)
+		if decision.Allowed || decision.Code != CodeLimitExceeded || decision.Rule != "quota" {
+			t.Fatalf("DEFECT: 995000 moved + 10000 fee against 1000000 daily cap produced %#v; want LIMIT_EXCEEDED/quota", decision)
+		}
+		if got := engine.QuotaRejections(); got != 1 {
+			t.Fatalf("QuotaRejections = %d, want 1", got)
+		}
+	})
+
+	t.Run("cumulative across transactions in one day", func(t *testing.T) {
+		state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = state.Close() })
+		configured := basePolicy()
+		configured.Cosmos.MaxPerTransaction["uatom"] = 1_000_000
+		configured.Cosmos.MaxFee["uatom"] = 10_000
+		configured.Cosmos.MaxPerDay["uatom"] = 1_500_000
+		engine, err := New([]Policy{configured}, state, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		first := baseRequest(now)
+		first.Cosmos.Messages[0].Amounts[0].Amount = 900_000
+		first.Cosmos.Fee[0].Amount = 10_000 // reserves 910_000; 590_000 remaining
+		if decision := engine.Evaluate(context.Background(), first); !decision.Allowed {
+			t.Fatalf("first transaction was refused: %#v", decision)
+		}
+
+		over := baseRequest(now)
+		over.RequestID = "018f0000-0000-7000-8000-000000000002"
+		over.Nonce = "nonce_0123456789abcde2"
+		over.Cosmos.Sequence = 8
+		over.Cosmos.Messages[0].Amounts[0].Amount = 585_000
+		over.Cosmos.Fee[0].Amount = 10_000 // each alone <= 590_000, sum 595_000 > 590_000
+		decision := engine.Evaluate(context.Background(), over)
+		if decision.Allowed || decision.Code != CodeLimitExceeded || decision.Rule != "quota" {
+			t.Fatalf("DEFECT: 585000 moved + 10000 fee with 590000 left produced %#v; want LIMIT_EXCEEDED/quota", decision)
+		}
+
+		exact := baseRequest(now)
+		exact.RequestID = "018f0000-0000-7000-8000-000000000003"
+		exact.Nonce = "nonce_0123456789abcde3"
+		exact.Cosmos.Sequence = 8
+		exact.Cosmos.Messages[0].Amounts[0].Amount = 580_000
+		exact.Cosmos.Fee[0].Amount = 10_000 // sum 590_000 == remaining
+		if decision := engine.Evaluate(context.Background(), exact); !decision.Allowed {
+			t.Fatalf("exact remaining budget (580000 + 10000) was refused: %#v", decision)
+		}
+	})
+
+	t.Run("merge overflow refuses without reserving", func(t *testing.T) {
+		state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = state.Close() })
+		configured := basePolicy()
+		configured.Cosmos.MaxPerTransaction["uatom"] = math.MaxUint64
+		configured.Cosmos.MaxFee["uatom"] = 10_000
+		configured.Cosmos.MaxPerDay["uatom"] = math.MaxUint64
+		engine, err := New([]Policy{configured}, state, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		req := baseRequest(now)
+		req.Cosmos.Messages[0].Amounts[0].Amount = math.MaxUint64
+		req.Cosmos.Fee[0].Amount = 1
+		decision := engine.Evaluate(context.Background(), req)
+		if decision.Allowed || decision.Code != CodeLimitExceeded || decision.Rule != "quota" {
+			t.Fatalf("DEFECT: MaxUint64 moved + 1 fee produced %#v; want LIMIT_EXCEEDED/quota", decision)
+		}
+		if got := engine.QuotaRejections(); got != 1 {
+			t.Fatalf("QuotaRejections = %d, want 1", got)
+		}
+		if len(state.totals) != 0 || state.sequence != 0 {
+			t.Fatalf("DEFECT: overflow refusal mutated state: totals=%v sequence=%d", state.totals, state.sequence)
+		}
+	})
+}
+
+// The per-transaction max_fee check and max_per_transaction check remain separate and unchanged:
+// a fee over max_fee is still denied under cosmos-fee even with ample daily cap, and a transaction
+// at both per-transaction ceilings (whose sum exceeds max_per_transaction alone) is still allowed
+// when max_per_day accommodates the sum (regalia-kms-t71i).
+func TestPerTransactionMaxFeeCapIsUnchanged(t *testing.T) {
+	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("fee over max_fee is denied under cosmos-fee", func(t *testing.T) {
+		state := &reservationState{}
+		engine, err := New([]Policy{basePolicy()}, state, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := baseRequest(now)
+		req.Cosmos.Messages[0].Amounts[0].Amount = 1_000
+		req.Cosmos.Fee[0].Amount = 10_001
+		decision := engine.Evaluate(context.Background(), req)
+		if decision.Allowed || decision.Code != CodeDenied || decision.Rule != RuleCosmosFee || len(state.reservations) != 0 {
+			t.Fatalf("DEFECT: fee over max_fee produced %#v with %d reservations; want DENIED/%s", decision, len(state.reservations), RuleCosmosFee)
+		}
+	})
+
+	t.Run("max_per_transaction and max_fee stay separate per transaction", func(t *testing.T) {
+		state := &reservationState{}
+		engine, err := New([]Policy{basePolicy()}, state, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := baseRequest(now)
+		req.Cosmos.Messages[0].Amounts[0].Amount = 1_000_000 // exact max_per_transaction
+		req.Cosmos.Fee[0].Amount = 10_000                    // exact max_fee
+		decision := engine.Evaluate(context.Background(), req)
+		if !decision.Allowed {
+			t.Fatalf("DEFECT: transaction at exact max_per_transaction and max_fee was refused: %#v", decision)
+		}
+		if len(state.reservations) != 1 || state.reservations[0].Amounts["uatom"] != 1_010_000 {
+			t.Fatalf("reserved = %#v; want 1010000 uatom (1000000 moved + 10000 fee)", state.reservations)
+		}
+	})
+}
+
+// Journal compatibility: reservation records written before regalia-kms-t71i (whose amounts hold
+// only moved coins, or {} for zero-value messages, with no fee field) still verify, load, and
+// count their recorded amounts toward the same day's cap alongside new fee-inclusive reservations.
+func TestLegacyJournalReservationWithoutFeeLoadsAndCounts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
+	seq7, seq8 := uint64(7), uint64(8)
+
+	legacyMoved := stateEvent{
+		Sequence: 1, PreviousHash: stateGenesisHash,
+		Reservation: Reservation{
+			PolicyID: "cosmos-hot-wallet", ObjectID: "production-wallet-signer",
+			Principal: "spiffe://regalia/workload/tx-signer", Nonce: "nonce_legacy_000000001",
+			UTCDate: "2026-09-03", Amounts: map[string]uint64{"uatom": 900_000},
+			DailyCaps: map[string]uint64{"uatom": 1_000_000}, Sequence: &seq7,
+			SequenceKey: "cosmoshub-4\x0042",
+		},
+	}
+	legacyMoved.Hash = stateEventHash(legacyMoved)
+
+	legacyZero := stateEvent{
+		Sequence: 2, PreviousHash: legacyMoved.Hash,
+		Reservation: Reservation{
+			PolicyID: "cosmos-hot-wallet", ObjectID: "production-wallet-signer",
+			Principal: "spiffe://regalia/workload/tx-signer", Nonce: "nonce_legacy_000000002",
+			UTCDate: "2026-09-03", Amounts: map[string]uint64{},
+			DailyCaps: map[string]uint64{"uatom": 1_000_000}, Sequence: &seq8,
+			SequenceKey: "cosmoshub-4\x0042",
+		},
+	}
+	legacyZero.Hash = stateEventHash(legacyZero)
+
+	line1, err := json.Marshal(legacyMoved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line2, err := json.Marshal(legacyZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(append(line1, '\n'), append(line2, '\n')...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHighWater(path, highWaterMark{Sequence: 2, Hash: legacyZero.Hash}); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := VerifyState(path)
+	if err != nil || summary.Reservations != 2 {
+		t.Fatalf("legacy journal failed VerifyState: summary=%+v err=%v", summary, err)
+	}
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatalf("legacy journal failed OpenFileState: %v", err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+
+	configured := basePolicy()
+	configured.Cosmos.MaxPerTransaction["uatom"] = 1_000_000
+	configured.Cosmos.MaxFee["uatom"] = 10_000
+	configured.Cosmos.MaxPerDay["uatom"] = 1_000_000
+	engine, err := New([]Policy{configured}, state, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	over := baseRequest(now)
+	over.RequestID = "018f0000-0000-7000-8000-000000000009"
+	over.Nonce = "nonce_after_legacy_0001"
+	over.Cosmos.Sequence = 9
+	over.Cosmos.Messages[0].Amounts[0].Amount = 95_000
+	over.Cosmos.Fee[0].Amount = 10_000 // 900_000 legacy + 105_000 new > 1_000_000
+	decision := engine.Evaluate(context.Background(), over)
+	if decision.Allowed || decision.Code != CodeLimitExceeded || decision.Rule != "quota" {
+		t.Fatalf("DEFECT: legacy 900000 + new 105000 against 1000000 cap produced %#v; want LIMIT_EXCEEDED/quota", decision)
+	}
+
+	fits := baseRequest(now)
+	fits.RequestID = "018f0000-0000-7000-8000-000000000010"
+	fits.Nonce = "nonce_after_legacy_0002"
+	fits.Cosmos.Sequence = 9
+	fits.Cosmos.Messages[0].Amounts[0].Amount = 90_000
+	fits.Cosmos.Fee[0].Amount = 10_000 // 900_000 legacy + 100_000 new == 1_000_000
+	if decision := engine.Evaluate(context.Background(), fits); !decision.Allowed {
+		t.Fatalf("exact remaining budget after legacy reservations was refused: %#v", decision)
 	}
 }
