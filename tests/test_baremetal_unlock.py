@@ -27,6 +27,7 @@ import unittest.mock
 from deploy.baremetal import attest, lease, replacement, unlock
 from deploy.baremetal import heartbeat as hb
 from deploy.baremetal import membership as m
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket
 import tests.test_baremetal_convergence as ct
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_lease as lt
@@ -1093,9 +1094,9 @@ class OnSwtpm(unittest.TestCase):
                           % (", ".join(missing) or "none", os.geteuid()))
             self.skipTest("needs root (systemd-creds seals to a TPM only as root), swtpm, tpm2-tools, systemd-creds and cryptsetup")
         self.d = tempfile.mkdtemp(dir="/tmp")
-        self.addCleanup(shutil.rmtree, self.d, True)
-        self.pids, self.tcti, self.names = {}, {}, {}
-        self.addCleanup(lambda: [os.kill(pid, 15) for pid in self.pids.values()])
+        self.addCleanup(remove_dir, self.d)
+        self.socks = {name: swtpm_socket(self, "%s.sock" % name) for name in ("a", "b", "c")}
+        self.tpms, self.tcti, self.names = {}, {}, {}
         for name in ("a", "b", "c"):
             self.start(name)
             os.mkdir("%s/%s" % (self.d, name))
@@ -1140,17 +1141,12 @@ class OnSwtpm(unittest.TestCase):
 
     # -- the TPMs --
     def start(self, name):
-        state, sock = "%s/tpm-%s" % (self.d, name), "%s/%s.sock" % (self.d, name)
+        state, sock = "%s/tpm-%s" % (self.d, name), self.socks[name]
         os.makedirs(state, exist_ok=True)
         for leftover in (sock, sock + ".ctrl"):
             if os.path.exists(leftover):
                 os.unlink(leftover)
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + state, "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                        "--pid", "file=%s/%s.pid" % (self.d, name)], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open("%s/%s.pid" % (self.d, name)) as f:
-            self.pids[name] = int(f.read())
+        self.tpms[name] = start_swtpm(self, state, sock)
         self.tcti[name] = "swtpm:path=" + sock
 
     def reboot(self, name, image):
@@ -1158,8 +1154,7 @@ class OnSwtpm(unittest.TestCase):
         TPM2_Shutdown first: a power cut counts as a failed authorization try, and after a few of them a TPM
         with default settings is in lockout and quotes nothing (deploy/baremetal/tpm-lockout.sh, #57)."""
         self.on(name, attest.tpm2, "shutdown", "-c")
-        os.kill(self.pids[name], 15)
-        time.sleep(0.5)
+        self.tpms[name].stop()
         self.start(name)
         self.measure(name, image)
 
@@ -1481,6 +1476,7 @@ class OnSwtpm(unittest.TestCase):
         units, source = "/run/systemd/system", os.path.join(REPO, "deploy", "baremetal", "initrd")
         binary = "/usr/local/bin/regalia-unlock-e2e-%d" % os.getpid()
         inside = "/run/regalia-e2e-%d" % os.getpid()                  # where the unit sees the test's directory
+        sock_dir, sock_name = os.path.split(self.socks["a"])
         request = "cryptsetup:" + self.device                         # systemd-cryptsetup's Id= for this source device
         # (with a stand-in for the render unit the client requires, #66 B3: this test gives the client its configuration
         # directly, as the render would have rendered it)
@@ -1495,6 +1491,8 @@ class OnSwtpm(unittest.TestCase):
         # The unit writes this boot's session into /run/regalia. On a machine that HAS one (a KMS host, a bench
         # host with the lease service) that would replace a live record: refused, before anything is installed.
         self.assertFalse(os.path.exists("/run/regalia"), "/run/regalia exists: this test must not run on a host that uses it")
+        sock_inside = tempfile.mkdtemp(dir="/run", prefix="regalia-e2e-tpm-")  # mountpoint for a's socket (PrivateTmp=yes hides /tmp)
+        self.addCleanup(os.rmdir, sock_inside)
         self.addCleanup(remove)
         shutil.copy(self.client, binary)
         os.chmod(binary, 0o700)
@@ -1506,9 +1504,11 @@ class OnSwtpm(unittest.TestCase):
         config, local = self.d + "/unlock.json", self.d + "/local"
         with open(installed[2] + "/e2e.conf", "w") as f:
             f.write("[Service]\nExecCondition=\nExecCondition=%s -consumer-check unlock\n"
-                    "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/a.sock -request %s -volume /dev/mapper/%s\n"
-                    "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\nBindReadOnlyPaths=%s:%s\n"
-                    % (binary, binary, inside, inside, request, self.name, unlock.LOCAL_NAME, local, self.d, inside))
+                    "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/%s -request %s -volume /dev/mapper/%s\n"
+                    "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\n"
+                    "BindReadOnlyPaths=%s:%s\nBindReadOnlyPaths=%s:%s\n"
+                    % (binary, binary, inside, sock_inside, sock_name, request, self.name,
+                       unlock.LOCAL_NAME, local, self.d, inside, sock_dir, sock_inside))
         self.assertEqual(run(["systemctl", "daemon-reload"], capture_output=True).returncode, 0)
 
         def state(what):
