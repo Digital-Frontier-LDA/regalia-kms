@@ -252,7 +252,7 @@ class Allowed(unittest.TestCase):
             with self.subTest(body=body), self.assertRaisesRegex(OSError, "connected"):
                 self.transport.request("PATCH", redfish.SYSTEM, body)
         del self.connected[:]
-        for name, body in [("path " + path, override(UefiTargetBootSourceOverride=path)) for path in ELSEWHERE] + [
+        for name, body in [("path %r" % (path,), override(UefiTargetBootSourceOverride=path)) for path in ELSEWHERE] + [
                 ("target " + str(t), override(BootSourceOverrideTarget=t)) for t in ("Cd", "Usb", "Pxe", "UefiHttp", "UefiShell", "Hdd", "BiosSetup", None)] + [
                 ("for good", override(BootSourceOverrideEnabled="Continuous")), ("a mode too", override(BootSourceOverrideMode="Legacy")),
                 ("a setting too", dict(override(), AssetTag="x")), ("no path", {"Boot": {"BootSourceOverrideEnabled": "Once", "BootSourceOverrideTarget": "UefiTarget"}})]:

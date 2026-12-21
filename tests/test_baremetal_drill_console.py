@@ -360,7 +360,8 @@ class Signing(Fixture):
                 unittest.mock.patch("time.time", return_value=float(T0)):
             return drillscript.main(list(argv)), said.getvalue()
 
-    def signed(self, key=IMAGE_KEY, public=IMAGE_KEY, edit=lambda: None):
+    # not "signed": that name is the base case's, and its setUp calls it to build the chain
+    def signed_drill(self, key=IMAGE_KEY, public=IMAGE_KEY, edit=lambda: None):
         paths = {n: os.path.join(tempfile.mkdtemp(dir=self.d), n) for n in ("statement", "raw", "pem", "sig")}
         self.assertEqual(self.run_tool("statement", "--script", "partition", "--out", paths["statement"])[0], 0)
         edit()
@@ -370,7 +371,7 @@ class Signing(Fixture):
         return code, said, pathlib.Path(paths["sig"])
 
     def test_the_node_takes_it(self):
-        code, said, sig = self.signed()
+        code, said, sig = self.signed_drill()
         self.assertEqual(code, 0, said)
         self.ship(self.raw, sig.read_bytes())
         self.assertTrue(self.console()[0])
@@ -378,7 +379,7 @@ class Signing(Fixture):
     def test_what_a_node_would_refuse_is_not_written(self):
         for reason, kw in (("does not verify", {"key": OTHER_KEY}), ("it was changed", {"edit": lambda: self.ship(m.canonical(SCRIPT) + b"\n", None)})):
             with self.subTest(reason):
-                code, said, sig = self.signed(**kw)
+                code, said, sig = self.signed_drill(**kw)
                 self.assertEqual((code, sig.exists()), (1, False))
                 self.assertIn(reason, said)
         self.assertEqual(self.run_tool("statement", "--script", "partition", "--valid-days", "91", "--out", os.path.join(self.d, "x"))[0], 1)
