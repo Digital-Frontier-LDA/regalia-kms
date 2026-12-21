@@ -102,6 +102,9 @@ SCHEMA = "regalia.node/v1"
 KEYS = ("schema", "node_id", "site", "root_key", "tcti", "nv_epoch", "nv_heartbeat", "nv_signing", "state_dir", "admission_dir", "run_dir",
         "admission_log_dir",
         "wg_service_key", "measurements", "pcrs", "time_servers", "pull_interval", "beat_interval_s")
+# The owner's offline bundle key (regalia-kms-fvg): the public half, one Ed25519 key in hex, pinned here as the root is. A
+# node without it starts and serves; it takes no membership bundle (chainbundle.py), so it cannot be recovered from one.
+OWNER_BUNDLE_KEY = "owner_bundle_key"
 RESOURCE_MANAGER = "device:/dev/tpmrm0"   # the TCTI a host's node.json names (regalia-afi): the kernel's resource manager
 SIMULATOR_SWITCH = membership.SIMULATOR_SWITCH   # the test-only switch for a simulator TCTI (b9 on #596; its reasons there)
 PUBLISHED = "chain.json"        # in the state directory: the verified chain, for the root services
@@ -123,11 +126,16 @@ def _index(value, label):
 
 
 def validate(doc):
-    """The node configuration, checked. Every field is required and nothing else is allowed."""
-    membership.exact(doc, KEYS, "node configuration")
+    """The node configuration, checked. Every field but OWNER_BUNDLE_KEY is required and nothing else is allowed."""
+    given = isinstance(doc, dict) and OWNER_BUNDLE_KEY in doc
+    membership.exact(doc, KEYS + ((OWNER_BUNDLE_KEY,) if given else ()), "node configuration")
     require(doc["schema"] == SCHEMA, "schema must be %s" % SCHEMA)
     require(isinstance(doc["node_id"], str) and re.fullmatch(sitecfg.NODE_ID, doc["node_id"]) is not None, "node_id is not a node ID")
-    membership.root_entries(doc["root_key"], "root_key")
+    roots = membership.root_entries(doc["root_key"], "root_key")
+    if given:
+        membership.hex_field(doc[OWNER_BUNDLE_KEY], 64, OWNER_BUNDLE_KEY)
+        membership.typed_key({"alg": "ed25519", "key": doc[OWNER_BUNDLE_KEY]}, OWNER_BUNDLE_KEY, ("ed25519",))
+        require(doc[OWNER_BUNDLE_KEY] not in {key for _, key in roots}, "%s is the root key: it must be a key of its own" % OWNER_BUNDLE_KEY)
     # regalia-afi (#592): the kernel's resource manager, named; or a private simulator (the e2e fixtures). Never null: then
     # tpm2-tss's own search order decides, and an operator tool run by hand (no unit's DevicePolicy around it) could reach
     # the raw /dev/tpm0, which has no resource manager, wherever /dev/tpmrm0 is missing. Never another device.
@@ -213,12 +221,16 @@ def publish(store, path):
     return envelopes[-1]["manifest"] if envelopes else None
 
 
-def published(path, root_key, anchor):
+def published(path, root_key, anchor, reached=False):
     """The current manifest by the published chain, verified here: every envelope from the root key, and the
     chain the TPM anchors (`anchor`, a membership.HighWater): not below its epoch (ROLLBACK), and at that
     epoch the very manifest its record names, so a fork the TPM never recorded is refused (CONFLICT). The
     read takes no lock (these services cannot write regalia-sync's lock directory); a CONFLICT can be a
-    commit racing the read, so it is read once more before it stands."""
+    commit racing the read, so it is read once more before it stands.
+
+    The anchor accepts a record one epoch below its counter (a commit between the two writes, or a crash there), and then says
+    nothing of the epoch above the record. `reached`: the chain must also end at the counter or above, for a caller that gives
+    this chain away as the newest this node accepted (recover.export)."""
     envelopes = read_published(path)
     manifest = membership.accept_chain(None, envelopes, root_key)
     manifests = [e["manifest"] for e in envelopes]                       # verified, epoch 1 first
@@ -227,11 +239,13 @@ def published(path, root_key, anchor):
         require(epoch <= len(manifests), "ROLLBACK: the published chain ends at epoch %d, below the TPM anchor %d" % (len(manifests), epoch))
         return membership.digest(manifests[epoch - 1]) if epoch else membership.HighWater.ZERO
     try:
-        anchor.verify(digest_of, lock=False)
+        counter = anchor.verify(digest_of, lock=False)
     except Refused as refused:
         if str(refused).startswith("ROLLBACK"):
             raise
-        anchor.verify(digest_of, lock=False)        # a commit may have been racing the read: it stands only if it stays
+        counter = anchor.verify(digest_of, lock=False)      # a commit may have been racing the read: it stands only if it stays
+    require(not reached or len(manifests) >= counter, "ROLLBACK: the published chain ends at epoch %d, below this node's TPM counter %d: its "
+            "newest change is not published" % (len(manifests), counter))
     return manifest
 
 
@@ -809,16 +823,17 @@ class Node:
                                     policy=lambda: image_policy(self.cfg), image_key=lambda: image_key(self.cfg),
                                     schema=schema or (lambda: _tip_schema(self.cfg)))
 
-    def manifest(self, patience=2.0, step=0.25):
+    def manifest(self, patience=2.0, step=0.25, reached=False):
         """The current manifest, by the published chain, verified (the root services' view).
 
         `sync` commits a manifest (the TPM anchor moves) and publishes it a moment later. A reader in
         between sees a chain below the anchor. It waits up to `patience` seconds for the publication
-        before it refuses: long enough for an honest `sync`, far too short to matter if `sync` withholds."""
+        before it refuses: long enough for an honest `sync`, far too short to matter if `sync` withholds.
+        `reached`: the chain must reach the anchor's counter too (published())."""
         anchor, deadline = self.anchor(), time.monotonic() + patience
         while True:
             try:
-                return published(self.path(PUBLISHED), self.cfg["root_key"], anchor)
+                return published(self.path(PUBLISHED), self.cfg["root_key"], anchor, reached)
             except Refused as refused:
                 if not str(refused).startswith("ROLLBACK") or time.monotonic() >= deadline:
                     raise

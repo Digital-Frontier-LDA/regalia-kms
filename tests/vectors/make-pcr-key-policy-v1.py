@@ -18,12 +18,11 @@ import pathlib
 import shutil
 import subprocess
 import sys
-import tempfile
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from deploy.baremetal import signkey  # noqa: E402
+from tests.swtpm_socket import running_swtpm  # noqa: E402
 
 KEYS = ROOT / "tests" / "fixtures" / "pcr-keys"
 
@@ -50,13 +49,7 @@ def tpm_check(pem_path, env, work):
 def main():
     if not shutil.which("swtpm"):
         raise SystemExit("make-pcr-key-policy-v1: swtpm is needed: every vector is checked against a real TPM before it is written")
-    work = tempfile.mkdtemp()
-    try:
-        sock = work + "/swtpm.sock"
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + work, "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon",
-                        "--pid", "file=%s/pid" % work], check=True, capture_output=True)
-        time.sleep(0.5)
+    with running_swtpm() as (work, sock):
         env = dict(os.environ, TPM2TOOLS_TCTI="swtpm:path=" + sock)
         cases = []
         for path in sorted(KEYS.glob("*.pub.pem")):
@@ -66,12 +59,6 @@ def main():
             if (seen["default"], seen["explicit"], seen["policy"]) != (name, name, policy):
                 raise SystemExit("%s: the TPM disagrees with signkey: %s, signkey name %s policy %s" % (path.name, seen, name, policy))
             cases.append({"name": path.name, "pem": pem.decode("ascii"), "tpm_name": name, "pkfp": pkfp, "policy": policy})
-    finally:
-        try:
-            os.kill(int(pathlib.Path(work + "/pid").read_text()), 15)
-        except (OSError, ValueError):
-            pass
-        shutil.rmtree(work, ignore_errors=True)
     print(json.dumps({"about": __doc__.strip().split("\n\n")[0], "cases": cases}, indent=1, sort_keys=True))
 
 

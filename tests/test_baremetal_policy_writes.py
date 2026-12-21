@@ -13,13 +13,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
 import signed_boot as sb                       # noqa: E402
 from deploy.baremetal import heartbeat, signkey, uki  # noqa: E402
 from deploy.baremetal import membership as m  # noqa: E402
+from tests.swtpm_socket import remove_dir, start_swtpm, swtpm_socket  # noqa: E402
 
 DIGEST = lambda epoch: "%02x" % epoch * 32 if epoch else "00" * 32
 OWNER = "owner-secret-of-this-test"
@@ -30,15 +30,9 @@ OWNER = "owner-secret-of-this-test"
 class PolicyWrites(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.d, True)
-        sock = self.d + "/swtpm.sock"
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d, "--server", "type=unixio,path=" + sock, "--ctrl",
-                        "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon", "--pid",
-                        "file=%s/pid" % self.d], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open(self.d + "/pid") as f:
-            pid = int(f.read())
-        self.addCleanup(os.kill, pid, 15)
+        self.addCleanup(remove_dir, self.d)
+        sock = swtpm_socket(self)
+        start_swtpm(self, self.d, sock)
         self.tcti = "swtpm:path=" + sock
         self.env = dict(os.environ, TPM2TOOLS_TCTI=self.tcti)
         os.mkdir(self.d + "/keys")
@@ -148,15 +142,10 @@ class Enrolment(ea.Anchor):
 
     def setUp(self):
         super().setUp()
-        sock = self.d + "/swtpm.sock"
-        os.makedirs(self.d + "/tpm")
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=" + self.d + "/tpm", "--server", "type=unixio,path=" + sock,
-                        "--ctrl", "type=unixio,path=" + sock + ".ctrl", "--flags", "not-need-init,startup-clear", "--daemon", "--pid",
-                        "file=%s/tpm.pid" % self.d], check=True, capture_output=True)
-        time.sleep(0.5)
-        with open(self.d + "/tpm.pid") as f:
-            pid = int(f.read())
-        self.addCleanup(os.kill, pid, 15)
+        state = tempfile.mkdtemp()                            # not below self.d, which the base class removes whatever happens
+        self.addCleanup(remove_dir, state)
+        sock = swtpm_socket(self)
+        start_swtpm(self, state, sock)
         self.tcti = "swtpm:path=" + sock
         self.cfg["tcti"] = self.tcti
         # this node.json names a swtpm socket, a test fixture's TPM to node.validate: the switch, for these tests only
