@@ -92,16 +92,18 @@ regalia-kms-r1s.12). Administration goes through the console or the iLO and the 
                               (C1) no remote-shell server package (openssh-server, dropbear, tinyssh,
                               lsh-server, ...) in the host's dpkg database (/usr/lib/sysimage/dpkg/status) and no
                               remote-shell binary on the host; (C2) /usr is the verity-protected image (usrhash= on
-                              /proc/cmdline matches veritysetup status usr, verified, mounted ro) and every writable
-                              mount (/var, /etc overlay if any, /run, /tmp, /home, /) is noexec; (C3) ss -Hltnu (TCP
-                              and UDP, IPv4 and IPv6) and /proc/net/tcp{,6} show only the site.json allowlisted
-                              listeners, and the host has a single network namespace (or every extra netns has no
-                              listeners). Any read that does not answer fails closed. The STAGING image variant carries
-                              a key-only operator sshd (image/staging/): it fails this control by design and names the
-                              variant in its reason
+                              /proc/cmdline matches veritysetup status usr, verified; the one mount at /usr, ro, on
+                              /dev/mapper/usr's device number), nothing is mounted under it, every other mount that is
+                              not a kernel pseudo-filesystem is noexec, read-only or not, and the probe sees PID 1's
+                              mount namespace; (C3) ss -Hltnu (TCP and UDP, IPv4 and IPv6) and /proc/net/{tcp,udp}{,6}
+                              show only the site.json allowlisted listeners, and the host has a single network
+                              namespace (or every extra netns has no listeners). Any read that does not answer fails
+                              closed. The STAGING image variant carries a key-only operator sshd (image/staging/): it
+                              fails this control by design and names the variant in its reason
 
 Standard library only, but for the membership chain's verification (Host.approved_usrhashes), which needs cryptography.
 """
+import collections
 import errno
 import hashlib
 import json
@@ -240,8 +242,13 @@ class Host:
         except OSError:
             return None
 
-    def realpath(self, path):
-        return os.path.realpath(path)
+    def block_device(self, path):
+        """The "major:minor" of the block device a path leads to, as mountinfo writes it, or None when there is none to read."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev)) if stat.S_ISBLK(st.st_mode) else None
 
     def namespace(self, path):
         """The identity of the namespace a /proc/<pid>/ns/ link leads to, (device, inode), or None when it cannot be read."""
@@ -1044,9 +1051,10 @@ ANCHOR_INDEX = 0x1500016            # the membership anchor's NV index, the one 
 # namespace gets one from another range, so a process can tell by it that it is in the host's, whatever /proc shows.
 INIT_PID_NS_INODE = 0xEFFFFFFC
 MOUNTINFO = "/proc/self/mountinfo"
+USR_MAPPING = "/dev/mapper/usr"     # the verity device the initrd opens for /usr: the one "veritysetup status usr" judges
 SSH_PORT = 22
 NODE_EXPORTER_PORT = 9100
-ETCD_PORTS = (2379, 2380)
+ETCD_PORTS = (2380,)                # etcd's peer port (etcdconf.PEER_PORT); its clients use a unix socket, so 2379 is nobody's
 # Kernel pseudo-filesystems that cannot store user-written regular files (devtmpfs CAN hold regular files,
 # so it is NOT skipped here and must be mounted noexec by the image).
 PSEUDO_FS_TYPES = frozenset({
@@ -1054,12 +1062,17 @@ PSEUDO_FS_TYPES = frozenset({
     "configfs", "debugfs", "tracefs", "bpf", "mqueue", "hugetlbfs", "autofs", "fusectl", "binfmt_misc",
     "rpc_pipefs", "nsfs", "sockfs", "pipefs", "anon_inodefs", "selinuxfs",
 })
-PROC_TCP_TABLES = ("/proc/net/tcp", "/proc/net/tcp6")   # the listeners as the kernel holds them, beside ss's answer
-# each table's header: the kernel spells the remote column rem_address in tcp and remote_address in tcp6 (#791)
-PROC_TCP_HEADER = {"/proc/net/tcp": ("sl", "local_address", "rem_address", "st"),
-                   "/proc/net/tcp6": ("sl", "local_address", "remote_address", "st")}
-# one row of /proc/net/tcp (8 hex digits of address) or tcp6 (32): "sl: local:port remote:port st ..."
-PROC_TCP_ROW = re.compile(r"\s*\d+: ([0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):([0-9A-Fa-f]{4}) "
+# the listeners as the kernel holds them, beside ss's answer: table -> protocol
+PROC_NET_TABLES = {"/proc/net/tcp": "tcp", "/proc/net/tcp6": "tcp", "/proc/net/udp": "udp", "/proc/net/udp6": "udp"}
+# each table's header: the kernel spells the remote column rem_address for IPv4 and remote_address for IPv6 (#791)
+PROC_NET_HEADER = {"/proc/net/tcp": ("sl", "local_address", "rem_address", "st"),
+                   "/proc/net/tcp6": ("sl", "local_address", "remote_address", "st"),
+                   "/proc/net/udp": ("sl", "local_address", "rem_address", "st"),
+                   "/proc/net/udp6": ("sl", "local_address", "remote_address", "st")}
+# ss's netid -> protocol: an IPv6 socket's may be printed with or without the 6
+SS_NETIDS = {"tcp": "tcp", "tcp6": "tcp", "udp": "udp", "udp6": "udp"}
+# one row of an IPv4 table (8 hex digits of address) or an IPv6 one (32): "sl: local:port remote:port st ..."
+PROC_NET_ROW = re.compile(r"\s*\d+: ([0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):([0-9A-Fa-f]{4}) "
                           r"(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):[0-9A-Fa-f]{4} ([0-9A-Fa-f]{2}) ")
 STAGING_VARIANT = "/usr/lib/regalia-staging/VARIANT"   # build-rootfs.sh --variant staging writes it; imagevariant.py
                                                        # refuses a production image that holds it
@@ -1126,8 +1139,12 @@ def _unescape_mount(path):
     return path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 
 
+Mount = collections.namedtuple("Mount", "mountpoint vfs_opts fstype source sb_opts device root")
+
+
 def _parse_mountinfo(text):
-    """List of (mountpoint, vfs_opts, fstype, source, sb_opts) from /proc/self/mountinfo, or None if empty/malformed."""
+    """List of Mount from /proc/self/mountinfo, or None if empty/malformed. device is "major:minor" and root the part of
+    the filesystem that is mounted, both the kernel's; source is free text for a filesystem with no device behind it."""
     mounts = []
     for raw in (text or "").splitlines():
         if not raw.strip():
@@ -1136,14 +1153,16 @@ def _parse_mountinfo(text):
         if not sep:
             return None
         lfields, rfields = left.split(), right.split()
-        if len(lfields) < 6 or len(rfields) < 3:
+        if len(lfields) < 6 or len(rfields) < 3 or not re.fullmatch(r"[0-9]+:[0-9]+", lfields[2]):
             return None
-        mounts.append((
-            _unescape_mount(lfields[4]),
-            set(lfields[5].split(",")),
-            rfields[0],
-            rfields[1],
-            set(rfields[2].split(",")),
+        mounts.append(Mount(
+            mountpoint=_unescape_mount(lfields[4]),
+            vfs_opts=set(lfields[5].split(",")),
+            fstype=rfields[0],
+            source=rfields[1],
+            sb_opts=set(rfields[2].split(",")),
+            device=lfields[2],
+            root=_unescape_mount(lfields[3]),
         ))
     return mounts if mounts else None
 
@@ -1160,9 +1179,44 @@ def _approved_usrhashes(host):
     return hashes, policy_version, []
 
 
+def _not_the_hosts_mounts(host):
+    """Why the mount table and the files this probe reads are not shown to be the host's, or []: in a mount namespace of
+    its own, one private remount hides an executable mount the host has."""
+    found = []
+    self_ns, root_ns = host.namespace("/proc/self/ns/mnt"), host.namespace("/proc/1/ns/mnt")
+    if self_ns is None:
+        found.append("/proc/self/ns/mnt cannot be read (probe mount namespace unknown)")
+    if root_ns is None:
+        found.append("/proc/1/ns/mnt cannot be read (mount namespace unknown)")
+    if self_ns is not None and root_ns is not None and self_ns != root_ns:
+        found.append(f"probe is not in PID 1's mount namespace (/proc/self/ns/mnt is {self_ns}, /proc/1/ns/mnt is {root_ns})")
+    return found
+
+
+def _usr_mount(host, usr_mounts):
+    """Why the mounts at /usr are not the verity device and nothing else, or []. The device number decides: the source is
+    a string whoever mounts a tmpfs chooses."""
+    if not usr_mounts:
+        return ["/usr is not mounted as its own verity filesystem"]
+    if len(usr_mounts) > 1:
+        return [f"{len(usr_mounts)} mounts at /usr ({', '.join(m.fstype for m in usr_mounts)}), not the verity device alone"]
+    found, usr = [], usr_mounts[0]
+    what = f"/usr mount ({usr.fstype} from {usr.source})"
+    device = host.block_device(USR_MAPPING)
+    if device is None:
+        found.append(f"the device number of {USR_MAPPING} cannot be read")
+    elif usr.device != device:
+        found.append(f"{what} is on device {usr.device}, not {USR_MAPPING}'s {device}")
+    if usr.root != "/":
+        found.append(f"{what} shows {usr.root} of its filesystem, not the whole of it")
+    if "ro" not in usr.vfs_opts or "ro" not in usr.sb_opts:
+        found.append(f"{what} is not read-only")
+    return found
+
+
 def _usr_verity_and_mounts(host):
     """C2: /usr is the verity-protected image (usrhash= verified against veritysetup and the ceremony-approved
-    measurements document) and every writable mount is noexec."""
+    measurements document) and every other mount, read-only or not, is noexec."""
     found = []
     cmdline = host.read("/proc/cmdline")
     expected_hash = None
@@ -1200,23 +1254,16 @@ def _usr_verity_and_mounts(host):
     if mounts is None:
         found.append(f"{MOUNTINFO} is empty or malformed")
         return found
-    usr_mounts = [m for m in mounts if m[0] == "/usr"]
-    if not usr_mounts:
-        found.append("/usr is not mounted as its own verity filesystem")
-    else:
-        _, vfs_opts, fstype, source, sb_opts = usr_mounts[-1]
-        usr_dev = host.realpath("/dev/mapper/usr")
-        same_dev = source == "/dev/mapper/usr" or (source.startswith("/dev/") and host.realpath(source) == usr_dev)
-        if "ro" not in vfs_opts or "ro" not in sb_opts or not same_dev:
-            found.append(f"/usr mount ({fstype} from {source}) is not read-only from /dev/mapper/usr")
-    for mountpoint, vfs_opts, fstype, source, sb_opts in mounts:
-        if fstype in PSEUDO_FS_TYPES:
-            continue
-        readonly = "ro" in vfs_opts or "ro" in sb_opts
-        if mountpoint.startswith("/usr/") and not readonly:
-            found.append(f"writable mount {mountpoint} ({fstype}) sits under /usr")
-        if not readonly and "noexec" not in vfs_opts:
-            found.append(f"writable mount {mountpoint} ({fstype}) lacks noexec")
+    found += _usr_mount(host, [m for m in mounts if m.mountpoint == "/usr"])
+    for mount in mounts:
+        if mount.mountpoint == "/usr":
+            continue                    # judged by _usr_mount: the one verified mount, or a finding
+        if mount.mountpoint.startswith("/usr/"):
+            found.append(f"mount {mount.mountpoint} ({mount.fstype}) sits under /usr")
+        if mount.fstype not in PSEUDO_FS_TYPES and "noexec" not in mount.vfs_opts:
+            # read-only is no excuse: it may be an alias of a writable filesystem, or hold what its maker put there
+            access = "read-only" if "ro" in mount.vfs_opts or "ro" in mount.sb_opts else "writable"
+            found.append(f"{access} mount {mount.mountpoint} ({mount.fstype}) lacks noexec")
     return found
 
 
@@ -1252,31 +1299,33 @@ def _allowlisted_listeners(host):
     return allowed, []
 
 
-def _kernel_listeners(host, table, allowed_tcp_ports):
-    """The rows of one kernel TCP table that LISTEN on an unallowlisted port, or why the table is not a table.
+def _kernel_listeners(host, table, proto, allowed):
+    """The rows of one kernel TCP or UDP table that listen on an unallowlisted port, or why the table is not a table. A TCP
+    socket listens in state 0A; UDP has no such state, so any bound socket listens unless it is connected to a peer (01).
     A header with no rows is a valid empty address family; a blank or malformed table is not one (#791 review, MUST 3)."""
     text = host.read(table)
     if text is None:
         return ["%s cannot be read" % table]
     lines = text.splitlines()
-    if not lines or tuple(lines[0].split()[:4]) != PROC_TCP_HEADER[table]:
-        return ["%s is not a kernel TCP table (its header is %r)" % (table, lines[0][:60] if lines else "")]
+    if not lines or tuple(lines[0].split()[:4]) != PROC_NET_HEADER[table]:
+        return ["%s is not a kernel %s table (its header is %r)" % (table, proto.upper(), lines[0][:60] if lines else "")]
     found = []
     for number, line in enumerate(lines[1:], 2):
         if not line.strip():
             continue
-        row = PROC_TCP_ROW.match(line)
+        row = PROC_NET_ROW.match(line)
         if not row:
-            found.append("%s line %d is not a kernel TCP row (%r)" % (table, number, line.strip()[:60]))
-        elif row.group(3).upper() == "0A":
+            found.append("%s line %d is not a kernel %s row (%r)" % (table, number, proto.upper(), line.strip()[:60]))
+        elif (row.group(3).upper() == "0A") if proto == "tcp" else (row.group(3) != "01"):
             port = int(row.group(2), 16)
-            if allowed_tcp_ports is None or port not in allowed_tcp_ports:
+            if allowed is None or (proto, port) not in allowed:
                 found.append("%s shows an unallowlisted listener on :%d (%s:%s)" % (table, port, row.group(1), row.group(2)))
     return found
 
 
 def _check_listeners_and_netns(host):
-    """C3: ss -Hltnu (TCP and UDP, v4+v6) shows only allowlisted listeners, and single netns (or every netns checked)."""
+    """C3: ss -Hltnu and the kernel's own tables (TCP and UDP, v4+v6) show only allowlisted listeners, and single netns (or
+    every netns checked)."""
     allowed, found = _allowlisted_listeners(host)
     rc, out = host.run(["ss", "-Hltnu"])
     if rc != 0:
@@ -1286,10 +1335,10 @@ def _check_listeners_and_netns(host):
             if not line.strip():
                 continue
             fields = line.split()
-            if len(fields) < 5 or fields[0].lower() not in ("tcp", "udp"):
+            if len(fields) < 5 or fields[0].lower() not in SS_NETIDS:
                 found.append(f"cannot parse ss -Hltnu row ({line.strip()[:60]!r})")
                 continue
-            proto, local = fields[0].lower(), fields[4]
+            proto, local = SS_NETIDS[fields[0].lower()], fields[4]
             port_s = local.rpartition(":")[2]
             if not port_s.isdigit():
                 found.append(f"cannot parse ss -Hltnu local address ({local!r})")
@@ -1297,9 +1346,8 @@ def _check_listeners_and_netns(host):
             port = int(port_s)
             if allowed is None or (proto, port) not in allowed:
                 found.append(f"unallowlisted {proto.upper()} listener {local}")
-    allowed_tcp = {port for proto, port in allowed if proto == "tcp"} if allowed is not None else None
-    for table in PROC_TCP_TABLES:
-        found += _kernel_listeners(host, table, allowed_tcp)
+    for table, proto in PROC_NET_TABLES.items():
+        found += _kernel_listeners(host, table, proto, allowed)
     # Single network namespace assertion: no named netns, and any process in a non-root netns (e.g. PrivateNetwork=yes)
     # is inspected via nsenter and must have zero listeners.
     rc, out = host.run(["ip", "netns", "list"])
@@ -1358,18 +1406,18 @@ def _not_the_hosts_procfs(host):
     elif self_pid_ns is not None and self_pid_ns != root_pid_ns:
         found.append(f"probe is not in PID 1's PID namespace (/proc/self/ns/pid is {self_pid_ns}, /proc/1/ns/pid is {root_pid_ns})")
     mounts = _parse_mountinfo(host.read(MOUNTINFO)) or []
-    on_proc = [fstype for mountpoint, _, fstype, _, _ in mounts if mountpoint == "/proc"]
+    on_proc = [m.fstype for m in mounts if m.mountpoint == "/proc"]
     if on_proc != ["proc"]:
         found.append(f"/proc is not one procfs mount, so its namespaces are not shown to be the host's (mounted there: {', '.join(on_proc) or 'nothing'})")
-    over = sorted(m[0] for m in mounts if re.match(r"/proc/(self|thread-self|[0-9]+)(/|$)", m[0]))
+    over = sorted(m.mountpoint for m in mounts if re.match(r"/proc/(self|thread-self|[0-9]+)(/|$)", m.mountpoint))
     if over:
         found.append("something is mounted over a process's entry in /proc: " + ", ".join(over))
     return found
 
 
 def sshd_absent(host):
-    """No remote-shell server on the host (rescoped q-20: C1 SBOM/dpkg + binaries, C2 verity /usr + noexec writable
-    mounts, C3 ss -ltnu allowlist + single/checked netns). Every problem is named, not the first only."""
+    """No remote-shell server on the host (rescoped q-20: C1 SBOM/dpkg + binaries, C2 verity /usr + every other
+    mount noexec, C3 ss -ltnu and kernel tables allowlist + single/checked netns). Every problem is named, not the first only."""
     found = []
     # C1: no remote-shell binary on the host, and no remote-shell server package in dpkg
     for path in SSHD_BINARIES:
@@ -1383,9 +1431,10 @@ def sshd_absent(host):
         if on_path and on_path not in SSHD_BINARIES:
             found.append(f"{name} is on PATH as {on_path}")
     found += _dpkg_remote_shells(host)
-    # C2: /usr is verity-protected (usrhash verified) and every writable mount is noexec
+    # C2: /usr is verity-protected (usrhash verified) and every other mount is noexec, in the host's own mount namespace
+    found += _not_the_hosts_mounts(host)
     found += _usr_verity_and_mounts(host)
-    # C3: ss -Hltnu (TCP & UDP, v4+v6) shows only allowlisted listeners, and single/checked netns
+    # C3: ss -Hltnu and /proc/net/{tcp,udp}{,6} (TCP & UDP, v4+v6) show only allowlisted listeners, and single/checked netns
     found += _check_listeners_and_netns(host)
     if found:
         why = "this host is not shown to be free of a remote-shell server (a production KMS host has none, q-20): " + "; ".join(found)
@@ -1393,7 +1442,7 @@ def sshd_absent(host):
             why += (f". This is the STAGING image variant ({STAGING_VARIANT}): its operator sshd is staging-only, and "
                     "a staging host is never a production host")
         return False, why
-    return True, ("no remote-shell server package or binary, /usr is verity-verified with all writable mounts noexec, "
+    return True, ("no remote-shell server package or binary, /usr is verity-verified and every other mount noexec, "
                   "only allowlisted TCP/UDP listeners in a single verified network namespace (q-20: absent)")
 
 

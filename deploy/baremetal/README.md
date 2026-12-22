@@ -199,9 +199,11 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   host runs no sshd: the image ships none (`image/packages.txt`), the host firewall admits SSH from no zone, and
   administration goes through the console or the iLO and the owner-run flows (`SSH.md`). Measured: `sshd_absent`.
   It fails on a remote-shell server binary at a known path or on `PATH`, on a remote-shell server package in the
-  package database, on a `/usr` that is not the verity-verified one or a writable mount that is not `noexec`, and on
-  any TCP or UDP listener outside the allowlist or in a second network namespace. It does not read unit files: a
-  unit with no binary behind it is not caught by this probe (regalia-kms-nsvv). The staging image variant's
+  package database, on a `/usr` that is not the verity-verified one, on any other mount that is not `noexec` (read-only
+  or not, the kernel's pseudo-filesystems aside), and on any TCP or UDP listener outside the allowlist or in a second
+  network namespace. It does not read unit files: a unit with no binary behind it is not caught by this probe
+  (regalia-kms-nsvv). `noexec` has two limits (`SSH.md`): an interpreter runs a script from such a mount all the same,
+  and a mount namespace cloned before the boot's remount keeps its executable mounts. The staging image variant's
   operator sshd (`image/staging/`) fails it by design, and its reason says so.
 - **Token clients root-only.** This host seals and re-seals its own PINs, so
   `seal-hsm-pin.sh` needs `opensc-tool` and `pkcs11-tool` here. They must be `root:root`, mode `0700`
