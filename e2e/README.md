@@ -135,3 +135,17 @@ the render step's write their lines to the console as well as the journal (#412,
 `REGALIA-E2E-*` lines go to /dev/console directly (a test-only unit). The test's console filter also prints
 `cryptsetup[` lines; with no forwarding, only what a unit writes to the console itself can appear there, and nothing
 asserts them.
+
+**No shell in the initrd: two independent witnesses on every boot.** The first is the processes. The boot test's initrd
+is the production one plus one test-only dracut module (`build-initrd.sh --e2e`, `e2e/lib/boot-initrd`): a recorder that
+reads `/proc`, sleeps one second, reads it again, and each time writes `REGALIA-E2E-NOSHELL initrd=none`, or the names
+of the shells and logins seen so far, to /dev/console. A shell given its commands (`sh -c`, a script's path, as dracut
+runs its own) is not one. Every boot must show the line and it must say `none`; no line, a malformed one or a process it
+could not read fails. A complete kernel message printed inside the line is taken out first; any other damage fails.
+
+This is sampled evidence, not proof that no shell ever ran: one that starts and ends between two samples, or after the
+last one before a hard reboot, is not seen, and root in the guest could end the recorder and write its line. So the
+console's own words are the second witness: no boot may show an emergency or rescue shell, emergency mode or a root
+password prompt. The boots meant to end in `emergency.target` (1a, 1c, 7a, and 7 when refused) are allowed systemd's one
+status line for `emergency.service`, exactly once, and must reboot by themselves.
+The production initrd holds none of it, and CI's `initrd-reproducible` job builds that one.

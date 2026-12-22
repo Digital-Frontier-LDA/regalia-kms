@@ -437,6 +437,21 @@ class SingleNodeRecovery(unittest.TestCase):
         self.assertEqual(signed["statement"]["node_id"], "d")
         self.assertEqual(signed["statement"]["collector_epoch"], 3)
 
+    def test_single_node_replacement_tip_selects_the_sole_live_node(self):
+        """A replacement tip has exactly one live node (the revoked one is terminal), and the tip's node order names the
+        revoked node first: the live-node check counts states, so a two-node single-node tip is still signed over its
+        sole live node's witness (regalia-kms-dx7.42, N1: the check must not take the first listed node)."""
+        chain, record = self._replacement_chain()
+        tip = recover.verify_chain(chain, self.ROOT_PUB)
+        self.assertEqual([n["node_id"] for n in tip["nodes"]], ["a", "d"])
+        self.assertEqual([n["state"] for n in tip["nodes"]], ["REVOKED_STOLEN", "ACTIVE"])
+        self.typed = "recover d 3 %s" % m.digest(tip)[:8]
+        signed = owner.sign_recovery(chain, self.ROOT_PUB, record, "recover", "d", "s-1",
+                                     lambda: self.key, self.confirm, self.now,
+                                     witnesses=[self.beat_witness(Ed25519PrivateKey.generate(), [1, 3], "sitea.sync", epoch=3)],
+                                     say=self.said.append, issued=self.issued)
+        self.assertEqual(signed["statement"]["node_id"], "d")
+
     def test_single_node_tip_with_no_live_node_is_refused(self):
         """On a single-node tip with no live node (sole node a REVOKED_STOLEN, no replacement yet),
         sign_recovery refuses whatever the witness."""

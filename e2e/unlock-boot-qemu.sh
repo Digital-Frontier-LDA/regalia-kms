@@ -9,7 +9,8 @@
 # TPM. MEASURED BOOT: the guest boots a unified kernel image built and signed by deploy/baremetal/uki.py
 # (TEST keys made here), whose initrd is built REPRODUCIBLY by deploy/baremetal/initrd/build-initrd.sh (#248:
 # the archive snapshot of the guest, dracut with the module deploy/baremetal/initrd/dracut/90regalia-unlock,
-# the client compiled by the builder) and is the same for every host. Its disk is laid out by
+# the client compiled by the builder) and is the same for every host; here with --e2e, so with one test-only dracut module
+# more (e2e/lib/boot-initrd: the recorder whose REGALIA-E2E-NOSHELL line every boot must show). Its disk is laid out by
 # deploy/baremetal/image/install-host.sh in its test mode (#61 K61V-4), as a host's: an ESP (the image as
 # EFI/Linux/e2e.efi and EFI/BOOT/BOOTX64.EFI, and the host's credentials in loader/credentials, which
 # systemd-stub measures into PCR 12), the guest's /usr as an erofs image under dm-verity in usr-a (the UKI
@@ -64,6 +65,10 @@
 #   boot 7  A COMMAND LINE FROM SMBIOS (io.systemd.stub.kernel-cmdline-extra, switching credential import
 #           back on, and an extra unit): either the stub ignores it, or PCR 12 moves and the peers refuse;
 #           nothing planted runs.
+#   boot 7b A SECOND DISK UNDER THE ROOT'S LUKS2 UUID, two boots. 7b-plant: it alone answers to the UUID and must be
+#           refused with no prompt, nothing mapped. EXPECTED FAILURE (regalia-kms-8uuc): today the recovery prompt is
+#           held for it, and the run says so; once it is refused, the test fails until that expectation is flipped.
+#           7b-real: it is plugged in once the real disk's attach has begun; the real disk opens unattended, beside it.
 #   boot 8  NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70). The peers are unreachable; the client keeps
 #           asking, at the backoff's schedule and past its cap; after 150 s a wrong key only brings the
 #           prompt back (tries=0), and the recovery key still opens: neither systemd-cryptsetup nor the
@@ -143,7 +148,7 @@ else
   # the guest's own apt reads the same lines: the keyring at the same path inside it
   install -D -m 0644 "$KEYRING" "$ROOT$KEYRING"
 fi
-echo "### the initrd, built reproducibly by deploy/baremetal/initrd/build-initrd.sh (#248), at the guest's snapshot"
+echo "### the TEST initrd, built reproducibly by deploy/baremetal/initrd/build-initrd.sh --e2e (#248), at the guest's snapshot"
 # the same archive snapshot as the guest's tree: the builder takes its time from the mirror's URL
 SNAPSHOT="${REGALIA_BOOT_SNAPSHOT:-}"
 if [ -z "$SNAPSHOT" ] && [[ "${REGALIA_BOOT_MIRROR:-}" =~ snapshot\.debian\.org/archive/debian/([0-9]{8}T[0-9]{6}Z) ]]; then SNAPSHOT="${BASH_REMATCH[1]}"; fi
@@ -153,7 +158,9 @@ if [ -z "$SNAPSHOT" ] && [[ "${REGALIA_BOOT_MIRROR:-}" =~ snapshot\.debian\.org/
 # holds, as its canonical file (the JSON string, no newline), as a ceremony record would give the real one
 python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["root_public"]; open(sys.argv[2],"wb").write(json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode())' \
   tests/vectors/highwater-v1.json "$W/root-key.json"
-deploy/baremetal/initrd/build-initrd.sh --snapshot "$SNAPSHOT" --go "$GO" --keyring "$KEYRING" --root-key "$W/root-key.json" --out "$W/initrd-build" \
+# --e2e: the production initrd plus the no-shell recorder, held by the builder to the committed inventory plus exactly
+# that module's entries (initrd-inventory.e2e.txt); the initrd-reproducible job builds the production one itself
+deploy/baremetal/initrd/build-initrd.sh --e2e --snapshot "$SNAPSHOT" --go "$GO" --keyring "$KEYRING" --root-key "$W/root-key.json" --out "$W/initrd-build" \
   || { echo "unlock-boot-qemu: the initrd builder failed"
        # a mismatched inventory leaves its three files in --out: keep them with the diagnostics CI uploads (#620's run)
        if [ -n "${REGALIA_DIAG_DIR:-}" ]; then
@@ -195,6 +202,7 @@ cp "$W/initrd-build/initrd.img" "$ROOT/boot/initrd.e2e"
 chroot "$ROOT" lsinitrd /boot/initrd.e2e > "$W/lsinitrd.txt"
 for f in 'etc/crypttab$' 'usr/bin/regalia-unlock$' 'usr/lib/regalia/wg-boot$' 'regalia-unlock\.service$' 'cryptsetup\.target\.wants/regalia-unlock\.service' 'regalia-wg-boot\.service$' \
          'systemd-pcrphase-initrd\.service$' 'initrd\.target\.wants/systemd-pcrphase-initrd\.service' 'systemd-pcrextend$' \
+         'usr/lib/regalia/e2e-noshell$' 'sysinit\.target\.wants/regalia-e2e-noshell\.service' \
          'bin/wg$' 'bin/nft$' 'bin/ip$' 'wireguard\.ko' 'nf_tables\.ko' 'nft_ct\.ko' 'virtio_net\.ko'; do
   grep -q "$f" "$W/lsinitrd.txt" || { echo "unlock-boot-qemu: the initrd lacks $f"; grep -c . "$W/lsinitrd.txt"; exit 2; }
 done
@@ -339,6 +347,8 @@ git -C "$ROOT/tmp/uki/src" checkout --quiet --detach FETCH_HEAD
 [ "$(git -C "$ROOT/tmp/uki/src" rev-parse HEAD)" = "$(git -c safe.directory="$PWD" rev-parse HEAD)" ] || { echo "the guest's clone is not at HEAD"; exit 1; }
 cp -r "$W/keys" "$ROOT/tmp/uki/"
 cp "$W/initrd-build/initrd-build.json" "$ROOT/tmp/uki/initrd-build.json"      # the initrd's build record, an input (#248)
+# the TEST inventory: uki.py takes it only by name, and refuses this initrd against the committed one
+cp "$W/initrd-build/initrd-inventory.e2e.txt" "$ROOT/tmp/uki/initrd-inventory.txt"
 cp "$W/root-key.json" "$ROOT/tmp/uki/root-key.json"                           # the membership root it trusts, an input (#156)
 printf '%s\n' "${REGALIA_BOOT_CMDLINE:-console=ttyS0,115200 net.ifnames=0 panic=30 loglevel=4 systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot}" > "$ROOT/tmp/uki/cmdline"
 # root=tmpfs, usrhash= (from the /usr record), panic-on-corruption and /var's mount are uki.py's own words (#61 K61V-3/4):
@@ -348,15 +358,16 @@ for r in "$W"/usr-*/rootfs-build.json; do d="${r%/rootfs-build.json}"; cp "$r" "
 KEYS="--initrd-key /tmp/uki/keys/TEST-initrd.key --initrd-cert /tmp/uki/keys/TEST-initrd.crt --system-key /tmp/uki/keys/TEST-system.key"
 KEYS="$KEYS --system-cert /tmp/uki/keys/TEST-system.crt --secure-boot-key /tmp/uki/keys/TEST-secure-boot.key --secure-boot-cert /tmp/uki/keys/TEST-secure-boot.crt"
 # #198: the review build records, run alone first, so that a refusal says what. The image is checked
-# against deploy/baremetal/initrd/initrd-inventory.txt, every entry pinned; on a difference the lines that
-# differ are printed (from `uki initrd-inventory --root /`, classed by the chroot's dpkg database), to read
+# against the test inventory (deploy/baremetal/initrd/initrd-inventory.txt plus the recorder's entries), every entry
+# pinned; on a difference the lines that differ are printed (from `uki initrd-inventory --root /`, classed by the chroot's dpkg database), to read
 # before a pull request changes the inventory.
 cp "$BIN" "$ROOT/tmp/uki/regalia-unlock.compiled"
-if ! chroot "$ROOT" sh -c "cd /tmp/uki/src && python3 -Es -m deploy.baremetal.uki initrd-review --initrd /boot/initrd.e2e --unlock-client /tmp/uki/regalia-unlock.compiled --root-key /tmp/uki/root-key.json" >"$W/review.json" 2>&1; then
+if ! chroot "$ROOT" sh -c "cd /tmp/uki/src && python3 -Es -m deploy.baremetal.uki initrd-review --initrd /boot/initrd.e2e --initrd-inventory /tmp/uki/initrd-inventory.txt \
+    --unlock-client /tmp/uki/regalia-unlock.compiled --root-key /tmp/uki/root-key.json" >"$W/review.json" 2>&1; then
   python3 -I -c 'import json,sys; [print(f) for f in json.load(open(sys.argv[1]))["findings"] if not f.startswith("inventory: ")]' "$W/review.json" 2>/dev/null \
     || cat "$W/review.json"
   chroot "$ROOT" sh -c "cd /tmp/uki/src && python3 -Es -m deploy.baremetal.uki initrd-inventory --initrd /boot/initrd.e2e --root /" > "$W/inventory.txt" 2>&1 || true
-  { grep -v '^#' deploy/baremetal/initrd/initrd-inventory.txt || true; } | sed '/^$/d' | sort > "$W/pinned.txt"
+  { grep -v '^#' "$W/initrd-build/initrd-inventory.e2e.txt" || true; } | sed '/^$/d' | sort > "$W/pinned.txt"
   sort "$W/inventory.txt" > "$W/found.txt"
   echo "### the image's inventory lines the reviewed inventory does not hold (+) and the reverse (-):"
   comm -23 "$W/found.txt" "$W/pinned.txt" | sed 's/^/INVENTORY+ /' || true
@@ -388,6 +399,7 @@ PY
   fi
   ukargs="--linux $3 --initrd /boot/initrd.e2e --cmdline $2 --os-release /usr/lib/os-release --uname $KVER --usr-record $4"
   ukargs="$ukargs --stub /tmp/uki/stub --pcrpkey /tmp/uki/keys/TEST-system.pub --initrd-build $initrd_record --root-key /tmp/uki/root-key.json"
+  ukargs="$ukargs --initrd-inventory /tmp/uki/initrd-inventory.txt"
   local packages="--linux-package /tmp/uki/linux.deb --stub-package /tmp/uki/stub.deb"
   # shellcheck disable=SC2086  # the lists are words on purpose
   chroot "$ROOT" sh -c "cd /tmp/uki/src && $builder $ukargs $packages --name $name --out /tmp/uki/out --unlock-client /tmp/uki/regalia-unlock.compiled \
@@ -494,6 +506,8 @@ fi
 if ! grep -q "^$TEST" <<< "$out" || ! grep -q '^Ran 1 test in ' <<< "$out" || ! grep -qx 'OK' <<< "$out"; then
   echo "unlock-boot-qemu: the boot test did not run"; exit 1
 fi
+# a boot let through as an expected failure is said again here, so that the summary below does not hide it
+grep '^expected failure: ' <<< "$out" || true
 # The initrd's actual module payload and preload entry must belong to the UKI kernel just booted.
 python3 -BEs e2e/tests/image-esp-content.py "$W/initrd-build" --kernel "$KVER"
 [ "$CASES" = verity ] && { echo "unlock-boot-qemu: the verity /usr's boots passed (enrolment and the installer's firmware entry, an entry with options refused, the proof on every boot, the exporter configured and its mTLS probes (trusted, missing and wrong-CA clients), the unconfigured boot (the exporter skipped, no listener, no start limit), the per-host units started after the reboot and gated without their files (the KMS refusing with no firewall), a wrong usrhash, a tampered block, A/B and the fallback, a broken factory /etc)"; exit 0; }

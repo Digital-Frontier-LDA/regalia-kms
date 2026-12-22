@@ -19,6 +19,8 @@ import (
 
 const testRootUUID = "01234567-89ab-4cde-8f01-23456789abcd"
 const testRootDevice = "/dev/disk/by-uuid/" + testRootUUID
+const testLabelDevice = "/dev/disk/by-label/regalia-root"
+const testLabelDeviceUnit = `dev-disk-by\x2dlabel-regalia\x2droot.device`
 const testRootDeviceUnit = `dev-disk-by\x2duuid-01234567\x2d89ab\x2d4cde\x2d8f01\x2d23456789abcd.device`
 
 func TestStrictRootDeviceValidationC1(t *testing.T) {
@@ -538,10 +540,43 @@ func TestGeneratorPreGenesisFallbackRequiresProvenMarkerC3(t *testing.T) {
 		"OnFailure=emergency.target", // a refused check ends the boot
 		"TimeoutSec=infinity",        // a person at the console has no time limit
 		"ExecStartPre=/usr/bin/regalia-unlock -pregenesis-check",
-		"ExecStart=/usr/lib/systemd/systemd-cryptsetup attach 'root' '/dev/disk/by-label/regalia-root' 'none' 'luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0'",
+		"Requires=" + pinRootDeviceUnitName,
+		"After=" + testLabelDeviceUnit + " " + pinRootDeviceUnitName,
+		"StandardError=journal+console", // a refused header says why where the operator is
+		"ExecStart=/usr/bin/regalia-unlock -cryptsetup-attach '" + testLabelDevice + "'\n",
 	} {
 		if !strings.Contains(unit, want) {
 			t.Errorf("pre-genesis unit missing %q:\n%s", want, unit)
+		}
+	}
+	// The label is on the disk for anyone to write: nothing may attach by it without the pin and the header check.
+	if strings.Contains(unit, "systemd-cryptsetup attach") {
+		t.Errorf("the pre-genesis unit attaches an unchecked header:\n%s", unit)
+	}
+	for name, wants := range map[string][]string{
+		pinRootDeviceUnitName: {
+			"BindsTo=" + testLabelDeviceUnit, "After=" + testLabelDeviceUnit, "OnFailure=emergency.target",
+			"ExecStart=/usr/bin/regalia-unlock -pin-root-device '" + testLabelDevice + "'\n",
+		},
+		verifyRootUnitName: {
+			"Requires=" + cryptsetupRootUnitName, "After=" + cryptsetupRootUnitName, "OnFailure=emergency.target",
+			"ExecStart=/usr/bin/regalia-unlock -verify-root-device '" + testLabelDevice + "'\n",
+		},
+		"sysroot-var.mount.d/50-regalia-root-verify.conf": {"Requires=" + verifyRootUnitName, "After=" + verifyRootUnitName},
+		"var.mount.d/50-regalia-root-verify.conf":         {"Requires=" + verifyRootUnitName, "After=" + verifyRootUnitName},
+	} {
+		raw, err := os.ReadFile(filepath.Join(earlyDir, name))
+		if err != nil {
+			t.Errorf("pre-genesis: missing %s: %v", name, err)
+			continue
+		}
+		for _, want := range wants {
+			if !strings.Contains(string(raw), want) {
+				t.Errorf("pre-genesis %s missing %q:\n%s", name, want, raw)
+			}
+		}
+		if strings.Contains(string(raw), "SourcePath=") {
+			t.Errorf("pre-genesis %s names a site credential that does not exist:\n%s", name, raw)
 		}
 	}
 
@@ -597,9 +632,7 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 	root := t.TempDir()
 	realDisk := filepath.Join(root, "real.img")
 	plantedDisk := filepath.Join(root, "planted.img")
-	if err := os.WriteFile(realDisk, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realDisk, rootImage(rootMetadata(t)))
 	if err := os.WriteFile(plantedDisk, []byte("planted"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -706,9 +739,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 	}
 
 	realNode := filepath.Join(root, "vda6.node")
-	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 
 	var out, diag bytes.Buffer
@@ -810,9 +841,7 @@ func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *test
 	pinPath := filepath.Join(root, "regalia-root-device")
 	sysfsRoot := filepath.Join(root, "sys")
 	realNode := filepath.Join(root, "vda6.node")
-	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 	plantedBlockInfo := blockFileInfo{name: "vdb", stat: syscall.Stat_t{Rdev: (254 << 8) | 16}}
 
@@ -900,9 +929,7 @@ func TestAttachAndVerifyFatalDetachOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	realNode := filepath.Join(root, "vda6.node")
-	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 
 	var out, diag bytes.Buffer

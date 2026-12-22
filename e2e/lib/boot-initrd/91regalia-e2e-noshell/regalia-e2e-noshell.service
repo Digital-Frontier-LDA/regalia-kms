@@ -1,0 +1,19 @@
+[Unit]
+Description=regalia e2e: sample the initrd for interactive shells and logins, on the console
+# From the initrd's start (sysinit.target wants it, module-setup.sh), before anything there can fail
+DefaultDependencies=no
+Before=sysinit.target
+# Through the emergency path too, where a shell would be offered: an isolated target does not stop it. It ends with the
+# initrd: the running system has its own, legitimate, console login
+IgnoreOnIsolate=yes
+Conflicts=initrd-switch-root.target shutdown.target
+Before=initrd-switch-root.target shutdown.target
+
+[Service]
+# Long-running, not a oneshot that leaves a scanner behind: systemd kills what a finished oneshot left in its cgroup.
+# No target waits for it to end, as only its start is ordered
+Type=exec
+ExecStart=/usr/lib/regalia/e2e-noshell
+Restart=on-failure
+RestartSec=100ms
+TimeoutStopSec=5s

@@ -303,6 +303,15 @@ if [ -e /dev/mapper/root ]; then
     done
 fi
 echo "REGALIA-E2E-ROOT-SLAVES dm=$dm slaves=${slaves:-none}" > /dev/console
+# every block device that carries the pinned UUID, each read from its own superblock (blkid -p): /dev/disk/by-uuid has one
+# link however many disks share the UUID (boot 7b)
+root_uuid="$(sed -n 's|^device=/dev/disk/by-uuid/||p' /run/regalia-root-device 2>/dev/null)"
+holders=""
+for b in /sys/class/block/*; do
+    [ -n "$root_uuid" ] && [ "$(blkid -p -s UUID -o value "/dev/${b##*/}" 2>/dev/null)" = "$root_uuid" ] || continue
+    holders="${holders:+$holders,}${b##*/}($(cat "$b/dev" 2>/dev/null || echo unknown))"
+done
+echo "REGALIA-E2E-ROOT-UUID-HOLDERS ${holders:-none}" > /dev/console
 echo "REGALIA-E2E-CMDLINE $(cat /proc/cmdline)" > /dev/console
 # the PCRs once booted: PCR 11 is the image's booted-phase value; PCR 12 should be what the stub left. Read only
 # once systemd-pcrphase.service has measured `ready` (#310: a read before it is the sysinit value, one phase

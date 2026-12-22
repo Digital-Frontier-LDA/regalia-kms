@@ -33,15 +33,19 @@ and the KMS unit's sandbox (#61):
 
 and that the daemon needs a runtime lease to serve (#74):
 
-  kms_runtime_admission_required  the configuration the unit starts the daemon with (the file after
-                              -config in ExecStart) judges admissions against regalia-sync's chain
+  kms_runtime_admission_required  the configuration file named after -config in the running daemon's
+                              /proc/<MainPID>/cmdline (so the check needs regalia-kms running; the unit's
+                              ExecStart -config must name the same file) judges admissions against regalia-sync's chain
                               (membership_chain_path, #432) and states "runtime_admission": "required" with its
                               admission file, the lease service's user, this node's ID and the boot
                               session file. "disabled-for-lab" is a lab setting: a host carrying it is not
                               commissioned. And the lease service is not root (#191): regalia-admission.service
                               runs as that user (User=, NoNewPrivileges=yes, an empty capability bounding
                               set), and the kernel reports its running main process's real, effective,
-                              saved and filesystem uids as that user's, none of them 0
+                              saved and filesystem uids as that user's, none of them 0. What it cannot see
+                              (regalia-kms-36aj): the file is read now, not as the daemon loaded it; the
+                              daemon's own flag parsing decides which -config it takes; and the unit's -config
+                              is compared as its printed command splits it, up to a space inside the value
 
 and that the daemon's two token backends do not lock each other out (regalia#541):
 
@@ -433,29 +437,128 @@ def apparmor(host):
     return True, f"pid {pid} is confined by {profile!r} in enforce mode"
 
 
+# `systemctl show -p ExecStart` prints one record per command, in the order systemd runs them:
+# `{ path=... ; argv[]=... ; ignore_errors=... ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ;
+# status=0/0 }` — argv[] is the command's words unquoted and space-joined, so a word that carried a space
+# or a ` ; ` no longer shows as one word. The labels, in this order, are the shape this read must match;
+# ignore_errors= and flags= are the one field whose spelling varies by systemd.
+EXEC_START_FIELD_LABELS = (("path=",), ("argv[]=",), ("ignore_errors=", "flags="), ("start_time=[",),
+                           ("stop_time=[",), ("pid=",), ("code=",), ("status=",))
+
+
+def _exec_start_record(value):
+    """The one command an `ExecStart=` value reports, as its words: (words, "") or (None, why). Exactly
+    one record, closed by systemd (` }`), with its fields in order, and its words must round-trip the
+    print: a word that carried whitespace the print shows as several would come back split, the split is
+    then ambiguous, and this read refuses rather than judge a word the daemon does not have."""
+    opening = value.find("{ path=")
+    if opening < 0:
+        return None, "has no ExecStart record, so what it starts cannot be read"
+    closing = value.find(" }", opening)
+    if closing < 0:
+        # the record never closed: a command systemd printed after it would belong to a record that is not
+        # there, so what runs cannot be read
+        return None, "ExecStart record is not closed, so what it starts cannot be read"
+    # the body runs from after `{ ` to before the closing ` }`: field 0 keeps its `path=` label
+    fields = value[opening + 2:closing].split(" ; ")
+    if len(fields) != len(EXEC_START_FIELD_LABELS) or any(
+            not any(field.startswith(label) for label in labels)
+            for field, labels in zip(fields, EXEC_START_FIELD_LABELS)):
+        # a field is missing, out of order, or not one systemd prints (an argument swallowed a ` ; ` and
+        # shifted the labels): the record is not the one systemd closed, so it does not say what runs
+        return None, "ExecStart record is not in the shape systemd prints, so this read does not say what runs"
+    argv_field = fields[1][len("argv[]="):]
+    words = argv_field.split()
+    if " ".join(words) != argv_field:
+        # the print is space-joined: a field that differs from its re-join carried a run of whitespace the
+        # join could not have made (a doubled space, or one at the ends), so the words are ambiguous
+        return None, "an ExecStart word carried whitespace the print shows as several, so this read does not say what runs"
+    if value[closing + 2:].strip():
+        # a closed record is the whole value: a second command after it, even one this read could not
+        # parse, means what runs is not one command
+        return None, "has more than one ExecStart command, so what it starts cannot be read"
+    return words, ""
+
+
+def _config_paths(argv):
+    """The -config values in a command's words, the four spellings the daemon takes: "-config X",
+    "--config X", "-config=X", "--config=X"."""
+    paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
+    paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
+    return paths
+
+
+def _running_command(host):
+    """The running daemon and its own command line: (pid, words, "") or (None, None, why). MainPID, then
+    /proc/<pid>/cmdline — the argv the kernel kept for the process, NUL-separated, so a word the daemon
+    was given is one word, space or no — then /proc/<pid>/exe, which must be the daemon's binary (a
+    process name is whatever a process set it to, and an unreadable binary identifies nothing), then
+    MainPID again: the two reads must agree, or a daemon restarted between them would let one process's
+    command line be judged under another process's identity. A service that is not running fails
+    closed: what its unit would start is not what runs, and this check needs regalia-kms running."""
+    pid = main_pid(host)
+    if pid is None:
+        return None, None, f"{SERVICE} is not running, so the -config its daemon runs with cannot be read (this check needs regalia-kms running)"
+    # As bytes, decoded with surrogateescape: a text read would replace an undecodable byte with U+FFFD (two
+    # different words could read alike) and translate a \r; this keeps each word exactly as the kernel holds it.
+    raw = host.read_bytes(f"/proc/{pid}/cmdline")
+    if raw is None:
+        return None, None, f"the running daemon's command line (/proc/{pid}/cmdline) cannot be read, so its -config cannot be read"
+    cmdline = raw.decode("utf-8", "surrogateescape")
+    words = cmdline.split("\x00")
+    if words and words[-1] == "":
+        words = words[:-1]    # the final NUL ends the last word; it is not itself a word
+    exe = host.readlink(f"/proc/{pid}/exe")
+    if exe not in ALLOWED_TOKEN_CLIENT_EXES:
+        return None, None, f"the running process (pid {pid}) runs {exe or 'an unreadable binary'}, not {ALLOWED_TOKEN_CLIENT_EXES[0]}: the daemon cannot be identified"
+    again = main_pid(host)
+    if again != pid:
+        return None, None, (f"MainPID moved from {pid} to {again} between the two reads: the command line could be one daemon's and the "
+                            "identity another's, so the configuration that runs cannot be said")
+    return pid, words, ""
+
+
 def daemon_config(host):
-    """The configuration the unit starts the daemon with: (config, path, "") or (None, None, why). Read
-    from the unit's own ExecStart, not from a path assumed here: what matters is the file the running
-    service was given."""
+    """The configuration the daemon runs with: (config, path, "") or (None, None, why). The path is the
+    running process's own -config, word for word from /proc/<MainPID>/cmdline: the kernel keeps each word
+    the daemon was given, so a path with a space is one word, and systemd's space-joined print cannot
+    split it. The unit's ExecStart is still read by its shape — one closed record whose words round-trip
+    the print, exactly one absolute -config — and when the print is unambiguous its -config must be the
+    same file: a daemon running a file its unit would not start at the next boot is drifted, and a drift
+    fails; it does not pass."""
     rc, props = unit_properties(host, "ExecStart", "LoadState")
     if props.get("LoadState") != "loaded":
         return None, None, f"{SERVICE} is not loaded"
-    found = re.search(r"argv\[\]=(.*?) ;", props.get("ExecStart", ""))
-    argv = found.group(1).split() if found else []
-    paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
-    paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
-    if len(paths) != 1 or not paths[0].startswith("/"):
+    # `systemctl show` reports every ExecStart command as its own record, in the order systemd runs them:
+    # a drop-in can add one, and more than one command can each run the daemon. Exactly one closed record
+    # whose words round-trip the print says what the unit starts; anything else is refused, not guessed.
+    argv, why = _exec_start_record(props.get("ExecStart", ""))
+    if argv is None:
+        return None, None, f"{SERVICE} {why} (ExecStart: {props.get('ExecStart', '')!r})"
+    unit_paths = _config_paths(argv)
+    if len(unit_paths) != 1 or not unit_paths[0].startswith("/"):
         return None, None, f"{SERVICE} is not started with exactly one absolute -config file (ExecStart: {' '.join(argv) or 'unreadable'})"
-    text = host.read(paths[0])
+    pid, words, why = _running_command(host)
+    if pid is None:
+        return None, None, why
+    run_paths = _config_paths(words)
+    if len(run_paths) != 1 or not run_paths[0].startswith("/"):
+        return None, None, (f"the running daemon (pid {pid}) is not started with exactly one absolute -config file (cmdline: "
+                            f"{' '.join(words) or 'unreadable'})")
+    if run_paths[0] != unit_paths[0]:
+        return None, None, (f"the running daemon (pid {pid}) runs -config {run_paths[0]}, but {SERVICE} would start -config "
+                            f"{unit_paths[0]} at the next boot: the running daemon differs from what its unit starts (drift), so it does not pass")
+    path = run_paths[0]
+    text = host.read(path)
     if text is None:
-        return None, None, f"cannot read the daemon's configuration {paths[0]}"
+        return None, None, f"cannot read the daemon's configuration {path}"
     try:
         config = json.loads(text)
     except ValueError:
-        return None, None, f"{paths[0]} is not valid JSON"
+        return None, None, f"{path} is not valid JSON"
     if not isinstance(config, dict):
-        return None, None, f"{paths[0]} is not a JSON object"
-    return config, paths[0], ""
+        return None, None, f"{path} is not a JSON object"
+    return config, path, ""
 
 
 MEMBERSHIP_CHAIN = "/var/lib/regalia-sync/chain.json"     # node.PUBLISHED in regalia-sync's state directory

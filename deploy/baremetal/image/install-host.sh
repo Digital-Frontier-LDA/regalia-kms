@@ -289,7 +289,13 @@ veritysetup verify "$USR_A" "$USR_A_VERITY" "$ROOTHASH" >/dev/null 2>&1 || die "
 
 # 5. /var: LUKS2, the volume key made here, and an empty ext4 inside
 say "LUKS2 on $VAR_DEV (argon2id), its volume key from this host; ext4 regalia-var inside, empty"
-printf '%s' "$PASSPHRASE" | cryptsetup luksFormat --type luks2 --pbkdf argon2id --batch-mode --label regalia-root --key-file - "$VAR_DEV"
+# The initrd refuses any other shape (cmd/regalia-unlock/rootheader.go; a test there holds these flags to it), so none is
+# left to cryptsetup, which would choose the sector size and the offset by the disk. 512: the hosts' disks are not on
+# record, 4096 needs a partition that is a whole number of 4096-byte sectors, and on a disk that writes 512 bytes at a
+# time a power cut inside a 4096-byte encryption sector would garble all of it.
+# --offset is in 512-byte sectors: 16 MiB.
+printf '%s' "$PASSPHRASE" | cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 --sector-size 512 --offset 32768 \
+  --pbkdf argon2id --batch-mode --label regalia-root --key-file - "$VAR_DEV"
 printf '%s' "$PASSPHRASE" | cryptsetup open --key-file - "$VAR_DEV" "$MAPPED"
 mkfs.ext4 -q -L regalia-var "/dev/mapper/$MAPPED"
 LUKS_UUID="$(cryptsetup luksUUID "$VAR_DEV" | tr '[:upper:]' '[:lower:]')"
