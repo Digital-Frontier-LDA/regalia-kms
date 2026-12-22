@@ -105,8 +105,9 @@ class ReceiptFixture(unittest.TestCase):
     """The world the receipt's tests live in (regalia-kms-7co): a node whose trails are written and committed at a
     collector's stand-in — one line each, one signed event each (a real Ed25519 key over the collector's own
     preimage), the shipper's head file on disk — with only the two collector reads (audit_stream) and the receipt
-    fetch (receipt) faked. No tests of its own: the world classes stage their own collectors on top of this, because
-    a collector staged by one world must never be what another's test judges."""
+    fetch (receipt) faked, and the shipper's head-file read (_head_text) wrapped so the order of its reads is
+    recorded (self.read_order). No tests of its own: the world classes stage their own collectors on top of this,
+    because a collector staged by one world must never be what another's test judges."""
 
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp())
@@ -141,10 +142,13 @@ class ReceiptFixture(unittest.TestCase):
         self.streams["sync"] = self.stream
         self.streams["esp-advances"] = self.stream
         self.stream_reads = []                                                 # staged reads of the collector's stream, in order
+        self.read_order = []                                                   # every read of a collector stream or head file, in the order taken
         self.receipts = {}                                                     # sync positions the collector signed, as it holds them
         self.sign(1)
         self.write_head("a", "sync", 1)
         self.write_head("a", "esp-advances", 1)
+        self.real_read_head = self.cluster._head_text                        # the check's head-file read (production's _head_text)
+        self.cluster._head_text = self.recorded_read_head                     # wrapped, so the order of the reads is recorded
 
     def shipper_cert(self):
         # a self-signed certificate in the collector's own format (internal/audit.PKI.new): the SHA-256 of its DER is
@@ -196,6 +200,12 @@ class ReceiptFixture(unittest.TestCase):
         (self.cluster.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).write_text(
             json.dumps({"identity": "x", "trail": trail, "stream": "e2e3-%s.%s" % (name, trail), "committed": committed, "archives": []}))
 
+    def recorded_read_head(self, name, trail):
+        # the head-file read, recorded in self.read_order: the check may re-read the collector's stream, but only
+        # AFTER it has read the head file — the order the fix stands on
+        self.read_order.append(("head", name, trail))
+        return self.real_read_head(name, trail)
+
     def snapshot(self, count):
         # the trail's first `count` lines, as audit_complete's snapshot holds them: bytes, newline included
         return [line.encode() for line in self.lines[:count]]
@@ -203,6 +213,7 @@ class ReceiptFixture(unittest.TestCase):
     def fake_audit_stream(self, name, trail):
         # the collector's stream as the test staged it (self.streams); the sync trail spends the staged reads
         # (self.stream_reads, each what the collector held at that moment) first
+        self.read_order.append(("stream", name, trail))                        # the order of the reads: held against the head file's
         if trail == "sync" and self.stream_reads:
             return self.stream_reads.pop(0)
         return self.streams.get(trail, [])
@@ -237,8 +248,9 @@ class ReceiptRace(ReceiptFixture):
     with the real head-file read — with the real order: the check's stream read, then the head file the shipper wrote
     in between (its pass is: commit at the collector, then writeHead, cmd/regalia-audit-ship's loop). It stages its
     OWN collector (four lines, the fourth committed between the reads) and inherits no test from another world: a
-    staged collector must never stand in for the one a test sets — round 1 inherited Subset's here, and its four
-    signed events stood in for the empty collector the tests set, so a trail line the collector did not hold passed."""
+    staged collector must never stand in for the one a test sets — the race's tests once ran against a collector
+    staged by another class, whose signed events stood in for the empty collector the tests set, so a trail line the
+    collector did not hold passed (the same error's later shadow: ReceiptsCaughtUp)."""
 
     def setUp(self):
         super().setUp()
@@ -250,9 +262,16 @@ class ReceiptRace(ReceiptFixture):
         self.streams["sync"] = self.stream
         self.stream_reads = []
         self.receipts = {}
+        self.read_order = []                                                  # the check's stream and head reads, in the order taken
         self.sign(3)
         self.sign(4)
         self.write_head("a", "sync", 4)
+
+    def fresh_rewrite(self, prefix):
+        # the fresh read the check takes: `prefix` (the committed events it now holds, possibly rewritten) followed
+        # by the fourth event, the one committed between the two reads — what a collector that no longer begins with
+        # what the check held would answer to the re-read
+        self.stream_reads.append(list(prefix) + [self.stream[3]])
 
     def fresh_event(self, **changes):
         # the fourth line's event, as the collector commits it between the two reads
@@ -281,17 +300,23 @@ class ReceiptRace(ReceiptFixture):
                          "the shipper's head file says 4 committed: not between the snapshot's 3 and the collector's fresh read of 3")
         self.assertEqual(self.stream_reads, [])
 
-    def test_a_head_behind_the_snapshot_fails(self):
+    def test_a_head_behind_the_snapshot_fails_without_a_re_read(self):
         # a re-read only grows the stream and cannot save a head below the snapshot's end: it fails as read, with no
-        # re-read at all
+        # re-read at all. The no-re-read part is held by the staged fresh read: had the check re-read, it would have
+        # spent it (a re-read before the head file is the mutant the order test catches, and this one catches the
+        # spend itself).
+        self.stream_reads.append(list(self.stream))
         for committed in (2, 0, None, "4", True):
             with self.subTest(committed):
                 self.write_head("a", "sync", committed)
                 self.assertIn("committed", self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]))
+                self.assertEqual(self.stream_reads, [list(self.stream)])
         self.write_head("a", "sync", 0)
         self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
                          "the shipper's head file says 0 committed: below the snapshot's 3")
-        self.assertEqual(self.stream_reads, [])
+        self.assertEqual(self.stream_reads, [list(self.stream)])
+        # each call read the head file once and NOTHING ELSE: the head below the snapshot fails as read, no re-read
+        self.assertEqual(self.read_order, [("head", "a", "sync")] * 6)
 
     def test_a_newly_re_read_line_is_judged_like_the_others(self):
         # the line the fresh read holds new is checked exactly like the others: a wrong sequence, a broken chain, or a
@@ -334,6 +359,76 @@ class ReceiptRace(ReceiptFixture):
                 self.stream_reads = [self.stream]
                 self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]), want)
 
+    def test_a_fresh_read_that_no_longer_begins_with_the_first_read_is_a_rewritten_stream(self):
+        # the fix's fresh read is the first read's continuation: the collector's stream is append-only, so a re-read
+        # that no longer begins with the first read holds a rewritten prefix, and the check must say so before it
+        # judges anything on it. The prefix is judged as the collector returned it: every one of these rewrites was
+        # a passing stream under a check that judged only the new events.
+        rewritten = "the collector's fresh read no longer begins with the 3 events it held: it was rewritten"
+        first = self.stream[:3]
+        cases = []
+        swapped = list(first); swapped[0], swapped[1] = swapped[1], swapped[0]     # the earlier events reordered
+        cases.append(("the earlier events reordered", swapped))
+        emptied = list(first); emptied[0] = {}                                     # an event replaced by nothing
+        cases.append(("an event replaced by nothing", emptied))
+        cases.append(("an event duplicated", [first[0], first[0], first[2]]))
+        another = list(first); another[1] = dict(first[1])                         # an event naming another line
+        another[1]["detail"] = {"line_sha256": hashlib.sha256(self.lines[0].encode()).hexdigest()}
+        cases.append(("an event naming another line", another))
+        flipped = list(first); flipped[0] = dict(first[0])                         # a decision changed, its hash left
+        flipped[0]["decision"] = "deny"                                            # as it was: it still chains
+        cases.append(("a decision changed, its hash left as it was", flipped))
+        for name, prefix in cases:
+            with self.subTest(name):
+                self.fresh_rewrite(prefix)
+                self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), first), rewritten)
+
+    def test_the_fresh_read_comes_after_the_head_file(self):
+        # the fix stands on the order of its two reads: the head file first, then the stream re-read — the only
+        # reading the head may lawfully outgrow. A check that re-read the stream BEFORE the head file would still
+        # pass every other test here, and it is the three-node race all over again.
+        self.stream_reads.append(list(self.stream))
+        self.assertIsNone(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]))
+        self.assertEqual(self.read_order, [("head", "a", "sync"), ("stream", "a", "sync")])
+        self.assertEqual(self.stream_reads, [])
+
+    def test_a_validly_signed_receipt_must_name_the_head(self):
+        # the receipt's contents are judged under its signature: a VALID signature cannot carry the wrong position,
+        # the wrong line chain or the wrong line — each of these is signed, each must fail where an unsigned
+        # forgery fails.
+        want = "the receipt at 4 names %r, not %r"
+        self.stream = self.stream[:3] + [self.fresh_event()]
+        self.streams["sync"] = self.stream
+        # a validly signed receipt for position 3, served at 4: every field but the position names position 3, and
+        # the signature proves it
+        event = self.stream[3]
+        self.receipts[4] = {"sequence": 3, "event_hash": self.stream[2]["hash"],
+                            "line_sha256": self.stream[2]["detail"]["line_sha256"], "line_chain": self.chain(self.lines, 3),
+                            "signature": self.key.sign(self.preimage("a", "sync", self.stream[2], self.lines[2],
+                                                                     self.chain(self.lines, 3))).hex()}
+        self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
+                         want % (self.receipts[4], (4, event["hash"],
+                                                    hashlib.sha256(self.lines[3].encode()).hexdigest(),
+                                                    self.chain(self.lines, 4))))
+        # a validly signed receipt whose line chain is the trail's up to 3: it names another trail
+        chain3 = self.chain(self.lines, 3)
+        self.receipts[4] = {"sequence": 4, "event_hash": event["hash"],
+                            "line_sha256": event["detail"]["line_sha256"], "line_chain": chain3,
+                            "signature": self.key.sign(self.preimage("a", "sync", event, self.lines[3], chain3)).hex()}
+        self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
+                         want % (self.receipts[4], (4, event["hash"],
+                                                    hashlib.sha256(self.lines[3].encode()).hexdigest(),
+                                                    self.chain(self.lines, 4))))
+        # a validly signed receipt naming another line: the trail's third line at the fourth event
+        chain = self.chain(self.lines, 4)
+        self.receipts[4] = {"sequence": 4, "event_hash": event["hash"],
+                            "line_sha256": self.stream[2]["detail"]["line_sha256"], "line_chain": chain,
+                            "signature": self.key.sign(self.preimage("a", "sync", event, self.lines[2], chain)).hex()}
+        self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
+                         want % (self.receipts[4], (4, event["hash"],
+                                                    hashlib.sha256(self.lines[3].encode()).hexdigest(),
+                                                    self.chain(self.lines, 4))))
+
     def test_the_whole_check_passes_when_the_shipper_is_caught_up(self):
         # audit_complete end to end, with the real receipt check (not the stub): the collector's stream, the trail's
         # lines, and the head file all agree at 4, so the whole check — wait pass, receipt pass, and final return —
@@ -354,10 +449,10 @@ class ReceiptRace(ReceiptFixture):
 class ReceiptsCaughtUp(Subset, ReceiptFixture):
     """Subset's tests, held against the real receipt check instead of its stub, with the collector caught up (one line
     written per trail, its one event signed, the head at it): a trail line the collector does not hold is ALWAYS
-    reported — a subset and an iterator of trails included — even with the receipt's fresh re-read in the code. Round
-    1 inherited these into the race's world, where its staged four signed events stood in for the empty collector the
+    reported — a subset and an iterator of trails included — even with the receipt's fresh re-read in the code. These
+    were once run inside the race's world, where its staged four signed events stood in for the empty collector the
     tests set, so the rule passed although the collector held none of the trail's lines; this class holds them against
-    the world that respects the collector a test stages, and the test below is what would have caught round 1."""
+    the world that respects the collector a test stages, and the test below is what would have caught that stand-in."""
 
     def setUp(self):
         # the fixture's world — the real receipt check and a collector read that returns what the test staged
@@ -366,7 +461,7 @@ class ReceiptsCaughtUp(Subset, ReceiptFixture):
 
     def test_the_empty_collector_the_tests_set_is_what_the_sync_trail_reads(self):
         # the rule tests in this class set self.streams["sync"] = [] and judge the rule against THAT collector; the
-        # fixture's read of the sync trail must return it. Round 1's race world answered a staged full stream instead,
+        # fixture's read of the sync trail must return it. The race's world once answered a staged full stream instead,
         # and two of these tests passed although the collector held none of the trail's lines.
         self.streams["sync"] = []
         self.assertEqual(self.cluster.audit_stream("a", "sync"), [])
