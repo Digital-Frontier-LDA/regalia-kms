@@ -178,6 +178,14 @@ class ReceiptFixture(unittest.TestCase):
         return "\n".join(["regalia.collector.receipt/v1", identity, "e2e3-%s.%s" % (name, trail), str(event["sequence"]),
                           event["hash"], event["detail"]["line_sha256"], chain]).encode()
 
+    def receipt_preimage(self, name, trail, rcpt):
+        # the preimage the check verifies a receipt's signature over, built from the receipt's OWN fields (what
+        # internal/audit.ReceiptPreimage is, reconstructed from the receipt: _receipt_check does exactly this). So a
+        # receipt signed over this verifies whatever its fields say, and the check proceeds to judge those fields.
+        identity = hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.cluster.audit_dir / "shipper.pem").read_text())).hexdigest()
+        return "\n".join(["regalia.collector.receipt/v1", identity, "e2e3-%s.%s" % (name, trail), str(rcpt["sequence"]),
+                          rcpt["event_hash"], rcpt["line_sha256"], rcpt["line_chain"]]).encode()
+
     def chain(self, lines, up_to):
         # the running digest the collector signs (internal/audit.LineChain): each line by its SHA-256, the first from
         # all zeros
@@ -399,31 +407,31 @@ class ReceiptRace(ReceiptFixture):
         want = "the receipt at 4 names %r, not %r"
         self.stream = self.stream[:3] + [self.fresh_event()]
         self.streams["sync"] = self.stream
+        event = self.stream[3]
+        # each receipt below is signed over its OWN fields, the way the check reconstructs the preimage — so each
+        # verifies under the receipt key and the check proceeds to judge what the fields say: a wrong position, a
+        # wrong line chain, a wrong line.
         # a validly signed receipt for position 3, served at 4: every field but the position names position 3, and
         # the signature proves it
-        event = self.stream[3]
         self.receipts[4] = {"sequence": 3, "event_hash": self.stream[2]["hash"],
-                            "line_sha256": self.stream[2]["detail"]["line_sha256"], "line_chain": self.chain(self.lines, 3),
-                            "signature": self.key.sign(self.preimage("a", "sync", self.stream[2], self.lines[2],
-                                                                     self.chain(self.lines, 3))).hex()}
+                            "line_sha256": self.stream[2]["detail"]["line_sha256"], "line_chain": self.chain(self.lines, 3)}
+        self.receipts[4]["signature"] = self.key.sign(self.receipt_preimage("a", "sync", self.receipts[4])).hex()
         self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
                          want % (self.receipts[4], (4, event["hash"],
                                                     hashlib.sha256(self.lines[3].encode()).hexdigest(),
                                                     self.chain(self.lines, 4))))
         # a validly signed receipt whose line chain is the trail's up to 3: it names another trail
-        chain3 = self.chain(self.lines, 3)
         self.receipts[4] = {"sequence": 4, "event_hash": event["hash"],
-                            "line_sha256": event["detail"]["line_sha256"], "line_chain": chain3,
-                            "signature": self.key.sign(self.preimage("a", "sync", event, self.lines[3], chain3)).hex()}
+                            "line_sha256": event["detail"]["line_sha256"], "line_chain": self.chain(self.lines, 3)}
+        self.receipts[4]["signature"] = self.key.sign(self.receipt_preimage("a", "sync", self.receipts[4])).hex()
         self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
                          want % (self.receipts[4], (4, event["hash"],
                                                     hashlib.sha256(self.lines[3].encode()).hexdigest(),
                                                     self.chain(self.lines, 4))))
         # a validly signed receipt naming another line: the trail's third line at the fourth event
-        chain = self.chain(self.lines, 4)
         self.receipts[4] = {"sequence": 4, "event_hash": event["hash"],
-                            "line_sha256": self.stream[2]["detail"]["line_sha256"], "line_chain": chain,
-                            "signature": self.key.sign(self.preimage("a", "sync", event, self.lines[2], chain)).hex()}
+                            "line_sha256": self.stream[2]["detail"]["line_sha256"], "line_chain": self.chain(self.lines, 4)}
+        self.receipts[4]["signature"] = self.key.sign(self.receipt_preimage("a", "sync", self.receipts[4])).hex()
         self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
                          want % (self.receipts[4], (4, event["hash"],
                                                     hashlib.sha256(self.lines[3].encode()).hexdigest(),
