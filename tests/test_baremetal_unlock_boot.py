@@ -1261,7 +1261,8 @@ class UsrDeviceMissing(unittest.TestCase):
     shows the cut without the emergency/reboot that follow it), and those pass on main and here. Each case says so."""
 
     BOOTED = "a1" * 32
-    ROOT = ("b1" + "a1" * 31) + "a1" * 32        # one digit of its root hash differs: the /usr no partition carries
+    ROOT = "b1" + "a1" * 31                        # a verity root hash is 32 bytes (64 hex); one byte of its first
+                                                   # half (the data partition's hash) differs: the /usr no partition carries
 
     def lines(self):
         return usr_device_expected_lines(self.ROOT, self.BOOTED)
@@ -1272,7 +1273,11 @@ class UsrDeviceMissing(unittest.TestCase):
         # (the emergency target, then "Boot has failed" and the reboot, as rd.emergency=reboot ends one)
         lines, parts, t = self.lines(), [], 90.0
         for n in proof:
-            parts.append("[  %6.6f] systemd[1]: %s" % (t, lines[n])); t += 0.1
+            # the journal colours its "Dependency failed" lines (proof lines 2 and 4) on the serial console; the real
+            # console carries the ESC bytes (usr_device_missing strips them before it searches, so this console is
+            # faithful to what the serial console really carries, not a stand-in without its colours)
+            text = ("\x1b[0;1;38:5:185m" + lines[n]) if n in (1, 3) else lines[n]
+            parts.append("[  %6.6f] systemd[1]: %s" % (t, text)); t += 0.1
         if truncated:
             parts.append("[  %6.6f] systemd[1]: [  %6.6f] systemd[1]: systemd-ask-password-console.service: Deactivated successfully." % (t, t + 0.03))
             t += 0.05
