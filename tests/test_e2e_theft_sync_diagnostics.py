@@ -289,6 +289,8 @@ class VerdictUnchanged(unittest.TestCase):
         tree = ast.parse(SOURCE.read_text(), str(SOURCE))
         cls.main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
         cls.teardown = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_teardown")
+        # the teardown's body is one try: the diagnostics in its body, the close and removal in its finally
+        (cls.teardown_try,) = [n for n in cls.teardown.body if isinstance(n, ast.Try)]
         cls.finally_body = next(b.finalbody for b in cls.main.body if isinstance(b, ast.Try) and b.finalbody)
         cls.final_return = next(s for s in cls.main.body if isinstance(s, ast.Return) and isinstance(s.value, ast.IfExp))
         cls.expected_return = ast.parse("1 if failed else 0", mode="eval").body
@@ -328,7 +330,7 @@ class VerdictUnchanged(unittest.TestCase):
 
     def test_the_hook_is_captured_once_behind_a_failed_greater_than_zero_guard(self):
         expected_guard = ast.parse("failed > 0", mode="eval").body
-        diag_ifs = [n for n in self.teardown.body if isinstance(n, ast.If) and ast.dump(n.test) == ast.dump(expected_guard)]
+        diag_ifs = [n for n in self.teardown_try.body if isinstance(n, ast.If) and ast.dump(n.test) == ast.dump(expected_guard)]
         self.assertEqual(len(diag_ifs), 1)
         (guard,) = diag_ifs
         body = guard.body
@@ -340,19 +342,22 @@ class VerdictUnchanged(unittest.TestCase):
         self.assertEqual(body[0].value.func.id, "diagnostics")
 
     def test_the_hook_is_captured_and_printed_before_cluster_close(self):
-        body = self.teardown.body
+        # the guard and the print are in the try's body and the close is in its finally, so both come before the close,
+        # and the teardown holds nothing else that could run first
+        self.assertEqual(len(self.teardown.body), 2)                  # the docstring, then the try
+        body, final = self.teardown_try.body, self.teardown_try.finalbody
+        self.assertEqual(self.teardown_try.handlers, [])
         expected_guard = ast.parse("failed > 0", mode="eval").body
         guard_i = [i for i, s in enumerate(body) if isinstance(s, ast.If) and ast.dump(s.test) == ast.dump(expected_guard)]
         print_i = [i for i, s in enumerate(body)
                    if isinstance(s, ast.If) and ast.dump(s.test) == ast.dump(ast.parse("diag", mode="eval").body)]
-        close_i = [i for i, s in enumerate(body)
+        close_i = [i for i, s in enumerate(final)
                    if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
                    and isinstance(s.value.func, ast.Attribute) and s.value.func.attr == "close"
                    and isinstance(s.value.func.value, ast.Name) and s.value.func.value.id == "cluster"]
         self.assertEqual((len(guard_i), len(print_i), len(close_i)), (1, 1, 1))
-        self.assertLess(guard_i[0], close_i[0])
-        self.assertLess(print_i[0], close_i[0])
-        printed = [a for s in self.teardown.body[print_i[0]].body
+        self.assertEqual(close_i[0], 0)                               # the close is the finally's first statement
+        printed = [a for s in body[print_i[0]].body
                    if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
                    and isinstance(s.value.func, ast.Name) and s.value.func.id == "print"
                    for a in s.value.args]

@@ -254,17 +254,21 @@ def _teardown(cluster, work):
     PRINTED before cluster.close(): close stops and reset-faileds every unit (which would leave them all reading
     inactive/dead and hide which node's sync failed), and a close that raises must not lose the diagnostic, so it is
     printed first. Captured only when the run had at least one FAIL. The verdict (the failed count) is computed and
-    returned by main() without any of this."""
-    diag = ""
-    if failed > 0:
-        diag = diagnostics(cluster)
-    if diag:
-        print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded journal tail per node, every "
-              "line rendered as a fixed-vocabulary line or withheld)")
-        print(diag)
-    cluster.close()
-    sh("rm", "-rf", "--", str(work), check=False)
-    print("\nthree-node-theft: %d passed, %d failed" % (passed, failed))
+    returned by main() without any of this. The teardown itself is in a finally: an interrupt (Ctrl-C while a
+    diagnostic subprocess waits) is no Exception, and it must not leave the cluster's namespaces and work directory
+    behind for the next run to refuse; it reaches the caller once they are gone."""
+    try:
+        diag = ""
+        if failed > 0:
+            diag = diagnostics(cluster)
+        if diag:
+            print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded journal tail per node, "
+                  "every line rendered as a fixed-vocabulary line or withheld)")
+            print(diag)
+    finally:
+        cluster.close()
+        sh("rm", "-rf", "--", str(work), check=False)
+        print("\nthree-node-theft: %d passed, %d failed" % (passed, failed))
 
 
 def diagnostics(cluster):
