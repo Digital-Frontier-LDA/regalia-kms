@@ -1716,9 +1716,9 @@ class OnQemu(tub.OnSwtpm):
         self.processes.append(qemu)
         said, answered, started = b"", 0, time.monotonic()
         deadline, self.prompted_after, self.watched = started + timeout, None, []
-        # Whatever ends the loop (a watch or stop_when that raises included), the guest and its TPM are stopped before boot()
-        # returns or raises: a caller that then rewrites a disk image (boot 7b-plant restores the real volume's UUID) must
-        # never race a live guest.
+        # Whatever ends the loop (a watch or stop_when that raises included), the guest is killed and its TPM stopped before
+        # boot() returns or raises. A QEMU that outlives its wait raises out of here alive, so a caller that rewrites a disk
+        # image (boot 7b-plant restores the real volume's UUID) checks that no process of the test is still running.
         try:
             with open("%s/console-%s.log" % (BOOT, label), "wb") as log:
                 while True:
@@ -2207,6 +2207,8 @@ class OnQemu(tub.OnSwtpm):
         # the initrd pins and attaches. Nobody types: no answer may reach it, from a peer or from here. It must be refused
         # with no prompt at all; today it holds the recovery prompt (regalia-kms-8uuc), which plant_alone records.
         def set_root_uuid(value):
+            alive = [p.args[0] for p in self.processes if p.poll() is None]
+            self.assertEqual(alive, [], "a guest or its TPM outlived its wait: the image is not rewritten under it")
             with self.attached_partitions(6) as (_, part):
                 run(["cryptsetup", "luksUUID", "--batch-mode", "--uuid", value, part], check=True, capture_output=True)
                 self.assertEqual(run(["cryptsetup", "luksUUID", part], check=True, capture_output=True, text=True).stdout.strip().lower(), value)
