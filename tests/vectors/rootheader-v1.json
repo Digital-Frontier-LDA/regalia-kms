@@ -1,0 +1,36 @@
+{
+  "keyslots": {
+    "0": {
+      "type": "luks2",
+      "key_size": 64,
+      "af": { "type": "luks1", "stripes": 4000, "hash": "sha256" },
+      "area": { "type": "raw", "offset": "32768", "size": "258048", "encryption": "aes-xts-plain64", "key_size": 64 },
+      "kdf": { "type": "argon2id", "time": 4, "memory": 1048576, "cpus": 4, "salt": "AAAA" }
+    },
+    "1": {
+      "type": "luks2",
+      "key_size": 64,
+      "af": { "type": "luks1", "stripes": 4000, "hash": "sha256" },
+      "area": { "type": "raw", "offset": "290816", "size": "258048", "encryption": "aes-xts-plain64", "key_size": 64 },
+      "kdf": { "type": "pbkdf2", "hash": "sha512", "iterations": 1000, "salt": "AAAA" }
+    },
+    "2": {
+      "type": "luks2",
+      "key_size": 64,
+      "af": { "type": "luks1", "stripes": 4000, "hash": "sha256" },
+      "area": { "type": "raw", "offset": "548864", "size": "258048", "encryption": "aes-xts-plain64", "key_size": 64 },
+      "kdf": { "type": "pbkdf2", "hash": "sha512", "iterations": 1000, "salt": "AAAA" }
+    }
+  },
+  "tokens": {
+    "0": { "type": "systemd-recovery", "keyslots": ["1"], "regalia_generation": 1 },
+    "1": { "type": "regalia-peer-unlock", "keyslots": ["2"], "version": 1, "target": "alder", "peer": "birch", "path_epoch": 3, "local": "DHzAexF2RZGcSwvqCLwg/mFuIGVuY3J5cHRlZCBjcmVkZW50aWFs" }
+  },
+  "segments": {
+    "0": { "type": "crypt", "offset": "16777216", "size": "dynamic", "iv_tweak": "0", "encryption": "aes-xts-plain64", "sector_size": 512 }
+  },
+  "digests": {
+    "0": { "type": "pbkdf2", "keyslots": ["0", "1", "2"], "segments": ["0"], "hash": "sha256", "iterations": 100000, "salt": "AAAA", "digest": "AAAA" }
+  },
+  "config": { "json_size": "12288", "keyslots_size": "16744448" }
+}

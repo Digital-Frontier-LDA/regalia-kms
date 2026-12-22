@@ -64,17 +64,18 @@
 #   boot 7  A COMMAND LINE FROM SMBIOS (io.systemd.stub.kernel-cmdline-extra, switching credential import
 #           back on, and an extra unit): either the stub ignores it, or PCR 12 moves and the peers refuse;
 #           nothing planted runs.
-#   boots 7c-e  A PLANT (#8uuc, the reproduction). The real root is DISPLACED (its LUKS2 UUID changed,
-#           restored after) so the only disk carrying the enrolled UUID is a plant attached second:
-#           (7c) a fresh LUKS2 with the attacker's own passphrase, typed at the recovery prompt;
-#           (7d) the real header with its data segment's cipher edited to the kernel's pass-through
-#           (the checksums recomputed, e2e/lib/luks2edit.py) and the attacker's data in the segment;
-#           (7e) the real header unmodified, the data garbage. The enrolled UUID is the only identity
-#           today, so the plant is accepted: 7c and 7d assert the SAFE outcome (refused before attach -
-#           no key, no attach, no mapping, no host, no shell, no attacker /var) and a failure - expected
-#           on main - prints what actually happened (the pinned device, the mapping, the key given,
-#           whose data is on /var). 7e is the accepted residual (the key opens the noise and the mount
-#           fails: denial of service, not a chosen /var), so it is judged on /var alone.
+#   boots 7c-e  A PLANT (regalia-kms-8uuc). The real root is DISPLACED (its LUKS2 UUID changed, restored
+#           after) so the only disk carrying the enrolled UUID is a plant attached second:
+#           (7c) a fresh LUKS2 formatted exactly as the installer, the attacker's own passphrase typed at
+#           the recovery prompt; (7d) the real header with its data segment's cipher edited to the
+#           kernel's pass-through (the checksums recomputed, e2e/lib/luks2edit.py) and the attacker's data
+#           in the segment; (7e) the real header unmodified, the data garbage. 7c is a STRICT EXPECTED
+#           FAILURE (records "expected failure: regalia-kms-8uuc: ..."): the plant is the guard's shape, so
+#           only 8uuc's identity check could refuse it - it asserts the unsafe outcome (the plant's /var)
+#           and fails loudly when the safe one is observed. 7d is a plain pass: the shape guard refuses the
+#           null cipher before attach (no key, no attach, no mapping, no root, no peer ALLOW, emergency
+#           reboot). 7e is a plain pass of the accepted residual: the key opens the noise, the mapping's
+#           slave is the plant, the /var mount fails (denial of service, not a chosen /var).
 #   boot 8  NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70). The peers are unreachable; the client keeps
 #           asking, at the backoff's schedule and past its cap; after 150 s a wrong key only brings the
 #           prompt back (tries=0), and the recovery key still opens: neither systemd-cryptsetup nor the
@@ -508,5 +509,5 @@ fi
 # The initrd's actual module payload and preload entry must belong to the UKI kernel just booted.
 python3 -BEs e2e/tests/image-esp-content.py "$W/initrd-build" --kernel "$KVER"
 [ "$CASES" = verity ] && { echo "unlock-boot-qemu: the verity /usr's boots passed (enrolment and the installer's firmware entry, an entry with options refused, the proof on every boot, the exporter configured and its mTLS probes (trusted, missing and wrong-CA clients), the unconfigured boot (the exporter skipped, no listener, no start limit), the per-host units started after the reboot and gated without their files (the KMS refusing with no firewall), a wrong usrhash, a tampered block, A/B and the fallback, a broken factory /etc)"; exit 0; }
-echo "unlock-boot-qemu: 20 boots passed (enrolment with the recovery key, an undecryptable credential and the recovery key, unattended through a peer, a forked chain refused by the TPM anchor, an older signed image approved and then retired (refused: the recovery key), an SMBIOS drop-in not acted on, four planted ESP credentials refused (one empty), an SMBIOS command line, three plants (the enrolled UUID's only disk a plant: its own passphrase typed, a header copy with a pass-through cipher, an unmodified header copy over noise), no peer for 150 s and the recovery key, the peers back after 150 s and an unattended unlock, a new epoch on the ESP ahead of the anchor and with it, the ESP behind the anchor refused)"
+echo "unlock-boot-qemu: 20 boots passed (enrolment with the recovery key, an undecryptable credential and the recovery key, unattended through a peer, a forked chain refused by the TPM anchor, an older signed image approved and then retired (refused: the recovery key), an SMBIOS drop-in not acted on, four planted ESP credentials refused (one empty), an SMBIOS command line, three plants (the enrolled UUID's only disk a plant: 7c its own passphrase typed, the recorded expected failure of regalia-kms-8uuc - the plant's /var is unsafe - that fails loudly when the safe outcome lands, 7d a header copy with a pass-through cipher refused by the shape guard before attach, 7e an unmodified header copy over noise: the key opens it, the mapping's slave is the plant, the mount fails (denial of service, not a chosen /var)), no peer for 150 s and the recovery key, the peers back after 150 s and an unattended unlock, a new epoch on the ESP ahead of the anchor and with it, the ESP behind the anchor refused)"
 

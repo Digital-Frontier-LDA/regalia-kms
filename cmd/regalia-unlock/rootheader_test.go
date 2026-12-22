@@ -12,28 +12,20 @@ import (
 
 const testHeaderArea = 16 * 1024 * 1024 // where a root volume's data segment starts, written out: not the code's own constant
 
-// rootMetadata is the JSON of an enrolled root volume as cryptsetup writes it: the installer's argon2id keyslot, the
-// recovery key's and one peer path's pbkdf2 keyslots, one digest over all three, and the two kinds of token.
+// rootMetadata is the JSON of an enrolled root volume as the installer's cryptsetup writes it: the argon2id keyslot,
+// the recovery key's and one peer path's pbkdf2 keyslots, one digest over all three, and the two kinds of token. It is
+// the ONE shared vector in that exact shape, checked in at tests/vectors/rootheader-v1.json and read by the Python
+// plant-builder tests too, so the Go parser, the guard and the plant editor are all judged on the same bytes.
 func rootMetadata(t *testing.T) map[string]any {
 	t.Helper()
-	keyslot := func(offset, kdf string) string {
-		return `{"type":"luks2","key_size":64,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},
-			"area":{"type":"raw","offset":"` + offset + `","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":` + kdf + `}`
-	}
-	const pbkdf2 = `{"type":"pbkdf2","hash":"sha512","iterations":1000,"salt":"AAAA"}`
-	var metadata map[string]any
-	if err := json.Unmarshal([]byte(`{
-		"keyslots":{
-			"0":`+keyslot("32768", `{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":"AAAA"}`)+`,
-			"1":`+keyslot("290816", pbkdf2)+`,
-			"2":`+keyslot("548864", pbkdf2)+`},
-		"tokens":{"0":{"type":"systemd-recovery","keyslots":["1"],"regalia_generation":1}},
-		"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}},
-		"digests":{"0":{"type":"pbkdf2","keyslots":["0","1","2"],"segments":["0"],"hash":"sha256","iterations":100000,"salt":"AAAA","digest":"AAAA"}},
-		"config":{"json_size":"12288","keyslots_size":"16744448"}}`), &metadata); err != nil {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "vectors", "rootheader-v1.json"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	at(metadata, "tokens")["1"] = token("birch", "2", 3)
+	var metadata map[string]any
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		t.Fatal(err)
+	}
 	return metadata
 }
 
@@ -51,6 +43,44 @@ func rootImage(metadata map[string]any) []byte {
 
 func rootImageRaw(primary, secondary []byte) []byte {
 	return append(luksCopy("LUKS\xba\xbe", 0, 5, primary), luksCopy("SKUL\xba\xbe", luksMinHeader, 6, secondary)...)
+}
+
+// rootGuardImage is the shared vector's header as the on-disk bytes checkRootHeader reads them: the two 16 KiB copies
+// (the primary at 0, the secondary at luksMinHeader) with the metadata compact - how cryptsetup and e2e/lib/luks2edit.py
+// build it - on a disk that ends where the data segment would start.
+func rootGuardImage(t *testing.T) []byte {
+	t.Helper()
+	raw, err := json.Marshal(rootMetadata(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := rootImageRaw(raw, raw)
+	if len(image) != 2*luksMinHeader {
+		t.Fatalf("the header is %d bytes, not two %d-byte copies", len(image), luksMinHeader)
+	}
+	return image
+}
+
+// TestTheSharedVectorPassesTheGuardAndAEditedOneIsRefused runs the shape guard (rootheader.go, the one the
+// attach unit runs before any cryptsetup attach) on the ONE shared vector, as the e2e's (b) plant meets it: the
+// unedited header - the installer's shape - is accepted, and the same header with the data segment's cipher edited
+// to the kernel's pass-through (e2e/lib/luks2edit.py's edit, mirrored by editCipher) is refused, naming the cipher
+// field. checkRootHeader reads the two 16 KiB copies directly, so the image need not be padded to the data offset.
+func TestTheSharedVectorPassesTheGuardAndAEditedOneIsRefused(t *testing.T) {
+	if err := checkRootHeader(rootGuardImage(t)); err != nil {
+		t.Fatalf("the shared vector's header was refused by the guard: %v", err)
+	}
+	edited, old := editCipher(t, append([]byte{}, rootGuardImage(t)...), "null")
+	if old != rootCipher {
+		t.Fatalf("the vector's cipher was %q, not %s", old, rootCipher)
+	}
+	err := checkRootHeader(edited)
+	if err == nil {
+		t.Fatal("the null-cipher edit was accepted by the guard")
+	}
+	if !strings.Contains(err.Error(), "root volume unlock refused: LUKS2 header shape: segment cipher is not "+rootCipher) {
+		t.Fatalf("the refusal %q does not name the cipher field", err)
+	}
 }
 
 // writeRootDisk writes a disk that ends where its data segment would start.
