@@ -379,6 +379,29 @@ class VerdictUnchanged(unittest.TestCase):
                 self.assertEqual(events, ["diagnostics", "close"] if failed else ["close"])
         theft.passed, theft.failed = 0, 0
 
+    def test_an_interrupt_during_the_diagnostics_still_tears_down_and_then_propagates(self):
+        # Ctrl-C while a diagnostic subprocess waits raises KeyboardInterrupt, which no `except Exception` catches: the
+        # cluster's namespaces and the work directory must still go (the next run refuses leftovers), and the
+        # interrupt must still reach the caller afterwards
+        events = []
+
+        class cluster:
+            def sync_diagnostics(self, lines):
+                events.append("diagnostics")
+                raise KeyboardInterrupt
+
+            def close(self):
+                events.append("close")
+
+        theft.passed, theft.failed = 3, 1
+        try:
+            with unittest.mock.patch.object(theft, "sh", side_effect=lambda *args, **kwargs: events.append("rm")):
+                with self.assertRaises(KeyboardInterrupt):
+                    theft._teardown(cluster(), "/tmp/three-node-test")
+        finally:
+            theft.passed, theft.failed = 0, 0
+        self.assertEqual(events, ["diagnostics", "close", "rm"])
+
     def test_a_misbehaving_hook_never_changes_the_verdict_or_the_counts(self):
         for mode in ("works", "raises", "string", "none"):
             for failed in (0, 1, 2):
