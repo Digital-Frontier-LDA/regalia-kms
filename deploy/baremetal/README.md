@@ -762,7 +762,17 @@ the client are on the console with no kernel argument. It is not secret. When a 
   systemd unsealed), `ip`, `wg`, `nft`, the network drivers, and a crypttab with no active
   line. `regalia-cryptsetup-generator` (the client under another name) writes the unit that opens the root volume,
   by the LUKS2 UUID in the measured `regalia.site.cred`. Only a host shown to be before its genesis is opened by its
-  LUKS2 label, `regalia-root`; anything else refuses the boot. **The image holds nothing per host**, so one
+  LUKS2 label, `regalia-root`; anything else refuses the boot. Either way the disk is pinned once by its device
+  number, and its LUKS2 header is read once and must have the one shape `install-host.sh` writes (cipher, key size,
+  sector size, data offset, one segment, one digest, known tokens: `cmd/regalia-unlock/rootheader.go`). Anything else
+  refuses the boot before the attach and before any prompt, and names the field on the console. systemd-cryptsetup is
+  given the checked copy of the header, not the disk's. By the label, the boot is refused too if another disk present at
+  that moment carries the same LUKS2 label (a disk that cannot be read is named on the console, not counted), so remove an
+  old host's disk before the first boot. **What this does not stop:** it checks the header's shape, not whose volume
+  it is. A planted disk with the UUID (before genesis, the label) and exactly the installer's shape is still attached
+  and prompted for, and opens with a passphrase of its own; only binding the volume to its enrolled volume-key digest,
+  which is not built yet, would refuse it. The unlock client still reads its tokens from the disk itself, and nothing
+  authenticates the encrypted data. **The image holds nothing per host**, so one
   image has one PCR 11 for every host (it does pin one thing that is the same for every host of a
   deployment: the membership root it trusts, `/usr/lib/regalia/root-key.json`, a build input,
   `build-initrd.sh --root-key`, held byte for byte by the image's review, #156). What differs per host

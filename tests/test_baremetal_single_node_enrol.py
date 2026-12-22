@@ -57,6 +57,12 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
         heartbeat counter at 0 with no peer heartbeat, and the node's own first heartbeat is taken."""
         self.replacement()
 
+    def test_one_step_root_replacement_commits_and_signs_its_first_heartbeat(self):
+        """regalia-kms-0ws: the root retires the only node and enrols this TPM in its place in one step
+        (docs/design/single-node.md 4.1), commit starts the heartbeat counter at 0 with no peer heartbeat, and the node's
+        own first heartbeat is taken."""
+        self.replacement(one_step=True)
+
     def test_mutant_replacement_typed_for_another_node_is_refused_before_any_write(self):
         self.replacement("another-id")
 
@@ -371,10 +377,12 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                 self.assertEqual(here.anchor().record(), (1, digest))
                 self.assertEqual(handed, [None])
 
-    def replacement(self, mutant=None):
-        """Epoch 1: b alone (a fixture: not this TPM). Epoch 2, the owner's quorum: b REVOKED_STOLEN. Epoch 3, root-signed:
-        this TPM's node a, from its real bundle and activation (the genesis proposal's entry), b kept as its tombstone.
-        "gap": a root-signed epoch between the revocation and the enrolment; "another-id": --replace names another node."""
+    def replacement(self, mutant=None, one_step=False):
+        """Epoch 1: b alone (a fixture: not this TPM). With `one_step` (regalia-kms-0ws): epoch 2, root-signed: b RETIRED
+        and this TPM's node a ACTIVE in one step. Otherwise (regalia-kms-dx7.19): epoch 2, the owner's quorum: b
+        REVOKED_STOLEN; epoch 3, root-signed: this TPM's node a, from its real bundle and activation (the genesis
+        proposal's entry), b kept as its tombstone. "gap": a root-signed epoch between the revocation and the enrolment;
+        "another-id": --replace names another node."""
         from tests import test_baremetal_membership_v4 as v4
         from tests import test_baremetal_membership_v5 as v5
         p = self.prepare()
@@ -382,17 +390,23 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
         with open(p.candidate_path) as f:
             man = json.load(f)
         first = dict(copy.deepcopy(man), nodes=[v5.one("b", i=1)], **v5.alone("b"))
-        stolen = dict(copy.deepcopy(first), epoch=2, prev_digest=membership.digest(first), issued_at="2026-10-05T12:00:00Z",
-                      nodes=[v5.one("b", "REVOKED_STOLEN", i=1)])
-        chain = [tm.sign(first, tm.ROOT), v4.quorum(stolen, v5.O1)]          # the owner's card alone revokes it
-        previous = stolen
-        if mutant == "gap":
-            previous = dict(copy.deepcopy(stolen), epoch=3, prev_digest=membership.digest(stolen), issued_at="2026-10-06T12:00:00Z")
-            chain.append(tm.sign(previous, tm.ROOT))
-        third = dict(copy.deepcopy(man), epoch=previous["epoch"] + 1, prev_digest=membership.digest(previous),
-                     issued_at="2026-10-07T12:00:00Z", nodes=[copy.deepcopy(stolen["nodes"][0])] + man["nodes"])
-        chain.append(tm.sign(third, tm.ROOT))
-        self.assertEqual(membership.accept_chain(None, chain, p.root), third, "the chain itself is valid")
+        if one_step:
+            chain = [tm.sign(first, tm.ROOT)]
+            tip = dict(copy.deepcopy(man), epoch=2, prev_digest=membership.digest(first),
+                       issued_at="2026-10-05T12:00:00Z", nodes=[v5.one("b", "RETIRED", i=1)] + man["nodes"])
+            chain.append(tm.sign(tip, tm.ROOT))
+        else:
+            stolen = dict(copy.deepcopy(first), epoch=2, prev_digest=membership.digest(first), issued_at="2026-10-05T12:00:00Z",
+                          nodes=[v5.one("b", "REVOKED_STOLEN", i=1)])
+            chain = [tm.sign(first, tm.ROOT), v4.quorum(stolen, v5.O1)]          # the owner's card alone revokes it
+            previous = stolen
+            if mutant == "gap":
+                previous = dict(copy.deepcopy(stolen), epoch=3, prev_digest=membership.digest(stolen), issued_at="2026-10-06T12:00:00Z")
+                chain.append(tm.sign(previous, tm.ROOT))
+            tip = dict(copy.deepcopy(man), epoch=previous["epoch"] + 1, prev_digest=membership.digest(previous),
+                       issued_at="2026-10-07T12:00:00Z", nodes=[copy.deepcopy(stolen["nodes"][0])] + man["nodes"])
+            chain.append(tm.sign(tip, tm.ROOT))
+        self.assertEqual(membership.accept_chain(None, chain, p.root), tip, "the chain itself is valid")
         site, etc, example = self.site()
         handed, out = [], io.StringIO()
 
@@ -429,14 +443,14 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                 return installing(*args, **kw)
 
             with patch.object(enrol, "install_config", install_config):
-                self.assertEqual(commit("b"), (3, membership.digest(third)))
+                self.assertEqual(commit("b"), (2 if one_step else 3, membership.digest(tip)))
             with open(etc + "restore-pending") as f:
                 self.assertEqual(json.load(f)["schema"], "regalia.restore-pending/v1")
             self.assertIn("RESTORE-PENDING:", out.getvalue())
             self.assertEqual(handed, [None], "the policy-writing sync step receives no owner authorization")
             here = node.Node(node.load(etc + "node.json"))
-            self.assertEqual(here.store().load(), third)
-            self.assertEqual(here.anchor().record(), (3, membership.digest(third)))
+            self.assertEqual(here.store().load(), tip)
+            self.assertEqual(here.anchor().record(), (2 if one_step else 3, membership.digest(tip)))
             first_counter = enrol.Journal(self.dir, "a").get("heartbeat_first")
             self.assertEqual((first_counter["sequence"], first_counter["bootstrap"], first_counter["replacement"]), (0, False, True))
             self.assertIn("FIRST HEARTBEAT: sole-node replacement: the counter starts at 0; the node signs heartbeat 1 itself",
@@ -444,18 +458,18 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             self.assertEqual(node.heartbeat_counter(here.cfg, here.run).value(), 0)
 
             # the node's first heartbeat, signed by itself alone: its TPM signing key, its signing counter, its own freshness
-            self.assertEqual(beat.cosigners_needed(third), 0)
+            self.assertEqual(beat.cosigners_needed(tip), 0)
             now = int(time.time())
             freshness = heartbeat.Freshness(node.heartbeat_counter(here.cfg, here.run), lambda: (now, True), here.tpm_clock(),
                                             here.path("freshness.json"))
             signer, trail = node.node_beat_signer(here, pem_path=p.public), []
-            proposer = beat.Proposer("a", lambda: third, freshness, lambda: (now, True), signer,
+            proposer = beat.Proposer("a", lambda: tip, freshness, lambda: (now, True), signer,
                                      lambda *asked: self.fail("no other node is asked to co-sign"), trail.append)
-            envelope = proposer.propose(third, now)
-            self.assertEqual((envelope["heartbeat"]["epoch"], envelope["heartbeat"]["sequence"]), (3, 1))
+            envelope = proposer.propose(tip, now)
+            self.assertEqual((envelope["heartbeat"]["epoch"], envelope["heartbeat"]["sequence"]), (2 if one_step else 3, 1))
             self.assertEqual([s["party"] for s in envelope["signatures"]], ["a"])
-            self.assertEqual(heartbeat.verify(envelope, third)["sequence"], 1)
-            self.assertEqual((beat.held_sequence(freshness, third), freshness.counter.value(), signer.signed()), (1, 1, 1))
+            self.assertEqual(heartbeat.verify(envelope, tip)["sequence"], 1)
+            self.assertEqual((beat.held_sequence(freshness, tip), freshness.counter.value(), signer.signed()), (1, 1, 1))
             self.assertEqual(trail[-1]["outcome"], "ALLOW")
 
 

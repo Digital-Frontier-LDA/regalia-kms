@@ -99,7 +99,8 @@ class KilledInsideTheRetirement(unittest.TestCase):
         with open(self.img, 'wb') as f:
             f.truncate(32 << 20)
         fast = ['--pbkdf', 'pbkdf2', '--pbkdf-force-iterations', '1000']
-        self.cs('luksFormat', '--type', 'luks2', '--batch-mode', *fast, '--key-file', self.secret('installer'), self.img)
+        self.cs('luksFormat', '--type', 'luks2', '--cipher', 'aes-xts-plain64', '--key-size', '512', '--sector-size', '512', '--offset', '32768',
+                '--batch-mode', *fast, '--key-file', self.secret('installer'), self.img)
         self.cs('luksAddKey', '--batch-mode', *fast, '--key-file', self.secret('installer'), '--new-key-slot', '1', self.img, self.secret(OLD))
         self.cs('luksAddKey', '--batch-mode', *fast, '--key-file', self.secret('installer'), '--new-key-slot', '2', self.img, self.secret(NEW))
         subprocess.run([CRYPTSETUP, 'token', 'import', '--json-file', '-', self.img], input='{"type":"systemd-recovery","keyslots":["1"]}',
