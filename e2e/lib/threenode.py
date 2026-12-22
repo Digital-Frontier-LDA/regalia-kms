@@ -340,7 +340,11 @@ _SYNC_ERROR_CLASSES = ("OSError", "ValueError", "TimeoutError", "ConnectionError
                        # sync.py:704's `type(failure).__name__` from its `except (OSError, ValueError)` transport
                        # (the socket classes a transport raises, named instead of measured by length)
 _SYNC_EVENT_KINDS = ("sync-apply", "sync-heartbeat", "pull")   # the event names that reach a DENY (node.py's RoundLog)
-_SYNC_UNITS = tuple(UNIT_PREFIX + n + "-sync" for n in NAMES)  # the units this diagnostic reads
+# the units the journals this fixed vocabulary renders: the sync units the teardown diagnostic reads, and the
+# admission units the scenario-failure handler renders too (its journals carry the service's own free-form refusal
+# and audit lines, which match no template and are counted; only systemd's lifecycle lines for the unit render).
+_JOURNAL_UNITS = tuple(UNIT_PREFIX + n + suffix for n in NAMES for suffix in ("-sync", "-admission"))
+_SYNC_UNITS = tuple(u for u in _JOURNAL_UNITS if u.endswith("-sync"))
 _SYSTEMD_EXIT_CODES = ("exited", "killed", "dumped")
 _SYSTEMD_STATUS_WORDS = ("SUCCESS", "FAILURE")                # a clean exit's `status=N/WORD`
 _SYSTEMD_SIGNALS = ("KILL", "TERM", "ABRT", "SEGV", "BUS", "FPE", "ILL", "QUIT", "ALRM")   # a killed/dumped `signal=WORD`
@@ -375,13 +379,14 @@ def _ncap(words):
 # Every fixed-vocabulary value a template capture may hold: a member of one of the enumerations above, or digits
 # (checked separately in _journal_value_ok). Derived from the same tuples the patterns use, so the two cannot drift.
 _FIXED_JOURNAL_VALUES = (
-    set(_SYNC_NODE_IDS) | set(_SYNC_STATES) | set(_SYNC_ERROR_CLASSES) | set(_SYNC_EVENT_KINDS) | set(_SYNC_UNITS)
+    set(_SYNC_NODE_IDS) | set(_SYNC_STATES) | set(_SYNC_ERROR_CLASSES) | set(_SYNC_EVENT_KINDS) | set(_JOURNAL_UNITS)
     | set(_SYSTEMD_EXIT_CODES) | set(_SYSTEMD_STATUS_WORDS) | set(_SYSTEMD_SIGNALS)
     | set(_SYSTEMD_RESULTS) | set(_SYSTEMD_JOB_OUTCOMES) | set(_SITE_SHAPES) | set(_SITE_PROFILES) | {"none"})
 
-# the optional unit prefix on systemd's per-unit lines (journalctl -o cat, scoped to the sync unit already): the
-# sync unit's name, an optional '.service', a colon and a space — or nothing
-_UNIT_PREFIX = r"(?:" + _ncap(_SYNC_UNITS) + r"(?:\.service)?\:\ )?"
+# the optional unit prefix on systemd's per-unit lines (journalctl -o cat, scoped to the unit already): one of the
+# journal units' names (_JOURNAL_UNITS: the sync and the admission units), an optional '.service', a colon and a
+# space — or nothing
+_UNIT_PREFIX = r"(?:" + _ncap(_JOURNAL_UNITS) + r"(?:\.service)?\:\ )?"
 
 
 def _journal_value_ok(value):
@@ -456,7 +461,7 @@ _JOURNAL_TEMPLATES = (
      "Deactivated successfully."),
     # systemd's job line: `Job for <unit>.service failed.` (the follow-on "See systemctl status ... for details."
     # names a command and is a separate line: withheld)
-    (re.compile(r"^Job for " + _cap(_SYNC_UNITS) + r"\.service " + _cap(_SYSTEMD_JOB_OUTCOMES) + r"\.$"),
+    (re.compile(r"^Job for " + _cap(_JOURNAL_UNITS) + r"\.service " + _cap(_SYSTEMD_JOB_OUTCOMES) + r"\.$"),
      "Job for %s.service %s."),
 )
 
