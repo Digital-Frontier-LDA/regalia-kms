@@ -54,6 +54,19 @@ def exec_start(arguments="-config " + CONFIG, load="loaded"):
     binary = "/usr/sbin/regalia-kms"
     return ("ExecStart={ path=%s ; argv[]=%s %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; "
             "code=(null) ; status=0/0 }\nLoadState=%s\n" % (binary, binary, arguments, load))
+
+
+def exec_records(argvs, load="loaded"):
+    """What `systemctl show -p ExecStart,LoadState` prints for a unit whose ExecStart is several
+    commands (a drop-in adds one): one `{ path=... ; argv[]=... }` record per command, in order.
+    `argvs` may also be the whole `ExecStart=` value verbatim (an unterminated record: one systemd
+    could not close), with LoadState kept on its own line either way."""
+    if isinstance(argvs, str):
+        return argvs + "\nLoadState=" + load + "\n"
+    binary = "/usr/sbin/regalia-kms"
+    records = "".join("{ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; "
+                      "code=(null) ; status=0/0 } " % (binary, command) for command in argvs)
+    return "ExecStart=" + records + "\nLoadState=" + load + "\n"
 # What `systemctl show` prints for a unit that sets none of this (measured, systemd 257).
 UNSET_BOUNDING_SET = ("cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid "
                       "cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin "
@@ -526,6 +539,55 @@ class OSProbeTests(unittest.TestCase):
         host.files["/etc/other.json"] = json.dumps(dict(ADMISSION, runtime_admission="disabled-for-lab"))
         host.commands[EXEC_SHOW] = exec_start("-config /etc/other.json")
         self.assertFalse(measure(host)["kms_runtime_admission_required"]["value"])
+
+    def test_the_exec_start_must_name_exactly_one_command_that_systemd_could_not_have_rewritten(self):
+        """daemon_config reads the configuration from the unit's ExecStart, but `systemctl show` reports
+        EVERY ExecStart command as its own `{ path=... ; argv[]=... ; ... }` record: a drop-in can add one,
+        and it runs before or beside the unit's own. What the probe must judge is the command that runs the
+        daemon, and when there is more than one such command (or none at all) it cannot tell which. A
+        specifier or an escape left in the path it prints means systemd could not tell what runs either.
+        Each of those is a refusal, not a guess, and the one that breaks it says so. A unit started by one
+        command is still read as before."""
+        cases = (
+            ("two commands, each with its own -config",
+             ("/usr/sbin/regalia-kms -config /etc/other.json", "/usr/sbin/regalia-kms -config " + CONFIG),
+             "more than one ExecStart command"),
+            ("-config only in the second command",
+             ("/usr/sbin/regalia-kms -listen 127.0.0.1:8443", "/usr/sbin/regalia-kms -config " + CONFIG),
+             "more than one ExecStart command"),
+            ("a specifier systemd cannot expand",
+             ("/usr/sbin/regalia-kms -config /etc/%i.json",),
+             "unexpanded specifier in the -config path"),
+            ("an escape systemd did not resolve",
+             ("/usr/sbin/regalia-kms -config /etc/con\\u0066ig.json",),
+             "backslash escape in the -config path"),
+            ("no record at all",
+             (),
+             "no ExecStart record"),
+            # The record never closed: its argv runs on to the end of the value, and the command after it,
+            # if systemd printed one, would belong to a record that is not there.
+            ("an unterminated record",
+             "ExecStart={ path=/usr/sbin/regalia-kms ; argv[]=/usr/sbin/regalia-kms -config " + CONFIG,
+             "ExecStart record is not closed"),
+        )
+        for label, records, reason in cases:
+            with self.subTest(label):
+                host = FakeHost()
+                host.commands[EXEC_SHOW] = exec_records(records)
+                results = measure(host)
+                self.assertFalse(results["kms_runtime_admission_required"]["value"])
+                self.assertIn(reason, results["kms_runtime_admission_required"]["why"])
+                # The other control reads the same file: when ExecStart cannot be judged it fails for the
+                # same reason, and nothing else is affected.
+                self.assertEqual(results["kms_opensc_leaves_piv_cards"]["value"], reason not in results["kms_opensc_leaves_piv_cards"]["why"])
+                self.assertTrue(all(v["value"] for k, v in results.items()
+                                    if k not in ("kms_runtime_admission_required", "kms_opensc_leaves_piv_cards")))
+        # The one command the unit runs, spelled the ways the daemon accepts the flag, still passes.
+        for arguments in ("-config " + CONFIG, "--config " + CONFIG, "-config=" + CONFIG, "--config=" + CONFIG):
+            with self.subTest(arguments=arguments):
+                host = FakeHost()
+                host.commands[EXEC_SHOW] = exec_start(arguments)
+                self.assertTrue(measure(host)["kms_runtime_admission_required"]["value"])
 
     def test_a_stopped_service_cannot_prove_its_capabilities_or_its_confinement(self):
         for pid in ("MainPID=0\n", "MainPID=\n", ""):
