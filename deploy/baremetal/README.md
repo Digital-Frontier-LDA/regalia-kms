@@ -204,8 +204,9 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   whose `dm/name` is `usr` and whose `dm/uuid` starts with `CRYPT-VERITY-`, failing closed on none, on several, on an
   unreadable file, on another mount at `/sys`, or on any mount below `/sys` but under `/sys/kernel/`, `/sys/fs/` and
   `/sys/firmware/`, the kernel filesystems' places; not `/dev/mapper/usr`'s number, which root can repoint) — on anything
-  mounted under it, on any other mount that is not `noexec` (read-only or not, a `hugetlbfs` mount included: the image
-  masks systemd's `dev-hugepages.mount`, which would mount one without `noexec`; the kernel's pseudo-filesystems
+  mounted under it, on any other mount that is not `noexec` (read-only or not, the `/run/lock` tmpfs — systemd's own
+  `run-lock.mount`, given `noexec` by the image's `run-lock.mount.d` drop-in — and a `hugetlbfs` mount included: the
+  image masks systemd's `dev-hugepages.mount`, which would mount one without `noexec`; the kernel's pseudo-filesystems
   aside), and on any TCP or UDP listener outside the allowlist in the host's own tables, or any listener at all in a
   second network namespace (read through `/proc/<pid>/net` too). It does not read unit files: a unit with no binary behind it is not caught by
   this probe (regalia-kms-nsvv). `noexec` has three limits (`SSH.md`): an interpreter runs a script from such a mount

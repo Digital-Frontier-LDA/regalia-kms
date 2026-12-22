@@ -22,9 +22,10 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
   failing closed on none, on several, on an unreadable file, or on any other mount at or below `/sys`, and taking no
   number from `/dev/mapper/usr` (a udev symlink in the writable devtmpfs, which root can repoint) nor from the source
   text a mount may choose), when anything is mounted under it, when any other mount lacks `noexec`, read-only or not
-  (including `devtmpfs`, `/tmp` and any `hugetlbfs` mount: the image masks systemd's `dev-hugepages.mount`, which would
-  mount one without `noexec`; only the kernel's pseudo-filesystems that cannot store user-written regular files are
-  left out),
+  (including `devtmpfs`, `/tmp` and the `/run/lock` tmpfs — systemd's own `run-lock.mount`, which the image's
+  `run-lock.mount.d` drop-in gives `noexec` — and any `hugetlbfs` mount: the image masks systemd's
+  `dev-hugepages.mount`, which would mount one without `noexec`; only the kernel's pseudo-filesystems that cannot
+  store user-written regular files are left out),
   or when `ss -Hltnu` / `/proc/net/{tcp,udp}{,6}` shows any listener outside the `/etc/regalia/site.json` allowlist, the
   probe is not in PID 1's `mnt`, `net` and `pid` namespaces or `/proc` is not the host's own procfs (told by the inode the
   kernel fixes for the first PID namespace), or any non-root network namespace holds a listener (allowlisted
