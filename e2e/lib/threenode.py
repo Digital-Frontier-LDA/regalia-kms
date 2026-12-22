@@ -2386,7 +2386,8 @@ class Cluster:
             f.truncate(32 * 1024 * 1024)
         loop = sh("losetup", "--find", "--show", str(image)).stdout.strip()
         self.loops[name] = loop
-        sh("cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", loop, input=RECOVERY.decode())
+        sh("cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+           "--batch-mode", *unlock.PBKDF, "--key-file", "-", loop, input=RECOVERY.decode())
         uuid = sh("cryptsetup", "luksUUID", loop).stdout.strip().lower()
         device = root_device_for_uuid(uuid)
         sh("udevadm", "settle", "--timeout=10", check=False)

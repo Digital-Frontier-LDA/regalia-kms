@@ -110,7 +110,8 @@ out="$(policy)" && [ -s "$POLICY" ] && P "the policy is made and its digest writ
 NV="$(nv)"
 grep -qi "$(printf '0x%x' "${NV:-0}" 2>/dev/null)" <<< "$(tpm2_getcap handles-nv-index 2>/dev/null)" && P "that NV index exists in the TPM" || F "no NV index $NV in the TPM: $(tpm2_getcap handles-nv-index 2>&1 | tr '\n' ' ')"
 truncate -s 32M "$W/luks.img"; (umask 077; head -c 32 /dev/urandom | base64 > "$W/key")
-cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "$W/key" "$W/luks.img" >/dev/null 2>&1 || F "luksFormat failed"
+cryptsetup luksFormat -q --type luks2 --cipher aes-xts-plain64 --key-size 512 --sector-size 512 --offset 32768 \
+  --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file "$W/key" "$W/luks.img" >/dev/null 2>&1 || F "the volume was not formatted"
 out="$("$ENROLL" --unlock-key-file="$W/key" --tpm2-device="$D" --tpm2-pcrlock="$POLICY" --tpm2-pcrs= "$W/luks.img" 2>&1)" \
   && P "enrolled: $(tail -1 <<< "$out")" || F "systemd-cryptenroll failed: $out"
 token="$(cryptsetup luksDump --dump-json-metadata "$W/luks.img" 2>/dev/null | python3 -I -c 'import json,sys

@@ -756,7 +756,8 @@ class Disk(Case):
         os.makedirs(os.path.dirname(self.disk))
         with open(self.disk, "wb") as f:
             f.truncate(32 * 1024 * 1024)
-        self.cs(["luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.disk], RECOVERY)
+        self.cs(["luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+                 "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.disk], RECOVERY)
         self.cs(["token", "import", "--json-file", "-", self.disk], b'{"type":"systemd-recovery","keyslots":["0"]}')
         self.local = os.urandom(32)
         self.given = []
@@ -1402,7 +1403,8 @@ class OnSwtpm(unittest.TestCase):
 
     def test_the_owner_unlocks_the_single_node_host_and_the_tpm_alone_never_does(self):
         cs = lambda args, stdin=None: self.assertEqual(run(["cryptsetup", *args], input=stdin, capture_output=True).returncode, 0, args)  # noqa: E731
-        cs(["luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.device], RECOVERY)
+        cs(["luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+            "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.device], RECOVERY)
         cs(["token", "import", "--json-file", "-", self.device], b'{"type":"systemd-recovery","keyslots":["0"]}')
         local = os.urandom(32)
         sealed = unlock.seal_local(local, pcrs="7", tpm2_device=self.tcti["a"], run=run)
