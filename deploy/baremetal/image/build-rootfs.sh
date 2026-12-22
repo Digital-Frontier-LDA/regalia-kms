@@ -428,6 +428,7 @@ echo "### the units the image starts, enabled under /usr ($ENABLED)"
 ENABLE_SPEC="$(python3 -I - "$ENABLED" <<'PY'
 import re, sys
 UNIT, TARGET = re.compile(r"[a-zA-Z0-9:_.\\-]+(@[a-zA-Z0-9:_.\\-]*)?\.(service|socket|timer|path|target)"), re.compile(r"[a-z0-9-]+\.target")
+MASKED = re.compile(r"[a-zA-Z0-9:_.\\-]+(@[a-zA-Z0-9:_.\\-]*)?\.(service|socket|timer|path|target|mount)")      # a mount unit only here
 sections, section = {"enabled": "ENABLE", "alias": "ALIAS", "dropped": "DROP", "per-host": "ENABLE", "masked": "MASK"}, None
 WIDTH = {"per-host": 4, "masked": 2}
 for number, raw in enumerate(open(sys.argv[1]), 1):
@@ -442,7 +443,7 @@ for number, raw in enumerate(open(sys.argv[1]), 1):
         continue
     fields = [f.strip() for f in line.split("|")]
     if section == "masked":
-        if len(fields) != 2 or not fields[1] or not UNIT.fullmatch(fields[0]):
+        if len(fields) != 2 or not fields[1] or not MASKED.fullmatch(fields[0]):
             raise SystemExit("units-enabled.txt line %d: not 'unit | why'" % number)
         print("MASK", fields[0], "-")
         continue

@@ -95,8 +95,9 @@ regalia-kms-r1s.12). Administration goes through the console or the iLO and the 
                               /proc/cmdline matches veritysetup status usr, verified; the one mount at /usr, ro, of the
                               whole filesystem, on the device number device-mapper's own "usr" carries — the dev file
                               of the one /sys/class/block/dm-*/ whose dm/name is "usr" and whose dm/uuid starts with
-                              CRYPT-VERITY-, refused when there is none, several, an unreadable file, or a mount over
-                              /sys or over them — not udev's /dev/mapper/usr, which root can repoint), nothing is
+                              CRYPT-VERITY-, refused when there is none, several, an unreadable file, another mount at
+                              /sys, or any mount below it but under /sys/kernel/, /sys/fs/ and /sys/firmware/ —
+                              not udev's /dev/mapper/usr, which root can repoint), nothing is
                               mounted under it, every other mount that is not a kernel pseudo-filesystem is noexec,
                               read-only or not (hugetlbfs is among the mounts held to it), and the probe sees PID 1's
                               mount namespace; (C3) ss -Hltnu (TCP and UDP, IPv4 and IPv6) and /proc/net/{tcp,udp}{,6}
@@ -246,14 +247,6 @@ class Host:
             return []
         except OSError:
             return None
-
-    def block_device(self, path):
-        """The "major:minor" of the block device a path leads to, as mountinfo writes it, or None when there is none to read."""
-        try:
-            st = os.stat(path)
-        except OSError:
-            return None
-        return "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev)) if stat.S_ISBLK(st.st_mode) else None
 
     def namespace(self, path):
         """The identity of the namespace a /proc/<pid>/ns/ link leads to, (device, inode), or None when it cannot be read."""
@@ -1061,14 +1054,17 @@ NODE_EXPORTER_PORT = 9100
 ETCD_PORTS = (2380,)                # etcd's peer port (etcdconf.PEER_PORT); its clients use a unix socket, so 2379 is nobody's
 # Kernel pseudo-filesystems that cannot store user-written regular files (devtmpfs CAN hold regular files,
 # so it is NOT skipped here and must be mounted noexec by the image). hugetlbfs is not in this set: it DOES
-# hold regular files, written through mmap, and systemd's usual /dev/hugepages is not mounted noexec, so a
-# hugetlbfs mount is held to noexec like any other. The image mounts none (its sysctl file tunes no
-# hugepages), so a running host that does fails the control (round 13: it was once exempt on a false premise).
+# hold regular files, written through mmap, so a hugetlbfs mount is held to noexec like any other. systemd's
+# dev-hugepages.mount would mount one without noexec at every boot: the image masks that unit
+# (image/units-enabled.txt, [masked]; nothing here uses huge pages), so a clean host has none.
 PSEUDO_FS_TYPES = frozenset({
     "proc", "sysfs", "cgroup", "cgroup2", "devpts", "securityfs", "pstore", "efivarfs",
     "configfs", "debugfs", "tracefs", "bpf", "mqueue", "autofs", "fusectl", "binfmt_misc",
     "rpc_pipefs", "nsfs", "sockfs", "pipefs", "anon_inodefs", "selinuxfs",
 })
+# Where the kernel's own filesystems are mounted below /sys: securityfs, debugfs, tracefs and configfs under /sys/kernel,
+# cgroup2, pstore, bpf, fusectl and selinuxfs under /sys/fs, efivarfs under /sys/firmware/efi. No other mount belongs there.
+SYSFS_MOUNT_PLACES = ("/sys/kernel/", "/sys/fs/", "/sys/firmware/")
 # the listeners as the kernel holds them, beside ss's answer: table -> protocol
 PROC_NET_TABLES = {"/proc/net/tcp": "tcp", "/proc/net/tcp6": "tcp", "/proc/net/udp": "udp", "/proc/net/udp6": "udp"}
 # each table's header: the kernel spells the remote column rem_address for IPv4 and remote_address for IPv6 (#791)
@@ -1200,21 +1196,19 @@ def _not_the_hosts_mounts(host):
     return found
 
 
-def _mounts_hiding_sysfs(mounts, paths):
-    """Why the `paths`, which live in the host's own sysfs, are not shown to be the host's, or []. The one
-    sysfs mount at /sys is what they live in: any other mount at /sys, or a mount over any of the paths, hides
-    them — root, with a writable mount table, can plant the reference the probe would otherwise read."""
+def _mounts_hiding_sysfs(mounts):
+    """Why device-mapper's files in sysfs are not shown to be the host's, or []. They live in the one sysfs mount at /sys:
+    any other mount at /sys, or one below it outside SYSFS_MOUNT_PLACES, may hide them — root, with a writable mount
+    table, can plant the reference the probe would otherwise read. No mountpoint is compared with the paths the probe
+    reads: /sys/class/block/dm-N is a symlink, and mountinfo names what it leads to, under /sys/devices."""
     on_sys = [m for m in mounts if m.mountpoint == "/sys"]
     if len(on_sys) != 1 or on_sys[0].fstype != "sysfs":
         return ["/sys is not one sysfs mount (there: %s), so device-mapper's own files in it cannot be trusted"
                 % (", ".join(m.fstype for m in on_sys) or "nothing")]
-    # Only a mount nested inside the /sys sysfs mount can sit on top of these files; an ancestor such as / is
-    # under it, not over it, and the /sys sysfs mount itself is the one that holds them.
     hiding = sorted({m.mountpoint for m in mounts
-                     if m is not on_sys[0] and m.mountpoint.startswith("/sys/")
-                     and (m.mountpoint in paths or any(p.startswith(m.mountpoint + "/") for p in paths))})
+                     if m.mountpoint.startswith("/sys/") and not m.mountpoint.startswith(SYSFS_MOUNT_PLACES)})
     if hiding:
-        return ["a mount over device-mapper's own files in /sys: " + ", ".join(hiding)]
+        return ["a mount below /sys that is not under /sys/kernel/, /sys/fs/ or /sys/firmware/: " + ", ".join(hiding)]
     return []
 
 
@@ -1222,21 +1216,17 @@ def _usr_verity_reference(host, mounts):
     """(device, problems): the number device-mapper itself reports for the name "usr" — the dev file of the one
     /sys/class/block/dm-*/ whose dm/name is "usr" and whose dm/uuid starts with CRYPT-VERITY- — or (None, why the
     reference cannot be established). The number is never taken from /dev/mapper/usr: that is a udev symlink in the
-    writable devtmpfs, repointable by root, and whoever replaced /usr supplies it too (round 13, the B2 variant).
-    Every read that does not answer fails closed: none, several, an unreadable file, or a mount over them."""
+    writable devtmpfs, repointable by root, and whoever replaced /usr supplies it too.
+    It fails closed on none, several, an unreadable file, or a mount that may hide them (_mounts_hiding_sysfs)."""
     if mounts is None:
         return None, [f"{MOUNTINFO} cannot be parsed, so whether a mount hides device-mapper's own files cannot be checked"]
-    problems = _mounts_hiding_sysfs(mounts, ("/sys/class/block",))
+    problems = _mounts_hiding_sysfs(mounts)
     if problems:
         return None, problems
     listing = host.entries("/sys/class/block")
     if listing is None:
         return None, ["/sys/class/block cannot be listed: device-mapper's devices are unknown"]
     dm_devices = [entry for entry in listing if re.fullmatch(r"dm-[0-9]+", entry)]
-    problems = _mounts_hiding_sysfs(mounts, [f"/sys/class/block/{name}/{field}"
-                                             for name in dm_devices for field in ("dm/name", "dm/uuid", "dev")])
-    if problems:
-        return None, problems
     candidates = []
     for name in dm_devices:
         base = f"/sys/class/block/{name}"
@@ -1370,7 +1360,7 @@ def _allowlisted_listeners(host):
 def _kernel_listeners(host, table, proto, allowed):
     """The rows of one kernel TCP or UDP table that listen on an unallowlisted port, or why the table is not a table. A TCP
     socket listens in state 0A; UDP has no such state, so any bound socket listens unless it is connected to a peer (01).
-    A header with no rows is a valid empty address family; a blank or malformed table is not one (#791 review, MUST 3)."""
+    A header with no rows is a valid empty address family; a blank or malformed table is not one."""
     text = host.read(table)
     if text is None:
         return ["%s cannot be read" % table]
@@ -1457,11 +1447,10 @@ def _check_listeners_and_netns(host):
         else:
             found += [f"listener in non-root network namespace {ns} (pid {pid}): {line.strip()}" for line in out.splitlines() if line.strip()]
         # An ss there is one process's view of the namespace. The kernel's own tables of that namespace,
-        # read through /proc/<pid>/net, are read beside it, as the host's are, against the host's allowlist:
-        # an ss that exits 0 and prints nothing is not silence (round 13). The ss side above is stricter —
-        # any listener there, allowlisted or not, is a finding; this catches what that ss does not show.
+        # read through /proc/<pid>/net, are read beside it, as the host's are: an ss that exits 0 and prints
+        # nothing is not silence. The site's allowlist is for the host's namespace, so here nothing is allowlisted.
         for table, proto in PROC_NET_TABLES.items():
-            found += _kernel_listeners(host, f"/proc/{pid}/net/{os.path.basename(table)}", proto, allowed)
+            found += _kernel_listeners(host, f"/proc/{pid}/net/{os.path.basename(table)}", proto, set())
     return found
 
 

@@ -17,16 +17,18 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
   one the tip of this node's membership chain commits to, that tip signed from the pinned root and recorded by the
   host's TPM: a file alone approves nothing), when that `/usr` is not the one mount there, of the whole filesystem,
   read-only, on the device number device-mapper's own `usr` carries — the `dev` file of the one `/sys/class/block/dm-*/`
-  whose `dm/name` is `usr` and whose `dm/uuid` starts with `CRYPT-VERITY-`, with no mount over them — the check failing
-  closed on none, on several, on an unreadable file, or on such a mount, and taking no number from `/dev/mapper/usr` (a
-  udev symlink in the writable devtmpfs, which root can repoint) nor from the source text a mount may choose), when
-  anything is mounted under it, when any other mount lacks `noexec`, read-only or not (including `devtmpfs`, `/tmp` and
-  a `hugetlbfs` mount: the image mounts no hugetlbfs, so any one on the host is held to `noexec` like the rest; only the
-  kernel's pseudo-filesystems that cannot store user-written regular files are left out),
+  whose `dm/name` is `usr` and whose `dm/uuid` starts with `CRYPT-VERITY-`, with one sysfs at `/sys` and no mount below
+  `/sys` but under `/sys/kernel/`, `/sys/fs/` and `/sys/firmware/`, where the kernel's own filesystems sit — the check
+  failing closed on none, on several, on an unreadable file, or on any other mount at or below `/sys`, and taking no
+  number from `/dev/mapper/usr` (a udev symlink in the writable devtmpfs, which root can repoint) nor from the source
+  text a mount may choose), when anything is mounted under it, when any other mount lacks `noexec`, read-only or not
+  (including `devtmpfs`, `/tmp` and any `hugetlbfs` mount: the image masks systemd's `dev-hugepages.mount`, which would
+  mount one without `noexec`; only the kernel's pseudo-filesystems that cannot store user-written regular files are
+  left out),
   or when `ss -Hltnu` / `/proc/net/{tcp,udp}{,6}` shows any listener outside the `/etc/regalia/site.json` allowlist, the
   probe is not in PID 1's `mnt`, `net` and `pid` namespaces or `/proc` is not the host's own procfs (told by the inode the
-  kernel fixes for the first PID namespace), or any non-root network namespace holds a listener (checked by that
-  namespace's own `ss` and the kernel's tables read through `/proc/<pid>/net`, as the host's are).
+  kernel fixes for the first PID namespace), or any non-root network namespace holds a listener (allowlisted
+  port or not; checked by that namespace's own `ss` and the kernel's tables read through `/proc/<pid>/net`).
 
   A renamed daemon inside `/usr` is a supply-chain case, not a runtime probe concern: `/usr` is built only from
   `packages.txt` and reviewed commits, sealed by dm-verity, and bound to the approved release by code review, the
