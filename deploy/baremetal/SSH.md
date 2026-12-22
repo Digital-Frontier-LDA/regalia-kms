@@ -15,28 +15,41 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
   disk or `PATH` (OpenSSH, Dropbear, TinySSH, lsh, shellinabox, telnetd, rshd), when `/usr` is not an active,
   verified dm-verity mount matching `/proc/cmdline`'s `usrhash=` and the ceremony-approved measurements document (the
   one the tip of this node's membership chain commits to, that tip signed from the pinned root and recorded by the
-  host's TPM: a file alone approves nothing), when that `/usr` is not the one mount there (known by its device number,
-  not by the source text a mount may choose) or anything is mounted under it, when any other mount lacks `noexec`,
-  read-only or not (including `devtmpfs` and `/tmp`; only the kernel's pseudo-filesystems are left out),
+  host's TPM: a file alone approves nothing), when that `/usr` is not the one mount there, of the whole filesystem,
+  read-only, on the device number device-mapper's own `usr` carries — the `dev` file of the one `/sys/class/block/dm-*/`
+  whose `dm/name` is `usr` and whose `dm/uuid` starts with `CRYPT-VERITY-`, with no mount over them — the check failing
+  closed on none, on several, on an unreadable file, or on such a mount, and taking no number from `/dev/mapper/usr` (a
+  udev symlink in the writable devtmpfs, which root can repoint) nor from the source text a mount may choose), when
+  anything is mounted under it, when any other mount lacks `noexec`, read-only or not (including `devtmpfs`, `/tmp` and
+  a `hugetlbfs` mount: the image mounts no hugetlbfs, so any one on the host is held to `noexec` like the rest; only the
+  kernel's pseudo-filesystems that cannot store user-written regular files are left out),
   or when `ss -Hltnu` / `/proc/net/{tcp,udp}{,6}` shows any listener outside the `/etc/regalia/site.json` allowlist, the
   probe is not in PID 1's `mnt`, `net` and `pid` namespaces or `/proc` is not the host's own procfs (told by the inode the
-  kernel fixes for the first PID namespace), or any non-root network namespace holds a listener.
+  kernel fixes for the first PID namespace), or any non-root network namespace holds a listener (checked by that
+  namespace's own `ss` and the kernel's tables read through `/proc/<pid>/net`, as the host's are).
 
   A renamed daemon inside `/usr` is a supply-chain case, not a runtime probe concern: `/usr` is built only from
   `packages.txt` and reviewed commits, sealed by dm-verity, and bound to the approved release by code review, the
   reproducible build, dm-verity verification, and the probe's `usrhash` check against the root-signed measurements
-  document.
+  document. Nor is any in-host check final against root: a replaced `/usr` also supplies the probe's own programs
+  (the probe runs from the image), so whoever replaced it replaces the reads with it; what the measurement rests on
+  is the ceremony-approved `usrhash` and the signed evidence, not the probe's own view of the host.
 
   The probe is a point-in-time measurement that reports the mount table and namespaces as measured. It does not cover
   an executable remount or read-only exec alias made after the probe runs, nor a network namespace held only by a
   thread or socket without a process leader, both of which require runtime root.
 
-  Two limits of `noexec` itself. It stops the kernel from executing a file, not a program from reading one: an
+  Three limits of `noexec` itself. It stops the kernel from executing a file, not a program from reading one: an
   interpreter runs a script kept on a `noexec` mount such as `/var`, so only the listener check covers a server
-  written as a script. And the probe reads the host's mount table, not every process's: a mount namespace cloned before
-  `regalia-mount-noexec.service` remounts `/`, `/run`, `/dev/shm` and `/dev` keeps its executable copies of them, because
-  a remount's flags do not propagate. The unit runs before `sysinit.target`, but not before every early service
-  (journald, udevd).
+  written as a script. That listener check is bounded to TCP and UDP by protocol and port: it does not reach an SCTP,
+  raw or packet socket, a connected UDP socket, an outbound connection, or a listener on an allowlisted port whose own
+  service is not running (the firewall comparison is a separate control and limits several of these). And the probe
+  reads the host's mount table, not every process's: a mount namespace cloned before `regalia-mount-noexec.service`
+  remounts `/`, `/run`, `/dev/shm` and `/dev` keeps its executable copies of them, because a remount's flags do not
+  propagate; another process's private mount namespace, created at any time, is not read, so an executable mount of
+  its own is not measured. The unit runs before `sysinit.target`, but not before every early service (journald,
+  udevd). And an executable in a memfd is on no listed mount at all, so `noexec` does not stop it either: a script on
+  a `noexec` mount can load a native server that way, and the listener check covers it as it covers a script.
 - **Administration** goes through the console or the iLO, and through the owner-run flows (the ceremonies,
   `enrol`, `site-advance`, the recovery runbooks). Some text written before the ruling still reaches a host over SSH:
   `drill.py`'s partition drill (`ssh_runner`) and the chain copy in `MEMBERSHIP-RECOVERY.md`. Both are now marked:

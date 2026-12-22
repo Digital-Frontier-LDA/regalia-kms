@@ -92,14 +92,19 @@ regalia-kms-r1s.12). Administration goes through the console or the iLO and the 
                               (C1) no remote-shell server package (openssh-server, dropbear, tinyssh,
                               lsh-server, ...) in the host's dpkg database (/usr/lib/sysimage/dpkg/status) and no
                               remote-shell binary on the host; (C2) /usr is the verity-protected image (usrhash= on
-                              /proc/cmdline matches veritysetup status usr, verified; the one mount at /usr, ro, on
-                              /dev/mapper/usr's device number), nothing is mounted under it, every other mount that is
-                              not a kernel pseudo-filesystem is noexec, read-only or not, and the probe sees PID 1's
+                              /proc/cmdline matches veritysetup status usr, verified; the one mount at /usr, ro, of the
+                              whole filesystem, on the device number device-mapper's own "usr" carries — the dev file
+                              of the one /sys/class/block/dm-*/ whose dm/name is "usr" and whose dm/uuid starts with
+                              CRYPT-VERITY-, refused when there is none, several, an unreadable file, or a mount over
+                              /sys or over them — not udev's /dev/mapper/usr, which root can repoint), nothing is
+                              mounted under it, every other mount that is not a kernel pseudo-filesystem is noexec,
+                              read-only or not (hugetlbfs is among the mounts held to it), and the probe sees PID 1's
                               mount namespace; (C3) ss -Hltnu (TCP and UDP, IPv4 and IPv6) and /proc/net/{tcp,udp}{,6}
                               show only the site.json allowlisted listeners, and the host has a single network
-                              namespace (or every extra netns has no listeners). Any read that does not answer fails
-                              closed. The STAGING image variant carries a key-only operator sshd (image/staging/): it
-                              fails this control by design and names the variant in its reason
+                              namespace (or every extra netns, read beside its ss through the kernel's own tables of
+                              that namespace, has no listeners). Any read that does not answer fails closed. The
+                              STAGING image variant carries a key-only operator sshd (image/staging/): it fails this
+                              control by design and names the variant in its reason
 
 Standard library only, but for the membership chain's verification (Host.approved_usrhashes), which needs cryptography.
 """
@@ -1051,15 +1056,17 @@ ANCHOR_INDEX = 0x1500016            # the membership anchor's NV index, the one 
 # namespace gets one from another range, so a process can tell by it that it is in the host's, whatever /proc shows.
 INIT_PID_NS_INODE = 0xEFFFFFFC
 MOUNTINFO = "/proc/self/mountinfo"
-USR_MAPPING = "/dev/mapper/usr"     # the verity device the initrd opens for /usr: the one "veritysetup status usr" judges
 SSH_PORT = 22
 NODE_EXPORTER_PORT = 9100
 ETCD_PORTS = (2380,)                # etcd's peer port (etcdconf.PEER_PORT); its clients use a unix socket, so 2379 is nobody's
 # Kernel pseudo-filesystems that cannot store user-written regular files (devtmpfs CAN hold regular files,
-# so it is NOT skipped here and must be mounted noexec by the image).
+# so it is NOT skipped here and must be mounted noexec by the image). hugetlbfs is not in this set: it DOES
+# hold regular files, written through mmap, and systemd's usual /dev/hugepages is not mounted noexec, so a
+# hugetlbfs mount is held to noexec like any other. The image mounts none (its sysctl file tunes no
+# hugepages), so a running host that does fails the control (round 13: it was once exempt on a false premise).
 PSEUDO_FS_TYPES = frozenset({
     "proc", "sysfs", "cgroup", "cgroup2", "devpts", "securityfs", "pstore", "efivarfs",
-    "configfs", "debugfs", "tracefs", "bpf", "mqueue", "hugetlbfs", "autofs", "fusectl", "binfmt_misc",
+    "configfs", "debugfs", "tracefs", "bpf", "mqueue", "autofs", "fusectl", "binfmt_misc",
     "rpc_pipefs", "nsfs", "sockfs", "pipefs", "anon_inodefs", "selinuxfs",
 })
 # the listeners as the kernel holds them, beside ss's answer: table -> protocol
@@ -1193,20 +1200,81 @@ def _not_the_hosts_mounts(host):
     return found
 
 
-def _usr_mount(host, usr_mounts):
+def _mounts_hiding_sysfs(mounts, paths):
+    """Why the `paths`, which live in the host's own sysfs, are not shown to be the host's, or []. The one
+    sysfs mount at /sys is what they live in: any other mount at /sys, or a mount over any of the paths, hides
+    them — root, with a writable mount table, can plant the reference the probe would otherwise read."""
+    on_sys = [m for m in mounts if m.mountpoint == "/sys"]
+    if len(on_sys) != 1 or on_sys[0].fstype != "sysfs":
+        return ["/sys is not one sysfs mount (there: %s), so device-mapper's own files in it cannot be trusted"
+                % (", ".join(m.fstype for m in on_sys) or "nothing")]
+    # Only a mount nested inside the /sys sysfs mount can sit on top of these files; an ancestor such as / is
+    # under it, not over it, and the /sys sysfs mount itself is the one that holds them.
+    hiding = sorted({m.mountpoint for m in mounts
+                     if m is not on_sys[0] and m.mountpoint.startswith("/sys/")
+                     and (m.mountpoint in paths or any(p.startswith(m.mountpoint + "/") for p in paths))})
+    if hiding:
+        return ["a mount over device-mapper's own files in /sys: " + ", ".join(hiding)]
+    return []
+
+
+def _usr_verity_reference(host, mounts):
+    """(device, problems): the number device-mapper itself reports for the name "usr" — the dev file of the one
+    /sys/class/block/dm-*/ whose dm/name is "usr" and whose dm/uuid starts with CRYPT-VERITY- — or (None, why the
+    reference cannot be established). The number is never taken from /dev/mapper/usr: that is a udev symlink in the
+    writable devtmpfs, repointable by root, and whoever replaced /usr supplies it too (round 13, the B2 variant).
+    Every read that does not answer fails closed: none, several, an unreadable file, or a mount over them."""
+    if mounts is None:
+        return None, [f"{MOUNTINFO} cannot be parsed, so whether a mount hides device-mapper's own files cannot be checked"]
+    problems = _mounts_hiding_sysfs(mounts, ("/sys/class/block",))
+    if problems:
+        return None, problems
+    listing = host.entries("/sys/class/block")
+    if listing is None:
+        return None, ["/sys/class/block cannot be listed: device-mapper's devices are unknown"]
+    dm_devices = [entry for entry in listing if re.fullmatch(r"dm-[0-9]+", entry)]
+    problems = _mounts_hiding_sysfs(mounts, [f"/sys/class/block/{name}/{field}"
+                                             for name in dm_devices for field in ("dm/name", "dm/uuid", "dev")])
+    if problems:
+        return None, problems
+    candidates = []
+    for name in dm_devices:
+        base = f"/sys/class/block/{name}"
+        dm_name = host.read(f"{base}/dm/name")
+        if dm_name is None:
+            return None, [f"{base}/dm/name cannot be read"]
+        if dm_name.strip() != "usr":
+            continue
+        uuid = host.read(f"{base}/dm/uuid")
+        if uuid is None:
+            return None, [f"{base}/dm/uuid cannot be read"]
+        if not uuid.strip().startswith("CRYPT-VERITY-"):
+            continue
+        dev = host.read(f"{base}/dev")
+        if dev is None:
+            return None, [f"{base}/dev cannot be read"]
+        candidates.append((name, dev.strip()))
+    if len(candidates) > 1:
+        return None, ["two device-mapper devices claim to be usr: " + ", ".join(n for n, _ in candidates)]
+    if not candidates:
+        return None, ["no device-mapper device claims to be usr (dm/name and a CRYPT-VERITY- uuid)"]
+    return candidates[0][1], []
+
+
+def _usr_mount(host, usr_mounts, mounts):
     """Why the mounts at /usr are not the verity device and nothing else, or []. The device number decides: the source is
-    a string whoever mounts a tmpfs chooses."""
+    a string whoever mounts a tmpfs chooses, and the reference is device-mapper's own report on the name "usr", not
+    udev's name for it."""
     if not usr_mounts:
         return ["/usr is not mounted as its own verity filesystem"]
     if len(usr_mounts) > 1:
         return [f"{len(usr_mounts)} mounts at /usr ({', '.join(m.fstype for m in usr_mounts)}), not the verity device alone"]
     found, usr = [], usr_mounts[0]
     what = f"/usr mount ({usr.fstype} from {usr.source})"
-    device = host.block_device(USR_MAPPING)
-    if device is None:
-        found.append(f"the device number of {USR_MAPPING} cannot be read")
-    elif usr.device != device:
-        found.append(f"{what} is on device {usr.device}, not {USR_MAPPING}'s {device}")
+    device, problems = _usr_verity_reference(host, mounts)
+    found += problems
+    if device is not None and usr.device != device:
+        found.append(f"{what} is on device {usr.device}, not device-mapper's usr's {device}")
     if usr.root != "/":
         found.append(f"{what} shows {usr.root} of its filesystem, not the whole of it")
     if "ro" not in usr.vfs_opts or "ro" not in usr.sb_opts:
@@ -1254,7 +1322,7 @@ def _usr_verity_and_mounts(host):
     if mounts is None:
         found.append(f"{MOUNTINFO} is empty or malformed")
         return found
-    found += _usr_mount(host, [m for m in mounts if m.mountpoint == "/usr"])
+    found += _usr_mount(host, [m for m in mounts if m.mountpoint == "/usr"], mounts)
     for mount in mounts:
         if mount.mountpoint == "/usr":
             continue                    # judged by _usr_mount: the one verified mount, or a finding
@@ -1306,8 +1374,9 @@ def _kernel_listeners(host, table, proto, allowed):
     text = host.read(table)
     if text is None:
         return ["%s cannot be read" % table]
+    # the header is fixed by the table's kind (tcp/tcp6/udp/udp6), not by which namespace it lives in
     lines = text.splitlines()
-    if not lines or tuple(lines[0].split()[:4]) != PROC_NET_HEADER[table]:
+    if not lines or tuple(lines[0].split()[:4]) != PROC_NET_HEADER["/proc/net/" + os.path.basename(table)]:
         return ["%s is not a kernel %s table (its header is %r)" % (table, proto.upper(), lines[0][:60] if lines else "")]
     found = []
     for number, line in enumerate(lines[1:], 2):
@@ -1387,6 +1456,12 @@ def _check_listeners_and_netns(host):
             found.append(f"non-root network namespace {ns} (pid {pid}) cannot be inspected (nsenter failed)")
         else:
             found += [f"listener in non-root network namespace {ns} (pid {pid}): {line.strip()}" for line in out.splitlines() if line.strip()]
+        # An ss there is one process's view of the namespace. The kernel's own tables of that namespace,
+        # read through /proc/<pid>/net, are read beside it, as the host's are, against the host's allowlist:
+        # an ss that exits 0 and prints nothing is not silence (round 13). The ss side above is stricter —
+        # any listener there, allowlisted or not, is a finding; this catches what that ss does not show.
+        for table, proto in PROC_NET_TABLES.items():
+            found += _kernel_listeners(host, f"/proc/{pid}/net/{os.path.basename(table)}", proto, allowed)
     return found
 
 

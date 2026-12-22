@@ -199,12 +199,21 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   host runs no sshd: the image ships none (`image/packages.txt`), the host firewall admits SSH from no zone, and
   administration goes through the console or the iLO and the owner-run flows (`SSH.md`). Measured: `sshd_absent`.
   It fails on a remote-shell server binary at a known path or on `PATH`, on a remote-shell server package in the
-  package database, on a `/usr` that is not the verity-verified one, on any other mount that is not `noexec` (read-only
-  or not, the kernel's pseudo-filesystems aside), and on any TCP or UDP listener outside the allowlist or in a second
-  network namespace. It does not read unit files: a unit with no binary behind it is not caught by this probe
-  (regalia-kms-nsvv). `noexec` has two limits (`SSH.md`): an interpreter runs a script from such a mount all the same,
-  and a mount namespace cloned before the boot's remount keeps its executable mounts. The staging image variant's
-  operator sshd (`image/staging/`) fails it by design, and its reason says so.
+  package database, on a `/usr` that is not the verity-verified one — the one mount there, of the whole filesystem,
+  read-only, on the device number device-mapper's own `usr` carries (the `dev` file of the one `/sys/class/block/dm-*/`
+  whose `dm/name` is `usr` and whose `dm/uuid` starts with `CRYPT-VERITY-`, failing closed on none, on several, on an
+  unreadable file, or on a mount over them; not `/dev/mapper/usr`'s number, which root can repoint) — on anything
+  mounted under it, on any other mount that is not `noexec` (read-only or not, a `hugetlbfs` mount included: the image
+  mounts none, so any one on the host is held to `noexec`; the kernel's pseudo-filesystems aside), and on any TCP or UDP
+  listener outside the allowlist, in the host's own tables or in a second network namespace (read through
+  `/proc/<pid>/net`, as the host's are). It does not read unit files: a unit with no binary behind it is not caught by
+  this probe (regalia-kms-nsvv). `noexec` has three limits (`SSH.md`): an interpreter runs a script from such a mount
+  all the same, a mount namespace cloned before the boot's remount keeps its executable mounts (and another
+  process's private mount namespace, created at any time, is not read), and an executable in a memfd is on no listed
+  mount at all. The listener check is bounded to TCP and UDP by protocol and port — it does not reach an SCTP, raw or
+  packet socket, a connected UDP socket, an outbound connection, or a listener on an allowlisted port whose own service
+  is not running (the firewall comparison is a separate control that limits several of these). The staging image
+  variant's operator sshd (`image/staging/`) fails it by design, and its reason says so.
 - **Token clients root-only.** This host seals and re-seals its own PINs, so
   `seal-hsm-pin.sh` needs `opensc-tool` and `pkcs11-tool` here. They must be `root:root`, mode `0700`
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
