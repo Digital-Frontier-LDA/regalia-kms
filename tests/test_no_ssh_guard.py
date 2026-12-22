@@ -171,7 +171,16 @@ class ThisCheckout(unittest.TestCase):
         self.assertEqual(len(running), 1, [step.get("run") for _name, step in running] or "the step is gone")
         name, step = running[0]
         self.assertIn("pull_request", triggers or {}, name)
-        self.assertNotIn("continue-on-error", step, name)
+        # and the job around it: no condition that could skip it on a pull request, no failure it may continue past,
+        # and the merge gate waits for it
+        job = doc["jobs"][name]
+        for where, what in (("step", step), ("job", job)):
+            with self.subTest(where=where):
+                self.assertNotIn("if", what, name)
+                self.assertNotIn("continue-on-error", what, name)
+        gate = doc["jobs"].get("ci-gate") or {}
+        needs = gate.get("needs") or []
+        self.assertIn(name, [needs] if isinstance(needs, str) else needs, "the merge gate does not wait for %s" % name)
 
 
 if __name__ == "__main__":
