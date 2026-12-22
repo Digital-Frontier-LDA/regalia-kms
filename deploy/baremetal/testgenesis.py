@@ -182,6 +182,7 @@ def _stand_in(*parts):
 
 def _fingerprint_stand_in(*parts):
     """A stand-in OpenPGP fingerprint (40 upper-case hex), named as one in TEST-genesis.json."""
+    # SHA-1 only to name the stand-in label in this TEST material (an OpenPGP fingerprint's 40-hex shape): no trust decision is made on it
     return hashlib.sha1(b"\0".join([b"regalia testgenesis OpenPGP stand-in (TEST)"] + [p.encode() for p in parts])).hexdigest().upper()
 
 
