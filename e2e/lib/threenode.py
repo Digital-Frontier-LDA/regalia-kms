@@ -3143,6 +3143,12 @@ class Cluster:
         path = self._trail_path(name, trail)
         return path.read_bytes().splitlines(keepends=True) if path.exists() else []
 
+    def _head_text(self, name, trail):
+        """The shipper's head file for the node's trail, as cmd/regalia-audit-ship's writeHead writes it: a method so
+        the receipt's read of it is one read the scenario may record (the order the fix stands on: the head file is
+        read BEFORE the collector's stream is re-read)."""
+        return (self.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).read_text()
+
     def _event_problem(self, i, line, event, previous):
         """What is wrong with the collector's event i against the trail's line: its position (i+1), its chain to
         `previous` (GENESIS for the first), the line it names by its SHA-256, and a DENY held as anything else. None
@@ -3219,7 +3225,8 @@ class Cluster:
         may lawfully outgrow, because the shipper writes its head only after the collector has committed the line
         (cmd/regalia-audit-ship's writeHead counts the last event the collector accepted). The lines the fresh read
         holds new are judged like the others, and the head's position must carry the collector's signature, as the
-        snapshot's end does."""
+        snapshot's end does. The fresh read is the first read's continuation: one that no longer begins with it is a
+        collector that rewrote its committed stream between the reads, not one that grew it."""
         n = len(lines)
         try:
             got = self.receipt(name, trail, n)
@@ -3230,7 +3237,7 @@ class Cluster:
         if problem:
             return problem
         try:
-            head = json.loads((self.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).read_text())
+            head = json.loads(self._head_text(name, trail))
         except (OSError, ValueError) as failure:
             return "the shipper's head file cannot be read (%s)" % failure
         if not isinstance(head.get("committed"), int) or head["committed"] < n:
@@ -3241,8 +3248,13 @@ class Cluster:
             # the head ahead of the stream we were given: re-read the stream AFTER the head file, and the head must sit
             # between the snapshot and THAT read. Only here is a re-read needed: with the head at or below the first
             # read, it already is, and any later, larger read of the same append-only stream only widens the room.
-            before = len(stream)                      # the first read's length: the new events are at and after it
-            stream = self.audit_stream(name, trail)
+            first, stream = stream, self.audit_stream(name, trail)   # the fresh read, taken AFTER the head file
+            # the fresh read is the first read's continuation (one collector, one append-only stream): a fresh read that
+            # no longer begins with it is a collector that rewrote its committed stream between the reads, not one that
+            # grew it — and every new event below is judged against the earlier ones, so the prefix must stand as held.
+            if stream[:len(first)] != first:
+                return "the collector's fresh read no longer begins with the %d events it held: it was rewritten" % len(first)
+            before = len(first)                       # the first read's length: the new events are at and after it
             if head["committed"] > len(stream):
                 return "the shipper's head file says %r committed: not between the snapshot's %d and the collector's fresh read of %d" % (
                     head.get("committed"), n, len(stream))
@@ -3256,16 +3268,16 @@ class Cluster:
                 problem = self._event_problem(i, trail_now[i], stream[i], stream[i - 1].get("hash") if i else self.GENESIS)
                 if problem:
                     return problem
-            if head["committed"] > before:
-                # the head claims a commit past the first read: the collector must have signed for it, as it signed for
-                # the snapshot's end — a head the collector would not sign for is a gap, not a race.
-                try:
-                    got = self.receipt(name, trail, head["committed"])
-                except OSError as failure:
-                    return "no receipt for the head (%s)" % failure
-                return self._receipt_check(name, trail, got, head["committed"], trail_now[head["committed"] - 1],
-                                           stream[head["committed"] - 1], self._line_chain(trail_now[:head["committed"]]),
-                                           "the head receipt at %d does not verify under the receipt key" % head["committed"])
+            # the head claims a commit past the first read (it is past it: head > len(first) = before): the collector
+            # must have signed for it, as it signed for the snapshot's end — a head the collector would not sign for is a
+            # gap, not a race.
+            try:
+                got = self.receipt(name, trail, head["committed"])
+            except OSError as failure:
+                return "no receipt for the head (%s)" % failure
+            return self._receipt_check(name, trail, got, head["committed"], trail_now[head["committed"] - 1],
+                                       stream[head["committed"] - 1], self._line_chain(trail_now[:head["committed"]]),
+                                       "the head receipt at %d does not verify under the receipt key" % head["committed"])
         return None
 
     def audit_complete(self, timeout=180, trails=None):
