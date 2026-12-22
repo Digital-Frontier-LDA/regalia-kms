@@ -10,7 +10,8 @@ re-rendered from itself, or withheld and counted; an exception's own text is nev
     admission journals (a non-UTF-8 byte in a journal raised out of the handler itself). The handler now says the
     stack's frames only (file, line, function, from traceback.extract_tb) and the exception's type name, renders
     each node's journals through render_journal, and cannot raise: a journal that cannot be read or decoded shows
-    "diagnostics unavailable: <type name>" for that node only, as sync_diagnostics does.
+    "diagnostics unavailable: <type name>" for that node only, as sync_diagnostics does. A journalctl that exits
+    non-zero, or does not answer within 30 s, is a journal that cannot be read: it shows the same marker.
   * PATH 2, the heartbeat block: the handler's heartbeat-events print copied each trail event's fields verbatim
     (Cluster.beat_events), and an event's "reason" carries a peer's free-form refusal verbatim — the same text the
     journal vocabulary withholds by design. The handler now renders the events through threenode.render_beat_events:
@@ -35,10 +36,14 @@ this file's fixed-vocabulary tests pin (the unit prefix, the exit and job lines 
 import ast
 import contextlib
 import importlib.util
+import inspect
 import io
 import pathlib
+import subprocess
 import sys
 import unittest
+import unittest.mock
+from types import SimpleNamespace
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -99,7 +104,7 @@ class FailureCluster:
         self.trails = trails or {}
         self.nodes = {name: object() for name, _ in journals}
 
-    def journal(self, name, service, lines=40, timeout=None):
+    def journal(self, name, service, lines=40, timeout=None, *, check=False):
         value = self.journals[(name, service)]
         if isinstance(value, Exception):
             raise value
@@ -277,6 +282,97 @@ class PathTwoTheScenarioRaising(unittest.TestCase):
         self.assertIn("unavailable: ValueError", output)
         self.assertNotIn(PATH, output)
         self.assertIn(FIXED_SYNC, output)
+
+
+class AFailedJournalctl(unittest.TestCase):
+    """The handler over the real Cluster.journal and the real sh, with subprocess.run faked: a journalctl that exits
+    non-zero or does not answer is said ("diagnostics unavailable: <type name>"), not shown as an empty or a counted
+    tail, and nothing it wrote reaches the output. These fail where journal() has no `check` and the handler's read
+    has no timeout: the failed read is rendered as if it had worked."""
+
+    SECRETS = (HEX_64, "PASSWORD=hunter2")
+    SERVICES = [(name, service) for name in ("a", "b") for service in ("sync", "admission")]
+
+    def cluster(self):
+        cluster = threenode.Cluster.__new__(threenode.Cluster)
+        cluster.nodes = {"a": object(), "b": object()}
+        cluster.trail = lambda name: []
+        return cluster
+
+    def handler_output(self, fake_run):
+        """Everything the handler writes, to stdout or stderr, with subprocess.run replaced by `fake_run`."""
+        out = io.StringIO()
+        theft.passed, theft.failed = 0, 0
+        try:
+            with unittest.mock.patch.object(threenode.subprocess, "run", fake_run), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                theft._scenario_failure(an_error(), self.cluster())
+        finally:
+            theft.passed, theft.failed = 0, 0
+        return out.getvalue()
+
+    def assert_only_the_marker(self, output, kind):
+        for name, service in self.SERVICES:
+            self.assertIn("----- %s %s\ndiagnostics unavailable: %s\n-----" % (name, service, kind), output)
+        self.assertEqual(leaks_of(output, self.SECRETS), [])
+
+    def test_a_journalctl_that_exits_non_zero_shows_the_type_only(self):
+        said = "\n".join(self.SECRETS)
+
+        def fake_run(argv, **kw):
+            return SimpleNamespace(returncode=1, stdout=said, stderr=said)
+
+        with unittest.mock.patch.object(threenode.subprocess, "run", fake_run):
+            with self.assertRaises(RuntimeError) as raised:              # the premise: sh's error does quote the output
+                threenode.sh("journalctl")
+        for secret in self.SECRETS:
+            self.assertIn(secret, str(raised.exception))
+        self.assert_only_the_marker(self.handler_output(fake_run), "RuntimeError")
+
+    def test_a_journalctl_that_fails_with_stderr_only_is_not_an_empty_tail(self):
+        def fake_run(argv, **kw):
+            return SimpleNamespace(returncode=1, stdout="", stderr="\n".join(self.SECRETS))
+
+        self.assert_only_the_marker(self.handler_output(fake_run), "RuntimeError")
+
+    def test_a_journalctl_that_does_not_answer_shows_the_type_only(self):
+        said = "\n".join(self.SECRETS)
+
+        def fake_run(argv, **kw):                                        # no timeout given: a KeyError, not a hang
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=kw["timeout"], output=said, stderr=said)
+
+        self.assert_only_the_marker(self.handler_output(fake_run), "TimeoutExpired")
+
+    def test_a_journalctl_that_succeeds_renders_as_before_from_a_checked_bounded_read(self):
+        calls = []
+
+        def fake_sh(*argv, **kw):
+            calls.append((list(argv), kw))
+            return SimpleNamespace(stdout=FIXED_SYNC + "\n" + HEX_64)
+
+        with unittest.mock.patch.object(threenode, "sh", fake_sh):
+            rendered = theft._rendered_journal(self.cluster(), "a", "sync")
+        self.assertEqual(rendered, FIXED_SYNC + "\n1 lines withheld")
+        self.assertEqual(calls, [(["journalctl", "-u", "e2e3-a-sync", "-n", "40", "--no-pager", "-o", "cat"],
+                                  {"check": True, "timeout": 30})])
+
+    def test_every_other_caller_keeps_the_unchecked_read(self):
+        # the default is check=False, and only the two diagnostic reads pass `check`
+        self.assertIs(inspect.signature(threenode.Cluster.journal).parameters["check"].default, False)
+
+        def fake_run(argv, **kw):
+            return SimpleNamespace(returncode=1, stdout="a partial tail", stderr="")
+
+        with unittest.mock.patch.object(threenode.subprocess, "run", fake_run):
+            self.assertEqual(self.cluster().journal("a", "esp-watch"), "a partial tail")
+        checked = set()
+        for path in sorted((ROOT / "e2e").rglob("*.py")):
+            for function in ast.walk(ast.parse(path.read_text(), str(path))):
+                if isinstance(function, ast.FunctionDef):
+                    checked |= {(path.name, function.name) for call in ast.walk(function)
+                                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                                and call.func.attr == "journal" and any(k.arg == "check" for k in call.keywords)}
+        self.assertEqual(checked, {("three-node-theft.py", "_rendered_journal"), ("threenode.py", "sync_diagnostics")})
 
 
 class HeartbeatVocabulary(unittest.TestCase):
