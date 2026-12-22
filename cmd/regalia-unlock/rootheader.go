@@ -70,6 +70,29 @@ func checkRootHeader(header []byte) error {
 	return nil
 }
 
+// hasRootLabel reports whether any copy of a LUKS2 header on the device states the root volume's label, looking wherever a
+// copy can start, as luksMetadata does. The checksum is not checked: a disk that claims the label is one too many.
+func hasRootLabel(device io.ReaderAt) (bool, error) {
+	places := []int64{0}
+	for size := int64(luksMinHeader); size <= luksMaxHeader; size *= 2 {
+		places = append(places, size)
+	}
+	start := make([]byte, 72) // up to the end of the label: magic, version, size, sequence number, and 48 bytes of label
+	for _, offset := range places {
+		if _, err := device.ReadAt(start, offset); errors.Is(err, io.EOF) {
+			return false, nil // the device ends before this place, and so before the later ones
+		} else if err != nil {
+			return false, err
+		}
+		magic := string(start[:6])
+		label, _, _ := bytes.Cut(start[24:72], []byte{0})
+		if (magic == "LUKS\xba\xbe" || magic == "SKUL\xba\xbe") && string(label) == rootLabel {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // checkRootMetadata names the first thing that differs, never the value found. Fields the image does not create are
 // refused, not ignored. The JSON is read strictly: with a duplicate key, or one that differs only in case or after a
 // NUL, this program and cryptsetup's C parser could read two different headers.

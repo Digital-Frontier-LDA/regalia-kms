@@ -14,9 +14,9 @@ import (
 )
 
 // rootDevicePin is the single-resolution identity captured once by regalia-root-device.service
-// when /dev/disk/by-uuid/<uuid> appears, so both systemd-cryptsetup and regalia-unlock operate
-// on the exact same backing block device (realpath + major:minor) and never diverge across a
-// udev symlink race.
+// when /dev/disk/by-uuid/<uuid> appears (before genesis, the label's link), so both systemd-cryptsetup
+// and regalia-unlock operate on the exact same backing block device (realpath + major:minor) and never
+// diverge across a udev symlink race.
 type rootDevicePin struct {
 	Device   string
 	Realpath string
@@ -141,11 +141,66 @@ func validPinnedRealpath(path string, requireBlock bool) bool {
 	return filepath.IsAbs(path)
 }
 
-// pinRootDevice resolves /dev/disk/by-uuid/<uuid> once to its realpath and major:minor identity
+// checkRootDeviceName accepts the UUID link, and the label's, which only the generator's pre-genesis units name. The site
+// document's device is held to the UUID link by bootcfg, so an enrolled host cannot come here with the label.
+func checkRootDeviceName(device string) error {
+	if device != preGenesisLabelDevice && !bootcfg.ValidRootDevice(device) {
+		return errors.New("device must be /dev/disk/by-uuid/<canonical lowercase uuid>, or before genesis " + preGenesisLabelDevice)
+	}
+	return nil
+}
+
+// refuseSharedRootLabel refuses when a disk other than the pinned one also claims the root volume's label: udev keeps one
+// link per label, so which disk it leads to says nothing of the other. sysfs lists the disks and each one's own header
+// is read, not udev's record of it. It sees the disks present now; one that appears later cannot move the pin.
+func refuseSharedRootLabel(pinned string, env pinEnv) error {
+	blocks := filepath.Join(env.sysfsRoot, "class", "block")
+	entries, err := env.readDir(blocks)
+	if err != nil {
+		return fmt.Errorf("cannot list the block devices: %w", err)
+	}
+	for _, entry := range entries {
+		raw, err := env.readFile(filepath.Join(blocks, entry.Name(), "dev"))
+		if os.IsNotExist(err) {
+			continue // a hidden disk (one path of a multipath NVMe) or one just removed: nothing can open it
+		}
+		if err != nil {
+			return fmt.Errorf("cannot read the device number of %s: %w", entry.Name(), err)
+		}
+		rdev := strings.TrimSpace(string(raw))
+		if rdev == pinned {
+			continue
+		}
+		if size, err := env.readFile(filepath.Join(blocks, entry.Name(), "size")); err == nil && strings.TrimSpace(string(size)) == "0" {
+			continue // an empty drive or an unused loop device
+		}
+		claims, err := claimsRootLabel(filepath.Join(env.devBlockDir, rdev), env)
+		if err != nil {
+			// Not a refusal: a broken disk or a console's virtual drive must not stop a host from being enrolled.
+			fmt.Fprintf(env.stderr, "regalia-unlock: cannot read %s (%s), so not whether it carries the root volume's label: %v\n", entry.Name(), rdev, err)
+			continue
+		}
+		if claims {
+			return fmt.Errorf("root volume unlock refused: %s and %s both carry the label %s; remove the disk that is not this host's", pinned, rdev, rootLabel)
+		}
+	}
+	return nil
+}
+
+func claimsRootLabel(path string, env pinEnv) (bool, error) {
+	f, err := env.open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	return hasRootLabel(f)
+}
+
+// pinRootDevice resolves the root device's link (checkRootDeviceName) once to its realpath and major:minor identity
 // and records that pin atomically in env.pinPath.
 func pinRootDevice(device string, env pinEnv) (*rootDevicePin, error) {
-	if !bootcfg.ValidRootDevice(device) {
-		return nil, errors.New("device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
+	if err := checkRootDeviceName(device); err != nil {
+		return nil, err
 	}
 	resolved, err := env.evalSymlinks(device)
 	if err != nil {
@@ -162,6 +217,11 @@ func pinRootDevice(device string, env pinEnv) (*rootDevicePin, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", resolved, err)
 	}
+	if device == preGenesisLabelDevice {
+		if err := refuseSharedRootLabel(rdev, env); err != nil {
+			return nil, err
+		}
+	}
 	content := fmt.Sprintf("device=%s\nrealpath=%s\nrdev=%s\n", device, resolved, rdev)
 	if err := env.writeAtomic(filepath.Dir(env.pinPath), filepath.Base(env.pinPath), content); err != nil {
 		return nil, err
@@ -171,8 +231,8 @@ func pinRootDevice(device string, env pinEnv) (*rootDevicePin, error) {
 }
 
 func readRootDevicePin(expectedDevice string, env pinEnv) (*rootDevicePin, error) {
-	if !bootcfg.ValidRootDevice(expectedDevice) {
-		return nil, errors.New("device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
+	if err := checkRootDeviceName(expectedDevice); err != nil {
+		return nil, err
 	}
 	info, err := env.lstat(env.pinPath)
 	if err != nil {
@@ -317,7 +377,7 @@ func readPinnedRootHeader(pinnedPath string, pin *rootDevicePin, env pinEnv) ([]
 
 // attachPinnedRootDevice verifies the pinned backing block device still has the recorded major:minor
 // and that its LUKS2 header has the one shape the image creates (rootheader.go), before anything prompts,
-// hands systemd-cryptsetup the non-repointable /dev/block/<maj>:<min> path (never the by-uuid symlink)
+// hands systemd-cryptsetup the non-repointable /dev/block/<maj>:<min> path (never the by-uuid or by-label symlink)
 // with the checked copy of the header, so that it reads no header from the disk,
 // and verifies after attach that the resulting dm mapping's slave equals the pinned major:minor
 // (closing the mapping and refusing on any mismatch).
@@ -348,6 +408,11 @@ func attachPinnedRootDevice(device string, env pinEnv) error {
 	}
 	if curRdev != pin.Rdev {
 		return fmt.Errorf("root device %s changed from pinned %s to %s", device, pin.Rdev, curRdev)
+	}
+	if device == preGenesisLabelDevice { // again: the pin was made when the first disk with the label appeared
+		if err := refuseSharedRootLabel(pin.Rdev, env); err != nil {
+			return err
+		}
 	}
 	if env.beforeAttach != nil {
 		if err := env.beforeAttach(); err != nil {

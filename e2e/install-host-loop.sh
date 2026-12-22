@@ -218,6 +218,7 @@ assert m["segments"] == {"0": {"type": "crypt", "offset": "16777216", "size": "d
 area = slot["area"]
 assert (slot["type"], slot["key_size"], area["type"], area["encryption"], area["key_size"]) == ("luks2", 64, "raw", "aes-xts-plain64", 64), slot
 assert [d["type"] for d in m["digests"].values()] == ["pbkdf2"], m["digests"]
+assert (m["digests"]["0"]["keyslots"], m["digests"]["0"]["segments"]) == (["0"], ["0"]), m["digests"]
 assert m["config"] == {"json_size": "12288", "keyslots_size": "16744448"}, m["config"]   # two 16 KiB header copies
 assert m["tokens"] == {}, m["tokens"]
 PY

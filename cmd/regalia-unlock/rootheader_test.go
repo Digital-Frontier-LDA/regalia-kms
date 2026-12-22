@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-const testHeaderArea = 16 * 1024 * 1024 // where luksFormat's data segment starts, written out: not the code's own constant
+const testHeaderArea = 16 * 1024 * 1024 // where a root volume's data segment starts, written out: not the code's own constant
 
 // rootMetadata is the JSON of an enrolled root volume as cryptsetup writes it: the installer's argon2id keyslot, the
 // recovery key's and one peer path's pbkdf2 keyslots, one digest over all three, and the two kinds of token.
@@ -98,7 +98,7 @@ func pinnedRootDisk(t *testing.T, image []byte) (string, pinEnv) {
 }
 
 func TestARootHeaderOfTheExpectedShapeIsAttachedFromTheCheckedCopy(t *testing.T) {
-	fresh := rootMetadata(t) // as luksFormat leaves it: one keyslot, no token
+	fresh := rootMetadata(t) // as the installer leaves it: one keyslot, no token
 	fresh["tokens"] = map[string]any{}
 	delete(at(fresh, "keyslots"), "1")
 	delete(at(fresh, "keyslots"), "2")
