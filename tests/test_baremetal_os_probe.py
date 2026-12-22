@@ -145,14 +145,13 @@ MOUNTINFO_CLEAN = (
     "24 22 254:1 / /var rw,noexec,nosuid,nodev - ext4 /dev/mapper/regalia-root rw\n"
     "25 22 0:21 / /run rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
     "26 22 0:22 / /tmp rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
-    "27 22 0:23 / /home rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
     "28 22 0:5 / /dev rw,nosuid,noexec - devtmpfs udev rw\n"
     "31 28 0:26 / /dev/shm rw,noexec,nosuid,nodev - tmpfs tmpfs rw\n"
     "29 22 0:24 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
     "30 22 0:25 / /sys rw,nosuid,nodev,noexec - sysfs sysfs rw\n"
     "32 28 0:27 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw\n"
     "33 28 0:28 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw\n"
-    "34 25 0:29 / /run/lock rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw\n"
+    "34 25 0:29 / /run/lock rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw\n"  # systemd's own run-lock.mount, noexec by the image's run-lock.mount.d drop-in
     "35 22 8:1 / /efi rw,nosuid,nodev,noexec,relatime - vfat /dev/sda1 rw\n"
     "36 30 0:6 / /sys/kernel/security rw,nosuid,nodev,noexec,relatime - securityfs securityfs rw\n"
     "37 30 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n"
@@ -1237,19 +1236,21 @@ class SshdAbsentRescope(unittest.TestCase):
         ok, why = os_probe.sshd_absent(host)
         self.assertFalse(ok, why)
         self.assertIn("is not read-only", why)          # the /usr check's own words, not the noexec loop's
-        # any writable mount (/var, /etc overlay, /run, /tmp, /home, /dev devtmpfs, /dev/shm) without noexec fails
+        # any writable mount (/var, /etc overlay, /run, /tmp, /home, /dev devtmpfs, /dev/shm) without noexec fails;
+        # /home is not among the clean host's mounts (no fstab line, no unit, no mount-extra), so it is appended,
+        # like /etc
         for label, line in (
             ("/var", "24 22 254:1 / /var rw,nosuid,nodev - ext4 /dev/mapper/regalia-root rw"),
             ("/etc overlay", "31 22 0:30 / /etc rw,relatime - overlay overlay rw"),
             ("/run", "25 22 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw"),
             ("/tmp", "26 22 0:22 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw"),
-            ("/home", "27 22 0:23 / /home rw,nosuid,nodev - tmpfs tmpfs rw"),
+            ("/home", "45 22 0:31 / /home rw,nosuid,nodev - tmpfs tmpfs rw"),
             ("/dev", "28 22 0:5 / /dev rw,nosuid - devtmpfs udev rw"),
             ("/dev/shm", "31 28 0:26 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw"),
         ):
             with self.subTest(mount=label):
                 host = _rescoped_host()
-                if label == "/etc overlay":
+                if label in ("/etc overlay", "/home"):
                     host.files["/proc/self/mountinfo"] = MOUNTINFO_CLEAN + line + "\n"
                 else:
                     target = label
@@ -1319,6 +1320,25 @@ class SshdAbsentRescope(unittest.TestCase):
                 masked.add(line.split("|")[0].strip())
         self.assertIn("dev-hugepages.mount", masked)
         self.assertNotIn("hugetlbfs", MOUNTINFO_CLEAN)      # the clean host modelled here is the one that mask makes
+
+    # At 25ebf4aa every clean host fails here: systemd's built-in run-lock.mount (static, at every boot) gives
+    # /run/lock mode=01777,nosuid,nodev and no noexec, and regalia-mount-noexec.service's remount of the parent
+    # /run does not reach the child mount. The drop-in is what makes the fixture's /run/lock line the truth.
+    def test_c2_a_run_lock_mount_without_noexec_fails(self):
+        """systemd's own run-lock.mount tmpfs at /run/lock is a writable non-pseudo-filesystem: without the image's
+        noexec drop-in, every clean host fails sshd_absent here, and the drop-in's option is what the fixture
+        carries."""
+        host = _rescoped_host()
+        host.files["/proc/self/mountinfo"] = MOUNTINFO_CLEAN.replace(
+            "34 25 0:29 / /run/lock rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw",
+            "34 25 0:29 / /run/lock rw,nosuid,nodev,relatime - tmpfs tmpfs rw")
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("writable mount /run/lock (tmpfs) lacks noexec", why)
+        # the drop-in keeps systemd's own options and adds noexec
+        text = (ROOT / "deploy/baremetal/units/run-lock.mount.d/noexec.conf").read_text(encoding="utf-8")
+        self.assertEqual([line for line in text.splitlines() if line.startswith("Options=")],
+                         ["Options=mode=01777,nosuid,nodev,noexec"])
 
     # At 687c65bf every refused case below passes the probe: /usr was the LAST mount there, known by the source text
     # alone, and neither the device number nor the root was kept. The last case (a true device under another source
@@ -1456,8 +1476,9 @@ class SshdAbsentRescope(unittest.TestCase):
                 self.refused(lambda g: g.namespaces.__setitem__(path, identity), reason)
 
     def test_c2_the_image_mounts_every_writable_filesystem_noexec(self):
-        """Image hardening matches C2: /var in uki.py, /efi in its generator, mount drop-ins for /run, /dev/shm, /dev and
-        /tmp, and the early-boot remount unit enabled in units-enabled.txt."""
+        """Image hardening matches C2: /var in uki.py, /efi in its generator, mount drop-ins for /run, /dev/shm, /dev,
+        /tmp and /run/lock (systemd's own run-lock.mount), and the early-boot remount unit enabled in
+        units-enabled.txt."""
         from deploy.baremetal import uki
         self.assertIn(",noexec", uki.VAR_MOUNT)
         for rel in (
@@ -1465,6 +1486,7 @@ class SshdAbsentRescope(unittest.TestCase):
             "deploy/baremetal/units/dev-shm.mount.d/noexec.conf",
             "deploy/baremetal/units/dev.mount.d/noexec.conf",
             "deploy/baremetal/units/tmp.mount.d/noexec.conf",       # Debian 13's own tmpfs: the remount of / does not reach it
+            "deploy/baremetal/units/run-lock.mount.d/noexec.conf",  # systemd's own run-lock.mount: the remount of /run does not reach it
         ):
             path = ROOT / rel
             self.assertTrue(path.is_file(), f"missing {rel}")
@@ -1771,7 +1793,8 @@ class SshdAbsentRescope(unittest.TestCase):
         runtime-root boundary, and the probe's limits: the memfd limit of noexec, the listener
         check's bound, the private mount namespaces it never reads, and that a replaced /usr
         supplies the probe's own programs. Both state which mounts below /sys are refused and that the
-        image masks systemd's hugetlbfs mount (neither did at edd4b1dc). The README states the noexec limits
+        image masks systemd's hugetlbfs mount (neither did at edd4b1dc), and that the image's
+        run-lock.mount.d drop-in gives /run/lock noexec (neither did at 25ebf4aa). The README states the noexec limits
         and the listener check's bound too (neither did at 687c65bf)."""
         ssh_md = " ".join((ROOT / "deploy/baremetal/SSH.md").read_text(encoding="utf-8").split())
         for needle in ("reproducible build", "usrhash", "point-in-time", "runtime root",
@@ -1779,12 +1802,13 @@ class SshdAbsentRescope(unittest.TestCase):
                        "memfd", "SCTP", "outbound connection",
                        "supplies the probe's own programs", "final against root",
                        "device-mapper", "dm/uuid", "CRYPT-VERITY-",
-                       "failing closed on none", "dev-hugepages.mount",
+                       "failing closed on none", "dev-hugepages.mount", "run-lock.mount",
                        "no mount below `/sys` but under `/sys/kernel/`, `/sys/fs/` and `/sys/firmware/`"):
             self.assertIn(needle, ssh_md)
         readme = " ".join((ROOT / "deploy/baremetal/README.md").read_text(encoding="utf-8").split())
         for needle in ("an interpreter runs a script", "mount namespace cloned before",
                        "memfd", "outbound connection", "device-mapper", "CRYPT-VERITY-", "dev-hugepages.mount",
+                       "run-lock.mount",
                        "mount below `/sys` but under `/sys/kernel/`, `/sys/fs/` and `/sys/firmware/`"):
             self.assertIn(needle, readme)
 

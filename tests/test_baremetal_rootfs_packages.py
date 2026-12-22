@@ -195,6 +195,8 @@ class TheHostsPackages(unittest.TestCase):
         self.assertIn("/usr/bin/mount", self.provided)
         with open(os.path.join(BASE, "units", "tmp.mount.d", "noexec.conf")) as f:       # Debian 13's own tmpfs on /tmp
             self.assertRegex(f.read(), r"(?m)^Options=(\S+,)?noexec(,|$)")
+        with open(os.path.join(BASE, "units", "run-lock.mount.d", "noexec.conf")) as f:  # systemd's own run-lock.mount
+            self.assertRegex(f.read(), r"(?m)^Options=(\S+,)?noexec(,|$)")
         self.assertRegex(uki.VAR_MOUNT, r"^systemd\.mount-extra=\S+:/var:\S+,noexec$")
         with open(os.path.join(BASE, "generators", "regalia-boot-esp")) as f:
             self.assertRegex(f.read(), r"(?m)^Options=(\S+,)?noexec(,|$)")
