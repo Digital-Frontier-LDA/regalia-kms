@@ -151,7 +151,8 @@ MOUNTINFO_CLEAN = (
     "30 22 0:25 / /sys rw,nosuid,nodev,noexec - sysfs sysfs rw\n"
     "32 28 0:27 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw\n"
     "33 28 0:28 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw\n"
-    "34 25 0:29 / /run/lock rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw\n"  # systemd's own run-lock.mount, noexec by the image's run-lock.mount.d drop-in
+    "34 25 0:29 / /run/lock rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw\n"  # Debian 13's own run-lock.mount: already noexec with a 5 MiB size, so the image ships nothing for it
+    # (the probe does not read the size option, which is why the line shows none)
     "35 22 8:1 / /efi rw,nosuid,nodev,noexec,relatime - vfat /dev/sda1 rw\n"
     "36 30 0:6 / /sys/kernel/security rw,nosuid,nodev,noexec,relatime - securityfs securityfs rw\n"
     "37 30 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n"
@@ -1321,13 +1322,13 @@ class SshdAbsentRescope(unittest.TestCase):
         self.assertIn("dev-hugepages.mount", masked)
         self.assertNotIn("hugetlbfs", MOUNTINFO_CLEAN)      # the clean host modelled here is the one that mask makes
 
-    # At 25ebf4aa every clean host fails here: systemd's built-in run-lock.mount (static, at every boot) gives
-    # /run/lock mode=01777,nosuid,nodev and no noexec, and regalia-mount-noexec.service's remount of the parent
-    # /run does not reach the child mount. The drop-in is what makes the fixture's /run/lock line the truth.
+    # Guard: a /run/lock WITHOUT noexec fails the probe. Debian 13's own run-lock.mount already mounts it noexec
+    # (5 MiB), so every clean host passes here at 25ebf4aa and still passes; only a host whose /run/lock lost noexec
+    # would fail, and this keeps the probe's eyes open on it.
     def test_c2_a_run_lock_mount_without_noexec_fails(self):
-        """systemd's own run-lock.mount tmpfs at /run/lock is a writable non-pseudo-filesystem: without the image's
-        noexec drop-in, every clean host fails sshd_absent here, and the drop-in's option is what the fixture
-        carries."""
+        """Debian's own run-lock.mount tmpfs at /run/lock is a writable non-pseudo-filesystem: a host whose /run/lock
+        lacks noexec fails sshd_absent here. Clean hosts pass: Debian's unit already gives it noexec with a
+        5 MiB size, and the image ships nothing for it."""
         host = _rescoped_host()
         host.files["/proc/self/mountinfo"] = MOUNTINFO_CLEAN.replace(
             "34 25 0:29 / /run/lock rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw",
@@ -1335,10 +1336,14 @@ class SshdAbsentRescope(unittest.TestCase):
         ok, why = os_probe.sshd_absent(host)
         self.assertFalse(ok, why)
         self.assertIn("writable mount /run/lock (tmpfs) lacks noexec", why)
-        # the drop-in keeps systemd's own options and adds noexec
-        text = (ROOT / "deploy/baremetal/units/run-lock.mount.d/noexec.conf").read_text(encoding="utf-8")
-        self.assertEqual([line for line in text.splitlines() if line.startswith("Options=")],
-                         ["Options=mode=01777,nosuid,nodev,noexec"])
+
+    # The image must ship NO drop-in for run-lock.mount: a drop-in's Options= is one assignment, not an append —
+    # it would replace Debian's whole option string and lose the 5 MiB size, so any local user could fill the
+    # mode-1777 /run/lock up to the kernel's default of half of RAM.
+    def test_c2_b_the_image_ships_no_run_lock_drop_in(self):
+        """Debian 13's run-lock.mount already mounts /run/lock noexec with a 5 MiB size; a drop-in's Options= would
+        replace those options and lose the size limit, so the image ships nothing under run-lock.mount.d."""
+        self.assertFalse((ROOT / "deploy/baremetal/units/run-lock.mount.d").exists())
 
     # At 687c65bf every refused case below passes the probe: /usr was the LAST mount there, known by the source text
     # alone, and neither the device number nor the root was kept. The last case (a true device under another source
@@ -1476,9 +1481,10 @@ class SshdAbsentRescope(unittest.TestCase):
                 self.refused(lambda g: g.namespaces.__setitem__(path, identity), reason)
 
     def test_c2_the_image_mounts_every_writable_filesystem_noexec(self):
-        """Image hardening matches C2: /var in uki.py, /efi in its generator, mount drop-ins for /run, /dev/shm, /dev,
-        /tmp and /run/lock (systemd's own run-lock.mount), and the early-boot remount unit enabled in
-        units-enabled.txt."""
+        """Image hardening matches C2: /var in uki.py, /efi in its generator, mount drop-ins for /run, /dev/shm,
+        /dev and /tmp (NOT /run/lock: Debian 13's own run-lock.mount already mounts it noexec with a 5 MiB size,
+        and a drop-in's Options= would replace those options and lose the size), and the early-boot remount unit
+        enabled in units-enabled.txt."""
         from deploy.baremetal import uki
         self.assertIn(",noexec", uki.VAR_MOUNT)
         for rel in (
@@ -1486,7 +1492,6 @@ class SshdAbsentRescope(unittest.TestCase):
             "deploy/baremetal/units/dev-shm.mount.d/noexec.conf",
             "deploy/baremetal/units/dev.mount.d/noexec.conf",
             "deploy/baremetal/units/tmp.mount.d/noexec.conf",       # Debian 13's own tmpfs: the remount of / does not reach it
-            "deploy/baremetal/units/run-lock.mount.d/noexec.conf",  # systemd's own run-lock.mount: the remount of /run does not reach it
         ):
             path = ROOT / rel
             self.assertTrue(path.is_file(), f"missing {rel}")
@@ -1793,9 +1798,9 @@ class SshdAbsentRescope(unittest.TestCase):
         runtime-root boundary, and the probe's limits: the memfd limit of noexec, the listener
         check's bound, the private mount namespaces it never reads, and that a replaced /usr
         supplies the probe's own programs. Both state which mounts below /sys are refused and that the
-        image masks systemd's hugetlbfs mount (neither did at edd4b1dc), and that the image's
-        run-lock.mount.d drop-in gives /run/lock noexec (neither did at 25ebf4aa). The README states the noexec limits
-        and the listener check's bound too (neither did at 687c65bf)."""
+        image masks systemd's hugetlbfs mount (neither did at edd4b1dc), and that Debian 13's own run-lock.mount
+        already mounts /run/lock noexec with a 5 MiB size, so the image ships nothing for it (true at 25ebf4aa).
+        The README states the noexec limits and the listener check's bound too (neither did at 687c65bf)."""
         ssh_md = " ".join((ROOT / "deploy/baremetal/SSH.md").read_text(encoding="utf-8").split())
         for needle in ("reproducible build", "usrhash", "point-in-time", "runtime root",
                        "an interpreter runs a script", "mount namespace cloned before",
@@ -1803,12 +1808,13 @@ class SshdAbsentRescope(unittest.TestCase):
                        "supplies the probe's own programs", "final against root",
                        "device-mapper", "dm/uuid", "CRYPT-VERITY-",
                        "failing closed on none", "dev-hugepages.mount", "run-lock.mount",
+                       "with a 5 MiB size", "the image ships nothing for it",
                        "no mount below `/sys` but under `/sys/kernel/`, `/sys/fs/` and `/sys/firmware/`"):
             self.assertIn(needle, ssh_md)
         readme = " ".join((ROOT / "deploy/baremetal/README.md").read_text(encoding="utf-8").split())
         for needle in ("an interpreter runs a script", "mount namespace cloned before",
                        "memfd", "outbound connection", "device-mapper", "CRYPT-VERITY-", "dev-hugepages.mount",
-                       "run-lock.mount",
+                       "run-lock.mount", "with a 5 MiB size", "the image ships nothing for it",
                        "mount below `/sys` but under `/sys/kernel/`, `/sys/fs/` and `/sys/firmware/`"):
             self.assertIn(needle, readme)
 
