@@ -23,10 +23,13 @@ These tests run rootless (no machine, no systemd, no namespaces) and prove the g
     BEFORE cluster.close(); the exit status is still `1 if failed else 0` (from the script's own source), and a
     misbehaving hook is reported "diagnostics unavailable", never propagated.
   * THE CALLS: the diagnostics use the fixture's real journalctl and systemctl-show argv, each with a 30 s timeout,
-    and one node's subprocess failing keeps the other nodes' output.
+    and one node's subprocess failing keeps the other nodes' output. The journalctl read is checked: one that exits
+    non-zero is that node's "diagnostics unavailable: RuntimeError", and nothing it wrote is shown.
 """
 import ast
+import contextlib
 import importlib.util
+import io
 import pathlib
 import subprocess
 import sys
@@ -469,7 +472,7 @@ class TheCalls(unittest.TestCase):
         cluster = threenode.Cluster.__new__(threenode.Cluster)
         cluster.nodes = {"a": object(), "b": object(), "c": object()}
         if journal_text is not None:
-            cluster.journal = lambda name, service, lines, timeout=None: journal_text
+            cluster.journal = lambda name, service, lines, timeout=None, check=False: journal_text
         return cluster
 
     def test_it_reads_the_fixed_property_list_for_each_nodes_sync_unit(self):
@@ -525,6 +528,57 @@ class TheCalls(unittest.TestCase):
         self.assertTrue(info["b"]["journal"].startswith("diagnostics unavailable: TimeoutExpired"))
         self.assertEqual(info["b"]["state"], {"ActiveState": "active"})
         self.assertEqual(info["a"]["journal"], "1 lines withheld")   # its show answered; its journal is one non-template line
+
+    def test_a_failed_journalctl_shows_its_type_only_and_the_others_still_render(self):
+        # through the real sh, whose RuntimeError quotes the command's stdout and stderr: a exits non-zero, b does not
+        # answer, c succeeds and renders as before. Unchecked, a's output would be rendered as if the read had worked.
+        secrets = (HEX_64, "PASSWORD=hunter2")
+        said = "\n".join(secrets)
+
+        def fake_run(argv, **kw):
+            if argv[0] == "systemctl":
+                return SimpleNamespace(returncode=0, stdout="ActiveState=active\n", stderr="")
+            if argv[2] == "e2e3-a-sync":
+                return SimpleNamespace(returncode=1, stdout=said, stderr=said)
+            if argv[2] == "e2e3-b-sync":
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=kw["timeout"], output=said, stderr=said)
+            return SimpleNamespace(returncode=0, stdout="sync: applied epoch 2 from b (held 1 before)\n" + HEX_64, stderr="")
+
+        out = io.StringIO()
+        with unittest.mock.patch.object(threenode.subprocess, "run", fake_run), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            info = self.cluster(None).sync_diagnostics(40)
+            reported = theft.diagnostics(self.cluster(None))
+        self.assertEqual({name: node["journal"] for name, node in info.items()},
+                         {"a": "diagnostics unavailable: RuntimeError",
+                          "b": "diagnostics unavailable: TimeoutExpired",
+                          "c": "sync: applied epoch 2 from b (held 1 before)\n1 lines withheld"})
+        self.assertIn("diagnostics unavailable: RuntimeError", reported)
+        self.assertEqual(out.getvalue(), "")                         # returned, and nothing printed on the way
+        self.assertEqual(leaks_of(reported + repr(info), secrets), [])
+
+    def test_a_journalctl_that_fails_with_stderr_only_is_not_an_empty_tail(self):
+        def fake_run(argv, **kw):
+            if argv[0] == "systemctl":
+                return SimpleNamespace(returncode=0, stdout="ActiveState=active\n", stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="PASSWORD=hunter2")
+
+        with unittest.mock.patch.object(threenode.subprocess, "run", fake_run):
+            info = self.cluster(None).sync_diagnostics(40)
+        for name in ("a", "b", "c"):
+            self.assertEqual(info[name], {"state": {"ActiveState": "active"},
+                                          "journal": "diagnostics unavailable: RuntimeError"})
+
+    def test_the_diagnostic_journal_read_is_checked(self):
+        calls = []
+
+        def fake_sh(*argv, **kw):
+            calls.append((argv[0], kw))
+            return SimpleNamespace(stdout="")
+
+        with unittest.mock.patch.object(threenode, "sh", fake_sh):
+            self.cluster(None).sync_diagnostics(40)
+        self.assertEqual([kw for command, kw in calls if command == "journalctl"], [{"check": True, "timeout": 30}] * 3)
 
     def test_one_node_failing_keeps_the_others_output(self):
         def fake_sh(*argv, **kw):

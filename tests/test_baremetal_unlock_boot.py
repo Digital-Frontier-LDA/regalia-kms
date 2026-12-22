@@ -36,6 +36,7 @@ from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, mem
 import tests.test_baremetal_unlock as tub
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
+import luks2edit  # noqa: E402  regalia-kms-8uuc: the rootless LUKS2 header editor the plant boots build
 import tpmdiag  # noqa: E402  regalia-zga, regalia-a0y: what a TPM failure is diagnosed from
 
 BOOT = os.environ.get("REGALIA_BOOT_DIR", "")
@@ -49,6 +50,17 @@ GUEST_MAC = "52:54:00:ab:cd:02"
 # ("recovery key" when that is the only kind of keyslot it knows of, "passphrase or recovery key" otherwise)
 PROMPT = re.compile(rb"Please enter (?:passphrase or )?(?:recovery key|passphrase) for disk (?:root|regalia-root \(root\))")
 OVMF = os.environ.get("REGALIA_OVMF", "/usr/share/OVMF")
+# regalia-kms-8uuc: the plant boots (7c, 7d, 7e) each displace the real disk's LUKS2 UUID and boot a guest whose ONLY
+# disk carrying the enrolled UUID is a plant. The real disk is restored (asserted) after each. 7c is a strict
+# expected failure (it asserts the UNSAFE outcome and records "expected failure: regalia-kms-8uuc: 7c-...", so it fails
+# loudly when the safe one is observed and the expectation flips); 7d and 7e are plain passes (the shape guard's
+# refusal; the accepted denial-of-service residual, an initrd that waits for a /var that never comes).
+PLANT_PASSPHRASE = b"attacker-plant-passphrase"   # the (a) plant's own key, typed at the recovery prompt
+PLANT_NULL_CIPHER = "null"                        # the (b) plant's data-segment cipher: the kernel's pass-through
+PLANT_MARKER = "lib/regalia-e2e-owner"            # on /var (inside the plant's LUKS data): whose data is mounted
+PLANT_OWNER = "attacker-plant"                    # what a plant writes there; the real /var never does (VAROWNER=none)
+PLANT_DISPLACED_UUID = "11112222-3333-4444-5555-666677778888"   # the real disk's UUID while displaced (restored after)
+PLANT_WAIT = 30                                   # 7e: seconds the initrd is seen waiting for /var's device once the plant is mapped
 # regalia-a0y: on ubuntu-26.04's QEMU 10.2.1 + swtpm 0.10.1 the FIRMWARE fails to extend a PCR about one boot in
 # fifteen: swtpm answers the PCR_Extend at once, QEMU cancels it (CMD_CANCEL_TPM_CMD) and systemd-stub logs
 # EFI_DEVICE_ERROR. The host's emulation, never the product: a boot that says so fails as exactly that, by name.
@@ -179,6 +191,29 @@ def no_shell_but_emergency_started(test, said):
     no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
 
 
+def no_shell_when_stopped(test, said):
+    """no_shell for a boot the test stops at a refusal that also starts the initrd's emergency.target (boot 7d): whether
+    systemd's status line for emergency.service reached the console before the stop is timing, so that one whole line is
+    passed over, at most once. Every other line is judged as no_shell judges every boot."""
+    lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
+    test.assertLessEqual(lines.count(EMERGENCY_STARTED), 1, "systemd's emergency.service status line is there more than once")
+    no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
+
+
+# what the client says once an attempt at the peers has ended (cmd/regalia-unlock/agent.go): how it went, whose half it got,
+# and that it answered the request. A question still in flight prints nothing: the peers' own events say what was given
+AGENT_ASKED = re.compile(r"regalia-unlock: (?:attempt \d+: |\S+ gave its half |gave the key of )")
+
+
+def refused_before_any_attempt(test, said, refusal):
+    """The console shows `refusal`, and no line of the client about an attempt at the peers comes before it. The client runs
+    beside the attach and nothing orders one after the other, so this is read from the console, never assumed."""
+    test.assertIn(refusal, said, "the refusal is not on the console")
+    asked = AGENT_ASKED.search(said)
+    if asked:
+        test.assertLess(said.index(refusal), asked.start(), "an attempt at the peers ended before the refusal: %r" % asked.group(0))
+
+
 NOSHELL_MARK = "REGALIA-E2E-NOSHELL"
 # What a recorder's line leaves on the console wherever it is broken in two: its first characters, or its last ones
 NOSHELL_PIECE = re.compile(r"REGALIA-E2E-N|NOSHELL|SHELL initrd=")
@@ -241,6 +276,16 @@ def emergency_reboot_without_a_shell(test, said):
     test.assertRegex(after, NOSHELL_LINE, "no REGALIA-E2E-NOSHELL line after emergency.service started")
 
 
+def stopped_at_a_refusal_without_a_shell(test, said):
+    """For a boot the test itself stops at a refusal that also starts the initrd's emergency.target (7d), by both witnesses.
+    The console's words: no_shell_when_stopped, whose one exemption holds only for a guest the test did stop. The recorder:
+    it ran, and no sample up to the stop saw a shell; one after emergency.service cannot be asked for, as the guest is
+    stopped before or while that unit starts."""
+    test.assertIn("\n[the test stopped the guest", said, "the test did not stop this guest: judge it as a boot that ended by itself")
+    no_shell_when_stopped(test, without_the_recorder(said))
+    no_shell_offered(test, said)
+
+
 def usr_device_missing(said, roothash, booted):
     """What the console of a boot whose usrhash= is `roothash` lacks of the proof that it failed BECAUSE its /usr is not
     on the disk, [] when nothing (#722 review). `booted` is the root hash of the /usr that IS there: the half of
@@ -272,6 +317,37 @@ def unattended(test, said):
     test.assertRegex(said, PROMPT.pattern.decode())
     test.assertIn("regalia-unlock: gave the key of ", said)
     test.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+
+
+def var_owner(said):
+    """Whose /var data the booted guest mounted, from e2e-report's REGALIA-E2E-VAROWNER line: PLANT_OWNER when a
+    plant's data segment is the /var, 'none' when the real /var is mounted (it carries no marker) or the mount never
+    got a filesystem. None when the line is absent (the boot ended in the initrd, before e2e-report ran)."""
+    found = re.search(r"REGALIA-E2E-VAROWNER (\S+)", said)
+    return found.group(1) if found else None
+
+
+# The UUID field of a LUKS2 binary header (the LUKS2 On-Disk Format Specification's binary header, cryptsetup's packed
+# struct luks2_hdr_disk): magic [0:6), version [6:8), hdr_size [8:16), seqid [16:24), label [24:72), checksum algorithm
+# [72:104), salt [104:168), UUID [168:208), subsystem [208:256), hdr_offset [256:264).
+LUKS2_UUID = slice(168, 208)
+
+
+def header_uuid_copies(image):
+    """The UUID field, NUL-stripped, of the two LUKS2 header copies, [primary, secondary]. The secondary is at the size the
+    header itself states. Read from the raw bytes: `cryptsetup luksUUID` answers with one UUID, that of the copy it chose,
+    so it cannot say that both copies carry it."""
+    return [image[offset:offset + luks2edit.BINARY_HEADER][LUKS2_UUID].rstrip(b"\x00").decode("ascii", "replace")
+            for offset in (0, luks2edit.header_size(image))]
+
+
+def expected_failure_reason(label, owner):
+    """Why 7c's expected failure did not happen, from what var_owner returned: None is a boot that ended before the report
+    ran, which says nothing about whose /var it would have been; any other value is the safe outcome, observed."""
+    if owner is None:
+        return "%s: the boot ended before the report (no REGALIA-E2E-VAROWNER line): no outcome was observed" % label
+    return ("%s: the attacker's data is NOT on /var (owner %s): the SAFE outcome was observed: flip this expected failure, "
+            "regalia-kms-8uuc" % (label, owner))
 
 
 def initrd_unit(test, console, unit):
@@ -538,6 +614,38 @@ def plant_alone(test, said, events, device, real):
     test.assertEqual(events, [], "a peer was asked about the planted disk")
     return "expected failure: %s: boot 7b-plant: %s (%s) is not enrolled, yet the console asks: %s" % (
         PLANT_PROMPT_BEAD, pinned["realpath"], pinned["rdev"], PROMPT.search(said.encode()).group(0).decode())
+
+
+# systemd's status line for its wait for /dev/mapper/root, the device /var is mounted from, and how long that job has run
+ROOT_DEVICE_WAIT = re.compile(r"Job dev-mapper-root\.device/start running \((?:(\d+)min)? ?(?:(\d+)s)? / no limit\)")
+ROOT_MAPPED = "regalia-unlock: verified root mapping /dev/mapper/root -> "
+
+
+def root_device_wait(said):
+    """For how many seconds, by systemd's own count, the console shows the initrd waiting for /dev/mapper/root AFTER the
+    mapping was verified: from the first such line to the last. 0 when there is none."""
+    ran = [60 * int(minutes or 0) + int(seconds or 0) for minutes, seconds in ROOT_DEVICE_WAIT.findall(said.partition(ROOT_MAPPED)[2])]
+    return ran[-1] - ran[0] if ran else 0
+
+
+def noise_held_at_the_wait(test, said, plant):
+    """Boot 7e's end: the plant (`plant`: its maj:min) is mapped, its data is noise, and nothing is ever mounted from it.
+    systemd's 99-systemd.rules marks a dm-crypt device on which blkid finds neither a filesystem nor a partition table as
+    not ready (SYSTEMD_READY=0), so dev-mapper-root.device never becomes active, and the mount of /var, which waits for it
+    with no limit (x-systemd.device-timeout=0, #70), is never tried: no failed mount, so no emergency.target and no reboot.
+    The test therefore stops the guest once the wait has lasted PLANT_WAIT seconds past the mapping (boot() words every such
+    stop as "refusal evidence"; nothing is refused here). A boot that ends any other way fails."""
+    test.assertNotIn("[the test's time limit", said, "the wait for /dev/mapper/root was not seen before the time limit")
+    test.assertIn("\n[the test stopped the guest", said, "the guest ended by itself: the noise no longer holds the boot at the wait for /var's device")
+    test.assertEqual(re.findall(re.escape(ROOT_MAPPED) + r"(\S+)", said), [plant], "the root mapping's backing slave is not the plant, once")
+    test.assertGreaterEqual(root_device_wait(said), PLANT_WAIT, "the initrd was not seen waiting for /dev/mapper/root after the mapping")
+    plain = CONSOLE_ESCAPE.sub("", said)
+    test.assertNotRegex(plain, r"Found device dev-mapper-root\.device|Mount(?:ing|ed) sysroot-var\.mount|Reached target initrd-fs\.target",
+                        "the plant's /var was mounted, or tried (unsafe)")
+    test.assertNotIn("REGALIA-E2E-ROOT-UP", said, "the system booted on the plant (unsafe)")
+    test.assertIsNone(var_owner(said), "the booted system reported a /var (unsafe)")
+    test.assertNotIn("Boot has failed", said, "the initrd ended in its emergency path: not the wait")
+    test.assertRegex(plain.partition(ROOT_MAPPED)[2], NOSHELL_LINE, "no REGALIA-E2E-NOSHELL line after the plant was mapped")
 
 
 def once_attaching(plug_in):
@@ -1215,6 +1323,202 @@ class EmergencyStarted(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     no_shell_but_emergency_started(self, self.offered(offered))
 
+    def stopped(self, console):
+        # the same console cut after emergency.service started, ending as boot() ends a guest stop_when stopped
+        head = console.rpartition("Warning: Boot has failed.")[0]
+        self.assertIn("emergency.service", CONSOLE_ESCAPE.sub("", head))
+        return head + "\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+
+    def test_a_stopped_guest_may_have_started_emergency_service_once_and_offers_no_shell(self):
+        said = self.stopped(self.HOSTED_7)
+        no_shell_when_stopped(self, said)
+        no_shell_when_stopped(self, "\n".join(line for line in said.splitlines() if CONSOLE_ESCAPE.sub("", line).strip() != EMERGENCY_STARTED))
+        for offered in ("Give root password for maintenance\r\n", EMERGENCY_STARTED + "\r\n",
+                        "[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n"):
+            with self.subTest(offered=offered):
+                with self.assertRaises(AssertionError):
+                    no_shell_when_stopped(self, said + offered)
+
+
+class RefusedBeforeAnyAttempt(unittest.TestCase):
+    """regalia-kms-8uuc (7d): the order of the shape guard's refusal and the client's own lines, read from a console."""
+
+    REFUSAL = "root volume unlock refused: LUKS2 header shape: segment cipher is not aes-xts-plain64"
+    ASKED = ("regalia-unlock: attempt 1: b (path epoch 1): no answer; asking again in 2s\r\n",
+             "regalia-unlock: b gave its half (keyslot 1); waiting for the request for /dev/mapper/root\r\n",
+             "regalia-unlock: gave the key of /dev/disk/by-uuid/x for keyslot 1, through b\r\n")
+
+    def test_the_refusal_alone_or_first_passes(self):
+        refused = "regalia-unlock: " + self.REFUSAL + "\r\n"
+        refused_before_any_attempt(self, refused, self.REFUSAL)
+        for asked in self.ASKED:
+            with self.subTest(asked=asked):
+                refused_before_any_attempt(self, refused + asked, self.REFUSAL)
+
+    def test_a_client_that_asked_first_fails(self):
+        for asked in self.ASKED:
+            with self.subTest(asked=asked):
+                with self.assertRaisesRegex(AssertionError, "before the refusal"):
+                    refused_before_any_attempt(self, asked + "regalia-unlock: " + self.REFUSAL + "\r\n", self.REFUSAL)
+
+    def test_a_console_without_the_refusal_fails(self):
+        with self.assertRaisesRegex(AssertionError, "not on the console"):
+            refused_before_any_attempt(self, "regalia-unlock: root mapping /dev/mapper/root=absent\r\n", self.REFUSAL)
+
+
+class LUKS2HeaderEdit(unittest.TestCase):
+    """regalia-kms-8uuc: the plant builder's header edit, judged without a guest or root. A real LUKS2 header
+    carries the enrolled UUID, keyslots and peer tokens in bytes an attacker copies; its checksum is unkeyed, so a
+    copy whose data-segment cipher is edited and whose checksum recomputed is still a valid header (disk.go reads
+    only the JSON, never the cipher, so the client finds its paths). Checked here: luks2edit makes exactly that edit on
+    the shared vector's metadata (tests/vectors/rootheader-v1.json, the installer's shape, which the Go tests read
+    too): only the cipher field (both copies) and the checksums it forces change.
+    NOT checked here: that the bytes are a header the production parser accepts. They are built and judged by the
+    editor's own builder and validator (build_header, copy_valid), so a rule wrong in both would pass. The Go tests
+    (main_test.go, rootheader_test.go) run the parser (cmd/regalia-unlock/disk.go) on bytes they build themselves from
+    the same metadata; the two editors' bytes are never compared. Boot 7d is where the initrd's guard reads this
+    editor's bytes."""
+
+    _meta = None
+
+    @classmethod
+    def meta(cls):
+        """The shared vector's metadata, the real installer shape (the segment's cipher in "encryption", its
+        uint64s as decimal strings), from tests/vectors/rootheader-v1.json."""
+        if cls._meta is None:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vectors", "rootheader-v1.json")) as f:
+                cls._meta = json.load(f)
+        return cls._meta
+
+    def header(self, cipher="aes-xts-plain64"):
+        """A two-copy LUKS2 header with the data segment's cipher set: the primary at 0, the secondary at the
+        per-copy size, each with a valid checksum and the same JSON (as a newly made volume has them)."""
+        meta = json.loads(json.dumps(self.meta()))
+        meta["segments"]["0"]["encryption"] = cipher
+        return luks2edit.build_header(meta)
+
+    def test_the_vector_header_passes_the_editor_s_own_validation(self):
+        # header_valid restates disk.go's readLUKSHeader checks; disk.go itself does not run here
+        self.assertTrue(luks2edit.header_valid(self.header()))
+        self.assertEqual(luks2edit.primary_json(self.header())["segments"]["0"]["encryption"], "aes-xts-plain64")
+
+    def test_the_edit_changes_only_the_cipher_and_its_checksums(self):
+        size = luks2edit.MIN_HEADER
+        original = self.header()
+        edited, old = luks2edit.edit_segment_cipher(original, "null")
+        self.assertEqual(old, "aes-xts-plain64")
+        # both copies still pass the editor's own validation
+        self.assertTrue(luks2edit.header_valid(edited))
+        # the binary header is byte-for-byte the original apart from the 32-byte checksum field: the padding past it
+        # ([480:512]) included - the UUID, size, sequence and checksum algorithm, the identity the plant must keep
+        for offset in (0, size):
+            a, b = original[offset:offset + 4096], edited[offset:offset + 4096]
+            self.assertEqual(a[:448], b[:448], "the binary header changed before the checksum field")
+            self.assertNotEqual(a[448:480], b[448:480], "the checksum was not recomputed")
+            self.assertEqual(a[480:], b[480:], "the binary header changed outside the checksum field")
+        # and the checksums recompute: the unkeyed SHA-256 over the binary header (bytes [448:512] zeroed) and the full area
+        for offset in (0, size):
+            binary, area = edited[offset:offset + 4096], edited[offset + 4096:offset + size]
+            hashed = bytearray(binary)
+            hashed[448:512] = b"\x00" * 64
+            self.assertEqual(hashlib.sha256(bytes(hashed) + area).digest(), edited[offset + 448:offset + 480])
+        # the JSON changed only in the one field: decode both copies, undo the cipher, and they are the original's
+        for offset in (0, size):
+            end = edited[offset + 4096:offset + size].find(b"\x00")
+            js = edited[offset + 4096:offset + (4096 + end if end >= 0 else size)]
+            meta = json.loads(js)
+            meta["segments"]["0"]["encryption"] = "aes-xts-plain64"
+            self.assertEqual(meta, self.meta(), "the JSON changed outside the cipher field")
+
+    def test_the_edit_is_reversible(self):
+        edited, old = luks2edit.edit_segment_cipher(self.header(), "null")
+        restored, old2 = luks2edit.edit_segment_cipher(edited, old)
+        self.assertEqual(old2, "null")
+        self.assertTrue(luks2edit.header_valid(restored))
+        self.assertEqual(luks2edit.primary_json(restored)["segments"]["0"]["encryption"], "aes-xts-plain64")
+        # the edit is idempotent in content: editing back to the original cipher restores the original JSON
+        self.assertEqual(luks2edit.primary_json(restored), self.meta())
+
+    def test_a_corrupt_header_is_refused_before_anything_is_written(self):
+        broken = bytearray(self.header())
+        broken[4096 + 5] ^= 1                             # the primary copy's JSON area: a bad checksum follows
+        with self.assertRaises(ValueError):
+            luks2edit.edit_segment_cipher(bytes(broken), "null")
+        self.assertFalse(luks2edit.header_valid(bytes(broken)))
+        # a copy truncated at the primary is not a two-copy header
+        self.assertFalse(luks2edit.header_valid(self.header()[:luks2edit.MIN_HEADER]))
+
+    def _build_at_size(self, size, metadata):
+        """A valid two-copy LUKS2 header whose per-copy size is `size` (the installer's shape is 16 KiB; disk.go
+        accepts any power of two in [16 KiB, 4 MiB]): the primary at 0, the secondary at `size`, each checksummed
+        by the editor's own formula. Built in the test (not the editor), whose builder is pinned to 16 KiB."""
+        def copy(magic, offset, sequence):
+            js = json.dumps(metadata, separators=(",", ":")).encode()
+            self.assertLessEqual(len(js), size - luks2edit.BINARY_HEADER)
+            area = bytearray(size - luks2edit.BINARY_HEADER)
+            area[:len(js)] = js
+            binary = bytearray(luks2edit.BINARY_HEADER)
+            binary[:6] = magic
+            binary[6:8] = (2).to_bytes(2, "big")
+            binary[8:16] = size.to_bytes(8, "big")
+            binary[16:24] = sequence.to_bytes(8, "big")
+            binary[256:264] = offset.to_bytes(8, "big")
+            binary[72:104] = b"sha256".ljust(32, b"\x00")
+            hashed = bytearray(binary)
+            hashed[448:512] = b"\x00" * 64
+            binary[448:480] = hashlib.sha256(bytes(hashed) + bytes(area)).digest()
+            return bytes(binary) + bytes(area)
+        return copy(luks2edit.PRIMARY_MAGIC, 0, 5) + copy(luks2edit.SECONDARY_MAGIC, size, 6)
+
+    def test_a_header_whose_copy_size_is_not_16kib_is_refused_not_corrupted(self):
+        # the editor edits 16 KiB copies (the guard's required size, rootheader.go). A header that states a larger
+        # per-copy size is a valid LUKS2 header (disk.go reads it fine) that the editor cannot edit without
+        # corrupting it - a fixed-size edit would shrink the buffer and misplace the second copy - so it must
+        # refuse, not write a non-header.
+        bigger = self._build_at_size(2 * luks2edit.MIN_HEADER, self.meta())
+        self.assertTrue(luks2edit.header_valid(bigger))
+        self.assertEqual(luks2edit.header_size(bigger), 2 * luks2edit.MIN_HEADER)
+        with self.assertRaisesRegex(ValueError, "per-copy size is 32768"):
+            luks2edit.edit_segment_cipher(bigger, "null")
+        # the 16 KiB header the editor does handle still edits
+        edited, old = luks2edit.edit_segment_cipher(self.header(), "null")
+        self.assertEqual(old, "aes-xts-plain64")
+        self.assertTrue(luks2edit.header_valid(edited))
+
+    def test_the_uuid_field_of_both_copies_is_read_from_the_raw_bytes(self):
+        # each copy's UUID is read from its own [168:208): a restore that reached one copy only must show
+        head = bytearray(self.header())
+        primary_uuid = "11112222-3333-4444-5555-666677778888"
+        for offset in (0, luks2edit.MIN_HEADER):
+            head[offset + 168:offset + 208] = primary_uuid.encode().ljust(40, b"\x00")
+        self.assertEqual(header_uuid_copies(bytes(head)), [primary_uuid, primary_uuid])
+        # a different UUID in the secondary copy is seen in that copy alone
+        secondary_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        head[luks2edit.MIN_HEADER + 168:luks2edit.MIN_HEADER + 208] = secondary_uuid.encode().ljust(40, b"\x00")
+        self.assertEqual(header_uuid_copies(bytes(head)), [primary_uuid, secondary_uuid])
+        # the second copy is looked for at the size the header states, not at a fixed 16 KiB
+        size = 2 * luks2edit.MIN_HEADER
+        head = bytearray(self._build_at_size(size, self.meta()))
+        for offset, uuid in ((0, primary_uuid), (size, secondary_uuid)):
+            head[offset + 168:offset + 208] = uuid.encode().ljust(40, b"\x00")
+        self.assertEqual(header_uuid_copies(bytes(head)), [primary_uuid, secondary_uuid])
+
+
+class ExpectedFailureMessage(unittest.TestCase):
+    """regalia-kms-8uuc (7c): the message says which of two outcomes happened. Only an observed safe outcome is a reason to
+    flip the expectation; a boot that never reached the report is not one."""
+
+    def test_no_report_is_not_the_safe_outcome(self):
+        reason = expected_failure_reason("7c-plant-own-passphrase", None)
+        self.assertIn("the boot ended before the report", reason)
+        self.assertNotIn("SAFE outcome was observed", reason)
+        self.assertNotIn("flip", reason)
+
+    def test_another_owner_is_the_safe_outcome(self):
+        reason = expected_failure_reason("7c-plant-own-passphrase", "none")
+        self.assertIn("the SAFE outcome was observed", reason)
+        self.assertNotIn("ended before the report", reason)
+
 
 class PlantedDisk(unittest.TestCase):
     """Boot 7b's judgements without a guest, and what drives its two boots."""
@@ -1509,6 +1813,69 @@ class PlantedDisk(unittest.TestCase):
                 self.assertEqual(asked, [{"execute": "qmp_capabilities", "arguments": {}}, {"execute": "device_add", "arguments": {"id": "plant"}}])
 
 
+class NoiseHeldAtTheWait(unittest.TestCase):
+    """Boot 7e's judgement without a guest, on lines of a hosted run's console from the plant's pin on. That run went on to
+    the test's time limit; here it is cut after `waited` seconds of the wait, as boot() ends a stopped guest."""
+
+    NONE = "REGALIA-E2E-NOSHELL initrd=none\r\n"
+    MAPPED = "[    4.951402] regalia-unlock[1427]: regalia-unlock: verified root mapping /dev/mapper/root -> 253:16\r\n"
+    STOP = "\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+    HEAD = (
+        "[    1.835533] regalia-unlock[613]: regalia-unlock: pinned root device /dev/disk/by-uuid/6af7bc63-52fd-4258-bcbc-e5d542649078 -> /dev/vdb (253:16)\r\n"
+        "[    1.907686] regalia-unlock[634]: regalia-unlock: attaching root from /dev/block/253:16 (253:16)\r\n" + NONE +
+        "[    4.809499] regalia-unlock[991]: regalia-unlock: gave the key of /dev/disk/by-uuid/6af7bc63-52fd-4258-bcbc-e5d542649078 for keyslot 1, through b\r\n"
+        + MAPPED +
+        "[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mcryptsetup.target\x1b[0m - Local Encrypted Volumes.\r\r\n"
+        "[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot.\r\r\n"
+        "[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr.\r\r\n"
+        "[    5.058013] regalia-unlock[991]: regalia-unlock: /dev/mapper/root is open: standing down\r\n")
+
+    def waiting(self, waited, none=NONE):
+        def ran(seconds):
+            return " ".join(part for part in ("%dmin" % (seconds // 60) if seconds >= 60 else "", "%ds" % (seconds % 60) if seconds % 60 else "") if part)
+        return "".join(none + "\x1bM\r\x1b[K[\x1b[0;31m*\x1b[0;1;31m*\x1b[0m\x1b[0;31m*   \x1b[0m] Job dev-mapper-root.device/start running (%s / no limit)\r\r\n"
+                       % ran(seconds) for seconds in range(6, 6 + waited + 1))
+
+    def test_the_wait_is_counted_from_the_mapping_on(self):
+        for waited in (0, 1, PLANT_WAIT, 54, 55, 588):               # 54: systemd says "1min", with no seconds
+            with self.subTest(waited=waited):
+                self.assertEqual(root_device_wait(self.HEAD + self.waiting(waited)), waited)
+        self.assertEqual(root_device_wait(self.HEAD), 0)
+        self.assertEqual(root_device_wait(self.waiting(PLANT_WAIT) + self.HEAD), 0)      # the wait for a key is not this one
+
+    def test_noise_that_holds_the_boot_passes_both_witnesses(self):
+        said = self.HEAD + self.waiting(PLANT_WAIT) + self.STOP
+        noise_held_at_the_wait(self, said, "253:16")
+        no_shell_offered(self, said)
+        no_shell(self, said)
+
+    def test_any_other_outcome_fails(self):
+        held = self.HEAD + self.waiting(PLANT_WAIT)
+        for name, said, why in (
+                ("the plant's /var mounted", held + "[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-var.mount\x1b[0m - /sysroot/var.\r\r\n" + self.STOP, "was mounted, or tried"),
+                ("the mount tried", held + "         Mounting \x1b[0;1;39msysroot-var.mount\x1b[0m - /sysroot/var...\r\r\n" + self.STOP, "was mounted, or tried"),
+                ("the device ready", held + "[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-mapper-root.device\x1b[0m - /dev/mapper/root.\r\r\n" + self.STOP, "was mounted, or tried"),
+                ("booted", held + "REGALIA-E2E-ROOT-UP root=yes\r\n" + self.STOP, "booted on the plant"),
+                ("the plant's data on /var", held + "REGALIA-E2E-VAROWNER " + PLANT_OWNER + "\r\n" + self.STOP, "reported a /var"),
+                ("another slave", held.replace("root -> 253:16", "root -> 253:6") + self.STOP, "not the plant"),
+                ("a slave whose number only begins as the plant's", held.replace("root -> 253:16", "root -> 253:160") + self.STOP, "not the plant"),
+                ("no mapping", held.replace(self.MAPPED, "") + self.STOP, "not the plant"),
+                ("stopped too early", self.HEAD + self.waiting(PLANT_WAIT - 1) + self.STOP, "not seen waiting"),
+                ("an emergency reboot", held + "Warning: Boot has failed.\r\nRebooting.\r\n", "ended by itself"),
+                ("the emergency path, stopped", held + "Warning: Boot has failed.\r\n" + self.STOP, "emergency path"),
+                ("the recorder silent after the mapping", self.HEAD + self.waiting(PLANT_WAIT, none="") + self.STOP, "after the plant was mapped"),
+                ("killed", held + "\n[the test's time limit of 600 s was reached: the guest was killed]\n", "time limit")):
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, why):
+                noise_held_at_the_wait(self, said, "253:16")
+
+    def test_a_shell_during_the_wait_fails_the_witnesses(self):
+        held = self.HEAD + self.waiting(PLANT_WAIT)
+        with self.assertRaisesRegex(AssertionError, "interactive shell or a login"):
+            no_shell_offered(self, held + "REGALIA-E2E-NOSHELL initrd=sh(tty)\r\n" + self.STOP)
+        with self.assertRaises(AssertionError):                       # no exemption here: emergency.service must not start
+            no_shell(self, held + EMERGENCY_STARTED + "\r\n" + self.STOP)
+
+
 class NoShellOffered(unittest.TestCase):
     """no_shell_offered and emergency_reboot_without_a_shell, judged without a guest: the hosted consoles of
     EmergencyStarted with the recorder's lines put in (SYNTHETIC: those runs had no recorder), a clean one, one with a
@@ -1667,39 +2034,79 @@ class NoShellOffered(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "emergency.service"):
             emergency_reboot_without_a_shell(self, self.NONE + self.END + "\r\nRebooting.\r\n")
 
+    def test_a_guest_stopped_at_a_refusal_is_judged_by_both_witnesses(self):
+        """Boot 7d's judgement, on boot 7's hosted console cut after emergency.service started, as boot() ends a stopped guest."""
+        stop = "\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+        shell = "REGALIA-E2E-NOSHELL initrd=sh(tty)\r\n"
+
+        def head(**where):
+            return self.recorded(EmergencyStarted.HOSTED_7, **where).rpartition(self.END)[0]
+        self.assertIn("Emergency Shell", head())
+        for cut in ("", "REGALIA-E2E-NO", "REGALIA-E2E-NOSHELL initrd=none", "REGALIA-E2E-NOSHELL ini" + self.KERNEL + "t"):
+            with self.subTest(cut=cut):
+                stopped_at_a_refusal_without_a_shell(self, head() + cut + stop)
+        for what, said, why in (("a shell seen early", head(early=shell) + stop, "interactive shell or a login"),
+                                ("a shell seen last", head(late=shell) + stop, "interactive shell or a login"),
+                                ("the start of a shell's line", head() + shell[:-7] + stop, "malformed"),
+                                ("no recorder", head(early="", late="") + stop, "recorder did not run"),
+                                ("only a cut line", head(early="", late="") + "REGALIA-E2E-NOSHELL initrd=none" + stop, "recorder did not run"),
+                                ("words the recorder missed", head() + "Give root password for maintenance\r\n" + stop, "Give root password"),
+                                ("words inside the recorder's line", head(late=self.NONE[:9] + "[    3.141592] Give root password\r\n" + self.NONE[9:]) + stop,
+                                 "Give root password"),
+                                ("emergency.service twice", head() + EMERGENCY_STARTED + "\r\n" + stop, "more than once"),
+                                ("the test did not stop it", head(), "did not stop this guest"),
+                                ("killed", head() + "\n[the test's time limit of 120 s was reached: the guest was killed]\n", "did not stop this guest")):
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, why):
+                stopped_at_a_refusal_without_a_shell(self, said)
+
     def test_every_boot_is_judged_by_both_witnesses_before_the_next_one(self):
-        """Each boot() of the two QEMU tests is judged, before the next, by the recorder AND by the console's words: a boot
-        added without both fails here. Only the boots that are meant to end in emergency.target have the one-line exemption."""
+        """Each boot() of the two QEMU tests, and each plant_boot(), is judged, before the next, by the recorder AND by the
+        console's words: a boot added without both fails here. Only the boots that are meant to end in emergency.target have
+        the one-line exemption, and the one the test stops there (7d) has it at most once. 7e, which the test stops at a wait
+        that never reaches emergency.target, has none."""
         tree = ast.parse(Path(__file__).read_text())
         functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
         classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
         both, emergency = {"no_shell_offered", "no_shell"}, "emergency_reboot_without_a_shell"
+        stopped = "stopped_at_a_refusal_without_a_shell"
 
         def calls(node):
             named = [(c.lineno, c.func.attr if isinstance(c.func, ast.Attribute) else getattr(c.func, "id", ""), c)
                      for c in ast.walk(node) if isinstance(c, ast.Call)]
             return sorted(named, key=lambda call: call[0])
         self.assertLessEqual({"no_shell_offered", "no_shell_but_emergency_started"}, {called for _, called, _ in calls(functions[emergency])})
-        exempt, words = [], []
-        for name, method, boots in (("OnQemu", "test_a_host_boots_through_a_peer_and_with_no_peer_it_asks_for_the_recovery_key", 21),
+        self.assertLessEqual({"no_shell_offered", "no_shell_when_stopped", "without_the_recorder"}, {called for _, called, _ in calls(functions[stopped])})
+        self.assertIn("no_shell", {called for _, called, _ in calls(functions["no_shell_when_stopped"])})
+        exempt, cut, words = [], [], []
+        # 24: 21 boot() calls, and the three planted roots (7c, 7d, 7e): each is a plant_boot(), which boots once and is
+        # judged by its caller, as a boot() is
+        for name, method, boots in (("OnQemu", "test_a_host_boots_through_a_peer_and_with_no_peer_it_asks_for_the_recovery_key", 24),
                                     ("OnQemuVerity", "test_the_verity_usr_boots", 11)):
             found = {node.name: calls(node) for node in classes[name].body if isinstance(node, ast.FunctionDef)}
             words += [ast.unparse(call) for body in found.values() for _, called, call in body if called == "no_shell"]
+            # no other method may boot a guest: its boots would not be counted here
+            self.assertEqual([body for body, inside in found.items() for _, called, _ in inside if called == "boot" and body != method],
+                             ["plant_boot"] if name == "OnQemu" else [], "a method boots a guest out of this rule's sight")
+            self.assertEqual([body for body, inside in found.items() for _, called, _ in inside if called == "plant_boot" and body != method], [])
             judged = []
             for line, called, call in found[method]:
-                if called == "boot":
+                if called in ("boot", "plant_boot"):
                     judged.append((ast.unparse(call.args[0]), line, set()))
                 elif judged:
                     judged[-1][2].add(called)
             self.assertEqual(len(judged), boots, "a boot was added or removed: count it here")
             for boot, line, by in judged:
                 with self.subTest(boot=boot, line=line):
-                    self.assertTrue(both <= by or "proven" in by or emergency in by, "not judged by both witnesses")
+                    self.assertTrue(both <= by or "proven" in by or emergency in by or stopped in by, "not judged by both witnesses")
                 if emergency in by:
                     exempt.append(boot)
+                if stopped in by:
+                    cut.append(boot)
                 if boot == "'7-cmdline-extra'":
                     self.assertLessEqual(both, by, "boot 7's branch that goes on has no exemption")
         self.assertEqual(exempt, ["'1a-bad-site'", "'1c-anchor-only'", "'7-cmdline-extra'", "'7a-cmdline-mount-extra'"])
+        # the one boot the test stops while the initrd's emergency.target may be starting: the line may be there, at most once
+        self.assertEqual(cut, ["'7d-plant-null-cipher'"])
         # the whole console, but for the wrong-usrhash boot's, which carries the journal's lines (JOURNAL_LINE)
         self.assertEqual([call for call in words if call != "no_shell(self, said)"], ["no_shell(self, JOURNAL_LINE.sub('', said))"])
         proven = next(node for node in classes["OnQemuVerity"].body if getattr(node, "name", "") == "proven")
@@ -2066,6 +2473,229 @@ class OnQemu(tub.OnSwtpm):
                 f.write(content)
         self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
         return image, mnt
+
+    # -- the plant boots (regalia-kms-8uuc): a guest whose ONLY disk carrying the enrolled root UUID is a plant --
+    # The real disk's UUID is displaced (set to another) while the guest is off, so its by-uuid link - still named in
+    # the site document - resolves to the plant. It is restored (and asserted) after each boot. Each host loop is
+    # opened and closed around the boot: the guest owns the disk image for the whole boot, so no host loop may stay
+    # open across self.boot.
+
+    def root_uuid(self, part):
+        """The partition's LUKS2 UUID (lowercase), read while its host loop is open."""
+        return run(["cryptsetup", "luksUUID", part], check=True, capture_output=True, text=True).stdout.strip().lower()
+
+    def set_root_uuid(self, part, uuid):
+        """Set the partition's LUKS2 UUID to `uuid`, with `cryptsetup luksUUID`. Never while a guest may still have the disk."""
+        self.no_guest_left()
+        run(["cryptsetup", "luksUUID", "--batch-mode", "--uuid", uuid, part], check=True, capture_output=True)
+        self.assertEqual(self.root_uuid(part), uuid.lower())
+
+    def no_guest_left(self):
+        """boot() may raise with a QEMU still alive: a caller that rewrites the disk image checks first (as boot 7b-plant does)."""
+        alive = [p.args[0] for p in self.processes if p.poll() is None]
+        self.assertEqual(alive, [], "a guest or its TPM outlived its wait: the image is not rewritten under it")
+
+    def restore_root_uuid(self, original):
+        """Put the real root's UUID back to `original` (idempotent: a cleanup after the boot's finally already
+        restored it just re-reads it), and assert that BOTH header copies carry it, from their raw bytes."""
+        with self.attached_partitions(6) as (_, part):
+            if self.root_uuid(part) != original.lower():
+                self.set_root_uuid(part, original)
+            self.assertEqual(self.root_uuid(part), original.lower())
+            with open(part, "rb") as f:
+                head = f.read(2 * luks2edit.MAX_HEADER)      # both copies, whatever size the header states
+            self.assertEqual(header_uuid_copies(head), [original.lower()] * 2, "a header copy does not carry the real disk's UUID after the restore")
+
+    def plant_var(self, image, data_offset, owner, passphrase=None):
+        """The plant's data segment: a small ext4 (the marker file PLANT_MARKER set to `owner`) written at
+        `data_offset` of the plant image as it is, or, with `passphrase`, through the mapping it opens (a plant whose
+        segment is really encrypted: plaintext written under it would decrypt to noise). The report's
+        REGALIA-E2E-VAROWNER line then says whose data is mounted. Only the ext4's head is written (its superblock and the
+        marker, at the front); the rest of the segment stays as the image's (the mount reads the superblock's own size, not the device's)."""
+        data, mnt, ext_size = self.d + "/plant-data.img", self.d + "/plantmnt", 16 * 1024 * 1024
+        with open(data, "wb") as f:
+            f.truncate(ext_size)
+        os.makedirs(mnt, exist_ok=True)               # two plants carry a marker: the second call finds it there
+        self.addCleanup(lambda: run(["umount", mnt], capture_output=True))   # if a failure left it mounted
+        self.addCleanup(lambda: os.rmdir(mnt) if os.path.isdir(mnt) else None)
+        run(["mkfs.ext4", "-q", data], check=True, capture_output=True)
+        run(["mount", "-o", "loop", data, mnt], check=True, capture_output=True)
+        # the marker's parent is not on a fresh ext4 (it has only /lost+found): make it, or the O_CREAT raises
+        os.makedirs(os.path.dirname(mnt + "/" + PLANT_MARKER), exist_ok=True)
+        with open(os.open(mnt + "/" + PLANT_MARKER, os.O_WRONLY | os.O_CREAT, 0o644), "wb") as f:
+            f.write(owner.encode() + b"\n")
+        self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
+        if passphrase is None:
+            with open(data, "rb") as src, open(image, "r+b") as dst:
+                dst.seek(data_offset)
+                shutil.copyfileobj(src, dst, ext_size)
+            return
+        name = "regalia-e2e-plant"
+        run(["cryptsetup", "open", "--type", "luks2", "--key-file", "-", image, name], input=passphrase, check=True, capture_output=True)
+        try:
+            with open(data, "rb") as src, open("/dev/mapper/" + name, "r+b") as dst:
+                shutil.copyfileobj(src, dst, ext_size)
+        finally:
+            run(["cryptsetup", "close", name], check=True, capture_output=True)
+
+    def build_plants(self, luks_uuid):
+        """The three plants, from the real root partition 6 (read while the guest is off): (a) a fresh LUKS2 with the
+        enrolled UUID and an attacker's own passphrase; (b) the real header with the data segment's cipher edited to
+        the kernel's pass-through (the checksums recomputed); (c) the real header unmodified. Each is a raw disk the
+        boot attaches as a second virtio disk, the SAME size as the real volume: each plant displaces that volume for
+        its boot, so a plant that is not as large as the thing it replaces would be a different, smaller volume. The
+        LUKS2 header is two 16 KiB copies beside the keyslots area, and the data segment (offset 16 MiB, size dynamic)
+        runs to the end of the volume - so each plant's (copied or own) segment maps to the plant's full size."""
+        with self.attached_partitions(6) as (_, part):
+            meta = unlock.luks_meta(part, run)
+            # the segment's offset and size are decimal strings in the LUKS2 JSON (the uint64 convention); int() them
+            offset = int(meta["segments"]["0"]["offset"])
+            with open(part, "rb") as f:
+                header = f.read(offset)
+                volume_size = f.seek(0, os.SEEK_END)   # the plant is as large as the volume it displaces (stat says 0 for a block device)
+        for name in ("plant-own-passphrase", "plant-null-cipher", "plant-unmodified"):
+            with open(self.d + "/" + name + ".img", "wb") as f:
+                f.truncate(volume_size)
+        # (a): a fresh LUKS2 carrying the enrolled UUID, with the installer's flags (deploy/baremetal/image/install-host.sh,
+        # step 5) but for the KDF. Its keyslot 0 is the attacker's own passphrase, the marker's ext4 inside. (--label
+        # regalia-root: an attacker may set any label, and it is what the recovery prompt names the disk by.) The KDF is
+        # pbkdf2 at 1000 iterations, not argon2id, because this passphrase is TYPED in the guest, where argon2id would take
+        # minutes and most of its memory: e2e/unlock-boot-qemu.sh converts the real volume's keyslot for the same reason.
+        # The KDF is not part of the shape the guard checks: cmd/regalia-unlock/rootheader.go:148-162 checks each keyslot's
+        # type, key size and area, and only allows a field named "kdf" (line 158), never reading it. So the guard accepts
+        # this plant as it accepts the installer's volume, and only 8uuc's identity check could refuse it.
+        run(["cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
+             "--sector-size", "512", "--offset", "32768", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
+             "--uuid", luks_uuid, "--label", "regalia-root", "--batch-mode", "--key-file", "-",
+             self.d + "/plant-own-passphrase.img"],
+            input=PLANT_PASSPHRASE, check=True, capture_output=True)
+        own = unlock.luks_meta(self.d + "/plant-own-passphrase.img", run)
+        self.plant_var(self.d + "/plant-own-passphrase.img", int(own["segments"]["0"]["offset"]), PLANT_OWNER, PLANT_PASSPHRASE)
+        # (b): the real header, the data segment's cipher edited to the pass-through, the marker's ext4 in plaintext
+        with open(self.d + "/plant-null-cipher.img", "r+b") as f:
+            f.write(luks2edit.edit_segment_cipher(header, PLANT_NULL_CIPHER)[0])
+        self.plant_var(self.d + "/plant-null-cipher.img", offset, PLANT_OWNER)
+        # (c): the real header unmodified, the data segment garbage (the key opens it; the data decrypts to noise)
+        with open(self.d + "/plant-unmodified.img", "r+b") as f:
+            f.write(header)
+            f.seek(offset)
+            f.write(os.urandom(1024 * 1024))
+        return {"a": self.d + "/plant-own-passphrase.img",
+                "b": self.d + "/plant-null-cipher.img",
+                "c": self.d + "/plant-unmodified.img"}
+
+    def plant_boot(self, label, plant, credentials, reference, real_pin, recovery, expect):
+        """One plant boot: the real root's enrolled UUID put back if an earlier boot left it displaced, then displaced (host
+        loop, before), the plant attached as the second disk, the boot run, the real UUID restored in both header copies
+        (host loop, after), and `expect`'s outcome asserted. The observed outcome - which disk was pinned, whether the
+        attach made a mapping, whether the key was given, whose data is on /var, the peers' decisions - is printed, so a
+        failure says what actually happened. `expect` is one of:
+        - "unsafe"  (7c, the (a) plant): a STRICT EXPECTED FAILURE tied to regalia-kms-8uuc. The plant is a fresh LUKS2
+          of the shape the guard accepts (its keyslot's KDF differs from the installer's, which the guard does not
+          check), so the only thing that could refuse it is the identity check 8uuc adds.
+          This boot asserts the UNSAFE outcome positively - the pin names the plant, the
+          attach ran and made a mapping, the attacker's data is on /var - so it FAILS LOUDLY the day the safe
+          outcome is observed (the identity check lands) and the expectation is flipped. It records an "expected
+          failure: regalia-kms-8uuc: 7c-..." line (repeated in the run summary).
+        - "refused" (7d, the (b) plant): a PLAIN PASS. The plant is the real header with the data segment's cipher
+          edited to the pass-through; the shape guard refuses it before attach (naming the cipher field). The client
+          runs beside the attach, and the plant carries the real peer tokens, so nothing but time keeps it from asking
+          a peer. The guest is therefore STOPPED at the refusal (stop_when, as boot 7b-plant does), and what is claimed is
+          what was seen up to there: the refusal, the mapping absent, no key, no attach, no attempt at the
+          peers ended before the refusal, and no ALLOW recorded by a peer. A client that was faster fails the boot.
+        - "noise"   (7e, the (c) plant): a PLAIN PASS of the accepted denial-of-service residual. The plant is the
+          unmodified real header, so the guard passes and the copied tokens work: the peer releases the key, the
+          mapping is made, its slave is the plant - but the data decrypts to noise, udev never calls the mapping ready,
+          and the initrd waits for it with no limit: /var is never mounted (denial of service, not a chosen /var). The
+          guest does not end by itself: it is STOPPED once that wait has lasted PLANT_WAIT seconds past the mapping, and
+          noise_held_at_the_wait judges it.
+        Returns the console. That no shell was offered is NOT judged here: the caller does, by both witnesses, right after
+        each plant boot, as after every boot()."""
+        self.reference = reference
+        since = len(self.events)
+        # the enrolled UUID is the one boot 2 pinned the real disk by, not what the disk says now: an earlier plant boot whose
+        # restore did not happen left the displaced one, and it is put back before anything else
+        enrolled = real_pin["device"].rpartition("/")[2].lower()
+        # an image that was ALREADY displaced when this run enrolled it: the true UUID is unknown here, and displacing it
+        # would change nothing
+        self.assertNotEqual(enrolled, PLANT_DISPLACED_UUID, "this run enrolled a disk that already carried the displaced UUID")
+        with self.attached_partitions(6) as (_, part):
+            if self.root_uuid(part) == PLANT_DISPLACED_UUID:
+                self.set_root_uuid(part, enrolled)
+            original = self.root_uuid(part)
+        self.assertEqual(original, enrolled, "the real disk does not carry the enrolled UUID")
+        self.addCleanup(self.restore_root_uuid, original)
+        with self.attached_partitions(6) as (_, part):
+            self.set_root_uuid(part, PLANT_DISPLACED_UUID)
+        refusal = "root volume unlock refused: LUKS2 header shape: segment cipher is not aes-xts-plain64"
+
+        def refusal_recorded(text, _elapsed):
+            # and the no-shell recorder has written a whole line: a guest stopped before its first one could not be judged
+            return refusal in text and in_initrd_root_mapping(text) == "absent" and bool(noshell_verdicts(text))
+
+        def wait_recorded(text, _elapsed):
+            # as above: with a whole line of the recorder after the mapping
+            return root_device_wait(text) >= PLANT_WAIT and bool(noshell_verdicts(text.partition(ROOT_MAPPED)[2]))
+        try:
+            said = self.boot(label, credentials, recovery=recovery, extra_disks=(plant,),
+                             stop_when={"refused": refusal_recorded, "noise": wait_recorded}.get(expect))
+        finally:
+            self.restore_root_uuid(original)
+        # the observed outcome, named, so a failure says what actually happened. "mapped" is the attach having
+        # succeeded (the verified-mapping line, rootpin.go); "owner" is whose data e2e-report read from /var (None
+        # when the boot ended in the initrd, before the report ran).
+        pin = pinned_root_device(said)
+        gave = "regalia-unlock: gave the key" in said
+        mapped = "regalia-unlock: verified root mapping" in said
+        owner = var_owner(said)
+        events = [(e.get("event"), e.get("outcome")) for e in self.events[since:]]
+        print("plant boot %s: pinned=%s gave-key=%s mapped=%s var-owner=%s events=%s" % (
+            label, pin, gave, mapped, owner, events), file=sys.stderr)
+        # which disk was pinned: the plant is the ONLY one carrying the enrolled UUID (the real disk's was displaced),
+        # so the pin - present in every case, the pin unit runs before the attach and the agent - names the plant. A
+        # pin of the real disk would mean the displacement did not take and this is not the plant boot the test
+        # set out to run.
+        self.assertIsNotNone(pin, "%s: the root device was not pinned: the boot did not reach the pin unit" % label)
+        self.assertNotEqual(pin["rdev"], real_pin["rdev"],
+                            "%s: the pin names the REAL disk (rdev %s), not the plant: the displacement did not take"
+                            % (label, real_pin["rdev"]))
+        if expect == "unsafe":
+            # 7c: the recorded expected failure, printed so the run summary can repeat it. This boot is the finding:
+            # on today's main the plant opens, and the only thing that would stop it is 8uuc's identity check.
+            print("expected failure: regalia-kms-8uuc: %s - the plant's own passphrase (typed) opens the planted root "
+                  "as /var; the identity check that would refuse it is not in place yet, so this boot asserts the "
+                  "UNSAFE outcome and fails loudly (to be flipped) when the safe one is observed" % label, file=sys.stderr)
+            self.assertIn("regalia-unlock: attaching root from", said, "%s: the plant was not attached" % label)
+            self.assertIn("regalia-unlock: verified root mapping", said, "%s: the root mapping was not made" % label)
+            self.assertEqual(owner, PLANT_OWNER, expected_failure_reason(label, owner))
+        elif expect == "refused":
+            # 7d: the shape guard's refusal, naming the cipher field, recorded with the mapping absent (rootpin.go), before
+            # cryptsetup runs. The guest was stopped there, so the initrd's own reboot is not awaited, and "no peer released
+            # the key" is about the time up to the stop: the console's order and the peers' own events, both below.
+            self.assertIn("[the test stopped the guest after live in-initrd refusal evidence]", said,
+                          "%s: the guest was not stopped at the refusal of the null-cipher plant (no refusal, or no recorder's line)" % label)
+            self.assertEqual(in_initrd_root_mapping(said), "absent",
+                             "%s: the refusal was not recorded with the root mapping absent" % label)
+            refused_before_any_attempt(self, said, refusal)
+            self.assertNotIn("regalia-unlock: gave the key", said, "%s: the key was given (unsafe)" % label)
+            self.assertNotIn("regalia-unlock: attaching root from", said, "%s: the attach ran (unsafe)" % label)
+            self.assertNotIn("regalia-unlock: verified root mapping", said,
+                             "%s: the root mapping is present: the plant was attached (unsafe)" % label)
+            self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said, "%s: root came up (unsafe)" % label)
+            self.assertNotIn(("unlock", "ALLOW"), events, "%s: a peer released the key (unsafe)" % label)
+            self.assertNotEqual(owner, PLANT_OWNER, "%s: the attacker's data is on /var (unsafe)" % label)
+        else:
+            # 7e: the accepted residual. The unmodified header is the installer's shape, so the guard passes and the
+            # copied peer tokens work: a peer releases the key, the mapping is made, and its backing slave is the
+            # plant (the verified line names the pinned rdev). The data decrypts to noise, so the device /var is mounted
+            # from never becomes ready and the initrd waits for it - denial of service, not a chosen /var - and the
+            # attacker's data is never on /var. (This is the residual the design accepts: the noise is mapped, but it is
+            # not the attacker's filesystem.)
+            self.assertIn("regalia-unlock: gave the key", said, "%s: the key was not given: the plant was not opened" % label)
+            self.assertIn(("unlock", "ALLOW"), events,
+                          "%s: no peer released the key: the plant's copied tokens did not work" % label)
+            noise_held_at_the_wait(self, said, pin["rdev"])
+        return said
 
     def esp_proof(self, said):
         """Verify the shipped mount against partition 1 of the host-side disk image."""
@@ -2531,6 +3161,43 @@ class OnQemu(tub.OnSwtpm):
         self.assertEqual(slaves["slaves"], [(real_slave_name, real_pin["rdev"])])
         self.assertEqual(root_verify(said), {"mapper": "/dev/mapper/root", "rdev": real_pin["rdev"]})
         self.assertIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
+        no_shell_offered(self, said)
+        no_shell(self, said)
+
+        # boots 7c, 7d, 7e (regalia-kms-8uuc, slice 1): the planted-root attacks. The real root's UUID is displaced
+        # for each boot (restored and asserted after), so the guest's by-uuid link - still naming the enrolled UUID -
+        # resolves to a plant: the only disk carrying the enrolled UUID is the plant. (a) is a strict expected failure
+        # asserting the unsafe outcome; (b) and (c) are plain passes (the shape guard's refusal; the accepted
+        # denial-of-service residual). The observed outcome (whose disk was pinned, whether the attach mapped,
+        # whether the key was given, whose data is on /var) is printed, so each boot says what actually happened.
+        plants = self.build_plants(luks_uuid)
+        # boot 7c, (a): a plant with its OWN passphrase, typed at the recovery prompt. A fresh LUKS2 carrying the
+        # enrolled UUID, of the shape the guard accepts (its KDF is pbkdf2, which the guard does not check: build_plants), so
+        # it cannot be refused for any reason but 8uuc's identity check; its only keyslot the attacker's own passphrase
+        # (no peer tokens). The console asks, the plant's passphrase is typed, and today the plant opens and becomes
+        # root: /var is the attacker's ext4. A strict expected failure: it asserts that unsafe outcome and records
+        # "expected failure: regalia-kms-8uuc: 7c-...", so it fails loudly when the identity check lands.
+        said = self.plant_boot("7c-plant-own-passphrase", plants["a"], credentials, reference(expected["pcr12"]), real_pin,
+                               recovery=lambda _text, _elapsed: PLANT_PASSPHRASE, expect="unsafe")
+        no_shell_offered(self, said)                   # a shell is never offered, even in this expected-unsafe boot
+        no_shell(self, said)
+        # boot 7d, (b): UNATTENDED. A plant made of a copy of the real header - the enrolled UUID, the real keyslots
+        # and peer tokens - with the data segment's cipher edited to the kernel's pass-through (the unkeyed checksum
+        # recomputed, e2e/lib/luks2edit.py) and the attacker's plaintext as data. Nobody types. The shape guard
+        # refuses it BEFORE attach: the segment's cipher is not aes-xts-plain64 - no key, no attach, no mapping, no
+        # root. The guest is stopped at that refusal (stop_when, as boot 7b-plant does), before the initrd's emergency reboot: no
+        # attempt at the peers had ended before it, by the console's order, and none released the key, by their own events.
+        said = self.plant_boot("7d-plant-null-cipher", plants["b"], credentials, reference(expected["pcr12"]), real_pin,
+                               recovery=False, expect="refused")
+        stopped_at_a_refusal_without_a_shell(self, said)
+        # boot 7e, (c): UNATTENDED. A plant made of an UNMODIFIED copy of the real header, garbage as data. The
+        # unmodified header is the installer's shape, so the guard passes and the copied peer tokens work: a peer
+        # releases the key, the mapping is made and its slave is the plant; the data decrypts to noise, so the mapping
+        # never becomes ready and the initrd waits for it, with /var never mounted (denial of service, not a chosen
+        # /var) - the accepted residual. The guest is stopped at that wait; emergency.service never starts, so no line
+        # is exempt from either witness.
+        said = self.plant_boot("7e-plant-unmodified", plants["c"], credentials, reference(expected["pcr12"]), real_pin,
+                               recovery=False, expect="noise")
         no_shell_offered(self, said)
         no_shell(self, said)
 
