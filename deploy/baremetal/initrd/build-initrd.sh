@@ -2,7 +2,7 @@
 # build-initrd.sh — build the KMS host initrd REPRODUCIBLY, from pinned inputs (regalia-kms#248).
 #
 #   sudo deploy/baremetal/initrd/build-initrd.sh --snapshot 20261003T121500Z --root-key ROOT-KEY.json --out DIR
-#                                               [--go GO] [--epoch N] [--keyring FILE]
+#                                               [--go GO] [--epoch N] [--keyring FILE] [--e2e]
 #
 # Every builder runs this itself, on its own machine, from its own clone of the repository at the agreed
 # commit, and never copies another builder's initrd, client or script: the image's build record carries the
@@ -43,6 +43,13 @@
 # Debian's signed chain by deploy/baremetal/debverify.py, #246), the record moved in last; a refusal leaves DIR empty.
 # Measured on two runners and a Debian 13 container, in two directories and in a hostile environment
 # (e2e/initrd-reproducible.sh): byte-identical.
+#
+# --e2e: the boot test's initrd (e2e/unlock-boot-qemu.sh), NEVER a host's: the same build with one test-only dracut
+# module more (e2e/lib/boot-initrd), held to the committed inventory plus exactly that module's entries, which is also
+# written to OUT as initrd-inventory.e2e.txt. Every step it adds is under `if [ "$E2E" = yes ]`; without the option none
+# runs, and the build is the production one. Its build record names the TEST inventory's hash (verified_packages), so
+# uki.py, which holds an image to the committed inventory, neither builds nor signs one with this initrd unless it is
+# given the test inventory by name (--initrd-inventory).
 #
 # THE CHECKOUT is read with git as its owner, never as root on someone else's clone, and a clone whose own git
 # configuration could run a command is refused (deploy/baremetal/initrd/repo-git.sh, #382, #390).
@@ -87,7 +94,7 @@ REPO_FILES=("$SCRIPT" deploy/baremetal/initrd/repo-git.sh deploy/baremetal/initr
             deploy/baremetal/initrd/regalia-wg-boot.service deploy/baremetal/initrd/dracut/90regalia-unlock/module-setup.sh
             deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab)
 die(){ echo "build-initrd: $*" >&2; exit 2; }
-SNAPSHOT="" EPOCH="" OUT="" GO="$CALLER_GO" KEYRING="" ROOT_KEY=""
+SNAPSHOT="" EPOCH="" OUT="" GO="$CALLER_GO" KEYRING="" ROOT_KEY="" E2E=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --snapshot) SNAPSHOT="${2:-}"; shift 2 ;;
@@ -96,7 +103,8 @@ while [ $# -gt 0 ]; do
     --go) GO="${2:-}"; shift 2 ;;
     --keyring) KEYRING="${2:-}"; shift 2 ;;
     --root-key) ROOT_KEY="${2:-}"; shift 2 ;;
-    *) die "unknown argument $1 (--snapshot TIME --root-key FILE --out DIR [--go GO] [--epoch N] [--keyring FILE])" ;;
+    --e2e) E2E=yes; shift ;;
+    *) die "unknown argument $1 (--snapshot TIME --root-key FILE --out DIR [--go GO] [--epoch N] [--keyring FILE] [--e2e])" ;;
   esac
 done
 [ "$(id -u)" = 0 ] || die "run as root (the root tree is built and chrooted into)"
@@ -127,6 +135,12 @@ repo_git_check || die "the checkout is refused (above)"
 echo "build-initrd: the checkout is read as uid $(repo_git_uid) (top $(stat -c %u "$REPO"), .git $(stat -c %u "$REPO/.git"))"
 COMMIT="$(repo_git rev-parse --verify HEAD)" || die "$REPO is not a git checkout"
 repo_git_clean || die "the checkout is not exactly commit $COMMIT (above)"
+# the test module's files are not in REPO_FILES, which are the production build's: "clean at $COMMIT" holds them
+if [ "$E2E" = yes ]; then
+  echo "build-initrd: --e2e: a TEST initrd, with the boot test's dracut module: never for a host"
+  # shellcheck source=e2e/lib/boot-initrd/e2e-initrd.sh
+  . "$REPO/e2e/lib/boot-initrd/e2e-initrd.sh"
+fi
 KVER="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
 # the root, as the client will read it (membership.LoadRoot): well-formed, and canonical as given. Checked only
 # NOW, with the checkout's own Python: as root, nothing of the working tree runs before it is the clean commit
@@ -204,6 +218,9 @@ install -m 0644 deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab "$ROOT/
 # what this repository adds gets the fixed time too, as a package's files have theirs
 find "$ROOT/usr/bin/regalia-unlock" "$ROOT/usr/lib/regalia" "$ROOT/usr/lib/dracut/modules.d/90regalia-unlock" \
   "$ROOT"/usr/lib/systemd/system/regalia-* -exec touch -h -d "@$EPOCH" {} +
+if [ "$E2E" = yes ]; then
+  e2e_module "$ROOT" "$EPOCH" || die "the boot test's dracut module could not be installed"
+fi
 
 for fs in proc sys dev; do mount --bind "/$fs" "$ROOT/$fs"; MOUNTED+=("$ROOT/$fs"); done
 # DRACUT_NO_MKNOD=1 on every builder: dracut sets it by itself inside a container (systemd-detect-virt -c) and
@@ -253,6 +270,12 @@ inroot dpkg-query -W -f '${Package}=${Version}\n' | sort > "$W/packages.txt"
 # this root tree, must first equal it line for line, CLASS and ORIGIN included, so no line is verified under one
 # class and reviewed under another.
 echo "### every package file of the initrd, against its .deb (#246)"
+if [ "$E2E" = yes ]; then
+  # the reviewed inventory plus the test module's entries takes the committed one's place in both checks below
+  e2e_inventory "$INVENTORY" "$ROOT/tmp/unpacked" "$W/stage/initrd-inventory.e2e.txt" \
+    || { keep_dracut_log; die "the test initrd is not the production one plus the boot test's module (above)"; }
+  INVENTORY="$W/stage/initrd-inventory.e2e.txt"
+fi
 # on a mismatch, both inventories and their whole difference are kept in --out, and the difference's size is said
 # first (inventory-check.sh): only this text leaves a failed build, never the initrd
 inventory_check "$INVENTORY" "$W/inventory.txt" "$W" "$OUT" \
@@ -300,5 +323,8 @@ with open(sys.argv[3], "w") as f:
 PY
 # into --out last, the record after the files it describes: a refusal before this leaves --out empty
 cp "$W/regalia-unlock" "$W/stage/regalia-unlock"
+if [ "$E2E" = yes ]; then
+  mv "$INVENTORY" "$OUT/initrd-inventory.e2e.txt"
+fi
 for f in initrd.img regalia-unlock initrd-listing.txt initrd-build.json; do mv "$W/stage/$f" "$OUT/$f"; done
 echo "build-initrd: $(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["initrd_sha256"], r["initrd_size"], "bytes,", r["initrd_entries"], "entries, commit", r["commit"][:12], r["go"], "dracut", r["dracut"], "kernel", r["kernel"])' "$OUT/initrd-build.json")"

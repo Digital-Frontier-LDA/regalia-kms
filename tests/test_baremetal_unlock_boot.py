@@ -9,6 +9,7 @@ in REGALIA_BOOT_DIR. Nowhere else: it needs root, QEMU, and network namespaces.
 The peers are those of tests/test_baremetal_unlock.py's OnSwtpm (real EKs and AKs, responses signed by
 their software TPMs), here each in a network namespace of its own with the host firewall and the boot
 mesh of e2e/wg-boot-netns.sh. The guest's TPM is the software TPM `a`, handed to QEMU."""
+import ast
 import base64
 import hashlib
 import io
@@ -176,6 +177,68 @@ def no_shell_but_emergency_started(test, said):
     # exactly one: none means the boot did not end in emergency.target as designed, two is not one such boot
     test.assertEqual(lines.count(EMERGENCY_STARTED), 1, "expected systemd's emergency.service status line exactly once")
     no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
+
+
+NOSHELL_MARK = "REGALIA-E2E-NOSHELL"
+# What a recorder's line leaves on the console wherever it is broken in two: its first characters, or its last ones
+NOSHELL_PIECE = re.compile(r"REGALIA-E2E-N|NOSHELL|SHELL initrd=")
+# One COMPLETE kernel message, its "[ seconds] " stamp to its line's end. The serial console takes one at any character of a
+# line a process is writing. One that holds a piece of a recorder's line is not taken for one: it would hide that line
+KERNEL_LINE = r"\[ *\d+\.\d{6}\] (?:(?!%s)[^\r\n])*\r*\n" % NOSHELL_PIECE.pattern
+KERNEL_LINES = "(?:%s)*" % KERNEL_LINE
+# the recorder's line, whole, with complete kernel messages allowed between any two of its characters and nothing else
+NOSHELL_LINE = re.compile(KERNEL_LINES.join(map(re.escape, NOSHELL_MARK + " initrd=")) + KERNEL_LINES
+                          + r"((?:[a-z0-9()_,-]" + KERNEL_LINES + r")+)(?:\r" + KERNEL_LINES + r")*\n")
+
+
+def noshell_verdicts(said):
+    """What each whole recorder's line says after "initrd=", the kernel messages inside it taken out."""
+    return [re.sub(KERNEL_LINE, "", verdict) for verdict in NOSHELL_LINE.findall(said)]
+
+
+def without_the_recorder(said):
+    """The console as it would read with no recorder: its whole lines taken out, a kernel message inside one kept."""
+    return NOSHELL_LINE.sub(lambda line: "\n" + "".join(re.findall(KERNEL_LINE, line.group(0))), said)
+
+
+def no_shell_offered(test, said):
+    """No SAMPLE of the initrd's processes held an interactive shell or a login, by the REGALIA-E2E-NOSHELL lines of the
+    recorder in the test initrd (e2e/lib/boot-initrd). It reads /proc, waits one second, and reads it again. That is
+    sampled evidence, not proof that none ever ran: a shell that starts and ends between two samples, or after the last
+    one before the initrd's end, is not seen, and root in the guest could end the recorder and write its line. So every
+    boot is ALSO judged by the console's own words (no_shell, or no_shell_but_emergency_started), independently.
+    FAIL CLOSED: a console without the line fails (the recorder did not run), as does any line that says anything but
+    none, or that is not whole once the complete kernel messages inside it are taken out. One fragment is passed over,
+    never counted: the start of a "none" line that the test itself cut by stopping the guest. The line need not start
+    its console line: the password prompt leaves its own open."""
+    console, *stopped = re.split(r"\n\[the test(?:'s time limit| stopped the guest)", said, maxsplit=1)
+    # what is left once the whole lines are out, then the whole kernel messages: one of these may have fallen inside a piece
+    # of a line, its first characters too, and would hide it from both searches below
+    verdicts, rest = noshell_verdicts(console), re.sub(KERNEL_LINE, "", NOSHELL_LINE.sub("\n", console))
+    cut = rest.rfind("REGALIA-E2E-N")
+    if stopped and cut >= 0 and (NOSHELL_MARK + " initrd=none").startswith(rest[cut:].rstrip("\r")):
+        rest = rest[:cut]
+    test.assertTrue(verdicts, "no whole REGALIA-E2E-NOSHELL line: the initrd's recorder did not run")
+    test.assertEqual(sorted(set(verdicts) - {"none"}), [], "a sample saw an interactive shell or a login, or could not judge")
+    test.assertNotRegex(rest, NOSHELL_PIECE, "a malformed REGALIA-E2E-NOSHELL line proves nothing")
+
+
+def rebooted_by_itself(test, said):
+    """The boot ended as rd.emergency=reboot ends one: "Boot has failed" then "Rebooting.", never at the test's time limit.
+    The recorder's lines are taken out first: one may fall between the two."""
+    test.assertNotIn("[the test's time limit", said, "the guest stalled until the test killed it: an emergency-reboot boot ends by itself")
+    test.assertRegex(without_the_recorder(said), r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
+
+
+def emergency_reboot_without_a_shell(test, said):
+    """For a boot that is meant to end in the initrd's emergency.target (1a, 1c, 7a, and 7 when refused), by both
+    witnesses. The console's words: it rebooted by itself, and the one exempt status line is there exactly once. The
+    recorder: no sample saw a shell, and it still ran once emergency.service had started, which is when a shell would
+    come: a recorder that ended before it says nothing about it."""
+    no_shell_but_emergency_started(test, without_the_recorder(said))
+    no_shell_offered(test, said)
+    after = CONSOLE_ESCAPE.sub("", said).partition("Started emergency.service")[2]
+    test.assertRegex(after, NOSHELL_LINE, "no REGALIA-E2E-NOSHELL line after emergency.service started")
 
 
 def usr_device_missing(said, roothash, booted):
@@ -1024,6 +1087,203 @@ class EmergencyStarted(unittest.TestCase):
                     no_shell_but_emergency_started(self, self.offered(offered))
 
 
+class NoShellOffered(unittest.TestCase):
+    """no_shell_offered and emergency_reboot_without_a_shell, judged without a guest: the hosted consoles of
+    EmergencyStarted with the recorder's lines put in (SYNTHETIC: those runs had no recorder), a clean one, one with a
+    shell offered, and every way the evidence can be missing or damaged."""
+    NONE = "REGALIA-E2E-NOSHELL initrd=none\r\n"
+    KERNEL = "[    3.141592] virtio_net virtio2 eth0: a kernel line\r\n"
+    END = "Warning: Boot has failed."
+
+    def recorded(self, console, early=NONE, late=NONE):
+        # the recorder's first line at the initrd's start and its last one just before "Boot has failed"
+        start = "Booting initrd of"
+        self.assertEqual((console.count(start), console.count(self.END)), (1, 1))
+        at = console.index("\n", console.index(start)) + 1
+        return (console[:at] + early + console[at:]).replace(self.END, late + self.END)
+
+    def test_the_designed_reboots_pass_both_witnesses(self):
+        for name in ("HOSTED", "HOSTED_7"):
+            with self.subTest(console=name):
+                said = self.recorded(getattr(EmergencyStarted, name))
+                self.assertIn("Emergency Shell", said)              # systemd's status line: the words' one exemption
+                no_shell_offered(self, said)
+                emergency_reboot_without_a_shell(self, said)
+
+    def test_a_bare_prompt_the_word_check_passed_fails_by_its_process(self):
+        for prompt, process in (("alder login: ", "login"), ("login:", "agetty,login"), ("dracut:/# ", "sh(tty)"), ("# ", "sh(console)")):
+            with self.subTest(prompt=prompt):
+                said = "Booting initrd of dracut.\r\n" + self.NONE + prompt + "\r\nREGALIA-E2E-NOSHELL initrd=" + process + "\r\n"
+                no_shell(self, said)                                # the old check: nothing it knows the words of
+                with self.assertRaisesRegex(AssertionError, "interactive shell or a login"):
+                    no_shell_offered(self, said)
+
+    def test_a_shell_in_any_line_fails_the_designed_reboots_too(self):
+        shell = "REGALIA-E2E-NOSHELL initrd=sulogin\r\n"
+        for name in ("HOSTED", "HOSTED_7"):
+            for where in ({"early": shell}, {"late": shell}):
+                with self.subTest(console=name, where=where), self.assertRaisesRegex(AssertionError, "sulogin"):
+                    emergency_reboot_without_a_shell(self, self.recorded(getattr(EmergencyStarted, name), **where))
+
+    def test_the_console_s_words_fail_a_designed_reboot_whose_recorder_says_none(self):
+        """The second witness: a recorder that missed the shell, or was forged, does not pass what the console says. The
+        exempt status line is one such boot's exactly once."""
+        inside = self.NONE[:9] + "[    3.141592] Give root password\r\n" + self.NONE[9:]    # not hidden with the line it is in
+        for name in ("HOSTED", "HOSTED_7"):
+            for words, why in (("Give root password for maintenance\r\n", "Give root password"), (inside, "Give root password"),
+                               ("You are in emergency mode.\r\n", "emergency mode"), (EMERGENCY_STARTED + "\r\n", "exactly once")):
+                with self.subTest(console=name, words=words):
+                    said = self.recorded(getattr(EmergencyStarted, name), late=words + self.NONE)
+                    no_shell_offered(self, said)
+                    with self.assertRaisesRegex(AssertionError, why):
+                        emergency_reboot_without_a_shell(self, said)
+
+    def test_a_kernel_message_inside_the_line_changes_nothing_it_says(self):
+        """The kernel's console takes a message at any character of the recorder's line."""
+        shell = "REGALIA-E2E-NOSHELL initrd=sh(tty)\r\n"
+        for kernel in (self.KERNEL, self.KERNEL * 2):
+            for at in range(1, len(self.NONE)):
+                with self.subTest(at=at, kernel=kernel):
+                    no_shell_offered(self, self.NONE[:at] + kernel + self.NONE[at:])
+            for at in range(1, len(shell)):
+                with self.subTest(shell=at, kernel=kernel), self.assertRaisesRegex(AssertionError, "interactive shell or a login"):
+                    no_shell_offered(self, self.NONE + shell[:at] + kernel + shell[at:])
+
+    def test_a_line_broken_by_anything_else_fails_wherever_it_is_broken(self):
+        for what, broken in (("a kernel message with no end", self.KERNEL.rstrip()), ("no stamp", "a kernel line\r\n"),
+                             ("a stamp the kernel does not write", "[3.14] a kernel line\r\n")):
+            for at in range(1, len(self.NONE) - 1):
+                with self.subTest(what, at=at), self.assertRaisesRegex(AssertionError, "malformed|could not judge"):
+                    no_shell_offered(self, self.NONE + self.NONE[:at] + broken + self.NONE[at:] + self.NONE)
+
+    def test_a_kernel_message_hides_no_line_of_the_recorder(self):
+        hidden = "[    3.141592] x REGALIA-E2E-NOSHELL initrd=sh(tty)\r\n"
+        for at in range(1, len(self.NONE)):
+            with self.subTest(at=at), self.assertRaisesRegex(AssertionError, "interactive shell or a login"):
+                no_shell_offered(self, self.NONE + self.NONE[:at] + hidden + self.NONE[at:])
+
+    def test_a_kernel_message_hides_no_malformed_piece_of_a_line(self):
+        """A piece of a recorder's line is one too when a whole kernel message has fallen inside the piece itself."""
+        for piece in ("REGALIA-E2E-N", "NOSHELL", "SHELL initrd="):
+            for at in range(1, len(piece)):
+                for end in ("", "\r\n" + self.NONE):
+                    with self.subTest(piece=piece, at=at, end=end), self.assertRaisesRegex(AssertionError, "malformed"):
+                        no_shell_offered(self, self.NONE + piece[:at] + self.KERNEL + piece[at:] + end)
+
+    def test_a_console_without_the_line_fails(self):
+        for said in ("", "Booting initrd of dracut.\r\nREGALIA-E2E-ROOT-UP root=yes\r\n", EmergencyStarted.HOSTED,
+                     # a recorder of the booted system says nothing about the initrd
+                     "REGALIA-E2E-NOSHELL system=none\r\n"):
+            with self.subTest(said=said[:60]), self.assertRaisesRegex(AssertionError, "recorder did not run"):
+                no_shell_offered(self, said)
+
+    def test_what_a_scan_could_not_judge_fails(self):
+        for verdict in ("unreadable", "unscannable", "none,sh(tty)"):
+            with self.subTest(verdict=verdict), self.assertRaisesRegex(AssertionError, "could not judge"):
+                no_shell_offered(self, self.NONE + "REGALIA-E2E-NOSHELL initrd=" + verdict + "\r\n")
+
+    def test_a_malformed_line_fails_beside_good_ones(self):
+        for line in ("REGALIA-E2E-NOSHELL initrd=\r\n", "REGALIA-E2E-NOSHELL\r\n", "REGALIA-E2E-NOSHELL initrd=None\r\n",
+                     "REGALIA-E2E-NOSHELL initrd=none x\r\n", "REGALIA-E2E-NOSHELL initrd =none\r\n", "REGALIA-E2E-NOSHELL system=none\r\n",
+                     "REGALIA-E2E-NOSHELL ini[    3.141592] a kernel line\r\n", "REGALIA-E2E-NOSHELL initrd=none"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "malformed"):
+                no_shell_offered(self, self.NONE + line)
+
+    def test_only_the_test_s_own_stop_may_cut_a_line_and_only_a_none(self):
+        stops = ("\n[the test's time limit of 90 s was reached: the guest was killed]\n",
+                 "\n[the test stopped the guest after live in-initrd refusal evidence]\n")
+        whole = "REGALIA-E2E-NOSHELL initrd=none"
+        for stop in stops:
+            for cut in ("REGALIA-E2E-NO", "REGALIA-E2E-NOSHELL", "REGALIA-E2E-NOSHELL ini", "REGALIA-E2E-NOSHELL ini" + self.KERNEL + "t", whole, whole + "\r"):
+                with self.subTest(stop=stop, cut=cut):
+                    no_shell_offered(self, self.NONE + cut + stop)
+                    with self.assertRaisesRegex(AssertionError, "recorder did not run"):
+                        no_shell_offered(self, cut + stop)          # passed over is not proof
+            with self.subTest(stop=stop), self.assertRaisesRegex(AssertionError, "malformed"):
+                no_shell_offered(self, self.NONE + "REGALIA-E2E-NOSHELL initrd=s" + stop)
+
+    def test_a_line_the_test_cut_may_hold_a_kernel_message_anywhere(self):
+        """Its first characters included, by which the cut line is found; and only when it was the test that cut it."""
+        stop = "\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+        cut, shell = "REGALIA-E2E-NOSHELL initrd=no", "REGALIA-E2E-NOSHELL initrd=s"
+        for at in range(1, len(cut)):
+            with self.subTest(at=at):
+                broken = cut[:at] + self.KERNEL + cut[at:]
+                no_shell_offered(self, self.NONE + broken + stop)
+                with self.assertRaisesRegex(AssertionError, "malformed"):
+                    no_shell_offered(self, self.NONE + broken)
+        for at in range(1, len(shell)):
+            with self.subTest(shell=at), self.assertRaisesRegex(AssertionError, "malformed"):
+                no_shell_offered(self, self.NONE + shell[:at] + self.KERNEL + shell[at:] + stop)
+
+    def test_the_line_is_read_after_an_open_password_prompt(self):
+        prompt = "Please enter recovery key for disk regalia-root (root): (press TAB for no echo) "
+        no_shell_offered(self, prompt + self.NONE)
+        with self.assertRaises(AssertionError):
+            no_shell_offered(self, prompt + "REGALIA-E2E-NOSHELL initrd=sh(tty)\r\n")
+
+    def test_a_reboot_boot_that_stalled_or_never_rebooted_fails(self):
+        for name in ("HOSTED", "HOSTED_7"):
+            head = self.recorded(getattr(EmergencyStarted, name)).rpartition(self.END)[0]
+            with self.subTest(console=name, end="killed"), self.assertRaisesRegex(AssertionError, "killed"):
+                emergency_reboot_without_a_shell(self, head + "\n[the test's time limit of 120 s was reached: the guest was killed]\n")
+            with self.subTest(console=name, end="none"), self.assertRaisesRegex(AssertionError, "did not reboot"):
+                emergency_reboot_without_a_shell(self, head)
+
+    def test_a_recorder_line_between_the_failure_and_the_reboot_hides_neither(self):
+        said = self.recorded(EmergencyStarted.HOSTED).replace("Rebooting.", self.NONE + "Rebooting.")
+        self.assertNotRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.")
+        emergency_reboot_without_a_shell(self, said)
+
+    def test_a_recorder_that_ended_before_the_emergency_proves_nothing_about_it(self):
+        said = self.recorded(EmergencyStarted.HOSTED, late="")
+        no_shell_offered(self, said)
+        with self.assertRaisesRegex(AssertionError, "after emergency.service started"):
+            emergency_reboot_without_a_shell(self, said)
+
+    def test_a_reboot_without_emergency_service_is_not_the_designed_one(self):
+        with self.assertRaisesRegex(AssertionError, "emergency.service"):
+            emergency_reboot_without_a_shell(self, self.NONE + self.END + "\r\nRebooting.\r\n")
+
+    def test_every_boot_is_judged_by_both_witnesses_before_the_next_one(self):
+        """Each boot() of the two QEMU tests is judged, before the next, by the recorder AND by the console's words: a boot
+        added without both fails here. Only the boots that are meant to end in emergency.target have the one-line exemption."""
+        tree = ast.parse(Path(__file__).read_text())
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+        both, emergency = {"no_shell_offered", "no_shell"}, "emergency_reboot_without_a_shell"
+
+        def calls(node):
+            named = [(c.lineno, c.func.attr if isinstance(c.func, ast.Attribute) else getattr(c.func, "id", ""), c)
+                     for c in ast.walk(node) if isinstance(c, ast.Call)]
+            return sorted(named, key=lambda call: call[0])
+        self.assertLessEqual({"no_shell_offered", "no_shell_but_emergency_started"}, {called for _, called, _ in calls(functions[emergency])})
+        exempt, words = [], []
+        for name, method, boots in (("OnQemu", "test_a_host_boots_through_a_peer_and_with_no_peer_it_asks_for_the_recovery_key", 20),
+                                    ("OnQemuVerity", "test_the_verity_usr_boots", 11)):
+            found = {node.name: calls(node) for node in classes[name].body if isinstance(node, ast.FunctionDef)}
+            words += [ast.unparse(call) for body in found.values() for _, called, call in body if called == "no_shell"]
+            judged = []
+            for line, called, call in found[method]:
+                if called == "boot":
+                    judged.append((ast.unparse(call.args[0]), line, set()))
+                elif judged:
+                    judged[-1][2].add(called)
+            self.assertEqual(len(judged), boots, "a boot was added or removed: count it here")
+            for boot, line, by in judged:
+                with self.subTest(boot=boot, line=line):
+                    self.assertTrue(both <= by or "proven" in by or emergency in by, "not judged by both witnesses")
+                if emergency in by:
+                    exempt.append(boot)
+                if boot == "'7-cmdline-extra'":
+                    self.assertLessEqual(both, by, "boot 7's branch that goes on has no exemption")
+        self.assertEqual(exempt, ["'1a-bad-site'", "'1c-anchor-only'", "'7-cmdline-extra'", "'7a-cmdline-mount-extra'"])
+        # the whole console, but for the wrong-usrhash boot's, which carries the journal's lines (JOURNAL_LINE)
+        self.assertEqual([call for call in words if call != "no_shell(self, said)"], ["no_shell(self, JOURNAL_LINE.sub('', said))"])
+        proven = next(node for node in classes["OnQemuVerity"].body if getattr(node, "name", "") == "proven")
+        self.assertLessEqual(both, {called for _, called, _ in calls(proven)})
+
+
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh")
 class OnQemu(tub.OnSwtpm):
     # the fixtures of OnSwtpm are reused, not its tests
@@ -1338,8 +1598,11 @@ class OnQemu(tub.OnSwtpm):
                       % (label, fault))
         print("\n----- boot %s (%s): %d lines of console; the lines that matter:" % (label, "KVM" if kvm else "TCG", text.count("\n")), file=sys.stderr)
         for line in text.splitlines():
+            if line.strip() == NOSHELL_MARK + " initrd=none":       # one a second: said once, below
+                continue
             if re.search(r"REGALIA-E2E|regalia-unlock|wg-boot|Please enter|time limit|cryptsetup\[", line):
                 print("    " + line.strip()[:300], file=sys.stderr)
+        print("    %s: %d lines, saying %s" % (NOSHELL_MARK, text.count(NOSHELL_MARK), sorted(set(noshell_verdicts(text)))), file=sys.stderr)
         return text
 
     def enrolment_disk(self, local, wg_private, extra=None):
@@ -1385,6 +1648,8 @@ class OnQemu(tub.OnSwtpm):
         local = os.urandom(32)
         image, mnt = self.enrolment_disk(local, self.keys["a", "boot"][0])
         said = self.boot("1-enrolment", enrol_disk=image, recovery=True)
+        no_shell_offered(self, said)
+        no_shell(self, said)
         self.assertRegex(said, PROMPT.pattern.decode())
         for unit, diagnostic in (
             ("boot-render", "no site credential: expected pre-genesis skip"),
@@ -1465,6 +1730,8 @@ class OnQemu(tub.OnSwtpm):
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertIn("root volume unlock refused", said)
         self.assertNotRegex(said, PROMPT.pattern.decode())
+        # the refusing unit has OnFailure=emergency.target, as boot 1c's: a hosted run's console of this boot has that status line
+        emergency_reboot_without_a_shell(self, said)
 
         # ... and with NO credential and no chain on the ESP, the TPM's anchor alone shows an enrolled host: the label
         # fallback is refused before it attaches or asks, and the boot ends by itself rather than waiting for the volume
@@ -1474,11 +1741,9 @@ class OnQemu(tub.OnSwtpm):
         finally:
             self.chain = chain
         self.assertIn("missing site credential on an enrolled node: TPM anchor state is present; boot render refused", said)
-        self.assertNotIn("[the test's time limit", said)
-        self.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
         self.assertNotRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
-        no_shell_but_emergency_started(self, said)
+        emergency_reboot_without_a_shell(self, said)
 
         # boot 1b, A SEALED CREDENTIAL THAT DOES NOT DECRYPT (another machine's, or damaged): the client cannot
         # start, and the console asks, promptly: it asks from the start whatever the client does (#66, #70)
@@ -1488,6 +1753,8 @@ class OnQemu(tub.OnSwtpm):
         # the ordered mesh and credential setup time to finish, then read the
         # refusal from the retained initrd journal once recovery opens the disk.
         said = self.boot("1b-undecryptable", broken, recovery=True, recovery_delay=15)
+        no_shell_offered(self, said)
+        no_shell(self, said)
         self.assertRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
@@ -1503,6 +1770,8 @@ class OnQemu(tub.OnSwtpm):
         since = len(self.events)
         said = self.boot("2-unattended", credentials)
         unattended(self, said)
+        no_shell_offered(self, said)
+        no_shell(self, said)
         # Record the real root disk's live identity from the single-disk unattended boot for Boot 7b.
         real_pin = root_pin(said)
         self.assertIsNotNone(real_pin, "boot 2: missing live REGALIA-E2E-ROOT-PIN")
@@ -1563,6 +1832,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertRegex(said, r"regalia-unlock: the boot configuration cannot be rendered: CONFLICT")
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        no_shell_offered(self, said)
         no_shell(self, said)
         self.assertEqual([e for e in self.events[since:] if e.get("event") == "unlock"], [])
 
@@ -1572,6 +1842,8 @@ class OnQemu(tub.OnSwtpm):
         since = len(self.events)
         said = self.boot("2c-older-approved", credentials, image="e2e-old")
         unattended(self, said)
+        no_shell_offered(self, said)
+        no_shell(self, said)
         self.assertIsNotNone(re.search(r"regalia-unlock: gave the key of %s for keyslot [12], through [bc]" % re.escape(device), said))
         self.assertIn("regalia.e2e-image=old", re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1).split())
         shown = booted_pcrs(said)
@@ -1611,6 +1883,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertEqual(initrd_pcr11(said), other_kernel["pcr11"]["initrd"])
         self.assertRegex(said, r"regalia-unlock: attempt 1: .*; asking again in ")
         self.assertRegex(said, PROMPT.pattern.decode())
+        no_shell_offered(self, said)
         no_shell(self, said)
         events = self.events[since:]
         self.assertNotIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in events})
@@ -1629,6 +1902,8 @@ class OnQemu(tub.OnSwtpm):
         print("boot 2k: the peers' decisions: %s" % [(e.get("event"), e.get("peer"), e.get("outcome"), (e.get("reason") or "")[:160])
                                                       for e in self.events[since:]], file=sys.stderr)
         unattended(self, said)                                      # the client's "gave the key" line, through its unit only
+        no_shell_offered(self, said)
+        no_shell(self, said)
         self.assertEqual(initrd_pcr11(said), other_kernel["pcr11"]["initrd"])
         # the test's report lines go to /dev/console themselves (e2e/lib/boot-guest/e2e-report), with no forwarding (#413)
         reported = re.search(r"REGALIA-E2E-CMDLINE (.*)", said)
@@ -1652,6 +1927,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertRegex(said, PROMPT.pattern.decode())
         self.assertLess(self.prompted_after, 120)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        no_shell_offered(self, said)
         no_shell(self, said)
         shown = booted_pcrs(said)
         self.assertEqual([v.lower() for v in shown.groups()], [pcrs["7"], older["pcr11"]["system"], expected["pcr12"]])
@@ -1673,6 +1949,8 @@ class OnQemu(tub.OnSwtpm):
                    b"[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo \"<2>REGALIA-E2E-PLANTED-RAN\" > /dev/kmsg'\n",
                    "systemd.unit-dropin.initrd.target": b"[Unit]\nWants=regalia-planted.service\n"}
         said = self.boot("2b-smbios", credentials, smbios=planted)
+        no_shell_offered(self, said)
+        no_shell(self, said)
         self.assertNotIn("REGALIA-E2E-PLANTED-RAN", said)
         self.assertIn("REGALIA-E2E-IMPORT credentials-imported=no", said)
         self.assertIsNotNone(re.search(r"regalia-unlock: gave the key of %s for keyslot [12], through [bc]" % re.escape(device), said))
@@ -1693,6 +1971,8 @@ class OnQemu(tub.OnSwtpm):
             with self.subTest(planted=name):
                 since = len(self.events)
                 said = self.boot("%d-planted" % n, dict(credentials, **{name: content}), recovery=after_attempt(1))
+                no_shell_offered(self, said)
+                no_shell(self, said)
                 self.assertRegex(said, r"regalia-unlock: attempt 1: .*; asking again in ")
                 shown = booted_pcrs(said)
                 self.assertIsNotNone(shown)
@@ -1717,6 +1997,7 @@ class OnQemu(tub.OnSwtpm):
                       "systemd.unit-dropin.initrd.target": b"[Unit]\nWants=regalia-planted.service\n"}
         said = self.boot("7-cmdline-extra", credentials, recovery=after_attempt(1), smbios=extra_unit,
                          smbios_strings=["io.systemd.stub.kernel-cmdline-extra=systemd.import_credentials=yes"])
+        no_shell_offered(self, said)                   # whichever way it goes; the console's words are judged in each branch
         self.assertNotIn("REGALIA-E2E-PLANTED-RAN", said)
         allowed = ("unlock", "ALLOW") in {(e["event"], e["outcome"]) for e in self.events[since:]}
         if "regalia-unlock: root volume unlock refused: kernel command line mismatch" in said:
@@ -1724,7 +2005,7 @@ class OnQemu(tub.OnSwtpm):
             self.assertNotIn("regalia-unlock: attaching root from", said)
             self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
             self.assertFalse(allowed)
-            no_shell_but_emergency_started(self, said)
+            emergency_reboot_without_a_shell(self, said)
             print("boot 7: the stub appended the SMBIOS command line; the initrd refused before attach (G1)", file=sys.stderr)
         else:
             # past the initrd's check, the only acceptable outcome is that the stub ignored the extra: an appended command line
@@ -1735,6 +2016,7 @@ class OnQemu(tub.OnSwtpm):
             self.assertEqual(shown[2].lower(), expected["pcr12"])                    # ignored: nothing changed, and still no import
             self.assertIn("REGALIA-E2E-IMPORT credentials-imported=no", said)
             self.assertTrue(allowed)                                                 # nothing changed: the unlock goes on
+            no_shell(self, said)                                                     # and it never entered emergency mode
             print("boot 7: the stub ignored the SMBIOS command line; the unlock went on", file=sys.stderr)
 
         # boot 7a (regalia-kms-dc7, G1 by construction): an SMBIOS io.systemd.stub.kernel-cmdline-extra carrying
@@ -1748,7 +2030,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertNotIn("regalia-unlock: attaching root from", said)
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertNotIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
-        no_shell_but_emergency_started(self, said)
+        emergency_reboot_without_a_shell(self, said)
 
         # boot 7b (regalia-kms-dc7, C2): LIVE simultaneous LUKS2 UUID collision. Both the guest's real root
         # partition (vda6) and the second LUKS2 disk (vdb, attacker passphrase, no peer tokens) carry the
@@ -1775,6 +2057,8 @@ class OnQemu(tub.OnSwtpm):
                     and PROMPT.search(text.encode(errors="replace")) is not None)
         said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,),
                          stop_when=planted_refusal_recorded)
+        no_shell_offered(self, said)                   # whichever disk udev picked: the prompt is all the console may offer
+        no_shell(self, said)
         if "REGALIA-E2E-ROOT-UP root=yes" in said:
             # udev picked the real disk: live metadata must prove which disk was pinned (the pin file),
             # the mapping's slave maj:min, the post-attach verify unit, and that all equal the real disk.
@@ -1802,7 +2086,6 @@ class OnQemu(tub.OnSwtpm):
             self.assertRegex(said, PROMPT.pattern.decode())
             self.assertNotIn("regalia-unlock: gave the key", said)
             self.assertEqual(self.events[since:], [])
-            no_shell(self, said)                       # the recovery prompt is the one thing the console may offer
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after
@@ -1850,6 +2133,7 @@ class OnQemu(tub.OnSwtpm):
         # proves independently that no client survived into the system.
         self.assertIn("regalia-unlock: /dev/mapper/root is open: standing down", said)
         self.assertIn("REGALIA-E2E-CLIENT processes=0", said)
+        no_shell_offered(self, said)
         no_shell(self, said)
         self.assertEqual(self.events[since:], [])
 
@@ -1871,6 +2155,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertIn("regalia-unlock: attempt 6: ", said[:gave.start()])
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes wg-boot=absent table=absent addresses=0 link=down", said)
         self.assertIn(("unlock", "a", "ALLOW"), [(e["event"], e["subject"], e["outcome"]) for e in self.events[since:]])
+        no_shell_offered(self, said)
         no_shell(self, said)
 
         # boots 10-12, A NEW MANIFEST (#66 B3, the ESP advance): regalia-sync never moves the TPM anchor;
@@ -1885,12 +2170,14 @@ class OnQemu(tub.OnSwtpm):
         said = self.boot("10-esp-ahead", credentials, recovery=True)
         self.assertIn("regalia-unlock: rendered the boot configuration of a under manifest epoch 2 (TPM high-water 1)", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        no_shell_offered(self, said)
         no_shell(self, said)
         # boot 11, BOTH ADVANCED: the anchor moved to the chain the ESP holds, as regalia-esp-advance leaves a host
         self.anchor_guest(two)
         said = self.boot("11-advanced", credentials, recovery=True)
         self.assertIn("regalia-unlock: rendered the boot configuration of a under manifest epoch 2 (TPM high-water 2)", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        no_shell_offered(self, said)
         no_shell(self, said)
         # boot 12, THE ORDER REVERSED: an ESP left at epoch 1 under an anchor at 2 (what a sync that anchored first
         # would leave after a crash) is a ROLLBACK to the initrd: nothing rendered, no peer asked, the recovery key
@@ -1900,6 +2187,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertRegex(said, r"regalia-unlock: the boot configuration cannot be rendered: ROLLBACK")
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        no_shell_offered(self, said)
         no_shell(self, said)
         self.assertEqual([e for e in self.events[since:] if e.get("event") == "unlock"], [])
 
@@ -2199,6 +2487,7 @@ class OnQemuVerity(OnQemu):
         self.assertNotRegex(said, r"Please enter (?:system locale|timezone|a new root password|system keymap|hostname)|Please choose your|Please configure your system")
         firstboot = unit_states(said).get("systemd-firstboot.service")
         print("boot proof: systemd-firstboot.service %s" % (firstboot,), file=sys.stderr)
+        no_shell_offered(self, said)
         no_shell(self, said)
         return proof
 
@@ -2545,13 +2834,16 @@ class OnQemuVerity(OnQemu):
         # sysroot-usr.mount"; then emergency.target, which rd.shell=0 and rd.emergency=reboot turn into a reboot
         self.assertEqual(usr_device_missing(said, records["e2e-badhash"]["usr_roothash"], self.usr["a"]["roothash"]), [],
                          "the wrong-usrhash boot did not fail on its missing /usr")
+        no_shell_offered(self, said)
         no_shell(self, JOURNAL_LINE.sub("", said))
-        self.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
+        rebooted_by_itself(self, said)
 
         # boot v4, A TAMPERED BLOCK: one byte of usr-a inverted at offset 1024 (the erofs superblock, read at mount). The
         # kernel's dm-verity finds the block corrupted and panics (panic-on-corruption): no /usr, no system
         before = self.flip(2, 1024)
         said = self.boot("v4-tampered", credentials, nvram="host")
+        no_shell_offered(self, said)
+        no_shell(self, said)
         self.assertIn("device-mapper: verity", said)
         self.assertIn("is corrupted", said)
         self.assertIn("Kernel panic", said)
@@ -2585,6 +2877,8 @@ class OnQemuVerity(OnQemu):
         self.reference = reference(expected["pcr12"], (("e2e", record), ("e2e-c", records["e2e-c"])))
         said = self.boot("v8-broken-factory", credentials, image="e2e-c", nvram="host")
         unattended(self, said)
+        no_shell_offered(self, said)
+        no_shell(self, said)
         proof = verity_proof(said)
         self.assertEqual((proof["usr"], proof["status"], proof["roothash"]), ("/dev/mapper/usr:erofs", "verified", self.usr["c"]["roothash"]))
         units = unit_states(said)
