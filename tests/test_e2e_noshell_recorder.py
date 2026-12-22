@@ -91,6 +91,40 @@ class Recorder(unittest.TestCase):
                     self.assertEqual(self.said(), name + said)
                     shutil.rmtree(where)
 
+    def test_an_argument_is_one_argument_whatever_it_holds(self):
+        """An argument may be empty or hold a newline, or the "|" the recorder itself puts between two: none of these may
+        make one argument two, or none, and so move an option out of its place."""
+        for argv, said in ((("bash", "--rcfile", "/tmp/rc\nextra", "-i"), "bash(tty)"), (("bash", "--rcfile", "/tmp/rc|extra", "-i"), "bash(tty)"),
+                           (("bash", "--rcfile", "", "-i", "/x"), "bash(tty)"), (("", "-i", "/x"), "bash(tty)"), (("",), "bash(tty)"),
+                           (("bash", "--rcfile", "/r\n-i", "/x"), "none"), (("bash", "--rcfile", "/r|-i", "/x"), "none"),
+                           (("bash", "/x\ny", "-i"), "none"), (("bash", "-c", "", "-i"), "none")):
+            with self.subTest(argv=argv):
+                where = self.process(100, "bash", tty=TTYS0, argv=argv)
+                self.assertEqual(self.said(), said)
+                shutil.rmtree(where)
+
+    def test_a_script_run_by_its_path_is_judged_by_its_interpreter_s_arguments(self):
+        """The kernel gives a "#!" script the SCRIPT's name as comm, and as its arguments the interpreter, the one argument of
+        its "#!" line if there is one, the script's path, and the script's own arguments."""
+        path = "/usr/bin/console-helper"
+        for argv, said in ((("/bin/sh", "-s", path), "sh"), (("/bin/bash", "-i", path), "bash"), (("/usr/bin/dash", "-es", path, "word"), "dash"),
+                           (("-sh",), "sh"), (("/bin/sh", path), None), (("/bin/sh", "-e", path), None), (("/bin/sh", path, "-s", "-i"), None),
+                           (("/bin/busybox", "sh", path), None), (("/usr/bin/python3", "-s", path), None), ((path, "-i"), None)):
+            for place, how in (({"tty": TTYS0}, "(tty)"), ({"stdin": "/dev/console"}, "(console)"), ({"stdin": "pipe:[4242]"}, "")):
+                with self.subTest(argv=argv, place=place):
+                    where = self.process(100, "console-helper", argv=argv, **place)
+                    self.assertEqual(self.said(), said + how if said else "none")
+                    shutil.rmtree(where)
+
+    def test_a_program_whose_arguments_cannot_be_read_is_never_none(self):
+        # its name is no shell's, but what runs it may be one
+        where = self.process(100, "console-helper", argv=("/bin/sh", "/usr/bin/console-helper"))
+        self.assertEqual(self.said(), "none")
+        (where / "cmdline").unlink()
+        self.assertEqual(self.said(), "unreadable")
+        (where / "cmdline").mkdir()                     # unreadable for root too
+        self.assertEqual(self.said(), "unreadable")
+
     def test_every_login_program_is_one_whatever_its_terminal(self):
         for pid, name in enumerate(LOGINS, 100):
             with self.subTest(name=name):
@@ -240,6 +274,7 @@ class ThisKernel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(d + "/1")
             pathlib.Path(d + "/1/comm").write_text("systemd\n")
+            pathlib.Path(d + "/1/cmdline").write_text("/init\0")
             os.symlink("/proc/%d" % process.pid, d + "/%d" % process.pid)
             return subprocess.run(["sh", str(RECORDER), "--once", d], capture_output=True, text=True).stdout
 
@@ -269,6 +304,18 @@ class ThisKernel(unittest.TestCase):
                             self.assertEqual((proc / "comm").read_text(), comm + "\n")
                             self.assertEqual((proc / "cmdline").read_text(), "/bin/sh\0" + str(script) + "\0")
                         self.assertRegex(self.judged(process), "^REGALIA-E2E-NOSHELL initrd=%s\n$" % (on_terminal if controlled else on_pipe))
+
+    def test_a_script_whose_interpreter_reads_its_input(self):
+        """"#!/bin/sh -s": the kernel says the script's name in comm, and the shell reads its commands from its input."""
+        with tempfile.TemporaryDirectory() as d:
+            script = pathlib.Path(d) / "console-helper"
+            script.write_text("#!/bin/sh -s\n")
+            script.chmod(0o755)
+            process = self.start([str(script)], typed=b"printf +\n")
+            proc = pathlib.Path("/proc/%d" % process.pid)
+            self.assertEqual((proc / "comm").read_text(), "console-helper\n")
+            self.assertEqual((proc / "cmdline").read_text(), "/bin/sh\0-s\0" + str(script) + "\0")
+            self.assertEqual(self.judged(process), "REGALIA-E2E-NOSHELL initrd=sh\n")
 
 
 if __name__ == "__main__":

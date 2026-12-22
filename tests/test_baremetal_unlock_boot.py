@@ -212,9 +212,11 @@ def no_shell_offered(test, said):
     never counted: the start of a "none" line that the test itself cut by stopping the guest. The line need not start
     its console line: the password prompt leaves its own open."""
     console, *stopped = re.split(r"\n\[the test(?:'s time limit| stopped the guest)", said, maxsplit=1)
-    verdicts, rest = noshell_verdicts(console), NOSHELL_LINE.sub("\n", console)
+    # what is left once the whole lines are out, then the whole kernel messages: one of these may have fallen inside a piece
+    # of a line, its first characters too, and would hide it from both searches below
+    verdicts, rest = noshell_verdicts(console), re.sub(KERNEL_LINE, "", NOSHELL_LINE.sub("\n", console))
     cut = rest.rfind("REGALIA-E2E-N")
-    if stopped and cut >= 0 and (NOSHELL_MARK + " initrd=none").startswith(re.sub(KERNEL_LINE, "", rest[cut:]).rstrip("\r")):
+    if stopped and cut >= 0 and (NOSHELL_MARK + " initrd=none").startswith(rest[cut:].rstrip("\r")):
         rest = rest[:cut]
     test.assertTrue(verdicts, "no whole REGALIA-E2E-NOSHELL line: the initrd's recorder did not run")
     test.assertEqual(sorted(set(verdicts) - {"none"}), [], "a sample saw an interactive shell or a login, or could not judge")
@@ -1160,6 +1162,14 @@ class NoShellOffered(unittest.TestCase):
             with self.subTest(at=at), self.assertRaisesRegex(AssertionError, "interactive shell or a login"):
                 no_shell_offered(self, self.NONE + self.NONE[:at] + hidden + self.NONE[at:])
 
+    def test_a_kernel_message_hides_no_malformed_piece_of_a_line(self):
+        """A piece of a recorder's line is one too when a whole kernel message has fallen inside the piece itself."""
+        for piece in ("REGALIA-E2E-N", "NOSHELL", "SHELL initrd="):
+            for at in range(1, len(piece)):
+                for end in ("", "\r\n" + self.NONE):
+                    with self.subTest(piece=piece, at=at, end=end), self.assertRaisesRegex(AssertionError, "malformed"):
+                        no_shell_offered(self, self.NONE + piece[:at] + self.KERNEL + piece[at:] + end)
+
     def test_a_console_without_the_line_fails(self):
         for said in ("", "Booting initrd of dracut.\r\nREGALIA-E2E-ROOT-UP root=yes\r\n", EmergencyStarted.HOSTED,
                      # a recorder of the booted system says nothing about the initrd
@@ -1191,6 +1201,20 @@ class NoShellOffered(unittest.TestCase):
                         no_shell_offered(self, cut + stop)          # passed over is not proof
             with self.subTest(stop=stop), self.assertRaisesRegex(AssertionError, "malformed"):
                 no_shell_offered(self, self.NONE + "REGALIA-E2E-NOSHELL initrd=s" + stop)
+
+    def test_a_line_the_test_cut_may_hold_a_kernel_message_anywhere(self):
+        """Its first characters included, by which the cut line is found; and only when it was the test that cut it."""
+        stop = "\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+        cut, shell = "REGALIA-E2E-NOSHELL initrd=no", "REGALIA-E2E-NOSHELL initrd=s"
+        for at in range(1, len(cut)):
+            with self.subTest(at=at):
+                broken = cut[:at] + self.KERNEL + cut[at:]
+                no_shell_offered(self, self.NONE + broken + stop)
+                with self.assertRaisesRegex(AssertionError, "malformed"):
+                    no_shell_offered(self, self.NONE + broken)
+        for at in range(1, len(shell)):
+            with self.subTest(shell=at), self.assertRaisesRegex(AssertionError, "malformed"):
+                no_shell_offered(self, self.NONE + shell[:at] + self.KERNEL + shell[at:] + stop)
 
     def test_the_line_is_read_after_an_open_password_prompt(self):
         prompt = "Please enter recovery key for disk regalia-root (root): (press TAB for no echo) "
