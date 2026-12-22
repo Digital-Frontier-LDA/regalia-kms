@@ -54,12 +54,13 @@ OVMF = os.environ.get("REGALIA_OVMF", "/usr/share/OVMF")
 # disk carrying the enrolled UUID is a plant. The real disk is restored (asserted) after each. 7c is a strict
 # expected failure (it asserts the UNSAFE outcome and records "expected failure: regalia-kms-8uuc: 7c-...", so it fails
 # loudly when the safe one is observed and the expectation flips); 7d and 7e are plain passes (the shape guard's
-# refusal; the accepted denial-of-service residual).
+# refusal; the accepted denial-of-service residual, an initrd that waits for a /var that never comes).
 PLANT_PASSPHRASE = b"attacker-plant-passphrase"   # the (a) plant's own key, typed at the recovery prompt
 PLANT_NULL_CIPHER = "null"                        # the (b) plant's data-segment cipher: the kernel's pass-through
 PLANT_MARKER = "lib/regalia-e2e-owner"            # on /var (inside the plant's LUKS data): whose data is mounted
 PLANT_OWNER = "attacker-plant"                    # what a plant writes there; the real /var never does (VAROWNER=none)
 PLANT_DISPLACED_UUID = "11112222-3333-4444-5555-666677778888"   # the real disk's UUID while displaced (restored after)
+PLANT_WAIT = 30                                   # 7e: seconds the initrd is seen waiting for /var's device once the plant is mapped
 # regalia-a0y: on ubuntu-26.04's QEMU 10.2.1 + swtpm 0.10.1 the FIRMWARE fails to extend a PCR about one boot in
 # fifteen: swtpm answers the PCR_Extend at once, QEMU cancels it (CMD_CANCEL_TPM_CMD) and systemd-stub logs
 # EFI_DEVICE_ERROR. The host's emulation, never the product: a boot that says so fails as exactly that, by name.
@@ -265,7 +266,7 @@ def rebooted_by_itself(test, said):
 
 
 def emergency_reboot_without_a_shell(test, said):
-    """For a boot that is meant to end in the initrd's emergency.target (1a, 1c, 7a, 7e, and 7 when refused), by both
+    """For a boot that is meant to end in the initrd's emergency.target (1a, 1c, 7a, and 7 when refused), by both
     witnesses. The console's words: it rebooted by itself, and the one exempt status line is there exactly once. The
     recorder: no sample saw a shell, and it still ran once emergency.service had started, which is when a shell would
     come: a recorder that ended before it says nothing about it."""
@@ -613,6 +614,38 @@ def plant_alone(test, said, events, device, real):
     test.assertEqual(events, [], "a peer was asked about the planted disk")
     return "expected failure: %s: boot 7b-plant: %s (%s) is not enrolled, yet the console asks: %s" % (
         PLANT_PROMPT_BEAD, pinned["realpath"], pinned["rdev"], PROMPT.search(said.encode()).group(0).decode())
+
+
+# systemd's status line for its wait for /dev/mapper/root, the device /var is mounted from, and how long that job has run
+ROOT_DEVICE_WAIT = re.compile(r"Job dev-mapper-root\.device/start running \((?:(\d+)min)? ?(?:(\d+)s)? / no limit\)")
+ROOT_MAPPED = "regalia-unlock: verified root mapping /dev/mapper/root -> "
+
+
+def root_device_wait(said):
+    """For how many seconds, by systemd's own count, the console shows the initrd waiting for /dev/mapper/root AFTER the
+    mapping was verified: from the first such line to the last. 0 when there is none."""
+    ran = [60 * int(minutes or 0) + int(seconds or 0) for minutes, seconds in ROOT_DEVICE_WAIT.findall(said.partition(ROOT_MAPPED)[2])]
+    return ran[-1] - ran[0] if ran else 0
+
+
+def noise_held_at_the_wait(test, said, plant):
+    """Boot 7e's end: the plant (`plant`: its maj:min) is mapped, its data is noise, and nothing is ever mounted from it.
+    systemd's 99-systemd.rules marks a dm-crypt device on which blkid finds neither a filesystem nor a partition table as
+    not ready (SYSTEMD_READY=0), so dev-mapper-root.device never becomes active, and the mount of /var, which waits for it
+    with no limit (x-systemd.device-timeout=0, #70), is never tried: no failed mount, so no emergency.target and no reboot.
+    The test therefore stops the guest once the wait has lasted PLANT_WAIT seconds past the mapping (boot() words every such
+    stop as "refusal evidence"; nothing is refused here). A boot that ends any other way fails."""
+    test.assertNotIn("[the test's time limit", said, "the wait for /dev/mapper/root was not seen before the time limit")
+    test.assertIn("\n[the test stopped the guest", said, "the guest ended by itself: the noise no longer holds the boot at the wait for /var's device")
+    test.assertEqual(re.findall(re.escape(ROOT_MAPPED) + r"(\S+)", said), [plant], "the root mapping's backing slave is not the plant, once")
+    test.assertGreaterEqual(root_device_wait(said), PLANT_WAIT, "the initrd was not seen waiting for /dev/mapper/root after the mapping")
+    plain = CONSOLE_ESCAPE.sub("", said)
+    test.assertNotRegex(plain, r"Found device dev-mapper-root\.device|Mount(?:ing|ed) sysroot-var\.mount|Reached target initrd-fs\.target",
+                        "the plant's /var was mounted, or tried (unsafe)")
+    test.assertNotIn("REGALIA-E2E-ROOT-UP", said, "the system booted on the plant (unsafe)")
+    test.assertIsNone(var_owner(said), "the booted system reported a /var (unsafe)")
+    test.assertNotIn("Boot has failed", said, "the initrd ended in its emergency path: not the wait")
+    test.assertRegex(plain.partition(ROOT_MAPPED)[2], NOSHELL_LINE, "no REGALIA-E2E-NOSHELL line after the plant was mapped")
 
 
 def once_attaching(plug_in):
@@ -1780,6 +1813,69 @@ class PlantedDisk(unittest.TestCase):
                 self.assertEqual(asked, [{"execute": "qmp_capabilities", "arguments": {}}, {"execute": "device_add", "arguments": {"id": "plant"}}])
 
 
+class NoiseHeldAtTheWait(unittest.TestCase):
+    """Boot 7e's judgement without a guest, on lines of a hosted run's console from the plant's pin on. That run went on to
+    the test's time limit; here it is cut after `waited` seconds of the wait, as boot() ends a stopped guest."""
+
+    NONE = "REGALIA-E2E-NOSHELL initrd=none\r\n"
+    MAPPED = "[    4.951402] regalia-unlock[1427]: regalia-unlock: verified root mapping /dev/mapper/root -> 253:16\r\n"
+    STOP = "\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+    HEAD = (
+        "[    1.835533] regalia-unlock[613]: regalia-unlock: pinned root device /dev/disk/by-uuid/6af7bc63-52fd-4258-bcbc-e5d542649078 -> /dev/vdb (253:16)\r\n"
+        "[    1.907686] regalia-unlock[634]: regalia-unlock: attaching root from /dev/block/253:16 (253:16)\r\n" + NONE +
+        "[    4.809499] regalia-unlock[991]: regalia-unlock: gave the key of /dev/disk/by-uuid/6af7bc63-52fd-4258-bcbc-e5d542649078 for keyslot 1, through b\r\n"
+        + MAPPED +
+        "[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mcryptsetup.target\x1b[0m - Local Encrypted Volumes.\r\r\n"
+        "[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot.\r\r\n"
+        "[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr.\r\r\n"
+        "[    5.058013] regalia-unlock[991]: regalia-unlock: /dev/mapper/root is open: standing down\r\n")
+
+    def waiting(self, waited, none=NONE):
+        def ran(seconds):
+            return " ".join(part for part in ("%dmin" % (seconds // 60) if seconds >= 60 else "", "%ds" % (seconds % 60) if seconds % 60 else "") if part)
+        return "".join(none + "\x1bM\r\x1b[K[\x1b[0;31m*\x1b[0;1;31m*\x1b[0m\x1b[0;31m*   \x1b[0m] Job dev-mapper-root.device/start running (%s / no limit)\r\r\n"
+                       % ran(seconds) for seconds in range(6, 6 + waited + 1))
+
+    def test_the_wait_is_counted_from_the_mapping_on(self):
+        for waited in (0, 1, PLANT_WAIT, 54, 55, 588):               # 54: systemd says "1min", with no seconds
+            with self.subTest(waited=waited):
+                self.assertEqual(root_device_wait(self.HEAD + self.waiting(waited)), waited)
+        self.assertEqual(root_device_wait(self.HEAD), 0)
+        self.assertEqual(root_device_wait(self.waiting(PLANT_WAIT) + self.HEAD), 0)      # the wait for a key is not this one
+
+    def test_noise_that_holds_the_boot_passes_both_witnesses(self):
+        said = self.HEAD + self.waiting(PLANT_WAIT) + self.STOP
+        noise_held_at_the_wait(self, said, "253:16")
+        no_shell_offered(self, said)
+        no_shell(self, said)
+
+    def test_any_other_outcome_fails(self):
+        held = self.HEAD + self.waiting(PLANT_WAIT)
+        for name, said, why in (
+                ("the plant's /var mounted", held + "[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-var.mount\x1b[0m - /sysroot/var.\r\r\n" + self.STOP, "was mounted, or tried"),
+                ("the mount tried", held + "         Mounting \x1b[0;1;39msysroot-var.mount\x1b[0m - /sysroot/var...\r\r\n" + self.STOP, "was mounted, or tried"),
+                ("the device ready", held + "[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-mapper-root.device\x1b[0m - /dev/mapper/root.\r\r\n" + self.STOP, "was mounted, or tried"),
+                ("booted", held + "REGALIA-E2E-ROOT-UP root=yes\r\n" + self.STOP, "booted on the plant"),
+                ("the plant's data on /var", held + "REGALIA-E2E-VAROWNER " + PLANT_OWNER + "\r\n" + self.STOP, "reported a /var"),
+                ("another slave", held.replace("root -> 253:16", "root -> 253:6") + self.STOP, "not the plant"),
+                ("a slave whose number only begins as the plant's", held.replace("root -> 253:16", "root -> 253:160") + self.STOP, "not the plant"),
+                ("no mapping", held.replace(self.MAPPED, "") + self.STOP, "not the plant"),
+                ("stopped too early", self.HEAD + self.waiting(PLANT_WAIT - 1) + self.STOP, "not seen waiting"),
+                ("an emergency reboot", held + "Warning: Boot has failed.\r\nRebooting.\r\n", "ended by itself"),
+                ("the emergency path, stopped", held + "Warning: Boot has failed.\r\n" + self.STOP, "emergency path"),
+                ("the recorder silent after the mapping", self.HEAD + self.waiting(PLANT_WAIT, none="") + self.STOP, "after the plant was mapped"),
+                ("killed", held + "\n[the test's time limit of 600 s was reached: the guest was killed]\n", "time limit")):
+            with self.subTest(name), self.assertRaisesRegex(AssertionError, why):
+                noise_held_at_the_wait(self, said, "253:16")
+
+    def test_a_shell_during_the_wait_fails_the_witnesses(self):
+        held = self.HEAD + self.waiting(PLANT_WAIT)
+        with self.assertRaisesRegex(AssertionError, "interactive shell or a login"):
+            no_shell_offered(self, held + "REGALIA-E2E-NOSHELL initrd=sh(tty)\r\n" + self.STOP)
+        with self.assertRaises(AssertionError):                       # no exemption here: emergency.service must not start
+            no_shell(self, held + EMERGENCY_STARTED + "\r\n" + self.STOP)
+
+
 class NoShellOffered(unittest.TestCase):
     """no_shell_offered and emergency_reboot_without_a_shell, judged without a guest: the hosted consoles of
     EmergencyStarted with the recorder's lines put in (SYNTHETIC: those runs had no recorder), a clean one, one with a
@@ -1966,7 +2062,8 @@ class NoShellOffered(unittest.TestCase):
     def test_every_boot_is_judged_by_both_witnesses_before_the_next_one(self):
         """Each boot() of the two QEMU tests, and each plant_boot(), is judged, before the next, by the recorder AND by the
         console's words: a boot added without both fails here. Only the boots that are meant to end in emergency.target have
-        the one-line exemption, and the one the test stops there (7d) has it at most once."""
+        the one-line exemption, and the one the test stops there (7d) has it at most once. 7e, which the test stops at a wait
+        that never reaches emergency.target, has none."""
         tree = ast.parse(Path(__file__).read_text())
         functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
         classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
@@ -2007,7 +2104,7 @@ class NoShellOffered(unittest.TestCase):
                     cut.append(boot)
                 if boot == "'7-cmdline-extra'":
                     self.assertLessEqual(both, by, "boot 7's branch that goes on has no exemption")
-        self.assertEqual(exempt, ["'1a-bad-site'", "'1c-anchor-only'", "'7-cmdline-extra'", "'7a-cmdline-mount-extra'", "'7e-plant-unmodified'"])
+        self.assertEqual(exempt, ["'1a-bad-site'", "'1c-anchor-only'", "'7-cmdline-extra'", "'7a-cmdline-mount-extra'"])
         # the one boot the test stops while the initrd's emergency.target may be starting: the line may be there, at most once
         self.assertEqual(cut, ["'7d-plant-null-cipher'"])
         # the whole console, but for the wrong-usrhash boot's, which carries the journal's lines (JOURNAL_LINE)
@@ -2508,9 +2605,10 @@ class OnQemu(tub.OnSwtpm):
           peers ended before the refusal, and no ALLOW recorded by a peer. A client that was faster fails the boot.
         - "noise"   (7e, the (c) plant): a PLAIN PASS of the accepted denial-of-service residual. The plant is the
           unmodified real header, so the guard passes and the copied tokens work: the peer releases the key, the
-          mapping is made, its slave is the plant - but the data decrypts to noise, the /var mount fails, and the
-          boot ends in emergency (denial of service, not a chosen /var). Its outcome is judged on /var alone (never the
-          attacker's data).
+          mapping is made, its slave is the plant - but the data decrypts to noise, udev never calls the mapping ready,
+          and the initrd waits for it with no limit: /var is never mounted (denial of service, not a chosen /var). The
+          guest does not end by itself: it is STOPPED once that wait has lasted PLANT_WAIT seconds past the mapping, and
+          noise_held_at_the_wait judges it.
         Returns the console. That no shell was offered is NOT judged here: the caller does, by both witnesses, right after
         each plant boot, as after every boot()."""
         self.reference = reference
@@ -2534,9 +2632,13 @@ class OnQemu(tub.OnSwtpm):
         def refusal_recorded(text, _elapsed):
             # and the no-shell recorder has written a whole line: a guest stopped before its first one could not be judged
             return refusal in text and in_initrd_root_mapping(text) == "absent" and bool(noshell_verdicts(text))
+
+        def wait_recorded(text, _elapsed):
+            # as above: with a whole line of the recorder after the mapping
+            return root_device_wait(text) >= PLANT_WAIT and bool(noshell_verdicts(text.partition(ROOT_MAPPED)[2]))
         try:
             said = self.boot(label, credentials, recovery=recovery, extra_disks=(plant,),
-                             stop_when=refusal_recorded if expect == "refused" else None)
+                             stop_when={"refused": refusal_recorded, "noise": wait_recorded}.get(expect))
         finally:
             self.restore_root_uuid(original)
         # the observed outcome, named, so a failure says what actually happened. "mapped" is the attach having
@@ -2585,18 +2687,14 @@ class OnQemu(tub.OnSwtpm):
         else:
             # 7e: the accepted residual. The unmodified header is the installer's shape, so the guard passes and the
             # copied peer tokens work: a peer releases the key, the mapping is made, and its backing slave is the
-            # plant (the verified line names the pinned rdev). The data decrypts to noise, so the /var mount fails and
-            # the boot ends in emergency on its own - denial of service, not a chosen /var - and the attacker's data
-            # is never on /var. (This is the residual the design accepts: the noise is mapped, but it is not the
-            # attacker's filesystem.)
+            # plant (the verified line names the pinned rdev). The data decrypts to noise, so the device /var is mounted
+            # from never becomes ready and the initrd waits for it - denial of service, not a chosen /var - and the
+            # attacker's data is never on /var. (This is the residual the design accepts: the noise is mapped, but it is
+            # not the attacker's filesystem.)
             self.assertIn("regalia-unlock: gave the key", said, "%s: the key was not given: the plant was not opened" % label)
-            self.assertIn("regalia-unlock: verified root mapping /dev/mapper/root -> " + pin["rdev"],
-                          said, "%s: the root mapping's backing slave is not the plant (rdev %s)" % (label, pin["rdev"]))
             self.assertIn(("unlock", "ALLOW"), events,
                           "%s: no peer released the key: the plant's copied tokens did not work" % label)
-            self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said,
-                             "%s: the boot did not end in the initrd's emergency (it booted, or stalled)" % label)
-            self.assertNotEqual(owner, PLANT_OWNER, "%s: the attacker's data is on /var (unsafe)" % label)
+            noise_held_at_the_wait(self, said, pin["rdev"])
         return said
 
     def esp_proof(self, said):
@@ -3094,12 +3192,14 @@ class OnQemu(tub.OnSwtpm):
         stopped_at_a_refusal_without_a_shell(self, said)
         # boot 7e, (c): UNATTENDED. A plant made of an UNMODIFIED copy of the real header, garbage as data. The
         # unmodified header is the installer's shape, so the guard passes and the copied peer tokens work: a peer
-        # releases the key, the mapping is made and its slave is the plant; the data decrypts to noise, so the /var
-        # mount fails and the boot ends in emergency (denial of service, not a chosen /var) - the accepted residual,
-        # its outcome judged on /var alone.
+        # releases the key, the mapping is made and its slave is the plant; the data decrypts to noise, so the mapping
+        # never becomes ready and the initrd waits for it, with /var never mounted (denial of service, not a chosen
+        # /var) - the accepted residual. The guest is stopped at that wait; emergency.service never starts, so no line
+        # is exempt from either witness.
         said = self.plant_boot("7e-plant-unmodified", plants["c"], credentials, reference(expected["pcr12"]), real_pin,
                                recovery=False, expect="noise")
-        emergency_reboot_without_a_shell(self, said)
+        no_shell_offered(self, said)
+        no_shell(self, said)
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after
