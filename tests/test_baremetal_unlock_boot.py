@@ -983,6 +983,30 @@ class EmergencyStarted(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "emergency.service"):
             no_shell_but_emergency_started(self, self.offered(EMERGENCY_STARTED + "\r\n"))
 
+    def stalled(self, console):
+        # the same console cut where it would have rebooted, ending as boot() ends a guest it had to kill: what a boot that
+        # stalled in emergency.target (or anywhere after it) leaves, with no shell offered in it
+        head, sep, _rest = console.rpartition("Warning: Boot has failed.")
+        self.assertEqual(sep, "Warning: Boot has failed.")
+        return head + "\n[the test's time limit of 120 s was reached: the guest was killed]\n"
+
+    def test_a_guest_the_test_had_to_kill_fails(self):
+        # boot 1c, boot 7a and the refused branch of boot 7 must END by themselves (rd.emergency=reboot): a guest that
+        # stalled until the test killed it did not, even though it offered no shell and started emergency.service once
+        for name in ("HOSTED", "HOSTED_7"):
+            with self.subTest(console=name):
+                with self.assertRaisesRegex(AssertionError, "killed"):
+                    no_shell_but_emergency_started(self, self.stalled(getattr(self, name)))
+
+    def test_a_console_that_never_reboots_fails(self):
+        # no time limit reached, and no reboot either: the console stops after emergency.target
+        for name in ("HOSTED", "HOSTED_7"):
+            with self.subTest(console=name):
+                cut = getattr(self, name).rpartition("Warning: Boot has failed.")[0]
+                self.assertIn(EMERGENCY_STARTED.split("] ")[1], CONSOLE_ESCAPE.sub("", cut))
+                with self.assertRaisesRegex(AssertionError, "reboot"):
+                    no_shell_but_emergency_started(self, cut)
+
     def test_only_the_one_whole_status_line_is_passed_over(self):
         for offered in ("Give root password for maintenance\r\n", "[  OK  ] Started rescue.service - Rescue Shell.\r\n",
                         "You are in emergency mode. After logging in, type \"journalctl -xb\".\r\n",
