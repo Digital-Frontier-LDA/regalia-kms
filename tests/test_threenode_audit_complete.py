@@ -326,6 +326,18 @@ class ReceiptRace(ReceiptFixture):
         # each call read the head file once and NOTHING ELSE: the head below the snapshot fails as read, no re-read
         self.assertEqual(self.read_order, [("head", "a", "sync")] * 6)
 
+    def test_a_sequence_held_as_true_or_a_float_is_not_the_position_s_integer(self):
+        # Python's == folds true into 1 and 1.0 into 1, so the check of an event's position passed an event holding its
+        # sequence as true (or 1.0): another JSON value, not the integer the position names. The check is strict on the
+        # type, as the receipt's own read of a sequence is.
+        for name, value in (("the first event's sequence held as true", True),
+                            ("the first event's sequence held as 1.0", 1.0)):
+            with self.subTest(name):
+                self.stream[0] = dict(self.stream[0])
+                self.stream[0]["sequence"] = value
+                self.assertEqual(self.complete(trails=("sync",)),
+                                 {("a", "sync"): "event 0 carries sequence %r" % value})
+
     def test_a_newly_re_read_line_is_judged_like_the_others(self):
         # the line the fresh read holds new is checked exactly like the others: a wrong sequence, a broken chain, or a
         # line the collector does not name by its SHA-256
@@ -347,6 +359,18 @@ class ReceiptRace(ReceiptFixture):
         self.stream_reads = [self.stream]
         self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
                          "line 3 is a DENY the collector holds as 'allow'")
+
+    def test_a_head_file_that_holds_committed_as_true_or_a_float_is_not_a_head(self):
+        # isinstance(True, int) is True in Python, so the head file's type check admitted "committed": true and judged
+        # it as the integer 1: at the one-line snapshot, the head held as true was the head at 1, and the check passed
+        # it. Strict on the type, as the receipt's own read of a sequence is.
+        self.receipts[1] = self.sign(1)
+        for name, committed in (("committed held as true", True),
+                                ("committed held as 1.0", 1.0)):
+            with self.subTest(name):
+                self.write_head("a", "sync", committed)
+                self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(1), self.stream[:1]),
+                                 "the shipper's head file says %r committed: below the snapshot's 1" % committed)
 
     def test_a_newly_re_read_commit_wants_the_collector_s_signature(self):
         # the head's position past the first read must carry the collector's signature, as the snapshot's end does: a
@@ -388,6 +412,23 @@ class ReceiptRace(ReceiptFixture):
         cases.append(("a decision changed, its hash left as it was", flipped))
         for name, prefix in cases:
             with self.subTest(name):
+                self.fresh_rewrite(prefix)
+                self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), first), rewritten)
+
+    def test_a_fresh_read_that_holds_an_integer_field_as_true_or_a_float_is_rewritten(self):
+        # Python's == folds true into 1 and 1.0 into 1, so the guard that the fresh read still begins with the first
+        # read (a == of the DECODED events) passed a prefix holding the first event's "sequence" as true or 1.0: the
+        # same event under ==, another line of the stream. The guard compares each event by its canonical JSON, where
+        # true, 1 and 1.0 are three different things. An unchanged prefix must still pass: the commit-between-reads
+        # test is that case, held as before.
+        rewritten = "the collector's fresh read no longer begins with the 3 events it held: it was rewritten"
+        first = self.stream[:3]
+        for name, value in (("an earlier event's sequence held as true", True),
+                            ("an earlier event's sequence held as 1.0", 1.0)):
+            with self.subTest(name):
+                prefix = list(first)
+                prefix[0] = dict(first[0])
+                prefix[0]["sequence"] = value
                 self.fresh_rewrite(prefix)
                 self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), first), rewritten)
 
