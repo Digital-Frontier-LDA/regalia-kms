@@ -287,6 +287,20 @@ def owner_tcp_probe(ns, source, boot):
 
 
 
+def root_device_for_uuid(uuid):
+    """Return /dev/disk/by-uuid/<uuid> for a LUKS volume UUID.
+
+    Raises ValueError unless uuid is canonical 8-4-4-4-12 lowercase.
+    """
+    if not isinstance(uuid, str):
+        raise ValueError("uuid must be a str, got %r" % (uuid,))
+    groups = uuid.split("-")
+    if [len(g) for g in groups] != [8, 4, 4, 4, 12] or any(
+            not set(g) <= set("0123456789abcdef") for g in groups):
+        raise ValueError("not a canonical 8-4-4-4-12 lowercase uuid: %r" % (uuid,))
+    return "/dev/disk/by-uuid/" + uuid
+
+
 def sh(*argv, check=True, **kw):
     done = subprocess.run(list(argv), capture_output=True, text=True, **kw)
     if check and done.returncode != 0:
@@ -712,6 +726,7 @@ class Cluster:
         self.authtimes = {}
         self.authtime_writers = {}                    # node -> (its writer thread, the Event that halts it at power-off)
         self.loops = {}
+        self.devices = {}
         self.services = {n: () for n in names}        # what start() last started on each node, until stop()
         self.client = os.environ.get("REGALIA_UNLOCK_BIN", "")
         self.code = self.work / "src"                 # the package as a host installs it: root's, readable by the services
@@ -2169,6 +2184,16 @@ class Cluster:
         loop = sh("losetup", "--find", "--show", str(image)).stdout.strip()
         self.loops[name] = loop
         sh("cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", loop, input=RECOVERY.decode())
+        uuid = sh("cryptsetup", "luksUUID", loop).stdout.strip().lower()
+        device = root_device_for_uuid(uuid)
+        sh("udevadm", "settle", "--timeout=10", check=False)
+        deadline = time.monotonic() + 10
+        while os.path.realpath(device) != os.path.realpath(loop):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "%s: %s never resolved to %s; not falling back to the loop path" % (name, device, loop))
+            time.sleep(0.2)
+        self.devices[name] = device
         sh("cryptsetup", "token", "import", "--json-file", "-", loop, input='{"type":"systemd-recovery","keyslots":["0"]}')
         mapped = "e2e3-" + name
         sh("cryptsetup", "open", "--key-file", "-", loop, mapped, input=RECOVERY.decode())
@@ -2379,7 +2404,7 @@ class Cluster:
         n.in_ns("ip", "address", "add", "%s/%d" % (n.boot_address, site["boot_mesh"]["prefix"]), "dev", "wg-boot")
         n.in_ns("ip", "link", "set", "wg-boot", "up")
         config = n.dir / "unlock.json"
-        boot = unlock.boot_config(manifest, name, loop, self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
+        boot = unlock.boot_config(manifest, name, self.devices[name], self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
         config.write_text(json.dumps(boot))
         creds = n.dir / "creds"
         shutil.rmtree(creds, True)
@@ -2394,7 +2419,7 @@ class Cluster:
         # in /tmp, and short: a UNIX socket path holds 108 bytes (not under the node's directory, whose paths are
         # longer); askpass.Find takes only a socket root owns inside this directory, and the fixture runs as root
         asks = pathlib.Path(tempfile.mkdtemp(prefix="ask-"))
-        request = "cryptsetup:" + loop
+        request = unlock.root_request(self.devices[name])
         reply = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         reply.bind(str(asks / "sck.1"))
         (asks / "ask.1").write_text("[Ask]\nPID=%d\nSocket=%s\nAcceptCached=0\nEcho=0\nNotAfter=0\nSilent=0\nId=%s\n"
