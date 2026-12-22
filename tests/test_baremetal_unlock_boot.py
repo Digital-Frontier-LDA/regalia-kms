@@ -241,6 +241,26 @@ def emergency_reboot_without_a_shell(test, said):
     test.assertRegex(after, NOSHELL_LINE, "no REGALIA-E2E-NOSHELL line after emergency.service started")
 
 
+def usr_device_expected_lines(roothash, booted):
+    """The four lines of usr_device_missing, in the order the boot must say them (the missing partition's timeout first).
+    `roothash` names a /usr no partition carries (the half that differs from `booted` is its PARTUUID); `booted` is
+    the /usr that is on the disk."""
+    def unit(half):
+        uuid = "-".join((half[0:8], half[8:12], half[12:16], half[16:20], half[20:32]))
+        return "dev-disk-by\\x2dpartuuid-%s.device" % uuid.replace("-", "\\x2d")
+    absent = [mine for mine, there in ((roothash[:32], booted[:32]), (roothash[32:], booted[32:])) if mine != there]
+    return ["Timed out waiting for device " + unit(half) for half in absent] + [
+        "Dependency failed for systemd-veritysetup@usr.service", "Timed out waiting for device dev-mapper-usr.device",
+        "Dependency failed for sysroot-usr.mount"]
+
+
+# one line lost to the serial console, where the journal's forwards and systemd's own status lines share a writer:
+# the lost line's "systemd[1]: " prefix stands at the start of the next console line, and that line begins with the
+# journal stamp of the line that survived the cut (the boot that failed exactly as designed, whose fourth line was
+# cut mid-write)
+USR_TRUNCATED_LINE = re.compile(r"systemd\[1\]: \[ *\d+\.\d+\] systemd\[1\]: ")
+
+
 def usr_device_missing(said, roothash, booted):
     """What the console of a boot whose usrhash= is `roothash` lacks of the proof that it failed BECAUSE its /usr is not
     on the disk, [] when nothing (#722 review). `booted` is the root hash of the /usr that IS there: the half of
@@ -248,22 +268,37 @@ def usr_device_missing(said, roothash, booted):
     systemd-veritysetup-generator's convention). Its device times out, so systemd-veritysetup@usr cannot start, so
     /dev/mapper/usr never appears and the initrd cannot mount /usr: in this order, as systemd says it in the initrd's
     journal (on the console through systemd.journald.forward_to_console=1). A boot that fails for any other reason
-    (killed, another device, another unit) lacks at least one of them."""
-    def unit(half):
-        uuid = "-".join((half[0:8], half[8:12], half[12:16], half[16:20], half[20:32]))
-        return "dev-disk-by\\x2dpartuuid-%s.device" % uuid.replace("-", "\\x2d")
-    absent = [mine for mine, there in ((roothash[:32], booted[:32]), (roothash[32:], booted[32:])) if mine != there]
-    expected = ["Timed out waiting for device " + unit(half) for half in absent] + [
-        "Dependency failed for systemd-veritysetup@usr.service", "Timed out waiting for device dev-mapper-usr.device",
-        "Dependency failed for sysroot-usr.mount"]
+    (killed, another device, another unit) lacks at least one of them. The console is one serial line, and two writers
+    share it: the boot's own fourth line (the /usr mount's failure) may be lost mid-write, and is passed over ONLY
+    when the three earlier lines -- the absent-PARTUUID timeout and the veritysetup dependency failure among them --
+    are all present in order, the place it would hold shows exactly that cut (USR_TRUNCATED_LINE after the third
+    line, before the emergency target), and the boot still fails BECAUSE the /usr never came (the emergency target
+    reached, then the reboot). Every other absence, and a line present only out of order, still fails."""
+    if roothash[:32] == booted[:32] and roothash[32:] == booted[32:]:
+        return ["a root hash that names no other /usr than the one on the disk"]
+    expected = usr_device_expected_lines(roothash, booted)
+    earlier, usr_line = expected[:-1], expected[-1]
+    said = CONSOLE_ESCAPE.sub("", said)               # the status lines are coloured on the serial console
     missing, at = [], 0
-    for line in expected:
+    for line in earlier:                              # the three earlier lines, present in order, always
         found = said.find(line, at)
         if found < 0:
             missing.append(line)
         else:
-            at = found
-    return missing if absent else ["a root hash that names no other /usr than the one on the disk"]
+            at = found + len(line)
+    if missing:
+        return missing
+    if said.find(usr_line, at) >= 0:                  # the /usr mount's line is there: nothing lost
+        return missing
+    # absent: passed over only if it was the console's line lost mid-write, after the third line and before the
+    # emergency target, and the boot still failed BECAUSE the /usr never came (the emergency target, then the reboot)
+    emergency = said.find("Reached target emergency.target", at)
+    if emergency < 0:                                 # no window, when no emergency target is shown
+        emergency = len(said)
+    truncated = USR_TRUNCATED_LINE.search(said, at, emergency)
+    if truncated and re.search(r"Boot has failed\.[^\n]*\n+Rebooting\.", said[emergency:]):
+        return missing
+    return [usr_line]
 
 
 def unattended(test, said):
@@ -1214,6 +1249,95 @@ class EmergencyStarted(unittest.TestCase):
             with self.subTest(offered=offered):
                 with self.assertRaises(AssertionError):
                     no_shell_but_emergency_started(self, self.offered(offered))
+
+
+class UsrDeviceMissing(unittest.TestCase):
+    """usr_device_missing, without a guest: the wrong-usrhash boot proves it failed BECAUSE its /usr is not on the disk
+    by four lines in the initrd's journal, forwarded to the console. One of them -- the /usr mount's own failure -- may
+    be lost to the serial console, where the journal's forwards and systemd's own status lines share a writer
+    (regalia-kms-pset). On main the four lines are required in order with no allowance for a lost line, so the case
+    that fails on main is test_the_real_truncated_console_still_proves_it (the fourth line is absent); every other case
+    asserts a REJECTION that main already makes correctly (a boot that lacks one of the other three lines, or that
+    shows the cut without the emergency/reboot that follow it), and those pass on main and here. Each case says so."""
+
+    BOOTED = "a1" * 32
+    ROOT = ("b1" + "a1" * 31) + "a1" * 32        # one digit of its root hash differs: the /usr no partition carries
+
+    def lines(self):
+        return usr_device_expected_lines(self.ROOT, self.BOOTED)
+
+    def build(self, proof=(0, 1, 2, 3), truncated=False, emergency=True, reboot=True):
+        # the console: the proof lines named by `proof` (in that order) as the initrd's journal says them, the
+        # `truncated` line where a proof line was cut mid-write (after the last proof line), and the boot's end
+        # (the emergency target, then "Boot has failed" and the reboot, as rd.emergency=reboot ends one)
+        lines, parts, t = self.lines(), [], 90.0
+        for n in proof:
+            parts.append("[  %6.6f] systemd[1]: %s" % (t, lines[n])); t += 0.1
+        if truncated:
+            parts.append("[  %6.6f] systemd[1]: [  %6.6f] systemd[1]: systemd-ask-password-console.service: Deactivated successfully." % (t, t + 0.03))
+            t += 0.05
+        if emergency:
+            parts.append("[  OK  ] Reached target emergency.target - Emergency Mode.")
+        if reboot:
+            parts.append('Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.')
+            parts.append("Rebooting.")
+            parts.append("[  %6.6f] reboot: Restarting system" % t)
+        return "\n".join(parts) + "\n"
+
+    def test_the_complete_console_proves_the_absent_usr(self):
+        # the four proof lines, in order, with the emergency/reboot end: nothing is lost. PASSES on main (all four are
+        # present and in order) -- it passes before and after the change.
+        self.assertEqual(usr_device_missing(self.build(), self.ROOT, self.BOOTED), [])
+
+    def test_the_real_truncated_console_still_proves_it(self):
+        # the CI run of the wrong-usrhash boot: it failed exactly as designed, but the serial console lost the fourth
+        # line (the /usr mount's) mid-write -- two writers share the console, so the lost line's "systemd[1]: " prefix
+        # is followed by the next line's journal stamp. The three earlier lines (the absent-PARTUUID timeout and the
+        # veritysetup dependency failure among them) are present in order, and the boot still ends in the emergency
+        # target and the reboot. FAILS on main (the fourth line is absent), so this is the regression the change fixes.
+        said = self.build(proof=(0, 1, 2), truncated=True)
+        self.assertIsNotNone(USR_TRUNCATED_LINE.search(said), "the console line showing the lost line's cut")
+        self.assertNotIn(self.lines()[3], said)                          # the /usr mount's line is genuinely absent
+        self.assertIn("Reached target emergency.target", said)
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [])
+
+    def test_a_lost_line_without_the_cut_fails(self):
+        # the same console with the truncated line removed and the sysroot line removed: the fourth line is gone, but
+        # its place shows no cut, so it was lost to something else (or never came). The boot is REJECTED on main (the
+        # fourth line is absent) and is still rejected here (no cut to explain the absence), so this test -- which
+        # asserts the rejection -- PASSES on main and here; it guards the relaxation against over-excusing an absence.
+        said = self.build(proof=(0, 1, 2))
+        self.assertIsNone(USR_TRUNCATED_LINE.search(said))               # no cut where the line would be
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_truncated_line_without_the_emergency_reboot_fails(self):
+        # the fourth line is lost and its place shows the cut, but the boot did not end in the emergency target and the
+        # reboot: it failed for something other than its /usr (or stalled). The boot is REJECTED on main (the fourth
+        # line is absent) and must still be rejected here: a cut is not an excuse without the emergency target and the
+        # reboot that follow it, so this test -- which asserts the rejection -- PASSES on main and here; it guards the
+        # relaxation against accepting a lost line on a boot that did not fail BECAUSE its /usr is absent.
+        said = self.build(proof=(0, 1, 2), truncated=True, emergency=False, reboot=False)
+        self.assertIsNotNone(USR_TRUNCATED_LINE.search(said))            # the cut is there
+        self.assertNotIn("Reached target emergency.target", said)       # but the boot did not end in emergency
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_console_missing_the_partuuid_timeout_fails(self):
+        # the absent-PARTUUID timeout is absent: the /usr's partition was never waited for, so the failure is not
+        # because the /usr is absent. It is one of the two lines a wrong-usrhash boot must always show, so the boot is
+        # REJECTED on main and must still be rejected here (the relaxation applies only to the /usr mount's own line);
+        # this test -- which asserts the rejection -- PASSES on main and here.
+        said = self.build(proof=(1, 2, 3))
+        self.assertNotIn(self.lines()[0], said)
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[0]])
+
+    def test_out_of_order_lines_fail(self):
+        # the proof lines present but the veritysetup dependency failure before the absent-PARTUUID timeout: the order
+        # in which systemd says the failure is part of the proof (the device times out before the dependency fails on
+        # it). The boot is REJECTED on main (a line is not found after its predecessor) and must still be rejected
+        # here; this test -- which asserts the rejection -- PASSES on main and here.
+        out_of_order = self.build(proof=(1, 0, 2, 3))
+        self.assertNotEqual(usr_device_missing(out_of_order, self.ROOT, self.BOOTED), [])
+        self.assertEqual(usr_device_missing(self.build(proof=(0, 1, 2, 3)), self.ROOT, self.BOOTED), [])
 
 
 class PlantedDisk(unittest.TestCase):
