@@ -54,6 +54,19 @@ def exec_start(arguments="-config " + CONFIG, load="loaded"):
     binary = "/usr/sbin/regalia-kms"
     return ("ExecStart={ path=%s ; argv[]=%s %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; "
             "code=(null) ; status=0/0 }\nLoadState=%s\n" % (binary, binary, arguments, load))
+
+
+def exec_records(argvs, load="loaded"):
+    """What `systemctl show -p ExecStart,LoadState` prints for a unit whose ExecStart is several
+    commands (a drop-in adds one): one `{ path=... ; argv[]=... }` record per command, in order.
+    `argvs` may also be the whole `ExecStart=` value verbatim (an unterminated record: one systemd
+    could not close), with LoadState kept on its own line either way."""
+    if isinstance(argvs, str):
+        return argvs + "\nLoadState=" + load + "\n"
+    binary = "/usr/sbin/regalia-kms"
+    records = "".join("{ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; "
+                      "code=(null) ; status=0/0 } " % (binary, command) for command in argvs)
+    return "ExecStart=" + records + "\nLoadState=" + load + "\n"
 # What `systemctl show` prints for a unit that sets none of this (measured, systemd 257).
 UNSET_BOUNDING_SET = ("cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid "
                       "cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin "
@@ -127,6 +140,9 @@ class FakeHost:
             os_probe.PCSCD_RULE_PATH: SHIPPED_PCSCD_RULE,
             "/usr/share/polkit-1/rules.d/50-default.rules": DEBIAN_DEFAULT_RULE,
             "/proc/40/status": sync_status(),
+            # The running daemon's own process: its argv is what the kernel kept for it, NUL-separated
+            # (the -config word is one word, space or no), and its binary is what its pid runs.
+            "/proc/20/cmdline": "/usr/sbin/regalia-kms\x00-config\x00" + CONFIG + "\x00",
         }
         # the kernel as the image's sysctl.d leaves it (the kernel writes each value with a newline)
         for key, value in os_probe.SYSCTL_BASELINE.items():
@@ -171,6 +187,12 @@ class FakeHost:
         for target in os_probe.HIBERNATING_TARGETS:
             self.commands[("systemctl", "is-enabled", target)] = "masked\n"
         self.installed = set()
+        # The daemon's MainPID as each read of the unit sees it: one value, or a list that moves on each
+        # read, so a read that asks twice sees the daemon restart between the two.
+        self.pid = "20"
+
+    def _main_pid(self):
+        return str(self.pid.pop(0)) if isinstance(self.pid, list) else self.pid
 
     def read(self, path):
         return self.files.get(path)
@@ -186,6 +208,9 @@ class FakeHost:
         if argv[:2] == ["find", "-H"] and argv[2] in self.dirs and argv[2] not in self.unlistable:
             return 0, "".join(name + "\n" for name in self.dirs[argv[2]] if name.endswith(".rules"))
         out = self.commands.get(tuple(argv))
+        if tuple(argv) == PID_SHOW:
+            # the unit's MainPID, per read: a daemon can restart between two reads of the same property
+            return (0, out.replace("MainPID=20", "MainPID=" + self._main_pid())) if out is not None else (1, "")
         return (0, out) if out is not None else (1, "")
 
     def which(self, tool):
@@ -436,7 +461,7 @@ class OSProbeTests(unittest.TestCase):
                     self.assertTrue(all(v["value"] for k, v in measure(host).items() if k not in set(SANDBOX) | shared))
 
     def test_the_daemon_s_own_configuration_must_require_a_runtime_lease(self):
-        """kms_runtime_admission_required reads the file the unit starts the daemon with (#74)."""
+        """kms_runtime_admission_required reads the file the running daemon was started with, which its unit must also name (#74)."""
         results = measure(FakeHost())
         self.assertTrue(results["kms_runtime_admission_required"]["value"])
         self.assertIn("runtime_admission required, node site-a, admission file /run/regalia/admission/admission.json; "
@@ -499,7 +524,7 @@ class OSProbeTests(unittest.TestCase):
             ("-config last, with no value", "is not started with exactly one absolute -config file", started("-check-config -config")),
             ("the unit not loaded", "regalia-kms.service is not loaded", started("-config " + CONFIG, "not-found")),
             ("systemctl answers nothing", "regalia-kms.service is not loaded", lambda g: g.commands.pop(EXEC_SHOW)),
-            ("another file than the one the unit names", "cannot read the daemon's configuration /etc/other.json", started("-config /etc/other.json")),
+            ("the unit would start another file than the daemon runs", "differs from what its unit starts (drift)", started("-config /etc/other.json")),
         )
         for label, reason, breaker in cases:
             with self.subTest(label):
@@ -516,7 +541,8 @@ class OSProbeTests(unittest.TestCase):
                 opensc = results["kms_opensc_leaves_piv_cards"]
                 self.assertEqual(opensc["value"], reason not in opensc["why"], opensc["why"])
                 self.assertTrue(all(v["value"] for k, v in results.items() if k not in from_the_config))
-        # the other spellings of the flag are read too, and it is the file the unit names that counts
+        # the other spellings of the flag are read too, and it is the file the daemon runs — its unit
+        # naming the same file — that counts
         for arguments in ("--config " + CONFIG, "-config=" + CONFIG, "--config=" + CONFIG, "-listen 0.0.0.0:8443 -config " + CONFIG):
             with self.subTest(arguments=arguments):
                 host = FakeHost()
@@ -525,7 +551,210 @@ class OSProbeTests(unittest.TestCase):
         host = FakeHost()
         host.files["/etc/other.json"] = json.dumps(dict(ADMISSION, runtime_admission="disabled-for-lab"))
         host.commands[EXEC_SHOW] = exec_start("-config /etc/other.json")
-        self.assertFalse(measure(host)["kms_runtime_admission_required"]["value"])
+        host.files["/proc/20/cmdline"] = "/usr/sbin/regalia-kms\x00-config\x00/etc/other.json\x00"
+        result = measure(host)["kms_runtime_admission_required"]
+        self.assertFalse(result["value"])
+        self.assertIn('says runtime_admission "disabled-for-lab"', result["why"])
+
+    def test_the_exec_start_must_name_exactly_one_command_that_systemd_could_not_have_rewritten(self):
+        """daemon_config reads the configuration from the unit's ExecStart, but `systemctl show` reports
+        EVERY ExecStart command as its own `{ path=... ; argv[]=... ; ... }` record, argv[] unquoted and
+        space-joined: a drop-in can add a command, and an argument that carried ` ; ` comes back with the
+        record's fields shifted. The probe reads the record's shape — its labels, in order, closed, exactly
+        one — and the words must round-trip the print, or it cannot tell what runs. Each of those is a
+        refusal, not a guess, and the one that breaks it says so. A unit started by one command is still
+        read as before."""
+        cases = (
+            # The readable, valid configuration is the FIRST command: a read of this output that takes the
+            # first record's words judges this file and passes, so the refusal shows in the value.
+            ("two commands, each with its own -config",
+             ("/usr/sbin/regalia-kms -config " + CONFIG, "/usr/sbin/regalia-kms -config /etc/other.json"),
+             "more than one ExecStart command"),
+            ("-config only in the second command",
+             ("/usr/sbin/regalia-kms -listen 127.0.0.1:8443", "/usr/sbin/regalia-kms -config " + CONFIG),
+             "more than one ExecStart command"),
+            # An argument that carried ` ; ` comes back inside argv[], and the words after it are the
+            # record's own labels, shifted: nine fields, not eight in order. The read of the old kind stops
+            # at the first ` ; ` and judges the valid configuration before it, so it admits (value True);
+            # this read sees the shifted shape and refuses, so the case is red on the value, not the message.
+            ("an argument that carried ` ; `",
+             ("/usr/sbin/regalia-kms -config " + CONFIG + " ; x.json",),
+             "this read does not say what runs"),
+            # An argument that held a run of spaces: the print's single spaces survive a split-and-join, but
+            # the doubled space does not, so the words are ambiguous and this read refuses. A read of the old
+            # kind joins them and judges the valid configuration before the run, so it admits (value True).
+            # (A single interior space would survive the split-and-join too, and cannot be told from two
+            # arguments, so it is not what this check catches; the run of spaces is.)
+            ("an argument that held a run of spaces",
+             ("/usr/sbin/regalia-kms -config " + CONFIG + "  x.json",),
+             "carried whitespace"),
+            ("no record at all",
+             (),
+             "no ExecStart record"),
+            # The record never closed: its argv runs on to the end of the value, and the command after it,
+            # if systemd printed one, would belong to a record that is not there.
+            ("an unterminated record",
+             "ExecStart={ path=/usr/sbin/regalia-kms ; argv[]=/usr/sbin/regalia-kms -config " + CONFIG,
+             "ExecStart record is not closed"),
+        )
+        for label, records, reason in cases:
+            with self.subTest(label):
+                host = FakeHost()
+                host.commands[EXEC_SHOW] = exec_records(records)
+                results = measure(host)
+                self.assertFalse(results["kms_runtime_admission_required"]["value"])
+                self.assertIn(reason, results["kms_runtime_admission_required"]["why"])
+                # The other control reads the same file: when ExecStart cannot be judged it fails for the
+                # same reason, and nothing else is affected.
+                self.assertEqual(results["kms_opensc_leaves_piv_cards"]["value"], reason not in results["kms_opensc_leaves_piv_cards"]["why"])
+                self.assertTrue(all(v["value"] for k, v in results.items()
+                                    if k not in ("kms_runtime_admission_required", "kms_opensc_leaves_piv_cards")))
+        # The one command the unit runs, spelled the ways the daemon accepts the flag, still passes.
+        for arguments in ("-config " + CONFIG, "--config " + CONFIG, "-config=" + CONFIG, "--config=" + CONFIG):
+            with self.subTest(arguments=arguments):
+                host = FakeHost()
+                host.commands[EXEC_SHOW] = exec_start(arguments)
+                self.assertTrue(measure(host)["kms_runtime_admission_required"]["value"])
+
+    def test_the_daemon_runs_with_the_config_its_cmdline_names_and_its_unit_must_name_it_too(self):
+        """daemon_config takes the -config from /proc/<MainPID>/cmdline: the argv the kernel kept for the
+        running process, NUL-separated, so a word with a space is one word and the unit's space-joined
+        print cannot split it. The unit's ExecStart is still read by its shape, and when that print is
+        unambiguous its -config must be the same file: a daemon running a file its unit would not start
+        at the next boot is drifted and fails. The identity is read once, with no retry: MainPID, the
+        cmdline, /proc/<pid>/exe as the daemon's binary, MainPID again; a MainPID that moves between the
+        two reads would pair one process's command line with another process's identity, and fails."""
+        def started(arguments, load="loaded"):
+            return lambda g: g.commands.__setitem__(EXEC_SHOW, exec_start(arguments, load))
+
+        def cmdline(words):
+            """The kernel's view of the daemon's argv: each word the process was given, NUL-separated."""
+            return lambda g: g.files.__setitem__("/proc/20/cmdline", "\x00".join(words) + "\x00")
+
+        def pids(value):
+            """The unit's MainPID, per read: one value, or a list that moves on each read."""
+            def set_pid(g):
+                g.pid = value
+            return set_pid
+
+        cases = (
+            # A single space inside the -config's word: the print space-joins the word, so it looks like
+            # two words, but a single space is the join's own, so the record round-trips and the print is
+            # unambiguous. The print's -config is the first word (/etc/a); the daemon runs the whole word
+            # (/etc/a b.json). They differ: the running daemon differs from what the unit starts, so it is
+            # a drift, not a pass (the round-2 read took the first word, /etc/a, which exists here, and judged it).
+            ("a -config whose one word held a single interior space",
+             (started("-config /etc/a b.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a b.json"]),
+              lambda g: g.files.__setitem__("/etc/a", json.dumps(ADMISSION))),
+             "differs from what its unit starts (drift)"),
+            # A ` ; ` inside the daemon's -config word: ` ; ` is the unit print's own field separator, so
+            # the print of such a word would shift the record's labels, but the kernel's argv holds the
+            # word whole. The unit names a different, valid file; the daemon runs the word the kernel
+            # kept. A read of the unit's print would judge the valid file and pass; the read of the
+            # cmdline names the word it runs, and it differs from what the unit starts (drift, not a
+            # pass). The refusal names the word as the kernel held it, space and ` ; ` intact.
+            ("a ` ; ` inside the daemon's -config word",
+             (started("-config /etc/a.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a ; b.json"]),
+              lambda g: g.files.__setitem__("/etc/a.json", json.dumps(ADMISSION))),
+             "runs -config /etc/a ; b.json"),
+            # The unit's own print is ambiguous: two commands (a drop-in adds one), the round-2 refusal
+            # kept. The daemon runs the valid file and its identity is the daemon's: what fails is the
+            # unit, not the process.
+            ("the unit runs two commands, the daemon one",
+             (lambda g: g.commands.__setitem__(EXEC_SHOW, exec_records(("/usr/sbin/regalia-kms -config " + CONFIG,
+                                                                       "/usr/sbin/regalia-kms -config /etc/other.json"))),
+              cmdline(["/usr/sbin/regalia-kms", "-config", CONFIG])),
+             "more than one ExecStart command"),
+            # A restart between the two reads: the command line is one daemon's, the identity another's.
+            # Nothing here retries, so the pair of pids is what fails it. Every read of daemon_config asks
+            # the MainPID and then asks again, and between the two the kernel swapped 20 for 31 (and keeps
+            # it swapped for the next pair). The capabilities and AppArmor controls each read the MainPID
+            # once, on their own, and see the steady 20: the restart is inside each pair, not in the unit.
+            ("MainPID moved between the two reads",
+             (pids(["20", "31", "20", "20", "20", "31", "20", "31"]),
+              cmdline(["/usr/sbin/regalia-kms", "-config", CONFIG])),
+             "between the two reads"),
+            ("the pid runs another binary",
+             (lambda g: g.links.__setitem__("/proc/20/exe", "/tmp/regalia-kms"),),
+             "not /usr/sbin/regalia-kms"),
+            ("the pid's binary cannot be read",
+             (lambda g: g.links.pop("/proc/20/exe"),),
+             "not /usr/sbin/regalia-kms"),
+            # The unit's print is unambiguous and names a different file: the file the daemon runs with is
+            # not the file its unit would start at the next boot. It fails: a drift is not a pass.
+            ("the unit would start another -config",
+             (started("-config " + CONFIG), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/other.json"]),
+              lambda g: g.files.__setitem__("/etc/other.json", json.dumps(ADMISSION))),
+             "differs from what its unit starts (drift)"),
+            # No daemon, no measurement: this check needs regalia-kms running, and it never passes on a
+            # unit alone.
+            ("the daemon is not running",
+             (pids("0"),),
+             "needs regalia-kms running"),
+            ("the daemon is not running, no MainPID",
+             (pids(""),),
+             "needs regalia-kms running"),
+            # The running command line is not a read of the unit's: it is the kernel's, and it takes the
+            # -config the same way the unit's words do.
+            ("the daemon runs with no -config",
+             (cmdline(["/usr/sbin/regalia-kms", "-listen", "0.0.0.0:8443"]),),
+             "exactly one absolute -config file"),
+            ("the daemon runs with two -config",
+             (cmdline(["/usr/sbin/regalia-kms", "-config", CONFIG, "-config", CONFIG]),),
+             "exactly one absolute -config file"),
+            ("the daemon's -config is relative",
+             (cmdline(["/usr/sbin/regalia-kms", "-config", "config.json"]),),
+             "exactly one absolute -config file"),
+            # The process is not the one measured: its command line is unreadable and its identity cannot
+            # be asked.
+            ("the daemon's cmdline cannot be read",
+             (lambda g: g.files.pop("/proc/20/cmdline"),),
+             "cannot be read"),
+        )
+        for label, breaks, reason in cases:
+            with self.subTest(label):
+                host = FakeHost()
+                for break_case in breaks:
+                    break_case(host)
+                config, path, why = os_probe.daemon_config(host)
+                self.assertIsNone(config, why)
+                self.assertIsNone(path)
+                self.assertIn(reason, why)
+                # The two controls that read the daemon's configuration fail for the same reason. Where
+                # the daemon is not running, the two controls that read the daemon's own process fail on
+                # the same absence; where it is running, every control but those is untouched.
+                results = measure(host)
+                for control in ("kms_runtime_admission_required", "kms_opensc_leaves_piv_cards"):
+                    self.assertFalse(results[control]["value"], results[control]["why"])
+                    self.assertIn(reason, results[control]["why"])
+                if "needs regalia-kms running" in reason:
+                    for control in ("kms_capabilities_minimal", "kms_apparmor_enforced"):
+                        self.assertFalse(results[control]["value"], results[control]["why"])
+                        self.assertIn("not running", results[control]["why"])
+                    others = ("kms_runtime_admission_required", "kms_opensc_leaves_piv_cards",
+                              "kms_capabilities_minimal", "kms_apparmor_enforced")
+                else:
+                    others = ("kms_runtime_admission_required", "kms_opensc_leaves_piv_cards")
+                self.assertTrue(all(v["value"] for k, v in results.items() if k not in others),
+                                {k: v["why"] for k, v in results.items() if k not in others and not v["value"]})
+        # The ordinary case: one command, one -config, the same file the daemon runs, passes — and the
+        # shape the read takes is the (config, path, why) the controls already hold.
+        host = FakeHost()
+        config, path, why = os_probe.daemon_config(host)
+        self.assertEqual(path, CONFIG)
+        self.assertEqual(config, ADMISSION)
+        self.assertEqual(why, "")
+        # The unit's -config, spelled the ways the daemon takes the flag, is the same file the daemon runs
+        # when the daemon runs with the same spelling.
+        for arguments, words in (("-config " + CONFIG, ["-config", CONFIG]),
+                                 ("--config " + CONFIG, ["--config", CONFIG]),
+                                 ("-config=" + CONFIG, ["-config=" + CONFIG]),
+                                 ("--config=" + CONFIG, ["--config=" + CONFIG])):
+            with self.subTest(arguments=arguments):
+                host = FakeHost()
+                host.commands[EXEC_SHOW] = exec_start(arguments)
+                host.files["/proc/20/cmdline"] = "\x00".join(["/usr/sbin/regalia-kms"] + words) + "\x00"
+                self.assertEqual(os_probe.daemon_config(host)[1], CONFIG)
 
     def test_a_stopped_service_cannot_prove_its_capabilities_or_its_confinement(self):
         for pid in ("MainPID=0\n", "MainPID=\n", ""):
