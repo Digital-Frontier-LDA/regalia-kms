@@ -340,11 +340,12 @@ _SYNC_ERROR_CLASSES = ("OSError", "ValueError", "TimeoutError", "ConnectionError
                        # sync.py:704's `type(failure).__name__` from its `except (OSError, ValueError)` transport
                        # (the socket classes a transport raises, named instead of measured by length)
 _SYNC_EVENT_KINDS = ("sync-apply", "sync-heartbeat", "pull")   # the event names that reach a DENY (node.py's RoundLog)
-# the units the journals this fixed vocabulary renders: the sync units the teardown diagnostic reads, and the
-# admission units the scenario-failure handler renders too (its journals carry the service's own free-form refusal
-# and audit lines, which match no template and are counted; only systemd's lifecycle lines for the unit render).
+# the unit names this fixed vocabulary renders (as the unit prefix on systemd's lines and as the unit on the job
+# line): every node's sync and admission units — the teardown diagnostic renders the sync units' journals, the
+# scenario-failure handler renders the admission units' too. The admission journals carry the service's own
+# free-form refusal and audit lines, which match no template and are counted; only systemd's lifecycle lines for
+# the unit render.
 _JOURNAL_UNITS = tuple(UNIT_PREFIX + n + suffix for n in NAMES for suffix in ("-sync", "-admission"))
-_SYNC_UNITS = tuple(u for u in _JOURNAL_UNITS if u.endswith("-sync"))
 _SYSTEMD_EXIT_CODES = ("exited", "killed", "dumped")
 _SYSTEMD_STATUS_WORDS = ("SUCCESS", "FAILURE")                # a clean exit's `status=N/WORD`
 _SYSTEMD_SIGNALS = ("KILL", "TERM", "ABRT", "SEGV", "BUS", "FPE", "ILL", "QUIT", "ALRM")   # a killed/dumped `signal=WORD`
@@ -440,7 +441,7 @@ _JOURNAL_TEMPLATES = (
                 + r" host and the manifest is " + _cap(_SITE_PROFILES)
                 + r": the site's boot mesh is accepted only under the profile it is for$"),
      "REFUSED: the site configuration is for a %s host and the manifest is %s: the site's boot mesh is accepted only under the profile it is for"),
-    # systemd's lines for the unit (journalctl -o cat; the unit prefix, when present, is one of the sync units).
+    # systemd's lines for the unit (journalctl -o cat; the unit prefix, when present, is one of the journal units).
     # NOT templated: the Starting/Started/Stopping/Stopped lines. Their text after the verb is the unit's
     # Description — and these transient units set none, so it is the COMMAND LINE (a path, arguments): not a
     # fixed-vocabulary value, so they are withheld. The old allowlist bounded that text with a sentence cap and
@@ -499,6 +500,84 @@ def render_journal(text):
     if lines:
         parts.append("%d lines withheld" % withheld)
     return "\n".join(parts)
+
+
+# The heartbeat events of a node's sync trail (beat_events): the same rule as the journal — an event is shown only
+# as a re-rendering from a fixed template, every value checked against the fixed vocabulary before it is used. An
+# event whose event name or outcome is not one of the names the code writes (beat.py's and node.py's trail writes,
+# owner.py's) is withheld as a whole; its "reason" — free text, carrying a peer's refusal verbatim — is never shown,
+# only counted. The event names the nodes write to the sync trail: beat.py:199 and :232 and node.py:1211 trail
+# beat-propose (ALLOW, DENY); owner.py:83 trails owner-beat-propose (ALLOW) and owner.py:99-101 trail owner-beat
+# (DENY, ALLOW). No beat-sign answer trails: sync.py records no trail event for it.
+_BEAT_EVENTS = ("beat-propose", "owner-beat", "owner-beat-propose")
+_BEAT_OUTCOMES = ("ALLOW", "DENY")
+# the last N events per node shown (the failure handler's print, as before)
+_BEAT_LAST = 8
+
+
+def _beat_count_ok(value):
+    """epoch and sequence as a count: a non-negative int, bounded to the journal vocabulary's digit bound (a bool is
+    an int subclass — not a count)."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9999999999
+
+
+def render_beat_event(event):
+    """One heartbeat event as a fixed-vocabulary line, or None — withheld as a whole. Only `event` and `outcome`,
+    each a member of the fixed tuples above; `epoch` and `sequence`, each a non-negative int (not a bool) in bounds;
+    and `subject`, one of the fixture's node names. No other field is read and no other text is shown: `reason`
+    (a refusal carrying a peer's own words) and every unknown field are the free text the vocabulary exists to
+    withhold."""
+    if not isinstance(event, dict):
+        return None
+    name = event.get("event")
+    outcome = event.get("outcome")
+    if not isinstance(name, str) or name not in _BEAT_EVENTS:
+        return None
+    if not isinstance(outcome, str) or outcome not in _BEAT_OUTCOMES:
+        return None
+    parts = [name, outcome]
+    for count in ("epoch", "sequence"):
+        value = event.get(count)
+        if _beat_count_ok(value):
+            parts.append("%s=%d" % (count, value))
+    subject = event.get("subject")
+    if isinstance(subject, str) and subject in NAMES:
+        parts.append("subject=%s" % subject)
+    return " ".join(parts)
+
+
+def render_beat_events(cluster):
+    """Every node's heartbeat events as a fixed-vocabulary block, for the scenario-failure handler's print. Reads
+    and renders PER NODE, each node under its own guard, so a trail that cannot be read shows "unavailable: <type
+    name>" for that node only — the other nodes' events stand (as sync_diagnostics isolates a node's unreadable
+    journal). Each shown event is one of the fixed templates above; an event whose event or outcome is not in the
+    fixed tuples is withheld as a whole and counted ("<N> events withheld"), and every "reason" is counted
+    ("<N> reasons withheld"), never shown — a refusal there carries a peer's free text, the same text the journal
+    vocabulary withholds by design. The last _BEAT_LAST events per node, as the handler showed before."""
+    blocks = []
+    for name in sorted(cluster.nodes):
+        try:
+            events = cluster.beat_events([name], last=_BEAT_LAST).get(name) or []
+        except Exception as error:               # noqa: BLE001 - one node's trail costs only that node
+            blocks.append("----- %s heartbeat events\nunavailable: %s" % (name, type(error).__name__))
+            continue
+        if not isinstance(events, list):
+            events = []
+        lines, withheld, reasons = [], 0, 0
+        for event in events:
+            if isinstance(event, dict) and "reason" in event:
+                reasons += 1
+            rendered = render_beat_event(event)
+            if rendered is None:
+                withheld += 1
+            else:
+                lines.append(rendered)
+        parts = list(lines)
+        if events:
+            parts.append("%d events withheld" % withheld)
+            parts.append("%d reasons withheld" % reasons)
+        blocks.append("----- %s heartbeat events\n%s" % (name, "\n".join(parts)))
+    return "\n\n".join(blocks)
 
 
 def _state_value_ok(value):

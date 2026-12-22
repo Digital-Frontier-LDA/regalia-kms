@@ -225,17 +225,21 @@ def _scenario_failure(failure, cluster):
     function, from the traceback's own records — never its rendered text) and WHAT (the exception's type name). Never
     its message, and never any local value: the message is where a step that tripped quotes the journal it was
     holding (a refusal, a key), and the log is public. Then each node's sync and admission journals, rendered as a
-    fixed-vocabulary tail (threenode.render_journal): a line that is not a known template is counted, never shown. The
-    handler itself never raises: a node whose journal cannot be read or decoded shows "diagnostics unavailable: <type
-    name>" for that node only (as sync_diagnostics does), so a non-UTF-8 byte in a journal cannot raise out of the
-    handler and reach the public log. The verdict is the failed count (this adds one), unchanged by any of this."""
+    fixed-vocabulary tail (threenode.render_journal): a line that is not a known template is counted, never shown.
+    Each journal read and each node's heartbeat events are read and rendered under their own guard, so a failure
+    costs that block only: a node whose journal cannot be read or decoded shows "diagnostics unavailable: <type
+    name>" (as sync_diagnostics does), and a node whose trail cannot be read shows "unavailable: <type name>" under
+    its heartbeat events, so a non-UTF-8 byte in a journal cannot raise out of the handler and reach the public log
+    (an exception while the print itself fails — a closed stdout — would still leave the handler, as on main). The
+    verdict is the failed count (this adds one), unchanged by any of this."""
     frames = "  ".join("%s:%d in %s" % (frame.filename, frame.lineno, frame.name)
                        for frame in traceback.extract_tb(failure.__traceback__)[:20])
     ok(False, "the scenario ran to its end: %s at %s" % (type(failure).__name__, frames or "no frames"))
     for name in sorted(cluster.nodes):
         for service in ("sync", "admission"):
             print("----- %s %s\n%s" % (name, service, _rendered_journal(cluster, name, service)))
-    print("----- heartbeat events\n%s" % _beat_events_bounded(cluster))
+    print("----- heartbeat events")
+    print(_beat_events_bounded(cluster))
 
 
 def _rendered_journal(cluster, name, service):
@@ -251,10 +255,15 @@ def _rendered_journal(cluster, name, service):
 
 
 def _beat_events_bounded(cluster):
-    """The heartbeat events for the failure handler's print, or the type name only if they cannot be made."""
+    """The heartbeat events for the failure handler's print, rendered through the fixed vocabulary
+    (threenode.render_beat_events): per node, each event one of the fixed templates, every "reason" counted and never
+    shown (a refusal there carries a peer's own words). The renderer reads and renders each node under its own guard,
+    so a trail that cannot be read shows "unavailable: <type name>" for that node only; the whole block is guarded
+    too, so a failure reading or rendering it becomes the block's own "unavailable: <type name>" — this function
+    never raises (only the print, if the log itself is closed, could)."""
     try:
-        return cluster.beat_events(list(cluster.nodes), last=8)
-    except Exception as error:                  # noqa: BLE001 - the handler itself must never raise
+        return threenode.render_beat_events(cluster)
+    except Exception as error:                  # noqa: BLE001 - the read and the render must never raise
         return "unavailable: %s" % type(error).__name__
 
 
