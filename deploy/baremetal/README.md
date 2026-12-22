@@ -198,8 +198,11 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
 - **No SSH** (q-20: ABSENT, ruled under owner delegation 2026-11-25; regalia-kms-r1s.12). A production KMS
   host runs no sshd: the image ships none (`image/packages.txt`), the host firewall admits SSH from no zone, and
   administration goes through the console or the iLO and the owner-run flows (`SSH.md`). Measured: `sshd_absent`.
-  It fails on an SSH server binary, on a unit file an SSH server brings (enabled or not), and on anything listening
-  on TCP :22. The staging image variant's operator sshd (`image/staging/`) fails it by design, and its reason says so.
+  It fails on a remote-shell server binary at a known path or on `PATH`, on a remote-shell server package in the
+  package database, on a `/usr` that is not the verity-verified one or a writable mount that is not `noexec`, and on
+  any TCP or UDP listener outside the allowlist or in a second network namespace. It does not read unit files: a
+  unit with no binary behind it is not caught by this probe (regalia-kms-nsvv). The staging image variant's
+  operator sshd (`image/staging/`) fails it by design, and its reason says so.
 - **Token clients root-only.** This host seals and re-seals its own PINs, so
   `seal-hsm-pin.sh` needs `opensc-tool` and `pkcs11-tool` here. They must be `root:root`, mode `0700`
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
