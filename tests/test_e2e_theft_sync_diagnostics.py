@@ -407,6 +407,17 @@ class VerdictUnchanged(unittest.TestCase):
     def test_a_raising_hook_is_reported_as_unavailable(self):
         self.assertTrue(theft.diagnostics(self.fake_cluster("raises")).startswith("diagnostics unavailable: "))
 
+    def test_the_unavailable_line_carries_the_exception_type_and_nothing_of_its_text(self):
+        # a journal byte that is not UTF-8 makes subprocess's text decode raise, and that exception's own text holds the
+        # byte's value and offset: the line names the type only, so nothing of a withheld line reaches the log
+        decode = UnicodeDecodeError("utf-8", b"ab\x9c", 2, 3, "invalid start byte")
+        for error in (decode, KeyError("a value from the journal"), RuntimeError("stdout: a value from the journal")):
+            with self.subTest(error=type(error).__name__):
+                cluster = SimpleNamespace(sync_diagnostics=lambda lines, error=error: (_ for _ in ()).throw(error))
+                self.assertEqual(theft.diagnostics(cluster), "diagnostics unavailable: %s" % type(error).__name__)
+        garbage = SimpleNamespace(sync_diagnostics=lambda lines: {"a": {"state": {}, "journal": ""}, "b": "a value from the journal"})
+        self.assertEqual(theft.diagnostics(garbage), "diagnostics unavailable: TypeError")
+
     def test_garbage_from_the_hook_is_reported_as_unavailable_not_raised(self):
         for mode in ("string", "none"):
             with self.subTest(mode=mode):
@@ -489,6 +500,24 @@ class TheCalls(unittest.TestCase):
         self.assertTrue(info["b"]["journal"].startswith("diagnostics unavailable: OSError"))
         self.assertEqual(info["a"]["state"], {"ActiveState": "active"})
         self.assertEqual(info["c"]["state"], {"ActiveState": "active"})
+        self.assertEqual(info["a"]["journal"], "1 lines withheld")
+
+    def test_any_exception_on_one_node_costs_that_node_only_and_prints_its_type_only(self):
+        # a decode error is a ValueError, not a timeout or an OSError: it too stays with the node it happened on
+        def fake_sh(*argv, **kw):
+            if argv[0] == "journalctl" and argv[2] == "e2e3-b-sync":
+                raise UnicodeDecodeError("utf-8", b"ab\x9c", 2, 3, "invalid start byte")
+            if argv[0] == "systemctl" and "e2e3-c-sync" in argv:
+                raise ValueError("a value from the journal")
+            return SimpleNamespace(stdout="ActiveState=active\n")
+
+        with unittest.mock.patch.object(threenode, "sh", fake_sh):
+            info = self.cluster(None).sync_diagnostics(40)
+        self.assertEqual(info["b"]["journal"], "diagnostics unavailable: UnicodeDecodeError")
+        self.assertEqual(info["b"]["state"], {"ActiveState": "active"})
+        self.assertIsNone(info["c"]["state"])
+        self.assertEqual(info["c"]["journal"], "1 lines withheld")
+        self.assertEqual(info["a"]["state"], {"ActiveState": "active"})
         self.assertEqual(info["a"]["journal"], "1 lines withheld")
 
     def test_a_state_read_that_fails_is_shown_as_unavailable_but_the_journal_still_reads(self):
