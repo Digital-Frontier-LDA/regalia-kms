@@ -701,7 +701,8 @@ class Disk(Case):
         self.disk = os.path.join(self.d, "disk.img")
         with open(self.disk, "wb") as f:
             f.truncate(32 * 1024 * 1024)
-        self.cryptsetup(["luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.disk], RECOVERY)
+        self.cryptsetup(["luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+                         "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.disk], RECOVERY)
         self.cryptsetup(["token", "import", "--json-file", "-", self.disk], b'{"type":"systemd-recovery","keyslots":["0"]}')
         self.local = os.urandom(32)
         self.secrets = {}
@@ -822,7 +823,8 @@ class Disk(Case):
         solo = os.path.join(self.d, "solo.img")
         with open(solo, "wb") as f:
             f.truncate(32 * 1024 * 1024)
-        self.cryptsetup(["luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", solo], RECOVERY)
+        self.cryptsetup(["luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+                         "--batch-mode", *unlock.PBKDF, "--key-file", "-", solo], RECOVERY)
         unlock.enrol_path(solo, "a", "b", epoch, self.local, fake_seal(self.local), secret, RECOVERY, run)
         self.cryptsetup(["luksKillSlot", "--batch-mode", solo, "0"])
         self.refused("keyslot 1 is the only one", unlock.remove_path, solo, "b", epoch, run)
@@ -1331,7 +1333,8 @@ class OnSwtpm(unittest.TestCase):
         """A LUKS2 volume with the recovery key, a filesystem holding a marker (on a block device), and one
         peer path each from b and c. Returns the peers' endpoints."""
         cs = lambda args, stdin=None: self.assertEqual(run(["cryptsetup", *args], input=stdin, capture_output=True).returncode, 0, args)
-        cs(["luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.device], RECOVERY)
+        cs(["luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+            "--batch-mode", *unlock.PBKDF, "--key-file", "-", self.device], RECOVERY)
         cs(["token", "import", "--json-file", "-", self.device], b'{"type":"systemd-recovery","keyslots":["0"]}')
         if self.mapped:                                                # a filesystem with a marker, as a root volume has
             cs(["open", "--key-file", "-", self.device, self.name], RECOVERY)

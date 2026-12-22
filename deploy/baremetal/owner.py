@@ -493,7 +493,8 @@ def main(argv=None):
     v.add_argument("--receipt-keys", help="the collector's pinned receipt keys (a JSON list of hex Ed25519 keys)")
     v.add_argument("--collector-identity", help="the collector's identity the receipts name")
     v.add_argument("--stream", action="append", default=[],
-                   help="the stream each --witness is of, in order: <SITE>.sync, with the SITE of that node's audit-ship.env")
+                   help="the stream each --witness is of, in order: <SITE>.sync, with the SITE of that node's audit-ship.env "
+                        "(under single-node, the sole live node's own sync stream)")
     v.add_argument("--out", required=True)
     for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                      ("--opensc-conf", {}), ("--pin-env", {})):

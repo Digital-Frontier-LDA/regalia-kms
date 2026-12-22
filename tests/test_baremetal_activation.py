@@ -59,7 +59,7 @@ class Format(Case):
         gate = (pathlib.Path(__file__).resolve().parents[1] / "internal" / "fencing" / "gate.go").read_text()
         minutes = int(re.search(r"const MaxLeaseDuration = (\d+) \* time\.Minute", gate).group(1))
         self.assertEqual(act.MAX_LEASE_S, minutes * 60)
-        self.assertEqual(act.RECOVERY_WAIT_S, max(act.MAX_LEASE_S, runtime_lease.MAX_LIFETIME) + act.SKEW_S)
+        self.assertEqual(act.RECOVERY_WAIT_S, max(act.MAX_LEASE_S, runtime_lease.MAX_LIFETIME) + 2 * act.SKEW_S)
 
     def test_what_a_lease_may_not_be(self):
         cases = [("lives at most 600", dict(expires_at=stamp(T0 + 601))), ("expires_at must be after", dict(expires_at=stamp(T0))),
@@ -186,6 +186,21 @@ class Record(Case):
         self.refused("does not stand", rec.check, lease(self.m1), T0)
         rec2 = act.GrantRecord(Counter(absent=True), self.path, started=T0 - 3600)
         self.refused("the index is not defined", rec2.check, lease(self.m1), T0)
+
+    def test_a_standing_record_skips_the_recovery_wait_after_restart(self):
+        counter = Counter()
+        self.granted(counter)
+        restarted = act.GrantRecord(counter, self.path, started=T0 + 10)
+        last, busy = restarted.state(T0 + 10)
+        self.assertIsNone(busy)
+        self.assertEqual(last["grants"], 1)
+        restarted.check(lease(self.m1, activation_epoch=8, not_before=stamp(T0 + 10), expires_at=stamp(T0 + 610)), T0 + 10)
+
+    def test_the_recovery_wait_ends_at_exact_720_second_boundary(self):
+        rec = act.GrantRecord(Counter(), self.path, started=T0)
+        self.refused("does not stand", rec.check,
+                     lease(self.m1, not_before=stamp(T0 + 719), expires_at=stamp(T0 + 1319)), T0 + 719)
+        rec.check(lease(self.m1, not_before=stamp(T0 + 720), expires_at=stamp(T0 + 1320)), T0 + 720)
 
     def test_time_bounds(self):
         rec = act.GrantRecord(Counter(), self.path, started=T0 - 3600)
@@ -323,6 +338,26 @@ class Issuance(Record):
             act.propose("a", "site-a", "sha256:" + "ab" * 32, self.m1, self.clock(), a, ask, ["b"], events.append)
         self.assertEqual(events[-1]["outcome"], "DENY")
         self.assertIn("co-signed by b, refused by this node's own record", events[-1]["reason"])
+
+    def test_a_recordless_restart_after_a_future_skewed_grant_waits_past_dual_active_window(self):
+        """A future-skewed grant (not_before=T0+60, expires_at=T0+660) followed by a recordless restart at T0
+        stays busy past T0+660 (closing the 60 s dual-active window) and allows co-signing at T0+720."""
+        counter = Counter()
+        b = self.node("b", counter)
+        l1 = lease(self.m1, node_id="a", site="site-a", activation_epoch=1,
+                   not_before=stamp(T0 + 60), expires_at=stamp(T0 + 660))
+        sig1 = act.cosign(self.m1, "b", "a", l1, self.clock(T0), b, lambda: True)
+        self.assertEqual((sig1["party"], counter.v), ("b", 1))
+        os.unlink(b.record.path)
+        b_restarted = self.node("b", counter, started=T0)
+        l2_early = lease(self.m1, node_id="c", site="site-c", activation_epoch=2,
+                         not_before=stamp(T0 + 660), expires_at=stamp(T0 + 1260))
+        self.refused("does not stand", act.cosign, self.m1, "b", "c", l2_early,
+                     self.clock(T0 + 660), b_restarted, lambda: True)
+        l2 = lease(self.m1, node_id="c", site="site-c", activation_epoch=2,
+                   not_before=stamp(T0 + 720), expires_at=stamp(T0 + 1320))
+        sig2 = act.cosign(self.m1, "b", "c", l2, self.clock(T0 + 720), b_restarted, lambda: True)
+        self.assertEqual((sig2["party"], counter.v), ("b", 2))
 
 
 if __name__ == "__main__":

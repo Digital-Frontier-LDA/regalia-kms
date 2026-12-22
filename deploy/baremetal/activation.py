@@ -40,7 +40,11 @@ MAX_LEASE_S = 600                 # internal/fencing.MaxLeaseDuration (10 min): 
 SKEW_S = 60                       # a signer's allowance for not_before ahead of its authenticated time (the Gate has none)
 # the recovery path's wait, and a node's busy window after a start without its record: any activation lease AND any
 # runtime lease the cut-off side may hold has expired by then (#432, amendment 1). Derived, never a second literal.
-RECOVERY_WAIT_S = max(MAX_LEASE_S, runtime_lease.MAX_LIFETIME) + SKEW_S
+# Assumes (1) any two nodes' fencing gates disagree on time by at most SKEW_S (60 s) and (2) a node's restart timestamp
+# is no earlier than its last signing; the signer's own future-date check (not_before <= now + SKEW_S) establishes
+# neither. Under those, 2 * SKEW_S covers a grant whose not_before was up to SKEW_S in the signer's future plus a gate
+# lagging by SKEW_S.
+RECOVERY_WAIT_S = max(MAX_LEASE_S, runtime_lease.MAX_LIFETIME) + 2 * SKEW_S
 # under the single-node profile the counter is raised to the epoch granted (GrantRecord.record): one raise is at most this
 # many TPM increments, else nothing is signed (a reused TPM far behind its record: a new TPM, or the owner, settles it)
 MAX_FLOOR_JUMP = 4096
@@ -156,7 +160,7 @@ class GrantRecord:
     BUSY. When the record does not stand, this node cannot know what it granted, so it signs nothing until `started`
     (its authenticated time at THIS start, never persisted) + RECOVERY_WAIT_S: any lease it might have granted has
     expired by then. After that it signs again, and its next grant writes a record that stands. So a NEW cluster
-    (every counter at 0) has every node busy for RECOVERY_WAIT_S (about 11 minutes) after its first start, and its
+    (every counter at 0) has every node busy for RECOVERY_WAIT_S (about 12 minutes) after its first start, and its
     first activation waits for that: correct by the rule, not a fault (d9).
 
     One grant at a time: Signer holds `lock_path` (beside the record, opened without following a link) across
