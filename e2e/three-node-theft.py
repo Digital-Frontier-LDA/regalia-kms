@@ -259,7 +259,8 @@ def _teardown(cluster, work):
     if failed > 0:
         diag = diagnostics(cluster)
     if diag:
-        print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded, scrubbed journal tail per node)")
+        print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded journal tail per node, every "
+              "line rendered as a fixed-vocabulary line or withheld)")
         print(diag)
     cluster.close()
     sh("rm", "-rf", "--", str(work), check=False)
@@ -268,8 +269,9 @@ def _teardown(cluster, work):
 
 def diagnostics(cluster):
     """regalia-kms-mxx9: what a node's regalia-sync looked like when the run failed — its unit state (a fixed property
-    list, read while the units are still up, so a node that never heartbeats shows up by name) and a bounded,
-    scrubbed journal tail, per node. Returns the text to print. It NEVER changes the verdict: the verdict is the
+    list, read while the units are still up, so a node that never heartbeats shows up by name) and a bounded journal
+    tail, per node, every line rendered as a fixed-vocabulary line or withheld (threenode.render_journal). Returns
+    the text to print. It NEVER changes the verdict: the verdict is the
     failed count, computed and printed without this, and the hook is isolated so that a misbehaving diagnostics (one
     that raises, or returns garbage instead of the mapping the fixture hands back) is reported as 'diagnostics
     unavailable' instead of propagating — the PASS/FAIL of every check and the exit status stand as before. A node
