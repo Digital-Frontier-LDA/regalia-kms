@@ -1754,11 +1754,14 @@ class OnQemu(tub.OnSwtpm):
                         said += b"\n[the test's time limit of %d s was reached: the guest was killed]\n" % timeout
                         break
         finally:
-            if qemu.poll() is None:
-                qemu.kill()
-            qemu.wait(30)
-            tpm.terminate()
-            tpm.wait(30)
+            # the TPM is stopped even if QEMU does not end within the wait, and that timeout still raises and fails the boot
+            try:
+                if qemu.poll() is None:
+                    qemu.kill()
+                qemu.wait(30)
+            finally:
+                tpm.terminate()
+                tpm.wait(30)
         if os.path.exists(tpm_log):
             shutil.copyfile(tpm_log, "%s/swtpm-%s.log" % (BOOT, label))      # e2e/unlock-boot-qemu.sh keeps it on a failure
         text = said.decode(errors="replace")
