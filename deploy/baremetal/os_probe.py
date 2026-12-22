@@ -33,16 +33,19 @@ and the KMS unit's sandbox (#61):
 
 and that the daemon needs a runtime lease to serve (#74):
 
-  kms_runtime_admission_required  the configuration the daemon runs with (the file after -config in
-                              /proc/<MainPID>/cmdline, and the unit's ExecStart -config must name the same
-                              file) judges admissions against regalia-sync's chain
+  kms_runtime_admission_required  the configuration file named after -config in the running daemon's
+                              /proc/<MainPID>/cmdline (so the check needs regalia-kms running; the unit's
+                              ExecStart -config must name the same file) judges admissions against regalia-sync's chain
                               (membership_chain_path, #432) and states "runtime_admission": "required" with its
                               admission file, the lease service's user, this node's ID and the boot
                               session file. "disabled-for-lab" is a lab setting: a host carrying it is not
                               commissioned. And the lease service is not root (#191): regalia-admission.service
                               runs as that user (User=, NoNewPrivileges=yes, an empty capability bounding
                               set), and the kernel reports its running main process's real, effective,
-                              saved and filesystem uids as that user's, none of them 0
+                              saved and filesystem uids as that user's, none of them 0. What it cannot see
+                              (regalia-kms-36aj): the file is read now, not as the daemon loaded it; the
+                              daemon's own flag parsing decides which -config it takes; and the unit's -config
+                              is compared as its printed command splits it, up to a space inside the value
 
 and that the daemon's two token backends do not lock each other out (regalia#541):
 
