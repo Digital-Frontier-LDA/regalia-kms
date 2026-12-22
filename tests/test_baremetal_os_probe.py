@@ -6,9 +6,13 @@ import hashlib
 import json
 import os
 import pathlib
+import re
+import stat
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from deploy.baremetal import os_probe
 
@@ -158,20 +162,30 @@ LISTENERS_LTNU = LISTENERS
 # (device, inode) of the namespaces, as stat on /proc/<pid>/ns/ gives them; the first PID namespace's inode is the kernel's constant
 ROOT_NETNS = (4, 4026531840)
 ROOT_PIDNS = (4, 4026531836)
+ROOT_MNTNS = (4, 4026531841)
+USR_DEVICE = "254:0"            # /dev/mapper/usr's major:minor, the one MOUNTINFO_CLEAN's /usr row carries
 APPROVED = "m1-" + "A" * 29
 PROC_TCP_HEAD = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-# the same listeners as NO_SSH_LISTENING, as /proc/net/tcp holds them (192.0.2.10 is 0A0200C0 little-endian; 8443 is 20FB)
+# the same listeners as NO_SSH_LISTENING, as /proc/net/tcp holds them (192.0.2.10 is 0A0200C0 little-endian; 8443 is 20FB, 2380 is 094C)
 PROC_TCP = (PROC_TCP_HEAD + "   0: 0A0200C0:20FB 00000000:0000 0A 00000000:00000000 00:00000000 00000000   995        0 101 1\n"
             "   1: 0A0200C0:238C 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 102 1\n"
-            "   2: 0100007F:094B 00000000:0000 0A 00000000:00000000 00:00000000 00000000   990        0 103 1\n"
+            "   2: 0100007F:094C 00000000:0000 0A 00000000:00000000 00:00000000 00000000   990        0 103 1\n"
             "   3: 0A0200C0:20FB 0B0200C0:D431 01 00000000:00000000 00:00000000 00000000   995        0 104 1\n")
 # /proc/net/tcp6 names its remote column remote_address (net/ipv6/tcp_ipv6.c), not tcp's rem_address
 PROC_TCP6_HEAD = ("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when "
                   "retrnsmt   uid  timeout inode\n")
 PROC_TCP6 = PROC_TCP6_HEAD
+# /proc/net/udp and udp6 (net/ipv4/udp.c, net/ipv6/udp.c): the TCP columns, then three more. State 07 is a bound socket
+# that receives from anyone; 01 is one connected to a peer, as chronyd's to each time server: a clean host has those.
+PROC_UDP_HEAD = ("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref "
+                 "pointer drops\n")
+PROC_UDP = PROC_UDP_HEAD + ("  201: 0A0200C0:C001 0B0200C0:007B 01 00000000:00000000 00:00000000 00000000   989        0 201 2 "
+                            "0000000000000000 0\n")
+PROC_UDP6_HEAD = PROC_TCP6_HEAD.rstrip("\n") + " ref pointer drops\n"
+PROC_UDP6 = PROC_UDP6_HEAD
 NO_SSH_LISTENING = ("tcp   LISTEN 0      4096   192.0.2.10:8443   0.0.0.0:*\n"
                     "tcp   LISTEN 0      4096   192.0.2.10:9100   0.0.0.0:*\n"
-                    "tcp   LISTEN 0      4096   127.0.0.1:2379    0.0.0.0:*\n")
+                    "tcp   LISTEN 0      4096   127.0.0.1:2380    0.0.0.0:*\n")
 NO_SSH_LISTENING_LTNU = NO_SSH_LISTENING
 
 
@@ -201,6 +215,8 @@ class FakeHost:
             "/proc/40/status": sync_status(),
             "/proc/net/tcp": PROC_TCP,
             "/proc/net/tcp6": PROC_TCP6,
+            "/proc/net/udp": PROC_UDP,
+            "/proc/net/udp6": PROC_UDP6,
             # The running daemon's own process: its argv is what the kernel kept for it, NUL-separated
             # (the -config word is one word, space or no), and its binary is what its pid runs.
             "/proc/20/cmdline": "/usr/sbin/regalia-kms\x00-config\x00" + CONFIG + "\x00",
@@ -246,7 +262,7 @@ class FakeHost:
         }
         self.present = {}                           # path -> what lstat says it is
         self.lookup_errors = {}                     # path -> the errno its lstat fails with
-        self.realpaths = {}
+        self.block_devices = {"/dev/mapper/usr": USR_DEVICE}      # path -> major:minor of the block device it leads to
         for directory in os_probe.POLKIT_RULE_DIRECTORIES:
             self.commands[("test", "-d", directory)] = ""
             self.commands[("test", "-e", directory)] = ""
@@ -255,7 +271,8 @@ class FakeHost:
         self.links = {"/proc/20/exe": "/usr/sbin/regalia-kms", "/proc/10/exe": "/usr/sbin/pcscd"}
         self.namespaces = {"/proc/1/ns/net": ROOT_NETNS, "/proc/self/ns/net": ROOT_NETNS,
                            "/proc/20/ns/net": ROOT_NETNS, "/proc/40/ns/net": ROOT_NETNS,
-                           "/proc/1/ns/pid": ROOT_PIDNS, "/proc/self/ns/pid": ROOT_PIDNS}
+                           "/proc/1/ns/pid": ROOT_PIDNS, "/proc/self/ns/pid": ROOT_PIDNS,
+                           "/proc/1/ns/mnt": ROOT_MNTNS, "/proc/self/ns/mnt": ROOT_MNTNS}
         # what the ceremony approved, or the exception its verification raises (the real one: tests/test_baremetal_approved_usrhash.py)
         self.approved = (APPROVED, {USR_HASH})
         for target in os_probe.HIBERNATING_TARGETS:
@@ -306,8 +323,8 @@ class FakeHost:
     def entries(self, path):
         return None if path in self.unlistable else sorted(self.dirs.get(path, []))
 
-    def realpath(self, path):
-        return self.realpaths.get(path, path)
+    def block_device(self, path):
+        return self.block_devices.get(path)
 
     def namespace(self, path):
         return self.namespaces.get(path)
@@ -1099,6 +1116,19 @@ def _rescoped_host():
     return FakeHost()
 
 
+def _mesh_site():
+    """The example site with both meshes: TCP 7443 (unlock) and 7444 (sync), UDP 51820 and 51821 (WireGuard)."""
+    site = json.loads(SITE_JSON_CLEAN)
+    site["boot_mesh"] = {
+        "node_id": "site-a", "interface": "wg-unlock", "listen_port": 51820,
+        "address": "10.200.0.1", "unlock_port": 7443, "nic_mac": "aa:bb:cc:dd:ee:ff",
+        "prefix": 24, "gateway": "192.0.2.1",
+        "peers": [{"node_id": "site-b", "address": "10.200.0.2", "underlay": "198.51.100.2"}],
+    }
+    site["service_mesh"] = {"interface": "wg-svc", "listen_port": 51821, "sync_port": 7444}
+    return json.dumps(site)
+
+
 class SshdAbsentRescope(unittest.TestCase):
     """sshd_absent, control by control (regalia-kms-r1s.12):
     C1 SBOM/package set (packages.txt + dpkg on host) & binaries;
@@ -1185,7 +1215,7 @@ class SshdAbsentRescope(unittest.TestCase):
         )
         ok, why = os_probe.sshd_absent(host)
         self.assertFalse(ok, why)
-        self.assertIn("/usr", why)
+        self.assertIn("is not read-only", why)          # the /usr check's own words, not the noexec loop's
         # any writable mount (/var, /etc overlay, /run, /tmp, /home, /dev devtmpfs, /dev/shm) without noexec fails
         for label, line in (
             ("/var", "24 22 254:1 / /var rw,nosuid,nodev - ext4 /dev/mapper/regalia-root rw"),
@@ -1208,6 +1238,92 @@ class SshdAbsentRescope(unittest.TestCase):
                 ok, why = os_probe.sshd_absent(host)
                 self.assertFalse(ok, why)
                 self.assertIn("noexec", why)
+
+    def refused(self, breaker, *reasons):
+        host = _rescoped_host()
+        breaker(host)
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        for reason in reasons:
+            self.assertIn(reason, why)
+
+    # At 687c65bf every case below passes the probe: a mount that was read-only, in its own options or its
+    # filesystem's, was exempt from noexec, and only a writable one was refused under /usr/.
+    def test_c2_a_read_only_mount_that_can_execute_fails(self):
+        """Read-only is not harmless: an alias of a writable filesystem runs what was written through the other mount, and
+        a foreign filesystem holds whatever its maker put there. Only the verified /usr may lack noexec."""
+        def mounted(line):
+            return lambda g: g.files.__setitem__("/proc/self/mountinfo", MOUNTINFO_CLEAN + line + "\n")
+        for label, line, reason in (
+            ("a read-only alias of a writable filesystem", "43 22 254:1 / /mnt ro,relatime - ext4 /dev/mapper/root rw",
+             "read-only mount /mnt (ext4) lacks noexec"),
+            ("a foreign read-only filesystem", "44 22 7:0 / /mnt ro,relatime - squashfs /dev/loop0 ro",
+             "read-only mount /mnt (squashfs) lacks noexec"),
+            ("the same under /usr", "44 23 7:0 / /usr/local/sbin ro,relatime - squashfs /dev/loop0 ro",
+             "mount /usr/local/sbin (squashfs) sits under /usr"),
+            ("under /usr, noexec or not", "44 23 7:0 / /usr/local/sbin ro,noexec,relatime - squashfs /dev/loop0 ro",
+             "mount /usr/local/sbin (squashfs) sits under /usr"),
+            ("a pseudo-filesystem under /usr", "44 23 0:60 / /usr/local rw,relatime - autofs systemd-1 rw",
+             "mount /usr/local (autofs) sits under /usr"),
+        ):
+            with self.subTest(label):
+                self.refused(mounted(line), reason)
+        # the same alias mounted noexec is what the image could have made: it passes
+        host = _rescoped_host()
+        mounted("43 22 254:1 / /mnt ro,noexec,relatime - ext4 /dev/mapper/root rw")(host)
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+
+    # At 687c65bf every refused case below passes the probe: /usr was the LAST mount there, known by the source text
+    # alone, and neither the device number nor the root was kept. The last case (a true device under another source
+    # text) fails there, for the same reason.
+    def test_c2_usr_is_known_by_its_device_not_by_its_source_text(self):
+        """mountinfo's source is free text for a filesystem with no device behind it. /usr is the one mount there, of the
+        whole filesystem, on the device number /dev/mapper/usr has."""
+        usr = "23 22 254:0 / /usr ro,relatime - erofs /dev/mapper/usr ro\n"
+        fake = "45 22 0:50 / /usr ro,relatime - tmpfs /dev/mapper/usr ro\n"
+        self.assertIn(usr, MOUNTINFO_CLEAN)
+
+        def mounts(text):
+            return lambda g: g.files.__setitem__("/proc/self/mountinfo", text)
+        for label, breaker, reason in (
+            ("a tmpfs over /usr that names the device", mounts(MOUNTINFO_CLEAN + fake), "2 mounts at /usr"),
+            ("that tmpfs alone", mounts(MOUNTINFO_CLEAN.replace(usr, fake)), "is on device 0:50, not /dev/mapper/usr's 254:0"),
+            ("a second mount of the same device", mounts(MOUNTINFO_CLEAN + usr.replace("23 22", "45 23")), "2 mounts at /usr"),
+            ("a directory of the device, not its root", mounts(MOUNTINFO_CLEAN.replace("254:0 / /usr", "254:0 /old /usr")), "shows /old of its filesystem"),
+            ("the device cannot be read", lambda g: g.block_devices.clear(), "the device number of /dev/mapper/usr cannot be read"),
+            ("a row with no device number", mounts(MOUNTINFO_CLEAN.replace("254:0 / /usr", "dm-0 / /usr")), "is empty or malformed"),
+        ):
+            with self.subTest(label):
+                self.refused(breaker, reason)
+        host = _rescoped_host()
+        mounts(MOUNTINFO_CLEAN.replace("erofs /dev/mapper/usr", "erofs /dev/dm-0"))(host)
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+
+    def test_the_real_block_device_is_a_major_and_a_minor(self):
+        """os_probe.Host.block_device itself (absent at 687c65bf): only a block device has a number to compare."""
+        real = os_probe.Host()
+        with tempfile.TemporaryDirectory() as d:
+            pathlib.Path(d, "file").write_text("x")
+            self.assertIsNone(real.block_device(os.path.join(d, "file")))
+            self.assertIsNone(real.block_device(os.path.join(d, "absent")))
+        node = types.SimpleNamespace(st_mode=stat.S_IFBLK | 0o660, st_rdev=os.makedev(254, 3))
+        with mock.patch.object(os_probe.os, "stat", return_value=node):
+            self.assertEqual(real.block_device("/dev/mapper/usr"), "254:3")
+
+    # At 687c65bf every case below passes the probe: nothing read either ns/mnt link.
+    def test_c2_probe_must_run_in_pid1_mount_namespace(self):
+        """The mount table, the binaries and site.json are read in the probe's own mount namespace: it must be PID 1's, by
+        device and inode, or a private remount hides what the host has."""
+        for label, path, identity, reason in (
+            ("a different one", "/proc/self/ns/mnt", (4, 4026539999), "not in PID 1's mount namespace"),
+            ("the same inode on another device", "/proc/self/ns/mnt", (5, ROOT_MNTNS[1]), "not in PID 1's mount namespace"),
+            ("unreadable self", "/proc/self/ns/mnt", None, "/proc/self/ns/mnt cannot be read"),
+            ("unreadable pid 1", "/proc/1/ns/mnt", None, "/proc/1/ns/mnt cannot be read"),
+        ):
+            with self.subTest(label):
+                self.refused(lambda g: g.namespaces.__setitem__(path, identity), reason)
 
     def test_c2_the_image_mounts_every_writable_filesystem_noexec(self):
         """Image hardening matches C2: /var in uki.py, /efi in its generator, mount drop-ins for /run, /dev/shm, /dev and
@@ -1287,6 +1403,77 @@ class SshdAbsentRescope(unittest.TestCase):
         host.commands[("nsenter", "--net=/proc/99/ns/net", "ss", "-Hltnu")] = ""
         ok, why = os_probe.sshd_absent(host)
         self.assertTrue(ok, why)
+
+    # At 687c65bf the allowlist held TCP 2379, so both rows below pass the probe.
+    def test_c3_etcds_client_port_is_not_a_listener_of_this_host(self):
+        """etcd serves its clients on a unix socket (etcdconf.CLIENT_URL): only its peer port, 2380, is TCP."""
+        self.refused(lambda g: g.commands.__setitem__(LISTENERS, NO_SSH_LISTENING + "tcp   LISTEN 0 4096 127.0.0.1:2379 0.0.0.0:*\n"),
+                     "unallowlisted TCP listener 127.0.0.1:2379")
+        row = "   9: 0100007F:094B 00000000:0000 0A 00000000:00000000 00:00000000 00000000   990        0 109 1\n"
+        self.refused(lambda g: g.files.__setitem__("/proc/net/tcp", PROC_TCP + row), "/proc/net/tcp shows an unallowlisted listener on :2379")
+
+    # At 687c65bf the last assertion fails: ETCD_PORTS was (2379, 2380). The other two already held there.
+    def test_c3_the_probe_and_the_site_config_name_the_same_ports(self):
+        """Each module has its own constants. etcdconf needs a third-party package, so its port is read from its source."""
+        from deploy.baremetal import sitecfg
+        self.assertEqual(os_probe.SSH_PORT, sitecfg.SSH_PORT)
+        self.assertEqual(os_probe.NODE_EXPORTER_PORT, sitecfg.NODE_EXPORTER_PORT)
+        source = (ROOT / "deploy/baremetal/etcdconf.py").read_text(encoding="utf-8")
+        self.assertEqual([str(port) for port in os_probe.ETCD_PORTS], re.findall(r"^PEER_PORT = ([0-9]+)$", source, re.M))
+
+    # At 687c65bf each of these rows is "cannot parse ss -Hltnu row", so the allowlisted ones fail a clean host and the
+    # others are refused without being named as listeners.
+    def test_c3_the_ipv6_netids_are_tcp_and_udp(self):
+        """ss may print an IPv6 socket's netid as tcp or udp (the rows above) or as tcp6 or udp6: the same listener."""
+        host = _rescoped_host()
+        host.files["/etc/regalia/site.json"] = _mesh_site()
+        host.commands[LISTENERS] = (NO_SSH_LISTENING + "tcp6  LISTEN 0      4096  [fd00::1]:7444   [::]:*\n"
+                                    "udp6  UNCONN 0      0     [::]:51821       [::]:*\n")
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+        for row, reason in (("tcp6  LISTEN 0 128 [::]:22 [::]:*\n", "unallowlisted TCP listener [::]:22"),
+                            ("udp6  UNCONN 0 0 [::]:2222 [::]:*\n", "unallowlisted UDP listener [::]:2222")):
+            with self.subTest(row=row.strip()):
+                self.refused(lambda g: g.commands.__setitem__(LISTENERS, NO_SSH_LISTENING + row), reason)
+
+    # At 687c65bf no UDP table was read: every refused case below passes the probe.
+    def test_c3_the_kernels_udp_tables_are_read_beside_ss(self):
+        """An ss that exits 0 and prints nothing hides no UDP listener either. A socket connected to a peer (state 01, in
+        the clean fixture) is not a listener, as in ss -l; any other bound one is."""
+        v4 = "  300: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 301 2 0000000000000000 0\n"
+        v6 = ("  300: 00000000000000000000000000000000:14E9 00000000000000000000000000000000:0000 07 "
+              "00000000:00000000 00:00000000 00000000     0        0 302 2 0000000000000000 0\n")
+
+        def table(name, text):
+            return lambda g: (g.commands.__setitem__(LISTENERS, ""), g.files.__setitem__(name, text))
+        for label, breaker, reason in (
+            ("bound on IPv4", table("/proc/net/udp", PROC_UDP + v4), "/proc/net/udp shows an unallowlisted listener on :5353"),
+            ("bound on IPv6", table("/proc/net/udp6", PROC_UDP6 + v6), "/proc/net/udp6 shows an unallowlisted listener on :5353"),
+            ("bound on a port only TCP may use", table("/proc/net/udp", PROC_UDP + v4.replace("14E9", "20FB")), "/proc/net/udp shows an unallowlisted listener on :8443"),
+            ("unreadable", lambda g: g.files.pop("/proc/net/udp"), "/proc/net/udp cannot be read"),
+            ("unreadable, IPv6", lambda g: g.files.pop("/proc/net/udp6"), "/proc/net/udp6 cannot be read"),
+            ("blank", table("/proc/net/udp", ""), "/proc/net/udp is not a kernel UDP table"),
+            ("another header", table("/proc/net/udp", "garbage\n"), "/proc/net/udp is not a kernel UDP table"),
+            ("the other family's header", table("/proc/net/udp6", PROC_UDP_HEAD), "/proc/net/udp6 is not a kernel UDP table"),
+            ("a row that is not one", table("/proc/net/udp", PROC_UDP + "nonsense row\n"), "is not a kernel UDP row"),
+        ):
+            with self.subTest(label):
+                self.refused(breaker, reason)
+        # WireGuard's own ports (51820 is CA6C, 51821 is CA6D) are bound in the kernel's tables too, and allowlisted
+        host = _rescoped_host()
+        host.files["/etc/regalia/site.json"] = _mesh_site()
+        host.files["/proc/net/udp"] += v4.replace("14E9", "CA6C")
+        host.files["/proc/net/udp6"] += v6.replace("14E9", "CA6D")
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+
+    def test_c1_the_probe_and_the_image_check_name_the_same_servers(self):
+        """os_probe and imagevariant each hold the lists: a name added to one alone fails here. They already agreed at
+        687c65bf, so this holds them together and passes there."""
+        from deploy.baremetal import imagevariant
+        self.assertEqual(sorted(os_probe.REMOTE_SHELL_PACKAGES), sorted(imagevariant.REMOTE_SHELL_PACKAGES))
+        self.assertEqual(sorted(os_probe.SSH_SERVER_NAMES), sorted(imagevariant.REMOTE_SHELL_BINARIES))
+        self.assertEqual(sorted({os.path.basename(path) for path in os_probe.SSHD_BINARIES} - set(imagevariant.REMOTE_SHELL_BINARIES)), [])
 
     def test_c3_wireguard_on_udp_22_passes_while_tcp_22_still_fails(self):
         """sitecfg.py allows WireGuard listen_port=22 (UDP); port 22 is reserved for TCP only."""
@@ -1399,10 +1586,14 @@ class SshdAbsentRescope(unittest.TestCase):
 
     def test_ssh_md_states_supply_chain_and_point_in_time_scope(self):
         """SSH.md documents the supply-chain control for renamed /usr daemons
-        and the point-in-time / runtime-root boundary."""
+        and the point-in-time / runtime-root boundary. The README states the last two limits too (neither did at 687c65bf)."""
         ssh_md = (ROOT / "deploy/baremetal/SSH.md").read_text(encoding="utf-8")
         for needle in ("reproducible build", "usrhash", "point-in-time", "runtime root"):
             self.assertIn(needle, ssh_md)
+        readme = (ROOT / "deploy/baremetal/README.md").read_text(encoding="utf-8")
+        for needle in ("an interpreter runs a script", "mount namespace cloned before"):
+            self.assertIn(needle, " ".join(ssh_md.split()))
+            self.assertIn(needle, " ".join(readme.split()))
 
 
 class ShippedHardening(unittest.TestCase):
