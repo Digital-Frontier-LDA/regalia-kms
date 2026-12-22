@@ -32,7 +32,7 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
   thread or socket without a process leader, both of which require runtime root.
 
   Two limits of `noexec` itself. It stops the kernel from executing a file, not a program from reading one: an
-  interpreter runs a script from a `noexec` mount (`python3 /var/x.py`), so only the listener check covers a server
+  interpreter runs a script kept on a `noexec` mount such as `/var`, so only the listener check covers a server
   written as a script. And the probe reads the host's mount table, not every process's: a mount namespace cloned before
   `regalia-mount-noexec.service` remounts `/`, `/run`, `/dev/shm` and `/dev` keeps its executable copies of them, because
   a remount's flags do not propagate. The unit runs before `sysinit.target`, but not before every early service
