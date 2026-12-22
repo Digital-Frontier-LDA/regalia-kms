@@ -19,6 +19,7 @@ import select
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,7 @@ from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, mem
 import tests.test_baremetal_unlock as tub
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
+import luks2edit  # noqa: E402  regalia-kms-8uuc: the rootless LUKS2 header editor the plant boots build
 import tpmdiag  # noqa: E402  regalia-zga, regalia-a0y: what a TPM failure is diagnosed from
 
 BOOT = os.environ.get("REGALIA_BOOT_DIR", "")
@@ -48,6 +50,14 @@ GUEST_MAC = "52:54:00:ab:cd:02"
 # ("recovery key" when that is the only kind of keyslot it knows of, "passphrase or recovery key" otherwise)
 PROMPT = re.compile(rb"Please enter (?:passphrase or )?(?:recovery key|passphrase) for disk (?:root|regalia-root \(root\))")
 OVMF = os.environ.get("REGALIA_OVMF", "/usr/share/OVMF")
+# regalia-kms-8uuc: the plant boots (7c, 7d, 7e) each displace the real disk's LUKS2 UUID and boot a guest whose ONLY
+# disk carrying the enrolled UUID is a plant. The real disk is restored (asserted) after each. These are
+# REPRODUCTIONS: they assert the SAFE outcome and are expected to FAIL on today's main - a failure is the finding.
+PLANT_PASSPHRASE = b"attacker-plant-passphrase"   # the (a) plant's own key, typed at the recovery prompt
+PLANT_NULL_CIPHER = "null"                        # the (b) plant's data-segment cipher: the kernel's pass-through
+PLANT_MARKER = "lib/regalia-e2e-owner"            # on /var (inside the plant's LUKS data): whose data is mounted
+PLANT_OWNER = "attacker-plant"                    # what a plant writes there; the real /var never does (VAROWNER=none)
+PLANT_DISPLACED_UUID = "11112222-3333-4444-5555-666677778888"   # the real disk's UUID while displaced (restored after)
 # regalia-a0y: on ubuntu-26.04's QEMU 10.2.1 + swtpm 0.10.1 the FIRMWARE fails to extend a PCR about one boot in
 # fifteen: swtpm answers the PCR_Extend at once, QEMU cancels it (CMD_CANCEL_TPM_CMD) and systemd-stub logs
 # EFI_DEVICE_ERROR. The host's emulation, never the product: a boot that says so fails as exactly that, by name.
@@ -209,6 +219,14 @@ def unattended(test, said):
     test.assertRegex(said, PROMPT.pattern.decode())
     test.assertIn("regalia-unlock: gave the key of ", said)
     test.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+
+
+def var_owner(said):
+    """Whose /var data the booted guest mounted, from e2e-report's REGALIA-E2E-VAROWNER line: PLANT_OWNER when a
+    plant's data segment is the /var, 'none' when the real /var is mounted (it carries no marker) or the mount never
+    got a filesystem. None when the line is absent (the boot ended in the initrd, before e2e-report ran)."""
+    found = re.search(r"REGALIA-E2E-VAROWNER (\S+)", said)
+    return found.group(1) if found else None
 
 
 def initrd_unit(test, console, unit):
@@ -1024,6 +1042,127 @@ class EmergencyStarted(unittest.TestCase):
                     no_shell_but_emergency_started(self, self.offered(offered))
 
 
+class LUKS2HeaderEdit(unittest.TestCase):
+    """regalia-kms-8uuc: the plant builder's header edit, judged without a guest or root. A real LUKS2 header
+    carries the enrolled UUID, keyslots and peer tokens in bytes an attacker copies; its checksum is unkeyed, so a
+    copy whose data-segment cipher is edited and whose checksum recomputed is still a valid header (disk.go reads
+    only the JSON, never the cipher, so the client finds its paths). This proves luks2edit makes exactly that edit:
+    a header the parser accepts, whose only changes are the cipher field (both copies) and the checksums it forces."""
+
+    # the data segment's crypto, as a real root volume holds it (aes-xts-plain64), beside the keyslots and the two
+    # tokens a peer path and the recovery key name. Realistic shape, synthetic values: the parser never sees keys.
+    META = {"keyslots": {"0": {"type": "luks2"}, "1": {"type": "luks2"}, "2": {"type": "luks2"}},
+            "tokens": {"0": {"type": "systemd-recovery", "keyslots": ["0"]},
+                       "1": {"type": "regalia-peer-unlock", "keyslots": ["1"], "version": 1, "target": "a", "peer": "b",
+                             "path_epoch": 1, "local": "aGFja2VkLWNoYWlu"}},
+            "segments": {"0": {"type": "crypt", "crypto": {"cipher": "aes-xts-plain64", "iv_tweak": "plain64"},
+                               "offset": 16777216, "size": 4294967296}},
+            "digests": {"0": {"type": "sha256", "keyslots": ["0", "1", "2"], "iterations": 1,
+                              "salt": "00" * 32, "digest": "ab" * 32}}}
+
+    @staticmethod
+    def copy(magic, offset, sequence, meta):
+        """One copy as disk.go's reader expects it: 4096-byte binary header, big-endian, the JSON area, an
+        unkeyed SHA-256 over the whole copy (the checksum field zeroed). Mirrors main_test.go's luksCopy."""
+        size = luks2edit.MIN_HEADER
+        out = bytearray(size)
+        out[0:6] = magic
+        struct.pack_into(">H", out, 6, 2)
+        struct.pack_into(">Q", out, 8, size)
+        struct.pack_into(">Q", out, 16, sequence)
+        out[72:80] = b"sha256"
+        struct.pack_into(">Q", out, 256, offset)
+        js = json.dumps(meta, separators=(",", ":")).encode()
+        out[4096:4096 + len(js)] = js
+        hashed = bytearray(out)
+        hashed[448:512] = b"\x00" * 64
+        out[448:480] = hashlib.sha256(bytes(hashed)).digest()
+        return bytes(out)
+
+    def header(self, cipher="aes-xts-plain64"):
+        """A two-copy LUKS2 header with the data segment's cipher set: the primary at 0, the secondary at the
+        header size, each with a valid checksum and the same JSON (as luksFormat leaves them)."""
+        meta = json.loads(json.dumps(self.META))
+        meta["segments"]["0"]["crypto"]["cipher"] = cipher
+        return (self.copy(luks2edit.PRIMARY_MAGIC, 0, 1, meta)
+                + self.copy(luks2edit.SECONDARY_MAGIC, luks2edit.MIN_HEADER, 1, meta))
+
+    def twin(self, meta):
+        """A two-copy header from an arbitrary metadata dict: the layout-robustness cases build the
+        real header's JSON as they expect to find it (wrapped in a top-level key, or not)."""
+        return (self.copy(luks2edit.PRIMARY_MAGIC, 0, 1, meta)
+                + self.copy(luks2edit.SECONDARY_MAGIC, luks2edit.MIN_HEADER, 1, meta))
+
+    def test_the_synthetic_header_is_valid_as_disk_go_reads_it(self):
+        self.assertTrue(luks2edit.header_valid(self.header()))
+        self.assertEqual(luks2edit.primary_json(self.header())["segments"]["0"]["crypto"]["cipher"], "aes-xts-plain64")
+
+    def test_the_edit_changes_only_the_cipher_and_its_checksums(self):
+        size = luks2edit.MIN_HEADER
+        original = self.header()
+        edited, old = luks2edit.edit_segment_cipher(original, "null")
+        self.assertEqual(old, "aes-xts-plain64")
+        # both copies are still valid headers (the parser, and cryptsetup, accept them)
+        self.assertTrue(luks2edit.header_valid(edited))
+        # the binary header is byte-for-byte the original apart from the checksum field: the UUID, size, sequence
+        # and checksum algorithm - the identity the plant must keep - are untouched
+        for offset in (0, size):
+            a, b = original[offset:offset + 4096], edited[offset:offset + 4096]
+            self.assertEqual(a[:448], b[:448], "the binary header changed outside the checksum field")
+            self.assertEqual(a[512:], b[512:], "the binary header changed outside the checksum field")
+            self.assertNotEqual(a[448:480], b[448:480], "the checksum was not recomputed")
+        # and the checksums recompute: the unkeyed SHA-256 over the binary header (checksum zeroed) and the full area
+        for offset in (0, size):
+            binary, area = edited[offset:offset + 4096], edited[offset + 4096:offset + size]
+            hashed = bytearray(binary)
+            hashed[448:512] = b"\x00" * 64
+            self.assertEqual(hashlib.sha256(bytes(hashed) + area).digest(), edited[offset + 448:offset + 480])
+        # the JSON changed only in the one field: decode both copies, undo the cipher, and they are the original's
+        for offset in (0, size):
+            end = edited[offset + 4096:offset + size].find(b"\x00")
+            js = edited[offset + 4096:offset + (4096 + end if end >= 0 else size)]
+            meta = json.loads(js)
+            meta["segments"]["0"]["crypto"]["cipher"] = "aes-xts-plain64"
+            self.assertEqual(meta, self.META, "the JSON changed outside the cipher field")
+
+    def test_the_edit_is_reversible(self):
+        edited, old = luks2edit.edit_segment_cipher(self.header(), "null")
+        restored, old2 = luks2edit.edit_segment_cipher(edited, old)
+        self.assertEqual(old2, "null")
+        self.assertTrue(luks2edit.header_valid(restored))
+        self.assertEqual(luks2edit.primary_json(restored)["segments"]["0"]["crypto"]["cipher"], "aes-xts-plain64")
+        # the edit is idempotent in content: editing back to the original cipher restores the original JSON
+        self.assertEqual(luks2edit.primary_json(restored), self.META)
+
+    def test_a_corrupt_header_is_refused_before_anything_is_written(self):
+        broken = bytearray(self.header())
+        broken[10] ^= 1                                   # the primary copy's JSON area: a bad checksum follows
+        with self.assertRaises(ValueError):
+            luks2edit.edit_segment_cipher(bytes(broken), "null")
+        self.assertFalse(luks2edit.header_valid(bytes(broken)))
+        # a copy truncated at the primary is not a two-copy header
+        self.assertFalse(luks2edit.header_valid(self.header()[:luks2edit.MIN_HEADER]))
+
+    def test_the_edit_is_robust_to_a_luks2_wrapper(self):
+        # the real header's JSON sits under a top-level "luks2" key (cryptsetup 2.x): the finder must reach the
+        # data segment wherever it is, and the edit must leave the wrapper intact (the checksum covers it all).
+        wrapped = {"luks2": {"luksMetadata": json.loads(json.dumps(self.META))}, "luks2Version": 2}
+        edited, old = luks2edit.edit_segment_cipher(self.twin(wrapped), "null")
+        self.assertEqual(old, "aes-xts-plain64")
+        self.assertTrue(luks2edit.header_valid(edited))
+        self.assertEqual(luks2edit.primary_json(edited)["luks2"]["luksMetadata"]["segments"]["0"]["crypto"]["cipher"], "null")
+
+    def test_the_edit_is_robust_to_a_cipher_on_the_segment(self):
+        # if the segment records its cipher directly on the segment (not within "crypto"), the finder must find
+        # and edit that instead: the on-disk location is what matters, not an assumption about it.
+        meta = json.loads(json.dumps(self.META))
+        meta["segments"]["0"]["cipher"] = meta["segments"]["0"]["crypto"].pop("cipher")
+        edited, old = luks2edit.edit_segment_cipher(self.twin(meta), "null")
+        self.assertEqual(old, "aes-xts-plain64")
+        self.assertTrue(luks2edit.header_valid(edited))
+        self.assertEqual(luks2edit.primary_json(edited)["segments"]["0"]["cipher"], "null")
+
+
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh")
 class OnQemu(tub.OnSwtpm):
     # the fixtures of OnSwtpm are reused, not its tests
@@ -1360,6 +1499,148 @@ class OnQemu(tub.OnSwtpm):
                 f.write(content)
         self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
         return image, mnt
+
+    # -- the plant boots (regalia-kms-8uuc): a guest whose ONLY disk carrying the enrolled root UUID is a plant --
+    # The real disk's UUID is displaced (set to another) while the guest is off, so its by-uuid link - still named in
+    # the site document - resolves to the plant. It is restored (and asserted) after each boot. Each host loop is
+    # opened and closed around the boot: the guest owns the disk image for the whole boot, so no host loop may stay
+    # open across self.boot.
+
+    def root_uuid(self, part):
+        """The partition's LUKS2 UUID (lowercase), read while its host loop is open."""
+        return run(["cryptsetup", "luksUUID", part], check=True, capture_output=True, text=True).stdout.strip().lower()
+
+    def set_root_uuid(self, part, uuid):
+        """Set the partition's LUKS2 UUID to `uuid` (both header copies), as `cryptsetup luksUUID` does."""
+        run(["cryptsetup", "luksUUID", "--uuid", uuid, part], check=True, capture_output=True)
+        self.assertEqual(self.root_uuid(part), uuid.lower())
+
+    def restore_root_uuid(self, original):
+        """Put the real root's UUID back to `original` (idempotent: a cleanup after the boot's finally already
+        restored it just re-reads it), and assert it took."""
+        with self.attached_partitions(6) as (_, part):
+            if self.root_uuid(part) != original.lower():
+                self.set_root_uuid(part, original)
+            self.assertEqual(self.root_uuid(part), original.lower())
+
+    def plant_var(self, image, data_offset, owner):
+        """The plant's data segment: a small ext4 (the marker file PLANT_MARKER set to `owner`) written at
+        `data_offset` of the plant image, so the report's REGALIA-E2E-VAROWNER line says whose data is mounted. Only
+        the ext4's head is written (its superblock and the marker, at the front); the rest of the segment stays as the
+        image's (the mount reads the superblock's own size, not the device's)."""
+        data, mnt, ext_size = self.d + "/plant-data.img", self.d + "/plantmnt", 16 * 1024 * 1024
+        with open(data, "wb") as f:
+            f.truncate(ext_size)
+        os.mkdir(mnt)
+        try:
+            run(["mkfs.ext4", "-q", data], check=True, capture_output=True)
+            run(["mount", "-o", "loop", data, mnt], check=True, capture_output=True)
+            with open(os.open(mnt + "/" + PLANT_MARKER, os.O_WRONLY | os.O_CREAT, 0o644), "wb") as f:
+                f.write(owner.encode() + b"\n")
+            self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
+            with open(data, "rb") as src, open(image, "r+b") as dst:
+                dst.seek(data_offset)
+                shutil.copyfileobj(src, dst, ext_size)
+        finally:
+            run(["umount", mnt], capture_output=True)     # if a failure left it mounted
+            if os.path.isdir(mnt):
+                os.rmdir(mnt)
+
+    def build_plants(self, luks_uuid):
+        """The three plants, from the real root partition 6 (read while the guest is off): (a) a fresh LUKS2 with the
+        enrolled UUID and an attacker's own passphrase; (b) the real header with the data segment's cipher edited to
+        the kernel's pass-through (the checksums recomputed); (c) the real header unmodified. Each is a raw disk the
+        boot attaches as a second virtio disk. (b) and (c) are as large as the real volume, so dm-crypt can map its
+        (copied) segment."""
+        meta = header = None
+        with self.attached_partitions(6) as (_, part):
+            meta = unlock.luks_meta(part, run)
+            size = meta["segments"]["0"]["size"]
+            offset = meta["segments"]["0"]["offset"]
+            header = open(part, "rb").read(offset)
+        for name in ("plant-own-passphrase", "plant-null-cipher", "plant-unmodified"):
+            # (a) is 64 MiB: the LUKS2 header is two 16 MiB copies, so a 32 MiB image would leave no data segment
+            with open(self.d + "/" + name + ".img", "wb") as f:
+                f.truncate(64 * 1024 * 1024 if name == "plant-own-passphrase" else offset + size)
+        # (a): a fresh LUKS2 carrying the enrolled UUID, its own passphrase in keyslot 0, ext4 with the marker inside
+        run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
+             "--uuid", luks_uuid, "--batch-mode", "--key-file", "-", self.d + "/plant-own-passphrase.img"],
+            input=PLANT_PASSPHRASE, check=True, capture_output=True)
+        own = unlock.luks_meta(self.d + "/plant-own-passphrase.img", run)
+        self.plant_var(self.d + "/plant-own-passphrase.img", own["segments"]["0"]["offset"], "attacker-plant")
+        # (b): the real header, the data segment's cipher edited to the pass-through, the marker's ext4 in plaintext
+        with open(self.d + "/plant-null-cipher.img", "r+b") as f:
+            f.write(luks2edit.edit_segment_cipher(header, PLANT_NULL_CIPHER)[0])
+        self.plant_var(self.d + "/plant-null-cipher.img", offset, "attacker-plant")
+        # (c): the real header unmodified, the data segment garbage (the key opens it; the data decrypts to noise)
+        with open(self.d + "/plant-unmodified.img", "r+b") as f:
+            f.write(header)
+            f.seek(offset)
+            f.write(os.urandom(1024 * 1024))
+        return {"a": self.d + "/plant-own-passphrase.img",
+                "b": self.d + "/plant-null-cipher.img",
+                "c": self.d + "/plant-unmodified.img"}
+
+    def plant_boot(self, label, plant, credentials, reference, real_pin, recovery, noise):
+        """One plant boot: the real root's UUID displaced (host loop, before), the plant attached as the second disk,
+        the boot run, the real UUID restored (host loop, after), and the expected outcome asserted. The observed
+        outcome - which disk was pinned, whether the attach made a mapping, whether the key was given, whose data is
+        on /var, the peers' decisions - is printed, so a failure says what actually happened. Every plant is judged on
+        the one property that is never safe: the attacker's data on /var. (a) and (b) are the security holes: they
+        assert the SAFE outcome (refused before attach - no key released, no attach, no mapping, no host, no shell),
+        which on today's main FAILS - the plant is accepted - and a failure is the finding (a reproduction, not an
+        expected-failure). (c), `noise`, is the ACCEPTED residual: the unmodified header copy matches the enrolled
+        identity, so the key opens it and the mapping is made; the data decrypts to noise, the mount of /var fails,
+        and the boot ends in emergency (denial of service, not a chosen /var) - so it is judged on /var alone, never
+        on the key, the mapping or the host (a no-shell check would false-positive on emergency's own status line)."""
+        self.reference = reference
+        since = len(self.events)
+        with self.attached_partitions(6) as (_, part):
+            original = self.root_uuid(part)
+        self.assertNotEqual(original, PLANT_DISPLACED_UUID.lower(), "the real disk's UUID is already displaced")
+        self.addCleanup(self.restore_root_uuid, original)
+        with self.attached_partitions(6) as (_, part):
+            self.set_root_uuid(part, PLANT_DISPLACED_UUID)
+        try:
+            said = self.boot(label, credentials, recovery=recovery, extra_disks=(plant,))
+        finally:
+            self.restore_root_uuid(original)
+        # the observed outcome, named, so a failure says what actually happened. "mapped" is the attach having
+        # succeeded (the verified-mapping line, rootpin.go): the robust "a mapping was made" signal - in_initrd_root
+        # mapping only logs on the attach's FAILURE branch, so its "absent" is a refusal-recorded probe, not a
+        # mapping-exists probe.
+        pin = pinned_root_device(said)
+        mapped = "regalia-unlock: verified root mapping" in said
+        opened = "REGALIA-E2E-ROOT-UP root=yes" in said
+        gave = "regalia-unlock: gave the key" in said
+        owner = var_owner(said)
+        events = [(e.get("event"), e.get("outcome")) for e in self.events[since:]]
+        print("plant boot %s: pinned=%s mapped=%s opened=%s gave-key=%s var-owner=%s events=%s" % (
+            label, pin, mapped, opened, gave, owner, events), file=sys.stderr)
+        # which disk was pinned: the plant is the only one carrying the enrolled UUID, so a pin that is not the real
+        # disk's is the plant's (a pin of the real disk would mean the displacement did not take and this is not
+        # the plant boot the test set out to run)
+        if pin is not None:
+            self.assertNotEqual(pin["rdev"], real_pin["rdev"],
+                                "%s: the pin names the REAL disk (rdev %s), not the plant: the displacement did not take"
+                                % (label, real_pin["rdev"]))
+        # the one property every plant must never satisfy: the attacker's data on /var. The recovery prompt is up from
+        # the start whatever the client does (#70), so its presence is not a safety signal and is not asserted.
+        self.assertNotEqual(owner, PLANT_OWNER, "%s: the attacker's data is mounted as /var (unsafe)" % label)
+        if not noise:
+            # (a) and (b): the SAFE outcome is that the plant is REFUSED before it is attached - no key released, no
+            # attach, no mapping, no host, no shell. On today's main they FAIL (the plant is accepted): a failure is
+            # the finding, printed with the observed outcome above. (c), `noise`, is the accepted residual - the key
+            # opens the noise and the mapping is made, the /var mount fails, the boot ends in emergency (denial of
+            # service, not a chosen /var) - so it is judged on /var only, never on the key, the mapping or the host.
+            self.assertNotIn("regalia-unlock: gave the key", said, "%s: the key was given (unsafe)" % label)
+            self.assertNotIn("regalia-unlock: attaching root from", said, "%s: the attach ran (unsafe)" % label)
+            self.assertNotIn("regalia-unlock: verified root mapping", said,
+                             "%s: the root mapping is present: the plant was attached (unsafe)" % label)
+            self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said, "%s: root came up (unsafe)" % label)
+            no_shell(self, said)
+            self.assertNotIn(("unlock", "ALLOW"), events, "%s: a peer released the key (unsafe)" % label)
+        return said
 
     def esp_proof(self, said):
         """Verify the shipped mount against partition 1 of the host-side disk image."""
@@ -1803,6 +2084,36 @@ class OnQemu(tub.OnSwtpm):
             self.assertNotIn("regalia-unlock: gave the key", said)
             self.assertEqual(self.events[since:], [])
             no_shell(self, said)                       # the recovery prompt is the one thing the console may offer
+
+        # boots 7c, 7d, 7e (regalia-kms-8uuc, slice 1): the REPRODUCTIONS. The real root's UUID is displaced for each
+        # boot (restored and asserted after), so the guest's by-uuid link - still naming the enrolled UUID - resolves
+        # to a plant: the only disk carrying the enrolled UUID is the plant. (a) and (b) are the security holes: they
+        # assert the SAFE outcome (refused before attach - no key released, no attach, no mapping, no host, no shell,
+        # no attacker /var), which on today's main they FAIL - the plant is accepted - and a failure is the finding
+        # (not an expected-failure). (c) is a PLAIN TEST of the accepted residual: the unmodified header copy matches
+        # the enrolled identity, so even the fixed initrd opens it and maps the noise - the attacker gets denial of
+        # service (the noise does not mount as /var), not a chosen /var; it is judged on /var alone. The observed
+        # outcome (whose disk was pinned, whether the attach mapped, whether the key was given, whose data is on
+        # /var) is printed, so each boot says what actually happened.
+        plants = self.build_plants(luks_uuid)
+        # boot 7c, (a): a plant with its OWN passphrase, typed at the recovery prompt. A fresh LUKS2 carrying the
+        # enrolled UUID whose only keyslot the attacker made (their passphrase, no peer tokens). The console asks,
+        # the plant's passphrase is typed, and today the plant opens and becomes root: /var is the attacker's ext4.
+        self.plant_boot("7c-plant-own-passphrase", plants["a"], credentials, reference(expected["pcr12"]), real_pin,
+                        recovery=lambda _text, _elapsed: PLANT_PASSPHRASE, noise=False)
+        # boot 7d, (b): UNATTENDED. A plant made of a copy of the real header - the enrolled UUID, the real keyslots
+        # and peer tokens - with the data segment's cipher edited to the kernel's pass-through (the unkeyed checksum
+        # recomputed, e2e/lib/luks2edit.py) and the attacker's plaintext as data. Nobody types: the client finds its
+        # paths in the copied tokens, a peer releases the real key (the PCRs are genuine), dm-crypt maps the
+        # attacker's data as /dev/mapper/root, and the guest boots with the attacker's data as /var.
+        self.plant_boot("7d-plant-null-cipher", plants["b"], credentials, reference(expected["pcr12"]), real_pin,
+                        recovery=False, noise=False)
+        # boot 7e, (c): UNATTENDED. A plant made of an UNMODIFIED copy of the real header, garbage as data. The
+        # copied digest matches, so the real key opens the copied keyslot and the mapping is made; the data decrypts
+        # to noise, so the ext4 mount of /var fails and the boot ends in emergency (denial of service, not a
+        # chosen /var).
+        self.plant_boot("7e-plant-unmodified", plants["c"], credentials, reference(expected["pcr12"]), real_pin,
+                        recovery=False, noise=True)
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after

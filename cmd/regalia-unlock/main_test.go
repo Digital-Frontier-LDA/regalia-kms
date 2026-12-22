@@ -864,6 +864,114 @@ func TestTheLUKS2HeaderIsReadFromTheDiskAndItsNewerValidCopyIsUsed(t *testing.T)
 	wantError(t, err, "the LUKS2 metadata is not readable JSON")
 }
 
+// editCipher is what e2e/lib/luks2edit.py does to build the (b) plant: change the data segment's cipher in
+// BOTH header copies and recompute both unkeyed checksums. Mirrored here copy for copy so the test is
+// self-contained and proves the same thing the builder does: the edited two-copy header is read back by the
+// production parser (readLUKSHeader, as luksMetadata chooses the copy) and must still be accepted, with only
+// the cipher field - and the checksums it forces - changed.
+func editCipher(t *testing.T, image []byte, newCipher string) ([]byte, string) {
+	t.Helper()
+	old := ""
+	for _, offset := range []int64{0, luksMinHeader} {
+		binaryHeader := make([]byte, luksBinaryHeader)
+		copy(binaryHeader, image[offset:offset+luksBinaryHeader])
+		area := make([]byte, luksMinHeader-luksBinaryHeader)
+		copy(area, image[offset+luksBinaryHeader:offset+luksMinHeader])
+		// disk.go trims the area at its first NUL before unmarshaling: the NULs are padding, not JSON.
+		end := bytes.IndexByte(area, 0)
+		if end < 0 {
+			end = len(area)
+		}
+		meta := map[string]any{}
+		if err := json.Unmarshal(area[:end], &meta); err != nil {
+			t.Fatal(err)
+		}
+		crypto := meta["segments"].(map[string]any)["0"].(map[string]any)["crypto"].(map[string]any)
+		oldCipher := crypto["cipher"].(string)
+		if offset == 0 {
+			old = oldCipher
+		} else if oldCipher != old {
+			t.Fatalf("the two copies disagreed on the cipher: %q vs %q", old, oldCipher)
+		}
+		crypto["cipher"] = newCipher
+		edited, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(edited) > len(area) {
+			t.Fatalf("the edited JSON (%d bytes) no longer fits the area (%d bytes)", len(edited), len(area))
+		}
+		newArea := make([]byte, len(area))
+		copy(newArea, edited)          // NUL-padded to the area size, as luksCopy leaves it
+		// the checksum does not cover itself: disk.go zeroes [448:512] before hashing, and binaryHeader was
+		// copied from a header that still holds its old checksum there, so zero it before taking the new one.
+		for i := 448; i < 512; i++ {
+			binaryHeader[i] = 0
+		}
+		sum := sha256.Sum256(append(append([]byte{}, binaryHeader...), newArea...))
+		copy(binaryHeader[448:480], sum[:])
+		copy(image[offset:offset+luksBinaryHeader], binaryHeader)
+		copy(image[offset+luksBinaryHeader:offset+luksMinHeader], newArea)
+	}
+	return image, old
+}
+
+func TestTheEditedLUKS2HeaderStillParses(t *testing.T) {
+	// a realistic root header: a data segment (its crypto), keyslots, and the two tokens a peer path and the
+	// recovery key name. The production parser reads only the JSON (never the cipher), so editing the cipher must
+	// change nothing it depends on - which is exactly the (b) plant: the client finds its paths in the copied tokens.
+	metadata, _ := json.Marshal(map[string]any{
+		"keyslots": map[string]any{"0": map[string]any{"type": "luks2"}, "1": map[string]any{"type": "luks2"}},
+		"tokens":   map[string]any{"0": map[string]any{"type": "systemd-recovery", "keyslots": []string{"0"}}, "1": token("birch", "1", 3)},
+		"segments": map[string]any{"0": map[string]any{"type": "crypt", "crypto": map[string]any{"cipher": "aes-xts-plain64", "iv_tweak": "plain64"}, "offset": 16777216, "size": 4294967296}},
+	})
+	original := append(append([]byte{}, luksCopy("LUKS\xba\xbe", 0, 5, metadata)...), luksCopy("SKUL\xba\xbe", luksMinHeader, 5, metadata)...)
+	edited, old := editCipher(t, append([]byte{}, original...), "null")
+	if old != "aes-xts-plain64" {
+		t.Fatalf("the original cipher was %q, not aes-xts-plain64", old)
+	}
+	// the production parser (readLUKSHeader, as luksMetadata chooses the copy) still accepts it, and it reads the
+	// edited cipher: the header cryptsetup would open is the one we built
+	parsed, err := luksMetadata(bytes.NewReader(edited))
+	if err != nil {
+		t.Fatalf("the edited header did not parse: %v", err)
+	}
+	var readBack struct {
+		Segments map[string]struct {
+			Crypto struct {
+				Cipher string `json:"cipher"`
+			} `json:"crypto"`
+		} `json:"segments"`
+	}
+	if err := json.Unmarshal(parsed, &readBack); err != nil {
+		t.Fatal(err)
+	}
+	if readBack.Segments["0"].Crypto.Cipher != "null" {
+		t.Fatalf("the parser read cipher %q, not null", readBack.Segments["0"].Crypto.Cipher)
+	}
+	// only the cipher field changed: the binary header is byte-for-byte the original apart from the checksum field,
+	// and the JSON undoes to the original with the cipher put back
+	for _, offset := range []int64{0, luksMinHeader} {
+		for i := 0; i < luksBinaryHeader; i++ {
+			if (i < 448 || i >= 512) && original[offset+int64(i)] != edited[offset+int64(i)] {
+				t.Fatalf("binary header byte %d changed outside the checksum field", i)
+			}
+		}
+	}
+	var restored map[string]any
+	if err := json.Unmarshal(parsed, &restored); err != nil {
+		t.Fatal(err)
+	}
+	restored["segments"].(map[string]any)["0"].(map[string]any)["crypto"].(map[string]any)["cipher"] = "aes-xts-plain64"
+	var originalMeta map[string]any
+	if err := json.Unmarshal(metadata, &originalMeta); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := json.Marshal(restored); b, _ := json.Marshal(originalMeta); !bytes.Equal(a, b) {
+		t.Fatalf("the JSON changed outside the cipher field:\n%s\n%s", a, b)
+	}
+}
+
 func TestTheTransportIsOneBoundedRequestPerConnection(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
