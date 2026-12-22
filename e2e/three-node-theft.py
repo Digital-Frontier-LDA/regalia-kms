@@ -245,19 +245,25 @@ def main():
             print("----- %s sync\n%s\n----- %s admission\n%s" % (name, cluster.journal(name, "sync"), name, cluster.journal(name, "admission")))
         print("----- heartbeat events\n%s" % cluster.beat_events(list(cluster.nodes), last=8))
     finally:
-        diag = ""
-        if failed > 0:                    # regalia-kms-mxx9: captured here, in the finally, BEFORE cluster.close()
-            diag = diagnostics(cluster)   #   stops and reset-faileds every unit (which would leave them all reading
-                                          #   inactive/dead and hide which node's sync failed); printed once, at the
-                                          #   top of the teardown, and only when the run had at least one FAIL. The
-                                          #   verdict below (the failed count) is computed without it.
-        cluster.close()
-        sh("rm", "-rf", "--", str(work), check=False)
-        if diag:
-            print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded, scrubbed journal tail per node)")
-            print(diag)
-        print("\nthree-node-theft: %d passed, %d failed" % (passed, failed))
+        _teardown(cluster, work)
     return 1 if failed else 0
+
+
+def _teardown(cluster, work):
+    """The body of main()'s finally: the failure diagnostic, then the teardown. The diagnostic is captured and
+    PRINTED before cluster.close(): close stops and reset-faileds every unit (which would leave them all reading
+    inactive/dead and hide which node's sync failed), and a close that raises must not lose the diagnostic, so it is
+    printed first. Captured only when the run had at least one FAIL. The verdict (the failed count) is computed and
+    returned by main() without any of this."""
+    diag = ""
+    if failed > 0:
+        diag = diagnostics(cluster)
+    if diag:
+        print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded, scrubbed journal tail per node)")
+        print(diag)
+    cluster.close()
+    sh("rm", "-rf", "--", str(work), check=False)
+    print("\nthree-node-theft: %d passed, %d failed" % (passed, failed))
 
 
 def diagnostics(cluster):
@@ -266,7 +272,9 @@ def diagnostics(cluster):
     scrubbed journal tail, per node. Returns the text to print. It NEVER changes the verdict: the verdict is the
     failed count, computed and printed without this, and the hook is isolated so that a misbehaving diagnostics (one
     that raises, or returns garbage instead of the mapping the fixture hands back) is reported as 'diagnostics
-    unavailable' instead of propagating — the PASS/FAIL of every check and the exit status stand as before."""
+    unavailable' instead of propagating — the PASS/FAIL of every check and the exit status stand as before. A node
+    whose own state could not be read (one node's subprocess failed) is shown by name with 'unavailable' for its
+    state; the other nodes' output stands (the per-node isolation is in sync_diagnostics)."""
     try:
         info = cluster.sync_diagnostics(40)
     except Exception as error:                     # noqa: BLE001 - the diagnostics never change the verdict
@@ -274,8 +282,10 @@ def diagnostics(cluster):
     blocks = []
     try:
         for name, node in sorted(info.items()):
-            state = ", ".join("%s=%s" % (prop, node["state"].get(prop, "")) for prop in threenode.SYNC_STATE_PROPS)
-            blocks.append("----- %s regalia-sync\n  unit: %s\n%s" % (name, state, node["journal"]))
+            state = node["state"]
+            state_text = ", ".join("%s=%s" % (prop, state.get(prop, "")) for prop in threenode.SYNC_STATE_PROPS) \
+                if state is not None else "unavailable"
+            blocks.append("----- %s regalia-sync\n  unit: %s\n%s" % (name, state_text, node["journal"]))
     except Exception as error:                     # noqa: BLE001 - garbage from the hook is reported, not raised
         return "diagnostics unavailable: %s: %s" % (type(error).__name__, error)
     return "\n".join(blocks)

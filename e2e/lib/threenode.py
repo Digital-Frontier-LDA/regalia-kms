@@ -324,33 +324,68 @@ SYNC_STATE_PROPS = ("ActiveState", "SubState", "Result", "NRestarts", "ExecMainS
                     "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "MainPID", "InvocationID")
 
 # A journal line is printed only if it BOTH matches a known-safe shape (the sync's own event/refusal lines, or
-# systemd's start/stop/exit lines) AND carries no token that could be key material (a long hex/base64 run, a PEM
-# boundary, or a named secret). A line failing either gate becomes "<line withheld: N chars>" (its length only,
-# nothing of its content). Over-withholding loses a little diagnostic detail; it never exposes a secret, which is
-# the only direction that matters here.
+# systemd's start/stop/exit lines) AND carries no token that could be key material or configuration (a long hex or
+# base64url run, a PEM boundary, an NV index, or a named secret), AND stays within its shape's bound. A line failing
+# the secret gate is withheld with one constant marker (no length, no content: the length would say how much secret
+# it held, and naming the token that matched would say the same — so a single constant, for every secret-gate
+# denial); a line failing only its shape (an unknown shape) is withheld with its length, which is the information
+# there (a line no known shape recognises: its length is all it says). Over-withholding loses a little diagnostic
+# detail; it never exposes a secret, which is the only direction that matters here.
+_JOURNAL_SECRET_MARKER = "<line withheld: carries secret or configuration>"
 _JOURNAL_DENY = (
-    re.compile(r"[0-9A-Za-z+/]{32,}"),            # a 32+ char hex or base64 run: a digest, a blob, a key
+    # a 23+ char hex, base64 or base64url run: a digest, a blob, a key, or a document version (m1- + 29 base64url:
+    # the - that the old [0-9A-Za-z+/] class missed). The threshold sits above the longest legitimate run any admitted
+    # line carries and below the shortest it must catch. The longest legitimate run is 22: the exception class names a
+    # `did not answer (...)` line carries (sync.py's `type(failure).__name__`): ConnectionRefusedError and
+    # ConnectionAbortedError (both 22; TimeoutError 12, ConnectionResetError 20). A 16 threshold would withhold those
+    # legitimate lines — ConnectionRefusedError is the very failure this diagnostic exists to show. 23 is above 22 and
+    # below the 29-char base64url version it must still catch, so it is the minimal safe threshold
+    re.compile(r"[0-9A-Za-z+/_-]{23,}"),
     re.compile(r"-{5,}(BEGIN|END)"),              # a PEM boundary
+    re.compile(r"\b0x[0-9a-fA-F]{4,}\b"),         # a TPM NV index or handle (node.py's overlap report: 0x%x)
+    re.compile(r"(?:\b[0-9a-fA-F]{2}:){3,}[0-9a-fA-F]{2}\b"),   # a colon-separated hex run (a digest, a key)
     re.compile(r"\bpin\b", re.IGNORECASE),
     re.compile(r"secret", re.IGNORECASE),
     re.compile(r"token", re.IGNORECASE),
     re.compile(r"key\s*=", re.IGNORECASE),
     re.compile(r"handle", re.IGNORECASE),
+    # configuration, not key material, but still the site's: the free-form tails below carry it when a REFUSED or DENY
+    # line says why (a tcti's socket path, a CIDR, an NTS host name)
+    re.compile(r"/[^\s]+/[^\s]+"),                # an absolute path (two or more components)
+    re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?(?![\w.])"),   # an IPv4 address or CIDR
+    # an IPv6 address: the fully-expanded tunnel/endpoint form (four or more colons: a bare HH:MM:SS timestamp has
+    # only two and is not an address), or a compressed one (the double colon)
+    re.compile(r"(?:[0-9A-Fa-f]{1,4}:){4,}[0-9A-Fa-f]{1,4}|[0-9A-Fa-f]{0,4}::"),
+    re.compile(r"\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,}\b"),   # a host name with two or more dots
 )
 _JOURNAL_ALLOW = (
-    # regalia-sync's own journal lines (node.py's RoundLog, the measurements import, the service's top-level REFUSED)
+    # regalia-sync's own journal lines (node.py's RoundLog, the measurements import, the service's top-level REFUSED).
+    # The free-form tails (a DENY's reason, a REFUSED's reason, the measurements import, a failed job's because) are
+    # bounded: they are the only unbounded shapes, and they are where a refusal would quote configuration (a tcti's
+    # socket path, a CIDR, an NTS host name) — held by the DENY shapes, but bounded so a refusal cannot carry an
+    # arbitrarily long line. .{0,200}: the longest legitimate reason in these shapes is far shorter, and a refusal
+    # that needs more is already withheld by the DENY shapes above.
     re.compile(r"^sync: applied epoch \d+ from [A-Za-z0-9._-]+ \(held (none|\d+) before\)$"),
     re.compile(r"^sync: nothing newer from [A-Za-z0-9._-]+: epoch \d+ held$"),
     re.compile(r"^sync: peer [A-Za-z0-9._-]+ did not answer \([A-Za-z_][A-Za-z0-9_.]*\)$"),
-    re.compile(r"^sync: DENY [A-Za-z0-9._-]+ from [A-Za-z0-9._-]+: .+$"),
-    re.compile(r"^sync: imported the measurements document .+$"),
-    re.compile(r"^REFUSED: .+$"),
-    # systemd's start/stop/exit lines for the unit (journalctl -o cat: no unit prefix; tolerated if one is present)
-    re.compile(r"^(Starting|Started|Stopped|Stopping) .+\.{0,3}$"),
+    re.compile(r"^sync: DENY [A-Za-z0-9._-]+ from [A-Za-z0-9._-]+: .{1,200}$"),
+    re.compile(r"^sync: imported the measurements document .{1,200}$"),
+    # the service's top-level REFUSED (node.py's main prints `REFUSED: <reason>` for any Refused the service raises):
+    # bounded to 200 (the unbounded tail the old `REFUSED: .+$` carried is gone — a refusal cannot quote an
+    # arbitrarily long line). The tail's content (a tcti's socket path, a CIDR, an NTS host name, an NV index) is a
+    # secret or configuration, and is withheld by the DENY shapes above — the bound caps the line, the DENY gate
+    # decides what is printable. The prefix is not narrowed to the sync's own refusal shapes: a REFUSED line such as
+    # node.py's NV-overlap report (which carries the 0x%x the DENY gate withholds) must stay admitted for that deny to
+    # be what withholds it, and the DENY shapes already catch every configuration type the tail can carry.
+    re.compile(r"^REFUSED: .{0,200}$"),
+    # systemd's start/stop/exit lines for the unit (journalctl -o cat: no unit prefix; tolerated if one is present).
+    # Starting/Started carry the unit's fixed Description (one line, a few words) — bounded to a sentence, so a
+    # transient unit that ever names a long command line or path in its description is withheld.
+    re.compile(r"^(Starting|Started|Stopped|Stopping) .{1,120}\.{0,3}$"),
     re.compile(r"^(?:[A-Za-z0-9@._-]+\.service: )?Main process exited, code=(exited|killed|dumped), (status=\d+/\S+|signal=[A-Za-z]+)$"),
     re.compile(r"^(?:[A-Za-z0-9@._-]+\.service: )?(Failed with result '\S+'|Deactivated successfully|"
                r"Scheduled restart job, restart counter is at \d+|start request repeated too quickly, refusing)\.{0,1}$"),
-    re.compile(r"^Job for [A-Za-z0-9@._-]+\.service (failed|timed out|was canceled)( because .+)?$"),
+    re.compile(r"^Job for [A-Za-z0-9@._-]+\.service (failed|timed out|was canceled)( because .{1,200})?$"),
 )
 
 
@@ -358,12 +393,22 @@ def _journal_line_allowed(line):
     return bool(line) and not any(p.search(line) for p in _JOURNAL_DENY) and any(p.match(line) for p in _JOURNAL_ALLOW)
 
 
+def _withheld(line):
+    """The marker for a line the allowlist does not print. A line that carries a secret or configuration token is
+    withheld with one constant marker (no length, no content — the length would say how much secret it held, and naming
+    the token that matched would say the same); a line withheld only because its shape is unknown carries its length,
+    which is the information there (a line no known shape recognises: its length is all it says)."""
+    if any(p.search(line) for p in _JOURNAL_DENY):
+        return _JOURNAL_SECRET_MARKER
+    return "<line withheld: %d chars>" % len(line)
+
+
 def scrub_journal_line(line):
-    """One journal line through the allowlist: the line if it is a known-safe shape carrying no secret token, else
-    '<line withheld: N chars>' (its length only, nothing of its content)."""
+    """One journal line through the allowlist: the line if it is a known-safe shape carrying no secret token, else its
+    withheld marker (a DENY shape's constant marker, or its length when the shape is what is unknown)."""
     if _journal_line_allowed(line):
         return line
-    return "<line withheld: %d chars>" % len(line)
+    return _withheld(line)
 
 
 def scrub_journal(text):
@@ -375,7 +420,7 @@ def _sync_unit_state(unit):
     """The fixed property list of a node's sync unit (systemctl show): what an operator reads when the service never
     heartbeats. A closed list (no environment, no command line, no arguments: nothing there could carry key
     material), unlike a free-form `systemctl show`."""
-    out = sh("systemctl", "show", unit, "-p", ",".join(SYNC_STATE_PROPS), check=False).stdout
+    out = sh("systemctl", "show", unit, "-p", ",".join(SYNC_STATE_PROPS), check=False, timeout=30).stdout
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
@@ -2804,18 +2849,37 @@ class Cluster:
                   *[a for p in props for a in ("-p", p)], *args, check=False,
                   **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}))
 
-    def journal(self, name, service, lines=40):
-        return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat", check=False).stdout
+    def journal(self, name, service, lines=40, timeout=None):
+        """A bounded tail of a node's unit journal (the same call _run and the scenario's failure print use; `timeout`
+        only when the caller is the failure diagnostic: a journalctl that hangs there must end as that node's
+        diagnostics unavailable, never hold the teardown)."""
+        kw = {"timeout": timeout} if timeout is not None else {}
+        return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat",
+                  check=False, **kw).stdout
 
     def sync_diagnostics(self, lines=40):
         """regalia-kms-mxx9: what each node's regalia-sync looked like at the run's end, for a run that failed: its
         unit state (a fixed property list, via systemctl show) and a bounded tail of THAT unit's journal, scrubbed
         through the allowlist. Nothing here can hold key material — the unit list is closed (no environment, command
-        line or arguments) and every journal line is scrubbed (scrub_journal). Reuses unit() and journal(). Returns
-        {node: {"state": {property: value}, "journal": <scrubbed tail>}}."""
-        return {name: {"state": _sync_unit_state(self.unit(name, "sync")),
-                       "journal": scrub_journal(self.journal(name, "sync", lines))}
-                for name in self.nodes}
+        line or arguments) and every journal line is scrubbed (scrub_journal). Each node's part is read on its own
+        (one node's subprocess failing — a hang that ends as a timeout, or a missing unit — ends as that node's
+        'diagnostics unavailable' and leaves the other nodes' output, so the node that is up is still read). Returns
+        {node: {"state": {property: value} or None, "journal": <scrubbed tail> or the unavailable note}}."""
+        def unavailable(error):
+            return "diagnostics unavailable: %s: %s" % (type(error).__name__, error)
+        info = {}
+        for name in self.nodes:                      # one node's failure keeps the others' output (a hang, a missing unit)
+            state = None
+            try:                                     # the diagnostics never change the verdict: a read that cannot
+                state = _sync_unit_state(self.unit(name, "sync"))
+            except (subprocess.TimeoutExpired, OSError):
+                pass                                 # be made leaves that node's state None, and the journal still reads
+            try:
+                journal = scrub_journal(self.journal(name, "sync", lines, timeout=30))
+            except (subprocess.TimeoutExpired, OSError) as error:
+                journal = unavailable(error)
+            info[name] = {"state": state, "journal": journal}
+        return info
 
     def _why_not_taken(self, name, seed, since):
         """What a node that did not take an epoch says about it (regalia-kms-24: main's recovery failed with "c did not take
