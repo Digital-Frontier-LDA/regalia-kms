@@ -245,10 +245,40 @@ def main():
             print("----- %s sync\n%s\n----- %s admission\n%s" % (name, cluster.journal(name, "sync"), name, cluster.journal(name, "admission")))
         print("----- heartbeat events\n%s" % cluster.beat_events(list(cluster.nodes), last=8))
     finally:
+        diag = ""
+        if failed > 0:                    # regalia-kms-mxx9: captured here, in the finally, BEFORE cluster.close()
+            diag = diagnostics(cluster)   #   stops and reset-faileds every unit (which would leave them all reading
+                                          #   inactive/dead and hide which node's sync failed); printed once, at the
+                                          #   top of the teardown, and only when the run had at least one FAIL. The
+                                          #   verdict below (the failed count) is computed without it.
         cluster.close()
         sh("rm", "-rf", "--", str(work), check=False)
+        if diag:
+            print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded, scrubbed journal tail per node)")
+            print(diag)
         print("\nthree-node-theft: %d passed, %d failed" % (passed, failed))
     return 1 if failed else 0
+
+
+def diagnostics(cluster):
+    """regalia-kms-mxx9: what a node's regalia-sync looked like when the run failed — its unit state (a fixed property
+    list, read while the units are still up, so a node that never heartbeats shows up by name) and a bounded,
+    scrubbed journal tail, per node. Returns the text to print. It NEVER changes the verdict: the verdict is the
+    failed count, computed and printed without this, and the hook is isolated so that a misbehaving diagnostics (one
+    that raises, or returns garbage instead of the mapping the fixture hands back) is reported as 'diagnostics
+    unavailable' instead of propagating — the PASS/FAIL of every check and the exit status stand as before."""
+    try:
+        info = cluster.sync_diagnostics(40)
+    except Exception as error:                     # noqa: BLE001 - the diagnostics never change the verdict
+        return "diagnostics unavailable: %s: %s" % (type(error).__name__, error)
+    blocks = []
+    try:
+        for name, node in sorted(info.items()):
+            state = ", ".join("%s=%s" % (prop, node["state"].get(prop, "")) for prop in threenode.SYNC_STATE_PROPS)
+            blocks.append("----- %s regalia-sync\n  unit: %s\n%s" % (name, state, node["journal"]))
+    except Exception as error:                     # noqa: BLE001 - garbage from the hook is reported, not raised
+        return "diagnostics unavailable: %s: %s" % (type(error).__name__, error)
+    return "\n".join(blocks)
 
 
 if __name__ == "__main__":

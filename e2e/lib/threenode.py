@@ -317,6 +317,68 @@ def show_state(unit):
     return props.get("LoadState"), props.get("ActiveState"), props.get("Result"), props.get("InvocationID")
 
 
+# The failure diagnostic (regalia-kms-mxx9): what a node's regalia-sync looked like when the run failed. It prints
+# only the unit state (a closed property list) and a bounded journal tail, and every journal line is scrubbed
+# through the allowlist below before it is shown.
+SYNC_STATE_PROPS = ("ActiveState", "SubState", "Result", "NRestarts", "ExecMainStatus", "ExecMainCode",
+                    "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "MainPID", "InvocationID")
+
+# A journal line is printed only if it BOTH matches a known-safe shape (the sync's own event/refusal lines, or
+# systemd's start/stop/exit lines) AND carries no token that could be key material (a long hex/base64 run, a PEM
+# boundary, or a named secret). A line failing either gate becomes "<line withheld: N chars>" (its length only,
+# nothing of its content). Over-withholding loses a little diagnostic detail; it never exposes a secret, which is
+# the only direction that matters here.
+_JOURNAL_DENY = (
+    re.compile(r"[0-9A-Za-z+/]{32,}"),            # a 32+ char hex or base64 run: a digest, a blob, a key
+    re.compile(r"-{5,}(BEGIN|END)"),              # a PEM boundary
+    re.compile(r"\bpin\b", re.IGNORECASE),
+    re.compile(r"secret", re.IGNORECASE),
+    re.compile(r"token", re.IGNORECASE),
+    re.compile(r"key\s*=", re.IGNORECASE),
+    re.compile(r"handle", re.IGNORECASE),
+)
+_JOURNAL_ALLOW = (
+    # regalia-sync's own journal lines (node.py's RoundLog, the measurements import, the service's top-level REFUSED)
+    re.compile(r"^sync: applied epoch \d+ from [A-Za-z0-9._-]+ \(held (none|\d+) before\)$"),
+    re.compile(r"^sync: nothing newer from [A-Za-z0-9._-]+: epoch \d+ held$"),
+    re.compile(r"^sync: peer [A-Za-z0-9._-]+ did not answer \([A-Za-z_][A-Za-z0-9_.]*\)$"),
+    re.compile(r"^sync: DENY [A-Za-z0-9._-]+ from [A-Za-z0-9._-]+: .+$"),
+    re.compile(r"^sync: imported the measurements document .+$"),
+    re.compile(r"^REFUSED: .+$"),
+    # systemd's start/stop/exit lines for the unit (journalctl -o cat: no unit prefix; tolerated if one is present)
+    re.compile(r"^(Starting|Started|Stopped|Stopping) .+\.{0,3}$"),
+    re.compile(r"^(?:[A-Za-z0-9@._-]+\.service: )?Main process exited, code=(exited|killed|dumped), (status=\d+/\S+|signal=[A-Za-z]+)$"),
+    re.compile(r"^(?:[A-Za-z0-9@._-]+\.service: )?(Failed with result '\S+'|Deactivated successfully|"
+               r"Scheduled restart job, restart counter is at \d+|start request repeated too quickly, refusing)\.{0,1}$"),
+    re.compile(r"^Job for [A-Za-z0-9@._-]+\.service (failed|timed out|was canceled)( because .+)?$"),
+)
+
+
+def _journal_line_allowed(line):
+    return bool(line) and not any(p.search(line) for p in _JOURNAL_DENY) and any(p.match(line) for p in _JOURNAL_ALLOW)
+
+
+def scrub_journal_line(line):
+    """One journal line through the allowlist: the line if it is a known-safe shape carrying no secret token, else
+    '<line withheld: N chars>' (its length only, nothing of its content)."""
+    if _journal_line_allowed(line):
+        return line
+    return "<line withheld: %d chars>" % len(line)
+
+
+def scrub_journal(text):
+    """Every line of a journal tail through scrub_journal_line (an empty tail stays empty)."""
+    return "\n".join(scrub_journal_line(line) for line in text.splitlines())
+
+
+def _sync_unit_state(unit):
+    """The fixed property list of a node's sync unit (systemctl show): what an operator reads when the service never
+    heartbeats. A closed list (no environment, no command line, no arguments: nothing there could carry key
+    material), unlike a free-form `systemctl show`."""
+    out = sh("systemctl", "show", unit, "-p", ",".join(SYNC_STATE_PROPS), check=False).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
 def tpm_stop_report(pid, log, shutdown=None, proc="/proc"):
     """What a software TPM that did not stop looked like (regalia-zga): observed, never guessed, so the next failure names
     its cause. Whether `pid` is still swtpm (a reused pid would not be), its State (a "Z" exited but was not reaped),
@@ -2744,6 +2806,16 @@ class Cluster:
 
     def journal(self, name, service, lines=40):
         return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat", check=False).stdout
+
+    def sync_diagnostics(self, lines=40):
+        """regalia-kms-mxx9: what each node's regalia-sync looked like at the run's end, for a run that failed: its
+        unit state (a fixed property list, via systemctl show) and a bounded tail of THAT unit's journal, scrubbed
+        through the allowlist. Nothing here can hold key material — the unit list is closed (no environment, command
+        line or arguments) and every journal line is scrubbed (scrub_journal). Reuses unit() and journal(). Returns
+        {node: {"state": {property: value}, "journal": <scrubbed tail>}}."""
+        return {name: {"state": _sync_unit_state(self.unit(name, "sync")),
+                       "journal": scrub_journal(self.journal(name, "sync", lines))}
+                for name in self.nodes}
 
     def _why_not_taken(self, name, seed, since):
         """What a node that did not take an epoch says about it (regalia-kms-24: main's recovery failed with "c did not take
