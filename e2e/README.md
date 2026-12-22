@@ -146,7 +146,8 @@ could not read fails. A complete kernel message printed inside the line is taken
 This is sampled evidence, not proof that no shell ever ran: one that starts and ends between two samples, or after the
 last one before a hard reboot, is not seen, and root in the guest could end the recorder and write its line. So the
 console's own words are the second witness: no boot may show an emergency or rescue shell, emergency mode or a root
-password prompt. The boots meant to end in `emergency.target` (1a, 1c, 7a, 7e, and 7 when refused) are allowed systemd's one
+password prompt. The boots meant to end in `emergency.target` (1a, 1c, 7a, and 7 when refused) are allowed systemd's one
 status line for `emergency.service`, exactly once, and must reboot by themselves. Boot 7d, which the test stops at the
-refusal, may show that line at most once, as the stop may come before it.
+refusal, may show that line at most once, as the stop may come before it. Boot 7e, which the test stops 30 s into the
+device wait after the verified mapping (a denial of service, not a chosen `/var`), may show neither that line nor any shell.
 The production initrd holds none of it, and CI's `initrd-reproducible` job builds that one.
