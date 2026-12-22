@@ -3137,6 +3137,27 @@ class Cluster:
             return []
         return [json.loads(line) for line in found[0].read_text().splitlines() if line.strip()]
 
+    def _trail_lines(self, name, trail):
+        """The node's trail as it is now, line for line: audit_complete's read, a method so the receipt's fresh read
+        re-reads it the same way."""
+        path = self._trail_path(name, trail)
+        return path.read_bytes().splitlines(keepends=True) if path.exists() else []
+
+    def _event_problem(self, i, line, event, previous):
+        """What is wrong with the collector's event i against the trail's line: its position (i+1), its chain to
+        `previous` (GENESIS for the first), the line it names by its SHA-256, and a DENY held as anything else. None
+        when it is the line. One copy for every read of a stream: the check's first read and the receipt's fresh one."""
+        detail = event.get("detail") or {}
+        if event.get("sequence") != i + 1:
+            return "event %d carries sequence %r" % (i, event.get("sequence"))
+        if event.get("previous_hash") != previous:
+            return "event %d does not chain to %s" % (i, "the one before" if i else "genesis")
+        if detail.get("line_sha256") != hashlib.sha256(line).hexdigest():
+            return "line %d: the collector holds another line" % i
+        if json.loads(line).get("outcome") == "DENY" and event.get("decision") != "deny":
+            return "line %d is a DENY the collector holds as %r" % (i, event.get("decision"))
+        return None
+
     GENESIS = "sha256:" + "0" * 64            # internal/audit: the previous hash of a stream's first event
 
     def receipt(self, name, trail, sequence):
@@ -3158,22 +3179,22 @@ class Cluster:
         with urllib.request.urlopen(request, context=context, timeout=10) as answer:
             return json.loads(answer.read())
 
-    def _receipt_problem(self, name, trail, lines, stream):
-        """What is wrong at position len(lines) of the node's stream (the SNAPSHOT's end, audit_complete) as its receipt
-        states it, or None: the signature (Ed25519 over internal/audit.ReceiptPreimage, with the receipt key) and what it
-        names, the collector's event there, the snapshot's last line and the running line chain over the snapshot,
-        recomputed here; and the shipper's head file, naming at least that many lines committed (it goes on shipping)."""
-        import ssl
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.exceptions import InvalidSignature
-        n = len(lines)
-        try:
-            got = self.receipt(name, trail, n)
-        except OSError as failure:
-            return "no receipt for the head (%s)" % failure
+    def _line_chain(self, lines):
+        """The running digest the collector signs into its receipts: over the trail's lines, each by its SHA-256
+        (newline included), the first from all zeros (internal/audit's LineChain over LineChainStart)."""
         chain = "0" * 64
         for line in lines:
             chain = hashlib.sha256(bytes.fromhex(chain) + hashlib.sha256(line).digest()).hexdigest()
+        return chain
+
+    def _receipt_check(self, name, trail, got, position, line, event, chain, signature_problem):
+        """What is wrong with the collector's receipt `got` at `position`, or None: its signature (Ed25519 over
+        internal/audit.ReceiptPreimage, under the receipt key), and what it names: the position, the collector's event
+        there, the trail's line by its SHA-256, and the running line chain up to there. `signature_problem` is the
+        message when the signature fails, so each use keeps its own words."""
+        import ssl
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.exceptions import InvalidSignature
         identity = hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.audit_dir / "shipper.pem").read_text())).hexdigest()
         preimage = "\n".join(["regalia.collector.receipt/v1", identity, "e2e3-%s.%s" % (name, trail), str(got.get("sequence")),
                               got.get("event_hash", ""), got.get("line_sha256", ""), got.get("line_chain", "")]).encode()
@@ -3181,17 +3202,70 @@ class Cluster:
         try:
             key.verify(bytes.fromhex(got.get("signature", "")), preimage)
         except (InvalidSignature, ValueError):
-            return "the head receipt's signature does not verify under the receipt key"
-        want = (n, stream[n - 1].get("hash"), hashlib.sha256(lines[-1]).hexdigest(), chain)
+            return signature_problem
+        want = (position, event.get("hash"), hashlib.sha256(line).hexdigest(), chain)
         if (got.get("sequence"), got.get("event_hash"), got.get("line_sha256"), got.get("line_chain")) != want:
-            return "the receipt at %d names %r, not %r" % (n, got, want)
+            return "the receipt at %d names %r, not %r" % (position, got, want)
+        return None
+
+    def _receipt_problem(self, name, trail, lines, stream):
+        """What is wrong at position len(lines) of the node's stream (the SNAPSHOT's end, audit_complete) as its receipt
+        states it, or None: the signature (Ed25519 over internal/audit.ReceiptPreimage, with the receipt key) and what it
+        names, the collector's event there, the snapshot's last line and the running line chain over the snapshot,
+        recomputed here; and the shipper's head file, naming at least that many lines committed (it goes on shipping).
+        A head ahead of the stream we were given is either a real gap, or the shipper's own commit landing between our
+        two reads (regalia-kms-7co: the shipper ships on its own clock, and its head file follows its commit): it is
+        judged against a FRESH re-read of the collector's stream, taken AFTER the head file — the only reading the head
+        may lawfully outgrow, because the shipper writes its head only after the collector has committed the line
+        (cmd/regalia-audit-ship's writeHead counts the last event the collector accepted). The lines the fresh read
+        holds new are judged like the others, and the head's position must carry the collector's signature, as the
+        snapshot's end does."""
+        n = len(lines)
+        try:
+            got = self.receipt(name, trail, n)
+        except OSError as failure:
+            return "no receipt for the head (%s)" % failure
+        problem = self._receipt_check(name, trail, got, n, lines[-1], stream[n - 1], self._line_chain(lines),
+                                      "the head receipt's signature does not verify under the receipt key")
+        if problem:
+            return problem
         try:
             head = json.loads((self.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).read_text())
         except (OSError, ValueError) as failure:
             return "the shipper's head file cannot be read (%s)" % failure
-        if not isinstance(head.get("committed"), int) or not n <= head["committed"] <= len(stream):
-            return "the shipper's head file says %r committed: not between the snapshot's %d and the collector's %d" % (
-                head.get("committed"), n, len(stream))
+        if not isinstance(head.get("committed"), int) or head["committed"] < n:
+            # the head below the snapshot: the shipper claims fewer commits than the collector has signed for; a fresh
+            # re-read would only grow the stream and cannot save it, so it fails as read.
+            return "the shipper's head file says %r committed: below the snapshot's %d" % (head.get("committed"), n)
+        if head["committed"] > len(stream):
+            # the head ahead of the stream we were given: re-read the stream AFTER the head file, and the head must sit
+            # between the snapshot and THAT read. Only here is a re-read needed: with the head at or below the first
+            # read, it already is, and any later, larger read of the same append-only stream only widens the room.
+            before = len(stream)                      # the first read's length: the new events are at and after it
+            stream = self.audit_stream(name, trail)
+            if head["committed"] > len(stream):
+                return "the shipper's head file says %r committed: not between the snapshot's %d and the collector's fresh read of %d" % (
+                    head.get("committed"), n, len(stream))
+            # the lines the fresh stream holds past the first read are judged like the others: position, chain to the one
+            # before, the line it names by its SHA-256, each DENY a deny. Never skipped. Against the TRAIL AS IT IS NOW,
+            # as problems() judges with its own re-read: the snapshot may lawfully sit behind the collector.
+            trail_now = self._trail_lines(name, trail)
+            if len(stream) > len(trail_now):
+                return "the collector holds %d events, the trail only %d lines" % (len(stream), len(trail_now))
+            for i in range(before, len(stream)):
+                problem = self._event_problem(i, trail_now[i], stream[i], stream[i - 1].get("hash") if i else self.GENESIS)
+                if problem:
+                    return problem
+            if head["committed"] > before:
+                # the head claims a commit past the first read: the collector must have signed for it, as it signed for
+                # the snapshot's end — a head the collector would not sign for is a gap, not a race.
+                try:
+                    got = self.receipt(name, trail, head["committed"])
+                except OSError as failure:
+                    return "no receipt for the head (%s)" % failure
+                return self._receipt_check(name, trail, got, head["committed"], trail_now[head["committed"] - 1],
+                                           stream[head["committed"] - 1], self._line_chain(trail_now[:head["committed"]]),
+                                           "the head receipt at %d does not verify under the receipt key" % head["committed"])
         return None
 
     def audit_complete(self, timeout=180, trails=None):
@@ -3221,10 +3295,7 @@ class Cluster:
         for name in self.nodes:
             self._ship_start(name)
 
-        def read(name, trail):
-            path = self._trail_path(name, trail)
-            return path.read_bytes().splitlines(keepends=True) if path.exists() else []
-        snapshot = {(name, trail): read(name, trail) for name in self.nodes for trail in per_node[name]}
+        snapshot = {(name, trail): self._trail_lines(name, trail) for name in self.nodes for trail in per_node[name]}
 
         def problems(receipts=False):
             wrong = {}
@@ -3235,7 +3306,7 @@ class Cluster:
                         wrong[(name, trail)] = "the trail was never written"
                         continue
                     stream = self.audit_stream(name, trail)
-                    now = read(name, trail)
+                    now = self._trail_lines(name, trail)
                     if now[:len(lines)] != lines:
                         wrong[(name, trail)] = "the trail no longer begins with the %d lines it held: it was rewritten" % len(lines)
                         continue
@@ -3246,19 +3317,13 @@ class Cluster:
                     if len(stream) > len(now):
                         wrong[(name, trail)] = "the collector holds %d events, the trail only %d lines" % (len(stream), len(now))
                         continue
+                    problem = None
                     for i, (line, event) in enumerate(zip(now, stream)):
-                        detail = event.get("detail") or {}
-                        if event.get("sequence") != i + 1:
-                            wrong[(name, trail)] = "event %d carries sequence %r" % (i, event.get("sequence"))
-                        elif event.get("previous_hash") != (stream[i - 1].get("hash") if i else self.GENESIS):
-                            wrong[(name, trail)] = "event %d does not chain to %s" % (i, "the one before" if i else "genesis")
-                        elif detail.get("line_sha256") != hashlib.sha256(line).hexdigest():
-                            wrong[(name, trail)] = "line %d: the collector holds another line" % i
-                        elif json.loads(line).get("outcome") == "DENY" and event.get("decision") != "deny":
-                            wrong[(name, trail)] = "line %d is a DENY the collector holds as %r" % (i, event.get("decision"))
-                        else:
-                            continue
-                        break
+                        problem = self._event_problem(i, line, event, stream[i - 1].get("hash") if i else self.GENESIS)
+                        if problem:
+                            break
+                    if problem:
+                        wrong[(name, trail)] = problem
                     else:
                         if receipts:
                             problem = self._receipt_problem(name, trail, lines, stream)
