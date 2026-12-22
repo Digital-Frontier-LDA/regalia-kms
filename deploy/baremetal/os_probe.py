@@ -431,9 +431,12 @@ def _running_command(host):
     pid = main_pid(host)
     if pid is None:
         return None, None, f"{SERVICE} is not running, so the -config its daemon runs with cannot be read (this check needs regalia-kms running)"
-    cmdline = host.read(f"/proc/{pid}/cmdline")
-    if cmdline is None:
+    # As bytes, decoded with surrogateescape: a text read would replace an undecodable byte with U+FFFD (two
+    # different words could read alike) and translate a \r; this keeps each word exactly as the kernel holds it.
+    raw = host.read_bytes(f"/proc/{pid}/cmdline")
+    if raw is None:
         return None, None, f"the running daemon's command line (/proc/{pid}/cmdline) cannot be read, so its -config cannot be read"
+    cmdline = raw.decode("utf-8", "surrogateescape")
     words = cmdline.split("\x00")
     if words and words[-1] == "":
         words = words[:-1]    # the final NUL ends the last word; it is not itself a word

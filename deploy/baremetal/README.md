@@ -286,7 +286,7 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   login also leaves the PIN latch set: after its return it needs the fresh lease **and** an operator's
   PIN-block reset, as any failed login does. This holds for every key the daemon serves: the HSM's, a
   YubiKey's PIV slots and its OpenPGP applet; the daemon refuses to start with a provider that cannot
-  wait. Measured: `kms_runtime_admission_required` (the configuration the unit starts the daemon with
+  wait. Measured: `kms_runtime_admission_required` (the configuration the running daemon was started with (its unit must name the same file)
   says `"required"`; `"disabled-for-lab"` fails it; and `regalia-admission.service` runs as the user
   that configuration names, not root, with `NoNewPrivileges=yes` and no capability, as the kernel reports
   for its running process).
@@ -387,7 +387,7 @@ PKCS#11 module locks its PIV backend out (measured, regalia#541).
 - One host's YubiKeys then serve PIV only, not the OpenPGP applet through OpenSC
   (`deploy/opensc/yubikey-openpgp.conf` asks OpenSC to drive the card; this asks it not to).
 
-Measured: `kms_opensc_leaves_piv_cards` (when the configuration the unit starts the daemon with names
+Measured: `kms_opensc_leaves_piv_cards` (when the configuration the running daemon was started with (its unit must name the same file) names
 both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries `OPENSC_CONF`, and
 in that file the block `opensc-pkcs11.so` reads, `app opensc-pkcs11` if there is one and else
 `app default`, has an `ignored_readers` entry naming a YubiKey's reader). The block and the statement

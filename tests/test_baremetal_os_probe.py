@@ -461,7 +461,7 @@ class OSProbeTests(unittest.TestCase):
                     self.assertTrue(all(v["value"] for k, v in measure(host).items() if k not in set(SANDBOX) | shared))
 
     def test_the_daemon_s_own_configuration_must_require_a_runtime_lease(self):
-        """kms_runtime_admission_required reads the file the unit starts the daemon with (#74)."""
+        """kms_runtime_admission_required reads the file the running daemon was started with, which its unit must also name (#74)."""
         results = measure(FakeHost())
         self.assertTrue(results["kms_runtime_admission_required"]["value"])
         self.assertIn("runtime_admission required, node site-a, admission file /run/regalia/admission/admission.json; "
@@ -642,9 +642,10 @@ class OSProbeTests(unittest.TestCase):
             # two words, but a single space is the join's own, so the record round-trips and the print is
             # unambiguous. The print's -config is the first word (/etc/a); the daemon runs the whole word
             # (/etc/a b.json). They differ: the running daemon differs from what the unit starts, so it is
-            # a drift, not a pass (the round-2 read took the first word and could not read it).
+            # a drift, not a pass (the round-2 read took the first word, /etc/a, which exists here, and judged it).
             ("a -config whose one word held a single interior space",
-             (started("-config /etc/a b.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a b.json"])),
+             (started("-config /etc/a b.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a b.json"]),
+              lambda g: g.files.__setitem__("/etc/a", json.dumps(ADMISSION))),
              "differs from what its unit starts (drift)"),
             # A ` ; ` inside the daemon's -config word: ` ; ` is the unit print's own field separator, so
             # the print of such a word would shift the record's labels, but the kernel's argv holds the
