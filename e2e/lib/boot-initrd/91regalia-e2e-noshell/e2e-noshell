@@ -1,0 +1,152 @@
+#!/bin/sh
+# Inside the TEST initrd: say on the console, about once a second for as long as the initrd lasts, which interactive
+# shells or logins the samples taken of its processes have shown so far:
+#
+#   REGALIA-E2E-NOSHELL initrd=none            every process was read at each sample, and none was one
+#   REGALIA-E2E-NOSHELL initrd=NAME[,NAME...]  what was seen: a login program by its name, a shell as NAME(tty),
+#                                              NAME(console) or, with neither for its input, NAME; "unreadable" or
+#                                              "unscannable" when a scan could not judge
+#
+# The evidence is the PROCESS, never what it prints: a bare "login:" or "dracut:/#" is caught whatever its wording. The
+# line's presence says the recorder ran, so the test fails without one. The console is the only channel that outlives an
+# initrd that reboots (rd.emergency=reboot); a line a second leaves the evidence however hard the end is.
+#
+# FAIL CLOSED: a process that is there and cannot be read or parsed is "unreadable", a /proc without PID 1 is
+# "unscannable", and what was seen once stays in every later line. A process that has ENDED since /proc was listed is
+# passed over: it offers nothing any more.
+#
+# LIMITS: these are SAMPLES, one scan and then one second of sleep, not a record of every process. One that starts and
+# ends between two scans is not seen, nor is one that starts after the last scan (a hard reboot allows no last one). And
+# root in the guest could end this process and write its line. So the test judges the console's words too, on every boot.
+#
+# Only the shell's own commands, readlink, sed and sleep, all in the production initrd: it has no grep, cut or sort.
+#
+#   e2e-noshell               the initrd's service (regalia-e2e-noshell.service)
+#   e2e-noshell --once PROC   one scan of the tree PROC, on stdout (tests/test_e2e_noshell_recorder.py)
+proc=/proc
+seen=""
+
+add(){
+  case ",$seen," in *",$1,"*) ;; *) seen="$seen${seen:+,}$1" ;; esac
+}
+
+# interactive DIR NAME: whether the shell NAME reads its commands from whoever is there, by its arguments: 0 when it does
+# (none, or only options: -i, -l, -s), 1 when it was given them (-c, or a script's path, as dracut runs its own), 2 when
+# its arguments could not be read. -i is interactive whatever comes with it.
+interactive(){
+  args="$(sed 's/\x00/\n/g' "$1/cmdline" 2>/dev/null)" || return 2
+  [ -n "$args" ] || return 2
+  # the same program still: "sh -c" forks a child named sh, which then runs, say, "cat", with no argument
+  { IFS= read -r again < "$1/comm"; } 2>/dev/null || return 2
+  [ "$again" = "$2" ] || return 2
+  shell="$2"
+  set -f
+  IFS='
+'
+  # shellcheck disable=SC2086  # one argument a line, on purpose
+  set -- $args
+  unset IFS
+  set +f
+  shift                                 # the name it was started by
+  if [ "$shell" = busybox ]; then
+    case "${1:-}" in
+      ""|-*) ;;
+      sh|ash|hush|bash) shift ;;
+      *) return 1 ;;                    # another of its programs
+    esac
+  fi
+  forced="" command="" input=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -|--) shift; break ;;
+      --rcfile|--init-file) shift ;;    # the next argument is its value
+      --*) ;;
+      [-+]*)
+        case "$1" in -*i*) forced=yes ;; esac
+        case "$1" in -*c*) command=yes ;; esac
+        case "$1" in -*s*) input=yes ;; esac
+        case "$1" in *[oO]*) shift ;; esac    # -o NAME
+        ;;
+      *) break ;;
+    esac
+    [ $# -eq 0 ] || shift
+  done
+  [ -z "$forced" ] || return 0
+  [ -z "$command" ] || return 1
+  [ -z "$input" ] || return 0
+  # what is left is the script; a device or a descriptor in its place is a terminal for all that can be said
+  case "${1:-}" in ""|/dev/*|/proc/*) return 0 ;; esac
+  return 1
+}
+
+# judge DIR: 0 once the process is judged (and added when it is one), 1 when it could not be read or parsed.
+# comm holds at most 15 bytes (TASK_COMM_LEN is 16 with its NUL), so a longer program name is matched cut to 15.
+judge(){
+  { IFS= read -r name < "$1/comm"; } 2>/dev/null || return 1
+  case "$name" in
+    "") return 1 ;;
+    # these exist to offer a login or a shell (systemd-sulogin is systemd-sulogin-shell, cut)
+    agetty|getty|mingetty|login|sulogin|systemd-sulogin) add "$name"; return 0 ;;
+    sh|dash|bash|rbash|ash|busybox|ksh|mksh|zsh|csh|tcsh|fish) ;;
+    *) return 0 ;;
+  esac
+  # /proc/PID/stat is "PID (COMM) STATE PPID PGRP SESSION TTY_NR ...": tty_nr is field 7, the fifth
+  # after the LAST ")" (COMM itself may hold spaces and ")")
+  { IFS= read -r stat < "$1/stat"; } 2>/dev/null || return 1
+  case "$stat" in *") "*) ;; *) return 1 ;; esac
+  set -f
+  # shellcheck disable=SC2086  # the fields are words on purpose
+  set -- "$1" ${stat##*) }
+  set +f
+  [ $# -ge 7 ] || return 1
+  case "$2" in [A-Za-z]) ;; *) return 1 ;; esac
+  case "$6" in
+    0) where="" ;;
+    ""|*[!0-9-]*) return 1 ;;
+    *) where="(tty)" ;;
+  esac
+  # one that has ended and waits for its parent reads nothing any more, and its arguments and descriptors are gone: with
+  # a terminal, nothing says any more that it was not interactive
+  case "$2" in Z|X|x) [ -z "$where" ] || add "$name$where"; return 0 ;; esac
+  # a terminal alone does not make a shell interactive: dracut's emergency script has the console, and only reboots
+  interactive "$1" "$name"
+  case $? in 0) ;; 1) return 0 ;; *) return 1 ;; esac
+  [ -z "$where" ] || { add "$name$where"; return 0; }
+  # /dev/console is never a controlling terminal (the kernel's tty_open), so a shell reading from it can show
+  # tty_nr 0 ("can't access tty; job control turned off"): its standard input says so
+  stdin="$(readlink "$1/fd/0" 2>/dev/null)" || return 1
+  case "$stdin" in
+    "") return 1 ;;
+    /dev/console|/dev/tty*|/dev/pts/*|/dev/hvc*) where="(console)" ;;
+  esac
+  add "$name$where"
+  return 0
+}
+
+scan(){
+  # the TERM trap may run this in the middle of another scan's word splitting
+  set +f
+  unset IFS
+  first=no
+  for dir in "$proc"/[0-9]*; do
+    [ -d "$dir" ] || continue
+    [ "${dir##*/}" != 1 ] || first=yes
+    # again when it failed: a process may exec or end between two reads. Still there and still not read: unreadable
+    judge "$dir" || judge "$dir" || judge "$dir" || [ ! -d "$dir" ] || add unreadable
+  done
+  # PID 1 is always there: a listing without it read no /proc at all
+  [ "$first" = yes ] || add unscannable
+  echo "REGALIA-E2E-NOSHELL initrd=${seen:-none}"
+}
+
+if [ "${1:-}" = --once ]; then
+  proc="${2:?usage: e2e-noshell --once PROC}"
+  scan
+  exit 0
+fi
+# stopped at switch-root (the unit's Conflicts=): one last scan, so the samples reach the initrd's end
+trap 'scan > /dev/console; exit 0' TERM
+while :; do
+  scan > /dev/console
+  sleep 1
+done
