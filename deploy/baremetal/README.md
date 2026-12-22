@@ -286,10 +286,15 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   login also leaves the PIN latch set: after its return it needs the fresh lease **and** an operator's
   PIN-block reset, as any failed login does. This holds for every key the daemon serves: the HSM's, a
   YubiKey's PIV slots and its OpenPGP applet; the daemon refuses to start with a provider that cannot
-  wait. Measured: `kms_runtime_admission_required` (the configuration the unit starts the daemon with
-  says `"required"`; `"disabled-for-lab"` fails it; and `regalia-admission.service` runs as the user
-  that configuration names, not root, with `NoNewPrivileges=yes` and no capability, as the kernel reports
-  for its running process).
+  wait. Measured: `kms_runtime_admission_required`. It reads the configuration file named after `-config` on the
+  running daemon's command line (`/proc/<MainPID>/cmdline`), so it needs `regalia-kms` running and fails while the
+  service is stopped; the unit's `ExecStart=` must name the same file. That file says `"required"`;
+  `"disabled-for-lab"` fails it; and `regalia-admission.service` runs as the user that configuration names, not
+  root, with `NoNewPrivileges=yes` and no capability, as the kernel reports for its running process. **What
+  this control cannot see** (regalia-kms-36aj): the file is read when the probe runs, not as the daemon loaded
+  it; which `-config` the daemon takes is decided by its own flag parsing, not by the probe; and the unit's
+  `-config` is compared as the unit's printed command splits it, so a value holding a space is compared only
+  up to that space.
 - **Authenticated time (`authtime.py`; the unit is NOT BUILT yet, #80).** Every expiry here (a
   heartbeat's, a lease's) is judged against the clock, so the clock itself must be vouched for. It counts
   as authenticated only while chrony is synchronised to **NTS** sources, **at least two of which agree**
@@ -387,8 +392,10 @@ PKCS#11 module locks its PIV backend out (measured, regalia#541).
 - One host's YubiKeys then serve PIV only, not the OpenPGP applet through OpenSC
   (`deploy/opensc/yubikey-openpgp.conf` asks OpenSC to drive the card; this asks it not to).
 
-Measured: `kms_opensc_leaves_piv_cards` (when the configuration the unit starts the daemon with names
-both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries `OPENSC_CONF`, and
+Measured: `kms_opensc_leaves_piv_cards`, on the same configuration file as `kms_runtime_admission_required`
+(the one named after `-config` on the running daemon's command line, which the unit must name too; so it also
+needs `regalia-kms` running, fails while the service is stopped, and has the same blind spots, listed there):
+when that file names both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries `OPENSC_CONF`, and
 in that file the block `opensc-pkcs11.so` reads, `app opensc-pkcs11` if there is one and else
 `app default`, has an `ignored_readers` entry naming a YubiKey's reader). The block and the statement
 are chosen as OpenSC chooses them, and a file that is not well formed (braces that do not balance,

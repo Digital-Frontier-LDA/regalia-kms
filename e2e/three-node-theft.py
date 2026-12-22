@@ -245,10 +245,57 @@ def main():
             print("----- %s sync\n%s\n----- %s admission\n%s" % (name, cluster.journal(name, "sync"), name, cluster.journal(name, "admission")))
         print("----- heartbeat events\n%s" % cluster.beat_events(list(cluster.nodes), last=8))
     finally:
+        _teardown(cluster, work)
+    return 1 if failed else 0
+
+
+def _teardown(cluster, work):
+    """The body of main()'s finally: the failure diagnostic, then the teardown. The diagnostic is captured and
+    PRINTED before cluster.close(): close stops and reset-faileds every unit (which would leave them all reading
+    inactive/dead and hide which node's sync failed), and a close that raises must not lose the diagnostic, so it is
+    printed first. Captured only when the run had at least one FAIL. The verdict (the failed count) is computed and
+    returned by main() without any of this. The teardown itself is in a finally: an interrupt (Ctrl-C while a
+    diagnostic subprocess waits) is no Exception, and it must not leave the cluster's namespaces and work directory
+    behind for the next run to refuse; it reaches the caller once they are gone."""
+    try:
+        diag = ""
+        if failed > 0:
+            diag = diagnostics(cluster)
+        if diag:
+            print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded journal tail per node, "
+                  "every line rendered as a fixed-vocabulary line or withheld)")
+            print(diag)
+    finally:
         cluster.close()
         sh("rm", "-rf", "--", str(work), check=False)
         print("\nthree-node-theft: %d passed, %d failed" % (passed, failed))
-    return 1 if failed else 0
+
+
+def diagnostics(cluster):
+    """regalia-kms-mxx9: what a node's regalia-sync looked like when the run failed — its unit state (a fixed property
+    list, read while the units are still up, so a node that never heartbeats shows up by name) and a bounded journal
+    tail, per node, every line rendered as a fixed-vocabulary line or withheld (threenode.render_journal). Returns
+    the text to print. It NEVER changes the verdict: the verdict is the
+    failed count, computed and printed without this, and the hook is isolated so that a misbehaving diagnostics (one
+    that raises, or returns garbage instead of the mapping the fixture hands back) is reported as 'diagnostics
+    unavailable' instead of propagating — the PASS/FAIL of every check and the exit status stand as before. A node
+    whose own state could not be read (one node's subprocess failed) is shown by name with 'unavailable' for its
+    state; the other nodes' output stands (the per-node isolation is in sync_diagnostics)."""
+    try:
+        info = cluster.sync_diagnostics(40)
+    except Exception as error:                     # noqa: BLE001 - the diagnostics never change the verdict
+        # the type only: an exception's own text can hold journal bytes (a failed text decode quotes the byte)
+        return "diagnostics unavailable: %s" % type(error).__name__
+    blocks = []
+    try:
+        for name, node in sorted(info.items()):
+            state = node["state"]
+            state_text = ", ".join("%s=%s" % (prop, state.get(prop, "")) for prop in threenode.SYNC_STATE_PROPS) \
+                if state is not None else "unavailable"
+            blocks.append("----- %s regalia-sync\n  unit: %s\n%s" % (name, state_text, node["journal"]))
+    except Exception as error:                     # noqa: BLE001 - garbage from the hook is reported, not raised
+        return "diagnostics unavailable: %s" % type(error).__name__
+    return "\n".join(blocks)
 
 
 if __name__ == "__main__":

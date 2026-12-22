@@ -317,6 +317,209 @@ def show_state(unit):
     return props.get("LoadState"), props.get("ActiveState"), props.get("Result"), props.get("InvocationID")
 
 
+# The failure diagnostic (regalia-kms-mxx9): what a node's regalia-sync looked like when the run failed. It prints
+# only the unit state (a closed property list) and a bounded journal tail, and every journal line is rendered as a
+# fixed-vocabulary line below before it is shown (a known template re-rendered from itself, or withheld and counted).
+SYNC_STATE_PROPS = ("ActiveState", "SubState", "Result", "NRestarts", "ExecMainStatus", "ExecMainCode",
+                    "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "MainPID", "InvocationID")
+
+# A journal line is shown only if it matches one of the fixed templates below, and it is then RE-RENDERED from that
+# template's fixed format string — never copied from the raw line. The only values a template carries are digits
+# (bounded) and members of the fixed enumerations below, so no substring of the raw line reaches the output unless it
+# is checked to be one of those. A deny list over free text cannot be made safe (it blocked twice on the same class:
+# a 22-char unpadded base64 secret and a run of space-separated hex, both of which a threshold could not tell apart
+# from legitimate text), so the free-form refusal tails the old allowlist bounded and secret-gated are gone: a line
+# that carries anything outside the vocabulary matches no template and is withheld, counted as '<N> lines withheld'
+# with no length and no content. Over-withholding loses diagnostic detail; it never exposes a secret.
+_D = r"[0-9]{1,10}"                                            # a bounded run of ASCII digits, no group of its own (\d would also take other scripts' digits)
+_DC = r"([0-9]{1,10})"                                         # a bounded run of ASCII digits, captured: a number the format string prints
+_SYNC_NODE_IDS = NAMES                                        # the fixture's node names (NAMES above)
+_SYNC_STATES = ("RETIRED", "REVOKED_STOLEN")                  # the terminal states sync.py:176 can name in a refusal
+_SYNC_ERROR_CLASSES = ("OSError", "ValueError", "TimeoutError", "ConnectionError", "ConnectionRefusedError",
+                       "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError", "EOFError")
+                       # sync.py:704's `type(failure).__name__` from its `except (OSError, ValueError)` transport
+                       # (the socket classes a transport raises, named instead of measured by length)
+_SYNC_EVENT_KINDS = ("sync-apply", "sync-heartbeat", "pull")   # the event names that reach a DENY (node.py's RoundLog)
+_SYNC_UNITS = tuple(UNIT_PREFIX + n + "-sync" for n in NAMES)  # the units this diagnostic reads
+_SYSTEMD_EXIT_CODES = ("exited", "killed", "dumped")
+_SYSTEMD_STATUS_WORDS = ("SUCCESS", "FAILURE")                # a clean exit's `status=N/WORD`
+_SYSTEMD_SIGNALS = ("KILL", "TERM", "ABRT", "SEGV", "BUS", "FPE", "ILL", "QUIT", "ALRM")   # a killed/dumped `signal=WORD`
+_SYSTEMD_RESULTS = ("exit-code", "signal", "core-dump", "timeout", "oom-kill", "protocol", "watchdog",
+                    "start-limit-hit", "start-timeout", "resources")
+_SYSTEMD_JOB_OUTCOMES = ("failed", "timed out", "was canceled")
+_SITE_SHAPES = ("multi-node", "single-node", "single-site")   # sitecfg's words (sitecfg.require_profile)
+_SITE_PROFILES = ("multi-node", "single-node")
+# the fixed vocabulary of a unit-state value (a systemctl-show property of the sync unit): systemd's own words for
+# the state of the unit, not a free value. An InvocationID (a UUID, not digits) is intentionally absent: it is
+# withheld and the property shows empty (it is not key material, but it is not in the vocabulary, and the rule
+# allows only digits or a fixed word).
+_SYNC_ACTIVE_STATES = ("activating", "active", "deactivating", "inactive", "failed", "unknown")
+_SYNC_SUB_STATES = ("dead", "starting", "running", "exited", "stopping", "activating", "deactivating", "failed",
+                    "reloading", "auto-restarting")
+_SYNC_UNIT_RESULTS = ("success", "exit-code", "signal", "core-dump", "timeout", "oom-kill", "protocol", "watchdog",
+                      "start-limit-hit", "start-timeout")
+_FIXED_STATE_VALUES = set(_SYNC_ACTIVE_STATES) | set(_SYNC_SUB_STATES) | set(_SYNC_UNIT_RESULTS)
+
+
+def _cap(words):
+    """A capturing group: an alternation of the fixed `words` (each escaped). A match is re-checked against the same
+    vocabulary before it is rendered, so a loosened pattern cannot widen what is printed."""
+    return "(" + "|".join(re.escape(w) for w in words) + ")"
+
+
+def _ncap(words):
+    """A non-capturing group: an alternation of the fixed `words`."""
+    return "(?:" + "|".join(re.escape(w) for w in words) + ")"
+
+
+# Every fixed-vocabulary value a template capture may hold: a member of one of the enumerations above, or digits
+# (checked separately in _journal_value_ok). Derived from the same tuples the patterns use, so the two cannot drift.
+_FIXED_JOURNAL_VALUES = (
+    set(_SYNC_NODE_IDS) | set(_SYNC_STATES) | set(_SYNC_ERROR_CLASSES) | set(_SYNC_EVENT_KINDS) | set(_SYNC_UNITS)
+    | set(_SYSTEMD_EXIT_CODES) | set(_SYSTEMD_STATUS_WORDS) | set(_SYSTEMD_SIGNALS)
+    | set(_SYSTEMD_RESULTS) | set(_SYSTEMD_JOB_OUTCOMES) | set(_SITE_SHAPES) | set(_SITE_PROFILES) | {"none"})
+
+# the optional unit prefix on systemd's per-unit lines (journalctl -o cat, scoped to the sync unit already): the
+# sync unit's name, an optional '.service', a colon and a space — or nothing
+_UNIT_PREFIX = r"(?:" + _ncap(_SYNC_UNITS) + r"(?:\.service)?\:\ )?"
+
+
+def _journal_value_ok(value):
+    """A captured journal value is printable only if it is all digits (bounded) or a fixed-vocabulary member."""
+    return re.fullmatch(r"[0-9]{1,10}", value) is not None or value in _FIXED_JOURNAL_VALUES
+
+
+# One entry per line shape the sync's own journal holds: (a full-line anchored pattern, the fixed format string it is
+# rendered from). Every capture is digits (_DC) or a fixed enumeration (_cap); the format string carries only fixed
+# words and those captures, in the same order, so the rendered line is never the raw line. A line matching none —
+# or a capture outside the vocabulary, re-checked — is withheld.
+_JOURNAL_TEMPLATES = (
+    # regalia-sync's own lines (node.py's RoundLog, the service's top-level REFUSED)
+    (re.compile(r"^sync: applied epoch " + _DC + r" from " + _cap(_SYNC_NODE_IDS) + r" \(held (none|" + _D + r") before\)$"),
+     "sync: applied epoch %s from %s (held %s before)"),
+    (re.compile(r"^sync: nothing newer from " + _cap(_SYNC_NODE_IDS) + r": epoch " + _DC + r" held$"),
+     "sync: nothing newer from %s: epoch %s held"),
+    (re.compile(r"^sync: peer " + _cap(_SYNC_NODE_IDS) + r" did not answer \(" + _cap(_SYNC_ERROR_CLASSES) + r"\)$"),
+     "sync: peer %s did not answer (%s)"),
+    # a DENY whose reason is one of the fixed refusal shapes. The free-form reason is NOT templated: it is where a
+    # refusal quotes configuration or key material, so it is withheld unless it is exactly one of these.
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": " + _cap(_SYNC_NODE_IDS) + r" is " + _cap(_SYNC_STATES) + r" under epoch " + _DC + r"$"),
+     "sync: DENY %s from %s: %s is %s under epoch %s"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": the manifest signature does not verify$"),
+     "sync: DENY %s from %s: the manifest signature does not verify"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": CONFLICT: a different manifest at epoch " + _DC
+                + r": two manifests were signed for one epoch; record an incident$"),
+     "sync: DENY %s from %s: CONFLICT: a different manifest at epoch %s: two manifests were signed for one epoch; record an incident"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": CONFLICT: the peer holds a different manifest at epoch " + _DC
+                + r": two manifests were signed for one epoch; record an incident$"),
+     "sync: DENY %s from %s: CONFLICT: the peer holds a different manifest at epoch %s: two manifests were signed for one epoch; record an incident"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": an envelope must hold a manifest$"),
+     "sync: DENY %s from %s: an envelope must hold a manifest"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": the round failed \(" + _cap(_SYNC_ERROR_CLASSES) + r"\)$"),
+     "sync: DENY %s from %s: the round failed (%s)"),
+    # the peer answered but refused: the puller carries the peer's reason (sync.py's `_answer`, "the source refused:
+    # %s"); the fixed shape is the peer's handler failing (sync.py's "this node could not answer (%s)"). A refusal that
+    # names anything else (a path, an address) is withheld, as any free-form reason is.
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": the source refused: this node could not answer \(" + _cap(_SYNC_ERROR_CLASSES) + r"\)$"),
+     "sync: DENY %s from %s: the source refused: this node could not answer (%s)"),
+    # the service's top-level REFUSED (node.py's main): only the fixed site-profile refusal is rendered; any other
+    # reason (one that quotes a tcti path, a CIDR, a host name) is withheld
+    (re.compile(r"^REFUSED: the site configuration is for a " + _cap(_SITE_SHAPES)
+                + r" host and the manifest is " + _cap(_SITE_PROFILES)
+                + r": the site's boot mesh is accepted only under the profile it is for$"),
+     "REFUSED: the site configuration is for a %s host and the manifest is %s: the site's boot mesh is accepted only under the profile it is for"),
+    # systemd's lines for the unit (journalctl -o cat; the unit prefix, when present, is one of the sync units).
+    # NOT templated: the Starting/Started/Stopping/Stopped lines. Their text after the verb is the unit's
+    # Description — and these transient units set none, so it is the COMMAND LINE (a path, arguments): not a
+    # fixed-vocabulary value, so they are withheld. The old allowlist bounded that text with a sentence cap and
+    # an absolute-path deny gate; the fixed-vocabulary rule withholds it outright instead.
+    # a clean exit reports `code=exited, status=N/WORD`; a killed/dumped one reports `code=X, signal=SIG` (the form
+    # the old allowlist matched against the real journal, ending at the signal name)
+    (re.compile(r"^" + _UNIT_PREFIX + r"Main process exited, code=" + _cap(_SYSTEMD_EXIT_CODES)
+                + r", status=" + _DC + r"/" + _cap(_SYSTEMD_STATUS_WORDS) + r"$"),
+     "Main process exited, code=%s, status=%s/%s"),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Main process exited, code=" + _cap(_SYSTEMD_EXIT_CODES)
+                + r", signal=" + _cap(_SYSTEMD_SIGNALS) + r"$"),
+     "Main process exited, code=%s, signal=%s"),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Scheduled restart job, restart counter is at " + _DC + r"\.$"),
+     "Scheduled restart job, restart counter is at %s."),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Failed with result '" + _cap(_SYSTEMD_RESULTS) + r"'\.$"),
+     "Failed with result '%s'."),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Deactivated successfully\.$"),
+     "Deactivated successfully."),
+    # systemd's job line: `Job for <unit>.service failed.` (the follow-on "See systemctl status ... for details."
+    # names a command and is a separate line: withheld)
+    (re.compile(r"^Job for " + _cap(_SYNC_UNITS) + r"\.service " + _cap(_SYSTEMD_JOB_OUTCOMES) + r"\.$"),
+     "Job for %s.service %s."),
+)
+
+
+def render_journal_line(line):
+    """One journal line as a fixed-vocabulary line: the template it matches rendered from that template's fixed
+    format string (the matched value re-checked against the fixed vocabulary before it is used), or None — withheld.
+    No substring of `line` is copied into the output unless it is checked to be a fixed-vocabulary member or bounded
+    digits, so a line that carries anything else (a key, a path, an address, a document version) matches no template
+    and is counted, never shown."""
+    for pattern, fmt in _JOURNAL_TEMPLATES:
+        match = pattern.fullmatch(line)
+        if match is None:
+            continue
+        values = match.groups()
+        if not all(_journal_value_ok(value) for value in values):
+            continue                        # a capture outside the vocabulary: not rendered (the re-check cannot be fooled)
+        return fmt % values
+    return None
+
+
+def render_journal(text):
+    """Every line of a journal tail rendered as a fixed-vocabulary line; a line that is withheld is counted. The
+    rendered lines, then — for any non-empty tail — '<N> lines withheld' (N digits; N = 0 when every line rendered),
+    so the per-node output always ends with the withheld count. An empty tail renders empty."""
+    lines = text.splitlines()
+    shown, withheld = [], 0
+    for line in lines:
+        rendered = render_journal_line(line)
+        if rendered is None:
+            withheld += 1
+        else:
+            shown.append(rendered)
+    parts = list(shown)
+    if lines:
+        parts.append("%d lines withheld" % withheld)
+    return "\n".join(parts)
+
+
+def _state_value_ok(value):
+    """A unit-state value is shown only if it is a fixed enumeration member (a systemd state word) or bounded
+    digits. A property whose value is outside it (an InvocationID's UUID, a long hash) is dropped and shown empty."""
+    if not value:
+        return True                         # the property absent (the unit not loaded): shown as empty
+    return re.fullmatch(r"[0-9]{1,10}", value) is not None or value in _FIXED_STATE_VALUES
+
+
+def _sync_unit_state(unit):
+    """The fixed property list of a node's sync unit (systemctl show): what an operator reads when the service never
+    heartbeats. A closed list (no environment, no command line, no arguments: nothing there could carry key
+    material), unlike a free-form `systemctl show`; and every value is checked against the fixed vocabulary before it
+    is kept (a value outside it — a long hash, a path — is dropped, the property shown as empty)."""
+    out = sh("systemctl", "show", unit, "-p", ",".join(SYNC_STATE_PROPS), check=False, timeout=30).stdout
+    state = {}
+    for line in out.splitlines():
+        if "=" not in line:
+            continue
+        prop, value = line.split("=", 1)
+        if prop in SYNC_STATE_PROPS and _state_value_ok(value):
+            state[prop] = value
+    return state
+
+
 def tpm_stop_report(pid, log, shutdown=None, proc="/proc"):
     """What a software TPM that did not stop looked like (regalia-zga): observed, never guessed, so the next failure names
     its cause. Whether `pid` is still swtpm (a reused pid would not be), its State (a "Z" exited but was not reaped),
@@ -2743,8 +2946,38 @@ class Cluster:
                   *[a for p in props for a in ("-p", p)], *args, check=False,
                   **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}))
 
-    def journal(self, name, service, lines=40):
-        return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat", check=False).stdout
+    def journal(self, name, service, lines=40, timeout=None):
+        """A bounded tail of a node's unit journal (the same call _run and the scenario's failure print use; `timeout`
+        only when the caller is the failure diagnostic: a journalctl that hangs there must end as that node's
+        diagnostics unavailable, never hold the teardown)."""
+        kw = {"timeout": timeout} if timeout is not None else {}
+        return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat",
+                  check=False, **kw).stdout
+
+    def sync_diagnostics(self, lines=40):
+        """regalia-kms-mxx9: what each node's regalia-sync looked like at the run's end, for a run that failed: its
+        unit state (a fixed property list, via systemctl show) and a bounded tail of THAT unit's journal, every line
+        rendered as a fixed-vocabulary line (render_journal). Nothing here can hold key material — the unit list is
+        closed (no environment, command line or arguments) and every journal line is either mapped to a known template
+        and re-rendered from it, or withheld and counted. Each node's part is read on its own (one node's subprocess
+        failing — a hang that ends as a timeout, or a missing unit — ends as that node's 'diagnostics unavailable'
+        and leaves the other nodes' output, so the node that is up is still read). Returns {node: {"state":
+        {property: value} or None, "journal": <rendered tail> or the unavailable note}}."""
+        def unavailable(error):                      # the type only: an exception's text can hold journal bytes
+            return "diagnostics unavailable: %s" % type(error).__name__
+        info = {}
+        for name in self.nodes:                      # one node's failure keeps the others' output, whatever the failure
+            state = None
+            try:                                     # the diagnostics never change the verdict: a read that cannot
+                state = _sync_unit_state(self.unit(name, "sync"))
+            except Exception:                        # noqa: BLE001 - be made leaves that node's state None, and the
+                pass                                 # journal still reads (a hang, a missing unit, a failed decode)
+            try:
+                journal = render_journal(self.journal(name, "sync", lines, timeout=30))
+            except Exception as error:               # noqa: BLE001 - one node's failure never costs the others'
+                journal = unavailable(error)
+            info[name] = {"state": state, "journal": journal}
+        return info
 
     def _why_not_taken(self, name, seed, since):
         """What a node that did not take an epoch says about it (regalia-kms-24: main's recovery failed with "c did not take
