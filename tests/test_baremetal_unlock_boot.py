@@ -1712,14 +1712,16 @@ class OnQemu(tub.OnSwtpm):
             with open(path, "w") as f:
                 f.write(string)
             argv += ["-smbios", "type=11,path=" + path]
-        qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.processes.append(qemu)
+        qemu = None
         said, answered, started = b"", 0, time.monotonic()
         deadline, self.prompted_after, self.watched = started + timeout, None, []
-        # Whatever ends the loop (a watch or stop_when that raises included), the guest is killed and its TPM stopped before
-        # boot() returns or raises. A QEMU that outlives its wait raises out of here alive, so a caller that rewrites a disk
-        # image (boot 7b-plant restores the real volume's UUID) checks that no process of the test is still running.
+        # Whatever ends the loop (a QEMU that fails to start, or a watch or stop_when that raises, included), the guest is
+        # killed and its TPM stopped before boot() returns or raises. A QEMU that outlives its wait raises out of here alive,
+        # so a caller that rewrites a disk image (boot 7b-plant restores the real volume's UUID) checks that no process of the
+        # test is still running.
         try:
+            qemu = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.processes.append(qemu)
             with open("%s/console-%s.log" % (BOOT, label), "wb") as log:
                 while True:
                     ready, _, _ = select.select([qemu.stdout], [], [], 1)
@@ -1756,9 +1758,10 @@ class OnQemu(tub.OnSwtpm):
         finally:
             # the TPM is stopped even if QEMU does not end within the wait, and that timeout still raises and fails the boot
             try:
-                if qemu.poll() is None:
-                    qemu.kill()
-                qemu.wait(30)
+                if qemu is not None:
+                    if qemu.poll() is None:
+                        qemu.kill()
+                    qemu.wait(30)
             finally:
                 tpm.terminate()
                 tpm.wait(30)
@@ -2217,8 +2220,9 @@ class OnQemu(tub.OnSwtpm):
             return (NO_PATH in text and in_initrd_root_mapping(text) == "absent" and pinned_root_device(text) is not None
                     and PROMPT.search(text.encode(errors="replace")) is not None)
         since = len(self.events)
-        set_root_uuid("00000000-0000-4000-8000-000000000001")
         try:
+            # inside the try: a write that lands but whose read-back fails is still undone below
+            set_root_uuid("00000000-0000-4000-8000-000000000001")
             said = self.boot("7b-plant", credentials, recovery=False, timeout=120, extra_disks=(planted,), stop_when=held_at_the_prompt)
         finally:
             set_root_uuid(luks_uuid)
