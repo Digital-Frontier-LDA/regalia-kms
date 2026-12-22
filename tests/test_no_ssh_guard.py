@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 from tools import no_ssh_guard as guard
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +21,9 @@ RUNBOOK = "deploy/baremetal/RUNBOOK.md"
 # each way a production file could name it, one per line
 USES = ("ssh root@node-a systemctl reboot", 'subprocess.run(["ssh", host])', "scp chain.json node-a:/run/", "sftp node-a",
         "ssh://root@node-a", "rsync -e ssh out/ node-a:/var/", "rsync out/ node-a:/var/", "import paramiko", "ansible_connection=ssh",
-        "/usr/bin/ssh node-a", "def ssh_runner(host):", "restart it over SSH", "Log in with SSH.", "systemctl start sshd", "apt install openssh-server")
+        "/usr/bin/ssh node-a", "def ssh_runner(host):", "restart it over SSH", "Log in with SSH.", "systemctl start sshd", "apt install openssh-server",
+        "pip install fabric", "import ssh2", "#include <libssh/libssh.h>", "import jsch",
+        "sshj.ClientSession.open", "plink -l root node-a", "pscp node-a:/var/ /run/", "mosh root@node-a")
 # what is not a way in: the format of a public key, a host's identity in the manifest, the site file's port field
 IDENTITY = ("ssh-ed25519 AAAA", "sk-ssh-ed25519@example", '"ssh_host_pub": "00"', "/etc/ssh/ssh_host_ed25519_key.pub", "ssh-keygen -t ed25519",
             '"ssh_port": 22', "the SSH host key the manifest names", "ApprovalsSHA256", "libssh2.so.1", "crosshatch")
@@ -65,7 +69,10 @@ class TheRule(Tree):
     def test_a_name_that_only_resembles_an_excluded_one_is_production(self):
         for name in ("testsuite/x.md", "deploy/tests/x.md", "docs/designs.md", "deploy/baremetal/image/staging.md", "deploy/TESTING.md"):
             with self.subTest(name=name):
-                self.assertEqual(len(self.problems({name: "ssh root@node-a\n"})), 1)
+                found = self.problems({name: "ssh root@node-a\n"})
+                self.assertEqual(len(found), 1, found)
+                # the finding must say WHICH line: a message that only says the file failed cannot satisfy this
+                self.assertTrue(found[0].startswith("%s:1: " % name), found[0])
 
 
 class TheAllowList(Tree):
@@ -150,7 +157,21 @@ class ThisCheckout(unittest.TestCase):
                     self.assertRegex(reason, says)
 
     def test_ci_runs_it(self):
-        self.assertRegex(WORKFLOW.read_text(), re.compile(r"^ +run: python3 -Es -m tools\.no_ssh_guard$", re.M))
+        text = WORKFLOW.read_text()
+        self.assertRegex(text, re.compile(r"^ +run: python3 -Es -m tools\.no_ssh_guard$", re.M))
+        # read the workflow as YAML (as tests/test_workflow_concurrency.py does): the guard must sit in a job that
+        # pull requests run, and a step that may be skipped is no guard at all
+        doc = yaml.safe_load(text)
+        triggers = doc.get(True, doc.get("on"))          # YAML 1.1 reads the `on` key as True
+        running = []
+        for name, job in (doc.get("jobs") or {}).items():
+            for step in (job or {}).get("steps") or []:
+                if (step or {}).get("run") == "python3 -Es -m tools.no_ssh_guard":
+                    running.append((name, step))
+        self.assertEqual(len(running), 1, [step.get("run") for _name, step in running] or "the step is gone")
+        name, step = running[0]
+        self.assertIn("pull_request", triggers or {}, name)
+        self.assertNotIn("continue-on-error", step, name)
 
 
 if __name__ == "__main__":

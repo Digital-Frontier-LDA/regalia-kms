@@ -26,7 +26,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-USE = re.compile(r"(?<![A-Za-z0-9])(?:sshd?|scp|sftp|rsync|paramiko|asyncssh|sshpass|sshfs|autossh|openssh)(?![A-Za-z0-9])", re.I)
+USE = re.compile(r"(?<![A-Za-z0-9])(?:sshd?|scp|sftp|rsync|paramiko|asyncssh|sshpass|sshfs|autossh|openssh|ssh2|libssh|sshj|fabric|jsch|plink|pscp|mosh)(?![A-Za-z0-9])", re.I)
 IDENTITY = re.compile(r"(?:sk-)?ssh-(?:ed25519|rsa)(?![A-Za-z0-9])|(?:/etc/ssh/)?ssh_host_(?:pub|key|ed25519_key)|ssh-keygen|ssh_port|ssh host keys?", re.I)
 
 # What never tells anyone how to reach a production host. A path ending in "/" is the directory; the others are one file.
@@ -67,9 +67,10 @@ NOT_ACCESS = {
     "OPENBAO-COMPATIBILITY.md": (1, "a secrets engine that is not claimed"),
     "OPENPGP-COMPATIBILITY.md": (1, "signature consumers"),
     "README.md": (1, "a signature type the service makes"),
+    "THREE-SITE-THREAT-MODEL.md": (2, "says no host runs a remote login service, and that the administrator-SSH design is being removed"),
     "api/openapi.json": (2, "a signature format and its media type"),
     "cmd/regalia-unlock/bootcfg/bootcfg.go": (1, "says the boot configuration has no such port"),
-    "deploy/baremetal/README.md": (10, "says there is none in the image or the tunnels, the firewall's port, and TEST key files"),
+    "deploy/baremetal/README.md": (12, "says there is none in the image or the tunnels, the older administrator-SSH design being removed, the firewall's port, and TEST key files"),
     "deploy/baremetal/attest.py": (1, "a host key kept by someone never verifies"),
     "deploy/baremetal/bootnet.py": (1, "says the boot network admits none"),
     "deploy/baremetal/cardrecord.py": (12, "the owner cards' signing keys, in the card record"),

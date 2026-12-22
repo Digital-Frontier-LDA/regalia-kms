@@ -107,6 +107,9 @@ What holds this today, and what does not (what is not built is tracked in regali
 - **Enforced:** a production image with an sshd is refused at build (`imagevariant.py`, run by
   `image/build-rootfs.sh` and in CI), and CI refuses a production runbook or tool that names SSH as a way
   in (`tools/no_ssh_guard.py`; its allow-list holds what is left, the drills first of all).
+- **The older administrator-SSH design is still in the tree, being removed:** [`SSH.md`](SSH.md), `ssh_trust.py`,
+  `sshd-regalia-kms.conf.example`, and the firewall's admin zone to `ssh_port`. No production host runs sshd (the
+  build refuses it).
 - **Enforced:** the image starts a login prompt on the physical console (`getty@tty1.service`,
   `image/units-enabled.txt`).
 - **Attested only:** the iLO's isolation, its firmware version and its changed default password. Nothing on

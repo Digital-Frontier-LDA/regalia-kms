@@ -138,12 +138,13 @@ physical one, or the iLO's virtual serial console. The owner decided the terms:
 - **An enabled iLO is mandatory at every production site**, on a dedicated out-of-band network, never the service network.
   Without a working iLO a site has on-site-only break-glass, which is a fault to repair and not a posture to choose.
 - **Break-glass is the one exception to "no manual change in production"**: used only when the automated path cannot do the
-  work, every session audited, and every change brought back into the infrastructure code by a pull request within a stated time.
+  work, every session audited, and every change brought back into the infrastructure code by a pull request within a stated time (still to be set).
 - **The owner holds the production iLO credentials**, encrypted with SOPS, never on a host. No automated agent holds or uses them.
 
 **Not built yet** (tracked in regalia-kms-fvg): a console login (every account in the image is locked), the serial console (so
-the iLO gives no shell), the strong authentication that login must have, and the forwarding of console and iLO sessions to the
-audit collector. Details: [`deploy/baremetal/README.md`](deploy/baremetal/README.md#2a-break-glass-the-console-on-site-or-through-the-ilo).
+the iLO gives no shell), the strong authentication that login must have, the forwarding of console and iLO sessions to the
+audit collector, and a check that a break-glass change was brought back into the infrastructure code. Details:
+[`deploy/baremetal/README.md`](deploy/baremetal/README.md#2a-break-glass-the-console-on-site-or-through-the-ilo).
 
 ## Why self-hosted — the trade, stated honestly
 

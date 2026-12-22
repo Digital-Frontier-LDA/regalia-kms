@@ -93,7 +93,9 @@ the operators' secrets inventory, kept in their private repository.
 ## Break-glass access
 
 Production break-glass is the host's console and nothing else: the **physical console**, or the **iLO's virtual serial
-console**. No production host runs a remote login service. The rules below are decided; the last list says what is not built.
+console**. No production host runs a remote login service: the build refuses an sshd in a production image, and the older
+administrator-SSH design ([deploy/baremetal/SSH.md](deploy/baremetal/SSH.md)) is still in the tree and is being removed. The
+rules below are decided; the last list says what is not built.
 
 - **An enabled iLO is mandatory at every production site** (the owner decided). A site whose iLO is disabled or unreachable has
   on-site-only break-glass: a fault to repair, since a manual recovery (A3) and the reset of a hung update (KERNEL-UPDATE.md,
