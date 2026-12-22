@@ -157,6 +157,16 @@ class FixedVocabularyRendering(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(threenode._journal_value_ok(value))
 
+    def test_digits_are_ascii_digits_only(self):
+        # \d takes every script's decimal digits; a number slot takes 0-9 only, so nothing else rides in as a "number"
+        for value in ("\u0663", "1\u0663", "\uff11\uff12"):
+            with self.subTest(value=ascii(value)):
+                self.assertFalse(threenode._journal_value_ok(value))
+                self.assertFalse(threenode._state_value_ok(value))
+        self.assertEqual(threenode.render_journal("sync: applied epoch \u0663 from b (held none before)"), "1 lines withheld")
+        self.assertEqual(threenode.render_journal("sync: applied epoch 3 from b (held none before)"),
+                         "sync: applied epoch 3 from b (held none before)\n0 lines withheld")
+
 
 class AdversarialWithheld(unittest.TestCase):
     """Adversarial lines are withheld, and nothing of them appears in the rendered output."""

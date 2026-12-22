@@ -280,7 +280,8 @@ def diagnostics(cluster):
     try:
         info = cluster.sync_diagnostics(40)
     except Exception as error:                     # noqa: BLE001 - the diagnostics never change the verdict
-        return "diagnostics unavailable: %s: %s" % (type(error).__name__, error)
+        # the type only: an exception's own text can hold journal bytes (a failed text decode quotes the byte)
+        return "diagnostics unavailable: %s" % type(error).__name__
     blocks = []
     try:
         for name, node in sorted(info.items()):
@@ -289,7 +290,7 @@ def diagnostics(cluster):
                 if state is not None else "unavailable"
             blocks.append("----- %s regalia-sync\n  unit: %s\n%s" % (name, state_text, node["journal"]))
     except Exception as error:                     # noqa: BLE001 - garbage from the hook is reported, not raised
-        return "diagnostics unavailable: %s: %s" % (type(error).__name__, error)
+        return "diagnostics unavailable: %s" % type(error).__name__
     return "\n".join(blocks)
 
 

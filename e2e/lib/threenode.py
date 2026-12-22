@@ -331,8 +331,8 @@ SYNC_STATE_PROPS = ("ActiveState", "SubState", "Result", "NRestarts", "ExecMainS
 # from legitimate text), so the free-form refusal tails the old allowlist bounded and secret-gated are gone: a line
 # that carries anything outside the vocabulary matches no template and is withheld, counted as '<N> lines withheld'
 # with no length and no content. Over-withholding loses diagnostic detail; it never exposes a secret.
-_D = r"\d{1,10}"                                            # a bounded run of digits (not captured): a number the format string does not print
-_DC = r"(\d{1,10})"                                         # a bounded run of digits, captured: a number the format string prints
+_D = r"[0-9]{1,10}"                                            # a bounded run of ASCII digits, no group of its own (\d would also take other scripts' digits)
+_DC = r"([0-9]{1,10})"                                         # a bounded run of ASCII digits, captured: a number the format string prints
 _SYNC_NODE_IDS = NAMES                                        # the fixture's node names (NAMES above)
 _SYNC_STATES = ("RETIRED", "REVOKED_STOLEN")                  # the terminal states sync.py:176 can name in a refusal
 _SYNC_ERROR_CLASSES = ("OSError", "ValueError", "TimeoutError", "ConnectionError", "ConnectionRefusedError",
@@ -386,7 +386,7 @@ _UNIT_PREFIX = r"(?:" + _ncap(_SYNC_UNITS) + r"(?:\.service)?\:\ )?"
 
 def _journal_value_ok(value):
     """A captured journal value is printable only if it is all digits (bounded) or a fixed-vocabulary member."""
-    return re.fullmatch(r"\d{1,10}", value) is not None or value in _FIXED_JOURNAL_VALUES
+    return re.fullmatch(r"[0-9]{1,10}", value) is not None or value in _FIXED_JOURNAL_VALUES
 
 
 # One entry per line shape the sync's own journal holds: (a full-line anchored pattern, the fixed format string it is
@@ -501,7 +501,7 @@ def _state_value_ok(value):
     digits. A property whose value is outside it (an InvocationID's UUID, a long hash) is dropped and shown empty."""
     if not value:
         return True                         # the property absent (the unit not loaded): shown as empty
-    return re.fullmatch(r"\d{1,10}", value) is not None or value in _FIXED_STATE_VALUES
+    return re.fullmatch(r"[0-9]{1,10}", value) is not None or value in _FIXED_STATE_VALUES
 
 
 def _sync_unit_state(unit):
@@ -2962,18 +2962,18 @@ class Cluster:
         failing — a hang that ends as a timeout, or a missing unit — ends as that node's 'diagnostics unavailable'
         and leaves the other nodes' output, so the node that is up is still read). Returns {node: {"state":
         {property: value} or None, "journal": <rendered tail> or the unavailable note}}."""
-        def unavailable(error):
-            return "diagnostics unavailable: %s: %s" % (type(error).__name__, error)
+        def unavailable(error):                      # the type only: an exception's text can hold journal bytes
+            return "diagnostics unavailable: %s" % type(error).__name__
         info = {}
-        for name in self.nodes:                      # one node's failure keeps the others' output (a hang, a missing unit)
+        for name in self.nodes:                      # one node's failure keeps the others' output, whatever the failure
             state = None
             try:                                     # the diagnostics never change the verdict: a read that cannot
                 state = _sync_unit_state(self.unit(name, "sync"))
-            except (subprocess.TimeoutExpired, OSError):
-                pass                                 # be made leaves that node's state None, and the journal still reads
+            except Exception:                        # noqa: BLE001 - be made leaves that node's state None, and the
+                pass                                 # journal still reads (a hang, a missing unit, a failed decode)
             try:
                 journal = render_journal(self.journal(name, "sync", lines, timeout=30))
-            except (subprocess.TimeoutExpired, OSError) as error:
+            except Exception as error:               # noqa: BLE001 - one node's failure never costs the others'
                 journal = unavailable(error)
             info[name] = {"state": state, "journal": journal}
         return info
