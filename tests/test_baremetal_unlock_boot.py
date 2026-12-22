@@ -167,7 +167,10 @@ EMERGENCY_STARTED = "[  OK  ] Started emergency.service - Emergency Shell."
 def no_shell_but_emergency_started(test, said):
     """no_shell for a boot that is meant to end in the initrd's emergency.target (boot 1c): exactly one line is passed over,
     systemd's own status line for starting emergency.service, whole, once its colours are taken out. Every other line,
-    the same words in any other line included, is judged as no_shell judges every boot."""
+    the same words in any other line included, is judged as no_shell judges every boot. The boot must also have ended
+    by itself, as rd.emergency=reboot ends it: never at the test's time limit, and with "Boot has failed" then "Rebooting."."""
+    test.assertNotIn("[the test's time limit", said, "the guest stalled until the test killed it: an emergency-reboot boot ends by itself")
+    test.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
     # split on a lone carriage return too: what follows one is printed over the line, and is a line of its own to judge
     lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
     # exactly one: none means the boot did not end in emergency.target as designed, two is not one such boot
@@ -1798,6 +1801,7 @@ class OnQemu(tub.OnSwtpm):
             self.assertRegex(said, PROMPT.pattern.decode())
             self.assertNotIn("regalia-unlock: gave the key", said)
             self.assertEqual(self.events[since:], [])
+            no_shell(self, said)                       # the recovery prompt is the one thing the console may offer
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after
