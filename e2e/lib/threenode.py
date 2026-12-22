@@ -3030,13 +3030,15 @@ class Cluster:
                   *[a for p in props for a in ("-p", p)], *args, check=False,
                   **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}))
 
-    def journal(self, name, service, lines=40, timeout=None):
-        """A bounded tail of a node's unit journal (the same call _run and the scenario's failure print use; `timeout`
-        only when the caller is the failure diagnostic: a journalctl that hangs there must end as that node's
-        diagnostics unavailable, never hold the teardown)."""
+    def journal(self, name, service, lines=40, timeout=None, *, check=False):
+        """A bounded tail of a node's unit journal. `timeout` and `check` are for the two failure diagnostics
+        (sync_diagnostics and the theft scenario's failure handler): a journalctl that hangs or exits non-zero there
+        must end as that node's diagnostics unavailable, never hold the teardown or read as an empty journal. With
+        `check` the RuntimeError sh raises quotes the command's stdout and stderr, so such a caller shows its type
+        only. Every other caller takes what stdout holds, whatever the exit code."""
         kw = {"timeout": timeout} if timeout is not None else {}
         return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat",
-                  check=False, **kw).stdout
+                  check=check, **kw).stdout
 
     def sync_diagnostics(self, lines=40):
         """regalia-kms-mxx9: what each node's regalia-sync looked like at the run's end, for a run that failed: its
@@ -3044,8 +3046,8 @@ class Cluster:
         rendered as a fixed-vocabulary line (render_journal). Nothing here can hold key material — the unit list is
         closed (no environment, command line or arguments) and every journal line is either mapped to a known template
         and re-rendered from it, or withheld and counted. Each node's part is read on its own (one node's subprocess
-        failing — a hang that ends as a timeout, or a missing unit — ends as that node's 'diagnostics unavailable'
-        and leaves the other nodes' output, so the node that is up is still read). Returns {node: {"state":
+        failing — a hang that ends as a timeout, or a journalctl that exits non-zero — ends as that node's
+        'diagnostics unavailable' and leaves the other nodes' output, so the node that is up is still read). Returns {node: {"state":
         {property: value} or None, "journal": <rendered tail> or the unavailable note}}."""
         def unavailable(error):                      # the type only: an exception's text can hold journal bytes
             return "diagnostics unavailable: %s" % type(error).__name__
@@ -3057,7 +3059,7 @@ class Cluster:
             except Exception:                        # noqa: BLE001 - be made leaves that node's state None, and the
                 pass                                 # journal still reads (a hang, a missing unit, a failed decode)
             try:
-                journal = render_journal(self.journal(name, "sync", lines, timeout=30))
+                journal = render_journal(self.journal(name, "sync", lines, timeout=30, check=True))
             except Exception as error:               # noqa: BLE001 - one node's failure never costs the others'
                 journal = unavailable(error)
             info[name] = {"state": state, "journal": journal}

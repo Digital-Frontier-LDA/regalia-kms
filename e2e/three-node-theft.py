@@ -244,13 +244,15 @@ def _scenario_failure(failure, cluster):
 
 def _rendered_journal(cluster, name, service):
     """One node's journal for `service`, rendered as a fixed-vocabulary tail, for the scenario-failure handler. The
-    read and the render are each guarded, so a journal that cannot be read, or holds a byte that is not valid UTF-8
-    (which makes a text read raise out of the very handler), shows "diagnostics unavailable: <type name>" for that
+    read and the render are each guarded, so a journal that cannot be read (a journalctl that exits non-zero, or does
+    not answer within 30 s), or holds a byte that is not valid UTF-8 (which makes a text read raise out of the very
+    handler), shows "diagnostics unavailable: <type name>" for that
     node's service only — never raised, and its byte never shown — as sync_diagnostics shows its own failures."""
     try:
-        return threenode.render_journal(cluster.journal(name, service))
+        return threenode.render_journal(cluster.journal(name, service, timeout=30, check=True))
     except Exception as error:                  # noqa: BLE001 - the handler itself must never raise
-        # the type only: an exception's own text can hold the journal byte (a failed decode quotes it)
+        # the type only: an exception's own text can hold journal bytes (a failed decode quotes the byte, a failed
+        # journalctl's error quotes its stdout and stderr)
         return "diagnostics unavailable: %s" % type(error).__name__
 
 
