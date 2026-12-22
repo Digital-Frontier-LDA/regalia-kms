@@ -945,8 +945,9 @@ class EmergencyStarted(unittest.TestCase):
     )
 
     def offered(self, text):
-        # the text inserted just before the console's "Rebooting.", and proven to be there, so no case passes vacuously
-        said = self.HOSTED.replace("Rebooting.\r\r\n", text + "Rebooting.\r\r\n")
+        # the text inserted just before the console's "Boot has failed" (so its "Rebooting." still follows that line as the
+        # boot ends), and proven to be there, so no case passes vacuously
+        said = self.HOSTED.replace("Warning: Boot has failed.", text + "Warning: Boot has failed.")
         self.assertIn(text, said)
         return said
 
@@ -968,7 +969,7 @@ class EmergencyStarted(unittest.TestCase):
             no_shell(self, self.HOSTED_7)
         for offered in ("Give root password for maintenance\r\n", "[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n"):
             with self.subTest(offered=offered):
-                said = self.HOSTED_7.replace("Rebooting.\r\r\n", offered + "Rebooting.\r\r\n")
+                said = self.HOSTED_7.replace("Warning: Boot has failed.", offered + "Warning: Boot has failed.")
                 self.assertIn(offered, said)
                 with self.assertRaises(AssertionError):
                     no_shell_but_emergency_started(self, said)
