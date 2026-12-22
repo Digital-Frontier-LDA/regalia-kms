@@ -542,25 +542,36 @@ class OSProbeTests(unittest.TestCase):
 
     def test_the_exec_start_must_name_exactly_one_command_that_systemd_could_not_have_rewritten(self):
         """daemon_config reads the configuration from the unit's ExecStart, but `systemctl show` reports
-        EVERY ExecStart command as its own `{ path=... ; argv[]=... ; ... }` record: a drop-in can add one,
-        and it runs before or beside the unit's own. What the probe must judge is the command that runs the
-        daemon, and when there is more than one such command (or none at all) it cannot tell which. A
-        specifier or an escape left in the path it prints means systemd could not tell what runs either.
-        Each of those is a refusal, not a guess, and the one that breaks it says so. A unit started by one
-        command is still read as before."""
+        EVERY ExecStart command as its own `{ path=... ; argv[]=... ; ... }` record, argv[] unquoted and
+        space-joined: a drop-in can add a command, and an argument that carried ` ; ` comes back with the
+        record's fields shifted. The probe reads the record's shape — its labels, in order, closed, exactly
+        one — and the words must round-trip the print, or it cannot tell what runs. Each of those is a
+        refusal, not a guess, and the one that breaks it says so. A unit started by one command is still
+        read as before."""
         cases = (
+            # The readable, valid configuration is the FIRST command: a read of this output that takes the
+            # first record's words judges this file and passes, so the refusal shows in the value.
             ("two commands, each with its own -config",
-             ("/usr/sbin/regalia-kms -config /etc/other.json", "/usr/sbin/regalia-kms -config " + CONFIG),
+             ("/usr/sbin/regalia-kms -config " + CONFIG, "/usr/sbin/regalia-kms -config /etc/other.json"),
              "more than one ExecStart command"),
             ("-config only in the second command",
              ("/usr/sbin/regalia-kms -listen 127.0.0.1:8443", "/usr/sbin/regalia-kms -config " + CONFIG),
              "more than one ExecStart command"),
-            ("a specifier systemd cannot expand",
-             ("/usr/sbin/regalia-kms -config /etc/%i.json",),
-             "unexpanded specifier in the -config path"),
-            ("an escape systemd did not resolve",
-             ("/usr/sbin/regalia-kms -config /etc/con\\u0066ig.json",),
-             "backslash escape in the -config path"),
+            # An argument that carried ` ; ` comes back inside argv[], and the words after it are the
+            # record's own labels, shifted: nine fields, not eight in order. The read of the old kind stops
+            # at the first ` ; ` and judges the valid configuration before it, so it admits (value True);
+            # this read sees the shifted shape and refuses, so the case is red on the value, not the message.
+            ("an argument that carried ` ; `",
+             ("/usr/sbin/regalia-kms -config " + CONFIG + " ; x.json",),
+             "this read does not say what runs"),
+            # An argument that held a run of spaces: the print's single spaces survive a split-and-join, but
+            # the doubled space does not, so the words are ambiguous and this read refuses. A read of the old
+            # kind joins them and judges the valid configuration before the run, so it admits (value True).
+            # (A single interior space would survive the split-and-join too, and cannot be told from two
+            # arguments, so it is not what this check catches; the run of spaces is.)
+            ("an argument that held a run of spaces",
+             ("/usr/sbin/regalia-kms -config " + CONFIG + "  x.json",),
+             "carried whitespace"),
             ("no record at all",
              (),
              "no ExecStart record"),

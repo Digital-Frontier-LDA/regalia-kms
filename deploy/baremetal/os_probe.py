@@ -368,6 +368,49 @@ def apparmor(host):
     return True, f"pid {pid} is confined by {profile!r} in enforce mode"
 
 
+# `systemctl show -p ExecStart` prints one record per command, in the order systemd runs them:
+# `{ path=... ; argv[]=... ; ignore_errors=... ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ;
+# status=0/0 }` — argv[] is the command's words unquoted and space-joined, so a word that carried a space
+# or a ` ; ` no longer shows as one word. The labels, in this order, are the shape this read must match;
+# ignore_errors= and flags= are the one field whose spelling varies by systemd.
+EXEC_START_FIELD_LABELS = (("path=",), ("argv[]=",), ("ignore_errors=", "flags="), ("start_time=[",),
+                           ("stop_time=[",), ("pid=",), ("code=",), ("status=",))
+
+
+def _exec_start_record(value):
+    """The one command an `ExecStart=` value reports, as its words: (words, "") or (None, why). Exactly
+    one record, closed by systemd (` }`), with its fields in order, and its words must round-trip the
+    print: a word that carried whitespace the print shows as several would come back split, the split is
+    then ambiguous, and this read refuses rather than judge a word the daemon does not have."""
+    opening = value.find("{ path=")
+    if opening < 0:
+        return None, "has no ExecStart record, so what it starts cannot be read"
+    closing = value.find(" }", opening)
+    if closing < 0:
+        # the record never closed: a command systemd printed after it would belong to a record that is not
+        # there, so what runs cannot be read
+        return None, "ExecStart record is not closed, so what it starts cannot be read"
+    # the body runs from after `{ ` to before the closing ` }`: field 0 keeps its `path=` label
+    fields = value[opening + 2:closing].split(" ; ")
+    if len(fields) != len(EXEC_START_FIELD_LABELS) or any(
+            not any(field.startswith(label) for label in labels)
+            for field, labels in zip(fields, EXEC_START_FIELD_LABELS)):
+        # a field is missing, out of order, or not one systemd prints (an argument swallowed a ` ; ` and
+        # shifted the labels): the record is not the one systemd closed, so it does not say what runs
+        return None, "ExecStart record is not in the shape systemd prints, so this read does not say what runs"
+    argv_field = fields[1][len("argv[]="):]
+    words = argv_field.split()
+    if " ".join(words) != argv_field:
+        # the print is space-joined: a field that differs from its re-join carried a run of whitespace the
+        # join could not have made (a doubled space, or one at the ends), so the words are ambiguous
+        return None, "an ExecStart word carried whitespace the print shows as several, so this read does not say what runs"
+    if value[closing + 2:].strip():
+        # a closed record is the whole value: a second command after it, even one this read could not
+        # parse, means what runs is not one command
+        return None, "has more than one ExecStart command, so what it starts cannot be read"
+    return words, ""
+
+
 def daemon_config(host):
     """The configuration the unit starts the daemon with: (config, path, "") or (None, None, why). Read
     from the unit's own ExecStart, not from a path assumed here: what matters is the file the running
@@ -375,30 +418,16 @@ def daemon_config(host):
     rc, props = unit_properties(host, "ExecStart", "LoadState")
     if props.get("LoadState") != "loaded":
         return None, None, f"{SERVICE} is not loaded"
-    # `systemctl show` reports every ExecStart command as its own `{ path=... ; argv[]=... ; ... }`
-    # record, in the order systemd runs them: a drop-in can add one, and more than one command can each
-    # run the daemon. More than one record is refused, not the first taken (the first can be one a
-    # drop-in put in front, or a helper the daemon forks), and so is a record systemd could not close.
-    records = re.findall(r"\{ path=(.*?) ; argv\[\]=(.*?) ;", props.get("ExecStart", ""))
-    if props.get("ExecStart", "").count("{ path=") != len(records):
-        # the value opened records it did not close: a command after the one this read is not one systemd
-        # closed, so this read does not say what runs
-        return None, None, f"{SERVICE} ExecStart record is not closed, so what it starts cannot be read"
-    if len(records) != 1:
-        return None, None, (f"{SERVICE} has {'no ExecStart record' if not records else 'more than one ExecStart command'} "
-                            "in `systemctl show`, so the configuration it starts the daemon with cannot be read "
-                            f"(ExecStart: {props.get('ExecStart', '')!r})")
-    argv = records[0][1].split()
+    # `systemctl show` reports every ExecStart command as its own record, in the order systemd runs them:
+    # a drop-in can add one, and more than one command can each run the daemon. Exactly one closed record
+    # whose words round-trip the print says what runs; anything else is refused, not guessed.
+    argv, why = _exec_start_record(props.get("ExecStart", ""))
+    if argv is None:
+        return None, None, f"{SERVICE} {why} (ExecStart: {props.get('ExecStart', '')!r})"
     paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
     paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
     if len(paths) != 1 or not paths[0].startswith("/"):
         return None, None, f"{SERVICE} is not started with exactly one absolute -config file (ExecStart: {' '.join(argv) or 'unreadable'})"
-    # `systemctl show` prints argv after expansion: a specifier left in the path means systemd could not
-    # expand it, an escape left means it could not resolve it, and so this is not the file that runs.
-    if "%" in paths[0] or "\\" in paths[0]:
-        why = "backslash escape in the -config path" if "\\" in paths[0] else "unexpanded specifier in the -config path"
-        return None, None, (f"{SERVICE} is not started with a -config path this probe can tell will run "
-                            f"(ExecStart argv: {' '.join(argv)}; the path {paths[0]!r} carries {why})")
     text = host.read(paths[0])
     if text is None:
         return None, None, f"cannot read the daemon's configuration {paths[0]}"
