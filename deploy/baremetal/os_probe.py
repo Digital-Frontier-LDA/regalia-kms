@@ -375,12 +375,30 @@ def daemon_config(host):
     rc, props = unit_properties(host, "ExecStart", "LoadState")
     if props.get("LoadState") != "loaded":
         return None, None, f"{SERVICE} is not loaded"
-    found = re.search(r"argv\[\]=(.*?) ;", props.get("ExecStart", ""))
-    argv = found.group(1).split() if found else []
+    # `systemctl show` reports every ExecStart command as its own `{ path=... ; argv[]=... ; ... }`
+    # record, in the order systemd runs them: a drop-in can add one, and more than one command can each
+    # run the daemon. More than one record is refused, not the first taken (the first can be one a
+    # drop-in put in front, or a helper the daemon forks), and so is a record systemd could not close.
+    records = re.findall(r"\{ path=(.*?) ; argv\[\]=(.*?) ;", props.get("ExecStart", ""))
+    if props.get("ExecStart", "").count("{ path=") != len(records):
+        # the value opened records it did not close: a command after the one this read is not one systemd
+        # closed, so this read does not say what runs
+        return None, None, f"{SERVICE} ExecStart record is not closed, so what it starts cannot be read"
+    if len(records) != 1:
+        return None, None, (f"{SERVICE} has {'no ExecStart record' if not records else 'more than one ExecStart command'} "
+                            "in `systemctl show`, so the configuration it starts the daemon with cannot be read "
+                            f"(ExecStart: {props.get('ExecStart', '')!r})")
+    argv = records[0][1].split()
     paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
     paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
     if len(paths) != 1 or not paths[0].startswith("/"):
         return None, None, f"{SERVICE} is not started with exactly one absolute -config file (ExecStart: {' '.join(argv) or 'unreadable'})"
+    # `systemctl show` prints argv after expansion: a specifier left in the path means systemd could not
+    # expand it, an escape left means it could not resolve it, and so this is not the file that runs.
+    if "%" in paths[0] or "\\" in paths[0]:
+        why = "backslash escape in the -config path" if "\\" in paths[0] else "unexpanded specifier in the -config path"
+        return None, None, (f"{SERVICE} is not started with a -config path this probe can tell will run "
+                            f"(ExecStart argv: {' '.join(argv)}; the path {paths[0]!r} carries {why})")
     text = host.read(paths[0])
     if text is None:
         return None, None, f"cannot read the daemon's configuration {paths[0]}"
