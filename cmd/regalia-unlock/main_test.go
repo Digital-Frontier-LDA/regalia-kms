@@ -701,7 +701,7 @@ func TestOnlyARestrictedP256AttestationKeyIsAccepted(t *testing.T) {
 }
 
 func validConfig(peers ...*fakePeer) *bootConfig {
-	config := &bootConfig{Schema: bootSchema, NodeID: "alder", Device: "/dev/disk/by-partlabel/root", PCRs: []int{7, 11}}
+	config := &bootConfig{Schema: bootSchema, NodeID: "alder", Device: testRootDevice, PCRs: []int{7, 11}}
 	for _, peer := range peers {
 		config.Peers = append(config.Peers, peer.pin())
 	}
@@ -716,7 +716,7 @@ func TestTheBootConfigurationIsRefusedUnlessExact(t *testing.T) {
 	for reason, change := range map[string]func(*bootConfig){
 		"schema must be":                         func(c *bootConfig) { c.Schema = "v0" },
 		"node_id is not a node ID":               func(c *bootConfig) { c.NodeID = "Alder" },
-		"device must be a plain path":            func(c *bootConfig) { c.Device = "/dev/sda3; reboot" },
+		"device must be /dev/disk/by-uuid/":      func(c *bootConfig) { c.Device = "/dev/sda3; reboot" },
 		"pcrs must be an ascending list":         func(c *bootConfig) { c.PCRs = []int{11, 7} },
 		"pcrs must be an ascending list of PCR":  func(c *bootConfig) { c.PCRs = []int{7, 7} },
 		"pcrs must be an ascending list of PCR ": func(c *bootConfig) { c.PCRs = []int{24} },
@@ -903,7 +903,7 @@ func TestTheTransportIsOneBoundedRequestPerConnection(t *testing.T) {
 func newUnlocker(t *testing.T, directory string, log io.Writer, peers ...*fakePeer) *unlocker {
 	t.Helper()
 	paths, _ := pathsOf(t, tokensFor(peers...))
-	return &unlocker{config: configFor(peers...), o: options{sessionDir: directory, askDir: askpass.Dir, requestID: askpass.RootID, volume: "/dev/mapper/root"}, paths: paths,
+	return &unlocker{config: configFor(peers...), o: options{sessionDir: directory, askDir: askpass.Dir, requestID: askpass.RequestID(testRootDevice), volume: "/dev/mapper/root"}, paths: paths,
 		local: bytes.Repeat([]byte{0x11}, 32), boot: testSession(t), dial: dialer(peers...), quote: noQuote,
 		sleep: func(time.Duration) {}, out: io.Discard, diagnostics: log}
 }

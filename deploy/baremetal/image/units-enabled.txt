@@ -42,7 +42,7 @@ chronyd.service | chrony.service | chrony's own Alias=: the name chrony's tools 
 timers.target | apt-daily.timer | no apt sources in the image: a host is updated by a new image, never by apt (#61)
 timers.target | apt-daily-upgrade.timer | as apt-daily.timer
 timers.target | dpkg-db-backup.timer | the dpkg database is the image's, read-only in /usr (/usr/lib/sysimage/dpkg, owner decision q-18): nothing to back up on /var
-timers.target | fstrim.timer | /var is a LUKS2 volume opened without discards (90regalia-unlock's crypttab), so a trim would only fail; /usr is read-only
+timers.target | fstrim.timer | /var is a LUKS2 volume opened without discards (regalia-cryptsetup-generator's unit), so a trim would only fail; /usr is read-only
 
 [per-host]
 # What THIS host runs once its own state is there (regalia-kms-r1s.8). / is a tmpfs and /etc is made from the image at

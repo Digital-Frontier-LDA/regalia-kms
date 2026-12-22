@@ -225,8 +225,8 @@ fi
 case " $taking " in *" systemd-journald.service "*) ;; *) echo "unlock-boot-qemu: the check found no credential-taking unit (journald):$taking"; exit 2 ;; esac
 echo "units that take credentials, each reset last:$taking systemd-cryptsetup@.service"
 rm -rf "$ROOT/tmp/ird"
-chroot "$ROOT" lsinitrd -f etc/crypttab /boot/initrd.e2e | grep -v '^#' > "$W/crypttab.txt"
-cmp -s "$W/crypttab.txt" <(grep -v '^#' deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab) \
+chroot "$ROOT" lsinitrd -f etc/crypttab /boot/initrd.e2e | { grep -v '^#' || true; } > "$W/crypttab.txt"
+cmp -s "$W/crypttab.txt" <(grep -v '^#' deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab || true) \
   || { cat "$W/crypttab.txt"; echo "unlock-boot-qemu: the initrd's crypttab is not the module's"; exit 2; }
 
 echo "### the guest's /usr, as the host image's (#61 K61V-4): / a tmpfs, /usr a verity image, /etc from /usr's factory copy"

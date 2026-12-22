@@ -51,7 +51,7 @@
 /etc/ld.so.conf | the package default; elfclosure.py reads it on the build tree
 /etc/apparmor.d | the daemon's profile (build-rootfs.sh installs usr.sbin.regalia-kms) and the packages' profiles; loaded by apparmor.service AFTER the factory copy (units/apparmor.service.d/regalia-etc.conf)
 /etc/polkit-1/rules.d | holds no rules file: 50-regalia-kms-pcscd.rules is the same on every host and is the image's, installed by build-rootfs.sh under /usr/share/polkit-1/rules.d, where verity covers it (regalia-kms-r1s.9; e2e/etc-factory.sh and OnQemuVerity check it); os_probe reads it there and refuses any rules file here (one of the same name would shadow it)
-/etc/crypttab | the image's own (Debian's, empty); the volume is opened by the INITRD's crypttab (90regalia-unlock: PARTLABEL=regalia-root, nothing per host); host_probe reads /etc/crypttab and must read the initrd's: K61V-3/-4's
+/etc/crypttab | the image's own (Debian's, empty); the volume is opened in the INITRD by regalia-cryptsetup-generator's unit (90regalia-unlock; its crypttab has no active entry); host_probe reads /etc/crypttab and must read the initrd's: K61V-3/-4's
 /etc/initrd-release | only in the initrd; regalia-boot-session's ConditionPathExists=! tells the two apart
 /etc/systemd/tpm2-pcr-signature.json | never written: systemd-stub puts the UKI's into /run/systemd; signkey and seal-hsm-pin.sh read the first of /run, /etc, /usr
 /etc/systemd/system/regalia-sync.service | not written on a node: owner.py's NODE_MARKS refuses to run where the unit exists, the image's is /usr/lib/systemd/system
