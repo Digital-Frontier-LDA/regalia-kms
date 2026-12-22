@@ -274,10 +274,13 @@ def usr_device_missing(said, roothash, booted):
     boot fails exactly as on main), the three earlier lines -- the absent-PARTUUID timeout and the veritysetup
     dependency failure among them -- are all present in order, the place it would hold shows exactly that cut
     (USR_TRUNCATED_LINE, strictly between the third line and the first "Reached target emergency.target"; the cut
-    marks a gap, and one gap can hide more than one line), the console shows no line naming sysroot-usr.mount other
-    than the failure itself (a /usr that was Mounted or Mounting came up, in whole or in part) and the window the
-    gap holds shows no "Failed to start" line and no "Dependency failed" line but the designed failure's own
-    (a different unit's failure), and the boot still fails BECAUSE the /usr never came (the emergency target
+    marks a gap, and one gap can hide more than one line), /usr never arrived (no "Found device dev-mapper-usr.device",
+    no "Mounting" or "Mounted" for sysusr-usr.mount or sysroot-usr.mount, and no line naming sysroot-usr.mount other
+    than the failure's own two lines, the dependency failure and its "Job ... failed with result 'dependency'"),
+    and the window the gap holds shows no "Failed to start", no "Failed with result", no "Job <unit>/start failed
+    with result" of a unit outside the failure's own chain, no "Timed out waiting for device", and no "Dependency
+    failed for" line but the designed failure's own (a different unit's failure), and the boot still fails BECAUSE
+    the /usr never came (the emergency target
     reached, then the reboot, judged as rebooted_by_itself judges one: never at the test's time limit, and the
     recorder's lines taken out first). Every other absence, and a line present anywhere out of order, still fails."""
     if roothash[:32] == booted[:32] and roothash[32:] == booted[32:]:
@@ -314,21 +317,36 @@ def usr_device_missing(said, roothash, booted):
                                                       # target is outside the place the fourth line would hold. The
                                                       # line was lost to something else, or never came.
     # one gap can hide more than one line, so nothing in the console may stand against the inference that the lost
-    # line was the /usr mount's failure. Contrary evidence, each right for this boot (the /usr absent, so the mount
-    # never came up, and the only units that fail for its absence are the three below):
-    for line in said.splitlines():                    # (a) any line naming sysroot-usr.mount other than the failure
-        if ("sysroot-usr.mount" in line               # itself (its own journal line was the one lost in the gap): a
-           and "Dependency failed for sysroot-usr.mount" not in line):
-            return [usr_line]                         # mount that succeeded ("Mounted ...") or was attempted
-                                                      # ("Mounting ..."), or anything else that names the unit, is
-                                                      # evidence the /usr came
-    window = said[at:emergency]                       # (b) a "Failed to start" or "Dependency failed" line in the
-    depfail_units = ("systemd-veritysetup@usr.service", "sysusr-usr.mount", "sysroot-usr.mount")  # the three
-    for line in window.splitlines():                  # expected "Dependency failed" lines: the veritysetup on the usr,
-        if "Failed to start " in line:                # and the two mounts on it (sysusr-usr and sysroot-usr)
-            return [usr_line]                         # the designed boot fails by dependency and timeout, so it has
-                                                      # no "Failed to start" of its own: one in the window is a
-                                                      # different unit's failure
+    # line was the /usr mount's failure. /usr absent means it never arrived, and that shows wherever it stands:
+    if "Found device dev-mapper-usr.device" in said:
+        return [usr_line]                             # the mapper device found: the /usr came up
+    for line in said.splitlines():                    # (a) a mount on the /usr came up, in whole or in part (the
+        if ("Mounted sysusr-usr.mount" in line or     # initrd mounts /usr at /sysusr/usr FIRST, and only then at
+           "Mounting sysusr-usr.mount" in line        # /sysroot/usr): a "Mounted" or "Mounting" line for either
+           or ("sysroot-usr.mount" in line            # mount, and any other line naming sysroot-usr.mount besides
+               and "Dependency failed for sysroot-usr.mount" not in line  # the failure's own two lines (the
+               and "sysroot-usr.mount: Job sysroot-usr.mount/start failed with result 'dependency'." not in line)):
+            return [usr_line]                         # dependency failure, its journal line lost in the gap, and the
+                                                      # Job line that goes with it) is evidence the /usr came
+    window = said[at:emergency]                       # (b) and the window the gap holds shows no failure but the
+    depfail_units = ("systemd-veritysetup@usr.service", "sysusr-usr.mount", "sysroot-usr.mount",  # the units the
+                     "systemd-fsck-usr.service", "initrd-usr-fs.target", "veritysetup.target")  # designed failure
+    for line in window.splitlines():                  # fails for its /usr being absent: the veritysetup on it and
+        if "Failed to start " in line:                # the verity target it joins, the fsck on the mapper, the two
+            return [usr_line]                         # mounts on it and the initrd /usr target. The designed boot
+                                                      # fails by dependency and timeout, so it has no "Failed to
+                                                      # start" of its own: one in the window is a different
+                                                      # unit's failure
+        if "Failed with result" in line:              # the designed failure's own Job lines say "failed with result"
+            return [usr_line]                         # with a lower case: a "Failed with result" line in the window
+                                                      # is a different unit's
+        if "/start failed with result" in line:       # systemd's own Job form, lower case: the designed failure's
+            job = re.search(r"systemd\[1\]: (\S+): Job \1/start failed with result", line)  # own name only the
+            if not job or job.group(1) not in depfail_units:  # chain's units: a Job line of another unit, or one
+                return [usr_line]                     # whose unit does not stand in both places, is a different
+                                                      # failure
+        if "Timed out waiting for device" in line:    # the designed failure's two timeouts stand before the third
+            return [usr_line]                         # line: a timeout in the window is for another device
         if ("Dependency failed for " in line
            and not any(unit in line for unit in depfail_units)):
             return [usr_line]                         # a dependency failure naming a unit the designed boot never
@@ -1299,12 +1317,52 @@ class UsrDeviceMissing(unittest.TestCase):
     stand in a gap the serial console lost mid-write, where the journal's forwards and systemd's own status lines share
     a writer (regalia-kms-pset). The allowance is only for the real failure: the fourth line is passed over only when it
     stands NOWHERE in the console (anywhere, even out of order, it is there and the boot fails as on main), the cut it
-    leaves stands strictly between the third line and the first emergency target, nothing in the console stands against
-    it (a /usr that was Mounted or Mounting, or another unit's "Failed to start" / "Dependency failed"), and the boot
-    still ends in the emergency target and the reboot (judged as rebooted_by_itself judges one: the recorder's lines
-    taken out first, never at the test's time limit). On main the four lines are required in order with no allowance, so
-    the cases where the fourth line is genuinely absent fail on main. Each test says, by reading head (3d7c8ea0) and
-    main, whether it fails at head (a new catch or fix), passes there (a guard the allowance must not break), or both."""
+    leaves stands strictly between the third line and the first emergency target, /usr never arrived (no "Found device
+    dev-mapper-usr.device", no "Mounting" or "Mounted" for the mounts on it, and no line naming sysroot-usr.mount other
+    than the failure's own two lines), the window the gap holds shows no failure of another unit (a "Failed to start",
+    a "Failed with result", a "Job <unit>/start failed with result" of a unit outside the chain, another device's
+    "Timed out waiting for device", or a "Dependency failed" of a unit the designed failure never fails), and the
+    boot still ends in the emergency target and the reboot (judged as rebooted_by_itself judges one: the recorder's
+    lines taken out first, never at the test's time limit). On main the
+    four lines are required in order with no allowance, so the cases where the fourth line is genuinely absent fail on
+    main. Each test says, by reading 3d7c8ea0, 1df4b39b and main, whether it fails there (a new catch or fix) or passes
+    (a guard the allowance must not break)."""
+
+    # the hosted run's console, its last 29 lines (lines 230-258 of the run's log) verbatim, escape bytes and CR LF
+    # kept: the wrong-usrhash boot the allowance exists for -- the three earlier lines in order, the fourth (the /usr
+    # mount's failure) lost in the cut, the designed failure's own consequence lines around the cut, and the boot's
+    # end in the emergency target and the reboot
+    HOSTED = (
+        "[   91.518994] systemd[1]: \x1b[0;1;38:5:185mdev-disk-by\\x2dpartuuid-b892d232\\x2dd2a9\\x2d0f61\\x2d19f7\\x2dc4af2e48db00.device: Job dev-disk-by\\x2dpartuuid-b892d232\\x2dd2a9\\x2d0f61\\x2d19f7\\x2dc4af2e48db00.device/start timed out.\x1b[0m\r\n"
+        "[   91.519135] systemd[1]: \x1b[0;1;31mTimed out waiting for device dev-disk-by\\x2dpartuuid-b892d232\\x2dd2a9\\x2d0f61\\x2d19f7\\x2dc4af2e48db00.device - /dev/disk/by-partuuid/b892d232-d2a9-0f61-19f7-c4af2e48db00.\x1b[0m\r\n"
+        "[   91.519498] systemd[1]: \x1b[0;1;38:5:185mDependency failed for systemd-veritysetup@usr.service - Integrity Protection Setup for usr.\x1b[0m\r\n"
+        "[   91.519899] systemd[1]: \x1b[0;1;38:5:185mDependency failed for veritysetup.target - Local Verity Protected Volumes.\x1b[0m\r\n"
+        "[   91.522369] systemd[1]: \x1b[0;1;39mveritysetup.target: Job veritysetup.target/start failed with result 'dependency'.\x1b[0m\r\n"
+        "[   91.522702] systemd[1]: \x1b[0;1;39msystemd-veritysetup@usr.service: Job systemd-veritysetup@usr.service/start failed with result 'dependency'.\x1b[0m\r\n"
+        "[   91.523086] systemd[1]: \x1b[0;1;39mdev-disk-by\\x2dpartuuid-b892d232\\x2dd2a9\\x2d0f61\\x2d19f7\\x2dc4af2e48db00.device: Job dev-disk-by\\x2dpartuuid-b892d232\\x2dd2a9\\x2d0f61\\x2d19f7\\x2dc4af2e48db00.device/start failed with result 'timeout'.\x1b[0m\r\n"
+        "[   91.523458] systemd[1]: \x1b[0;1;38:5:185mdev-mapper-usr.device: Job dev-mapper-usr.device/start timed out.\x1b[0m\r\n"
+        "[   91.523838] systemd[1]: \x1b[0;1;31mTimed out waiting for device dev-mapper-usr.device - /dev/mapper/usr.\x1b[0m\r\n"
+        "[   91.527684] systemd[1]: \x1b[0;1;38:5:185mDependency failed for systemd-fsck-usr.service - File System Check on /dev/mapper/usr.\x1b[0m\r\n"
+        "[   91.528420] systemd[1]: \x1b[0;1;38:5:185mDependency failed for sysusr-usr.mount - /sysusr/usr.\x1b[0m\r\n"
+        "[   91.528807] systemd[1]: \x1b[0;1;38:5:185mDependency failed for initrd-usr-fs.target - Initrd /usr File System.\x1b[0m\r\n"
+        "[   91.529201] systemd[1]: \x1b[0;1;39minitrd-usr-fs.target: Job initrd-usr-fs.target/start failed with result 'dependency'.\x1b[0m\r\n"
+        "[   91.529226] systemd[1]: initrd-usr-fs.target: Triggering OnFailure= dependencies.\r\n"
+        "[   91.529581] systemd[1]: [   91.580713] systemd[1]: systemd-ask-password-console.service: Deactivated successfully.\r\n"
+        "[   91.593912] systemd[1]: Stopped systemd-ask-password-console.service - Dispatch Password Requests to Console.\r\n"
+        "[   91.597106] systemd[1]: systemd-ask-password-console.path: Deactivated successfully.\r\n"
+        "[   91.599542] systemd[1]: Stopped systemd-ask-password-console.path - Dispatch Password Requests to Console Directory Watch.\r\n"
+        "[   91.603010] systemd[1]: Started emergency.service - Emergency Shell.\r\n"
+        "[   91.605071] systemd[1]: Reached target emergency.target - Emergency Mode.\r\n"
+        "[   91.607198] systemd[1]: Mounted sysroot.mount - /sysroot.\r\n"
+        "[   91.609142] systemd[1]: Reached target initrd-root-fs.target - Initrd Root File System.\r\n"
+        "REGALIA-E2E-NOSHELL initrd=none\r\n"
+        "REGALIA-E2E-NOSHELL initrd=none\r\n"
+        "REGALIA-E2E-NOSHELL initrd=none\r\n"
+        "REGALIA-E2E-NOSHELL initrd=none\r\n"
+        "Warning: Boot has failed. To debug this issue add \"rd.shell rd.debug\" to the kernel command line.\r\n"
+        "Rebooting.\r\r\n"
+        "[   96.638705] reboot: Restarting system\r\n"
+    )
 
     BOOTED = "a1" * 32
     ROOT = "b1" + "a1" * 31                        # a verity root hash is 32 bytes (64 hex); one byte of its first
@@ -1370,6 +1428,20 @@ class UsrDeviceMissing(unittest.TestCase):
         self.assertIn("Reached target emergency.target", said)
         self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [])
 
+    def test_the_hosted_console_still_proves_it(self):
+        # the hosted run's console, its last 29 lines (HOSTED) verbatim, escape bytes and CR LF kept: the CI run the
+        # allowance exists for. The three earlier lines stand in order, the fourth (the /usr mount's failure) stands
+        # nowhere, the cut stands strictly between the third and the emergency target, and the boot ends in the target
+        # and the reboot. The lines around the cut are the designed failure's own consequences: the "Dependency
+        # failed" of the fsck, the sysusr-usr mount and the initrd /usr target on the absent /usr, the Job line that
+        # goes with them, and the ask-password stopping. PASSES at 3d7c8ea0 (no check of the window's content there)
+        # and FAILS at 1df4b39b (the window scan rejects the designed failure's own "Dependency failed" lines of
+        # systemd-fsck-usr.service and initrd-usr-fs.target) -- the false failure this round fixes.
+        self.assertNotIn(self.lines()[3], self.HOSTED)                      # the /usr mount's line is genuinely absent
+        self.assertIsNotNone(USR_TRUNCATED_LINE.search(self.HOSTED))        # the cut between the third line and the
+                                                                           # emergency target
+        self.assertEqual(usr_device_missing(self.HOSTED, self.ROOT, self.BOOTED), [])
+
     def test_a_lost_line_without_the_cut_fails(self):
         # the same console with the truncated line removed and the sysroot line removed: the fourth line is gone, but
         # its place shows no cut, so it was lost to something else (or never came). The boot is REJECTED on main (the
@@ -1408,17 +1480,77 @@ class UsrDeviceMissing(unittest.TestCase):
         self.assertNotEqual(usr_device_missing(out_of_order, self.ROOT, self.BOOTED), [])
         self.assertEqual(usr_device_missing(self.build(proof=(0, 1, 2, 3)), self.ROOT, self.BOOTED), [])
 
-    def test_a_mounted_usr_then_another_failure_fails(self):
-        # Console A of the review: the /usr WAS mounted ("Mounted sysroot-usr.mount") and the boot then failed on
-        # another unit ("Failed to start other.service"), with a cut in the window. Head (3d7c8ea0) excuses the absent
-        # fourth line on any cut in the window and never looks for evidence against it, so it returns [] (the boot
-        # PASSES) -- this is the regression. Rejected here: the "Mounted sysroot-usr.mount" line names the mount in
-        # anything but its own dependency failure, contrary evidence the /usr came (the designed failure says it
-        # failed). Main rejects it too (the fourth line is absent).
+    def test_a_mounted_sysroot_usr_mount_is_contrary_evidence_fails(self):
+        # the /usr WAS mounted at /sysroot/usr ("Mounted sysroot-usr.mount") and the fourth line was lost in a cut:
+        # the line names the mount in anything but its own failure, contrary evidence the /usr came (the designed
+        # failure says it failed). FAILS at 3d7c8ea0 (no contrary-evidence check there, returns []) and PASSES at
+        # 1df4b39b (check (a) rejects it). Main rejects it too (the fourth line is absent). One contrary line per
+        # case: this is the mounted mount, split from the round 3 test that held it with a "Failed to start" line.
         said = self.build(proof=(0, 1, 2), truncated=True,
-                          extra=("Mounted sysroot-usr.mount - /sysroot/usr.",
-                                 "Failed to start other.service - Another unit."))
+                          extra=("Mounted sysroot-usr.mount - /sysroot/usr.",))
         self.assertIn("Mounted sysroot-usr.mount", said)
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_another_units_failed_to_start_is_contrary_evidence_fails(self):
+        # the same cut, with the boot then failing on another unit ("Failed to start other.service") in the window.
+        # FAILS at 3d7c8ea0 (no window "Failed to start" check there, returns []) and PASSES at 1df4b39b (the window
+        # scan rejects it). Main rejects it too. One contrary line per case: this is the window's "Failed to start",
+        # split from the round 3 test that held it with a "Mounted sysroot-usr.mount" line.
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Failed to start other.service - Another unit.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_found_usr_device_and_a_mounted_sysusr_usr_are_contrary_evidence_fails(self):
+        # Console C of the review: the /usr DID arrive -- the mapper device was found and /usr was mounted at
+        # /sysusr/usr (the initrd's FIRST mount for it, the one the fourth line is the failure of) -- while the fourth
+        # line was lost in a cut. No line names sysroot-usr.mount, so 1df4b39b's check (a) never sees it, and neither
+        # 3d7c8ea0 (no contrary-evidence check) nor 1df4b39b looks for the /usr arriving at the device or the
+        # sysusr-usr mount: both return [] (the boot PASSES) -- the false pass this round fixes. Rejected here: "Found
+        # device dev-mapper-usr.device" stands in the console, and "Mounted sysusr-usr.mount" does. Main rejects it
+        # too (the fourth line is absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Found device dev-mapper-usr.device - /dev/mapper/usr.",
+                                 "Mounted sysusr-usr.mount - /sysusr/usr."))
+        self.assertIn("Found device dev-mapper-usr.device", said)
+        self.assertIn("Mounted sysusr-usr.mount", said)
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_foreign_dependency_failure_in_the_gap_fails(self):
+        # a "Dependency failed for" line of a unit the designed failure never fails (other.service), standing in the
+        # gap: another failure, not the /usr's absence. FAILS at 3d7c8ea0 (no window check there, returns []) and
+        # PASSES at 1df4b39b (the window scan rejects it). Main rejects it too (the fourth line is absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Dependency failed for other.service - Another unit.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_failed_with_result_line_in_the_gap_fails(self):
+        # a "Failed with result" line of another unit in the gap. The designed failure's own Job lines say "failed
+        # with result" with a lower case (the hosted console's), so the upper case stands as a different unit's
+        # failure. FAILS at 3d7c8ea0 and at 1df4b39b (neither judges the window's "Failed with result" lines, both
+        # return []) -- the window check this round adds. Main rejects it (the fourth line is absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("other.service: Failed with result 'exit-code'.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_foreign_job_failed_with_result_line_in_the_gap_fails(self):
+        # a "Job <unit>/start failed with result" line (lower case, systemd's own form) of a unit the designed
+        # failure never fails (other.service), standing in the gap. The designed failure's own Job lines name only
+        # its chain's units (in both places), so a foreign one is a different unit's failure. FAILS at 3d7c8ea0 and
+        # at 1df4b39b (neither judges the window's Job lines, both return []) -- the window check this round adds.
+        # Main rejects it (the fourth line is absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("other.service: Job other.service/start failed with result 'exit-code'.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_boot_killed_at_the_test_s_time_limit_fails(self):
+        # the fourth line is lost with a cut in the window and the emergency target is reached, but the boot did not
+        # then say "Boot has failed" and "Rebooting" -- the test's time limit killed the guest instead: it stalled
+        # rather than failing closed. Rejected here (the time-limit check) and already at 3d7c8ea0 (its reboot check)
+        # and on main (the fourth line is absent). Guards the time-limit branch, which no test held before this round.
+        said = self.build(proof=(0, 1, 2), truncated=True, reboot=False)
+        self.assertIn("Reached target emergency.target", said)
+        self.assertNotIn("Rebooting.", said)
+        said += "[the test's time limit of 120 s was reached: the guest was killed]\n"
         self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
 
     def test_the_fourth_line_standing_before_the_third_fails(self):
