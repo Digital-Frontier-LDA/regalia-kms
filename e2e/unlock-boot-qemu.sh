@@ -65,6 +65,10 @@
 #   boot 7  A COMMAND LINE FROM SMBIOS (io.systemd.stub.kernel-cmdline-extra, switching credential import
 #           back on, and an extra unit): either the stub ignores it, or PCR 12 moves and the peers refuse;
 #           nothing planted runs.
+#   boot 7b A SECOND DISK UNDER THE ROOT'S LUKS2 UUID, two boots. 7b-plant: it alone answers to the UUID and must be
+#           refused with no prompt, nothing mapped. EXPECTED FAILURE (regalia-kms-8uuc): today the recovery prompt is
+#           held for it, and the run says so; once it is refused, the test fails until that expectation is flipped.
+#           7b-real: it is plugged in once the real disk's attach has begun; the real disk opens unattended, beside it.
 #   boot 8  NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70). The peers are unreachable; the client keeps
 #           asking, at the backoff's schedule and past its cap; after 150 s a wrong key only brings the
 #           prompt back (tries=0), and the recovery key still opens: neither systemd-cryptsetup nor the
@@ -502,6 +506,8 @@ fi
 if ! grep -q "^$TEST" <<< "$out" || ! grep -q '^Ran 1 test in ' <<< "$out" || ! grep -qx 'OK' <<< "$out"; then
   echo "unlock-boot-qemu: the boot test did not run"; exit 1
 fi
+# a boot let through as an expected failure is said again here, so that the summary below does not hide it
+grep '^expected failure: ' <<< "$out" || true
 # The initrd's actual module payload and preload entry must belong to the UKI kernel just booted.
 python3 -BEs e2e/tests/image-esp-content.py "$W/initrd-build" --kernel "$KVER"
 [ "$CASES" = verity ] && { echo "unlock-boot-qemu: the verity /usr's boots passed (enrolment and the installer's firmware entry, an entry with options refused, the proof on every boot, the exporter configured and its mTLS probes (trusted, missing and wrong-CA clients), the unconfigured boot (the exporter skipped, no listener, no start limit), the per-host units started after the reboot and gated without their files (the KMS refusing with no firewall), a wrong usrhash, a tampered block, A/B and the fallback, a broken factory /etc)"; exit 0; }
