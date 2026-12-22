@@ -866,8 +866,8 @@ func TestTheLUKS2HeaderIsReadFromTheDiskAndItsNewerValidCopyIsUsed(t *testing.T)
 
 // editCipher is what e2e/lib/luks2edit.py does to build the (b) plant: change the data segment's cipher - its
 // "encryption" field, the one a real LUKS2 segment carries - in BOTH header copies and recompute both unkeyed
-// checksums. Mirrored here copy for copy so the test is self-contained and proves the same thing the builder does:
-// the edited two-copy header is read back by the production parser (readLUKSHeader, as luksMetadata chooses the
+// checksums. It is a second implementation of that edit, not the Python one: the bytes of the two are not compared.
+// The edited two-copy header is read back by the production parser (readLUKSHeader, as luksMetadata chooses the
 // copy) and must still be accepted, with only the cipher field - and the checksums it forces - changed.
 func editCipher(t *testing.T, image []byte, newCipher string) ([]byte, string) {
 	t.Helper()
@@ -886,8 +886,18 @@ func editCipher(t *testing.T, image []byte, newCipher string) ([]byte, string) {
 		if err := json.Unmarshal(area[:end], &meta); err != nil {
 			t.Fatal(err)
 		}
-		segment := meta["segments"].(map[string]any)["0"].(map[string]any)
-		oldCipher := segment["encryption"].(string)
+		segments, ok := meta["segments"].(map[string]any)
+		if !ok {
+			t.Fatal("the metadata has no segments object")
+		}
+		segment, ok := segments["0"].(map[string]any)
+		if !ok {
+			t.Fatal("the metadata has no segments.0 object")
+		}
+		oldCipher, ok := segment["encryption"].(string)
+		if !ok {
+			t.Fatal("segments.0 has no encryption field (or it is not a string)")
+		}
 		if offset == 0 {
 			old = oldCipher
 		} else if oldCipher != old {
@@ -930,8 +940,7 @@ func TestTheEditedLUKS2HeaderStillParses(t *testing.T) {
 	if old != rootCipher {
 		t.Fatalf("the original cipher was %q, not %s", old, rootCipher)
 	}
-	// the production parser still accepts it, and it reads the edited cipher: the header cryptsetup would open is
-	// the one we built
+	// the production parser still accepts it, and it reads the edited cipher
 	parsed, err := luksMetadata(bytes.NewReader(edited))
 	if err != nil {
 		t.Fatalf("the edited header did not parse: %v", err)
@@ -961,7 +970,15 @@ func TestTheEditedLUKS2HeaderStillParses(t *testing.T) {
 	if err := json.Unmarshal(parsed, &restored); err != nil {
 		t.Fatal(err)
 	}
-	restored["segments"].(map[string]any)["0"].(map[string]any)["encryption"] = rootCipher
+	restoredSegments, ok := restored["segments"].(map[string]any)
+	if !ok {
+		t.Fatal("the parsed metadata has no segments object")
+	}
+	restoredSegment, ok := restoredSegments["0"].(map[string]any)
+	if !ok {
+		t.Fatal("the parsed metadata has no segments.0 object")
+	}
+	restoredSegment["encryption"] = rootCipher
 	restoredJSON, _ := json.Marshal(restored)
 	originalJSON, _ := json.Marshal(rootMetadata(t))
 	if !bytes.Equal(restoredJSON, originalJSON) {

@@ -66,15 +66,16 @@
 #           nothing planted runs.
 #   boots 7c-e  A PLANT (regalia-kms-8uuc). The real root is DISPLACED (its LUKS2 UUID changed, restored
 #           after) so the only disk carrying the enrolled UUID is a plant attached second:
-#           (7c) a fresh LUKS2 formatted exactly as the installer, the attacker's own passphrase typed at
-#           the recovery prompt; (7d) the real header with its data segment's cipher edited to the
-#           kernel's pass-through (the checksums recomputed, e2e/lib/luks2edit.py) and the attacker's data
-#           in the segment; (7e) the real header unmodified, the data garbage. 7c is a STRICT EXPECTED
-#           FAILURE (records "expected failure: regalia-kms-8uuc: ..."): the plant is the guard's shape, so
+#           (7c) a fresh LUKS2 formatted as the installer does (but for the KDF, which the shape guard does
+#           not check), the attacker's own passphrase typed at the recovery prompt; (7d) the real header
+#           with its data segment's cipher edited to the kernel's pass-through (the checksums recomputed,
+#           e2e/lib/luks2edit.py) and the attacker's data in the segment; (7e) the real header unmodified,
+#           the data garbage. 7c is a STRICT EXPECTED FAILURE (records "expected failure: regalia-kms-8uuc: ..."): the plant is the guard's shape, so
 #           only 8uuc's identity check could refuse it - it asserts the unsafe outcome (the plant's /var)
 #           and fails loudly when the safe one is observed. 7d is a plain pass: the shape guard refuses the
-#           null cipher before attach (no key, no attach, no mapping, no root, no peer ALLOW, emergency
-#           reboot). 7e is a plain pass of the accepted residual: the key opens the noise, the mapping's
+#           null cipher before attach, and the test stops the guest there (no key, no attach, no mapping,
+#           no root; no attempt at the peers ended before the refusal, and none gave an ALLOW). 7e is a
+#           plain pass of the accepted residual: the key opens the noise, the mapping's
 #           slave is the plant, the /var mount fails (denial of service, not a chosen /var).
 #   boot 8  NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70). The peers are unreachable; the client keeps
 #           asking, at the backoff's schedule and past its cap; after 150 s a wrong key only brings the
@@ -505,6 +506,11 @@ fi
 # (the test prints each boot's console digest between its name and its "ok", so the two are not on one line)
 if ! grep -q "^$TEST" <<< "$out" || ! grep -q '^Ran 1 test in ' <<< "$out" || ! grep -qx 'OK' <<< "$out"; then
   echo "unlock-boot-qemu: the boot test did not run"; exit 1
+fi
+# regalia-kms-8uuc: the summary below names boot 7c's recorded expected failure, so its line must have been printed (the
+# verity /usr's boots have no boot 7c)
+if [ "$CASES" != verity ] && ! grep -q '^expected failure: regalia-kms-8uuc: 7c-' <<< "$out"; then
+  echo "unlock-boot-qemu: the expected failure of regalia-kms-8uuc (boot 7c) was not recorded"; exit 1
 fi
 # The initrd's actual module payload and preload entry must belong to the UKI kernel just booted.
 python3 -BEs e2e/tests/image-esp-content.py "$W/initrd-build" --kernel "$KVER"

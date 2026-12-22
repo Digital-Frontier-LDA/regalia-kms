@@ -189,6 +189,29 @@ def no_shell_but_emergency_started(test, said):
     no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
 
 
+def no_shell_when_stopped(test, said):
+    """no_shell for a boot the test stops at a refusal that also starts the initrd's emergency.target (boot 7d): whether
+    systemd's status line for emergency.service reached the console before the stop is timing, so that one whole line is
+    passed over, at most once. Every other line is judged as no_shell judges every boot."""
+    lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
+    test.assertLessEqual(lines.count(EMERGENCY_STARTED), 1, "systemd's emergency.service status line is there more than once")
+    no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
+
+
+# what the client says once an attempt at the peers has ended (cmd/regalia-unlock/agent.go): how it went, whose half it got,
+# and that it answered the request. A question still in flight prints nothing: the peers' own events say what was given
+AGENT_ASKED = re.compile(r"regalia-unlock: (?:attempt \d+: |\S+ gave its half |gave the key of )")
+
+
+def refused_before_any_attempt(test, said, refusal):
+    """The console shows `refusal`, and no line of the client about an attempt at the peers comes before it. The client runs
+    beside the attach and nothing orders one after the other, so this is read from the console, never assumed."""
+    test.assertIn(refusal, said, "the refusal is not on the console")
+    asked = AGENT_ASKED.search(said)
+    if asked:
+        test.assertLess(said.index(refusal), asked.start(), "an attempt at the peers ended before the refusal: %r" % asked.group(0))
+
+
 def usr_device_missing(said, roothash, booted):
     """What the console of a boot whose usrhash= is `roothash` lacks of the proof that it failed BECAUSE its /usr is not
     on the disk, [] when nothing (#722 review). `booted` is the root hash of the /usr that IS there: the half of
@@ -228,6 +251,29 @@ def var_owner(said):
     got a filesystem. None when the line is absent (the boot ended in the initrd, before e2e-report ran)."""
     found = re.search(r"REGALIA-E2E-VAROWNER (\S+)", said)
     return found.group(1) if found else None
+
+
+# The UUID field of a LUKS2 binary header (the LUKS2 On-Disk Format Specification's binary header, cryptsetup's packed
+# struct luks2_hdr_disk): magic [0:6), version [6:8), hdr_size [8:16), seqid [16:24), label [24:72), checksum algorithm
+# [72:104), salt [104:168), UUID [168:208), subsystem [208:256), hdr_offset [256:264).
+LUKS2_UUID = slice(168, 208)
+
+
+def header_uuid_copies(image):
+    """The UUID field, NUL-stripped, of the two LUKS2 header copies, [primary, secondary]. The secondary is at the size the
+    header itself states. Read from the raw bytes: `cryptsetup luksUUID` answers with one UUID, that of the copy it chose,
+    so it cannot say that both copies carry it."""
+    return [image[offset:offset + luks2edit.BINARY_HEADER][LUKS2_UUID].rstrip(b"\x00").decode("ascii", "replace")
+            for offset in (0, luks2edit.header_size(image))]
+
+
+def expected_failure_reason(label, owner):
+    """Why 7c's expected failure did not happen, from what var_owner returned: None is a boot that ended before the report
+    ran, which says nothing about whose /var it would have been; any other value is the safe outcome, observed."""
+    if owner is None:
+        return "%s: the boot ended before the report (no REGALIA-E2E-VAROWNER line): no outcome was observed" % label
+    return ("%s: the attacker's data is NOT on /var (owner %s): the SAFE outcome was observed: flip this expected failure, "
+            "regalia-kms-8uuc" % (label, owner))
 
 
 def initrd_unit(test, console, unit):
@@ -1042,16 +1088,61 @@ class EmergencyStarted(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     no_shell_but_emergency_started(self, self.offered(offered))
 
+    def stopped(self, console):
+        # the same console cut after emergency.service started, ending as boot() ends a guest stop_when stopped
+        head = console.rpartition("Warning: Boot has failed.")[0]
+        self.assertIn("emergency.service", CONSOLE_ESCAPE.sub("", head))
+        return head + "\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+
+    def test_a_stopped_guest_may_have_started_emergency_service_once_and_offers_no_shell(self):
+        said = self.stopped(self.HOSTED_7)
+        no_shell_when_stopped(self, said)
+        no_shell_when_stopped(self, "\n".join(line for line in said.splitlines() if CONSOLE_ESCAPE.sub("", line).strip() != EMERGENCY_STARTED))
+        for offered in ("Give root password for maintenance\r\n", EMERGENCY_STARTED + "\r\n",
+                        "[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n"):
+            with self.subTest(offered=offered):
+                with self.assertRaises(AssertionError):
+                    no_shell_when_stopped(self, said + offered)
+
+
+class RefusedBeforeAnyAttempt(unittest.TestCase):
+    """regalia-kms-8uuc (7d): the order of the shape guard's refusal and the client's own lines, read from a console."""
+
+    REFUSAL = "root volume unlock refused: LUKS2 header shape: segment cipher is not aes-xts-plain64"
+    ASKED = ("regalia-unlock: attempt 1: b (path epoch 1): no answer; asking again in 2s\r\n",
+             "regalia-unlock: b gave its half (keyslot 1); waiting for the request for /dev/mapper/root\r\n",
+             "regalia-unlock: gave the key of /dev/disk/by-uuid/x for keyslot 1, through b\r\n")
+
+    def test_the_refusal_alone_or_first_passes(self):
+        refused = "regalia-unlock: " + self.REFUSAL + "\r\n"
+        refused_before_any_attempt(self, refused, self.REFUSAL)
+        for asked in self.ASKED:
+            with self.subTest(asked=asked):
+                refused_before_any_attempt(self, refused + asked, self.REFUSAL)
+
+    def test_a_client_that_asked_first_fails(self):
+        for asked in self.ASKED:
+            with self.subTest(asked=asked):
+                with self.assertRaisesRegex(AssertionError, "before the refusal"):
+                    refused_before_any_attempt(self, asked + "regalia-unlock: " + self.REFUSAL + "\r\n", self.REFUSAL)
+
+    def test_a_console_without_the_refusal_fails(self):
+        with self.assertRaisesRegex(AssertionError, "not on the console"):
+            refused_before_any_attempt(self, "regalia-unlock: root mapping /dev/mapper/root=absent\r\n", self.REFUSAL)
+
 
 class LUKS2HeaderEdit(unittest.TestCase):
     """regalia-kms-8uuc: the plant builder's header edit, judged without a guest or root. A real LUKS2 header
     carries the enrolled UUID, keyslots and peer tokens in bytes an attacker copies; its checksum is unkeyed, so a
     copy whose data-segment cipher is edited and whose checksum recomputed is still a valid header (disk.go reads
-    only the JSON, never the cipher, so the client finds its paths). This proves luks2edit makes exactly that edit
-    on the ONE shared vector (tests/vectors/rootheader-v1.json, the real installer shape the Go tests read too): a
-    header the parser accepts, whose only changes are the cipher field (both copies) and the checksums it forces.
-    The vector is built by the editor's own builder, whose checksum is the validator's own formula, so a builder and
-    a validator that disagreed would fail here - the round-1 red that the invented shape hid."""
+    only the JSON, never the cipher, so the client finds its paths). Checked here: luks2edit makes exactly that edit on
+    the shared vector's metadata (tests/vectors/rootheader-v1.json, the installer's shape, which the Go tests read
+    too): only the cipher field (both copies) and the checksums it forces change.
+    NOT checked here: that the bytes are a header the production parser accepts. They are built and judged by the
+    editor's own builder and validator (build_header, copy_valid), so a rule wrong in both would pass. The Go tests
+    (main_test.go, rootheader_test.go) run the parser (cmd/regalia-unlock/disk.go) on bytes they build themselves from
+    the same metadata; the two editors' bytes are never compared. Boot 7d is where the initrd's guard reads this
+    editor's bytes."""
 
     _meta = None
 
@@ -1071,7 +1162,8 @@ class LUKS2HeaderEdit(unittest.TestCase):
         meta["segments"]["0"]["encryption"] = cipher
         return luks2edit.build_header(meta)
 
-    def test_the_vector_header_is_valid_as_disk_go_reads_it(self):
+    def test_the_vector_header_passes_the_editor_s_own_validation(self):
+        # header_valid restates disk.go's readLUKSHeader checks; disk.go itself does not run here
         self.assertTrue(luks2edit.header_valid(self.header()))
         self.assertEqual(luks2edit.primary_json(self.header())["segments"]["0"]["encryption"], "aes-xts-plain64")
 
@@ -1080,7 +1172,7 @@ class LUKS2HeaderEdit(unittest.TestCase):
         original = self.header()
         edited, old = luks2edit.edit_segment_cipher(original, "null")
         self.assertEqual(old, "aes-xts-plain64")
-        # both copies are still valid headers (the parser, and cryptsetup, accept them)
+        # both copies still pass the editor's own validation
         self.assertTrue(luks2edit.header_valid(edited))
         # the binary header is byte-for-byte the original apart from the 32-byte checksum field: the padding past it
         # ([480:512]) included - the UUID, size, sequence and checksum algorithm, the identity the plant must keep
@@ -1120,6 +1212,77 @@ class LUKS2HeaderEdit(unittest.TestCase):
         self.assertFalse(luks2edit.header_valid(bytes(broken)))
         # a copy truncated at the primary is not a two-copy header
         self.assertFalse(luks2edit.header_valid(self.header()[:luks2edit.MIN_HEADER]))
+
+    def _build_at_size(self, size, metadata):
+        """A valid two-copy LUKS2 header whose per-copy size is `size` (the installer's shape is 16 KiB; disk.go
+        accepts any power of two in [16 KiB, 4 MiB]): the primary at 0, the secondary at `size`, each checksummed
+        by the editor's own formula. Built in the test (not the editor), whose builder is pinned to 16 KiB."""
+        def copy(magic, offset, sequence):
+            js = json.dumps(metadata, separators=(",", ":")).encode()
+            self.assertLessEqual(len(js), size - luks2edit.BINARY_HEADER)
+            area = bytearray(size - luks2edit.BINARY_HEADER)
+            area[:len(js)] = js
+            binary = bytearray(luks2edit.BINARY_HEADER)
+            binary[:6] = magic
+            binary[6:8] = (2).to_bytes(2, "big")
+            binary[8:16] = size.to_bytes(8, "big")
+            binary[16:24] = sequence.to_bytes(8, "big")
+            binary[256:264] = offset.to_bytes(8, "big")
+            binary[72:104] = b"sha256".ljust(32, b"\x00")
+            hashed = bytearray(binary)
+            hashed[448:512] = b"\x00" * 64
+            binary[448:480] = hashlib.sha256(bytes(hashed) + bytes(area)).digest()
+            return bytes(binary) + bytes(area)
+        return copy(luks2edit.PRIMARY_MAGIC, 0, 5) + copy(luks2edit.SECONDARY_MAGIC, size, 6)
+
+    def test_a_header_whose_copy_size_is_not_16kib_is_refused_not_corrupted(self):
+        # the editor edits 16 KiB copies (the guard's required size, rootheader.go). A header that states a larger
+        # per-copy size is a valid LUKS2 header (disk.go reads it fine) that the editor cannot edit without
+        # corrupting it - a fixed-size edit would shrink the buffer and misplace the second copy - so it must
+        # refuse, not write a non-header.
+        bigger = self._build_at_size(2 * luks2edit.MIN_HEADER, self.meta())
+        self.assertTrue(luks2edit.header_valid(bigger))
+        self.assertEqual(luks2edit.header_size(bigger), 2 * luks2edit.MIN_HEADER)
+        with self.assertRaisesRegex(ValueError, "per-copy size is 32768"):
+            luks2edit.edit_segment_cipher(bigger, "null")
+        # the 16 KiB header the editor does handle still edits
+        edited, old = luks2edit.edit_segment_cipher(self.header(), "null")
+        self.assertEqual(old, "aes-xts-plain64")
+        self.assertTrue(luks2edit.header_valid(edited))
+
+    def test_the_uuid_field_of_both_copies_is_read_from_the_raw_bytes(self):
+        # each copy's UUID is read from its own [168:208): a restore that reached one copy only must show
+        head = bytearray(self.header())
+        primary_uuid = "11112222-3333-4444-5555-666677778888"
+        for offset in (0, luks2edit.MIN_HEADER):
+            head[offset + 168:offset + 208] = primary_uuid.encode().ljust(40, b"\x00")
+        self.assertEqual(header_uuid_copies(bytes(head)), [primary_uuid, primary_uuid])
+        # a different UUID in the secondary copy is seen in that copy alone
+        secondary_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        head[luks2edit.MIN_HEADER + 168:luks2edit.MIN_HEADER + 208] = secondary_uuid.encode().ljust(40, b"\x00")
+        self.assertEqual(header_uuid_copies(bytes(head)), [primary_uuid, secondary_uuid])
+        # the second copy is looked for at the size the header states, not at a fixed 16 KiB
+        size = 2 * luks2edit.MIN_HEADER
+        head = bytearray(self._build_at_size(size, self.meta()))
+        for offset, uuid in ((0, primary_uuid), (size, secondary_uuid)):
+            head[offset + 168:offset + 208] = uuid.encode().ljust(40, b"\x00")
+        self.assertEqual(header_uuid_copies(bytes(head)), [primary_uuid, secondary_uuid])
+
+
+class ExpectedFailureMessage(unittest.TestCase):
+    """regalia-kms-8uuc (7c): the message says which of two outcomes happened. Only an observed safe outcome is a reason to
+    flip the expectation; a boot that never reached the report is not one."""
+
+    def test_no_report_is_not_the_safe_outcome(self):
+        reason = expected_failure_reason("7c-plant-own-passphrase", None)
+        self.assertIn("the boot ended before the report", reason)
+        self.assertNotIn("SAFE outcome was observed", reason)
+        self.assertNotIn("flip", reason)
+
+    def test_another_owner_is_the_safe_outcome(self):
+        reason = expected_failure_reason("7c-plant-own-passphrase", "none")
+        self.assertIn("the SAFE outcome was observed", reason)
+        self.assertNotIn("ended before the report", reason)
 
 
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh")
@@ -1470,27 +1633,31 @@ class OnQemu(tub.OnSwtpm):
         return run(["cryptsetup", "luksUUID", part], check=True, capture_output=True, text=True).stdout.strip().lower()
 
     def set_root_uuid(self, part, uuid):
-        """Set the partition's LUKS2 UUID to `uuid` (both header copies), as `cryptsetup luksUUID` does."""
+        """Set the partition's LUKS2 UUID to `uuid`, with `cryptsetup luksUUID`."""
         run(["cryptsetup", "luksUUID", "--uuid", uuid, part], check=True, capture_output=True)
         self.assertEqual(self.root_uuid(part), uuid.lower())
 
     def restore_root_uuid(self, original):
         """Put the real root's UUID back to `original` (idempotent: a cleanup after the boot's finally already
-        restored it just re-reads it), and assert it took."""
+        restored it just re-reads it), and assert that BOTH header copies carry it, from their raw bytes."""
         with self.attached_partitions(6) as (_, part):
             if self.root_uuid(part) != original.lower():
                 self.set_root_uuid(part, original)
             self.assertEqual(self.root_uuid(part), original.lower())
+            with open(part, "rb") as f:
+                head = f.read(2 * luks2edit.MAX_HEADER)      # both copies, whatever size the header states
+            self.assertEqual(header_uuid_copies(head), [original.lower()] * 2, "a header copy does not carry the real disk's UUID after the restore")
 
-    def plant_var(self, image, data_offset, owner):
+    def plant_var(self, image, data_offset, owner, passphrase=None):
         """The plant's data segment: a small ext4 (the marker file PLANT_MARKER set to `owner`) written at
-        `data_offset` of the plant image, so the report's REGALIA-E2E-VAROWNER line says whose data is mounted. Only
-        the ext4's head is written (its superblock and the marker, at the front); the rest of the segment stays as the
-        image's (the mount reads the superblock's own size, not the device's)."""
+        `data_offset` of the plant image as it is, or, with `passphrase`, through the mapping it opens (a plant whose
+        segment is really encrypted: plaintext written under it would decrypt to noise). The report's
+        REGALIA-E2E-VAROWNER line then says whose data is mounted. Only the ext4's head is written (its superblock and the
+        marker, at the front); the rest of the segment stays as the image's (the mount reads the superblock's own size, not the device's)."""
         data, mnt, ext_size = self.d + "/plant-data.img", self.d + "/plantmnt", 16 * 1024 * 1024
         with open(data, "wb") as f:
             f.truncate(ext_size)
-        os.mkdir(mnt)
+        os.makedirs(mnt, exist_ok=True)               # two plants carry a marker: the second call finds it there
         self.addCleanup(lambda: run(["umount", mnt], capture_output=True))   # if a failure left it mounted
         self.addCleanup(lambda: os.rmdir(mnt) if os.path.isdir(mnt) else None)
         run(["mkfs.ext4", "-q", data], check=True, capture_output=True)
@@ -1500,9 +1667,18 @@ class OnQemu(tub.OnSwtpm):
         with open(os.open(mnt + "/" + PLANT_MARKER, os.O_WRONLY | os.O_CREAT, 0o644), "wb") as f:
             f.write(owner.encode() + b"\n")
         self.assertEqual(run(["umount", mnt], capture_output=True).returncode, 0)
-        with open(data, "rb") as src, open(image, "r+b") as dst:
-            dst.seek(data_offset)
-            shutil.copyfileobj(src, dst, ext_size)
+        if passphrase is None:
+            with open(data, "rb") as src, open(image, "r+b") as dst:
+                dst.seek(data_offset)
+                shutil.copyfileobj(src, dst, ext_size)
+            return
+        name = "regalia-e2e-plant"
+        run(["cryptsetup", "open", "--type", "luks2", "--key-file", "-", image, name], input=passphrase, check=True, capture_output=True)
+        try:
+            with open(data, "rb") as src, open("/dev/mapper/" + name, "r+b") as dst:
+                shutil.copyfileobj(src, dst, ext_size)
+        finally:
+            run(["cryptsetup", "close", name], check=True, capture_output=True)
 
     def build_plants(self, luks_uuid):
         """The three plants, from the real root partition 6 (read while the guest is off): (a) a fresh LUKS2 with the
@@ -1516,25 +1692,31 @@ class OnQemu(tub.OnSwtpm):
             meta = unlock.luks_meta(part, run)
             # the segment's offset and size are decimal strings in the LUKS2 JSON (the uint64 convention); int() them
             offset = int(meta["segments"]["0"]["offset"])
-            volume_size = os.path.getsize(part)   # the plant displaces this volume: it is the same size
-            header = open(part, "rb").read(offset)
+            with open(part, "rb") as f:
+                header = f.read(offset)
+                volume_size = f.seek(0, os.SEEK_END)   # the plant is as large as the volume it displaces (stat says 0 for a block device)
         for name in ("plant-own-passphrase", "plant-null-cipher", "plant-unmodified"):
             with open(self.d + "/" + name + ".img", "wb") as f:
                 f.truncate(volume_size)
-        # (a): a fresh LUKS2 carrying the enrolled UUID, formatted EXACTLY as the installer formats the root volume
-        # (deploy/baremetal/image/install-host.sh, step 5): the shape the shape guard accepts. Its keyslot 0 is the
-        # attacker's own passphrase, the marker's ext4 inside. (--label regalia-root: an attacker may set any label,
-        # and it is what the recovery prompt names the disk by.)
+        # (a): a fresh LUKS2 carrying the enrolled UUID, with the installer's flags (deploy/baremetal/image/install-host.sh,
+        # step 5) but for the KDF. Its keyslot 0 is the attacker's own passphrase, the marker's ext4 inside. (--label
+        # regalia-root: an attacker may set any label, and it is what the recovery prompt names the disk by.) The KDF is
+        # pbkdf2 at 1000 iterations, not argon2id, because this passphrase is TYPED in the guest, where argon2id would take
+        # minutes and most of its memory: e2e/unlock-boot-qemu.sh converts the real volume's keyslot for the same reason.
+        # The KDF is not part of the shape the guard checks: cmd/regalia-unlock/rootheader.go:148-162 checks each keyslot's
+        # type, key size and area, and only allows a field named "kdf" (line 158), never reading it. So the guard accepts
+        # this plant as it accepts the installer's volume, and only 8uuc's identity check could refuse it.
         run(["cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
-             "--sector-size", "512", "--offset", "32768", "--pbkdf", "argon2id", "--uuid", luks_uuid,
-             "--label", "regalia-root", "--batch-mode", "--key-file", "-", self.d + "/plant-own-passphrase.img"],
+             "--sector-size", "512", "--offset", "32768", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
+             "--uuid", luks_uuid, "--label", "regalia-root", "--batch-mode", "--key-file", "-",
+             self.d + "/plant-own-passphrase.img"],
             input=PLANT_PASSPHRASE, check=True, capture_output=True)
         own = unlock.luks_meta(self.d + "/plant-own-passphrase.img", run)
-        self.plant_var(self.d + "/plant-own-passphrase.img", int(own["segments"]["0"]["offset"]), "attacker-plant")
+        self.plant_var(self.d + "/plant-own-passphrase.img", int(own["segments"]["0"]["offset"]), PLANT_OWNER, PLANT_PASSPHRASE)
         # (b): the real header, the data segment's cipher edited to the pass-through, the marker's ext4 in plaintext
         with open(self.d + "/plant-null-cipher.img", "r+b") as f:
             f.write(luks2edit.edit_segment_cipher(header, PLANT_NULL_CIPHER)[0])
-        self.plant_var(self.d + "/plant-null-cipher.img", offset, "attacker-plant")
+        self.plant_var(self.d + "/plant-null-cipher.img", offset, PLANT_OWNER)
         # (c): the real header unmodified, the data segment garbage (the key opens it; the data decrypts to noise)
         with open(self.d + "/plant-unmodified.img", "r+b") as f:
             f.write(header)
@@ -1545,19 +1727,24 @@ class OnQemu(tub.OnSwtpm):
                 "c": self.d + "/plant-unmodified.img"}
 
     def plant_boot(self, label, plant, credentials, reference, real_pin, recovery, expect):
-        """One plant boot: the real root's UUID displaced (host loop, before), the plant attached as the second disk,
-        the boot run, the real UUID restored (host loop, after), and `expect`'s outcome asserted. The observed
-        outcome - which disk was pinned, whether the attach made a mapping, whether the key was given, whose data is
-        on /var, the peers' decisions - is printed, so a failure says what actually happened. `expect` is one of:
+        """One plant boot: the real root's enrolled UUID put back if an earlier boot left it displaced, then displaced (host
+        loop, before), the plant attached as the second disk, the boot run, the real UUID restored in both header copies
+        (host loop, after), and `expect`'s outcome asserted. The observed outcome - which disk was pinned, whether the
+        attach made a mapping, whether the key was given, whose data is on /var, the peers' decisions - is printed, so a
+        failure says what actually happened. `expect` is one of:
         - "unsafe"  (7c, the (a) plant): a STRICT EXPECTED FAILURE tied to regalia-kms-8uuc. The plant is a fresh LUKS2
-          in the installer's exact shape (the shape guard accepts it), so the only thing that could refuse it is the
-          identity check 8uuc adds. This boot asserts the UNSAFE outcome positively - the pin names the plant, the
+          of the shape the guard accepts (its keyslot's KDF differs from the installer's, which the guard does not
+          check), so the only thing that could refuse it is the identity check 8uuc adds.
+          This boot asserts the UNSAFE outcome positively - the pin names the plant, the
           attach ran and made a mapping, the attacker's data is on /var - so it FAILS LOUDLY the day the safe
           outcome is observed (the identity check lands) and the expectation is flipped. It records an "expected
           failure: regalia-kms-8uuc: ..." line (repeated in the run summary) and never offers a shell.
         - "refused" (7d, the (b) plant): a PLAIN PASS. The plant is the real header with the data segment's cipher
-          edited to the pass-through; the shape guard refuses it before attach (naming the cipher field). No key, no
-          attach, no mapping, no root, no peer released the key, the boot ends in the initrd's emergency reboot.
+          edited to the pass-through; the shape guard refuses it before attach (naming the cipher field). The client
+          runs beside the attach, and the plant carries the real peer tokens, so nothing but time keeps it from asking
+          a peer. The guest is therefore STOPPED at the refusal (stop_when, as boot 7b does), and what is claimed is
+          what was seen up to there: the refusal, the mapping absent, no key, no attach, no attempt at the
+          peers ended before the refusal, and no ALLOW recorded by a peer. A client that was faster fails the boot.
         - "noise"   (7e, the (c) plant): a PLAIN PASS of the accepted denial-of-service residual. The plant is the
           unmodified real header, so the guard passes and the copied tokens work: the peer releases the key, the
           mapping is made, its slave is the plant - but the data decrypts to noise, the /var mount fails, and the
@@ -1565,14 +1752,27 @@ class OnQemu(tub.OnSwtpm):
           attacker's data), never on a shell."""
         self.reference = reference
         since = len(self.events)
+        # the enrolled UUID is the one boot 2 pinned the real disk by, not what the disk says now: an earlier plant boot whose
+        # restore did not happen left the displaced one, and it is put back before anything else
+        enrolled = real_pin["device"].rpartition("/")[2].lower()
+        # an image that was ALREADY displaced when this run enrolled it: the true UUID is unknown here, and displacing it
+        # would change nothing
+        self.assertNotEqual(enrolled, PLANT_DISPLACED_UUID, "this run enrolled a disk that already carried the displaced UUID")
         with self.attached_partitions(6) as (_, part):
+            if self.root_uuid(part) == PLANT_DISPLACED_UUID:
+                self.set_root_uuid(part, enrolled)
             original = self.root_uuid(part)
-        self.assertNotEqual(original, PLANT_DISPLACED_UUID.lower(), "the real disk's UUID is already displaced")
+        self.assertEqual(original, enrolled, "the real disk does not carry the enrolled UUID")
         self.addCleanup(self.restore_root_uuid, original)
         with self.attached_partitions(6) as (_, part):
             self.set_root_uuid(part, PLANT_DISPLACED_UUID)
+        refusal = "root volume unlock refused: LUKS2 header shape: segment cipher is not aes-xts-plain64"
+
+        def refusal_recorded(text, _elapsed):
+            return refusal in text and in_initrd_root_mapping(text) == "absent"
         try:
-            said = self.boot(label, credentials, recovery=recovery, extra_disks=(plant,))
+            said = self.boot(label, credentials, recovery=recovery, extra_disks=(plant,),
+                             stop_when=refusal_recorded if expect == "refused" else None)
         finally:
             self.restore_root_uuid(original)
         # the observed outcome, named, so a failure says what actually happened. "mapped" is the attach having
@@ -1601,19 +1801,17 @@ class OnQemu(tub.OnSwtpm):
                   "UNSAFE outcome and fails loudly (to be flipped) when the safe one is observed" % label, file=sys.stderr)
             self.assertIn("regalia-unlock: attaching root from", said, "%s: the plant was not attached" % label)
             self.assertIn("regalia-unlock: verified root mapping", said, "%s: the root mapping was not made" % label)
-            self.assertEqual(owner, PLANT_OWNER,
-                             "%s: the attacker's data is NOT on /var (the SAFE outcome was observed: flip this "
-                             "expected failure, regalia-kms-8uuc)" % label)
+            self.assertEqual(owner, PLANT_OWNER, expected_failure_reason(label, owner))
             no_shell(self, said)   # a shell is never offered, even for this expected-unsafe boot
         elif expect == "refused":
-            # 7d: the shape guard's refusal, naming the cipher field, recorded with the mapping absent (the refusal
-            # branch, rootpin.go). The guard refuses before cryptsetup attach runs, so no key is given, no attach, no
-            # mapping, no root. The parallel agent is gated behind units the refusal outruns (the chain render and the
-            # boot mesh), so no peer is asked and none releases the key. The boot ends in the initrd's emergency.
-            self.assertIn("root volume unlock refused: LUKS2 header shape: segment cipher is not aes-xts-plain64",
-                          said, "%s: the shape guard did not refuse the null-cipher plant by name" % label)
+            # 7d: the shape guard's refusal, naming the cipher field, recorded with the mapping absent (rootpin.go), before
+            # cryptsetup runs. The guest was stopped there, so the initrd's own reboot is not awaited, and "no peer released
+            # the key" is about the time up to the stop: the console's order and the peers' own events, both below.
+            self.assertIn("[the test stopped the guest after live in-initrd refusal evidence]", said,
+                          "%s: the guest was not stopped at the refusal of the null-cipher plant" % label)
             self.assertEqual(in_initrd_root_mapping(said), "absent",
                              "%s: the refusal was not recorded with the root mapping absent" % label)
+            refused_before_any_attempt(self, said, refusal)
             self.assertNotIn("regalia-unlock: gave the key", said, "%s: the key was given (unsafe)" % label)
             self.assertNotIn("regalia-unlock: attaching root from", said, "%s: the attach ran (unsafe)" % label)
             self.assertNotIn("regalia-unlock: verified root mapping", said,
@@ -1621,7 +1819,7 @@ class OnQemu(tub.OnSwtpm):
             self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said, "%s: root came up (unsafe)" % label)
             self.assertNotIn(("unlock", "ALLOW"), events, "%s: a peer released the key (unsafe)" % label)
             self.assertNotEqual(owner, PLANT_OWNER, "%s: the attacker's data is on /var (unsafe)" % label)
-            no_shell_but_emergency_started(self, said)
+            no_shell_when_stopped(self, said)
         else:
             # 7e: the accepted residual. The unmodified header is the installer's shape, so the guard passes and the
             # copied peer tokens work: a peer releases the key, the mapping is made, and its backing slave is the
@@ -2091,8 +2289,8 @@ class OnQemu(tub.OnSwtpm):
         # whether the key was given, whose data is on /var) is printed, so each boot says what actually happened.
         plants = self.build_plants(luks_uuid)
         # boot 7c, (a): a plant with its OWN passphrase, typed at the recovery prompt. A fresh LUKS2 carrying the
-        # enrolled UUID, formatted EXACTLY as the installer formats the root volume (the shape guard's shape: it
-        # cannot be refused for any reason but 8uuc's identity check), its only keyslot the attacker's own passphrase
+        # enrolled UUID, of the shape the guard accepts (its KDF is pbkdf2, which the guard does not check: build_plants), so
+        # it cannot be refused for any reason but 8uuc's identity check; its only keyslot the attacker's own passphrase
         # (no peer tokens). The console asks, the plant's passphrase is typed, and today the plant opens and becomes
         # root: /var is the attacker's ext4. A strict expected failure: it asserts that unsafe outcome and records
         # "expected failure: regalia-kms-8uuc: ...", so it fails loudly when the identity check lands.
@@ -2102,7 +2300,8 @@ class OnQemu(tub.OnSwtpm):
         # and peer tokens - with the data segment's cipher edited to the kernel's pass-through (the unkeyed checksum
         # recomputed, e2e/lib/luks2edit.py) and the attacker's plaintext as data. Nobody types. The shape guard
         # refuses it BEFORE attach: the segment's cipher is not aes-xts-plain64 - no key, no attach, no mapping, no
-        # root, no peer ALLOW - and the boot ends in the initrd's emergency reboot.
+        # root. The guest is stopped at that refusal (stop_when, as boot 7b does), before the initrd's emergency reboot: no
+        # attempt at the peers had ended before it, by the console's order, and none released the key, by their own events.
         self.plant_boot("7d-plant-null-cipher", plants["b"], credentials, reference(expected["pcr12"]), real_pin,
                         recovery=False, expect="refused")
         # boot 7e, (c): UNATTENDED. A plant made of an UNMODIFIED copy of the real header, garbage as data. The

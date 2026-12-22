@@ -48,7 +48,7 @@ def _copy_checksum(binary, area):
 
 
 def copy_valid(header, offset, size, magic):
-    """Whether the copy at offset passes disk.go's readLUKSHeader checks: the magic, version 2, a
+    """Whether the copy at offset passes disk.go's readLUKSHeader checks, restated here: the magic, version 2, a
     power-of-two size within bounds, the self-location (it says it is where it was found), the
     sha256 checksum algorithm, and the checksum over the binary header and the full JSON area."""
     if offset + size > len(header) or size < MIN_HEADER or size > MAX_HEADER or size & (size - 1) != 0:
@@ -68,8 +68,7 @@ def copy_valid(header, offset, size, magic):
 
 
 def header_valid(header):
-    """Whether the header is a valid LUKS2 header as disk.go would read it: the primary copy is
-    valid, and the secondary copy (at the per-copy size) is valid too."""
+    """Whether both copies, the primary at 0 and the secondary at the per-copy size, pass copy_valid."""
     size = header_size(header)
     return (copy_valid(header, 0, size, PRIMARY_MAGIC)
             and len(header) >= 2 * size
@@ -179,12 +178,17 @@ def _edit_copy(copy, new_cipher):
 
 def edit_segment_cipher(header, new_cipher):
     """Change the data segment's cipher in BOTH header copies and recompute both checksums, so the
-    result is still a valid LUKS2 header (disk.go's parser and cryptsetup accept it) with ONLY the
-    cipher field - and the two checksums it forces - changed. `header` must hold both copies
-    ([0, 2*size)). Returns (new_header, the cipher it replaced)."""
+    result still passes header_valid, with ONLY the cipher field - and the two checksums it
+    forces - changed. `header` must hold both copies ([0, 2*size)), of 16 KiB each: any other
+    stated size is refused. Returns (new_header, the cipher it replaced)."""
     if not header_valid(header):
         raise ValueError("the header is not a valid LUKS2 header: nothing to edit")
     size = header_size(header)
+    if size != MIN_HEADER:
+        # the edit works on 16 KiB copies (the guard's required size, cmd/regalia-unlock/rootheader.go): a header
+        # that states another size would be corrupted (the edited copy is shorter than the slice it replaces, so the
+        # second copy would move)
+        raise ValueError("the header's per-copy size is %d, not the 16 KiB the editor handles" % size)
     out = bytearray(header)
     old = None
     for offset in (0, size):

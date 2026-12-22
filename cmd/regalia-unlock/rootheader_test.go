@@ -15,7 +15,8 @@ const testHeaderArea = 16 * 1024 * 1024 // where a root volume's data segment st
 // rootMetadata is the JSON of an enrolled root volume as the installer's cryptsetup writes it: the argon2id keyslot,
 // the recovery key's and one peer path's pbkdf2 keyslots, one digest over all three, and the two kinds of token. It is
 // the ONE shared vector in that exact shape, checked in at tests/vectors/rootheader-v1.json and read by the Python
-// plant-builder tests too, so the Go parser, the guard and the plant editor are all judged on the same bytes.
+// plant-builder tests too. What is shared is this metadata: each side builds its own header bytes from it, and the two
+// are not compared.
 func rootMetadata(t *testing.T) map[string]any {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "vectors", "rootheader-v1.json"))
