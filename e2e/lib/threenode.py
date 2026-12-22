@@ -3240,7 +3240,9 @@ class Cluster:
         `previous` (GENESIS for the first), the line it names by its SHA-256, and a DENY held as anything else. None
         when it is the line. One copy for every read of a stream: the check's first read and the receipt's fresh one."""
         detail = event.get("detail") or {}
-        if event.get("sequence") != i + 1:
+        # the type as well: Python's == folds true into 1 and 1.0 into 1, so an event holding its sequence as true
+        # (or 1.0) would == the integer the position names, although it is another JSON value
+        if type(event.get("sequence")) is not int or event.get("sequence") != i + 1:
             return "event %d carries sequence %r" % (i, event.get("sequence"))
         if event.get("previous_hash") != previous:
             return "event %d does not chain to %s" % (i, "the one before" if i else "genesis")
@@ -3326,7 +3328,9 @@ class Cluster:
             head = json.loads(self._head_text(name, trail))
         except (OSError, ValueError) as failure:
             return "the shipper's head file cannot be read (%s)" % failure
-        if not isinstance(head.get("committed"), int) or head["committed"] < n:
+        # type, not isinstance: isinstance(True, int) is True in Python, so a head file holding "committed": true
+        # would pass the type check and be judged as the integer 1
+        if type(head.get("committed")) is not int or head["committed"] < n:
             # the head below the snapshot: the shipper claims fewer commits than the collector has signed for; a fresh
             # re-read would only grow the stream and cannot save it, so it fails as read.
             return "the shipper's head file says %r committed: below the snapshot's %d" % (head.get("committed"), n)
@@ -3338,7 +3342,10 @@ class Cluster:
             # the fresh read is the first read's continuation (one collector, one append-only stream): a fresh read that
             # no longer begins with it is a collector that rewrote its committed stream between the reads, not one that
             # grew it — and every new event below is judged against the earlier ones, so the prefix must stand as held.
-            if stream[:len(first)] != first:
+            # by canonical JSON, not ==: Python's == folds true into 1 and 1.0 into 1, so a prefix holding an integer
+            # field as true (or 1.0) would == the one it rewrote, although it is another line of the stream
+            if [json.dumps(event, sort_keys=True, separators=(",", ":")) for event in stream[:len(first)]] != \
+               [json.dumps(event, sort_keys=True, separators=(",", ":")) for event in first]:
                 return "the collector's fresh read no longer begins with the %d events it held: it was rewritten" % len(first)
             before = len(first)                       # the first read's length: the new events are at and after it
             if head["committed"] > len(stream):
