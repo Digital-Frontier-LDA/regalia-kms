@@ -2,7 +2,9 @@
 judges its sync and ESP-advance trails only, and each trail it names must still have been written. A unit test on a
 Cluster with no machine behind it, so the rule is held here and not only by a scenario that needs a runner. And the
 receipt's race (regalia-kms-7co): the shipper's head file may commit a line after the check read the collector's
-stream, and the check must judge it against a FRESH read, not the stale one — with every real gap still failing."""
+stream, and the check must judge it against a FRESH read, not the stale one — with every real gap still failing, a
+collector that holds none of the trail's lines included (the receipt's fresh re-read may never stand in for the
+check's own read of the collector)."""
 import datetime
 import hashlib
 import json
@@ -99,18 +101,26 @@ class ToolTrail(Subset):
                 self.cluster.ship_tool_trail("a", bad)
 
 
-class ReceiptRace(Subset):
-    """regalia-kms-7co: the shipper's head file may commit a line after audit_complete read the collector's stream,
-    and the check used to compare that fresh number with the stale read (the three-node harnesses' "not between the
-    snapshot's N-1 and the collector's N-1" with the head at N). This class drives _receipt_problem — the real code,
-    with the real head-file read — with the real order: the check's stream read, then the head file the shipper wrote
-    in between (its pass is: commit at the collector, then writeHead, cmd/regalia-audit-ship's loop). Only the two
-    collector reads (audit_stream) and the receipt fetch (receipt) are faked; the receipts are signed under a real
-    Ed25519 key over the collector's own preimage, so a forged one cannot pass."""
+class ReceiptFixture(unittest.TestCase):
+    """The world the receipt's tests live in (regalia-kms-7co): a node whose trails are written and committed at a
+    collector's stand-in — one line each, one signed event each (a real Ed25519 key over the collector's own
+    preimage), the shipper's head file on disk — with only the two collector reads (audit_stream) and the receipt
+    fetch (receipt) faked. No tests of its own: the world classes stage their own collectors on top of this, because
+    a collector staged by one world must never be what another's test judges."""
 
     def setUp(self):
-        super().setUp()
-        del self.cluster.__dict__["_receipt_problem"]            # the real one: these tests judge the code, not the stub
+        self.d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        node = types.SimpleNamespace(dir=self.d, state=self.d / "state", admission=self.d / "admission", admission_log=self.d / "log-admission",
+                                     log=self.d / "log")
+        for p in (node.state, node.admission, node.admission_log, node.log):
+            p.mkdir()
+        self.cluster = object.__new__(threenode.Cluster)
+        self.cluster.nodes = {"a": node}
+        self.cluster.tool_trails = {}
+        self.streams = {}
+        self.cluster._ship_start = lambda name: None
+        self.cluster.journal = lambda *a, **k: ""
         self.cluster.audit_stream = self.fake_audit_stream
         self.cluster.receipt = self.fake_receipt
         self.cluster.audit_dir = self.d / "audit"
@@ -120,18 +130,21 @@ class ReceiptRace(Subset):
         (self.cluster.audit_dir / "receipt.pub").write_bytes(
             self.key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         (self.cluster.audit_dir / "shipper.pem").write_bytes(self.shipper_cert())
-        # four trail lines and their collector stream: the first three are what the check's stream read held, the
-        # fourth is the line the shipper commits between the check's read and its head-file read.
-        self.lines = [json.dumps({"event": "x", "outcome": "ALLOW", "at": i}) + "\n" for i in range(1, 5)]
+        # one trail line and its one committed event per written trail: the world a test that needs more re-stages in
+        # its own setUp
+        self.lines = [json.dumps({"event": "x", "outcome": "ALLOW"}) + "\n"]
         self.sync_path = self.cluster.nodes["a"].state / "sync-audit.jsonl"
-        self.sync_path.write_bytes(b"".join(line.encode() for line in self.lines))
-        self.stream = self.events(4)
+        self.sync_path.write_bytes(self.lines[0].encode())
+        self.esp_path = self.cluster.nodes["a"].log / "esp-advances.jsonl"
+        self.esp_path.write_bytes(self.lines[0].encode())
+        self.stream = self.events(1)
+        self.streams["sync"] = self.stream
+        self.streams["esp-advances"] = self.stream
         self.stream_reads = []                                                 # staged reads of the collector's stream, in order
         self.receipts = {}                                                     # sync positions the collector signed, as it holds them
-        self.sign(3)
-        self.sign(4)
-        self.write_head("a", "sync", 4)
-        self.write_head("a", "esp-advances", 1)                                 # its one line, committed, as Subset left it
+        self.sign(1)
+        self.write_head("a", "sync", 1)
+        self.write_head("a", "esp-advances", 1)
 
     def shipper_cert(self):
         # a self-signed certificate in the collector's own format (internal/audit.PKI.new): the SHA-256 of its DER is
@@ -153,13 +166,6 @@ class ReceiptRace(Subset):
             events.append(event)
             chain = event["hash"]
         return events
-
-    def fresh_event(self, **changes):
-        # the fourth line's event, as the collector commits it between the two reads
-        event = {"sequence": 4, "previous_hash": self.stream[2]["hash"], "hash": "sha256:000003", "decision": "allow",
-                 "detail": {"line_sha256": hashlib.sha256(self.lines[3].encode()).hexdigest()}}
-        event.update(changes)
-        return event
 
     def preimage(self, name, trail, event, line, chain):
         # internal/audit.ReceiptPreimage: the domain, the certificate's identity (recomputed from the same file the
@@ -195,19 +201,17 @@ class ReceiptRace(Subset):
         return [line.encode() for line in self.lines[:count]]
 
     def fake_audit_stream(self, name, trail):
-        # the esp-advances trail reads from the inherited fake; the sync trail reads the staged reads, in order —
-        # each is what the collector held at that moment — and sees the full stream once they are spent.
-        if trail != "sync":
-            return self.streams.get(trail, [])
-        if not self.stream_reads:
-            return self.stream
-        return self.stream_reads.pop(0)
+        # the collector's stream as the test staged it (self.streams); the sync trail spends the staged reads
+        # (self.stream_reads, each what the collector held at that moment) first
+        if trail == "sync" and self.stream_reads:
+            return self.stream_reads.pop(0)
+        return self.streams.get(trail, [])
 
     def fake_receipt(self, name, trail, sequence):
         if type(sequence) is not int or sequence < 1:
             raise ValueError("a receipt's sequence is a non-negative int, not %r" % (sequence,))
         if trail != "sync":
-            # its one line, as Subset left it: the collector's event for it, and the receipt the collector would sign
+            # the trail's staged events, and the receipt the collector would sign for the position
             events = self.streams.get(trail, [])
             if sequence > len(events):
                 raise OSError("404: this collector holds no such position of your stream")
@@ -220,6 +224,42 @@ class ReceiptRace(Subset):
         if sequence not in self.receipts:
             raise OSError("404: this collector holds no such position of your stream")
         return self.receipts[sequence]
+
+    def complete(self, **kw):
+        with unittest.mock.patch.object(threenode, "until", lambda what, *a, **k: what()):
+            return self.cluster.audit_complete(timeout=0, **kw)
+
+
+class ReceiptRace(ReceiptFixture):
+    """regalia-kms-7co: the shipper's head file may commit a line after audit_complete read the collector's stream,
+    and the check used to compare that fresh number with the stale read (the three-node harnesses' "not between the
+    snapshot's N-1 and the collector's N-1" with the head at N). This class drives _receipt_problem — the real code,
+    with the real head-file read — with the real order: the check's stream read, then the head file the shipper wrote
+    in between (its pass is: commit at the collector, then writeHead, cmd/regalia-audit-ship's loop). It stages its
+    OWN collector (four lines, the fourth committed between the reads) and inherits no test from another world: a
+    staged collector must never stand in for the one a test sets — round 1 inherited Subset's here, and its four
+    signed events stood in for the empty collector the tests set, so a trail line the collector did not hold passed."""
+
+    def setUp(self):
+        super().setUp()
+        # four trail lines and their collector stream: the first three are what the check's stream read held, the
+        # fourth is the line the shipper commits between the check's read and its head-file read.
+        self.lines = [json.dumps({"event": "x", "outcome": "ALLOW", "at": i}) + "\n" for i in range(1, 5)]
+        self.sync_path.write_bytes(b"".join(line.encode() for line in self.lines))
+        self.stream = self.events(4)
+        self.streams["sync"] = self.stream
+        self.stream_reads = []
+        self.receipts = {}
+        self.sign(3)
+        self.sign(4)
+        self.write_head("a", "sync", 4)
+
+    def fresh_event(self, **changes):
+        # the fourth line's event, as the collector commits it between the two reads
+        event = {"sequence": 4, "previous_hash": self.stream[2]["hash"], "hash": "sha256:000003", "decision": "allow",
+                 "detail": {"line_sha256": hashlib.sha256(self.lines[3].encode()).hexdigest()}}
+        event.update(changes)
+        return event
 
     def test_a_commit_between_the_two_reads_is_not_an_audit_gap(self):
         # the real race: the check's stream read held 3 events, and the shipper then committed line 4 and wrote its
@@ -234,6 +274,7 @@ class ReceiptRace(Subset):
         # the collector really lacks the committed line: even the re-read holds 3, and the head says 4. The re-read
         # must not turn a gap into a pass.
         self.stream = self.events(3)
+        self.streams["sync"] = self.stream
         self.receipts = {3: self.sign(3)}
         self.stream_reads = [self.stream]
         self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream),
@@ -260,6 +301,7 @@ class ReceiptRace(Subset):
                           ({"detail": {"line_sha256": "0" * 64}}, "line 3: the collector holds another line")):
             with self.subTest(want):
                 self.stream = self.stream[:3] + [self.fresh_event(**bad)]
+                self.streams["sync"] = self.stream
                 self.receipts = {3: self.sign(3)}
                 self.stream_reads = [self.stream]
                 self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]), want)
@@ -267,6 +309,7 @@ class ReceiptRace(Subset):
         self.lines[3] = json.dumps({"event": "x", "outcome": "DENY", "at": 4}) + "\n"
         self.sync_path.write_bytes(b"".join(line.encode() for line in self.lines))
         self.stream = self.events(4)
+        self.streams["sync"] = self.stream
         self.receipts = {3: self.sign(3)}
         self.stream_reads = [self.stream]
         self.assertEqual(self.cluster._receipt_problem("a", "sync", self.snapshot(3), self.stream[:3]),
@@ -279,6 +322,7 @@ class ReceiptRace(Subset):
                           ("no receipt at all", "no receipt for the head (404: this collector holds no such position of your stream)")):
             with self.subTest(bad):
                 self.stream = self.stream[:3] + [self.fresh_event()]
+                self.streams["sync"] = self.stream
                 self.receipts = {3: self.sign(3), 4: self.sign(4)}
                 if "wrong" in bad:
                     event = self.stream[3]
@@ -305,6 +349,27 @@ class ReceiptRace(Subset):
         wrong = self.complete(trails=("sync", "esp-advances"))
         self.assertIn(("a", "sync"), wrong)
         self.assertIn("not between", wrong[("a", "sync")])
+
+
+class ReceiptsCaughtUp(Subset, ReceiptFixture):
+    """Subset's tests, held against the real receipt check instead of its stub, with the collector caught up (one line
+    written per trail, its one event signed, the head at it): a trail line the collector does not hold is ALWAYS
+    reported — a subset and an iterator of trails included — even with the receipt's fresh re-read in the code. Round
+    1 inherited these into the race's world, where its staged four signed events stood in for the empty collector the
+    tests set, so the rule passed although the collector held none of the trail's lines; this class holds them against
+    the world that respects the collector a test stages, and the test below is what would have caught round 1."""
+
+    def setUp(self):
+        # the fixture's world — the real receipt check and a collector read that returns what the test staged
+        # (self.streams) — not Subset's stubbed one
+        ReceiptFixture.setUp(self)
+
+    def test_the_empty_collector_the_tests_set_is_what_the_sync_trail_reads(self):
+        # the rule tests in this class set self.streams["sync"] = [] and judge the rule against THAT collector; the
+        # fixture's read of the sync trail must return it. Round 1's race world answered a staged full stream instead,
+        # and two of these tests passed although the collector held none of the trail's lines.
+        self.streams["sync"] = []
+        self.assertEqual(self.cluster.audit_stream("a", "sync"), [])
 
 
 if __name__ == "__main__":
