@@ -1367,6 +1367,17 @@ class UsrDeviceMissing(unittest.TestCase):
     BOOTED = "a1" * 32
     ROOT = "b1" + "a1" * 31                        # a verity root hash is 32 bytes (64 hex); one byte of its first
                                                    # half (the data partition's hash) differs: the /usr no partition carries
+    # the hosted run's own values, for the HOSTED test: usr_device_missing derives its expected PARTUUID/verity
+    # lines from (roothash, booted), so that test must use the hosted run's own hash, not the synthetic ROOT/BOOTED
+    # above. HOSTED_ROOT is the usrhash the wrong-usrhash boot was given (console-v3-wrong-usrhash.log line 41,
+    # "usrhash=..."); HOSTED_BOOTED is the root hash of the /usr that IS on the disk, the real one the other runs
+    # booted (console-v1-enrolment.log line 302, REGALIA-E2E-VERITY "roothash=...", and its usrhash on line 375).
+    # The data half (first 32 hex, 64eb...0b45) is the same in both and is the partition that IS found
+    # (console-v3 line 125); the hash half (last 32 hex) differs by one byte (db00 vs db07), so the absent half the
+    # function derives is roothash[32:] = b892...db00 -> PARTUUID b892d232-d2a9-0f61-19f7-c4af2e48db00, the
+    # partition that times out in HOSTED (console-v3 line 231).
+    HOSTED_ROOT = "64eb431157ed677e3d2cbdbe09460b45b892d232d2a90f6119f7c4af2e48db00"
+    HOSTED_BOOTED = "64eb431157ed677e3d2cbdbe09460b45b892d232d2a90f6119f7c4af2e48db07"
 
     def lines(self):
         return usr_device_expected_lines(self.ROOT, self.BOOTED)
@@ -1440,7 +1451,7 @@ class UsrDeviceMissing(unittest.TestCase):
         self.assertNotIn(self.lines()[3], self.HOSTED)                      # the /usr mount's line is genuinely absent
         self.assertIsNotNone(USR_TRUNCATED_LINE.search(self.HOSTED))        # the cut between the third line and the
                                                                            # emergency target
-        self.assertEqual(usr_device_missing(self.HOSTED, self.ROOT, self.BOOTED), [])
+        self.assertEqual(usr_device_missing(self.HOSTED, self.HOSTED_ROOT, self.HOSTED_BOOTED), [])
 
     def test_a_lost_line_without_the_cut_fails(self):
         # the same console with the truncated line removed and the sysroot line removed: the fourth line is gone, but
