@@ -323,6 +323,22 @@ class TheBuildReadsTheList(unittest.TestCase):
             self.assertIn("ENABLE %s %s" % (target, unit), lines)
         self.assertEqual(len([l for l in lines if l.startswith("GATE ")]), len(spec["per-host"]))
 
+    # At edd4b1dc both assertions on the rows fail: the parser knew no .mount unit, so such a row stopped the build.
+    def test_a_mount_unit_can_be_masked_and_nothing_else(self):
+        """systemd's dev-hugepages.mount is static (wanted from /usr/lib, no [Install]): only a mask keeps it from starting.
+        The build puts the link to /dev/null where the unit was; no other section takes a mount unit."""
+        text = (ROOT / ENABLED).read_text()
+        rc, lines, err = self.spec("[masked]\ndev-hugepages.mount | why\n")
+        self.assertEqual((rc, lines), (0, ["MASK dev-hugepages.mount -"]), err)
+        self.assertIn("dev-hugepages.mount", [row[0] for row in sections(text)["masked"]])
+        self.assertIn('rm -f -- "$UNITDIR/$a" && ln -s /dev/null "$UNITDIR/$a"', (ROOT / BUILD).read_text())
+        for bad in ("[enabled]\nsysinit.target | x.mount | why\n", "[alias]\nx.mount | y.service | why\n",
+                    "[dropped]\nsysinit.target | x.mount | why\n", "[per-host]\nsysinit.target | x.mount | /etc/x | why\n"):
+            with self.subTest(bad):
+                rc, _, err = self.spec(bad)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("units-enabled.txt line 2", err)
+
     def test_a_malformed_row_stops_the_build(self):
         text = (ROOT / ENABLED).read_text()
         for bad in (text.replace("| %s |" % RULESET, "| /etc/../nftables.d/x.nft |"),           # not a plain /etc path
