@@ -1716,42 +1716,49 @@ class OnQemu(tub.OnSwtpm):
         self.processes.append(qemu)
         said, answered, started = b"", 0, time.monotonic()
         deadline, self.prompted_after, self.watched = started + timeout, None, []
-        with open("%s/console-%s.log" % (BOOT, label), "wb") as log:
-            while True:
-                ready, _, _ = select.select([qemu.stdout], [], [], 1)
-                if ready:
-                    chunk = os.read(qemu.stdout.fileno(), 65536)
-                    if not chunk:
+        # Whatever ends the loop (a watch or stop_when that raises included), the guest and its TPM are stopped before boot()
+        # returns or raises: a caller that then rewrites a disk image (boot 7b-plant restores the real volume's UUID) must
+        # never race a live guest.
+        try:
+            with open("%s/console-%s.log" % (BOOT, label), "wb") as log:
+                while True:
+                    ready, _, _ = select.select([qemu.stdout], [], [], 1)
+                    if ready:
+                        chunk = os.read(qemu.stdout.fileno(), 65536)
+                        if not chunk:
+                            break
+                        said += chunk
+                        log.write(chunk)
+                        log.flush()
+                        prompts = len(PROMPT.findall(said))
+                        if prompts and self.prompted_after is None:
+                            self.prompted_after = time.monotonic() - started
+                        elapsed = time.monotonic() - started
+                        text = said.decode(errors="replace") if watch or callable(recovery) or stop_when else ""   # what boot() returns
+                        if watch and watch(text, elapsed):
+                            self.watched.append(elapsed)
+                        if stop_when and stop_when(text, elapsed):
+                            qemu.terminate()
+                            said += b"\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+                            break
+                        typed = recovery and prompts > answered and (recovery is True or recovery(text, elapsed))
+                        if typed:
+                            answered = prompts
+                            time.sleep(recovery_delay)
+                            qemu.stdin.write((typed if isinstance(typed, bytes) else tub.RECOVERY) + b"\n")
+                            qemu.stdin.flush()
+                    elif qemu.poll() is not None:
                         break
-                    said += chunk
-                    log.write(chunk)
-                    log.flush()
-                    prompts = len(PROMPT.findall(said))
-                    if prompts and self.prompted_after is None:
-                        self.prompted_after = time.monotonic() - started
-                    elapsed = time.monotonic() - started
-                    text = said.decode(errors="replace") if watch or callable(recovery) or stop_when else ""   # what boot() returns
-                    if watch and watch(text, elapsed):
-                        self.watched.append(elapsed)
-                    if stop_when and stop_when(text, elapsed):
-                        qemu.terminate()
-                        said += b"\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+                    if time.monotonic() > deadline:
+                        qemu.kill()
+                        said += b"\n[the test's time limit of %d s was reached: the guest was killed]\n" % timeout
                         break
-                    typed = recovery and prompts > answered and (recovery is True or recovery(text, elapsed))
-                    if typed:
-                        answered = prompts
-                        time.sleep(recovery_delay)
-                        qemu.stdin.write((typed if isinstance(typed, bytes) else tub.RECOVERY) + b"\n")
-                        qemu.stdin.flush()
-                elif qemu.poll() is not None:
-                    break
-                if time.monotonic() > deadline:
-                    qemu.kill()
-                    said += b"\n[the test's time limit of %d s was reached: the guest was killed]\n" % timeout
-                    break
-        qemu.wait(30)
-        tpm.terminate()
-        tpm.wait(30)
+        finally:
+            if qemu.poll() is None:
+                qemu.kill()
+            qemu.wait(30)
+            tpm.terminate()
+            tpm.wait(30)
         if os.path.exists(tpm_log):
             shutil.copyfile(tpm_log, "%s/swtpm-%s.log" % (BOOT, label))      # e2e/unlock-boot-qemu.sh keeps it on a failure
         text = said.decode(errors="replace")
