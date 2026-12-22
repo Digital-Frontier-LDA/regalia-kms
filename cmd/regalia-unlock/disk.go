@@ -70,6 +70,12 @@ const (
 	luksMaxHeader    = 4 * 1024 * 1024
 )
 
+// The two ways a copy of the header can be unusable that cryptsetup, too, passes over for the other copy.
+var (
+	errLUKSMagic    = errors.New("not a LUKS2 header")
+	errLUKSChecksum = errors.New("the LUKS2 header's checksum does not match")
+)
+
 type luksHeader struct {
 	sequence uint64
 	size     uint64
@@ -85,8 +91,10 @@ func readLUKSHeader(device io.ReaderAt, offset int64, magic string) (*luksHeader
 	}
 	size := binary.BigEndian.Uint64(binaryHeader[8:16])
 	switch {
-	case string(binaryHeader[:6]) != magic || binary.BigEndian.Uint16(binaryHeader[6:8]) != 2:
-		return nil, errors.New("not a LUKS2 header")
+	case string(binaryHeader[:6]) != magic:
+		return nil, errLUKSMagic
+	case binary.BigEndian.Uint16(binaryHeader[6:8]) != 2:
+		return nil, errors.New("the LUKS header is not version 2")
 	case size < luksMinHeader || size > luksMaxHeader || size&(size-1) != 0:
 		return nil, errors.New("the LUKS2 header states an impossible size")
 	case binary.BigEndian.Uint64(binaryHeader[256:264]) != uint64(offset):
@@ -106,7 +114,7 @@ func readLUKSHeader(device io.ReaderAt, offset int64, magic string) (*luksHeader
 	sum.Write(binaryHeader)
 	sum.Write(area)
 	if !bytes.Equal(sum.Sum(nil), stated) {
-		return nil, errors.New("the LUKS2 header's checksum does not match")
+		return nil, errLUKSChecksum
 	}
 	if end := bytes.IndexByte(area, 0); end >= 0 {
 		area = area[:end]

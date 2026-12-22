@@ -25,6 +25,7 @@ type rootDevicePin struct {
 
 type pinEnv struct {
 	pinPath      string
+	headerPath   string
 	devBlockDir  string
 	mapperPath   string
 	sysfsRoot    string
@@ -47,6 +48,7 @@ type pinEnv struct {
 func realPinEnv(pinPath string, stdout, stderr io.Writer) pinEnv {
 	return pinEnv{
 		pinPath:      pinPath,
+		headerPath:   filepath.Join(filepath.Dir(pinPath), rootHeaderName),
 		devBlockDir:  "/dev/block",
 		mapperPath:   "/dev/mapper/root",
 		sysfsRoot:    "/sys",
@@ -291,8 +293,32 @@ func verifyMappingSlave(pin *rootDevicePin, env pinEnv) error {
 	return nil
 }
 
-// attachPinnedRootDevice verifies the pinned backing block device still has the recorded major:minor,
-// hands systemd-cryptsetup the non-repointable /dev/block/<maj>:<min> path (never the by-uuid symlink),
+// readPinnedRootHeader opens the pinned device, requires the recorded major:minor of the open descriptor, and reads
+// and checks the LUKS2 header through that same descriptor. It is closed again before the prompt, which may wait for hours.
+func readPinnedRootHeader(pinnedPath string, pin *rootDevicePin, env pinEnv) ([]byte, error) {
+	f, err := env.open(pinnedPath)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open pinned root device %s: %w", pinnedPath, err)
+	}
+	defer f.Close()
+	info, err := env.statFD(f)
+	if err != nil {
+		return nil, fmt.Errorf("cannot stat pinned root device %s: %w", pinnedPath, err)
+	}
+	rdev, err := devMajorMinor(info, env.requireBlock)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", pinnedPath, err)
+	}
+	if rdev != pin.Rdev {
+		return nil, fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pinnedPath, rdev, pin.Rdev)
+	}
+	return readRootHeader(f)
+}
+
+// attachPinnedRootDevice verifies the pinned backing block device still has the recorded major:minor
+// and that its LUKS2 header has the one shape the image creates (rootheader.go), before anything prompts,
+// hands systemd-cryptsetup the non-repointable /dev/block/<maj>:<min> path (never the by-uuid symlink)
+// with the checked copy of the header, so that it reads no header from the disk,
 // and verifies after attach that the resulting dm mapping's slave equals the pinned major:minor
 // (closing the mapping and refusing on any mismatch).
 func attachPinnedRootDevice(device string, env pinEnv) error {
@@ -304,21 +330,9 @@ func attachPinnedRootDevice(device string, env pinEnv) error {
 	if err != nil {
 		return err
 	}
-	f, err := env.open(pinnedPath)
+	header, err := readPinnedRootHeader(pinnedPath, pin, env)
 	if err != nil {
-		return fmt.Errorf("cannot open pinned root device %s: %w", pinnedPath, err)
-	}
-	info, err := env.statFD(f)
-	f.Close()
-	if err != nil {
-		return fmt.Errorf("cannot stat pinned root device %s: %w", pinnedPath, err)
-	}
-	rdev, err := devMajorMinor(info, env.requireBlock)
-	if err != nil {
-		return fmt.Errorf("%s: %w", pinnedPath, err)
-	}
-	if rdev != pin.Rdev {
-		return fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pinnedPath, rdev, pin.Rdev)
+		return err
 	}
 	resolved, err := env.evalSymlinks(device)
 	if err != nil {
@@ -340,8 +354,12 @@ func attachPinnedRootDevice(device string, env pinEnv) error {
 			return err
 		}
 	}
+	if err := writeRootHeader(env.headerPath, header); err != nil {
+		return err
+	}
+	defer os.Remove(env.headerPath) // the mapping does not need it once it exists
 	fmt.Fprintf(env.stderr, "regalia-unlock: attaching root from %s (%s)\n", pinnedPath, pin.Rdev)
-	if err := env.runCmd("attach", "root", pinnedPath, "none", cryptsetupOptions); err != nil {
+	if err := env.runCmd("attach", "root", pinnedPath, "none", cryptsetupOptions+",header="+env.headerPath); err != nil {
 		return err
 	}
 	if err := verifyMappingSlave(pin, env); err != nil {

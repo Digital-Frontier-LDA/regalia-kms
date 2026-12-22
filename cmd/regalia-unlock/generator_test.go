@@ -597,9 +597,7 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 	root := t.TempDir()
 	realDisk := filepath.Join(root, "real.img")
 	plantedDisk := filepath.Join(root, "planted.img")
-	if err := os.WriteFile(realDisk, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realDisk, rootImage(rootMetadata(t)))
 	if err := os.WriteFile(plantedDisk, []byte("planted"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -706,9 +704,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 	}
 
 	realNode := filepath.Join(root, "vda6.node")
-	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 
 	var out, diag bytes.Buffer
@@ -810,9 +806,7 @@ func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *test
 	pinPath := filepath.Join(root, "regalia-root-device")
 	sysfsRoot := filepath.Join(root, "sys")
 	realNode := filepath.Join(root, "vda6.node")
-	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 	plantedBlockInfo := blockFileInfo{name: "vdb", stat: syscall.Stat_t{Rdev: (254 << 8) | 16}}
 
@@ -900,9 +894,7 @@ func TestAttachAndVerifyFatalDetachOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	realNode := filepath.Join(root, "vda6.node")
-	if err := os.WriteFile(realNode, []byte("real"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 
 	var out, diag bytes.Buffer

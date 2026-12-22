@@ -1762,8 +1762,8 @@ class OnQemu(tub.OnSwtpm):
         planted = self.d + "/planted-same-uuid.img"
         with open(planted, "wb") as f:
             f.truncate(32 * 1024 * 1024)
-        run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
-             "--uuid", luks_uuid, "--batch-mode", "--key-file", "-", planted],
+        run(["cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+             "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", "--uuid", luks_uuid, "--batch-mode", "--key-file", "-", planted],
             input=b"attacker-passphrase", check=True, capture_output=True)
         self.reference = reference(expected["pcr12"])
         since = len(self.events)

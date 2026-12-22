@@ -20,6 +20,7 @@ const (
 	pinRootDeviceUnitName  = "regalia-root-device.service"
 	verifyRootUnitName     = "regalia-root-verify.service"
 	rootDevicePinPath      = "/run/regalia-root-device"
+	rootHeaderName         = "regalia-root-header" // beside the pin, only while cryptsetup attaches
 	rootDevicePinEnvVar    = "REGALIA_ROOT_DEVICE_PIN"
 	bakedCmdlinePath       = "/usr/lib/regalia/cmdline"
 	initrdFstabPath        = "/etc/fstab"

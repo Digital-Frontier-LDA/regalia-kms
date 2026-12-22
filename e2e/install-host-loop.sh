@@ -206,11 +206,20 @@ for p in "$USR_B" "$USR_B_VERITY"; do
   ok $? "$(basename "$p") is reserved and empty: no signature, the first MiB zero"
 done
 meta="$(cryptsetup luksDump --dump-json-metadata "$VAR_DEV")"
-python3 -I - "$meta" <<'PY'; ok $? "regalia-root is LUKS2: exactly one keyslot, argon2id"
+python3 -I - "$meta" <<'PY'; ok $? "regalia-root is LUKS2: exactly one keyslot, argon2id, and the one shape the initrd accepts"
 import json, sys
 m = json.loads(sys.argv[1])
 assert len(m["keyslots"]) == 1, m["keyslots"].keys()
-assert next(iter(m["keyslots"].values()))["kdf"]["type"] == "argon2id"
+slot = next(iter(m["keyslots"].values()))
+assert slot["kdf"]["type"] == "argon2id"
+# cmd/regalia-unlock/rootheader.go refuses anything else at boot; here cryptsetup itself says what it wrote
+assert m["segments"] == {"0": {"type": "crypt", "offset": "16777216", "size": "dynamic", "iv_tweak": "0",
+                               "encryption": "aes-xts-plain64", "sector_size": 512}}, m["segments"]
+area = slot["area"]
+assert (slot["type"], slot["key_size"], area["type"], area["encryption"], area["key_size"]) == ("luks2", 64, "raw", "aes-xts-plain64", 64), slot
+assert [d["type"] for d in m["digests"].values()] == ["pbkdf2"], m["digests"]
+assert m["config"] == {"json_size": "12288", "keyslots_size": "16744448"}, m["config"]   # two 16 KiB header copies
+assert m["tokens"] == {}, m["tokens"]
 PY
 [ "$(cryptsetup luksDump "$VAR_DEV" | sed -n 's/^Label:[[:space:]]*//p')" = regalia-root ]; ok $? "the LUKS2 label is regalia-root"
 printf '%s' "$PASS" | cryptsetup open --key-file - "$VAR_DEV" install-host-loop; ok $? "the installer passphrase opens the volume"

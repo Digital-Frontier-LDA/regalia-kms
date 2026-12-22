@@ -51,7 +51,8 @@ print(why); sys.exit(0 if ok else 1)'; }
 # 1 ------------------------------------------------------------------------------------------------
 truncate -s 64M "$W/disk.img"; mkdir "$W/mnt"
 LOOP="$(losetup --find --show "$W/disk.img")" || { echo "luks-recovery-key: no loop device"; exit 2; }
-cryptsetup luksFormat --type luks2 --batch-mode "${FAST[@]}" --key-file <(printf '%s' "$INSTALLER") "$LOOP" </dev/null || { echo "luks-recovery-key: luksFormat failed"; exit 2; }
+cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 --sector-size 512 --offset 32768 \
+  --batch-mode "${FAST[@]}" --key-file <(printf '%s' "$INSTALLER") "$LOOP" </dev/null || { echo "luks-recovery-key: the volume was not formatted"; exit 2; }
 head -c 32 /dev/urandom > "$W/standin.key"
 cryptsetup luksAddKey --batch-mode "${FAST[@]}" --key-file <(printf '%s' "$INSTALLER") --new-key-slot 1 "$LOOP" "$W/standin.key" </dev/null
 printf '{"type":"regalia-test-unlock","keyslots":["1"]}' | cryptsetup token import --json-file - "$LOOP"
