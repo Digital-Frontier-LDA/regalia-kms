@@ -101,7 +101,7 @@ def build_copy(magic, offset, sequence, metadata):
     binary[8:16] = MIN_HEADER.to_bytes(8, "big")
     binary[16:24] = sequence.to_bytes(8, "big")
     binary[256:264] = offset.to_bytes(8, "big")
-    binary[72:104] = b"sha256"
+    binary[72:104] = b"sha256".ljust(32, b"\x00")  # the whole 32-byte field: a shorter bytes would shrink the bytearray
     binary[448:480] = _copy_checksum(bytes(binary), bytes(area))
     return bytes(binary) + bytes(area)
 

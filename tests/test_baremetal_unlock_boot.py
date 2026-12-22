@@ -1066,7 +1066,7 @@ class LUKS2HeaderEdit(unittest.TestCase):
 
     def header(self, cipher="aes-xts-plain64"):
         """A two-copy LUKS2 header with the data segment's cipher set: the primary at 0, the secondary at the
-        per-copy size, each with a valid checksum and the same JSON (as luksFormat leaves them)."""
+        per-copy size, each with a valid checksum and the same JSON (as a newly made volume has them)."""
         meta = json.loads(json.dumps(self.meta()))
         meta["segments"]["0"]["encryption"] = cipher
         return luks2edit.build_header(meta)
