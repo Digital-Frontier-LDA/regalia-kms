@@ -86,6 +86,9 @@ TRAILS = {
     # #432 (G6): the lone survivor's etcd take-over and the fenced servers' rejoin, each step a REQUEST before it acts,
     # then its ALLOW (what it did: the cluster, the revisions, the state epoch, the divergent tail's digest) or DENY
     "survivor": (TOOL_DIR + "/survivor.jsonl", "takeover.py and rejoin.py, root, by hand, node", "survivor", TOOL_GROUP),
+    # regalia-kms-fvg: a production drill at this node's console: its REQUEST before the fault, then its report signed by the
+    # node (ALLOW, or INCOMPLETE when it did not pass), a DENY for each refusal, and each `restore`
+    "drill": (TOOL_DIR + "/drill.jsonl", "drill.py, root, by hand, node", "drill", TOOL_GROUP),
 }
 
 

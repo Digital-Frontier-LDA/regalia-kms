@@ -1,42 +1,38 @@
 #!/usr/bin/env python3
-"""The production burn-in and recurring failure drills on the real three servers (#495; the procedure is the private
-RUNBOOK-KMS-FAULT-DRILLS.md, "Production burn-in and recurring drills").
+"""The production failure drills (#495), run at a node's own console from signed scripts the image ships
+(regalia-kms-fvg; the procedure is the private RUNBOOK-KMS-FAULT-DRILLS.md, "Production burn-in and recurring drills").
 
-    python3 -Es -m deploy.baremetal.drill partition --node b --ttl 600        # S3's cut, with its dead-man timer
-    python3 -Es -m deploy.baremetal.drill unpartition --node b
-    (preflight, run S1..S5, restore and the report come with their pieces: below)
+    cd /usr/lib/regalia-kms && python3 -Es -m deploy.baremetal.drill run --script partition --operator NAME --witness NAME
+    cd /usr/lib/regalia-kms && python3 -Es -m deploy.baremetal.drill restore
 
-It runs on an operator workstation on the management network, never on the offline signing laptop or a server. It
-INJECTS faults and records evidence; the pass criteria are the predicates shared with tier N (e2e/lib/drills.py,
-regalia-kms-48), so "passed in CI" and "passed on the servers" mean the same thing.
+As root, on the physical console or the iLO's virtual serial one. NOTHING HERE REACHES ANOTHER HOST: LocalRunner starts three
+programs, by absolute path, on this node, and console() takes no other runner. The lab's runner, which does reach other
+machines, is e2e/lib/drill_lab.py: it is not in the image, and it refuses a host that is not the staging image.
 
-THIS SLICE (3e): the runner's frame, every seam a callable:
-  * Partition: S3's cut. A drill-only nftables table on the server dropping UDP 51821 (wg-svc: sync, leases,
-    heartbeats, etcd's peers) in and out; UDP 51820, SSH and the collector's path stay up. In this order, each step
-    checked: the dead-man timer ARMED FIRST (a transient systemd timer that deletes the table, so a workstation that
-    dies mid-drill cannot leave a server cut off), `nft -c` on the ruleset, then `nft -f`; then both the table and the
-    timer are read back before anything else is injected. Never persisted: a reboot clears it. Removal deletes the
-    table, stops the timer, and reads back that the table is gone.
-  * Journal: the WORKSTATION's fault journal (d9 and 24 on #498). A powered-off server has no dead-man of its own (iLO 4
-    has no timed power-on), so every fault is written with its undo and fsynced BEFORE it is injected, and marked undone
-    after; `restore --journal FILE` replays every undo still pending, newest first, a failed one left pending and said.
-    The witness has iLO access for the power scenarios. Until d9's Redfish client lands, the power undo says to power
-    the server on by hand.
-  * preflight(checks): every check run, the drill refused if any fails, each named with what it saw. canary_only()
-    is one of them: every key the load uses is canary-* in the KMS's KEY-STATE STORE, not by its name.
-  * run(scenarios, abort): each scenario's inject, then its judge, with `abort()` asked between every step; restore
-    ALWAYS runs (finally), also on SIGTERM, SIGHUP or SIGINT (they stop the run as an abort), and an abort ends the run as
-    failed with its reason. Run it under systemd-run or tmux, so a closed terminal is not a SIGKILL.
-  * The report (regalia.drill-report/v1): its canonical bytes and SHA-256, every time integer ms, a float or NaN
-    refused. It is SIGNED BY THE KMS ITSELF with the
-    drill-report key, a canary key and approval-free (regalia-kms-24 on #495), so the signature is the run's last
-    end-to-end check, and the collector's receipt is its timestamp. Neither the developer card (D30.7: no KMS keys) nor
-    the owner's card (kept for owner acts; it signs only S4's recovery authorization). Signing and shipping come with
-    ed's mTLS client.
+THE ARGUMENTS ARE FIXED: a drill's name, and who runs and witnesses it. Its parameters are the signed script's (drillscript.py),
+signed by the image key, which the root-signed measurements must approve for this node (node.image_key). The operator types a phrase.
 
-NOT IN THIS SLICE (each its own PR, by its owner): the Redfish client (d9, redfish.py, shared with D32's G1 fence),
-the load generator (ed, e2e/lib/loadgen.py), the predicates (48, e2e/lib/drills.py), the Gate's gate-serving line
-(ed), signing (the KMS's drill-report key) and shipping the report. Until they land, `run` has nothing to inject or judge with.
+  * console(): one drill from its checks to its record. Every refusal, the REQUEST before anything is injected, and the outcome
+    is a line of the drill trail (trails.py), which regalia-audit-ship@drill ships to the audit collector. A REQUEST that
+    cannot be written stops the drill. The outcome holds the report and this node's signature over it (its TPM signing key).
+  * Partition: S3's cut. A drill-only nftables table dropping UDP 51821 (wg-svc: sync, leases, heartbeats, etcd's peers) in
+    and out; UDP 51820 and the collector's path stay up. In this order, each step checked: the dead-man timer ARMED FIRST (a
+    transient systemd timer that deletes the table, so a console that dies mid-drill cannot leave the node cut off), `nft -c`
+    on the ruleset, then `nft -f`; then both the table and the timer are read back. Never persisted: a reboot clears it.
+    Removal deletes the table, stops the timer, and reads back that the table is gone.
+  * Journal: every fault is written with its undo and fsynced BEFORE it is injected, and marked undone after; `restore` replays
+    every undo still pending, newest first, a failed one left pending and said. On a node it is in the run directory: a reboot
+    clears it with the cut. `restore` needs no signature: the way back is never refused for want of one.
+  * run(scenarios, abort): each scenario's inject, then its judge, with `abort()` asked between every step; restore ALWAYS runs
+    (finally), also on SIGTERM, SIGHUP or SIGINT (they stop the run as an abort), and an abort ends the run as failed.
+  * preflight(checks): every check run, the drill refused if any fails. canary_only() is one of them.
+
+CURRENT LIMITATIONS:
+  * ONE DRILL is converted: the partition. It proves that the cut held and was taken back, not what the cluster did meanwhile:
+    the load and its predicates (S3's pass criteria) are not here.
+  * REQUIRED_CHECKS are ATTESTED, not measured: the operator and the witness are shown them and the trail says "attested". A
+    console on one node cannot see the others' health.
+  * The power drills are the iLO's (redfish.py, from the management network): a server cannot power itself back on.
 """
 import argparse
 import contextlib
@@ -45,22 +41,41 @@ import json
 import math
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
 import time
 
-from deploy.baremetal import membership
+from deploy.baremetal import drillscript, membership
 
 Refused, require = membership.Refused, membership.require
 
 TABLE = "regalia_drill"                    # inet family: drill-only, never another tool's
 WG_SVC_PORT = 51821                        # wg-svc: every runtime inter-node path (48 on #495)
 TIMER_UNIT = "regalia-drill-unpartition"
-TTL_MIN, TTL_MAX = 60, 3600                # a cut longer than an hour is not a drill
+TTL_MIN, TTL_MAX = drillscript.TTL_MIN, drillscript.TTL_MAX
 REPORT_SCHEMA = "regalia.drill-report/v1"
+REPORT_DOMAIN = b"regalia-drill-report/v1\0"            # what the node's signing key signs is this and the report's bytes
+TRAIL = "drill"                                        # trails.TRAILS: every console drill, shipped to the audit collector
+CONFIG = "/etc/regalia/node.json"                      # fixed: another file could pin another root
+JOURNAL_FILE = "drill-faults.jsonl"                    # in the run directory: a reboot clears it, and the cut
+PERSON = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
 NODE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+
+class LocalRunner:
+    """runner(node, argv, input=None) -> CompletedProcess, on THIS node and no other: three programs, by absolute path, no shell."""
+
+    PROGRAMS = {"nft": "/usr/sbin/nft", "systemctl": "/usr/bin/systemctl", "systemd-run": "/usr/bin/systemd-run"}
+
+    def __init__(self, node_id, run=subprocess.run):
+        self.node_id, self.run = node_id, run
+
+    def __call__(self, node, argv, input=None):
+        require(node == self.node_id, "this is %s's console: it does nothing to %s, whose drill is run at its own" % (self.node_id, node))
+        require(argv and argv[0] in self.PROGRAMS, "a production drill starts only %s, not %r"
+                % (", ".join(sorted(self.PROGRAMS)), argv[0] if argv else None))
+        return self.run([self.PROGRAMS[argv[0]]] + list(argv[1:]), input=input, capture_output=True, text=True, timeout=60)
 
 
 def ruleset():
@@ -72,21 +87,21 @@ def ruleset():
 
 
 class Partition:
-    """S3's cut on one server, through `ssh(node, argv, input=None)` -> CompletedProcess (as root there)."""
+    """S3's cut on one server, through `runner(node, argv, input=None)` -> CompletedProcess (as root there)."""
 
-    def __init__(self, ssh):
-        self.ssh = ssh
+    def __init__(self, runner):
+        self.runner = runner
 
     def _run(self, node, argv, input=None, what=""):
-        done = self.ssh(node, argv, input=input)
+        done = self.runner(node, argv, input=input)
         require(done.returncode == 0, "%s on %s failed (exit %s): %s" % (what or argv[0], node, done.returncode,
                                                                          (done.stderr or done.stdout or "").strip()[:300]))
         return done
 
     def present(self, node):
         """(the table is loaded, the dead-man timer is active) on `node`."""
-        table = self.ssh(node, ["nft", "list", "table", "inet", TABLE]).returncode == 0
-        timer = self.ssh(node, ["systemctl", "is-active", "--quiet", TIMER_UNIT + ".timer"]).returncode == 0
+        table = self.runner(node, ["nft", "list", "table", "inet", TABLE]).returncode == 0
+        timer = self.runner(node, ["systemctl", "is-active", "--quiet", TIMER_UNIT + ".timer"]).returncode == 0
         return table, timer
 
     def install(self, node, ttl):
@@ -95,7 +110,7 @@ class Partition:
                 "the dead-man timer is %d to %d s, not %r" % (TTL_MIN, TTL_MAX, ttl))
         table, timer = self.present(node)
         require(not table and not timer, "%s already holds a drill partition or its timer: remove it first (unpartition)" % node)
-        # 1. the way back FIRST: whatever happens to the workstation from here, the table goes when the timer fires
+        # 1. the way back FIRST: whatever happens to the machine that runs this, the table goes when the timer fires
         self._run(node, ["systemd-run", "--unit", TIMER_UNIT, "--on-active=%ds" % ttl, "--timer-property=AccuracySec=1s",
                          "/usr/sbin/nft", "delete", "table", "inet", TABLE], what="arming the dead-man timer")
         try:
@@ -115,16 +130,16 @@ class Partition:
     def remove(self, node):
         if self.present(node)[0]:
             self._run(node, ["nft", "delete", "table", "inet", TABLE], what="removing the partition")
-        self.ssh(node, ["systemctl", "stop", TIMER_UNIT + ".timer"])        # gone already if it fired
+        self.runner(node, ["systemctl", "stop", TIMER_UNIT + ".timer"])        # gone already if it fired
         table, _ = self.present(node)
         require(not table, "%s still holds the drill table after its removal" % node)
         return {"node": node, "removed_at_ms": int(time.time() * 1000)}
 
 
 class Journal:
-    """The workstation's fault journal (d9 and 24 on #498): every fault is written, with how to undo it, and fsynced
+    """The fault journal (d9 and 24 on #498): every fault is written, with how to undo it, and fsynced
     BEFORE it is injected; marked undone after its undo. A powered-off server has no dead-man of its own (iLO 4 has no
-    timed power-on), so if the workstation or this process dies, `drill.py restore --journal FILE` replays the undo of
+    timed power-on), so if the machine that runs the drill or this process dies, `restore` replays the undo of
     every fault not marked undone, newest first. Append-only JSON lines; the file is never rewritten."""
 
     def __init__(self, path):
@@ -353,60 +368,135 @@ def report(run_id, operator, witness, outcome, context):
     return data, hashlib.sha256(data).hexdigest()
 
 
-def ssh_runner(host_of, user="root"):
-    """ssh(node, argv, input) over OpenSSH, as `user` on host_of(node), the command quoted, batch mode (no prompt)."""
-    def ssh(node, argv, input=None):
-        return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "%s@%s" % (user, host_of(node)),
-                               " ".join(shlex.quote(a) for a in argv)], input=input, capture_output=True, text=True, timeout=60)
-    return ssh
-
-
 def power_on_by_hand(node):
-    """The power undo until the Redfish client lands (d9, redfish.py): said, never pretended."""
-    raise Refused("the Redfish client is not built yet: power %s on through its iLO by hand, then run restore again" % node)
+    """The power undo, where there is no iLO client: said, never pretended. A node's console has none (redfish.py)."""
+    raise Refused("nothing here can power a server: power %s on through its iLO by hand (redfish.py on, from the management "
+                  "network), then run restore again" % node)
 
 
-def main(argv=None, ssh=None):
-    ap = argparse.ArgumentParser(prog="python3 -Es -m deploy.baremetal.drill", description=__doc__.splitlines()[0])
-    sub = ap.add_subparsers(dest="op", required=True)
-    for name in ("partition", "unpartition"):
-        p = sub.add_parser(name)
-        p.add_argument("--node", required=True)
-        p.add_argument("--host", help="the node's SSH address (default: the node name)")
-        p.add_argument("--journal", required=True, help="the workstation's fault journal (restore --journal replays it)")
-        if name == "partition":
-            p.add_argument("--ttl", type=int, default=600, help="the dead-man timer, seconds (%d to %d)" % (TTL_MIN, TTL_MAX))
-    p = sub.add_parser("restore", help="undo every fault the journal holds that is not marked undone, newest first")
-    p.add_argument("--journal", required=True)
-    p.add_argument("--torn-checked", action="store_true", help="after a torn journal write: every server was checked by hand")
-    p.add_argument("--host", action="append", default=[], metavar="NODE=ADDRESS", help="a node's SSH address")
-    args = ap.parse_args(argv)
-    if args.op == "restore":
-        hosts = dict(h.split("=", 1) for h in args.host)
-        address = lambda node: hosts.get(node, node)                                  # noqa: E731
-    else:
-        address = lambda node: args.host or node                                       # noqa: E731
-    cut = Partition(ssh or ssh_runner(address))
-    journal = Journal(args.journal)
+# ---- one drill at this node's console ----
+
+def _admitted(node, name, operator, witness, journal, image_key, now):
+    """(the signed script, the manifest's tip), once everything that needs no answer from the operator has passed."""
+    for who, label in ((operator, "operator"), (witness, "witness")):
+        require(isinstance(who, str) and PERSON.fullmatch(who) is not None, "the %s's name is not plain" % label)
+    require(operator.casefold() != witness.casefold(), "a drill names an operator and a different witness")
+    tip = node.manifest()
+    require(tip["schema"] in membership.QUORUM_SCHEMAS, "a drill runs under a manifest that names its nodes' signing keys, not %s" % tip["schema"])
+    membership.not_single_node(tip, "the drill %s" % name)
+    script = drillscript.opened(name, image_key(tip), now())
+    require(not journal.pending(), "a fault of an earlier drill is not undone: run restore first")
+    return script, tip
+
+
+def _confirmed(node, script, ask):
+    """The drill's own phrase, typed by the operator after the checks this node cannot make are shown."""
+    phrase = "drill %s on %s %s" % (script.name, node.node_id, script.sha256[:8])
+    said = ask("THE DRILL %s ON %s, with %s.\nThis node has NOT checked these. You and the witness say that each holds now:\n%s\n"
+               "Type exactly: %s\n> " % (script.name, node.node_id, json.dumps(script.parameters, sort_keys=True),
+                                         "".join("  %s\n" % check for check in REQUIRED_CHECKS), phrase))
+    require((said or "").strip() == phrase, "the phrase typed is not this drill's: nothing was changed")
+
+
+def _partition(cut, journal, node_id, parameters, sleep):
+    def inject():
+        journal.fault("partition", node_id, {"action": "unpartition", "node": node_id})          # fsynced BEFORE the cut
+        done = cut.install(node_id, parameters["ttl_s"])
+        sleep(parameters["hold_s"])
+        return done
+
+    def judge():
+        table, timer = cut.present(node_id)
+        return {"cut-held": (table and timer, "after %d s: table=%s timer=%s" % (parameters["hold_s"], table, timer))}
+    return {"name": "partition", "inject": inject, "judge": judge}
+
+
+def console(node, name, operator, witness, *, runner, record, image_key, signer, ask, now, sleep=time.sleep):
+    """The drill `name` on `node`, this one. `record(event)` appends to the drill trail; `image_key(tip)` is the running
+    image's key (PEM), approved by the measurements the manifest `tip` commits to, or a refusal; `signer()` gives the node's
+    signing function, taken before the cut so that a node that cannot sign refuses the drill; `ask(prompt)` reads the console;
+    `now()` is authenticated time, in seconds. Returns (passed, the report's SHA-256)."""
+    fields = {"event": "drill", "node_id": node.node_id, "drill": membership.printable(str(name)),
+              "operator": membership.printable(str(operator)), "witness": membership.printable(str(witness))}
+    journal = Journal(os.path.join(node.cfg["run_dir"], JOURNAL_FILE))
     try:
-        if args.op == "partition":
-            journal.fault("partition", args.node, {"action": "unpartition", "node": args.node})   # fsynced BEFORE the cut
-            done = cut.install(args.node, args.ttl)
-        elif args.op == "unpartition":
-            done = cut.remove(args.node)
-            for entry in journal.pending():
-                if entry["undo"] == {"action": "unpartition", "node": args.node}:
-                    journal.undone(entry["id"])
-        else:
-            restored, failed = journal.restore({"unpartition": cut.remove, "power-on": power_on_by_hand}, torn_checked=args.torn_checked)
-            done = {"restored": restored, "still_pending": failed}
-            print(json.dumps(done, sort_keys=True))
+        # by its exact type: whatever else can be called like a runner may send the drill to another machine
+        require(type(runner) is LocalRunner and runner.node_id == node.node_id, "a production drill runs only at the node's own console, "
+                "through LocalRunner")
+        script, tip = _admitted(node, name, operator, witness, journal, image_key, now)
+        sign = signer()
+        _confirmed(node, script, ask)
+        started = now()
+        drillscript.in_window(script, started)                                                   # the prompt may have stood open
+    except (Refused, OSError) as refusal:
+        record(dict(fields, outcome="DENY", reason=membership.printable(str(refusal))))
+        raise
+    run_id = "%s-%d" % (script.name, started)                       # bounded: report() refuses a long one, after the cut
+    fields.update(run_id=run_id, script_sha256=script.sha256, attested=list(REQUIRED_CHECKS))
+    record(dict(fields, outcome="REQUEST", reason=""))
+    cut = Partition(runner)
+
+    def put_back():
+        done, failed = journal.restore({"unpartition": cut.remove})
+        return {"restored": done, "still_pending": failed}
+    outcome = run([_partition(cut, journal, node.node_id, script.parameters, sleep)], lambda: None, put_back)
+    # run() judges the scenarios; a drill whose fault is still in place has not passed, whatever they say
+    clean = not journal.pending()
+    outcome["passed"] = outcome["passed"] and clean
+    data, digest = report(run_id, operator, witness, outcome, {"node_id": node.node_id, "epoch": tip["epoch"], "script": script.name,
+                                                              "script_sha256": script.sha256, "parameters": script.parameters,
+                                                              "attested": list(REQUIRED_CHECKS)})
+    last = dict(fields, report=json.loads(data), report_sha256=digest)
+    why = "" if outcome["passed"] else outcome["stopped"] or ("a predicate failed" if clean else "a fault is not undone: run restore")
+    try:
+        last["report_sig"] = sign(REPORT_DOMAIN + data)
+    except (Refused, OSError, subprocess.SubprocessError) as failure:                             # recorded all the same: it happened
+        why = "%s%sthe report is not signed: %s" % (why, "; " if why else "", failure)
+    record(dict(last, outcome="INCOMPLETE" if why else "ALLOW", reason=membership.printable(why)))
+    return not why, digest
+
+
+def restore_here(node_id, runner, journal, record, torn_checked=False):
+    """Every fault this node's journal still holds, undone. The undo first, then its line: a trail that cannot be written must not
+    keep a node cut off."""
+    done, failed = journal.restore({"unpartition": Partition(runner).remove, "power-on": power_on_by_hand}, torn_checked=torn_checked)
+    record({"event": "drill-restore", "node_id": node_id, "outcome": "INCOMPLETE" if failed else "ALLOW",
+            "reason": "a fault is still pending" if failed else "", "restored": done, "still_pending": failed})
+    return done, failed
+
+
+def main(argv=None):
+    from deploy.baremetal import keyfd, node as node_module, recover, trails
+    ap = argparse.ArgumentParser(prog="python3 -Es -m deploy.baremetal.drill", description=__doc__.splitlines()[0], allow_abbrev=False)
+    sub = ap.add_subparsers(dest="op", required=True)
+    p = sub.add_parser("run", allow_abbrev=False, help="(root, at this node's console) one signed drill, on this node")
+    p.add_argument("--script", required=True, choices=sorted(drillscript.SCRIPTS), help="the drill's name: its parameters are its signed script's")
+    p.add_argument("--operator", required=True, help="who runs it")
+    p.add_argument("--witness", required=True, help="who watches it: another person")
+    p = sub.add_parser("restore", allow_abbrev=False, help="(root, at this node's console) undo every fault not marked undone, newest first")
+    p.add_argument("--torn-checked", action="store_true", help="after a torn journal write: this server was checked by hand")
+    args = ap.parse_args(argv)
+    try:
+        require(os.geteuid() == 0, "run as root, at the node's console")
+        cfg = node_module.load(CONFIG)
+        record = node_module.Trail(trails.where(TRAIL), TRAIL)
+        runner = LocalRunner(cfg["node_id"])
+        if args.op == "restore":
+            # from the configuration alone: neither the TPM nor the membership is needed to take a cut back
+            done, failed = restore_here(cfg["node_id"], runner, Journal(os.path.join(cfg["run_dir"], JOURNAL_FILE)), record, args.torn_checked)
+            print(json.dumps({"restored": done, "still_pending": failed}, sort_keys=True))
             return 0 if not failed else 3
-    except Refused as refusal:
-        print("drill: %s refused: %s" % (args.op, refusal), file=sys.stderr)
+        node = node_module.Node(cfg)
+        passed, digest = console(node, args.script, args.operator, args.witness, runner=runner, record=record, ask=keyfd.tty_line,
+                                 image_key=lambda tip: node_module.image_key(cfg, manifest=tip),
+                                 signer=lambda: node_module.node_beat_signer(node)._sign,
+                                 now=lambda: recover._authenticated_now(node))
+    except (Refused, trails.Refused, OSError) as refusal:
+        print("drill: %s refused, or not recorded: %s" % (args.op, refusal), file=sys.stderr)
         return 1
-    print(json.dumps(done, sort_keys=True))
-    return 0
+    print("%s: the report's SHA-256 is %s; the drill trail holds it, and ships it to the audit collector"
+          % ("PASSED" if passed else "NOT PASSED (read the trail's last line)", digest))
+    return 0 if passed else 3
 
 
 if __name__ == "__main__":

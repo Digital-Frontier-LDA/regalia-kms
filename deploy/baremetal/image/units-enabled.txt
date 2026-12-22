@@ -77,6 +77,7 @@ multi-user.target | regalia-audit-ship@update.service | /etc/regalia/audit-ship.
 multi-user.target | regalia-audit-ship@recovery-key.service | /etc/regalia/audit-ship.env | ships the recovery-key trail (README.md, Shipping the audit trails; AUDIT-COLLECTOR.md)
 multi-user.target | regalia-audit-ship@recovery-reconcile.service | /etc/regalia/audit-ship.env | ships the recovery-reconcile trail (README.md, Shipping the audit trails; AUDIT-COLLECTOR.md)
 multi-user.target | regalia-audit-ship@survivor.service | /etc/regalia/audit-ship.env | ships the survivor trail (README.md, Shipping the audit trails; AUDIT-COLLECTOR.md)
+multi-user.target | regalia-audit-ship@drill.service | /etc/regalia/audit-ship.env | ships the drill trail (README.md, Shipping the audit trails; AUDIT-COLLECTOR.md)
 timers.target | regalia-audit-prune@sync.timer | /etc/regalia/audit-ship.env | removes the sync trail's archives the collector has committed, daily
 timers.target | regalia-audit-prune@admission.timer | /etc/regalia/audit-ship.env | removes the admission trail's archives the collector has committed, daily
 timers.target | regalia-audit-prune@enrol.timer | /etc/regalia/audit-ship.env | removes the enrol trail's archives the collector has committed, daily
@@ -88,6 +89,7 @@ timers.target | regalia-audit-prune@update.timer | /etc/regalia/audit-ship.env |
 timers.target | regalia-audit-prune@recovery-key.timer | /etc/regalia/audit-ship.env | removes the recovery-key trail's archives the collector has committed, daily
 timers.target | regalia-audit-prune@recovery-reconcile.timer | /etc/regalia/audit-ship.env | removes the recovery-reconcile trail's archives the collector has committed, daily
 timers.target | regalia-audit-prune@survivor.timer | /etc/regalia/audit-ship.env | removes the survivor trail's archives the collector has committed, daily
+timers.target | regalia-audit-prune@drill.timer | /etc/regalia/audit-ship.env | removes the drill trail's archives the collector has committed, daily
 
 [masked]
 # unit (in the image's /usr/lib/systemd/system) | why the image masks it (a link to /dev/null in its place, under /usr)

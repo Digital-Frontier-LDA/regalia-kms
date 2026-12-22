@@ -21,6 +21,7 @@ recovery-reconcile | the LUKS recovery key's reconcile at the node | #175
 host_probe | the host's readiness probe | #66
 os_probe | the OS hardening probe | #61
 network_probe | the network probe | #66
+drill | the production drills, from the image's signed scripts, as root at the node's console | regalia-kms-fvg
 deliver | gives a running node the laptop's signed epochs, as root at its console | #199
 pcr_survey | the commissioning survey of a host's PCRs across boots, as root at the node | #65
 
@@ -29,7 +30,7 @@ pcr_survey | the commissioning survey of a host's PCRs across boots, as root at 
 dash | /bin/sh | chrony.service.d/regalia.conf's ExecStartPre
 python3 | /usr/bin/python3 python3 | every Python unit and the deploy tools
 python3-cryptography | py:cryptography | Ed25519, P-256 and AES-GCM in membership, trails, signkey, ownerauth, enrol, unlock
-systemd | systemctl journalctl systemd-analyze systemd-creds /usr/bin/systemd-tmpfiles | the units; authtime reads chronyd's journal; enrol and host_probe seal with systemd-creds; regalia-etc-factory.service makes /etc from the image's factory copy (#61)
+systemd | systemctl systemd-run journalctl systemd-analyze systemd-creds /usr/bin/systemd-tmpfiles | the units; authtime reads chronyd's journal; enrol and host_probe seal with systemd-creds; regalia-etc-factory.service makes /etc from the image's factory copy (#61); a drill's dead-man timer is a transient unit (systemd-run)
 systemd-sysv | /sbin/init | systemd as PID 1
 util-linux | runuser findmnt lsblk | enrol, deliver and revoke run steps as regalia-sync (runuser); host_probe reads the root's block devices
 coreutils | stat test | host_probe and os_probe's file checks
@@ -87,7 +88,6 @@ cardrecord | the card-ceremony record, verified on the laptop (manifest propose 
 imagevariant | the production/staging image check (regalia-kms-dx7.14): run by build-rootfs.sh on the builder and by e2e/rootfs-reproducible.sh in CI
 elfclosure | every dynamic ELF file of an unpacked initrd with its loader and libraries: run by build-initrd.sh on the builder
 ekchain | the EK certificates against the pinned Infineon roots at intake (regalia-kms-x6x): run from the operator's checkout on the captured certificates, before the host runs this software
-drill | the fault-injection drill runner (#495): the operator runs it from the laptop against the three hosts (SSH, BMC)
 redfish | the servers' iLOs over Redfish (power off/on, readback), from the operator workstation: drills (#495), D32's G1 fence
 fence | the owner's iLO fence (#432, G1): run by owner.py from the management network, never on a node
 etcdconf | the etcd configuration renderer (#432, D32): nothing renders it on a host yet; enrolment does, next

@@ -11,7 +11,7 @@ After=regalia-etc-factory.service systemd-sysusers.service apparmor.service chro
 After=nftables.service timers.target regalia-audit-ship@admission.service regalia-audit-ship@enrol.service regalia-audit-ship@esp-advances.service
 After=regalia-audit-ship@reanchor.service regalia-audit-ship@recount.service regalia-audit-ship@recovery-key.service
 After=regalia-audit-ship@recovery-reconcile.service regalia-audit-ship@survivor.service regalia-audit-ship@sync.service
-After=regalia-audit-ship@time.service regalia-audit-ship@update.service
+After=regalia-audit-ship@time.service regalia-audit-ship@update.service regalia-audit-ship@drill.service
 After=regalia-authtime.service regalia-site-check.service regalia-wg-apply.service regalia-boot-session.service regalia-admission.service
 After=regalia-sync.service regalia-etcd.service regalia-esp-advance.service
 
