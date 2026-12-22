@@ -67,6 +67,9 @@ class SoftOwner:
         return self.key.sign(message)
 
 
+TEST_ROOT_DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
+
+
 class BootConfiguration(unittest.TestCase):
     """unlock.boot_config and validate_boot_config: the owner is a peer only under single-node."""
 
@@ -80,21 +83,21 @@ class BootConfiguration(unittest.TestCase):
         self.assertIn(reason, str(caught.exception))
 
     def test_a_single_node_host_s_one_peer_is_the_owner_with_the_manifest_s_owner_keys(self):
-        config = unlock.boot_config(self.single, "a", "/dev/disk/by-partlabel/root", [11, 7], {"owner": OWNER_ENDPOINT, "b": "192.0.2.2:7443"})
+        config = unlock.boot_config(self.single, "a", TEST_ROOT_DEVICE, [11, 7], {"owner": OWNER_ENDPOINT, "b": "192.0.2.2:7443"})
         self.assertEqual(config, {"schema": unlock.BOOT_SINGLE_SCHEMA, "topology": m.SINGLE_NODE, "node_id": "a",
-                                  "device": "/dev/disk/by-partlabel/root", "pcrs": [7, 11], "peers": [{"node_id": "owner", "endpoint": OWNER_ENDPOINT}],
+                                  "device": TEST_ROOT_DEVICE, "pcrs": [7, 11], "peers": [{"node_id": "owner", "endpoint": OWNER_ENDPOINT}],
                                   "owner_keys": [{"alg": "ed25519", "key": pub(k)} for k in OWNER_KEYS]})
         pins = unlock.validate_boot_config(json.loads(json.dumps(config)))
         self.assertEqual(list(pins), ["owner"])
         self.assertEqual(pins["owner"]["owner_keys"], config["owner_keys"])
         self.refused("a single-node host's one peer is the owner: no endpoint is given for it", unlock.boot_config, self.single, "a",
-                     "/dev/x", [7], {"b": "192.0.2.2:7443"})
+                     TEST_ROOT_DEVICE, [7], {"b": "192.0.2.2:7443"})
         p256_only = dict(self.single, owner_keys=[typed(STRANGER)])
-        self.refused("the manifest names no ed25519 owner key", unlock.boot_config, p256_only, "a", "/dev/x", [7], {"owner": OWNER_ENDPOINT})
+        self.refused("the manifest names no ed25519 owner key", unlock.boot_config, p256_only, "a", TEST_ROOT_DEVICE, [7], {"owner": OWNER_ENDPOINT})
 
     def test_a_multi_node_configuration_keeps_one_to_eight_node_peers_and_never_the_owner(self):
         endpoints = {"b": "192.0.2.2:7443", "c": "192.0.2.3:7443", "owner": OWNER_ENDPOINT}
-        config = unlock.boot_config(self.multi, "a", "/dev/x", [7], endpoints)
+        config = unlock.boot_config(self.multi, "a", TEST_ROOT_DEVICE, [7], endpoints)
         self.assertEqual((config["schema"], sorted(config), [p["node_id"] for p in config["peers"]]),
                          (unlock.BOOT_SCHEMA, sorted(unlock.BOOT_KEYS), ["b", "c"]))
         pin = dict(config["peers"][0], node_id="owner")
@@ -106,7 +109,7 @@ class BootConfiguration(unittest.TestCase):
         self.refused("the owner is a peer only", unlock.ask, unlock.BootSession.__new__(unlock.BootSession), pin, 1, None, None)
 
     def test_a_single_node_configuration_is_refused_unless_exact(self):
-        good = unlock.boot_config(self.single, "a", "/dev/x", [7], {"owner": OWNER_ENDPOINT})
+        good = unlock.boot_config(self.single, "a", TEST_ROOT_DEVICE, [7], {"owner": OWNER_ENDPOINT})
         key = good["owner_keys"][0]
         for reason, change in (
                 ("is for the single-node topology", lambda c: c.update(topology="multi-node")),
@@ -146,7 +149,7 @@ class Case(lt.Case):
         self.attester = ownerunlock.verifier(self.m1, self.doc, self.d + "/attest.json")      # owner.py's --state is self.d
         self.epoch, self.secret, self.plain = self.enrolled()
         self.owner = ownerunlock.OwnerPeer(self.m1, self.attester, ownerunlock.read_plaintext(self.plain), self.signer, self.events.append)
-        self.pins = unlock.validate_boot_config(unlock.boot_config(self.m1, "a", "/dev/disk/by-partlabel/root", [7], {"owner": OWNER_ENDPOINT}))
+        self.pins = unlock.validate_boot_config(unlock.boot_config(self.m1, "a", TEST_ROOT_DEVICE, [7], {"owner": OWNER_ENDPOINT}))
         self.session = self.boot()
 
     def single(self, epoch, prev, state="ACTIVE", document=None):
@@ -904,6 +907,7 @@ class EnrolPaths(unittest.TestCase):
     header. The header and the owner exchange are stood in for (tests/test_baremetal_enrol_paths.py's fixture)."""
 
     setUp = ept.Paths.setUp
+    TEST_DEVICE = ept.Paths.TEST_DEVICE
     path, recovery, state, local = ept.Paths.path, ept.Paths.recovery, ept.Paths.state, ept.Paths.local
 
     def test_a_single_node_host_enrols_one_owner_path_and_no_ak(self):
@@ -922,10 +926,10 @@ class EnrolPaths(unittest.TestCase):
         with unittest.mock.patch.object(ept.FakeNode, "manifest", lambda node: single5(1, "")), \
                 unittest.mock.patch.object(enrolpeer, "request_owner_path", owner_path), \
                 unittest.mock.patch.object(enrolpeer, "request_path", lambda *a, **k: self.fail("a node peer was asked")):
-            missing = enrol.enrol_paths(self.dir, self.esp, self.recovery, aks=lambda config: self.fail("the AK step ran"), out=io.StringIO(),
+            missing = enrol.enrol_paths(self.dir, self.esp, self.recovery, device=self.TEST_DEVICE, aks=lambda config: self.fail("the AK step ran"), out=io.StringIO(),
                                         config_path="/etc/regalia/node.json", owner=exchange)
         self.assertEqual(missing, [])
-        self.assertEqual(asked, [(1, "a", exchange, bytes.fromhex("0123"), self.sealed_local, enrol.ROOT_DEVICE, b"recovery key")])
+        self.assertEqual(asked, [(1, "a", exchange, bytes.fromhex("0123"), self.sealed_local, self.TEST_DEVICE, b"recovery key")])
         self.assertEqual(self.records, [["owner"]])
         self.assertFalse(os.path.exists(self.local()), "local.bin goes once the owner's path is in the header")
         self.assertEqual(self.state("paths"), "done")
@@ -1252,6 +1256,37 @@ class OwnerCommands(Case):
                      listener, say=lambda line: None, serve_for=0.2)
 
 
+class BorrowedFromThePeers(unittest.TestCase):
+    """OnSwtpm below needs root, so few runs reach it: what it takes from the peers' class is there, without root."""
+
+    def test_the_configuration_and_the_native_client_name_the_volume_by_its_uuid(self):
+        import tests.test_baremetal_unlock as peers
+
+        class Reached(Exception):
+            pass
+
+        case = OnSwtpm("test_the_owner_unlocks_the_single_node_host_and_the_tpm_alone_never_does")
+        self.addCleanup(case.doCleanups)
+        case.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, case.d, True)
+        case.device, case.m1, asked = case.d + "/disk.img", None, []
+
+        def fake_run(argv, **kw):
+            asked.append(argv)
+            if argv == ["cryptsetup", "luksUUID", case.device]:
+                return subprocess.CompletedProcess(argv, 0, os.path.basename(TEST_ROOT_DEVICE).upper() + "\n", "")
+            raise Reached                                      # past the UUID: the first command on the volume itself
+
+        with unittest.mock.patch.object(peers, "run", fake_run), unittest.mock.patch.object(peers.os.path, "lexists", return_value=True), \
+                unittest.mock.patch.object(unlock, "boot_config", lambda manifest, node, device, pcrs, endpoints: {"device": device, **endpoints}):
+            config = case.config("127.0.0.1:1")
+            self.assertEqual(json.loads(config), {"device": TEST_ROOT_DEVICE, "owner": "127.0.0.1:1"})
+            asked.clear()
+            with self.assertRaises(Reached):
+                case.native(None, config_text=config)
+            self.assertEqual(asked[0], ["cryptsetup", "luksUUID", case.device])
+
+
 class OnSwtpm(unittest.TestCase):
     """The rehearsal: node a on a software TPM (real EK, AK and quotes over PCRs 7 and 11), its local half sealed by
     systemd-creds, a real LUKS2 volume, the owner key on SoftHSM (Ed25519, CKM_EDDSA), the owner served over TCP by
@@ -1261,6 +1296,7 @@ class OnSwtpm(unittest.TestCase):
 
     from tests.test_baremetal_unlock import OnSwtpm as _Peers
     start, reboot, measure, on, pcr, native = _Peers.start, _Peers.reboot, _Peers.measure, _Peers.on, _Peers.pcr, _Peers.native
+    uuid_device = _Peers.uuid_device
     del _Peers
 
     def setUp(self):
@@ -1356,7 +1392,7 @@ class OnSwtpm(unittest.TestCase):
         return "127.0.0.1:%d" % listener.getsockname()[1]
 
     def config(self, endpoint):
-        return json.dumps(unlock.boot_config(self.m1, "a", self.device, [7, 11], {"owner": endpoint}))
+        return json.dumps(unlock.boot_config(self.m1, "a", self.uuid_device(), [7, 11], {"owner": endpoint}))
 
     def reference(self, endpoint):
         pins = unlock.validate_boot_config(json.loads(self.config(endpoint)))

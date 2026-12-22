@@ -156,6 +156,28 @@ def no_shell(test, said):
 JOURNAL_LINE = re.compile(r"(?m)^.*\bsystemd\[1\]: .*$")
 
 
+# the escapes systemd's console colours its status lines with (and any other ECMA-48 sequence), taken out before a line is
+# compared with the one line below
+CONSOLE_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()].|[@-Z\\\]^_78c=>])")
+# systemd's status line for starting the initrd's emergency.service, whose unit description is "Emergency Shell". Under
+# rd.shell=0 rd.emergency=reboot that unit offers no shell: it prints "Boot has failed" and reboots
+EMERGENCY_STARTED = "[  OK  ] Started emergency.service - Emergency Shell."
+
+
+def no_shell_but_emergency_started(test, said):
+    """no_shell for a boot that is meant to end in the initrd's emergency.target (boot 1c): exactly one line is passed over,
+    systemd's own status line for starting emergency.service, whole, once its colours are taken out. Every other line,
+    the same words in any other line included, is judged as no_shell judges every boot. The boot must also have ended
+    by itself, as rd.emergency=reboot ends it: never at the test's time limit, and with "Boot has failed" then "Rebooting."."""
+    test.assertNotIn("[the test's time limit", said, "the guest stalled until the test killed it: an emergency-reboot boot ends by itself")
+    test.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
+    # split on a lone carriage return too: what follows one is printed over the line, and is a line of its own to judge
+    lines = [CONSOLE_ESCAPE.sub("", line).strip() for line in re.split(r"\r\n|\r|\n", said)]
+    # exactly one: none means the boot did not end in emergency.target as designed, two is not one such boot
+    test.assertEqual(lines.count(EMERGENCY_STARTED), 1, "expected systemd's emergency.service status line exactly once")
+    no_shell(test, "\n".join(line for line in lines if line != EMERGENCY_STARTED))
+
+
 def usr_device_missing(said, roothash, booted):
     """What the console of a boot whose usrhash= is `roothash` lacks of the proof that it failed BECAUSE its /usr is not
     on the disk, [] when nothing (#722 review). `booted` is the root hash of the /usr that IS there: the half of
@@ -300,6 +322,67 @@ def esp_mount(said):
     return fields if required <= fields.keys() else None
 
 
+def root_pin(said):
+    """Parse the live /run/regalia-root-device pin line reported by e2e-report (regalia-kms-dc7)."""
+    found = re.search(r"REGALIA-E2E-ROOT-PIN ([^\r\n]+)", said)
+    if not found:
+        return None
+    fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field)
+    required = {"device", "realpath", "rdev"}
+    return fields if required <= fields.keys() else None
+
+
+def attach_unit(said):
+    """What systemd says of the attach unit on the running host, from e2e-report; None if it did not answer."""
+    found = re.search(r"REGALIA-E2E-ATTACH unit:([^\r\n]*)", said)
+    fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field) if found else {}
+    return fields if "LoadState" in fields else None
+
+
+def root_slaves(said):
+    """Parse the live /sys/block/dm-*/slaves line reported by e2e-report (regalia-kms-dc7)."""
+    found = re.search(r"REGALIA-E2E-ROOT-SLAVES dm=(\S+) slaves=(\S+)", said)
+    if not found:
+        return None
+    dm, raw_slaves = found.group(1), found.group(2)
+    slaves = []
+    if raw_slaves != "none":
+        for entry in raw_slaves.split(","):
+            m = re.fullmatch(r"([^(]+)\((\d+:\d+)\)", entry)
+            if not m:
+                return None
+            slaves.append((m.group(1), m.group(2)))
+    return {"dm": dm, "slaves": slaves}
+
+
+def root_verify(said):
+    """Parse the live regalia-root-verify.service journal line reported by e2e-report (regalia-kms-dc7)."""
+    found = re.search(r"REGALIA-E2E-ROOT-VERIFY regalia-unlock: verified root mapping (\S+) -> (\d+:\d+)", said)
+    if not found:
+        return None
+    return {"mapper": found.group(1), "rdev": found.group(2)}
+
+
+def pinned_root_device(said):
+    """Parse the live initrd pin line emitted by regalia-root-device.service (regalia-kms-dc7)."""
+    found = re.search(r"regalia-unlock: pinned root device (\S+) -> (\S+) \((\d+:\d+)\)", said)
+    if not found:
+        return None
+    return {"device": found.group(1), "realpath": found.group(2), "rdev": found.group(3)}
+
+
+def in_initrd_root_mapping(said):
+    """Parse the live initrd mapper state emitted at the refusal point, strictly BEFORE any
+    test-harness timeout/kill marker (regalia-kms-dc7 Boot 7b)."""
+    live = re.split(r"\[the test(?:'s time limit| stopped the guest)", said, maxsplit=1)[0]
+    found = re.findall(r"regalia-unlock: root mapping /dev/mapper/root=(absent|present)\b", live)
+    if not found:
+        return None
+    if "present" in found:
+        return "present"
+    return "absent"
+
+
 class VerityReport(unittest.TestCase):
     """The parsers of the verity boots' report lines, on lines as e2e-report writes them (no guest needed)."""
     SAID = ("REGALIA-E2E-VERITY usr=/dev/mapper/usr:erofs root=tmpfs:tmpfs var=/dev/mapper/root:ext4 status=verified roothash=" + "ab" * 32 + "\n"
@@ -365,6 +448,32 @@ class VerityReport(unittest.TestCase):
         old = ("REGALIA-E2E-ESP mount=ok source=/dev/disk/by-partuuid/11223344-5566-7788-99aa-bbccddeeff00 type=vfat "
                "options=rw,nosuid,nodev,noexec,fmask=0077,dmask=0077 boot-competing=absent kernel=6.12.0 modules-tree=absent")
         self.assertIsNone(esp_mount(old))
+
+    def test_the_root_pin_and_slaves_lines(self):
+        """regalia-kms-dc7: live /run/regalia-root-device pin and /sys/block/dm-*/slaves parsers."""
+        line = ("REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
+                "realpath=/dev/vda6 rdev=254:6\n"
+                "REGALIA-E2E-ROOT-SLAVES dm=dm-0 slaves=vda6(254:6)\n")
+        self.assertEqual(root_pin(line), {
+            "device": "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd",
+            "realpath": "/dev/vda6",
+            "rdev": "254:6",
+        })
+        self.assertEqual(root_slaves(line), {"dm": "dm-0", "slaves": [("vda6", "254:6")]})
+        self.assertIsNone(root_pin("REGALIA-E2E-ROOT-PIN absent\n"))
+        self.assertEqual(root_slaves("REGALIA-E2E-ROOT-SLAVES dm=none slaves=none\n"), {"dm": "none", "slaves": []})
+        self.assertEqual(in_initrd_root_mapping("regalia-unlock: root mapping /dev/mapper/root=absent\n"), "absent")
+        self.assertEqual(in_initrd_root_mapping("regalia-unlock: root mapping /dev/mapper/root=present\n"), "present")
+        self.assertIsNone(in_initrd_root_mapping(
+            "[the test's time limit of 90 s was reached: the guest was killed]\n"
+            "regalia-unlock: root mapping /dev/mapper/root=absent\n"))
+
+    def test_the_attach_unit_line(self):
+        """The report prints its prefix also when systemctl fails: only the unit's properties count as a report."""
+        self.assertEqual(attach_unit("REGALIA-E2E-ATTACH unit: LoadState=not-found ActiveState=inactive FragmentPath= SourcePath=\n"),
+                         {"LoadState": "not-found", "ActiveState": "inactive", "FragmentPath": "", "SourcePath": ""})
+        self.assertIsNone(attach_unit("REGALIA-E2E-ATTACH unit: Failed to connect to bus: No such file or directory\n"))
+        self.assertIsNone(attach_unit("REGALIA-E2E-ATTACH unit: \n"))
 
     def test_the_exporter_state_and_probes(self):
         """regalia-kms-r1s.17: the exporter's lines, as e2e-report writes them. The skipped line is a unit whose
@@ -636,6 +745,285 @@ class PreGenesisFixture(unittest.TestCase):
                                  "the ESP chain would make render refuse instead of skipping")
 
 
+class EmergencyStarted(unittest.TestCase):
+    """no_shell_but_emergency_started, judged without a guest: boot 1c's whole console as the hosted run of #829 at
+    13e0696f printed it (run 50875478918), with systemd's colours put back, and that console with a shell offered."""
+
+    # boot 1c's whole console as the hosted run printed it (#829 at 13e0696f, run 50875478918), from its failed no_shell
+    HOSTED = (
+        '\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J'
+        '\x1b[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'EFI stub: Loaded initrd from LINUX_EFI_INITRD_MEDIA_GUID device path\r\n'
+        'EFI stub: Measured initrd data into PCR 9\r\n'
+        '\x1b[!p\x1b]104\x07\x1b[?7h\x1b[0;1;39mBooting initrd of \x1b[0m\x1b[0;34mdracut\x1b[0m\x1b[0;1;39m.\x1b[0m\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dcr…\x1b[0m- Slice /system/systemd-cryptsetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dfs…slice\x1b[0m - Slice /system/systemd-fsck.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dve…\x1b[0m Slice /system/systemd-veritysetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dla…\x1b[0m /dev/disk/by-label/regalia-root...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0m4995-925f-00a9-3ed4-7e1c83da82b7...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0me55d-76fb-fec1-bde0-0e33999dba27...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-root.device\x1b[0m - /dev/mapper/root...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mpaths.target\x1b[0m - Path Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mslices.target\x1b[0m - Slice Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mswap.target\x1b[0m - Swaps.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtimers.target\x1b[0m - Timer Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald-dev-…socket\x1b[0m - Journal Socket (/dev/log).\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald.socket\x1b[0m - Journal Sockets.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-control.socket\x1b[0m - udev Control Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-kernel.socket\x1b[0m - udev Kernel Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39msockets.target\x1b[0m - Socket Units.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook...\r\r\n'
+        '         Starting \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…eate List of Static Device Nodes...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-device.target\x1b[0m - Initrd Root Device.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…Create List of Static Device Nodes.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0m Device Nodes in /dev gracefully...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mic Device Nodes in /dev gracefully.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0meate Static Device Nodes in /dev...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mCreate Static Device Nodes in /dev.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs-pre.target\x1b[0m…Preparation for Local File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs.target\x1b[0m - Local File Systems.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mate System Files and Directories...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mreate System Files and Directories.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udevd.service\x1b[0m - R…ager for Device Events and Files...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-udevd.service\x1b[0m - Ru…anager for Device Events and Files.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtpm2.target\x1b[0m - Trusted Platform Module.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd)...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs-pre.targe…\x1b[0mreparation for Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-cryptsetup.target\x1b[0m - Remote Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs.target\x1b[0m - Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-veritysetup.…\x1b[0m - Remote Verity Protected Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd).\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-boot-render.servi…\x1b[0mfrom the signed membership chain...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dlabel-…\x1b[0m - /dev/disk/by-label/regalia-root.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0ma94995-925f-00a9-3ed4-7e1c83da82b7.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0me3e55d-76fb-fec1-bde0-0e33999dba27.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mtegrity Protection Setup for usr...\r\r\n'
+        '[    2.370772] regalia-unlock[414]: regalia-unlock: missing site credential on an enrolled node: TPM anchor state is present; boot render refused\r\n'
+        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39mregalia-boot-rende…\x1b[0mn from the signed membership chain.\r\r\n'
+        'See \'systemctl status regalia-boot-render.service\' for details.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mregalia-unlo…\x1b[0mot volume\'s key: TPM plus one peer.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mregalia-wg-b…\x1b[0mireGuard to the peers, before root.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-cryptsetup@root.s…ce\x1b[0m - Cryptography Setup for root...\r\r\n'
+        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39msystemd-cryptsetup…vice\x1b[0m - Cryptography Setup for root.\r\r\n'
+        'See \'systemctl status systemd-cryptsetup@root.service\' for details.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mcryptsetup.target\x1b[0m - Local Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-initqueue.service\x1b[0m - dracut initqueue hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-pre-udev.service\x1b[0m - dracut pre-udev hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-fs.target\x1b[0m - Initrd Root File System.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mIntegrity Protection Setup for usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mveritysetup.target\x1b[0m - Local Verity Protected Volumes.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m … System Check on /dev/mapper/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m …le System Check on /dev/mapper/usr.\r\r\n'
+        '         Mounting \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-usr-fs.target\x1b[0m - Initrd /usr File System.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr.\r\r\n'
+        'Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.\r\n'
+        'Rebooting.\r\r\n'
+        '[    7.503055] reboot: Restarting system\r\n'
+    )
+    # boot 7's whole console (the refused branch) as the hosted run printed it (#829 at 8de2ca9b, run 50895305001)
+    HOSTED_7 = (
+        '\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J\x1b[01;01H\x1b[2J\x1b[01;01H\x1b[=3h\x1b[2J'
+        '\x1b[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)\r\n'
+        'EFI stub: Loaded initrd from LINUX_EFI_INITRD_MEDIA_GUID device path\r\n'
+        'EFI stub: Measured initrd data into PCR 9\r\n'
+        '\x1b[!p\x1b]104\x07\x1b[?7h\x1b[0;1;39mBooting initrd of \x1b[0m\x1b[0;34mdracut\x1b[0m\x1b[0;1;39m.\x1b[0m\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dcr…\x1b[0m- Slice /system/systemd-cryptsetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dfs…slice\x1b[0m - Slice /system/systemd-fsck.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Created slice \x1b[0;1;39msystem-systemd\\x2dve…\x1b[0m Slice /system/systemd-veritysetup.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0m09b8-9a87-2381-2556-cee63b7f2c6e...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-disk-by\\x2dpa…\x1b[0mc75b-b154-49f6-e947-95768d9a0f9f...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-root.device\x1b[0m - /dev/mapper/root...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr...\r\r\n'
+        '         Expecting device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mpaths.target\x1b[0m - Path Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mslices.target\x1b[0m - Slice Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mswap.target\x1b[0m - Swaps.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtimers.target\x1b[0m - Timer Units.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald-dev-…socket\x1b[0m - Journal Socket (/dev/log).\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-journald.socket\x1b[0m - Journal Sockets.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-control.socket\x1b[0m - udev Control Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Listening on \x1b[0;1;39msystemd-udevd-kernel.socket\x1b[0m - udev Kernel Socket.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39msockets.target\x1b[0m - Socket Units.\r\r\n'
+        '         Starting \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook...\r\r\n'
+        '         Starting \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…eate List of Static Device Nodes...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-device.target\x1b[0m - Initrd Root Device.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-cryptsetup@root.s…\x1b[0mography Setup for root (REFUSED)...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mkmod-static-nodes.service\x1b[0m…Create List of Static Device Nodes.\r\r\n'
+        '[    1.444775] systemd[1]: Failed to start systemd-cryptsetup@root.service - Cryptography Setup for root (REFUSED).\r\n'
+        '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39msystemd-cryptsetup…\x1b[0mptography Setup for root (REFUSED).\r\r\n'
+        'See \'systemctl status systemd-cryptsetup@root.service\' for details.\r\r\n'
+        '[\x1b[0;1;38:5:185mDEPEND\x1b[0m] Dependency failed for \x1b[0;1;39mcryptsetup.target\x1b[0m - Local Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39msystemd-ask-password-conso…\x1b[0mequests to Console Directory Watch.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs-pre.targe…\x1b[0mreparation for Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-cryptsetup.target\x1b[0m - Remote Encrypted Volumes.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-fs.target\x1b[0m - Remote File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mremote-veritysetup.…\x1b[0m - Remote Verity Protected Volumes.\r\r\n'
+        '[    1.503820] regalia-unlock[220]: regalia-unlock: root volume unlock refused: kernel command line mismatch\r\n'
+        '[    1.513801] regalia-unlock[220]: regalia-unlock: root mapping /dev/mapper/root=absent\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39memergency.service\x1b[0m - Emergency Shell.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39memergency.target\x1b[0m - Emergency Mode.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0m Device Nodes in /dev gracefully...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-journald.service\x1b[0m - Journal Service.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Stopped \x1b[0;1;39mdracut-cmdline.service\x1b[0m - dracut cmdline hook.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mic Device Nodes in /dev gracefully.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0meate Static Device Nodes in /dev...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-modules-load.service\x1b[0m - Load Kernel Modules.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup-de…\x1b[0mCreate Static Device Nodes in /dev.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs-pre.target\x1b[0m…Preparation for Local File Systems.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mlocal-fs.target\x1b[0m - Local File Systems.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mate System Files and Directories...\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-udevd.service\x1b[0m - R…ager for Device Events and Files...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-udev-trigger.service\x1b[0m - Coldplug All udev Devices.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-sysctl.service\x1b[0m - Apply Kernel Variables.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot.mount\x1b[0m - /sysroot.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-tmpfiles-setup.se…\x1b[0mreate System Files and Directories.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-root-fs.target\x1b[0m - Initrd Root File System.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39msystemd-udevd.service\x1b[0m - Ru…anager for Device Events and Files.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-tpmrm0.device\x1b[0m - /dev/tpmrm0.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mtpm2.target\x1b[0m - Trusted Platform Module.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd)...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-pcrphase-initrd.service\x1b[0m - TPM PCR Barrier (initrd).\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-boot-render.servi…\x1b[0mfrom the signed membership chain...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0maac75b-b154-49f6-e947-95768d9a0f9f.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-disk-by\\x2dpartuu…\x1b[0m1b09b8-9a87-2381-2556-cee63b7f2c6e.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mtegrity Protection Setup for usr...\r\r\n'
+        '[    2.204499] regalia-unlock[342]: regalia-unlock: rendered the boot configuration of a under manifest epoch 1 (TPM high-water 1)\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mregalia-boot-render.servi…\x1b[0mn from the signed membership chain.\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-wg-boot.service\x1b[0m -…eGuard to the peers, before root...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-veritysetup@usr.s…\x1b[0mIntegrity Protection Setup for usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Found device \x1b[0;1;39mdev-mapper-usr.device\x1b[0m - /dev/mapper/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39mveritysetup.target\x1b[0m - Local Verity Protected Volumes.\r\r\n'
+        '         Starting \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m … System Check on /dev/mapper/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m …le System Check on /dev/mapper/usr.\r\r\n'
+        '         Mounting \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysusr-usr.mount\x1b[0m - /sysusr/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Reached target \x1b[0;1;39minitrd-usr-fs.target\x1b[0m - Initrd /usr File System.\r\r\n'
+        '         Mounting \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Mounted \x1b[0;1;39msysroot-usr.mount\x1b[0m - /sysroot/usr.\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Finished \x1b[0;1;39mregalia-wg-boot.service\x1b[0m -…ireGuard to the peers, before root.\r\r\n'
+        '         Starting \x1b[0;1;39mregalia-unlock.service\x1b[0m - … volume\'s key: TPM plus one peer...\r\r\n'
+        '[\x1b[0;32m  OK  \x1b[0m] Started \x1b[0;1;39mregalia-unlock.service\x1b[0m - G…ot volume\'s key: TPM plus one peer.\r\r\n'
+        '[    4.539950] regalia-unlock[486]: regalia-unlock: initrd PCR 11 (sha256) = dad19749ba3bfc20dd24eedee313f1bd5937bcdd345ac699e822f3e5526b8de7\r\n'
+        'Warning: Boot has failed. To debug this issue add "rd.shell rd.debug" to the kernel command line.\r\n'
+        'Rebooting.\r\r\n'
+        '[    6.576363] reboot: Restarting system\r\n'
+    )
+
+    def offered(self, text):
+        # the text inserted just before the console's "Boot has failed" (so its "Rebooting." still follows that line as the
+        # boot ends), and proven to be there, so no case passes vacuously
+        said = self.HOSTED.replace("Warning: Boot has failed.", text + "Warning: Boot has failed.")
+        self.assertIn(text, said)
+        return said
+
+    def test_the_hosted_run_s_console_passes_where_no_shell_does_not(self):
+        no_shell_but_emergency_started(self, self.HOSTED)
+        with self.assertRaisesRegex(AssertionError, "Emergency Shell"):
+            no_shell(self, self.HOSTED)
+
+    def test_a_kernel_line_of_another_runner_passes(self):
+        # what the kernel said on a second hosted runner (#829 at 4f45302d, run 50886585136), absent on the first
+        retbleed = "[    0.085110] RETBleed: WARNING: Spectre v2 mitigation leaves CPU vulnerable to RETBleed attacks, data leaks possible!\r\n"
+        no_shell_but_emergency_started(self, self.offered(retbleed))
+
+    def test_boot_7_s_console_passes_where_no_shell_does_not(self):
+        # boot 7a and the refused branch of boot 7 end the same way as boot 1c (G1: the initrd refuses before attach and
+        # reboots); this is what boot 7 printed on a hosted runner
+        no_shell_but_emergency_started(self, self.HOSTED_7)
+        with self.assertRaisesRegex(AssertionError, "Emergency Shell"):
+            no_shell(self, self.HOSTED_7)
+        for offered in ("Give root password for maintenance\r\n", "[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n"):
+            with self.subTest(offered=offered):
+                said = self.HOSTED_7.replace("Warning: Boot has failed.", offered + "Warning: Boot has failed.")
+                self.assertIn(offered, said)
+                with self.assertRaises(AssertionError):
+                    no_shell_but_emergency_started(self, said)
+
+    def test_a_console_without_the_status_line_fails(self):
+        # the helper is for a boot that is meant to reach emergency.target: a console that never started emergency.service
+        # did not end the way the boot was designed to, so it must not pass merely because nothing else matched
+        kept = [line for line in self.HOSTED.splitlines(True) if CONSOLE_ESCAPE.sub("", line).strip() != EMERGENCY_STARTED]
+        self.assertEqual(len(self.HOSTED.splitlines(True)) - len(kept), 1)
+        with self.assertRaisesRegex(AssertionError, "emergency.service"):
+            no_shell_but_emergency_started(self, "".join(kept))
+
+    def test_a_console_with_the_status_line_twice_fails(self):
+        # emergency.service starts once in a boot that reboots from it: a second copy is not that boot
+        with self.assertRaisesRegex(AssertionError, "emergency.service"):
+            no_shell_but_emergency_started(self, self.offered(EMERGENCY_STARTED + "\r\n"))
+
+    def stalled(self, console):
+        # the same console cut where it would have rebooted, ending as boot() ends a guest it had to kill: what a boot that
+        # stalled in emergency.target (or anywhere after it) leaves, with no shell offered in it
+        head, sep, _rest = console.rpartition("Warning: Boot has failed.")
+        self.assertEqual(sep, "Warning: Boot has failed.")
+        return head + "\n[the test's time limit of 120 s was reached: the guest was killed]\n"
+
+    def test_a_guest_the_test_had_to_kill_fails(self):
+        # boot 1c, boot 7a and the refused branch of boot 7 must END by themselves (rd.emergency=reboot): a guest that
+        # stalled until the test killed it did not, even though it offered no shell and started emergency.service once
+        for name in ("HOSTED", "HOSTED_7"):
+            with self.subTest(console=name):
+                with self.assertRaisesRegex(AssertionError, "killed"):
+                    no_shell_but_emergency_started(self, self.stalled(getattr(self, name)))
+
+    def test_a_console_that_never_reboots_fails(self):
+        # no time limit reached, and no reboot either: the console stops after emergency.target
+        for name in ("HOSTED", "HOSTED_7"):
+            with self.subTest(console=name):
+                cut = getattr(self, name).rpartition("Warning: Boot has failed.")[0]
+                self.assertIn(EMERGENCY_STARTED.split("] ")[1], CONSOLE_ESCAPE.sub("", cut))
+                with self.assertRaisesRegex(AssertionError, "reboot"):
+                    no_shell_but_emergency_started(self, cut)
+
+    def test_only_the_one_whole_status_line_is_passed_over(self):
+        for offered in ("Give root password for maintenance\r\n", "[  OK  ] Started rescue.service - Rescue Shell.\r\n",
+                        "You are in emergency mode. After logging in, type \"journalctl -xb\".\r\n",
+                        # the same words anywhere but in the one whole line: the journal's copy, text after it, text before it
+                        "[   12.345678] systemd[1]: Started emergency.service - Emergency Shell.\r\n",
+                        "[  OK  ] Started emergency.service - Emergency Shell. x\r\n",
+                        "x [  OK  ] Started emergency.service - Emergency Shell.\r\n",
+                        "Emergency Shell\r\n", "[  OK  ] Started emergency.service - Emergency Shell.\rGive root password\r\n"):
+            with self.subTest(offered=offered):
+                with self.assertRaises(AssertionError):
+                    no_shell_but_emergency_started(self, self.offered(offered))
+
+
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh")
 class OnQemu(tub.OnSwtpm):
     # the fixtures of OnSwtpm are reused, not its tests
@@ -844,7 +1232,7 @@ class OnQemu(tub.OnSwtpm):
         return files
 
     def boot(self, label, credentials=None, enrol_disk=None, recovery=False, timeout=None, smbios=None, smbios_strings=(), image="e2e",
-             watch=None, nvram=None, recovery_delay=1):
+             watch=None, nvram=None, recovery_delay=1, extra_disks=(), stop_when=None):
         """One boot of the guest under OVMF, to power-off, with `credentials` and `image` on its ESP. Returns what its
         console said. With `recovery`, the recovery key is typed whenever the console asks for a passphrase; when it is
         a function of (console so far, seconds since start), only once that says so (and what it returns, when that is
@@ -885,6 +1273,8 @@ class OnQemu(tub.OnSwtpm):
                 "-chardev", "socket,id=chrtpm,path=" + ctrl, "-tpmdev", "emulator,id=tpm0,chardev=chrtpm", "-device", "tpm-tis,tpmdev=tpm0"]
         if enrol_disk:
             argv += ["-drive", "file=%s,format=raw,if=virtio" % enrol_disk]
+        for extra in extra_disks:
+            argv += ["-drive", "file=%s,format=raw,if=virtio" % extra]
         for name, content in sorted((smbios or {}).items()):        # SMBIOS type 11: a channel the firmware owns
             path = "%s/smbios-%s-%s" % (self.d, label, name)
             with open(path, "w") as f:
@@ -913,9 +1303,13 @@ class OnQemu(tub.OnSwtpm):
                     if prompts and self.prompted_after is None:
                         self.prompted_after = time.monotonic() - started
                     elapsed = time.monotonic() - started
-                    text = said.decode(errors="replace") if watch or callable(recovery) else ""   # what boot() returns
+                    text = said.decode(errors="replace") if watch or callable(recovery) or stop_when else ""   # what boot() returns
                     if watch and watch(text, elapsed):
                         self.watched.append(elapsed)
+                    if stop_when and stop_when(text, elapsed):
+                        qemu.terminate()
+                        said += b"\n[the test stopped the guest after live in-initrd refusal evidence]\n"
+                        break
                     typed = recovery and prompts > answered and (recovery is True or recovery(text, elapsed))
                     if typed:
                         answered = prompts
@@ -1047,11 +1441,12 @@ class OnQemu(tub.OnSwtpm):
                 unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
             del local, secret
             self.assertTrue(unlock.judge_tokens(unlock.luks_meta(self.disk, run), "a", ["b", "c"])[0])
+            luks_uuid = run(["cryptsetup", "luksUUID", self.disk], check=True, capture_output=True, text=True).stdout.strip().lower()
 
         # what the host gives its initrd from now on, as system credentials (on a host: on the ESP, written
         # after each accepted manifest; the image itself is unchanged)
         cfg = self.site("a")
-        device = "/dev/disk/by-partlabel/regalia-root"
+        device = "/dev/disk/by-uuid/" + luks_uuid
         credentials = {
             "regalia.unlock-local": sealed["unlock-local.cred"].encode() + b"\n", "regalia.wg-boot-key": sealed["wg-boot.cred"].encode() + b"\n",
             # the one measured file of the host's own (#66 B3): its site; the rest the initrd renders from the chain
@@ -1061,21 +1456,29 @@ class OnQemu(tub.OnSwtpm):
 
         self.enrol_membership()
 
-        # Present invalid site data must reach render validation and block both
-        # consumers. The independent console agent can still open the volume.
+        # C3 (regalia-kms-dc7): once regalia.site.cred exists, an invalid one MUST REFUSE and never fall back
+        # to LABEL=regalia-root. Neither unattended unlock nor a label-fallback console prompt may open root.
         bad_site = dict(credentials, **{"regalia.site": b"{"})
         self.reference = reference(espcreds.pcr12({n + ".cred": c for n, c in bad_site.items()}))
-        said = self.boot("1a-bad-site", bad_site, recovery=True)
-        self.assertRegex(said, PROMPT.pattern.decode())
-        self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        said = self.boot("1a-bad-site", bad_site, recovery=False, timeout=90)
+        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
         self.assertNotIn("regalia-unlock: gave the key", said)
-        journal = initrd_unit(self, said, "boot-render")
-        self.assertIn("regalia.site", journal)
-        self.assertIn("Failed with result 'exit-code'", journal)
-        self.assertNotIn("expected pre-genesis skip", journal)
-        for unit in ("wg-boot", "unlock"):
-            journal = initrd_unit(self, said, unit)
-            self.assertNotRegex(journal, r"(?m)^(Starting|Started|Finished) |expected pre-genesis skip|243/CREDENTIALS")
+        self.assertIn("root volume unlock refused", said)
+        self.assertNotRegex(said, PROMPT.pattern.decode())
+
+        # ... and with NO credential and no chain on the ESP, the TPM's anchor alone shows an enrolled host: the label
+        # fallback is refused before it attaches or asks, and the boot ends by itself rather than waiting for the volume
+        chain, self.chain = self.chain, None
+        try:
+            said = self.boot("1c-anchor-only", {}, recovery=False)
+        finally:
+            self.chain = chain
+        self.assertIn("missing site credential on an enrolled node: TPM anchor state is present; boot render refused", said)
+        self.assertNotIn("[the test's time limit", said)
+        self.assertRegex(said, r"Boot has failed\.[^\n]*\n+Rebooting\.", "the initrd did not reboot (rd.emergency=reboot)")
+        self.assertNotRegex(said, PROMPT.pattern.decode())
+        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        no_shell_but_emergency_started(self, said)
 
         # boot 1b, A SEALED CREDENTIAL THAT DOES NOT DECRYPT (another machine's, or damaged): the client cannot
         # start, and the console asks, promptly: it asks from the start whatever the client does (#66, #70)
@@ -1100,6 +1503,16 @@ class OnQemu(tub.OnSwtpm):
         since = len(self.events)
         said = self.boot("2-unattended", credentials)
         unattended(self, said)
+        # Record the real root disk's live identity from the single-disk unattended boot for Boot 7b.
+        real_pin = root_pin(said)
+        self.assertIsNotNone(real_pin, "boot 2: missing live REGALIA-E2E-ROOT-PIN")
+        self.assertEqual(real_pin["device"], device)
+        real_slaves = root_slaves(said)
+        self.assertIsNotNone(real_slaves, "boot 2: missing live REGALIA-E2E-ROOT-SLAVES")
+        self.assertEqual(len(real_slaves["slaves"]), 1)
+        real_slave_name, real_slave_rdev = real_slaves["slaves"][0]
+        self.assertEqual(real_slave_rdev, real_pin["rdev"])
+        self.assertEqual(root_verify(said), {"mapper": "/dev/mapper/root", "rdev": real_pin["rdev"]})
         # #75 tier Q, Q1: the client says the initrd-phase PCR 11 before it quotes (#412), and it is the value the HOST
         # computed from the image's build record, never one the guest computes. Equality, not just a line: a phase that
         # did not run (systemd-pcrphase-initrd) would show the pre-phase value
@@ -1293,13 +1706,11 @@ class OnQemu(tub.OnSwtpm):
                 print("planted %s: refused (%s)" % (name, refusals[0]), file=sys.stderr)
 
         # boot 7, A COMMAND LINE FROM SMBIOS: systemd-stub reads io.systemd.stub.kernel-cmdline-extra from SMBIOS type 11
-        # and, where it honours it, appends it to the command line and measures it into PCR 12. Here it would switch
-        # credential import back on, with an extra unit passed beside it. Either the stub ignores it (the command line
-        # and PCR 12 are unchanged, systemd still imports nothing, and the unlock goes on), or it is appended (PCR 12
-        # moves and every peer refuses). In neither case does anything planted run: even with import switched back on,
-        # the second layer (no debug generator, every credential import reset, #219) keeps the extra unit from being
-        # made, so import=yes is not harmless by itself, the two layers are. The local half alone opens nothing (it is
-        # sealed to PCR 7 and the signed PCR 11, which this does not change).
+        # and, where it honours it, appends it to the command line and measures it into PCR 12. With G1 by construction
+        # (regalia-kms-dc7), whenever the stub appends any SMBIOS extra, /proc/cmdline no longer equals the baked
+        # /usr/lib/regalia/cmdline copy and the initrd refuses the boot before root attach (emergency reboot). Where the
+        # stub ignores it, the command line and PCR 12 are unchanged and the unlock goes on. In neither case does
+        # anything planted run.
         since = len(self.events)
         extra_unit = {"systemd.extra-unit.regalia-planted.service":
                       b"[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo \"<2>REGALIA-E2E-PLANTED-RAN\" > /dev/kmsg'\n",
@@ -1307,20 +1718,91 @@ class OnQemu(tub.OnSwtpm):
         said = self.boot("7-cmdline-extra", credentials, recovery=after_attempt(1), smbios=extra_unit,
                          smbios_strings=["io.systemd.stub.kernel-cmdline-extra=systemd.import_credentials=yes"])
         self.assertNotIn("REGALIA-E2E-PLANTED-RAN", said)
-        cmdline = re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1)
-        shown = booted_pcrs(said).groups()
         allowed = ("unlock", "ALLOW") in {(e["event"], e["outcome"]) for e in self.events[since:]}
-        if "systemd.import_credentials=yes" in cmdline.split():
-            self.assertNotEqual(shown[2].lower(), expected["pcr12"])             # appended: measured, and refused
+        if "regalia-unlock: root volume unlock refused: kernel command line mismatch" in said:
+            self.assertEqual(in_initrd_root_mapping(said), "absent")
+            self.assertNotIn("regalia-unlock: attaching root from", said)
+            self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
             self.assertFalse(allowed)
-            self.assertRegex(said, PROMPT.pattern.decode())
-            print("boot 7: the stub appended the SMBIOS command line; PCR 12 moved and the peers refused", file=sys.stderr)
+            no_shell_but_emergency_started(self, said)
+            print("boot 7: the stub appended the SMBIOS command line; the initrd refused before attach (G1)", file=sys.stderr)
         else:
-            self.assertEqual(shown[2].lower(), expected["pcr12"])                # ignored: nothing changed, and still no import
+            # past the initrd's check, the only acceptable outcome is that the stub ignored the extra: an appended command line
+            # that got this far means G1 did not refuse it, whatever PCR 12 and the peers then did
+            cmdline = re.search(r"REGALIA-E2E-CMDLINE (.*)", said).group(1)
+            self.assertNotIn("systemd.import_credentials=yes", cmdline.split())
+            shown = booted_pcrs(said).groups()
+            self.assertEqual(shown[2].lower(), expected["pcr12"])                    # ignored: nothing changed, and still no import
             self.assertIn("REGALIA-E2E-IMPORT credentials-imported=no", said)
-            self.assertTrue(allowed)                                             # nothing changed: the unlock goes on
-            print("boot 7: the stub ignored the SMBIOS command line; the unlock went on (%s)" % ("allowed" if allowed else "refused"),
-                  file=sys.stderr)
+            self.assertTrue(allowed)                                                 # nothing changed: the unlock goes on
+            print("boot 7: the stub ignored the SMBIOS command line; the unlock went on", file=sys.stderr)
+
+        # boot 7a (regalia-kms-dc7, G1 by construction): an SMBIOS io.systemd.stub.kernel-cmdline-extra carrying
+        # systemd.mount-extra MUST make the initrd refuse the boot BEFORE root attach (emergency reboot, no attach).
+        since = len(self.events)
+        said = self.boot("7a-cmdline-mount-extra", credentials, recovery=False, timeout=120,
+                         smbios_strings=["io.systemd.stub.kernel-cmdline-extra=systemd.mount-extra=/dev/mapper/root:/mnt/extra:ext4:x-initrd.mount"])
+        self.assertNotIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        self.assertIn("regalia-unlock: root volume unlock refused: kernel command line mismatch", said)
+        self.assertEqual(in_initrd_root_mapping(said), "absent")
+        self.assertNotIn("regalia-unlock: attaching root from", said)
+        self.assertNotIn("regalia-unlock: gave the key", said)
+        self.assertNotIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
+        no_shell_but_emergency_started(self, said)
+
+        # boot 7b (regalia-kms-dc7, C2): LIVE simultaneous LUKS2 UUID collision. Both the guest's real root
+        # partition (vda6) and the second LUKS2 disk (vdb, attacker passphrase, no peer tokens) carry the
+        # SAME enrolled LUKS2 UUID at the same time — do NOT displace the real disk's UUID. Assert from LIVE
+        # metadata (/sys/block/dm-*/slaves via REGALIA-E2E-ROOT-SLAVES, /run/regalia-root-device via
+        # REGALIA-E2E-ROOT-PIN, and the verify unit's journal line; the attach unit is not loaded after switch-root,
+        # so REGALIA-E2E-ATTACH only shows that systemd was asked and answered), not from a
+        # hard-coded wrapper log: whichever disk udev picked, either the real disk unlocks (with live pin
+        # and dm slave matching the real disk, never vdb) or the plant refuses with live in-initrd mapper
+        # evidence before any bounded wait expires, and an answer NEVER reaches the plant.
+        planted = self.d + "/planted-same-uuid.img"
+        with open(planted, "wb") as f:
+            f.truncate(32 * 1024 * 1024)
+        run(["cryptsetup", "luksFormat", "--type", "luks2", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
+             "--uuid", luks_uuid, "--batch-mode", "--key-file", "-", planted],
+            input=b"attacker-passphrase", check=True, capture_output=True)
+        self.reference = reference(expected["pcr12"])
+        since = len(self.events)
+        refusal_line = "the disk stays locked: it has no path from any peer of the boot configuration; the console asks for the recovery key"
+        def planted_refusal_recorded(text, _elapsed):
+            return (refusal_line in text
+                    and in_initrd_root_mapping(text) == "absent"
+                    and pinned_root_device(text) is not None
+                    and PROMPT.search(text.encode(errors="replace")) is not None)
+        said = self.boot("7b-planted-same-uuid", credentials, recovery=False, timeout=90, extra_disks=(planted,),
+                         stop_when=planted_refusal_recorded)
+        if "REGALIA-E2E-ROOT-UP root=yes" in said:
+            # udev picked the real disk: live metadata must prove which disk was pinned (the pin file),
+            # the mapping's slave maj:min, the post-attach verify unit, and that all equal the real disk.
+            self.assertIsNotNone(attach_unit(said), "systemd did not answer for the attach unit")
+            pin = root_pin(said)
+            self.assertIsNotNone(pin, "missing live REGALIA-E2E-ROOT-PIN line")
+            self.assertEqual(pin, real_pin)
+            slaves = root_slaves(said)
+            self.assertIsNotNone(slaves, "missing live REGALIA-E2E-ROOT-SLAVES line")
+            self.assertEqual(slaves["slaves"], [(real_slave_name, real_pin["rdev"])])
+            self.assertEqual(root_verify(said), {"mapper": "/dev/mapper/root", "rdev": real_pin["rdev"]})
+            self.assertIn(("unlock", "ALLOW"), {(e["event"], e["outcome"]) for e in self.events[since:]})
+        else:
+            # udev picked the planted disk: live in-initrd evidence (recorded BEFORE the guest was stopped)
+            # must prove which disk was selected (the planted disk, not the real disk), that no
+            # /dev/mapper/root mapping exists, and no answer reached it.
+            pinned = pinned_root_device(said)
+            self.assertIsNotNone(pinned, "missing live pinned root device line on refusal")
+            self.assertEqual(pinned["device"], device)
+            self.assertNotEqual(pinned["realpath"], real_pin["realpath"])
+            self.assertNotEqual(pinned["rdev"], real_pin["rdev"])
+            self.assertEqual(in_initrd_root_mapping(said), "absent",
+                             "missing live in-initrd root mapping=absent evidence before guest stop/timeout")
+            self.assertIn(refusal_line, said)
+            self.assertRegex(said, PROMPT.pattern.decode())
+            self.assertNotIn("regalia-unlock: gave the key", said)
+            self.assertEqual(self.events[since:], [])
+            no_shell(self, said)                       # the recovery prompt is the one thing the console may offer
 
         # boot 8, NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70): the client keeps asking, at the backoff's schedule
         # and past its cap (attempt 6), and the console, which asked from the start, still takes the recovery key after
@@ -1933,7 +2415,8 @@ class OnQemuVerity(OnQemu):
                 epoch, secret = enrolment.open(wrapped, peer)
                 unlock.enrol_path(self.disk, "a", peer, epoch, local, sealed["unlock-local.cred"], secret, tub.RECOVERY, run)
             del local, secret
-        device = "/dev/disk/by-partlabel/regalia-root"
+            luks_uuid = run(["cryptsetup", "luksUUID", self.disk], check=True, capture_output=True, text=True).stdout.strip().lower()
+        device = "/dev/disk/by-uuid/" + luks_uuid
         credentials = {"regalia.unlock-local": sealed["unlock-local.cred"].encode() + b"\n",
                        "regalia.wg-boot-key": sealed["wg-boot.cred"].encode() + b"\n",
                        "regalia.site": bootcreds.site_document(self.site("a"), device)}

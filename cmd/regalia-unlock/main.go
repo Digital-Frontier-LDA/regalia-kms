@@ -56,6 +56,9 @@ import (
 const ioTimeout = 10 * time.Second
 
 func main() {
+	if filepath.Base(os.Args[0]) == "regalia-cryptsetup-generator" {
+		os.Exit(runCryptsetupGenerator(os.Args[1:], os.Stderr))
+	}
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
@@ -73,6 +76,24 @@ func run(arguments []string, diagnostics io.Writer) (status int) {
 	}
 	if len(arguments) > 0 && arguments[0] == "-consumer-check" {
 		return runConsumerCheck(arguments, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-pregenesis-check" {
+		return runPreGenesisCheck(arguments, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-cryptsetup-refuse" {
+		return runCryptsetupRefuse(arguments, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-pin-root-device" {
+		return runPinRootDevice(arguments, os.Stdout, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-cryptsetup-attach" {
+		return runCryptsetupAttach(arguments, os.Stdout, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-verify-root-device" {
+		return runVerifyRootDevice(arguments, os.Stdout, diagnostics)
+	}
+	if len(arguments) > 0 && arguments[0] == "-cryptsetup-generator" {
+		return runCryptsetupGenerator(arguments[1:], diagnostics)
 	}
 	err := runUnlock(arguments, os.Stdout, diagnostics)
 	if errors.Is(err, flag.ErrHelp) {
@@ -94,7 +115,7 @@ type options struct {
 	attempts   int    // attempts at the peers before giving up (tests); 0: for as long as the initrd lasts
 }
 
-func runUnlock(arguments []string, out, diagnostics io.Writer) error {
+func runUnlock(arguments []string, out, diagnostics io.Writer) (retErr error) {
 	if len(arguments) > 0 && arguments[0] == "-render" {
 		return runRender(arguments, out, diagnostics)
 	}
@@ -105,15 +126,21 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) error {
 	flags.StringVar(&o.tpm, "tpm", "/dev/tpmrm0", "the TPM: the resource-manager device, or unix:PATH for a software TPM in tests")
 	flags.StringVar(&o.sessionDir, "session-dir", "/run/regalia", "where the boot session's ID and public key are left for the running system")
 	flags.StringVar(&o.askDir, "ask-dir", askpass.Dir, "the ask-password protocol's directory")
-	flags.StringVar(&o.requestID, "request", askpass.RootID, "the Id= of the request to answer: the root volume's")
+	flags.StringVar(&o.requestID, "request", "", "the Id= of the request to answer (default: cryptsetup:<config.device>)")
 	flags.StringVar(&o.volume, "volume", "/dev/mapper/root", "the volume's node once it is open: then the client stands down")
 	flags.IntVar(&o.attempts, "attempts", 0, "attempts at the peers before giving up (tests); 0: for as long as the initrd lasts")
 	if err := flags.Parse(arguments); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || o.attempts < 0 || o.askDir == "" || o.requestID == "" || o.volume == "" {
+	if flags.NArg() != 0 || o.attempts < 0 || o.askDir == "" || o.volume == "" {
 		return errors.New("usage: regalia-unlock [-config FILE] [-tpm DEVICE] [-session-dir DIR] [-ask-dir DIR] [-request ID] [-volume PATH] [-attempts N]")
 	}
+	pinPath := os.Getenv(rootDevicePinEnvVar)
+	defer func() {
+		if retErr != nil && pinPath != "" {
+			logRootMappingStatus(o.volume, diagnostics)
+		}
+	}()
 	// Everything that can be refused without a peer is refused first: nothing is asked of a peer, and no
 	// boot session is spent, by a start that could not have used the answer. Any refusal leaves the
 	// console's prompt, which is there from the start.
@@ -126,14 +153,17 @@ func runUnlock(arguments []string, out, diagnostics io.Writer) error {
 		return err
 	}
 	defer wipe(local) // on every path that does not reach the agent; from there, unlocker.forget
-	disk, err := os.Open(config.Device)
+	disk, effectiveDevice, err := openRootDeviceForAgent(config.Device, pinPath, realPinEnv(pinPath, out, diagnostics))
 	if err != nil {
-		return errors.New("cannot open " + config.Device)
+		return err
+	}
+	if o.requestID == "" {
+		o.requestID = askpass.RequestID(effectiveDevice)
 	}
 	paths, skipped, err := pathTokens(disk, config.NodeID)
 	disk.Close()
 	if err != nil {
-		return fmt.Errorf("%s: %w", config.Device, err)
+		return fmt.Errorf("%s: %w", effectiveDevice, err)
 	}
 	for _, reason := range skipped {
 		fmt.Fprintln(diagnostics, "regalia-unlock: "+reason)

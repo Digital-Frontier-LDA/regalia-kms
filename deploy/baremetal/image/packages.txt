@@ -77,6 +77,7 @@ gpgv | debverify: the initrd builder's archive check
 dpkg-deb | bootpins: the builder extracts the kernel and EFI stub from verified packages
 tar | bootpins: the builder extracts the pinned boot payloads
 pkcheck | os_probe only looks for polkit, which the image does not ship (absence is the expected answer)
+/usr/bin/regalia-unlock | uki.py checks the initrd generator symlink target as data. The host does not execute this initrd binary.
 
 [not-on-host]
 # Deploy modules the host neither runs nor imports.
