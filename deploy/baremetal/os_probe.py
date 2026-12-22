@@ -33,8 +33,9 @@ and the KMS unit's sandbox (#61):
 
 and that the daemon needs a runtime lease to serve (#74):
 
-  kms_runtime_admission_required  the configuration the unit starts the daemon with (the file after
-                              -config in ExecStart) judges admissions against regalia-sync's chain
+  kms_runtime_admission_required  the configuration the daemon runs with (the file after -config in
+                              /proc/<MainPID>/cmdline, and the unit's ExecStart -config must name the same
+                              file) judges admissions against regalia-sync's chain
                               (membership_chain_path, #432) and states "runtime_admission": "required" with its
                               admission file, the lease service's user, this node's ID and the boot
                               session file. "disabled-for-lab" is a lab setting: a host carrying it is not
@@ -411,33 +412,82 @@ def _exec_start_record(value):
     return words, ""
 
 
+def _config_paths(argv):
+    """The -config values in a command's words, the four spellings the daemon takes: "-config X",
+    "--config X", "-config=X", "--config=X"."""
+    paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
+    paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
+    return paths
+
+
+def _running_command(host):
+    """The running daemon and its own command line: (pid, words, "") or (None, None, why). MainPID, then
+    /proc/<pid>/cmdline — the argv the kernel kept for the process, NUL-separated, so a word the daemon
+    was given is one word, space or no — then /proc/<pid>/exe, which must be the daemon's binary (a
+    process name is whatever a process set it to, and an unreadable binary identifies nothing), then
+    MainPID again: the two reads must agree, or a daemon restarted between them would let one process's
+    command line be judged under another process's identity. A service that is not running fails
+    closed: what its unit would start is not what runs, and this check needs regalia-kms running."""
+    pid = main_pid(host)
+    if pid is None:
+        return None, None, f"{SERVICE} is not running, so the -config its daemon runs with cannot be read (this check needs regalia-kms running)"
+    cmdline = host.read(f"/proc/{pid}/cmdline")
+    if cmdline is None:
+        return None, None, f"the running daemon's command line (/proc/{pid}/cmdline) cannot be read, so its -config cannot be read"
+    words = cmdline.split("\x00")
+    if words and words[-1] == "":
+        words = words[:-1]    # the final NUL ends the last word; it is not itself a word
+    exe = host.readlink(f"/proc/{pid}/exe")
+    if exe not in ALLOWED_TOKEN_CLIENT_EXES:
+        return None, None, f"the running process (pid {pid}) runs {exe or 'an unreadable binary'}, not {ALLOWED_TOKEN_CLIENT_EXES[0]}: the daemon cannot be identified"
+    again = main_pid(host)
+    if again != pid:
+        return None, None, (f"MainPID moved from {pid} to {again} between the two reads: the command line could be one daemon's and the "
+                            "identity another's, so the configuration that runs cannot be said")
+    return pid, words, ""
+
+
 def daemon_config(host):
-    """The configuration the unit starts the daemon with: (config, path, "") or (None, None, why). Read
-    from the unit's own ExecStart, not from a path assumed here: what matters is the file the running
-    service was given."""
+    """The configuration the daemon runs with: (config, path, "") or (None, None, why). The path is the
+    running process's own -config, word for word from /proc/<MainPID>/cmdline: the kernel keeps each word
+    the daemon was given, so a path with a space is one word, and systemd's space-joined print cannot
+    split it. The unit's ExecStart is still read by its shape — one closed record whose words round-trip
+    the print, exactly one absolute -config — and when the print is unambiguous its -config must be the
+    same file: a daemon running a file its unit would not start at the next boot is drifted, and a drift
+    fails; it does not pass."""
     rc, props = unit_properties(host, "ExecStart", "LoadState")
     if props.get("LoadState") != "loaded":
         return None, None, f"{SERVICE} is not loaded"
     # `systemctl show` reports every ExecStart command as its own record, in the order systemd runs them:
     # a drop-in can add one, and more than one command can each run the daemon. Exactly one closed record
-    # whose words round-trip the print says what runs; anything else is refused, not guessed.
+    # whose words round-trip the print says what the unit starts; anything else is refused, not guessed.
     argv, why = _exec_start_record(props.get("ExecStart", ""))
     if argv is None:
         return None, None, f"{SERVICE} {why} (ExecStart: {props.get('ExecStart', '')!r})"
-    paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
-    paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
-    if len(paths) != 1 or not paths[0].startswith("/"):
+    unit_paths = _config_paths(argv)
+    if len(unit_paths) != 1 or not unit_paths[0].startswith("/"):
         return None, None, f"{SERVICE} is not started with exactly one absolute -config file (ExecStart: {' '.join(argv) or 'unreadable'})"
-    text = host.read(paths[0])
+    pid, words, why = _running_command(host)
+    if pid is None:
+        return None, None, why
+    run_paths = _config_paths(words)
+    if len(run_paths) != 1 or not run_paths[0].startswith("/"):
+        return None, None, (f"the running daemon (pid {pid}) is not started with exactly one absolute -config file (cmdline: "
+                            f"{' '.join(words) or 'unreadable'})")
+    if run_paths[0] != unit_paths[0]:
+        return None, None, (f"the running daemon (pid {pid}) runs -config {run_paths[0]}, but {SERVICE} would start -config "
+                            f"{unit_paths[0]} at the next boot: the running daemon differs from what its unit starts (drift), so it does not pass")
+    path = run_paths[0]
+    text = host.read(path)
     if text is None:
-        return None, None, f"cannot read the daemon's configuration {paths[0]}"
+        return None, None, f"cannot read the daemon's configuration {path}"
     try:
         config = json.loads(text)
     except ValueError:
-        return None, None, f"{paths[0]} is not valid JSON"
+        return None, None, f"{path} is not valid JSON"
     if not isinstance(config, dict):
-        return None, None, f"{paths[0]} is not a JSON object"
-    return config, paths[0], ""
+        return None, None, f"{path} is not a JSON object"
+    return config, path, ""
 
 
 MEMBERSHIP_CHAIN = "/var/lib/regalia-sync/chain.json"     # node.PUBLISHED in regalia-sync's state directory
