@@ -1,0 +1,319 @@
+"""e2e/three-node-theft.py (regalia-kms-9g5j): the two failure paths the fixed-vocabulary PR (regalia-kms-mxx9)
+left printing raw content, now tightened to the same rule (a journal line is shown only as a known template
+re-rendered from itself, or withheld and counted; an exception's own text is never shown, only its type name):
+
+  * PATH 1, the lease check: its detail (shown by ok() on failure) was a raw slice of the node's admission journal,
+    which holds the service's own refusal and audit-warning lines (free-form reasons) as well as systemd's
+    lifecycle lines for the unit. The detail is now the journal rendered through threenode.render_journal.
+  * PATH 2, the scenario raising: the handler printed the last 1500 characters of the full traceback (an exception
+    whose message quotes a journal holds that journal's bytes in its message) and then every node's raw sync and
+    admission journals (a non-UTF-8 byte in a journal raised out of the handler itself). The handler now says the
+    stack's frames only (file, line, function, from traceback.extract_tb) and the exception's type name, renders
+    each node's journals through render_journal, and cannot raise: a journal that cannot be read or decoded shows
+    "diagnostics unavailable: <type name>" for that node only, as sync_diagnostics does.
+
+The verdict is unchanged: the scenario's exception still adds exactly one failed check, and the exit status is
+still the failed count (proven again from the script's own source, as the mxx9 suite does).
+
+These tests run rootless. They fail on the code before this change: the old handler had no _scenario_failure at
+all (an AttributeError wherever it is named), the old detail was the raw journal slice (the wiring test fails),
+and the old vocabulary had no admission unit (its systemd lines are withheld where a rendered one is expected).
+
+Admission service lines, checked against deploy/baremetal/admission.py and deploy/baremetal/node.py: the
+service's own stderr lines (its AUDIT warnings, its "renewal failed" reasons, node.py's "REFUSED: <refusal>")
+are all free-form refusals, so they match no template and are WITHHELD by design; the only lines the admission
+journal holds that the vocabulary renders are systemd's lifecycle lines for its unit — which is exactly what
+this file's fixed-vocabulary tests pin (the unit prefix, the exit and job lines for an admission unit)."""
+import ast
+import contextlib
+import importlib.util
+import io
+import pathlib
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "e2e" / "lib"))
+import threenode  # noqa: E402
+
+SOURCE = ROOT / "e2e" / "three-node-theft.py"
+spec = importlib.util.spec_from_file_location("three_node_theft_fixture", SOURCE)
+theft = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(theft)
+
+# Adversarial lines, each a realistic shape a journal could carry: key material (a 64-char base64 run, a
+# 64-char hex run), a PEM boundary, and a path. A leak is any length-6 substring of one of them in the output
+# (as in the mxx9 suite): empty means nothing of length >= 6 of any of them appears. The path and the message
+# words are chosen so that none of their 6-char windows collides with a fixed-vocabulary line, the frames' own
+# file path, or the test's own file name (a shared window would be read as a leak of a legitimately rendered
+# line).
+B64_64 = "QUJD" * 16                                # 64 chars, a base64 run
+HEX_64 = "a1" * 32                                  # 64 hex chars
+PEM = "-----BEGIN PRIVATE KEY-----"
+PATH = "/var/lib/kms-keys/operator.pem"
+ADVERSARIAL = (B64_64, HEX_64, PEM, PATH)
+
+# Fixed-vocabulary lines that must still render: one of the sync service's own (its RoundLog) and systemd's
+# lifecycle lines for the ADMISSION unit (the unit prefix is an admission unit: the vocabulary's new part). The
+# unit prefix is consumed by the template (not a capture), so a prefixed line renders from the template's fixed
+# format: FIXED_ADMISSION is the journal's line, FIXED_ADMISSION_RENDERED what the output holds.
+FIXED_SYNC = "sync: applied epoch 2 from b (held 1 before)"
+FIXED_ADMISSION = "e2e3-a-admission.service: Main process exited, code=exited, status=1/FAILURE"
+FIXED_ADMISSION_RENDERED = "Main process exited, code=exited, status=1/FAILURE"
+
+
+def leaks_of(output, lines):
+    """Every (window, line) where a length-6 substring of `line` appears in `output` — proof a withheld line leaked."""
+    return [(line[i:i + 6], line)
+            for line in lines
+            for i in range(len(line) - 5)
+            if line[i:i + 6] in output]
+
+
+def an_error(message="a step failed"):
+    """A RuntimeError carrying `message` and its own traceback (this file's frames)."""
+    try:
+        raise RuntimeError(message)
+    except RuntimeError as caught:
+        return caught
+
+
+class FailureCluster:
+    """A cluster for the failure handler: a journal per (node, service) — a str to return, or an Exception to
+    raise (a read that fails, or a decode of a byte that is not valid UTF-8). `nodes` is the keys: the handler
+    prints a block for each, whatever its journal does."""
+
+    def __init__(self, journals, beat=""):
+        self.journals = journals
+        self.beat = beat
+        self.nodes = {name: object() for name, _ in journals}
+
+    def journal(self, name, service, lines=40, timeout=None):
+        value = self.journals[(name, service)]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def beat_events(self, names, last=8):
+        if isinstance(self.beat, Exception):
+            raise self.beat
+        return self.beat
+
+
+def standard_cluster():
+    """The handler's usual test cluster: four nodes-services, mixing adversarial and fixed-vocabulary lines."""
+    return FailureCluster({
+        ("a", "sync"): B64_64 + "\n" + HEX_64 + "\n" + FIXED_SYNC + "\n" + PEM,
+        ("a", "admission"): FIXED_ADMISSION + "\n" + PATH,
+        ("b", "sync"): "Main process exited, code=exited, status=1/FAILURE",
+        ("b", "admission"): HEX_64,
+    })
+
+
+def run_handler(failure, cluster):
+    """theft._scenario_failure with stdout captured: what the public log would hold after the scenario raised.
+    A raise out of the handler propagates here, which is how a handler that cannot hold a bad journal is tested."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        theft._scenario_failure(failure, cluster)
+    return out.getvalue()
+
+
+class PathOneTheLeaseCheck(unittest.TestCase):
+    """The lease check's detail: the admission journal through the fixed vocabulary, not a raw slice."""
+
+    def test_the_admission_units_are_in_the_fixed_vocabulary(self):
+        # the admission unit's name is a fixed-vocabulary value (the unit prefix, the job line), as the sync unit's is
+        for unit in ("e2e3-a-sync", "e2e3-a-admission", "e2e3-c-admission"):
+            with self.subTest(unit=unit):
+                self.assertTrue(threenode._journal_value_ok(unit))
+        self.assertNotIn("e2e3-d-admission", threenode._FIXED_JOURNAL_VALUES)   # a node that is not one of the three
+
+    def test_the_admission_unit_systemd_lines_render(self):
+        # systemd's lifecycle lines for the admission unit: the only admission-journal lines the vocabulary renders
+        # (the service's own lines are free-form refusals: withheld, as the sync's are). The unit prefix is consumed
+        # by the template (it is not a capture), so a prefixed line renders from the template's fixed format, and a
+        # line with no prefix renders as itself; the job line's unit IS a capture, and re-renders in place.
+        self.assertEqual(threenode.render_journal_line(FIXED_ADMISSION), "Main process exited, code=exited, status=1/FAILURE")
+        self.assertEqual(threenode.render_journal_line("e2e3-b-sync.service: Main process exited, code=exited, "
+                                                       "status=1/FAILURE"),
+                         "Main process exited, code=exited, status=1/FAILURE")
+        for line in ("Main process exited, code=killed, signal=TERM",
+                     "Job for e2e3-b-admission.service timed out.",
+                     "Job for e2e3-c-admission.service failed.",
+                     "Scheduled restart job, restart counter is at 2."):
+            with self.subTest(line=line[:48]):
+                self.assertEqual(threenode.render_journal_line(line), line)
+
+    def test_the_admission_service_own_lines_are_withheld(self):
+        # admission.py's stderr lines carry free-form reasons (its AUDIT warnings, a renewal failure, node.py's
+        # REFUSED): they name what happened in the journal's own words, so they are counted, never shown
+        for line in ("regalia-admission: AUDIT: this node stopped serving (%s) and the admission trail did not take it: %s"
+                     % (PATH, B64_64),
+                     "regalia-admission: the lapse watcher failed: " + B64_64,
+                     "REFUSED: " + PEM,
+                     "REFUSED: " + PATH):
+            with self.subTest(line=line[:48]):
+                self.assertIsNone(threenode.render_journal_line(line))
+
+    def test_the_admission_journal_renders_fixed_lines_and_counts_the_rest(self):
+        text = FIXED_ADMISSION + "\n" + B64_64 + "\n" + HEX_64 + "\n" + PEM + "\n" + PATH
+        out = threenode.render_journal(text)
+        self.assertEqual(out.splitlines(), [FIXED_ADMISSION_RENDERED, "4 lines withheld"])
+        self.assertEqual(leaks_of(out, ADVERSARIAL), [])
+
+    def test_the_lease_check_detail_is_the_rendered_admission_journal(self):
+        # the wiring: the lease check's detail (the third ok() argument) is threenode.render_journal applied to the
+        # admission journal — the raw slice (the old detail) is not what ok() receives, so it cannot reach the log
+        tree = ast.parse(SOURCE.read_text(), str(SOURCE))
+        calls = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "ok"
+                 and len(n.args) == 3 and isinstance(n.args[1], ast.BinOp)
+                 and isinstance(n.args[1].left, ast.Constant) and "holds a lease" in n.args[1].left.value]
+        self.assertEqual(len(calls), 1)
+        detail = calls[0].args[2]
+        self.assertIsInstance(detail, ast.Call)
+        self.assertIsInstance(detail.func, ast.Attribute)
+        self.assertEqual(detail.func.attr, "render_journal")
+        self.assertIsInstance(detail.func.value, ast.Name)
+        self.assertEqual(detail.func.value.id, "threenode")
+        tail = detail.args[0]
+        self.assertIsInstance(tail, ast.Subscript)                             # [-400:], the bounded tail as before
+        self.assertIsInstance(tail.value, ast.Call)
+        self.assertIsInstance(tail.value.func, ast.Attribute)
+        self.assertEqual(tail.value.func.attr, "journal")
+        self.assertEqual([a.value for a in tail.value.args if isinstance(a, ast.Constant)], ["admission"])
+
+    def test_the_adversarial_lines_do_not_reach_the_lease_check_output(self):
+        # what ok() would print on a failed lease check: the text and the (rendered) detail. An adversarial journal
+        # leaks nothing of it; a fixed-vocabulary line still shows.
+        theft.passed, theft.failed = 0, 0
+        journal = B64_64 + "\n" + HEX_64 + "\n" + PEM + "\n" + PATH + "\n" + FIXED_ADMISSION
+        detail = threenode.render_journal(journal[-400:])
+        output = "FAIL a holds a lease: %s" % detail
+        self.assertEqual(leaks_of(output, ADVERSARIAL), [])
+        self.assertIn(FIXED_ADMISSION_RENDERED, output)
+        self.assertIn("4 lines withheld", output)
+
+
+class PathTwoTheScenarioRaising(unittest.TestCase):
+    """The scenario's exception in the public log: the frames and the type only, the journals rendered, and a
+    handler that cannot raise."""
+
+    def test_the_adversarial_lines_do_not_reach_the_failure_output(self):
+        theft.passed, theft.failed = 0, 0
+        output = run_handler(an_error(), standard_cluster())
+        self.assertEqual(leaks_of(output, ADVERSARIAL), [])
+        for line in (FIXED_SYNC, FIXED_ADMISSION_RENDERED):
+            self.assertIn(line, output)
+        self.assertIn("3 lines withheld", output)                       # a's sync: three of its four lines withheld
+        self.assertIn("1 lines withheld", output)                       # a's admission and b's admission: one each
+
+    def test_the_exception_message_is_never_printed_and_the_frames_are(self):
+        # the message holds a trail's worth of material: it is never shown. What is shown: the type name, and the
+        # frames (file, line, function) — this test's own file is one of the frames that raised. (The message's words
+        # are chosen to share no 6-char window with the rendered output: the leak detector counts every substring.)
+        theft.passed, theft.failed = 0, 0
+        message = "the trail said " + HEX_64 + " and the key is " + B64_64
+        output = run_handler(an_error(message), standard_cluster())
+        self.assertEqual(leaks_of(output, [message]), [])
+        self.assertIn("RuntimeError", output)
+        self.assertIn(pathlib.Path(__file__).name, output)               # the raising frame's file
+        self.assertIn(" in ", output)                                    # the frames' "file:line in function" shape
+
+    def test_a_non_utf8_byte_in_a_journal_does_not_escape_the_handler(self):
+        # a raw journal read of a byte that is not valid UTF-8 raises out of the handler (and the exception's own
+        # text holds the byte): the handler shows the type for that node only, and the byte never reaches the log
+        theft.passed, theft.failed = 0, 0
+        cluster = standard_cluster()
+        cluster.journals[("b", "sync")] = UnicodeDecodeError("utf-8", b"ab\x9c", 2, 3, "invalid start byte")
+        output = run_handler(an_error(), cluster)                        # a raise out of the handler would fail this
+        self.assertIn("diagnostics unavailable: UnicodeDecodeError", output)
+        self.assertNotIn("0x9c", output)
+        for block in ("----- a sync", "----- a admission", "----- b admission"):
+            self.assertIn(block, output)                                 # the other nodes' and services' blocks stand
+
+    def test_a_journal_read_error_costs_that_node_only(self):
+        theft.passed, theft.failed = 0, 0
+        cluster = standard_cluster()
+        cluster.journals[("b", "admission")] = OSError("no such unit")
+        output = run_handler(an_error(), cluster)
+        self.assertIn("diagnostics unavailable: OSError", output)
+        self.assertIn(FIXED_SYNC, output)                                # a's sync still renders
+        self.assertNotIn("no such unit", output)                         # the error's text, never
+
+    def test_the_handler_prints_both_journals_for_every_node(self):
+        theft.passed, theft.failed = 0, 0
+        output = run_handler(an_error(), standard_cluster())
+        for name in ("a", "b"):
+            for service in ("sync", "admission"):
+                self.assertIn("----- %s %s" % (name, service), output)
+        self.assertIn("----- heartbeat events", output)
+
+    def test_a_beat_events_read_that_fails_costs_only_its_type(self):
+        theft.passed, theft.failed = 0, 0
+        cluster = standard_cluster()
+        cluster.beat = ValueError("the trail is unreadable at " + PATH)
+        output = run_handler(an_error(), cluster)
+        self.assertIn("unavailable: ValueError", output)
+        self.assertNotIn(PATH, output)
+        self.assertIn(FIXED_SYNC, output)
+
+
+class VerdictOnThisPath(unittest.TestCase):
+    """The scenario's exception still adds exactly one failed check, and the exit status is still the failed count."""
+
+    @classmethod
+    def setUpClass(cls):
+        tree = ast.parse(SOURCE.read_text(), str(SOURCE))
+        cls.main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+
+    def _final_return(self):
+        return next(s for s in self.main.body if isinstance(s, ast.Return) and isinstance(s.value, ast.IfExp))
+
+    def _scenario_try(self):
+        return next(t for t in self.main.body if isinstance(t, ast.Try) and t.finalbody)
+
+    def test_the_exit_status_still_comes_from_the_failed_count(self):
+        expected = ast.parse("1 if failed else 0", mode="eval").body
+        self.assertEqual(ast.dump(self._final_return().value), ast.dump(expected))
+        self.assertEqual(eval(compile(ast.Expression(self._final_return().value), "<theft>", "eval"), {}, {"failed": 0}), 0)
+        self.assertEqual(eval(compile(ast.Expression(self._final_return().value), "<theft>", "eval"), {}, {"failed": 1}), 1)
+
+    def test_the_scenario_except_says_the_failure_and_nothing_else(self):
+        # the handler adds its one failed check through _scenario_failure, and the finally is the teardown (which
+        # never changes the verdict): a misbehaving diagnostic cannot add or remove a failure
+        (handler,) = self._scenario_try().handlers
+        self.assertIsInstance(handler, ast.ExceptHandler)
+        self.assertIsInstance(handler.type, ast.Name)
+        self.assertEqual(handler.type.id, "Exception")
+        self.assertEqual(len(handler.body), 1)
+        call = handler.body[0]
+        self.assertIsInstance(call, ast.Expr)
+        self.assertIsInstance(call.value, ast.Call)
+        self.assertIsInstance(call.value.func, ast.Name)
+        self.assertEqual(call.value.func.id, "_scenario_failure")
+        (final,) = self._scenario_try().finalbody
+        self.assertIsInstance(final, ast.Expr)
+        self.assertIsInstance(final.value, ast.Call)
+        self.assertIsInstance(final.value.func, ast.Name)
+        self.assertEqual(final.value.func.id, "_teardown")
+
+    def test_a_failure_on_this_path_is_exactly_one_failed_check(self):
+        # whatever the journals hold, the handler adds one FAIL and nothing else to the counts
+        theft.passed, theft.failed = 3, 0
+        out = run_handler(an_error(), standard_cluster())
+        self.assertEqual((theft.passed, theft.failed), (3, 1))
+        self.assertIn("FAIL", out)
+        theft.passed, theft.failed = 0, 0
+
+    def test_the_failed_run_exits_one_and_the_green_run_exits_zero(self):
+        # the scenario raised (this path): one failed check, exit 1. Nothing raised: exit 0. The diagnostics in
+        # between never touch either count.
+        self.assertEqual(eval(compile(ast.Expression(self._final_return().value), "<theft>", "eval"), {}, {"failed": 1}), 1)
+        self.assertEqual(eval(compile(ast.Expression(self._final_return().value), "<theft>", "eval"), {}, {"failed": 0}), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
