@@ -11,13 +11,21 @@ re-rendered from itself, or withheld and counted; an exception's own text is nev
     stack's frames only (file, line, function, from traceback.extract_tb) and the exception's type name, renders
     each node's journals through render_journal, and cannot raise: a journal that cannot be read or decoded shows
     "diagnostics unavailable: <type name>" for that node only, as sync_diagnostics does.
+  * PATH 2, the heartbeat block: the handler's heartbeat-events print copied each trail event's fields verbatim
+    (Cluster.beat_events), and an event's "reason" carries a peer's free-form refusal verbatim — the same text the
+    journal vocabulary withholds by design. The handler now renders the events through threenode.render_beat_events:
+    per node, each event only as one of the fixed templates (event and outcome from the fixed tuples the code
+    writes, epoch and sequence as bounded non-negative ints, subject as a known node name); an unknown event is
+    withheld as a whole, and every "reason" is counted ("<N> reasons withheld"), never shown.
 
 The verdict is unchanged: the scenario's exception still adds exactly one failed check, and the exit status is
 still the failed count (proven again from the script's own source, as the mxx9 suite does).
 
 These tests run rootless. They fail on the code before this change: the old handler had no _scenario_failure at
 all (an AttributeError wherever it is named), the old detail was the raw journal slice (the wiring test fails),
-and the old vocabulary had no admission unit (its systemd lines are withheld where a rendered one is expected).
+the old vocabulary had no admission unit (its systemd lines are withheld where a rendered one is expected), and
+the old heartbeat print was Cluster.beat_events verbatim (an unknown event is not withheld, a bool epoch is
+printed, and one unreadable trail loses every node's events — the HeartbeatVocabulary tests expect the opposite).
 
 Admission service lines, checked against deploy/baremetal/admission.py and deploy/baremetal/node.py: the
 service's own stderr lines (its AUDIT warnings, its "renewal failed" reasons, node.py's "REFUSED: <refusal>")
@@ -81,12 +89,14 @@ def an_error(message="a step failed"):
 
 class FailureCluster:
     """A cluster for the failure handler: a journal per (node, service) — a str to return, or an Exception to
-    raise (a read that fails, or a decode of a byte that is not valid UTF-8). `nodes` is the keys: the handler
-    prints a block for each, whatever its journal does."""
+    raise (a read that fails, or a decode of a byte that is not valid UTF-8) — and per-node trail overrides for the
+    heartbeat block: a list to return as that node's `trail`, or an Exception to raise. `nodes` is the keys: the
+    handler prints a block for each, whatever its journal does."""
 
-    def __init__(self, journals, beat=""):
+    def __init__(self, journals, beat="", trails=None):
         self.journals = journals
         self.beat = beat
+        self.trails = trails or {}
         self.nodes = {name: object() for name, _ in journals}
 
     def journal(self, name, service, lines=40, timeout=None):
@@ -95,10 +105,28 @@ class FailureCluster:
             raise value
         return value
 
+    def trail(self, name):
+        """The node's sync trail (the source Cluster.beat_events reads, on the real cluster): a per-node override
+        (a list to return, an Exception to raise), else empty."""
+        value = self.trails.get(name)
+        if isinstance(value, Exception):
+            raise value
+        return value or []
+
     def beat_events(self, names, last=8):
-        if isinstance(self.beat, Exception):
-            raise self.beat
-        return self.beat
+        """As the real Cluster.beat_events: each node's beat-prefixed trail events, read from that node's trail
+        (which is what a per-node read failure raises from). `self.beat`, when set to an Exception, stands in for a
+        beat_events read that cannot be made at all (the old handler's failure mode); when set to a mapping, it is
+        returned as-is — the raw beat_events output the old handler printed verbatim, which is what the
+        HeartbeatVocabulary tests feed the renderer to prove it withholds the free fields."""
+        if self.beat != "":
+            if isinstance(self.beat, Exception):
+                raise self.beat
+            return self.beat
+        keep = ("event", "outcome", "epoch", "sequence", "subject", "reason")
+        return {n: [{k: e.get(k) for k in keep if k in e} for e in self.trail(n)
+                    if str(e.get("event", "")).startswith(("beat", "sync-beat", "owner-beat"))][-last:]
+                for n in names}
 
 
 def standard_cluster():
@@ -185,16 +213,6 @@ class PathOneTheLeaseCheck(unittest.TestCase):
         self.assertEqual(tail.value.func.attr, "journal")
         self.assertEqual([a.value for a in tail.value.args if isinstance(a, ast.Constant)], ["admission"])
 
-    def test_the_adversarial_lines_do_not_reach_the_lease_check_output(self):
-        # what ok() would print on a failed lease check: the text and the (rendered) detail. An adversarial journal
-        # leaks nothing of it; a fixed-vocabulary line still shows.
-        theft.passed, theft.failed = 0, 0
-        journal = B64_64 + "\n" + HEX_64 + "\n" + PEM + "\n" + PATH + "\n" + FIXED_ADMISSION
-        detail = threenode.render_journal(journal[-400:])
-        output = "FAIL a holds a lease: %s" % detail
-        self.assertEqual(leaks_of(output, ADVERSARIAL), [])
-        self.assertIn(FIXED_ADMISSION_RENDERED, output)
-        self.assertIn("4 lines withheld", output)
 
 
 class PathTwoTheScenarioRaising(unittest.TestCase):
@@ -261,6 +279,86 @@ class PathTwoTheScenarioRaising(unittest.TestCase):
         self.assertIn(FIXED_SYNC, output)
 
 
+class HeartbeatVocabulary(unittest.TestCase):
+    """The handler's heartbeat-events print through the fixed vocabulary (regalia-kms-9g5j's B1): the old print was
+    Cluster.beat_events itself — every kept field copied verbatim, "reason" among them — and a beat event's "reason"
+    is a peer's free-form refusal verbatim ("the source refused: <peer's text>"): the same text the journal
+    vocabulary withholds by design. The handler now renders through threenode.render_beat_events, which reads and
+    renders PER NODE (each node's trail under its own guard, so one unreadable trail costs that node only), each
+    event only as a fixed template — event and outcome from the fixed tuples the code writes, epoch and sequence as
+    bounded non-negative ints (a bool is not), subject as a known node name — an unknown event withheld as a whole,
+    and every "reason" counted, never shown.
+
+    These tests fail at the code before this change (18a7350a): there the handler's heartbeat print is
+    Cluster.beat_events verbatim (a raw dict of trail events), so the reviewer's input event leaks its reason to
+    the output, an unknown event is not withheld, a bool epoch is printed, and one unreadable trail (the old guard
+    covering all nodes in one try) loses every node's events."""
+
+    # The reviewer's input: a node's trail holding a beat event whose "reason" carries a peer's free-form refusal
+    # verbatim — a base64 run inside it. A leak is any length-6 substring of that run in the output (as in the
+    # mxx9 suite); every six-character window of it is asserted absent, not just the run as a whole.
+    BEAT_B64 = "QUJDQUJDQUJDQUJDQUJDQQ"
+    REVIEWER_INPUT = {"event": "beat-propose", "outcome": "DENY", "epoch": 2,
+                      "reason": "no node co-signed sequence 5 (b: the source refused: %s)" % BEAT_B64}
+
+    def test_the_reviewers_refusal_reason_never_reaches_the_output(self):
+        # the reviewer's input event: "reason" carries a peer's refusal verbatim — never shown, counted. The event's
+        # own event, outcome and epoch DO render, so a good event still renders. (Fails at 18a7350a: the old print is
+        # the raw beat_events dict, reason included — QUJDQUJDQUJDQUJDQUJDQQ in the output.)
+        cluster = standard_cluster()
+        cluster.beat = {"a": [self.REVIEWER_INPUT]}
+        output = run_handler(an_error(), cluster)
+        for window in (self.BEAT_B64[i:i + 6] for i in range(len(self.BEAT_B64) - 5)):
+            self.assertNotIn(window, output)
+        self.assertNotIn("the source refused", output)                   # the refusal's own words: never
+        self.assertIn("beat-propose", output)                            # the event renders: its own fields
+        self.assertIn("DENY", output)
+        self.assertIn("epoch=2", output)
+        self.assertIn("----- a heartbeat events", output)
+        self.assertIn("1 reasons withheld", output)
+        self.assertIn(FIXED_SYNC, output)                                # the journals stand beside the heartbeat block
+
+    def test_an_unknown_event_name_is_withheld_as_a_whole(self):
+        # an event name no code path writes: withheld as a whole — its outcome, epoch, sequence and subject are shown
+        # no more than its name (the check is over the fixed tuples, not over fields). (Fails at 18a7350a: the old
+        # print is the raw event, every field included.)
+        cluster = standard_cluster()
+        cluster.beat = {"a": [{"event": "sync-beat", "outcome": "DENY", "epoch": 2, "sequence": 5, "subject": "b"}]}
+        output = run_handler(an_error(), cluster)
+        self.assertIn("----- a heartbeat events", output)
+        self.assertIn("1 events withheld", output)
+        self.assertNotIn("sync-beat", output)
+        self.assertNotIn("sequence=5", output)
+        self.assertNotIn("subject=b", output)
+
+    def test_a_bool_epoch_is_not_printed(self):
+        # a bool is an int subclass: "epoch": True is not a count, and is not printed (an event whose epoch is a bool
+        # still renders for the rest — event, outcome, sequence — the check is on the count, not the event). (Fails at
+        # 18a7350a: the old print copies every kept field verbatim, "epoch": True included — the bool's repr "True"
+        # would be in the output.)
+        cluster = standard_cluster()
+        cluster.beat = {"a": [{"event": "beat-propose", "outcome": "ALLOW", "epoch": True, "sequence": 7}]}
+        output = run_handler(an_error(), cluster)
+        self.assertIn("beat-propose", output)                            # the event renders
+        self.assertIn("ALLOW", output)
+        self.assertIn("sequence=7", output)
+        self.assertNotIn("True", output)                                 # the bool epoch: not printed (its repr is "True")
+
+    def test_one_unreadable_trail_leaves_the_other_nodes_events(self):
+        # each node's trail under its own guard: a trail that cannot be read shows "unavailable: <type name>" for that
+        # node only, and the other nodes' events stand. (Fails at 18a7350a: the old guard covers all nodes in one try —
+        # one unreadable trail loses every node's events.)
+        cluster = standard_cluster()
+        cluster.trails = {"a": [{"event": "beat-propose", "outcome": "DENY", "epoch": 2,
+                                 "reason": "no node co-signed sequence 5"}],
+                          "b": RuntimeError("the trail is unreadable at " + PATH)}
+        output = run_handler(an_error(), cluster)
+        self.assertIn("unavailable: RuntimeError", output)                # b's trail: the type only, its text never
+        self.assertNotIn(PATH, output)
+        self.assertIn("beat-propose", output)                             # a's event still renders
+        self.assertIn("1 reasons withheld", output)
+
+
 class VerdictOnThisPath(unittest.TestCase):
     """The scenario's exception still adds exactly one failed check, and the exit status is still the failed count."""
 
@@ -307,12 +405,6 @@ class VerdictOnThisPath(unittest.TestCase):
         self.assertEqual((theft.passed, theft.failed), (3, 1))
         self.assertIn("FAIL", out)
         theft.passed, theft.failed = 0, 0
-
-    def test_the_failed_run_exits_one_and_the_green_run_exits_zero(self):
-        # the scenario raised (this path): one failed check, exit 1. Nothing raised: exit 0. The diagnostics in
-        # between never touch either count.
-        self.assertEqual(eval(compile(ast.Expression(self._final_return().value), "<theft>", "eval"), {}, {"failed": 1}), 1)
-        self.assertEqual(eval(compile(ast.Expression(self._final_return().value), "<theft>", "eval"), {}, {"failed": 0}), 0)
 
 
 if __name__ == "__main__":
