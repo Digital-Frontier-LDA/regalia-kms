@@ -248,6 +248,12 @@ echo "REGALIA-E2E-KMSUNIT dropins=$(systemctl show -P DropInPaths regalia-kms.se
 # /sysroot/var, kept across switch-root, and the boot's first line naming the real root's var.mount, if any
 initrdvar="$(journalctl -b -o cat --no-pager 2>/dev/null | grep -m1 -o 'Mounted sysroot-var.mount.*' | tr -s ' ' | cut -c1-120)"
 echo "REGALIA-E2E-VARMOUNT initrd=${initrdvar:-none}" > /dev/console
+# whose /var data is mounted (regalia-kms-8uuc): a marker file the test writes inside each plant's LUKS data segment
+# (lib/regalia-e2e-owner, "attacker-plant"); the real /var never carries it, so a real-rooted boot reports "none"
+# (as does a mount that never got a filesystem, the header copied and the data noise).
+owner="$(cat /var/lib/regalia-e2e-owner 2>/dev/null | tr -d '\n')"
+[ -n "$owner" ] || owner=none
+echo "REGALIA-E2E-VAROWNER $owner" > /dev/console
 # These are the three Regalia services installed in the initrd. Read their
 # retained current-boot journal because their unit objects are gone after switch-root.
 for u in regalia-boot-render regalia-wg-boot regalia-unlock; do
