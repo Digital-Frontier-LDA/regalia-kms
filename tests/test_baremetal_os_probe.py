@@ -164,6 +164,9 @@ ROOT_NETNS = (4, 4026531840)
 ROOT_PIDNS = (4, 4026531836)
 ROOT_MNTNS = (4, 4026531841)
 USR_DEVICE = "254:0"            # /dev/mapper/usr's major:minor, the one MOUNTINFO_CLEAN's /usr row carries
+# the device-mapper's own "usr", as sysfs holds it: the reference the /usr mount is compared with (round 13)
+USR_DM = "/sys/class/block/dm-0"
+USR_DM_UUID = "CRYPT-VERITY-86660e1405580546b4e93197b6217a49c80a356a4d2c90057188b9c8d6d6e562"
 APPROVED = "m1-" + "A" * 29
 PROC_TCP_HEAD = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 # the same listeners as NO_SSH_LISTENING, as /proc/net/tcp holds them (192.0.2.10 is 0A0200C0 little-endian; 8443 is 20FB, 2380 is 094C)
@@ -217,6 +220,16 @@ class FakeHost:
             "/proc/net/tcp6": PROC_TCP6,
             "/proc/net/udp": PROC_UDP,
             "/proc/net/udp6": PROC_UDP6,
+            "/sys/class/block/dm-0/dm/name": "usr\n",
+            "/sys/class/block/dm-0/dm/uuid": USR_DM_UUID + "\n",
+            "/sys/class/block/dm-0/dev": "254:0\n",
+            # pid 99's own netns, the same host's tables as the host's: an allowlisted listener (8443), the
+            # connected UDP the host carries, and nothing unallowlisted. A test plants what it plants there.
+            "/proc/99/net/tcp": (PROC_TCP_HEAD
+                                 + "   0: 0A0200C0:20FB 00000000:0000 0A 00000000:00000000 00:00000000 00000000   995        0 101 1\n"),
+            "/proc/99/net/tcp6": PROC_TCP6,
+            "/proc/99/net/udp": PROC_UDP,
+            "/proc/99/net/udp6": PROC_UDP6,
             # The running daemon's own process: its argv is what the kernel kept for it, NUL-separated
             # (the -config word is one word, space or no), and its binary is what its pid runs.
             "/proc/20/cmdline": "/usr/sbin/regalia-kms\x00-config\x00" + CONFIG + "\x00",
@@ -229,7 +242,8 @@ class FakeHost:
         self.dirs = {"/etc/polkit-1/rules.d": [], "/usr/share/polkit-1/rules.d": ["50-default.rules", "50-regalia-kms-pcscd.rules"],
                      "/run/polkit-1/rules.d": [], "/usr/local/share/polkit-1/rules.d": [],
                      "/proc/sys/net/ipv4/conf": list(INTERFACES), "/proc/sys/net/ipv6/conf": list(INTERFACES),
-                     "/proc": ["1", "20", "40", "self"]}
+                     "/proc": ["1", "20", "40", "self"],
+                     "/sys/class/block": ["dm-0"]}      # device-mapper's one device: the /usr verity device
         self.unlistable = set()
         self.commands = {
             ("systemctl", "show", os_probe.SERVICE, "-p", "LimitCORE,LoadState"): "LimitCORE=0\nLoadState=loaded\n",
@@ -262,7 +276,7 @@ class FakeHost:
         }
         self.present = {}                           # path -> what lstat says it is
         self.lookup_errors = {}                     # path -> the errno its lstat fails with
-        self.block_devices = {"/dev/mapper/usr": USR_DEVICE}      # path -> major:minor of the block device it leads to
+        self.block_devices = {"/dev/mapper/usr": USR_DEVICE}      # path -> major:minor, udev's name for the device (round 13: the probe does not take the number from here)
         for directory in os_probe.POLKIT_RULE_DIRECTORIES:
             self.commands[("test", "-d", directory)] = ""
             self.commands[("test", "-e", directory)] = ""
@@ -1274,12 +1288,33 @@ class SshdAbsentRescope(unittest.TestCase):
         ok, why = os_probe.sshd_absent(host)
         self.assertTrue(ok, why)
 
+    # At 0be008bc every case below passes the probe: hugetlbfs was in the pseudo-filesystem exempt set, on the
+    # ground that it "cannot store user-written regular files". It does (written through mmap), and systemd's
+    # usual /dev/hugepages is not mounted noexec, so the exempt set no longer holds it (round 13): the image
+    # mounts no hugetlbfs at all, so any one on a running host fails noexec like any other mount.
+    def test_c2_hugetlbfs_is_not_among_the_exempt_pseudo_filesystems(self):
+        for label, line in (
+            ("a hugetlbfs mount", "46 22 0:61 / /dev/hugepages rw,relatime - hugetlbfs hugetlb rw,pagesize=2M"),
+            ("a hugetlbfs mount under /usr", "47 23 0:62 / /usr/hugepages rw,relatime - hugetlbfs hugetlb rw,pagesize=2M"),
+        ):
+            with self.subTest(label):
+                if "/usr/" in line:
+                    self.refused(lambda g: g.files.__setitem__("/proc/self/mountinfo", MOUNTINFO_CLEAN + line + "\n"),
+                                 "mount /usr/hugepages (hugetlbfs) sits under /usr")
+                else:
+                    self.refused(lambda g: g.files.__setitem__("/proc/self/mountinfo", MOUNTINFO_CLEAN + line + "\n"),
+                                 "writable mount /dev/hugepages (hugetlbfs) lacks noexec")
+        # and the image's sysctl file holds no hugepages tuning that would imply the host mounts one
+        sysctl = (ROOT / "deploy/baremetal/regalia-kms.sysctl.conf").read_text(encoding="utf-8")
+        self.assertNotIn("hugepages", sysctl.lower())
+        self.assertNotIn("hugetlb", sysctl.lower())
+
     # At 687c65bf every refused case below passes the probe: /usr was the LAST mount there, known by the source text
     # alone, and neither the device number nor the root was kept. The last case (a true device under another source
     # text) fails there, for the same reason.
     def test_c2_usr_is_known_by_its_device_not_by_its_source_text(self):
         """mountinfo's source is free text for a filesystem with no device behind it. /usr is the one mount there, of the
-        whole filesystem, on the device number /dev/mapper/usr has."""
+        whole filesystem, on the device number device-mapper's own "usr" carries (round 13: not udev's name for it)."""
         usr = "23 22 254:0 / /usr ro,relatime - erofs /dev/mapper/usr ro\n"
         fake = "45 22 0:50 / /usr ro,relatime - tmpfs /dev/mapper/usr ro\n"
         self.assertIn(usr, MOUNTINFO_CLEAN)
@@ -1288,14 +1323,81 @@ class SshdAbsentRescope(unittest.TestCase):
             return lambda g: g.files.__setitem__("/proc/self/mountinfo", text)
         for label, breaker, reason in (
             ("a tmpfs over /usr that names the device", mounts(MOUNTINFO_CLEAN + fake), "2 mounts at /usr"),
-            ("that tmpfs alone", mounts(MOUNTINFO_CLEAN.replace(usr, fake)), "is on device 0:50, not /dev/mapper/usr's 254:0"),
+            ("that tmpfs alone", mounts(MOUNTINFO_CLEAN.replace(usr, fake)), "is on device 0:50, not device-mapper's usr's 254:0"),
             ("a second mount of the same device", mounts(MOUNTINFO_CLEAN + usr.replace("23 22", "45 23")), "2 mounts at /usr"),
             ("a directory of the device, not its root", mounts(MOUNTINFO_CLEAN.replace("254:0 / /usr", "254:0 /old /usr")), "shows /old of its filesystem"),
-            ("the device cannot be read", lambda g: g.block_devices.clear(), "the device number of /dev/mapper/usr cannot be read"),
             ("a row with no device number", mounts(MOUNTINFO_CLEAN.replace("254:0 / /usr", "dm-0 / /usr")), "is empty or malformed"),
         ):
             with self.subTest(label):
                 self.refused(breaker, reason)
+        host = _rescoped_host()
+        mounts(MOUNTINFO_CLEAN.replace("erofs /dev/mapper/usr", "erofs /dev/dm-0"))(host)
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+
+    # At 0be008bc the first refused case below passes the probe: the mount's number was compared with
+    # os.stat("/dev/mapper/usr"), a udev symlink in the writable devtmpfs that root can repoint, and the
+    # device-mapper's own sysfs was never read. Every one fails here: the reference comes from the one
+    # /sys/class/block/dm-*/ whose dm/name is "usr" and whose dm/uuid starts with CRYPT-VERITY-, and that
+    # reference itself is refused when it cannot be read, is not one, or is hidden by a mount.
+    def test_c2_usr_is_known_by_the_device_mappers_device_not_by_a_repointable_udev_link(self):
+        """/usr is judged against the device number device-mapper itself reports, not against a name in /dev:
+        whoever replaces /usr also supplies the udev tree the probe would otherwise take its reference from."""
+        usr = "23 22 254:0 / /usr ro,relatime - erofs /dev/mapper/usr ro\n"
+
+        def mounts(text):
+            return lambda g: g.files.__setitem__("/proc/self/mountinfo", text)
+        # the repoint the round-13 full read names: /dev/mapper/usr repointed to /dev/loop0 (7:0), a foreign
+        # read-only filesystem mounted at /usr, the real mapping still active and verified; device-mapper's
+        # own "usr" says 254:0, so the mount at 7:0 is not /usr
+        foreign = "45 22 7:0 / /usr ro,relatime - erofs /dev/loop0 ro\n"
+        self.refused(lambda g: (mounts(MOUNTINFO_CLEAN.replace(usr, foreign))(g),
+                                g.block_devices.__setitem__("/dev/mapper/usr", "7:0")),
+                     "is on device 7:0, not device-mapper's usr's 254:0")
+        for label, breaker, reason in (
+            ("the verity device does not name itself usr (a loop)",
+             lambda g: g.files.__setitem__(USR_DM + "/dm/name", "regalia-root\n"),
+             "no device-mapper device claims to be usr"),
+            ("usr names itself, but its uuid is not CRYPT-VERITY- (a plain mapping)",
+             lambda g: g.files.__setitem__(USR_DM + "/dm/uuid", "regalia-usr\n"),
+             "no device-mapper device claims to be usr"),
+            ("two device-mapper devices named usr, both CRYPT-VERITY-",
+             lambda g: (g.dirs["/sys/class/block"].append("dm-1"),
+                        g.files.__setitem__("/sys/class/block/dm-1/dm/name", "usr\n"),
+                        g.files.__setitem__("/sys/class/block/dm-1/dm/uuid", "CRYPT-VERITY-" + "d" * 64 + "\n"),
+                        g.files.__setitem__("/sys/class/block/dm-1/dev", "254:1\n")),
+             "two device-mapper devices claim to be usr"),
+            ("the reference's name file cannot be read",
+             lambda g: g.files.pop(USR_DM + "/dm/name"),
+             "cannot be read"),
+            ("the reference's uuid file cannot be read",
+             lambda g: g.files.pop(USR_DM + "/dm/uuid"),
+             "cannot be read"),
+            ("the reference's dev file cannot be read",
+             lambda g: g.files.pop(USR_DM + "/dev"),
+             "cannot be read"),
+            ("something is mounted over /sys",
+             mounts(MOUNTINFO_CLEAN + "50 22 0:50 / /sys ro,nosuid,nodev - tmpfs tmpfs rw\n"),
+             "/sys is not one sysfs mount"),
+            ("something is mounted over the device's entry",
+             mounts(MOUNTINFO_CLEAN + "50 30 0:51 / /sys/class/block/dm-0 ro,nosuid,nodev - tmpfs tmpfs rw\n"),
+             "a mount over device-mapper's own files in /sys: /sys/class/block/dm-0"),
+            ("something is mounted over dm/name",
+             mounts(MOUNTINFO_CLEAN + "50 30 0:52 / /sys/class/block/dm-0/dm/name ro,nosuid,nodev - tmpfs tmpfs rw\n"),
+             "a mount over device-mapper's own files in /sys: /sys/class/block/dm-0/dm/name"),
+        ):
+            with self.subTest(label):
+                self.refused(breaker, reason)
+        # the reference under another block name and number: the name and the uuid decide, not the block file's name
+        # (dm-0 becomes the root device; dm-1, whose dev says 254:7, is device-mapper's usr)
+        self.refused(lambda g: (g.dirs["/sys/class/block"].append("dm-1"),
+                                g.files.__setitem__(USR_DM + "/dm/name", "root\n"),
+                                g.files.__setitem__(USR_DM + "/dm/uuid", "regalia-root\n"),
+                                g.files.__setitem__("/sys/class/block/dm-1/dm/name", "usr\n"),
+                                g.files.__setitem__("/sys/class/block/dm-1/dm/uuid", USR_DM_UUID + "\n"),
+                                g.files.__setitem__("/sys/class/block/dm-1/dev", "254:7\n")),
+                     "is on device 254:0, not device-mapper's usr's 254:7")
+        # the real device, named by device-mapper, in any source text: it passes
         host = _rescoped_host()
         mounts(MOUNTINFO_CLEAN.replace("erofs /dev/mapper/usr", "erofs /dev/dm-0"))(host)
         ok, why = os_probe.sshd_absent(host)
@@ -1467,6 +1569,53 @@ class SshdAbsentRescope(unittest.TestCase):
         ok, why = os_probe.sshd_absent(host)
         self.assertTrue(ok, why)
 
+    # At 0be008bc every refused case below passes the probe: an extra network namespace was judged by
+    # nsenter+ss alone, and an ss there that exits 0 and prints nothing is silence. The host namespace is
+    # already read beside its ss against the kernel's own tables (the UDP test above); the extra one is not.
+    def test_c3_an_extra_network_namespace_is_read_beside_its_ss_too(self):
+        """An ss in another netns is one process's view of it. That netns's own kernel tables, read through
+        /proc/<pid>/net, are read beside it, as the host namespace's are, for TCP and UDP, v4 and v6."""
+        v4 = "   9: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 109 1\n"
+        v4_udp = "  300: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 301 2 0000000000000000 0\n"
+        v6 = ("   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A "
+              "00000000:00000000 00:00000000 00000000     0        0 110 1\n")
+
+        def quiet(g):
+            g.dirs["/proc"].append("99")
+            g.namespaces["/proc/99/ns/net"] = (4, 4026532999)
+            g.commands[("nsenter", "--net=/proc/99/ns/net", "ss", "-Hltnu")] = ""
+        def table(name, text):
+            return lambda g: g.files.__setitem__(name, g.files[name] + text)
+        def after(outer, inner):
+            return lambda g: (outer(g), inner(g))
+        for label, breaker, reason in (
+            ("an ss that prints nothing, a TCP listener in its table", after(quiet, table("/proc/99/net/tcp", v4)),
+             "/proc/99/net/tcp shows an unallowlisted listener on :22"),
+            ("an ss that prints nothing, an unallowlisted UDP socket in its table", after(quiet, table("/proc/99/net/udp", v4_udp)),
+             "/proc/99/net/udp shows an unallowlisted listener on :5353"),
+            ("an ss that prints nothing, a TCP6 listener in its table", after(quiet, table("/proc/99/net/tcp6", v6)),
+             "/proc/99/net/tcp6 shows an unallowlisted listener on :22"),
+            ("an ss that prints nothing, its table unreadable", after(quiet, lambda g: g.files.pop("/proc/99/net/tcp")),
+             "/proc/99/net/tcp cannot be read"),
+            ("an ss that prints nothing, its table not the kernel's", after(quiet, lambda g: g.files.__setitem__("/proc/99/net/udp6", "garbage\n")),
+             "/proc/99/net/udp6 is not a kernel UDP table"),
+        ):
+            with self.subTest(label):
+                self.refused(breaker, reason)
+        # the quiet netns whose tables hold only allowlisted listeners (the fixture's: 8443, and the connected UDP)
+        host = _rescoped_host()
+        quiet(host)
+        ok, why = os_probe.sshd_absent(host)
+        self.assertTrue(ok, why)
+        # the quiet netns with no tables of its own at all: unreadable, so refused
+        host = _rescoped_host()
+        quiet(host)
+        for name in ("tcp", "tcp6", "udp", "udp6"):
+            host.files.pop(f"/proc/99/net/{name}")
+        ok, why = os_probe.sshd_absent(host)
+        self.assertFalse(ok, why)
+        self.assertIn("cannot be read", why)
+
     def test_c1_the_probe_and_the_image_check_name_the_same_servers(self):
         """os_probe and imagevariant each hold the lists: a name added to one alone fails here. They already agreed at
         687c65bf, so this holds them together and passes there."""
@@ -1585,15 +1734,23 @@ class SshdAbsentRescope(unittest.TestCase):
             self.assertIsNone(real.namespace(os.path.join(d, "absent")))
 
     def test_ssh_md_states_supply_chain_and_point_in_time_scope(self):
-        """SSH.md documents the supply-chain control for renamed /usr daemons
-        and the point-in-time / runtime-root boundary. The README states the last two limits too (neither did at 687c65bf)."""
-        ssh_md = (ROOT / "deploy/baremetal/SSH.md").read_text(encoding="utf-8")
-        for needle in ("reproducible build", "usrhash", "point-in-time", "runtime root"):
+        """SSH.md documents the supply-chain control for renamed /usr daemons and the point-in-time /
+        runtime-root boundary, and the round-13 limits: the memfd limit of noexec (N2), the listener
+        check's bound (N3), the private mount namespaces it never reads (N5), and that a replaced /usr
+        supplies the probe's own programs (the read's point under B2). The README states the noexec limits
+        and the listener check's bound too (neither did at 687c65bf)."""
+        ssh_md = " ".join((ROOT / "deploy/baremetal/SSH.md").read_text(encoding="utf-8").split())
+        for needle in ("reproducible build", "usrhash", "point-in-time", "runtime root",
+                       "an interpreter runs a script", "mount namespace cloned before",
+                       "memfd", "SCTP", "outbound connection",
+                       "supplies the probe's own programs", "final against root",
+                       "device-mapper", "dm/uuid", "CRYPT-VERITY-",
+                       "failing closed on none", "no mount over them"):
             self.assertIn(needle, ssh_md)
-        readme = (ROOT / "deploy/baremetal/README.md").read_text(encoding="utf-8")
-        for needle in ("an interpreter runs a script", "mount namespace cloned before"):
-            self.assertIn(needle, " ".join(ssh_md.split()))
-            self.assertIn(needle, " ".join(readme.split()))
+        readme = " ".join((ROOT / "deploy/baremetal/README.md").read_text(encoding="utf-8").split())
+        for needle in ("an interpreter runs a script", "mount namespace cloned before",
+                       "memfd", "outbound connection", "device-mapper", "CRYPT-VERITY-"):
+            self.assertIn(needle, readme)
 
 
 class ShippedHardening(unittest.TestCase):
