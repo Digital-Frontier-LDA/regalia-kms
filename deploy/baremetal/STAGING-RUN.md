@@ -177,7 +177,9 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   `image/staging/regalia-staging.tmpfiles.conf`). **[content is per-host, not in the repository]**
 - **The TEST site.json and the TEST ruleset**, a single-site host: `"boot_mesh": null` and
   `"service_mesh": null` (README, "Host firewall", the `site.example.json` shape), declaring this host's
-  staging address and the networks the TEST firewall admits. Render the production base the way the README does
+  staging address (`host_ipv4`) and, in `client_cidrs`, the staging management net: the render admits the daemon's port
+  from `client_cidrs` and `monitoring_cidrs` only (`firewall.py:63`, `113`), and section 2.8's health request comes from
+  that net. Do not put it in `admin_cidrs` (ping only; an overlap is refused, `sitecfg.py:146-149`). Render the production base the way the README does
   it (README:437-446, the `D=…` block), the site.json at `~/staging-build/site.json`:
   `python3 -Es deploy/baremetal/firewall.py ~/staging-build/site.json > ~/staging-build/regalia-kms.nft`
   — both written OUTSIDE the checkout (section 1.3's directory on the build machine; made beside the
@@ -243,32 +245,37 @@ daemon would refuse.
 
 **1.7 Name the staging host (owner).** In the private run record, the owner writes which server is the staging host and
 which disk the image goes on: the server serial number (as the BMC shows it under System Information) and the target
-disk's serial and size. Sections 2.0 and 2.3a compare the machine against these two entries; nothing in the
-installer does yet (bead regalia-kms-kk0p). *Duration:* 5 min. *STOP:* either entry missing — there is nothing to
+disk's serial and size; and, for every other disk in the server that the intake is to erase, its serial and size too.
+A replacement disk goes in before this step, in the server whose serial is recorded here, and the disk it replaces is set
+aside, not erased. A disk not named here is never erased. Sections 2.0 and 2.3a compare the machine against these
+entries; nothing in the installer does yet (bead regalia-kms-kk0p). *Duration:* 5 min. *STOP:* any entry missing — there is nothing to
 compare the machine against on the day.
 
 ## 2. Day 1 (at the machine)
 
-**2.0 Confirm this is the staging host, before anything is changed (manual stop).** Before 2.1 clears the TPM or
-touches a disk, read the server serial number in the BMC (System Information) and compare it with the one recorded
+**2.0 Confirm this is the staging host, before anything is changed (manual stop).** Before 2.1 clears the TPM,
+read the server serial number in the BMC (System Information) and compare it with the one recorded
 at 1.7; a second person, or an agent reading the value the operator pastes, confirms the match, and the run record
 says who confirmed. *Expected:* equal, confirmed. *Duration:* 2 min. *STOP:* a difference, an empty serial, or no
 second reader — this may not be the staging host; change nothing on it.
 
 **2.1 Firmware, Secure Boot, TPM 2.0 (console and iLO).** Do the README's two commissioning halves in their
 staging form, README sections 1-2: intake of the used server (update the System ROM and iLO, RBSU restore
-defaults and clear the TPM, replace or erase the disks, section 1); then the firmware table (section 2): boot
+defaults and clear the TPM, section 1) — but **erase and swap no disk here**: a replacement went in before 1.7,
+and the erasure waits for 2.3a, after a second reader has checked each disk's identity; then the firmware table (section 2): boot
 mode UEFI, Secure Boot **Enabled** with the **factory db kept unchanged** — the TEST certificate is appended
 after the install and before the first boot (section 2.6), the README's order **install, then db, then reboot**
 (README:69): a db change moves PCR 7, which the TEST seals would bind to — TPM 2.0 visible and enabled with the
 SHA-256 PCR bank, AC power recovery "always on", iLO on an isolated network or disabled. The certificate file
-(`keys/TEST-secure-boot.crt` from the set) goes on iLO virtual media ready for section 2.6 (the iLO's Redfish
+(`keys/TEST-secure-boot.crt` from the set) goes on iLO virtual media ready for section 2.6, only once its `sha256sum`
+equals its digest under `files` in a `TEST-manifest.json` whose own SHA-256 is the one recorded at 1.5 (the iLO's Redfish
 SecureBoot resource only resets or clears keys, so the append is a console step — README "Our certificate in
 db"). Record in the private run record: the server serial, the firmware versions, and
 `host.secure_boot_cert_sha256` = the signed record's `signed.secure_boot_cert_sha256` (the script printed it;
 section 1.5).
 *Expected:* the menu states above; the factory db unchanged. *Duration:* 30-60 min.
-*STOP:* no TPM 2.0 visible or no SHA-256 bank; Secure Boot cannot be enabled.
+*STOP:* no TPM 2.0 visible or no SHA-256 bank; Secure Boot cannot be enabled; the certificate file's digest is not the
+manifest's.
 
 **2.2 Boot the live ISO in UEFI (owner).** Boot the live medium over iLO virtual media, in UEFI mode, and
 check, on the live system:
@@ -292,21 +299,22 @@ serial**, privately, before anything is written to it.
 nameable by serial (`install-host.sh` refuses a disk that reports none).
 
 **2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set) and the clean
-checkout at the recorded commit over the owner's transfer path (section 0). In the set: `sha256sum -c
-TEST-checksums.txt` (the install inputs), then `sha256sum TEST-manifest.json` against the recorded value (section 1.5),
-then `rootfs/TEST-rootfs.tar` — not among the install inputs, but the source of section 2.5's group numbers —
-against its own digest in `TEST-manifest.json`:
+checkout at the recorded commit over the owner's transfer path (section 0). In the set, first `sha256sum TEST-manifest.json` against the recorded value (section 1.5): STOP here if
+it differs. Then every install input, the Secure Boot certificate included, and `rootfs/TEST-rootfs.tar` (not an install
+input, but the source of section 2.5's group numbers), against its digest in that manifest — not against
+`TEST-checksums.txt` alone, which another complete set would also pass with its own copy:
 
 ```sh
-[ "$(sha256sum < rootfs/TEST-rootfs.tar | cut -d' ' -f1)" = \
-  "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["files"]["rootfs/TEST-rootfs.tar"])' TEST-manifest.json)" ] \
-  && echo "TEST-rootfs.tar OK"
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))["files"]; print("\n".join(d[f]+"  "+f for f in sys.argv[2:]))' \
+  TEST-manifest.json rootfs/TEST-usr.erofs rootfs/TEST-usr.verity rootfs/TEST-rootfs-build.json \
+  uki/TEST-staging.efi uki/TEST-staging.signed.json keys/TEST-secure-boot.crt rootfs/TEST-rootfs.tar | sha256sum -c
 ```
 
 In the checkout:
 `git rev-parse HEAD` equals the recorded commit, and `git status --porcelain --untracked-files=all` prints
 nothing.
-*Expected:* every line OK, `TEST-rootfs.tar OK`; the checkout at the recorded commit, clean. *Duration:* 5 min. *STOP:* any mismatch —
+*Expected:* the manifest's recorded digest; exactly seven lines, each `OK`; the checkout at the recorded commit, clean.
+*Duration:* 5 min. *STOP:* any mismatch, error or missing line —
 do not install from an unverified set, and do not install from a checkout that is not the recorded commit.
 
 **2.3a Confirm this is the staging host (manual stop, until the installer refuses a TEST set itself, bead
@@ -316,9 +324,15 @@ server's serial number (`cat /sys/class/dmi/id/product_serial`, as root) and the
 (`lsblk -d -o NAME,SERIAL,SIZE,MODEL`), and compare both with the staging host and disk the owner named at 1.7 (the server serial was already
 confirmed at 2.0; this second check is at the console, on the live ISO, just before the disk is written). A second person, or an agent reading the console output the operator pastes,
 confirms the two pairs match before 2.4 starts, and the run record says who confirmed.
-*Expected:* both serials equal the recorded ones, confirmed by a second reader. *Duration:* 2 min. *STOP:* any
-difference, a serial that reads empty, or no second reader — do not run the installer; this may not be the staging
-host.
+
+Only then the disk erasure 2.1 left out (README section 1, step 3). Save the whole `lsblk` listing in the run record; the
+second reader confirms, for **each** disk to be erased, that its serial and size are ones named at 1.7. Erase only those,
+by the owner's own method (the README names none), then run `lsblk` again and confirm the target's serial and size once
+more. If the method leaves the live ISO, do 2.2, 2.3 and this check again before 2.4.
+*Expected:* both serials equal the recorded ones, and so does each erased disk's, confirmed by a second reader before
+the erasure. *Duration:* 5 min, plus the erasure. *STOP:* any
+difference, a serial that reads empty, a disk to erase that 1.7 does not name, or no second reader — erase nothing and do
+not run the installer; this may not be the staging host.
 
 **2.4 Install the image (owner-typed passphrase).** From the root of the checkout (the installer makes the
 firmware entry through the checkout's own `bootnext.py`, `install-host.sh:81`, `326`), the set's paths beside
@@ -418,8 +432,10 @@ staging host is the staging-only sshd of section 2.7.
 *Expected:* the db enrol names the certificate; the passphrase prompt, then the boot; on tty1 a login prompt
 with no usable account.
 *Duration:* 5-15 min (first boot runs the factory /etc copy, sysusers, AppArmor, the preset pass).
-*STOP:* the console asks for the **recovery key** (the unlock client failed: read the cause it names on the
-console and in its journal lines before the prompt — the disk or image is not what the records name); a kernel
+*STOP:* the console asks for the **recovery key** (the disk's header is not the one the installer
+wrote: that one has a single passphrase slot and no recovery token, `install-host.sh:297-298`, so its prompt asks for the
+passphrase; the unlock client is no cause, it is skipped by design on this unenrolled host — record the prompt and the
+console lines before it); a kernel
 panic (the image's `systemd.verity_usr_options=panic-on-corruption` — `uki.py` adds it; a corrupted /usr);
 no getty and no ssh after the boot.
 
@@ -469,7 +485,8 @@ systemctl start nftables.service regalia-kms.service
 `-config /etc/regalia-kms/config.json` (`deploy/systemd/regalia-kms.service:11`); the daemon's live endpoint
 answers from the staging net — from the owner's machine on the staging management net, not the host (the image
 carries no curl, `image/packages.txt`), `curl --cacert <the TEST client CA, section 1.6>
-https://<the TEST config's listen_address>/v1/health/live` answers 200 over the TEST firewall's admitted net
+https://<the TEST config's listen_address>/v1/health/live` answers 200 over the TEST firewall's admitted net,
+the site.json's `client_cidrs` (section 1.6; no answer at all: check that list first)
 (no token, no client certificate: `internal/auth/auth.go:148`) — not the ready endpoint: without a bench
 token the daemon's token probe stays nil, so `/v1/health/ready` answers 503 by design
 (`cmd/regalia-kms/main.go:330-336`, `internal/server/health.go:247-253`).
@@ -655,17 +672,21 @@ was loaded by the UKI's initrd, whose module payload is pinned in
 On the booted host (the image has no pciutils, and its module list is the kernel's `/proc`, not a tool):
 
 ```sh
-for d in /sys/bus/pci/devices/*; do printf '%s class=%s vendor=%s device=%s\n' "${d##*/}" "$(cat "$d/class")" "$(cat "$d/vendor")" "$(cat "$d/device")"; done
+for d in /sys/bus/pci/devices/*; do
+  drv="$(readlink "$d/driver")" || drv=none; mod="$(readlink "$d/driver/module")" || mod=none
+  printf '%s class=%s vendor=%s device=%s driver=%s module=%s\n' "${d##*/}" "$(cat "$d/class")" "$(cat "$d/vendor")" "$(cat "$d/device")" "${drv##*/}" "${mod##*/}"
+done
 cat /proc/modules | awk '{print $1}' | grep -E 'hpsa|tg3|bnx2x|ixgbe|ahci|libahci|mpt'
 lsblk
 ip -br link
 ```
 
 *[the /sys and /proc reads are the kernel's; `ip` is in the image (`packages.txt`: iproute2).]* Expected: each
-PCI device whose class is a NIC (`0x020000`) or storage (`0x0104…`, `0x0108…`) has a loaded module in
-`/proc/modules` that the initrd inventory holds; `lsblk` shows the installed layout (esp, the usr slots,
+PCI device whose class is a NIC (`0x020000`) or storage (`0x0104…`, `0x0108…`) names its own bound driver
+(`driver=` is not `none`: a module in `/proc/modules` may be there for another device), and its `module=` is a
+`<module>.ko.xz` of `initrd-inventory.txt` (compare in the checkout, not on the host); `lsblk` shows the installed layout (esp, the usr slots,
 regalia-root) and the staging NIC is up with its static address (networkd, section 2.5). Record **any gap** —
-a device with no driver, or a driver the inventory does not hold — as an open item to resolve **before
+a device with `driver=none`, or a module the inventory does not hold — as an open item to resolve **before
 hardware acceptance** (this run records the gap; it does not fix it). *Duration:* 5 min.
 *STOP:* no storage driver loaded after switch-root (it cannot be — the initrd loaded it to reach /var — but
 if so, record exactly what `/proc/modules` and the inventory each say).
@@ -727,7 +748,7 @@ record but the private run record):**
 
 **What the owner does, at the machine, in order:** naming the staging host before the day (1.7), the host
 check with a second reader (2.0), the firmware (2.1), the live-ISO preflight (2.2), the copy and verify (2.3),
-the host and disk check with a second reader (2.3a), the install (2.4, passphrase typed), the /var staging (2.5), the db enrol and first boot
+the host and disk check with a second reader, then the disk erasure (2.3a), the install (2.4, passphrase typed), the /var staging (2.5), the db enrol and first boot
 (2.6, passphrase typed), the evidence of sections 2.7-2.9 and 3.1-3.7 on the installed host, its
 output saved, then the power-off and the offline journal read from the live ISO (3.8, passphrase typed), and the private recording of every
 host-specific value (serials, addresses, PCRs, the machine ID, the digests of section 3.4).
