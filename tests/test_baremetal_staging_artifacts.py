@@ -7,8 +7,8 @@ and it writes the manifest its extracted writer writes, with the sha256 of every
 makes may be mistaken for a production image or key: every file carries TEST in its name, the manifest is marked
 test_only and names the TEST certificates, and no option builds another variant. The staging run sheet's own
 pinned steps are held the same way, against their text: the TEST lockout authorization made and escrowed before the
-day, the TPM lockout policy set and verified before any further reboot, and the no-hand-run-recount limit until the
-recount lock fix merges."""
+day, the TPM lockout policy set and verified before any further reboot, and the hand-run recount, which gives its
+lock back itself and whose lock the operator checks before the sync starts again."""
 import hashlib
 import json
 import os
@@ -452,8 +452,9 @@ def flat(passage):
 class TheRunSheet(unittest.TestCase):
     """deploy/baremetal/STAGING-RUN.md's pinned steps (regalia-kms-dx7.15): the TEST lockout authorization made and
     escrowed before the day, the TPM lockout policy set and verified before any further reboot (dx7.15.1), and the
-    no-hand-run-recount limit until the recount lock fix merges (dx7.15.2). Each is pinned to its section, its
-    commands, its values and its STOP; the values and the refusals are compared with tpm-lockout.sh itself."""
+    hand-run recount, which gives its lock back and whose lock the operator checks before the sync starts (dx7.15.2).
+    Each is pinned to its section, its commands, its values and its STOP; the values and the refusals are compared
+    with tpm-lockout.sh itself."""
 
     @classmethod
     def setUpClass(cls):
@@ -668,18 +669,19 @@ class TheRunSheet(unittest.TestCase):
         self.assertIn("escrowing the TEST lockout authorization, also before the day (1.8)", flat(summary))
         self.assertIn("set and verified before any further reboot (2.7a", flat(summary))
 
-    def test_the_recount_limit_bans_the_hand_run_and_checks_the_lock(self):
+    def test_the_recount_limit_allows_the_hand_run_and_checks_the_lock(self):
         limits = self.section("**What this run cannot prove", "**Commands this run sheet names")
         found = [flat(limit) for limit in limits.split("\n- ") if limit.startswith("**The hand-run recount")]
         self.assertEqual(len(found), 1, "section 4 lost the recount limit")
         limit = found[0]
-        self.assertIn("regalia-kms-q6hy, not merged", limit, "the limit lost its issue")
-        self.assertIn("Until it is, nobody runs the recount tool by hand on a DL360", limit, "the ban is gone")
+        self.assertIn("MEMBERSHIP-RECOVERY.md", limit, "the limit no longer names the recovery guide")
+        self.assertIn("gives it back itself", limit, "the lock hand-back is gone")
         steps = [limit.find(step) for step in ("the operator stops the sync, runs it", "before regalia-sync starts again",
                                                "checks the owner of `/var/lib/regalia-sync/heartbeat-counter.lock`")]
         self.assertNotIn(-1, steps, "the limit lost one of: stop the sync, run, check before the start")
         self.assertEqual(steps, sorted(steps), "stop the sync, run, then check before the start")
-        self.assertIn("however the recount ended, a refused or unconfirmed one included", limit)
+        self.assertIn("however the recount ended, a killed or abnormally ended run included", limit)
+        self.assertIn("can still leave a root-owned lock", limit, "the hand-back's known limit is gone")
         stop = limit[limit.index("*STOP*"):]
         for action in ("if the owner is not the sync's user", "do not start regalia-sync", "do not reboot",
                        "do not chown the lock by hand", "to the maintainers"):
@@ -688,15 +690,18 @@ class TheRunSheet(unittest.TestCase):
     def test_the_recount_limits_citations_hold(self):
         limit = flat(self.section("- **The hand-run recount", "\n- **Behaviour the run does not exercise"))
         for path, line, says in (("node.py", 765, '"heartbeat-counter.lock"'),
-                                 ("recount.py", 156, "counter.remains()"),
+                                 ("recount.py", 191, "counter.remains()"),
                                  ("heartbeat.py", 247, "membership._exclusive(self.lock_path)"),
-                                 ("recount.py", 213, "not confirmed"),
+                                 ("recount.py", 194, "given = _give_back(counter.lock_path)"),
+                                 ("recount.py", 268, "given = _give_back(counter.lock_path)"),
                                  ("units/regalia-sync.service", 21, "User=regalia-sync"),
                                  ("units/regalia-sync.service", 29, "StateDirectory=regalia-sync"),
                                  ("units/regalia-sync.service", 57, "WantedBy=multi-user.target")):
             self.assertIn("%s:%d" % (os.path.basename(path), line), limit, "the limit lost a citation")
             source = text(os.path.join(REPO, "deploy", "baremetal", path)).splitlines()
             self.assertIn(says, source[line - 1], "%s:%d says something else" % (path, line))
+        for gone in ("recount.py:156", "recount.py:213"):
+            self.assertNotIn(gone, limit, "the pre-hand-back citation %s is back" % gone)
 
 
 if __name__ == "__main__":
