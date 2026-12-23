@@ -132,6 +132,16 @@ class TheScript(unittest.TestCase):
         self.assertTrue(all(n >= 0 for n in order), "the markers are missing: %r" % order)
         self.assertTrue(order[0] < order[1], "a refused usrhash must not get a manifest")
 
+    def test_it_runs_the_check_and_the_writer(self):
+        # the extracted blocks passing is not the point: the script must RUN them. A dropped call leaves a set
+        # with no usrhash check and no manifest, and the blocks would still pass on their own.
+        check_call = 'usrhash_check "$OUT/uki/$NAME.signed.json" "$OUT/rootfs/rootfs-build.json"'
+        manifest_call = 'write_manifest "$OUT" "$NAME"'
+        self.assertIn(check_call, self.script, "the script never runs the usrhash check")
+        self.assertIn(manifest_call, self.script, "the script never runs the manifest writer")
+        self.assertTrue(self.script.find(check_call) < self.script.find(manifest_call),
+                        "a refused usrhash must not get a manifest: the check call is after the writer call")
+
     def test_it_names_the_staging_variant_and_its_kernel_word(self):
         self.assertIn("--variant", self.script)
         self.assertIn('VARIANT="staging"', self.script)
@@ -280,17 +290,19 @@ class TheOutCheck(unittest.TestCase):
         self.repo = os.path.join(self.dir.name, "checkout")
         os.mkdir(self.repo)
 
-    def run(self, out, repo):
+    def out_check(self, out, repo):
+        # a helper, never `run`: TestCase.run(result) is the method unittest itself calls to execute a test, and
+        # a same-named helper with other arguments breaks the whole run, not one test
         return subprocess.run(["bash", "-c", self.check, "out_check", out, repo], capture_output=True, text=True)
 
     def test_it_accepts_a_missing_out_outside_the_checkout(self):
-        proc = self.run(os.path.join(self.dir.name, "staging-artifacts"), self.repo)
+        proc = self.out_check(os.path.join(self.dir.name, "staging-artifacts"), self.repo)
         self.assertEqual(proc.returncode, 0, "a missing --out must be accepted (the script makes it): %s" % proc.stderr)
 
     def test_it_accepts_an_empty_out(self):
         out = os.path.join(self.dir.name, "staging-artifacts")
         os.mkdir(out)
-        proc = self.run(out, self.repo)
+        proc = self.out_check(out, self.repo)
         self.assertEqual(proc.returncode, 0, "an empty --out must be accepted: %s" % proc.stderr)
 
     def test_it_refuses_a_non_empty_out(self):
@@ -298,7 +310,7 @@ class TheOutCheck(unittest.TestCase):
         os.mkdir(out)
         with open(os.path.join(out, "leftover"), "w") as f:
             f.write("x")
-        proc = self.run(out, self.repo)
+        proc = self.out_check(out, self.repo)
         self.assertNotEqual(proc.returncode, 0, "a non-empty --out must be refused")
         self.assertIn("empty", proc.stderr)
 
@@ -308,7 +320,7 @@ class TheOutCheck(unittest.TestCase):
             out = os.path.join(self.repo, "staging-artifacts")
             if make:
                 os.mkdir(out)
-            proc = self.run(out, self.repo)
+            proc = self.out_check(out, self.repo)
             self.assertNotEqual(proc.returncode, 0, "an --out inside the checkout must be refused (made=%s)" % make)
             self.assertIn("inside the checkout", proc.stderr)
 
