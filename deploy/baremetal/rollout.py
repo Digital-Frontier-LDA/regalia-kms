@@ -496,6 +496,16 @@ def _current(args):
     return manifest, True
 
 
+def anchored_manifest(membership_path, root_key, tpm_index, tcti, node_config):
+    """The newest manifest of the chain in `membership_path`, for a caller that must not trust the file: verified from the
+    pinned root, every signature and link, and the very manifest this host's TPM records at its high-water (`epoch
+    --tpm-index`). Raises Refused otherwise; there is no unanchored answer."""
+    manifest, anchored = _current(argparse.Namespace(membership=membership_path, tpm_index=tpm_index, tcti=tcti, node_config=node_config,
+                                                     root_key=root_key if isinstance(root_key, str) else json.dumps(root_key)))
+    require(anchored, "%s was not checked against this host's TPM" % membership_path)
+    return manifest
+
+
 def _node_policy(path):
     """The approved-image write policy (#242) a policy-written anchor index is read with, from this node's own
     configuration (node.image_policy), resolved only if an index is written by policy. Without --node-config,

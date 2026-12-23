@@ -61,6 +61,25 @@ class TheJudgement(unittest.TestCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn(name, problems[0])
 
+    def test_any_remote_shell_server_package_or_binary_in_production_is_refused(self):
+        """q-20 rescope (C1, regalia-kms-r1s.12): rootfs-build.json and rootfs-listing.txt refuse any remote-shell
+        server package or binary on a production build, not only openssh-server."""
+        for pkg in ("dropbear", "dropbear-bin", "dropbear-run", "tinysshd", "tinyssh", "lsh-server",
+                    "shellinabox", "telnetd", "telnetd-ssl", "inetutils-telnetd", "rsh-server",
+                    "rsh-redone-server", "krb5-telnetd", "krb5-rsh-server"):
+            with self.subTest(package=pkg):
+                problems = v.check(listing(), record("production", pkg))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(pkg, problems[0])
+        for path in ("./usr/sbin/dropbear", "./usr/bin/tinysshd", "./usr/lib/openssh/sshd-session", "./opt/sshd",
+                     "./usr/bin/shellinaboxd", "./usr/sbin/in.telnetd", "./usr/sbin/telnetd",
+                     "./usr/sbin/in.rshd", "./usr/sbin/in.rlogind", "./usr/sbin/rshd", "./usr/sbin/rlogind",
+                     "./usr/sbin/in.rexecd"):
+            with self.subTest(binary=path):
+                problems = v.check(listing(path), record("production"))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(path, problems[0])
+
     def test_a_complete_staging_build_passes_and_each_missing_piece_is_refused(self):
         self.assertEqual(v.check(listing(*v.STAGING_PATHS), record("staging", *STAGING_PACKAGES)), [])
         for p in v.STAGING_PATHS:

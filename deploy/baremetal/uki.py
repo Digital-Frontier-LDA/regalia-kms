@@ -193,7 +193,7 @@ CMDLINE_HARDENING = r"(rd\.shell|(rd\.)?systemd\.debug[-_]shell)=(0|no|false|off
 # was (#70: the operator may still be typing the recovery key); nodev,nosuid: nothing on the per-host volume is a
 # device node or a set-uid program. The same word on every host: nothing in it names a disk. Any other
 # systemd.mount-extra= is refused (by key, below): one naming /usr would mount another /usr, unverified.
-VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid"
+VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid,noexec"
 CMDLINE_REQUIRED = ("systemd.import_credentials=no", "init_on_free=1", "init_on_alloc=1", "rd.shell=0", "rd.emergency=reboot",
                     "root=tmpfs", "systemd.verity_usr_options=panic-on-corruption", VAR_MOUNT)
 # the words image_cmdline adds, and --cmdline may not give (compared by key)

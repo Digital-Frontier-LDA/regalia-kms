@@ -23,6 +23,7 @@
 
 [enabled]
 # target | unit | why the host starts it
+sysinit.target | regalia-mount-noexec.service | remounts /, /run, /dev/shm and /dev (devtmpfs) noexec early in boot so every writable mount matches os_probe's C2 check (q-20, regalia-kms-r1s.12)
 sysinit.target | apparmor.service | loads the profiles from /etc/apparmor.d (the factory copy first: units/apparmor.service.d), the daemon's among them; regalia-kms.service requires it (units/regalia-kms.service.d/apparmor.conf)
 sysinit.target | systemd-pstore.service | keeps the kernel's last messages across a reboot (/var/lib/systemd/pstore): what a verity panic (panic-on-corruption) said
 multi-user.target | regalia-kms.service | the KMS daemon, under its AppArmor profile (deploy/systemd/regalia-kms.service, units/regalia-kms.service.d)
@@ -93,3 +94,4 @@ timers.target | regalia-audit-prune@survivor.timer | /etc/regalia/audit-ship.env
 # unit (in the image's /usr/lib/systemd/system) | why the image masks it (a link to /dev/null in its place, under /usr)
 chronyd-restricted.service | chrony's other way to run chronyd: chrony.service (units/chrony.service.d) must be the only one setting the clock (README.md, authenticated time)
 chrony-dnssrv@.timer | chrony's servers from DNS SRV records: the servers are this site's, from enrolment's /etc/chrony/regalia.conf only
+dev-hugepages.mount | systemd's own, started at every boot from /usr/lib: it mounts a hugetlbfs, which holds regular files, without noexec, and nothing in the image uses huge pages (os_probe's sshd_absent refuses such a mount: q-20, regalia-kms-r1s.12)
