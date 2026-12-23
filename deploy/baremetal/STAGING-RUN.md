@@ -382,11 +382,22 @@ bench token: `regalia-etc/regalia-kms/opensc.conf` (0644, always carried, sectio
 `regalia-etc/nftables.d/regalia-kms.nft` (0644, the section-1.6 render), `regalia-etc/regalia/audit-ship.env`
 (0640 root:$SHIP_GID), `regalia-etc/regalia/audit-ship/client.crt` and `client.key` (0640 root:$SHIP_GID,
 `etc-inventory.txt`), `regalia-etc/regalia/audit-ship/collector-ca.pem` and `collector-receipt.pub`
-(0644 root:$SHIP_GID). Then, before the umount: `find /mnt/lib -type f | sort` —
-it must list exactly the staged files, each root's with the named mode — and
+(0644 root:$SHIP_GID). Then, before the umount, list each file's path, owner:group and octal mode:
+
+```sh
+echo "regalia-kms=$KMS_GID regalia-audit-ship=$SHIP_GID"
+find /mnt/lib -type f -printf '%p %U:%G %m\n' | sort   # numbers: the live ISO's own group names are not the image's
+```
+
+and compare every line with the list above: owner 0, the group 0 unless the list names root:$KMS_GID or
+root:$SHIP_GID, and the mode the list gives (the find prints 0640 as `640`). Where the list's values come from: the
+KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:391; the ruleset, README:443; `client.crt` and
+`client.key`, `etc-inventory.txt`; the SSH host key pair, `image/staging/sshd-hostkey-check.sh`; the others are this
+sheet's own choice. Correct a wrong owner or mode here (`chown`, `chmod`) and list again; then
 `umount /mnt && cryptsetup close regalia-var`.
-*Expected:* the find lists exactly the staged files, each root's with the named mode.
-*Duration:* 15 min. *STOP:* the LUKS volume will not open with the passphrase (wrong disk or wrong volume —
+*Expected:* exactly the staged files, each with the owner, group and mode above.
+*Duration:* 15 min. *STOP:* a missing or extra file, or an owner, group or mode that still differs — do not boot the
+host on it; the LUKS volume will not open with the passphrase (wrong disk or wrong volume —
 stop; do not retry passphrases at the console).
 
 **2.6 First boot; the console on tty1.** Before the first boot, append the TEST certificate to db in RBSU, from
@@ -515,44 +526,23 @@ only (README:261, `os_probe.py`).
 When section 2.8 sent the daemon here over profile denials, the daemon failing again after this restore is
 the expected, recorded result: the host reloads the same, uncorrected profile file, in enforce, and denies
 the same accesses again. That is not a fault of this run — leave the profile in enforce, record the
-denials in the private run record, and go on to 2.10 and section 3; the fix for the profile goes to the
+denials in the private run record, and go on to section 3; the fix for the profile goes to the
 repository afterwards, as this section says.
 *Expected:* no new DENY lines after the restore (unless the section-2.8 diversion sent a daemon this
 profile still denies), the daemon active (ditto), the profile `(enforce)`.
 *Duration:* 10-15 min. *STOP:* the daemon does not come back after either restart (`systemctl status
 regalia-kms` plus its journal) — except the section-2.8 diversion: a daemon the profile denied in 2.8
 fails again under the restored enforce as the expected, recorded result (leave the profile in enforce,
-record the denials, and go on to 2.10 and section 3, above). Any other such failure stops the run:
+record the denials, and go on to section 3, above). Any other such failure stops the run:
 restore enforce first if the host must stay up, then record; never leave the host in complain and walk
 away.
 
-**2.10 Read the persistent journal offline from the live ISO.** This is the evidence path the production
-image does not have: the staging variant keeps the journal on /var (`image/staging/journald.conf`,
-`Storage=persistent`; the production image keeps journald's volatile default), so a boot's units are readable
-after the next boot, or offline. Boot the live ISO again. On it (the volume IS /var: what the host keeps at
-`/var/lib/…` and `/var/log/…` is at `/mnt/lib/…` and `/mnt/log/…` under this mount):
-
-```sh
-lsblk                                   # the regalia-root partition, as in section 2.5
-cryptsetup open /dev/sdX6 regalia-var   # the owner types the passphrase
-mount /dev/mapper/regalia-var /mnt
-cat /mnt/lib/dbus/machine-id            # the persistent machine ID (etc-inventory.txt [boot]: kept on /var)
-journalctl --directory=/mnt/log/journal/$(cat /mnt/lib/dbus/machine-id) --no-pager
-```
-
-(`journalctl --directory` is a standard systemd command, **[not a repository script]**.) Confirm, in the
-offline read, every piece of evidence section 3 collects: the verity lines, the AppArmor loads (the boot's
-enforce, the complain reload and its events, the enforce restore), the `regalia-kms` unit's states, the
-per-host /etc links, the nftables load, and the prune instances of section 3.3. Then
-`umount /mnt && cryptsetup close regalia-var`.
-*Expected:* the boots' journals, complete to their power-off. *Duration:* 10 min.
-*STOP:* the journal directory missing or empty (journald was not persistent: wrong variant, or /var was not
-the volume the host booted) — the evidence path failed, which is the point of this section.
-
 ## 3. Acceptance evidence to collect
 
-Collect each item at the console (tty1) and/or over the staging sshd, and keep every host-specific value in
-the private run record.
+Collect 3.1-3.7 on the **installed host, still running from section 2.9**, over the staging sshd (tty1 has no usable
+login, section 2.6), not on the live ISO: there, the mounts, units, drivers and PCRs would be the live system's.
+Save each command's terminal output in the private run record as you go, with every host-specific value: the
+journal does not hold it. Only then comes 3.8, which powers the host off.
 
 **3.1 Verity active, with the built root hash.**
 
@@ -639,7 +629,8 @@ find /var/lib/regalia-etc -type f -exec sha256sum {} + | sort
 ls -la /etc/systemd/system
 ```
 
-Record the /var listing and digests privately (they are this host's). Expected: every readlink points into
+Save the output of all three in the private run record before 3.8 powers the host off (the digests are this host's,
+and none of it reaches the journal). Expected: every readlink points into
 `/var/lib/regalia-etc/` (the directory link names `/var/lib/regalia-etc/regalia`), and `/etc/systemd/system`
 is empty — nothing an operator enables under /etc survives
 a boot, so none may be there (`units-enabled.txt` header). *Duration:* 5 min. *STOP:* a per-host file present
@@ -681,6 +672,33 @@ QEMU boots hold the running PCR 11 to the build record's value, `e2e/unlock-boot
 values privately. *Duration:* 2 min. *STOP:* PCR 11 differs from the record — the host is not booting the
 signed UKI as built.
 
+**3.8 Last: power off, then read the persistent journal offline from the live ISO.** This is the evidence path the production
+image does not have: the staging variant keeps the journal on /var (`image/staging/journald.conf`,
+`Storage=persistent`; the production image keeps journald's volatile default), so a boot's units are readable
+after the next boot, or offline. Only once the output of 2.7-2.9 and 3.1-3.7 is in the private run record, power the
+installed host off cleanly from the staging sshd (`systemctl poweroff`), then boot the live ISO again (as in
+section 2.2): from here on nothing describes the installed host but its /var. On the live ISO (the volume IS /var: what the host keeps at
+`/var/lib/…` and `/var/log/…` is at `/mnt/lib/…` and `/mnt/log/…` under this mount):
+
+```sh
+lsblk                                   # the regalia-root partition, as in section 2.5
+cryptsetup open /dev/sdX6 regalia-var   # the owner types the passphrase
+mount /dev/mapper/regalia-var /mnt
+cat /mnt/lib/dbus/machine-id            # the persistent machine ID (etc-inventory.txt [boot]: kept on /var)
+journalctl --directory=/mnt/log/journal/$(cat /mnt/lib/dbus/machine-id) --no-pager
+```
+
+(`journalctl --directory` is a standard systemd command, **[not a repository script]**.) Confirm, in the
+offline read, what the journal holds: the verity lines (3.1); the kernel's AppArmor lines — the profile loads and
+reloads (`apparmor="STATUS"`, which do not name the mode) and the complain exercise's events; systemd's lines for
+the `regalia-kms` and nftables units; and the prune instances' lines and exit codes (3.3). It does not hold what a
+command printed on the terminal (`findmnt`, `systemctl`, 3.4's `readlink`, `sha256sum` and `ls`, 3.5's final mode,
+3.6's lists, 3.7's PCR): the evidence for those is the private run record. Then
+`umount /mnt && cryptsetup close regalia-var`.
+*Expected:* the boots' journals, complete to their power-off. *Duration:* 15-20 min, the shutdown and the live boot included.
+*STOP:* the journal directory missing or empty (journald was not persistent: wrong variant, or /var was not
+the volume the host booted) — the evidence path failed, which is the point of this section.
+
 ## 4. What the owner must bring or do — and what this run cannot prove
 
 **The owner brings, or does by hand (nothing here is automated, and no secret passes through any tool or
@@ -693,7 +711,7 @@ record but the private run record):**
   for the db enrol (section 2.6), and the clean checkout at the recorded commit (sections 0, 2.3).
 - **Their own credentials, typed by them, at the console or the token prompt, never read by any tool, log or
   record:** the throwaway LUKS installer passphrase (twice at the install, `install-host.sh:242-244`, and at
-  every later console unlock, sections 2.6 and 2.10); the operator's SSH private key (the staging sshd); any
+  every later console unlock, sections 2.6 and 3.8); the operator's SSH private key (the staging sshd); any
   bench token's PIN (section 2.9). The passphrase is throwaway: it is replaced by the recovery key and wiped
   (README section 3) once the host has a peer path — on single-node staging the replacement is the exit of
   this run, not a step in it.
@@ -706,7 +724,8 @@ record but the private run record):**
 **What the owner does, at the machine, in order:** naming the staging host before the day (1.7), the host
 check with a second reader (2.0), the firmware (2.1), the live-ISO preflight (2.2), the copy and verify (2.3),
 the host and disk check with a second reader (2.3a), the install (2.4, passphrase typed), the /var staging (2.5), the db enrol and first boot
-(2.6, passphrase typed), the evidence of sections 2.7-2.10 and 3, and the private recording of every
+(2.6, passphrase typed), the evidence of sections 2.7-2.9 and 3.1-3.7 on the installed host, its
+output saved, then the power-off and the offline journal read from the live ISO (3.8, passphrase typed), and the private recording of every
 host-specific value (serials, addresses, PCRs, the machine ID, the digests of section 3.4).
 
 **What this run cannot prove without the real machine — and, with it, what stays out of scope:**
@@ -744,6 +763,6 @@ writer (1.6: composed from `config/daemon.example.json` and the e2e's configurat
 `-check-config`); a console-login credential for tty1 (2.6: the image's accounts are all locked,
 `etc-inventory.txt`, so tty1 is read-only and the staging sshd is the interactive path); the per-host content
 of the networkd file and the sshd drop-in (1.6: per-host, not in the repository); and the standard-tool steps,
-which are the operating system's, not this repository's: `journalctl --directory` (2.10), `nft` (1.6),
+which are the operating system's, not this repository's: `journalctl --directory` (3.8), `nft` (1.6),
 `ssh-keygen` (1.6), `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
 tools), `tpm2_pcrread` (3.7), `date -u -s` (2.2).
