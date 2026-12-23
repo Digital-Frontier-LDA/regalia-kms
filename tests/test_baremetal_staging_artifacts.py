@@ -170,7 +170,7 @@ class TheManifest(unittest.TestCase):
     def setUpClass(cls):
         cls.manifest = block(text(SCRIPT), MANIFEST_BEGIN, MANIFEST_END)
 
-    FILES = [
+    FILES = (
         "rootfs/rootfs.tar", "rootfs/rootfs-listing.txt", "rootfs/usr.erofs", "rootfs/usr.verity", "rootfs/rootfs-build.json",
         "initrd/initrd.img", "initrd/regalia-unlock", "initrd/initrd-build.json",
         "uki/staging.efi", "uki/staging.signed.json",
@@ -178,9 +178,9 @@ class TheManifest(unittest.TestCase):
         "keys/TEST-system.key", "keys/TEST-system.pub", "keys/TEST-system.crt",
         "keys/TEST-secure-boot.key", "keys/TEST-secure-boot.pub", "keys/TEST-secure-boot.crt",
         "linux.deb", "stub.deb", "cmdline", "os-release",
-    ]
-    INSTALL_INPUTS = ["rootfs/usr.erofs", "rootfs/usr.verity", "rootfs/rootfs-build.json",
-                      "uki/staging.efi", "uki/staging.signed.json", "keys/TEST-secure-boot.crt"]
+    )
+    INSTALL_INPUTS = ("rootfs/usr.erofs", "rootfs/usr.verity", "rootfs/rootfs-build.json",
+                      "uki/staging.efi", "uki/staging.signed.json", "keys/TEST-secure-boot.crt")
 
     def test_the_writer_covers_every_file_of_the_set(self):
         for rel in self.FILES:

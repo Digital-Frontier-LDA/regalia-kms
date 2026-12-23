@@ -228,6 +228,7 @@ UKI_SHA="$(sha256sum < "$OUT/uki/$NAME.efi" | cut -d' ' -f1)"
 say "done: OUT=$OUT"
 say "  usrhash   $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["usr"]["roothash"])' "$OUT/rootfs/rootfs-build.json")"
 say "  UKI       $NAME.efi $UKI_SHA"
-say "  SB cert   sha256 $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["signed"]["secure_boot_cert_sha256"])' "$OUT/uki/$NAME.signed.json") (the record's; the operator appends the certificate itself to db)"
+SB_SHA=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["signed"]["secure_boot_cert_sha256"])' "$OUT/uki/$NAME.signed.json")
+say "  SB cert   sha256 $SB_SHA (the record's; the operator appends the certificate itself to db)"
 say "  manifest  $OUT/manifest.json; install inputs check with: cd $OUT && sha256sum -c checksums.txt"
 say "next, on the staging host: deploy/baremetal/image/install-host.sh (STAGING-RUN.md, day 1)"
