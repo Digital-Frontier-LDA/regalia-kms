@@ -71,7 +71,7 @@ record's provenance against the same checkout (`deploy/baremetal/uki.py`, #266).
 AppArmor profile grants the name the daemon uses, `/etc/regalia-kms/`, but in the image `/etc/regalia-kms`
 is a link to `/var/lib/regalia-etc/regalia-kms` (`units/00-regalia-etc.tmpfiles.conf:30`), and AppArmor
 checks what the link resolves to (the profile's own rule for `/etc/resolv.conf`,
-`deploy/baremetal/apparmor/usr.sbin.regalia-kms:164-165`) — without the grant the bead makes for
+`deploy/baremetal/apparmor/usr.sbin.regalia-kms:168-169`) — without the grant the bead makes for
 `/var/lib/regalia-etc/regalia-kms`, the daemon, which the image loads in enforce mode at every boot
 (README:252), cannot read its own config, and a build from an earlier commit fails section 2.8 on a
 correctly staged host (the day-before check, section 1.5; the AppArmor case, section 2.8).
@@ -558,7 +558,7 @@ journalctl -b -g 'verity' --no-pager
 ```
 
 *[findmnt is a standard tool.]* Expected, one line each: `/` from `tmpfs`, `/usr` from `/dev/mapper/usr` (the
-verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:683`), `/var` from
+verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:852`), `/var` from
 `/dev/mapper/root`; the journald/veritysetup lines name the root hash, and it equals the set's usrhash
 (section 1.5).
 *Duration:* 2 min. *STOP:* `/usr` is not a dm-verity mapping, or the hash differs from the manifest — the
