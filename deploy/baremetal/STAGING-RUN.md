@@ -255,16 +255,32 @@ compare the machine against on the day.
 TPM, typed from the escrow, so it must exist, and be readable there, before the day. The script takes 16-32
 printable characters with no space (`tpm-lockout.sh:108-109`; README section 4, step 0). If this run's TEST secrets
 were made by `testgenesis.py`, its `TEST-lockout.value` is this value (`testgenesis.py:54`, `674`): do not make a
-second one; escrow that one, and check it with the second command below on its own path, without the `rm`. Otherwise make it here, 32 characters of the same alphabet
-(`testgenesis.py:145-146`), into a file only the owner reads, outside the checkout and outside the set, so that it is
-not carried to the machine. The command prints nothing, and refuses to write over an existing file:
+second one; escrow that one, and check it with the second command below on its own path, without the `rm` (the
+bundle's `TEST-SHA256SUMS` lists it). It sits at the top of the directory `testgenesis.py` wrote (its `--out`), which
+is not the set of section 0. Otherwise make it here, 32 characters of the same alphabet (`testgenesis.py:145-146`),
+into a file only the owner reads, outside the checkout and outside the set.
+
+**The value's file is never carried to the machine**, whichever way it was made. Leave a `testgenesis.py` one where it
+was made, out of whatever is copied from that directory: the README's own procedure lists `TEST-lockout.value` among
+the inputs copied to the node (README:1832) and feeds it to --set from there (README:1845); this run does not, 2.7a
+types the value from the escrow. From `~/staging-build`, carry the set and the files of 1.6 by name, never the whole
+directory.
+
+The command prints nothing when it succeeds, and refuses to write over an existing file:
 
 ```sh
 ( umask 077; set -C; python3 -I -c 'import secrets; a="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"; print("".join(secrets.choice(a) for _ in range(32)))' > ~/staging-build/TEST-lockout.value )
 ```
 
+If it fails, look at the file's size (`ls -l`), not its content. Empty (0 bytes): a failed run left it, and it blocks
+the next one; remove it (`rm ~/staging-build/TEST-lockout.value`) and run the command again. Not empty: it already
+holds a value; do not remove it or make another, go on with that one.
+
 The owner copies the value into the escrow, with this run's other TEST secrets (the installer passphrase of 2.4, a
-bench token's PIN), marked TEST and with this host's name. Then the owner confirms the escrow copy can be read back,
+bench token's PIN), marked TEST and with this host's name. It is not shown on a terminal for this (no `cat`) and does
+not go through the clipboard: an escrow that holds files is given the file itself, by its path; a paper escrow is
+written by hand from the file opened in a graphical viewer, by the owner alone, and the viewer is closed after. The
+newline that ends the file is not part of the value. Then the owner confirms the escrow copy can be read back,
 by typing it from the escrow, not from the file; the file is removed only when the two are equal:
 
 ```sh
@@ -277,7 +293,7 @@ printed on a terminal, given as an argument, pasted into a tool or an agent, or 
 says only that it was made, escrowed and read back, and when.
 *Expected:* `escrow copy OK`. *Duration:* 10 min. *STOP:* the value is missing from the escrow, cannot be read back, or
 does not match — do not start the day without it: 2.7a cannot be done, and a value invented at the console has no
-escrowed copy.
+escrowed copy. A mismatch keeps the file: correct the escrow copy from it, the same way, and read it back again.
 
 ## 2. Day 1 (at the machine)
 
@@ -511,9 +527,10 @@ deploy/baremetal/tpm-lockout.sh --status; echo "exit $?"     # AFTER: must be ex
 ```
 
 The first --status must say `lockout authorization set   : NO`. If it says `yes` and this step has
-not set one yet, 2.1's clear did not take, or somebody set one since: do not run --set, STOP. With none set, --set
-asks for a NEW one: the owner types the TEST lockout authorization of section 1.8, hidden, twice — the two entries
-are compared before anything reaches the TPM.
+not set one yet, 2.1's clear did not take, or somebody set one since: STOP. Do NOT run --set or --clear with the value
+of 1.8: nothing says it is the one this TPM holds, and a wrong attempt costs the recovery time. Record the block, and
+bring it to the maintainers. With none set, --set asks for a NEW one: the owner types the TEST lockout authorization of
+section 1.8, hidden, twice — the two entries are compared before anything reaches the TPM.
 It is typed from the escrow and never stored on the host (`tpm-lockout.sh:25`; README section 4, step 0). It never
 reaches argv or the environment of any command (`tpm-lockout.sh:26`), and is never typed into the run record
 (section 4). Once the TPM has the policy and an authorization, --set changes nothing and asks for nothing
@@ -532,30 +549,44 @@ escrow, never guessed (`tpm-lockout.sh:29-30`).
 
 Record the `failed tries counted now` line of both blocks. A count that is not 0 is recorded and is not a STOP by
 itself: it can come from an unclean end of 2.6's boot, or from before this run (this is a used server).
-*Duration:* 5 min.
+*Duration:* 5 min; a wrong attempt at an existing authorization costs the recovery time, a day under this policy.
 *STOP:* by what the script says. In every case the value comes from the escrow, never a guess:
 
 - **The script refused the entry; the TPM heard nothing.** `the two entries differ; nothing was changed`
   (`tpm-lockout.sh:106`) or `the lockout authorization must be 16-32 printable characters with no space; nothing was
-  changed` (`tpm-lockout.sh:109`). Fix the entry and run --set again.
+  changed` (`tpm-lockout.sh:109`). When an authorization is already set, --set and --clear say instead `the two entries
+  differ; nothing was tried on the TPM` (`tpm-lockout.sh:80`), `no authorization given; nothing was tried on the TPM`
+  (`tpm-lockout.sh:82`), or `that value has a space, a tab or a character that is not printable ASCII` …
+  `Nothing was tried on the TPM` (`tpm-lockout.sh:86`). A retry is safe after any of these: no attempt was used. Fix the
+  entry and run the same command again.
 - **The TPM refused an EXISTING authorization.** `the TPM refused: a wrong lockout authorization (the lockout
   hierarchy is now blocked for its recovery time), or it was already blocked. Nothing was changed`
-  (`tpm-lockout.sh:99`). STOP: no second try until the recovery time has passed. That time is the one the prompt named
-  (`tpm-lockout.sh:74`), 86400 s under this policy; until then even the right value is refused. Record the time of the
-  refusal, and check the escrow copy before the next attempt.
+  (`tpm-lockout.sh:99`). STOP: no second try, with --set or --clear, until the recovery time has passed.
+  That time is the one the prompt named (`tpm-lockout.sh:74`), 86400 s under this policy; until then even the right value is refused. Record the time of the
+  refusal, and check the escrow copy before the next attempt. If the copy is in doubt, or that attempt is refused too,
+  make no other: bring it to the maintainers.
 - **The settings were accepted, but the authorization is still EMPTY.** `the settings are in place but the TPM refused
   the new lockout authorization: it is still EMPTY. Run --set again` (`tpm-lockout.sh:113`). Something was changed
   here. Run --set again before anything else, and never leave the host so: with an empty authorization anyone on the
-  host can change the policy. If it is refused again, STOP, and bring the output to the maintainers.
+  host can change the policy. If the TPM refuses again, with this message or the next one, STOP, and bring the output
+  to the maintainers.
 - **The TPM refused the settings with no authorization set.** `the TPM refused the settings with an empty lockout
   authorization; nothing was changed` (`tpm-lockout.sh:111`). The typed value is not the cause. STOP: record --status
-  and bring it to the maintainers; the host has neither the policy nor an authorization.
-- **In lockout** (`in lockout : YES`, in either --status). No protected key is released. The way out is
-  `deploy/baremetal/tpm-lockout.sh --clear`, with the escrowed authorization (`tpm-lockout.sh:7`). It needs one set: if
-  the authorization is empty, --set first (`tpm-lockout.sh:121`). --clear also gets ONE attempt: if the TPM refuses it
-  (`tpm-lockout.sh:125`), the rule above holds, no second try until the recovery time has passed. Then --status again.
+  and bring it to the maintainers. The host has no authorization, and no policy either unless an earlier --set stopped
+  at the case above; the --status shows which.
+- **In lockout** (`in lockout : YES`, in either --status). No protected key is released. What to do goes by the
+  `lockout authorization set` line of the same block:
+  - `yes`, and this step set it: run `deploy/baremetal/tpm-lockout.sh --clear`, with the escrowed authorization
+    (`tpm-lockout.sh:7`). It gets ONE attempt: if the TPM refuses it (`tpm-lockout.sh:125`), the rule above holds, no
+    second try until the recovery time has passed. If it is accepted, run --status again; still `YES`: STOP, and bring
+    the output to the maintainers.
+  - `yes`, and this step did not set it: STOP, no --clear and no --set; bring it to the maintainers.
+  - `NO`: the script refuses --clear while the authorization is empty (`tpm-lockout.sh:121`). Run --set first, then
+    --status, and --clear only if that still says `YES`. If the TPM refuses the --set, its message is one of the two
+    cases above, and what they say holds: there is no other way out here than the maintainers.
 - **Anything else:** a non-zero exit from the second --status, any of the three values not 32 / 600 / 86400, the
-  authorization not set, or another `FAIL` line. Do not reboot the host and do not go on to 2.8.
+  authorization not set, or another `FAIL` line. STOP: no further --set or --clear; bring the --status block and the
+  message to the maintainers. Do not reboot the host and do not go on to 2.8.
 
 **2.8 The TEST config and the firewall, then the KMS.** If section 2.5 did not already stage
 `/var/lib/regalia-etc/regalia-kms/config.json`, the KMS's own files the config names (the registry, the RBAC
@@ -837,7 +868,7 @@ record but the private run record):**
   (README section 3) once the host has a peer path — on single-node staging the replacement is the exit of
   this run, not a step in it.
 - **The escrow copy of the TEST TPM lockout authorization**, made, escrowed and read back at section 1.8: without it
-  2.7a cannot be done.
+  2.7a cannot be done. The value's own file is not brought (1.8).
 - **The per-host TEST inputs of section 1.6**, made off-box: the staging SSH host key pair (with the
   fingerprint pinned from it), the operator's `authorized_keys` line, the TEST site.json and the TEST ruleset
   (`regalia-kms.nft`), the TEST config.json with its PKI and policy files (validated by `-check-config`),

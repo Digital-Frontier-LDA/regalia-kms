@@ -534,6 +534,34 @@ class TheRunSheet(unittest.TestCase):
         self.assertIn("missing from the escrow, cannot be read back, or does not match", stop)
         self.assertIn("do not start the day without it", stop)
 
+    def test_the_copy_into_the_escrow_shows_nothing_on_a_terminal(self):
+        step = flat(self.escrow_step())
+        self.assertIn("It is not shown on a terminal for this (no `cat`) and does not go through the clipboard", step)
+        self.assertIn("A mismatch keeps the file: correct the escrow copy from it", step)
+        for line in self.commands(self.escrow_step()):
+            self.assertNotRegex(line, r"\b(cat|less|more|pbcopy|xclip|wl-copy)\b", "a command of 1.8 shows or copies the value")
+
+    def test_an_empty_file_of_a_failed_generation_has_a_way_out(self):
+        step = flat(self.escrow_step())
+        self.assertIn("Empty (0 bytes): a failed run left it, and it blocks the next one; remove it "
+                      "(`rm ~/staging-build/TEST-lockout.value`) and run the command again.", step)
+        self.assertIn("Not empty: it already holds a value; do not remove it or make another", step)
+
+    def test_the_values_file_is_never_carried_to_the_machine(self):
+        step = flat(self.escrow_step())
+        self.assertIn("**The value's file is never carried to the machine**, whichever way it was made.", step)
+        self.assertIn("It sits at the top of the directory `testgenesis.py` wrote (its `--out`)", step)
+        self.assertIn("Leave a `testgenesis.py` one where it was made, out of whatever is copied from that directory", step)
+        self.assertIn("never the whole directory", step)
+        readme = text(os.path.join(REPO, "deploy", "baremetal", "README.md")).splitlines()
+        for line, says in ((1832, "`TEST-lockout.value`"), (1845, '--set < "$TEST_INPUTS/TEST-lockout.value"')):
+            self.assertIn("README:%d" % line, step, "1.8 no longer says how the README's procedure differs")
+            self.assertIn(says, readme[line - 1], "README:%d says something else" % line)
+        # no other step may name the file: it is in neither the set, nor the per-host inputs, nor a host command
+        self.assertNotIn("TEST-lockout.value", self.sheet.replace(self.escrow_step(), ""), "a step outside 1.8 names the file")
+        brings = self.section("**The owner brings", "**What the owner does, at the machine, in order:**")
+        self.assertIn("The value's own file is not brought (1.8).", flat(brings))
+
     def test_the_owner_brings_the_escrow_copy(self):
         brings = self.section("**The owner brings", "**What the owner does, at the machine, in order:**")
         self.assertIn("**The escrow copy of the TEST TPM lockout authorization**, made, escrowed and read back at "
@@ -569,24 +597,35 @@ class TheRunSheet(unittest.TestCase):
         self.assertIn("a non-zero exit from the second --status", case)
         self.assertIn("any of the three values not %s / %s / %s" % self.policy(), case)
         self.assertIn("the authorization not set", case)
+        self.assertIn("STOP: no further --set or --clear; bring the --status block and the message to the maintainers.", case)
         self.assertIn("Do not reboot the host and do not go on to 2.8", case)
 
     def test_an_existing_authorization_before_set_is_a_stop(self):
         self.assertIn("If it says `yes` and this step has not set one yet, 2.1's clear did not take, or somebody set "
-                      "one since: do not run --set, STOP.", flat(self.lockout_step()))
+                      "one since: STOP. Do NOT run --set or --clear with the value of 1.8: nothing says it is the one this "
+                      "TPM holds, and a wrong attempt costs the recovery time. Record the block, and bring it to the "
+                      "maintainers.", flat(self.lockout_step()))
 
     def test_an_entry_the_script_refused_is_retried(self):
         case = self.stop_case("The script refused the entry; the TPM heard nothing.**")
         self.assertQuotes(case, "the two entries differ; nothing was changed", 106)
         self.assertQuotes(case, "the lockout authorization must be 16-32 printable characters with no space; "
                                 "nothing was changed", 109)
-        self.assertIn("Fix the entry and run --set again.", case)
+        self.assertQuotes(case, "the two entries differ; nothing was tried on the TPM", 80)
+        self.assertQuotes(case, "no authorization given; nothing was tried on the TPM", 82)
+        self.assertIn("tpm-lockout.sh:86", case, "the STOP lost its citation")
+        for part in ("that value has a space, a tab or a character that is not printable ASCII", "Nothing was tried on the TPM"):
+            self.assertIn(part, case, "the STOP no longer quotes the script")
+            self.assertIn(part, self.script.splitlines()[85], "tpm-lockout.sh:86 says something else")
+        self.assertIn("A retry is safe after any of these: no attempt was used. Fix the entry and run the same command "
+                      "again.", case)
 
     def test_a_refused_existing_authorization_is_not_tried_again(self):
         case = self.stop_case("The TPM refused an EXISTING authorization.**")
         self.assertQuotes(case, "the TPM refused: a wrong lockout authorization (the lockout hierarchy is now blocked for "
                                 "its recovery time), or it was already blocked. Nothing was changed", 99)
-        self.assertIn("STOP: no second try until the recovery time has passed.", case)
+        self.assertIn("STOP: no second try, with --set or --clear, until the recovery time has passed.", case)
+        self.assertIn("make no other: bring it to the maintainers", case)
         self.assertIn("%s s under this policy" % self.policy()[2], case)
         self.assertNotIn("run --set again", case.lower(), "an immediate second try is the unsafe advice")
         self.assertIn("In every case the value comes from the escrow, never a guess", flat(self.lockout_step()))
@@ -596,16 +635,23 @@ class TheRunSheet(unittest.TestCase):
         self.assertQuotes(case, "the settings are in place but the TPM refused the new lockout authorization: it is still "
                                 "EMPTY. Run --set again", 113)
         self.assertIn("Run --set again before anything else, and never leave the host so", case)
+        self.assertIn("If the TPM refuses again, with this message or the next one, STOP, and bring the output to the "
+                      "maintainers.", case)
 
     def test_settings_refused_with_no_authorization_are_a_stop(self):
         case = self.stop_case("The TPM refused the settings with no authorization set.**")
         self.assertQuotes(case, "the TPM refused the settings with an empty lockout authorization; nothing was changed", 111)
-        self.assertIn("STOP: record --status", case)
+        self.assertIn("STOP: record --status and bring it to the maintainers.", case)
+        self.assertIn("no policy either unless an earlier --set stopped at the case above", case)
 
     def test_the_way_out_of_lockout_is_named(self):
         case = self.stop_case("In lockout**")
         self.assertIn("`deploy/baremetal/tpm-lockout.sh --clear`, with the escrowed authorization", case)
-        self.assertIn("if the authorization is empty, --set first (`tpm-lockout.sh:121`)", case)
+        self.assertIn("`yes`, and this step did not set it: STOP, no --clear and no --set; bring it to the maintainers.", case)
+        self.assertIn("`NO`: the script refuses --clear while the authorization is empty (`tpm-lockout.sh:121`). Run --set "
+                      "first", case)
+        self.assertIn("the lockout authorization is empty: run --set first", self.script.splitlines()[120])
+        self.assertIn("there is no other way out here than the maintainers", case)
         self.assertIn("no second try until the recovery time has passed", case)
 
     def test_the_lockout_authorization_is_typed_from_the_escrow_never_recorded(self):
