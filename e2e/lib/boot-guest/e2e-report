@@ -280,6 +280,53 @@ for comm in /proc/[0-9]*/comm; do
 done
 echo "REGALIA-E2E-CHRONYD confined=${chronyd:-none}" > /dev/console
 echo "REGALIA-E2E-APPARMOR enabled=$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo absent) regalia-kms=${profile:-none} etc-passwd=$(test -s /etc/passwd && echo present || echo absent)" > /dev/console
+# THE KMS IS SERVING (regalia-kms-srke.1): the daemon read its configuration (and the custody manifest it names)
+# through /etc's link to /var, and is still running AFTER it bound. Measured, not assumed: its unit's state (a
+# refused configuration read leaves it in a restart loop, never "running"), the listener it holds (ss), a live
+# GET /v1/health/live on that listener (the daemon's own word: a loopback answer needs no TLS), and the boot
+# journal's AppArmor lines for the profile, grepped as the profile's own header greps them: nothing the profile
+# refused. The unit's start job completes when the main process is exec'd, not when it has bound, so the listener
+# is polled a few times (bounded: a daemon that will not bind is not waited out)
+kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
+kms_listen="$(ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]*:8443$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+i=0
+while [ "$i" -lt 5 ]; do
+  case "$kms_state" in active/*) ;; *) break ;; esac
+  [ -n "$kms_listen" ] && break
+  sleep 1
+  kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
+  kms_listen="$(ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]*:8443$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  i=$((i+1))
+done
+[ -z "$kms_listen" ] && kms_listen=none
+kms_live="$(python3 -I - "${kms_listen%% *}" <<'PYEOF' 2>&1 | tr '\n' ' ' | cut -c1-200
+import socket, sys
+listen = sys.argv[1]
+if listen == "none":
+    print("refused no-listener"); raise SystemExit
+host, _, port = listen.rpartition(":")
+try:
+    sock = socket.create_connection((host, int(port)), timeout=3)
+except OSError as e:
+    print("refused %s: %s" % (type(e).__name__, e)); raise SystemExit
+try:
+    sock.sendall(b"GET /v1/health/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+finally:
+    sock.close()
+head, _, body = data.partition(b"\r\n\r\n")
+code = head.split(b" ", 2)[1].decode() if head.startswith(b"HTTP") else "?"
+print("ok %s %s" % (code, body.strip().decode(errors="replace")))
+PYEOF
+)"
+kms_denied="$(journalctl -b -o cat --no-pager 2>/dev/null | grep 'apparmor="DENIED"' | grep 'profile="regalia-kms"' | wc -l | tr -d ' ')"
+echo "REGALIA-E2E-KMS state=$kms_state listen=$kms_listen probe=$kms_live" > /dev/console
+echo "REGALIA-E2E-KMS denied=${kms_denied:-0}" > /dev/console
 # What is left, on the running host, of what opened the root volume. MEASURED: nothing that names the
 # key file. The unit the initrd generated is not loaded after switch-root (LoadState=not-found) and
 # /run/systemd/generator holds the real root's units only. A probe on the running host cannot read
