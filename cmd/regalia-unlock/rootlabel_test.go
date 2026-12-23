@@ -58,6 +58,7 @@ func newLabelledHost(t *testing.T, image []byte) *labelledHost {
 	h.plug("vda6", 6, image)
 	slave := filepath.Join(h.env.sysfsRoot, "block", "dm-0", "slaves", "vda6")
 	h.write(filepath.Join(slave, "dev"), "254:6\n")
+	h.write(filepath.Join(slave, "diskseq"), "6\n")
 	return h
 }
 
@@ -78,6 +79,7 @@ func (h *labelledHost) plug(name string, minor int, image []byte) {
 	h.nodes[fmt.Sprintf("/dev/block/254:%d", minor)] = node
 	h.write(filepath.Join(h.env.sysfsRoot, "class", "block", name, "dev"), fmt.Sprintf("254:%d\n", minor))
 	h.write(filepath.Join(h.env.sysfsRoot, "class", "block", name, "size"), "32768\n")
+	h.write(filepath.Join(h.env.sysfsRoot, "dev", "block", fmt.Sprintf("254:%d", minor), "diskseq"), fmt.Sprintf("%d\n", minor))
 }
 
 // withLabel writes label into both header copies, where the specification puts it: 48 bytes at offset 24. The checksums

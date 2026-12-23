@@ -100,11 +100,26 @@ func pinnedRootDisk(t *testing.T, image []byte) (string, pinEnv) {
 	t.Helper()
 	root := t.TempDir()
 	disk := filepath.Join(root, "root.img")
-	writeRootDisk(t, disk, image)
+	writeRootDisk(t, disk, rootImage(rootMetadata(t)))
+	info, err := os.Stat(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdev, err := devMajorMinor(info, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var out, diag bytes.Buffer
 	env := realPinEnv(filepath.Join(root, "regalia-root-device"), &out, &diag)
 	env.requireBlock = false
 	env.sysfsRoot = filepath.Join(root, "sys")
+	devDir := filepath.Join(env.sysfsRoot, "dev", "block", rdev)
+	if err := os.MkdirAll(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(devDir, "diskseq"), []byte("5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	env.evalSymlinks = func(path string) (string, error) {
 		switch path {
 		case testRootDevice:
@@ -118,11 +133,16 @@ func pinnedRootDisk(t *testing.T, image []byte) (string, pinEnv) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Replace header bytes in place (keeping the same inode/rdev) so negative shape-guard tests reach attachPinnedRootDevice.
+	writeRootDisk(t, disk, image)
 	slave := filepath.Join(env.sysfsRoot, "block", "dm-0", "slaves", "root")
 	if err := os.MkdirAll(slave, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(slave, "dev"), []byte(pin.Rdev+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slave, "diskseq"), []byte("5\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return disk, env

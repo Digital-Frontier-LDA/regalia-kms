@@ -636,7 +636,7 @@ def root_pin(said):
     if not found:
         return None
     fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field)
-    required = {"device", "realpath", "rdev"}
+    required = {"device", "realpath", "rdev", "diskseq", "luks_uuid"}
     return fields if required <= fields.keys() else None
 
 
@@ -916,13 +916,18 @@ class VerityReport(unittest.TestCase):
     def test_the_root_pin_and_slaves_lines(self):
         """regalia-kms-dc7: live /run/regalia-root-device pin and /sys/block/dm-*/slaves parsers."""
         line = ("REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
-                "realpath=/dev/vda6 rdev=254:6\n"
+                "realpath=/dev/vda6 rdev=254:6 diskseq=1 luks_uuid=01234567-89ab-4cde-8f01-23456789abcd\n"
                 "REGALIA-E2E-ROOT-SLAVES dm=dm-0 slaves=vda6(254:6)\n")
         self.assertEqual(root_pin(line), {
             "device": "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd",
             "realpath": "/dev/vda6",
             "rdev": "254:6",
+            "diskseq": "1",
+            "luks_uuid": "01234567-89ab-4cde-8f01-23456789abcd",
         })
+        self.assertIsNone(root_pin(
+            "REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
+            "realpath=/dev/vda6 rdev=254:6\n"))
         self.assertEqual(root_slaves(line), {"dm": "dm-0", "slaves": [("vda6", "254:6")]})
         self.assertIsNone(root_pin("REGALIA-E2E-ROOT-PIN absent\n"))
         self.assertEqual(root_slaves("REGALIA-E2E-ROOT-SLAVES dm=none slaves=none\n"), {"dm": "none", "slaves": []})
@@ -4027,6 +4032,8 @@ class OnQemu(tub.OnSwtpm):
         real_pin = root_pin(said)
         self.assertIsNotNone(real_pin, "boot 2: missing live REGALIA-E2E-ROOT-PIN")
         self.assertEqual(real_pin["device"], device)
+        self.assertTrue(real_pin["diskseq"].isdigit() and int(real_pin["diskseq"]) > 0, real_pin)
+        self.assertEqual(real_pin["luks_uuid"], luks_uuid)
         real_slaves = root_slaves(said)
         self.assertIsNotNone(real_slaves, "boot 2: missing live REGALIA-E2E-ROOT-SLAVES")
         self.assertEqual(len(real_slaves["slaves"]), 1)
@@ -4343,7 +4350,11 @@ class OnQemu(tub.OnSwtpm):
         self.assertEqual(len(holders), 2, "the guest did not hold both disks under the one UUID: %s" % holders)
         # systemd was asked and answered; the attach unit itself is not loaded after switch-root
         self.assertIsNotNone(attach_unit(said), "systemd did not answer for the attach unit")
-        self.assertEqual(root_pin(said), real_pin)
+        boot_pin = root_pin(said)
+        self.assertIsNotNone(boot_pin, "boot 7b-real: missing live REGALIA-E2E-ROOT-PIN")
+        self.assertTrue(boot_pin["diskseq"].isdigit() and int(boot_pin["diskseq"]) > 0, boot_pin)
+        self.assertEqual({k: v for k, v in boot_pin.items() if k != "diskseq"},
+                         {k: v for k, v in real_pin.items() if k != "diskseq"})
         slaves = root_slaves(said)
         self.assertIsNotNone(slaves, "missing live REGALIA-E2E-ROOT-SLAVES line")
         self.assertEqual(slaves["slaves"], [(real_slave_name, real_pin["rdev"])])
