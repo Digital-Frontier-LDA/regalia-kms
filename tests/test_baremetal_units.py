@@ -451,6 +451,181 @@ class AuditPruneUnit(unittest.TestCase):
             self.assertLessEqual(float(re.search(r"exposure level for \S+: (\d+\.\d+)", done.stdout).group(1)), 3.0)
 
 
+class AuditPruneReadsTheShipperFiles(unittest.TestCase):
+    """regalia-kms-facm: the shipper's files are installed the way AUDIT-COLLECTOR.md section 3 documents them --
+    the one place that defines them, read, not copied -- and each regalia-audit-prune@ instance's user (its
+    owner.conf's User=) is then asked, for every file the unit's command line is given, whether it can read it.
+    The question is answered by the permission model, not by setuid: the owner/group/other bits against the
+    user's groups, with no capability -- the unit's CapabilityBoundingSet= is empty, so root as a file's owner
+    counts and CAP_DAC_OVERRIDE does not. It runs rootless: the files are made in a temporary tree with their
+    documented modes (chmod), and the model is asked about the documented owner and group (a chown needs root,
+    and it is the documentation, not this box, that is under test)."""
+
+    SHIPPER_DIR = "/etc/regalia/audit-ship"
+    # /etc/regalia/audit-ship.env is systemd's EnvironmentFile=: read by systemd as root before the unit's
+    # User= applies, so it is not in the model. /etc/regalia/node.json is read by trails.resolve as the
+    # instance's user (trails.NODE_CONFIG: 0644 root's, enrol.py _install).
+    NODE_JSON = (0o644, "root", "root")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def documented_layout(self):
+        """{path: (mode, owner, group) or None}: AUDIT-COLLECTOR.md section 3's table, one entry a row. The
+        rows name the directory and the files of /etc/regalia/audit-ship; a row without a mode and owner is
+        None."""
+        text = (UNITS.parent / "AUDIT-COLLECTOR.md").read_text()
+        layout = {}
+        rows = text.splitlines()
+        heads = [i for i, line in enumerate(rows) if [c.strip() for c in line.strip().strip("|").split("|")] == ["File", "Holds"]]
+        if len(heads) != 1:
+            raise AssertionError("AUDIT-COLLECTOR.md has %d '| File | Holds |' tables, not one" % len(heads))
+        table = []
+        for line in rows[heads[0] + 1:]:
+            if not line.startswith("|"):
+                break                                # the table ends at its first non-row line; the other tables are not the layout
+            table.append(line)
+        for line in table:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < 2 or set(cells[0]) <= {"-"}:
+                continue
+            names = re.findall(r"`([^`]+)`", cells[0])
+            if not names:
+                continue
+            mode = re.search(r"\b(0[0-7]{3}) ([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)", cells[1])
+            for name in names:
+                path = name if name.startswith("/") else self.SHIPPER_DIR + "/" + name
+                if path in layout:
+                    raise AssertionError("AUDIT-COLLECTOR.md's table names %s twice" % path)
+                layout[path] = (int(mode.group(1), 8), mode.group(2), mode.group(3)) if mode else None
+        return layout
+
+    @staticmethod
+    def reaches(user, groups, owner, group, mode, kind):
+        """Whether the user -- its groups `groups`, and no capability -- may read a file (kind "file": the r
+        bit) or pass a directory (kind "directory": the x bit), as POSIX asks: the owner's bits if the user is
+        the owner, the group's bits if the file's group is one of the user's, other's bits otherwise. An empty
+        CapabilityBoundingSet leaves even root the owner's bits alone."""
+        need = 0o4 if kind == "file" else 0o5
+        if user == owner:
+            return bool(mode & (need << 6))
+        if group in groups:
+            return bool(mode & (need << 3))
+        return bool(mode & need)
+
+    def instance_users(self):
+        """{trail: the user its prune instance runs as}: the drop-ins the units ship, one per trail of the
+        registry, each a single User= line (no Group=, no SupplementaryGroups=), so the user's groups are its
+        primary alone -- the sysusers line gives the user a group of its own name."""
+        from deploy.baremetal import trails
+        users = {}
+        for name in trails.TRAILS:
+            parser = configparser.ConfigParser(strict=False, interpolation=None, delimiters=("=",))
+            parser.optionxform = str
+            parser.read(UNITS / ("regalia-audit-prune@%s.service.d" % name) / "owner.conf")
+            self.assertEqual(sorted(parser["Service"]), ["User"],
+                             "regalia-audit-prune@%s's drop-in is the one line User=, not %s" % (name, sorted(parser["Service"])))
+            users[name] = parser["Service"]["User"]
+        return users
+
+    def trail_directory(self, name, tmpfiles, example):
+        """(mode, owner, group, path) of the trail's directory, as the host makes it: the writer's
+        StateDirectory, the tmpfiles line of a directory of its own, or the operator tools' root:regalia-audit
+        2750, which trails.py itself enforces (_tool_dir)."""
+        from deploy.baremetal import trails
+        directory = os.path.dirname(trails.where(name, example))
+        if trails.TRAILS[name][0].partition("/")[0] == "state_dir":
+            writer = unit("regalia-sync.service")["Service"]
+            return int(writer["StateDirectoryMode"], 8), writer["User"], writer["User"], directory
+        line = re.search(r"^d %s (\d+) (\S+) (\S+) -$" % re.escape(directory), tmpfiles, re.M)
+        if line is not None:
+            return int(line.group(1), 8), line.group(2), line.group(3), directory
+        if directory == trails.TOOL_DIR:
+            return 0o2750, "root", trails.TOOL_GROUP, directory
+        raise AssertionError("no shipped source makes %s" % directory)
+
+    def test_the_documentation_names_a_mode_and_owner_for_every_file_prune_reads(self):
+        """The table is the one place that defines the host's /etc/regalia/audit-ship, so it must name a mode
+        and an owner:group for the directory and every file -- the values this test installs and checks
+        against. client.key stays what it is (0640 root:regalia-audit-ship): the fix is client.crt's 0644, not
+        a widening of the key."""
+        layout = self.documented_layout()
+        problems = []
+        for path in (self.SHIPPER_DIR, self.SHIPPER_DIR + "/client.crt", self.SHIPPER_DIR + "/client.key",
+                     self.SHIPPER_DIR + "/collector-ca.pem", self.SHIPPER_DIR + "/collector-receipt.pub"):
+            if path not in layout:
+                problems.append("AUDIT-COLLECTOR.md's table has no row for %s" % path)
+            elif layout[path] is None:
+                problems.append("AUDIT-COLLECTOR.md's row for %s names no mode and owner" % path)
+        key = layout.get(self.SHIPPER_DIR + "/client.key")
+        if key is not None and key != (0o640, "root", "regalia-audit-ship"):
+            problems.append("client.key is documented %s %s:%s, not 0640 root:regalia-audit-ship" % (oct(key[0]), key[1], key[2]))
+        self.assertEqual(problems, [])
+
+    def test_every_prune_instance_reads_every_file_its_command_line_is_given(self):
+        from deploy.baremetal import trails
+        layout = self.documented_layout()
+        # the shipper's files, installed as the documentation says: real files in a temporary tree, at their
+        # documented modes; the documented owner and group are what the model is asked about
+        tree = {}
+        for path, entry in sorted(layout.items()):
+            if entry is None or not path.startswith("/etc/"):
+                continue
+            real = pathlib.Path(self.d, *path.strip("/").split("/"))
+            if path == self.SHIPPER_DIR:
+                real.mkdir(parents=True)
+            else:
+                real.parent.mkdir(parents=True, exist_ok=True)
+                real.write_bytes(b"")
+            os.chmod(real, entry[0])
+            if os.geteuid() == 0:
+                try:
+                    shutil.chown(real, entry[1], entry[2])
+                except KeyError:
+                    pass                                              # the documented account is not on this box
+            self.assertEqual(real.lstat().st_mode & 0o777, entry[0], path)        # installed as documented
+            tree[path] = entry
+        prune = unit("regalia-audit-prune@.service")["Service"]
+        ship = unit("regalia-audit-ship@.service")["Service"]
+        self.assertEqual(prune["CapabilityBoundingSet"], "")                     # the model: nothing but the bits
+        self.assertNotIn("Group", prune)
+        self.assertNotIn("SupplementaryGroups", prune)
+        tmpfiles = (UNITS / "regalia.tmpfiles.conf").read_text()
+        example = json.loads((UNITS.parent / "node.example.json").read_text())
+        etc_root = re.search(r"^d /var/lib/regalia-etc/regalia (\d+) (\S+) (\S+) -$",
+                             (UNITS / "00-regalia-etc.tmpfiles.conf").read_text(), re.M)
+        self.assertIsNotNone(etc_root)
+        # the shipper's head file, as cmd/regalia-audit-ship's replaceFile writes it: 0644, its own (its Chmod)
+        heads = ("/var/lib/" + ship["StateDirectory"], int(ship["StateDirectoryMode"], 8), ship["User"], ship["Group"])
+        denied = []
+        for name, user in self.instance_users().items():
+            groups = {user}
+            directory_mode, directory_owner, directory_group, trail_dir = self.trail_directory(name, tmpfiles, example)
+            if user != directory_owner:
+                denied.append("prune@%s (User=%s) is not the owner %s of its trail's directory %s" % (name, user, directory_owner, trail_dir))
+            # the directory: as documented; until the table names it, the host's own mkdir (0755 under umask
+            # 022, as both e2e fixtures make it) is what the model passes through, and the documentation test
+            # names the gap
+            shipper_dir = tree.get(self.SHIPPER_DIR, (0o755, "root", "root"))
+            entries = [("/etc/regalia", etc_root.group(2), etc_root.group(3), int(etc_root.group(1), 8), "directory"),
+                       (self.SHIPPER_DIR, shipper_dir[1], shipper_dir[2], shipper_dir[0], "directory")]
+            for file in ("client.crt", "collector-receipt.pub", "collector-ca.pem"):      # prune's command line, plus the CA
+                if self.SHIPPER_DIR + "/" + file in tree:
+                    mode, owner, group = tree[self.SHIPPER_DIR + "/" + file]
+                    entries.append((self.SHIPPER_DIR + "/" + file, owner, group, mode, "file"))
+            entries += [(heads[0], heads[2], heads[3], heads[1], "directory"),
+                        (heads[0] + "/%s.head.json" % name, ship["User"], ship["Group"], 0o644, "file"),
+                        ("/etc/regalia/node.json", self.NODE_JSON[1], self.NODE_JSON[2], self.NODE_JSON[0], "file"),
+                        (trail_dir, directory_owner, directory_group, directory_mode, "directory"),
+                        (trails.where(name, example), directory_owner, trails.TRAILS[name][3], trails.MODE, "file")]
+            for path, owner, group, mode, kind in entries:
+                if not self.reaches(user, groups, owner, group, mode, kind):
+                    denied.append("prune@%s (User=%s) cannot %s %s (%s %s:%s)"
+                                  % (name, user, "read" if kind == "file" else "pass", path, oct(mode), owner, group))
+        self.assertEqual(denied, [])
+
+
 class NodeMetricsDirectories(unittest.TestCase):
     """#305: each writer's node_exporter textfile directory is its own (owner), group regalia-metrics, setgid 2750,
     made by tmpfiles; its unit may write there and nowhere new; node_exporter's user is the group's member."""

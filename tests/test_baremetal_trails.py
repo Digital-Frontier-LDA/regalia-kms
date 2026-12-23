@@ -646,3 +646,22 @@ class RegistryPaths(unittest.TestCase):
                 done = subprocess.run([sys.executable, "-Es", script] + argv, capture_output=True, text=True)
                 self.assertEqual(done.returncode, 2, done.stderr)
                 self.assertIn(said, done.stderr)
+
+    def test_the_units_prune_form_exits_non_zero_when_it_cannot_read_its_certificate(self):
+        """regalia-kms-facm: the unit's own command (the head file, then --trail ...: the trail's path from the
+        registry) must fail, not succeed, when its client certificate is unreadable: the oneshot unit then goes
+        to failed, which is how a failing prune is seen. An unreadable certificate is an OSError out of
+        client_identity, refused like every other: status 2, REFUSED on stderr."""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = os.path.join(root, "deploy", "baremetal", "trails.py")
+        head = os.path.join(self.d, "enrol.head.json")
+        with open(head, "w") as f:
+            f.write("{}")
+        pub = os.path.join(self.d, "receipt.pub")
+        with open(pub, "w") as f:
+            f.write("# none\n")
+        done = subprocess.run([sys.executable, "-Es", script, "prune", head, "--trail", "enrol", "--site", "sitea",
+                               "--client-cert", os.path.join(self.d, "absent.crt"), "--receipt-keys", pub],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("REFUSED", done.stderr)
