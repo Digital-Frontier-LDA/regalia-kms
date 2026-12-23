@@ -31,9 +31,9 @@
 # catch itself it catches before the TPM hears anything: at a terminal the value is typed twice and
 # the two entries compared, and one with a space or a non-printable character (a value copied in
 # groups) is refused without an attempt.
-#
 # The TPM is the kernel resource manager's (/dev/tpmrm0, the tpm2-tools default). TPM2TOOLS_TCTI may
 # name a private simulator, for tests; the raw /dev/tpm0 is refused.
+# shellcheck disable=SC2154  # file-wide: VALUE_<property> is assigned by printf -v in read_props, which ShellCheck cannot follow
 set -uo pipefail
 # Byte-wise character classes: in a UTF-8 locale a range such as [!-~] follows the locale's collation
 # and refuses plain ASCII letters (measured, en_US.UTF-8).
