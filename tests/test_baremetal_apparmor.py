@@ -223,10 +223,21 @@ class LinkTargets(unittest.TestCase):
     TMPFILES = ROOT / "deploy/baremetal/units/00-regalia-etc.tmpfiles.conf"
     APPARMOR = ROOT / "deploy/baremetal/apparmor"
 
-    def links(self):
-        """Every `L <path> ... <target>` line of the tmpfiles file: the /etc name, the name it resolves to."""
-        text = re.sub(r"(?m)^#.*$", "", self.TMPFILES.read_text())
-        return dict(re.findall(r"(?m)^L\+? (\S+) \S+ \S+ \S+ \S+ (\S+)$", text))
+    def links(self, path=None):
+        """Every `L <path> ... <target>` line of a tmpfiles file: the /etc name, the name it resolves to.
+        Separators are runs of spaces or tabs and trailing whitespace is allowed; an L line the pattern
+        does not read fails the test with the line rather than being dropped."""
+        path = path or self.TMPFILES
+        text = re.sub(r"(?m)^#.*$", "", path.read_text())
+        pattern = re.compile(r"^L\+?[ \t]+(\S+)(?:[ \t]+\S+){4}[ \t]+(\S+)[ \t]*$")
+        out = {}
+        for raw in text.splitlines():
+            if not raw.lstrip().startswith("L"):
+                continue
+            found = pattern.match(raw.lstrip())
+            self.assertIsNotNone(found, "an L line this test cannot read: " + raw)
+            out[found.group(1)] = found.group(2)
+        return out
 
     def expanded(self, glob):
         """The rule path with the profile's variables substituted, as AppArmor sees it."""
@@ -247,10 +258,35 @@ class LinkTargets(unittest.TestCase):
         return out
 
     def covers(self, rx, path, link):
-        """Whether the rule names the link itself, the link as a directory, or a name under the link."""
+        """Whether the rule names the link itself, the link as a directory, or a name under the link:
+        probed at several depths, so any rule that can reach the link or anything under it is found."""
         if path == link or path == link + "/" or path.startswith(link + "/"):
             return True
-        return rx.fullmatch(link) is not None or rx.fullmatch(link + "/x") is not None
+        return any(rx.fullmatch(probe) is not None
+                   for probe in (link, link + "/x", link + "/a/b", link + "/a/b/c"))
+
+    def target_grants(self, rules, etc, target, rel):
+        """Whether an allow rule of a profile reaches the linked path `etc`. For every such rule the
+        profile must carry the same rule with the target instead of the /etc name (the name AppArmor
+        checks); a rule that reaches the path without naming it literally is rejected, because its
+        grant of the target cannot be checked rule against rule."""
+        lines = {line for _, _, _, line in rules}
+        reached = False
+        for deny, rx, path, line in rules:
+            if deny or not self.covers(rx, path, etc):
+                continue
+            reached = True
+            if etc not in path:
+                self.fail("%s reaches %s without naming it: the link's target %s must be granted by an "
+                          "explicit rule this test can check (a glob source is not supported here)"
+                          % (line, etc, target))
+            expected = line.replace(etc, target, 1)
+            with self.subTest(profile=rel, rule=line):
+                self.assertNotEqual(expected, line)
+                self.assertIn(expected, lines,
+                              "%s grants %s, but not %s, the name AppArmor checks (the link's target)"
+                              % (rel, line, expected))
+        return reached
 
     def test_a_granted_linked_etc_path_grants_the_target_the_same_way(self):
         links = self.links()
@@ -266,22 +302,50 @@ class LinkTargets(unittest.TestCase):
         for profile in shipped:
             rel = profile.relative_to(self.APPARMOR).as_posix()
             rules = self.rules(profile)
-            lines = {line for _, _, _, line in rules}
             for etc, target in sorted(links.items()):
-                for deny, rx, path, line in rules:
-                    if deny or not self.covers(rx, path, etc):
-                        continue
+                if self.target_grants(rules, etc, target, rel):
                     granted.add(etc)
-                    # the same rule, the target instead of the /etc name
-                    expected = line.replace(etc, target, 1)
-                    with self.subTest(profile=rel, rule=line):
-                        self.assertIn(expected, lines,
-                                      "%s grants %s, but not %s, the name AppArmor checks (the link's target)"
-                                      % (rel, line, expected))
         # not vacuous: the /etc grants the profiles carry, so a missing target fails above rather than passing
         # with no rule to check
         self.assertIn("/etc/regalia-kms", granted)
         self.assertIn("/etc/resolv.conf", granted)
+
+    def test_links_reads_tabs_repeated_spaces_and_trailing_whitespace(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "tmpfiles.conf"
+            path.write_text("L\t/etc/a\t-\t-\t-\t-\t/var/lib/a\n"
+                            "L+  /etc/b - - - - /var/lib/b   \n"
+                            "# L /etc/commented-out - - - - /var/lib/c\n")
+            self.assertEqual(self.links(path), {"/etc/a": "/var/lib/a", "/etc/b": "/var/lib/b"})
+
+    def test_links_fails_on_an_l_line_it_cannot_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "tmpfiles.conf"
+            path.write_text("L /etc/broken - - -\n")
+            with self.assertRaises(AssertionError) as ctx:
+                self.links(path)
+            self.assertIn("/etc/broken", str(ctx.exception))
+
+    def test_covers_finds_a_rule_that_reaches_the_link_only_at_depth(self):
+        rx = to_regex("/etc/regalia-*/*/**")
+        self.assertTrue(self.covers(rx, "/etc/regalia-*/*/**", "/etc/regalia-kms"))
+        self.assertIsNotNone(rx.fullmatch("/etc/regalia-kms/tls/server.key"))
+        self.assertIsNone(rx.fullmatch("/etc/regalia-kms"))
+
+    def test_a_glob_source_rule_reaching_a_link_is_rejected(self):
+        line = "/etc/regalia-*/*/** r,"
+        rules = [(False, to_regex("/etc/regalia-*/*/**"), "/etc/regalia-*/*/**", line)]
+        with self.assertRaises(AssertionError) as ctx:
+            self.target_grants(rules, "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms", "synthetic")
+        self.assertIn("/etc/regalia-kms", str(ctx.exception))
+        self.assertIn("explicit rule", str(ctx.exception))
+
+    def test_a_literal_rule_that_grants_the_target_passes(self):
+        a = "/etc/regalia-kms/** r,"
+        b = "/var/lib/regalia-etc/regalia-kms/** r,"
+        rules = [(False, to_regex("/etc/regalia-kms/**"), "/etc/regalia-kms/**", a),
+                 (False, to_regex("/var/lib/regalia-etc/regalia-kms/**"), "/var/lib/regalia-etc/regalia-kms/**", b)]
+        self.assertTrue(self.target_grants(rules, "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms", "synthetic"))
 
 
 class Parses(unittest.TestCase):
