@@ -6,9 +6,10 @@ for the UKI); it refuses, by its own extracted check, a UKI whose usrhash is not
 and it writes the manifest its extracted writer writes, with the sha256 of every file and the usrhash. Nothing it
 makes may be mistaken for a production image or key: every file carries TEST in its name, the manifest is marked
 test_only and names the TEST certificates, and no option builds another variant. The staging run sheet's own
-pinned steps are held the same way, against their text: the TEST lockout authorization made and escrowed before the
-day, the TPM lockout policy set and verified before any further reboot, and the hand-run recount, which gives its
-lock back itself and whose lock the operator checks before the sync starts again."""
+pinned steps are held the same way, against their text: the day-1 install command, which passes the set's marker
+and the staging word, the TEST lockout authorization made and escrowed before the day, the TPM lockout policy
+set and verified before any further reboot, and the hand-run recount, which gives its lock back itself and whose
+lock the operator checks before the sync starts again."""
 import hashlib
 import json
 import os
@@ -450,7 +451,8 @@ def flat(passage):
 
 
 class TheRunSheet(unittest.TestCase):
-    """deploy/baremetal/STAGING-RUN.md's pinned steps (regalia-kms-dx7.15): the TEST lockout authorization made and
+    """deploy/baremetal/STAGING-RUN.md's pinned steps (regalia-kms-dx7.15): the day-1 install command, which
+    passes the set's marker and the staging word (regalia-kms-kk0p), the TEST lockout authorization made and
     escrowed before the day, the TPM lockout policy set and verified before any further reboot (dx7.15.1), and the
     hand-run recount, which gives its lock back and whose lock the operator checks before the sync starts (dx7.15.2).
     Each is pinned to its section, its commands, its values and its STOP; the values and the refusals are compared
@@ -509,6 +511,18 @@ class TheRunSheet(unittest.TestCase):
             order.append(self.sheet.find("\n" + heading))
             self.assertNotEqual(order[-1], -1, "the sheet lost %r" % heading)
         self.assertEqual(order, sorted(order), "the sections moved out of order")
+
+    def test_the_install_command_passes_the_staging_word_and_the_sets_marker(self):
+        # the TEST set installs only with --staging, and the set's marker (--manifest) is a required input:
+        # the sheet's day-1 command must carry both, or the installer refuses the set before anything is
+        # written and the staging day stops there
+        step = self.section("**2.4 Install", "**2.5 Stage")
+        snippets = [snippet for snippet in re.findall(r"(?ms)^`{3}sh\n(.*?)^`{3}$", step) if "install-host.sh" in snippet]
+        self.assertEqual(len(snippets), 1, "the sheet's 2.4 must hold the one install command, and only it")
+        command = flat(" ".join(snippets))
+        self.assertIn("--staging", command, "the sheet's install command has no --staging: the marker would refuse the TEST set")
+        self.assertIn("--manifest", command, "the sheet's install command has no --manifest: a required input")
+        self.assertIn("TEST-manifest.json", command, "the sheet's --manifest does not name the set's own marker")
 
     def test_the_authorization_is_generated_in_the_form_the_script_takes(self):
         step = self.escrow_step()

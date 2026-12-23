@@ -225,12 +225,12 @@ class TheWiring(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, "bash -n: %s" % proc.stderr)
 
 
-class TheStagingSetThroughTheProductionPath(unittest.TestCase):
+class TheRealStagingSet(unittest.TestCase):
     """The actual TEST set shape the staging build produces — as build-staging-artifacts.sh writes it (the
     TEST- names, the manifest's fields, the certificates' subjects, from the builder's own manifest writer and
-    its own subject line) — fed through the production path: the marker's word on the set (test_only) refuses
-    it without the staging flag, nothing is written, and the signing layer already refused these keys on a
-    production build (the files' word is held by TheFilesHeldToTheMarker)."""
+    its own subject line), made in a temporary OUT with real certificates and real digests. Construction only,
+    shared by the two paths that feed the set through the installer's own blocks: this class holds no tests of
+    its own."""
 
     # the set's shape, as the builder's manifest writer lists it (its one formatting expression given its name):
     # held to the builder below, so neither can drift
@@ -250,6 +250,7 @@ class TheStagingSetThroughTheProductionPath(unittest.TestCase):
         cls.installer = text(INSTALLER)
         cls.builder = text(BUILDER)
         cls.marker = block(cls.installer, MARKER_BEGIN, MARKER_END)
+        cls.binding = block(cls.installer, BIND_BEGIN, BIND_END)
         cls.manifest_writer = block(cls.builder, MANIFEST_BEGIN, MANIFEST_END)
 
     def setUp(self):
@@ -299,6 +300,12 @@ class TheStagingSetThroughTheProductionPath(unittest.TestCase):
                     taken.append((os.path.relpath(path, self.out), os.stat(path).st_size))
         return sorted(taken)
 
+
+class TheStagingSetThroughTheProductionPath(TheRealStagingSet):
+    """The actual TEST set shape (made by its base class), fed through the production path: the marker's word
+    on the set (test_only) refuses it without the staging flag, nothing is written, and the signing layer
+    already refused these keys on a production build (the files' word is held by TheFilesHeldToTheMarker)."""
+
     def test_the_production_path_refuses_the_set_and_writes_nothing(self):
         self.assertIs(self.manifest["test_only"], True)
         self.assertTrue(all(s.startswith("CN=TEST ") for s in self.manifest["test_certificates"].values()))
@@ -333,6 +340,53 @@ class TheStagingSetThroughTheProductionPath(unittest.TestCase):
         # and with the staging flag the installer's own marker admits the set: the flag is the staging run's word
         admitted = run_block(self.marker, self.manifest_path, "1")
         self.assertEqual(admitted.returncode, 0, "the staging run's own set was refused by its own flag: %s" % (admitted.stdout + admitted.stderr))
+
+
+class TheStagingSetThroughTheStagingPath(TheRealStagingSet):
+    """The actual TEST set shape (made by its base class), with the staging run's own word on the command line
+    (--staging): the installer's own marker admits the set, and the marker's digests hold the set's five
+    install inputs (the installer's set_bind) — the pass side of TheStagingSetThroughTheProductionPath's
+    refusal. Both checks run before anything is written, so the set reaches the point just before the first
+    write with the set byte for byte as the build wrote it."""
+
+    def inputs(self):
+        """The set's five install inputs, in the order the installer's own call gives set_bind ($3..$7: the
+        UKI, its signed record, the rootfs record, usr.erofs, usr.verity)."""
+        return (os.path.join(self.out, "uki", "TEST-staging.efi"),
+                os.path.join(self.out, "uki", "TEST-staging.signed.json"),
+                os.path.join(self.out, "rootfs", "TEST-rootfs-build.json"),
+                os.path.join(self.out, "rootfs", "TEST-usr.erofs"),
+                os.path.join(self.out, "rootfs", "TEST-usr.verity"))
+
+    def test_the_staging_word_admits_the_set_and_binds_its_files_before_the_first_write(self):
+        self.assertIs(self.manifest["test_only"], True)
+        before = self.snapshot()
+        # the staging run's own word on the command line: the installer's own marker admits the set, and says so
+        admitted = run_block(self.marker, self.manifest_path, "1")
+        self.assertEqual(admitted.returncode, 0,
+                         "the staging run's own set was refused by its own marker: %s%s" % (admitted.stdout, admitted.stderr))
+        self.assertIn("marker: the set says a TEST (test_only True), as its manifest says", admitted.stdout,
+                      "the marker says no positive word of the set: %s" % admitted.stdout)
+        # and the marker's digests hold the set's five install inputs: the installer's own binding, with the same word
+        bound = run_block(self.binding, self.manifest_path, "1", *self.inputs())
+        self.assertEqual(bound.returncode, 0,
+                         "the staging run's own set was not held to its marker: %s%s" % (bound.stdout, bound.stderr))
+        self.assertIn("binding: the set's five install inputs are the files its marker's digests name", bound.stdout,
+                      "the binding says nothing of the set's files: %s" % bound.stdout)
+        self.assertNotIn("and the files say production", bound.stdout,
+                         "with the staging word the binding judges the files' variant: it must not")
+        # the checks wrote nothing: the set is byte for byte what the build wrote
+        self.assertEqual(self.snapshot(), before, "the marker's or the binding's check wrote something")
+        # and the installer runs the two checks in this order, with the first write after them: the set reaches
+        # the point just before the first write
+        marker_call = self.installer.find('set_marker "$MANIFEST" "$STAGING"')
+        bind_call = self.installer.find('set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY"')
+        self.assertNotEqual(marker_call, -1, "the script never runs the marker check")
+        self.assertNotEqual(bind_call, -1, "the script never holds the set's files to its marker")
+        self.assertLess(marker_call, bind_call, "the files are held before the marker is judged")
+        for first_write in ('W="$(mktemp -d /run/regalia-install', 'mkdir -p "$OUT"', 'wipefs -aq "$DISK"', 'sfdisk -q "$DISK"'):
+            self.assertLess(bind_call, self.installer.find(first_write),
+                            "the set is judged after %s: something was already done" % first_write)
 
 
 class TheFilesHeldToTheMarker(unittest.TestCase):
