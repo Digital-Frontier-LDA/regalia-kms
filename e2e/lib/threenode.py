@@ -1040,7 +1040,7 @@ class Cluster:
         sh("systemd-sysusers", str(self.work / "regalia-kms.sysusers.conf"))
         for mount_point in (os.path.dirname(lease.APPLIED_PATH), os.path.dirname(lease.SESSION_KEY_PATH)):
             os.makedirs(mount_point, exist_ok=True)   # where each node's own directory is bound in its units
-        os.chmod(self.work, 0o711)                    # each node's directory is reached through it, read in it only
+        os.chmod(self.work, 0o711)                    # 0711: the nodes' service users and audit shippers pass through to their node's directory, no listing
         # the checkout may sit where the services' users cannot go (a runner's home is 0750): they run a root-owned copy
         shutil.copytree(ROOT / "deploy", self.code / "deploy", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         sh("chown", "-R", "root:root", str(self.code))
@@ -1056,7 +1056,7 @@ class Cluster:
         for n in self.members():
             for d in (n.dir / "etc", n.state, n.admission, n.run, n.admission_log):
                 d.mkdir(parents=True)
-            os.chmod(n.dir, 0o711)
+            os.chmod(n.dir, 0o711)                    # 0711: its service users and the tss group pass through to state/, run/, tpm/ and log/, no listing
             if self.site_pcr:                         # on the ESP before the TPM's first start: the stub measures it at every boot
                 self.write_site_document(n.name, self.site_config(n))
             self._tpm(n)
@@ -1069,7 +1069,7 @@ class Cluster:
         for n in self.nodes.values():                 # no heartbeat from here: the nodes sign their own (#199)
             # owned as the units' StateDirectory= would make them: the services are not root
             sh("chown", "-R", "regalia-sync:regalia-sync", str(n.state))
-            os.chmod(n.state, 0o755)
+            os.chmod(n.state, 0o755)                  # 0755 as regalia-sync.service's StateDirectoryMode=0755 makes it: the root services read the 0644 chain it publishes
             sh("chown", "-R", "regalia-admission:regalia-admission", str(n.admission))
             os.chmod(n.admission, ADMISSION_DIR_MODE)
             self._admission_log_dir(n)
@@ -1185,7 +1185,7 @@ class Cluster:
             if until(lambda: n.bus.exists(), 10, 0.2) is not True:      # until() returns an exception it ended on: truthy
                 raise RuntimeError("%s's dbus-daemon made no socket: %s" % (n.name, self._tail(n.dir / "dbus.log")))
             shutil.chown(n.bus, "root", "tss")
-            os.chmod(n.bus, 0o660)
+            os.chmod(n.bus, 0o660)                    # tss's, as its raw socket: the node's tpm2-abrmd and its non-root TPM clients connect through the tss group
         with self._abrmd_guard():
             n.abrmd = self._abrmd_spawn(n)
             self._abrmd_next_generation(n.name)
@@ -1563,7 +1563,7 @@ class Cluster:
 
         def public(key):
             return key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-        self.pcr_private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.pcr_private = rsa.generate_private_key(public_exponent=65537, key_size=2048)    # RSA-2048: the size signkey.py and the Go reader require of the system-phase PCR key
         self.pcr_pem = public(self.pcr_private)
         # this process reads the nodes' anchors as root on a booted host does (#242 B3: under v4 every index is written by
         # policy, so a read needs the running image's system-phase key, node.image_policy): the cluster's one such key,
@@ -1571,8 +1571,8 @@ class Cluster:
         (self.work / "tpm2-pcr-public-key.pem").write_bytes(self.pcr_pem)
         signkey.PCR_PUBLIC_KEY_PATH = str(self.work / "tpm2-pcr-public-key.pem")
         self.pcr_sigs = {}                            # PCR 11 value -> its signature entry
-        initrd_pem = public(rsa.generate_private_key(public_exponent=65537, key_size=2048))
-        sb = ec.generate_private_key(ec.SECP256R1())
+        initrd_pem = public(rsa.generate_private_key(public_exponent=65537, key_size=2048))    # RSA-2048: the initrd-phase key is a fingerprint only, the same reader requires the size
+        sb = ec.generate_private_key(ec.SECP256R1())    # P-256: the one-day sample Secure Boot certificate the image's measurement set names
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "e2e3 Secure Boot")])
         now = datetime.datetime.now(datetime.timezone.utc)
         cert = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(sb.public_key()).serial_number(1) \
@@ -1630,7 +1630,7 @@ class Cluster:
             self.pcr_sigs[value] = {"pcrs": [11], "pkfp": signkey.pcr_key_fingerprint(self.pcr_pem), "pol": pol, "sig": base64.b64encode(sig).decode()}
         self.pcr_values.setdefault(name, set()).add(value)
         d = self.nodes[name].dir / "pcr"
-        d.mkdir(mode=0o755, exist_ok=True)
+        d.mkdir(mode=0o755, exist_ok=True)    # as /run/systemd, where a host leaves these: the units read them under it as their own users
         # written IN PLACE, never renamed over: a running unit's BindReadOnlyPaths= holds the inode it was started with,
         # so a replaced file would stay unseen by it (an image approved while the node runs, #75's rolling update)
         for f, text in ((d / "tpm2-pcr-signature.json", json.dumps({"sha256": [self.pcr_sigs[v] for v in sorted(self.pcr_values[name])]})),
@@ -1641,7 +1641,7 @@ class Cluster:
                 out.truncate()
                 out.flush()
                 os.fsync(out.fileno())
-            os.chmod(f, 0o644)
+            os.chmod(f, 0o644)               # world-readable as under /run/systemd: regalia-esp-advance.service's comment holds these modes (tightening stops the advance)
 
     def _owner_token(self):
         """The owner's party (ADR-0002 D30: the owner YubiKey and its backup): two Ed25519 keys on a SoftHSM token, signed
@@ -1807,9 +1807,9 @@ class Cluster:
                          "heartbeat_signers": {"threshold": 2, "parties": names + [membership.OWNER]},
                          "activation_signers": {"threshold": 2, "parties": names},
                          "revocation_signers": [{"threshold": 2, "parties": names}, {"threshold": 1, "parties": [membership.OWNER]}],
-                         # #361/#405: K_A (a fresh public P-256 point: nothing is defined under it until #361 C) and the
-                         # card record's pin (no card ceremony runs here: a placeholder record)
-                         "anchor_policy_key": {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+                         # #361/#405: K_A (a fresh public P-256 point: nothing is defined under it until #361 C; the anchor
+                         # policy key's schema requires P-256) and the card record's pin (no card ceremony runs here)
+                         "anchor_policy_key": {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(    # P-256: the anchor policy key's schema requires it
                              serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint).hex()},
                          "card_record": {"sequence": 1, "digest": "ca" * 32},
                          "nodes": [{"node_id": n.name, "state": "ACTIVE", "ek_name": self.ids[n.name][0], "ak_name": self.ids[n.name][1],
@@ -1841,7 +1841,7 @@ class Cluster:
                     "wg_boot_pub": self.keys[n.name]["boot"][1], "signing_key": self.signing[n.name], "hsm_serials": self._hsm_serials(n.name),
                     "ssh_host_pub": raw(Ed25519PrivateKey.generate())} for n in self.nodes.values()]
         owners = {serial: entry["key"] for serial, entry in zip(OWNER_CARDS, self.owner_keys)}
-        anchor = {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        anchor = {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(    # P-256: the anchor policy key's schema requires it
             serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint).hex()}
         candidate = manifest_tool.propose_genesis(entries, self.document, owners, raw(Ed25519PrivateKey.generate()), hbt.pub(hbt.ROOT),
                                                   "2026-10-01T00:00:00Z", anchor_policy=anchor, card_record={"sequence": 1, "digest": "ca" * 32},
@@ -1875,7 +1875,7 @@ class Cluster:
             tmp = path.with_name(".%s.%d.tmp" % (path.name, threading.get_ident()))
             tmp.write_text(json.dumps(doc))
             os.chown(tmp, user.pw_uid, user.pw_gid)
-            os.chmod(tmp, 0o644)
+            os.chmod(tmp, 0o644)               # 0644 as the KMS daemon writes it: the regalia-sync and regalia-admission units read it as their own users
             os.replace(tmp, path)
 
     def _state_files(self, n):
@@ -1886,7 +1886,7 @@ class Cluster:
         for d in (n.dir / "run-state", n.dir / "run-kms"):
             d.mkdir(exist_ok=True)
             os.chown(d, user.pw_uid, user.pw_gid)
-            os.chmod(d, 0o755)
+            os.chmod(d, 0o755)                 # 0755 as regalia-kms.service's RuntimeDirectoryMode=: the regalia-sync and regalia-admission units read them
         key = n.dir / "run-kms" / os.path.basename(lease.SESSION_KEY_PATH)
         if not key.exists():
             from cryptography.hazmat.primitives import serialization
@@ -2061,7 +2061,7 @@ class Cluster:
         if not admission_run.exists():
             admission_run.mkdir()
             shutil.chown(admission_run, "regalia-admission", "regalia-admission")
-            os.chmod(admission_run, 0o755)
+            os.chmod(admission_run, 0o755)    # 0755 as regalia.tmpfiles.conf makes /run/regalia/admission: the regalia-kms daemon (a third account) reads the admission file
         self._leave_initrd(name)                      # v4: its services run in the system phase
         if not self.time[name]:                       # booted again: its time is checked again (chrony, on a host)
             self.time[name] = True
@@ -2137,11 +2137,11 @@ class Cluster:
         document = bootcreds.site_document(site, node.ESP_RENDER_DEVICE)
         path = self.site_document_path(name)
         for d in (self.esp(name), path.parent.parent, path.parent):
-            d.mkdir(mode=0o755, exist_ok=True)
-            os.chmod(d, 0o755)
+            d.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)                    # root's alone: its only readers and writers are root's (the esp-advance and site-check units run as root; nothing boots from it here)
         tmp = pathlib.Path(str(path) + ".tmp")        # whole: a temporary file beside it, then renamed over it
         tmp.write_bytes(document)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, 0o600)                    # root's alone, as its directory: the site-check unit reads it as root
         os.replace(tmp, path)
         return document
 
@@ -2178,7 +2178,7 @@ class Cluster:
         n = self.nodes[name]
         path = n.dir / "etc" / "site-next.json"
         _replace(path, json.dumps(site))
-        os.chmod(path, 0o644)
+        os.chmod(path, 0o600)                  # root's alone: the esp-advance unit reads it as root
         unit = self.unit(name, "site-advance-%d" % time.monotonic_ns())
         argv = ["systemd-run", "--unit", unit, "--collect", "--wait", "-p", "Type=oneshot", "--pipe"]
         for prop in self.properties(name, "esp-advance"):
@@ -2199,9 +2199,9 @@ class Cluster:
     def _esp_args(self, n):
         esp = self.esp(n.name)
         if not esp.exists():
-            esp.mkdir(mode=0o755)
-            os.chmod(esp, 0o755)
-        if not n.log.exists():                        # as regalia.tmpfiles.conf makes /var/log/regalia-esp-advance on a host
+            esp.mkdir(mode=0o700)
+            os.chmod(esp, 0o700)                     # root's alone: as in write_site_document (its only unit readers are root's: esp-advance, site-check)
+        if not n.log.exists():                        # as regalia.tmpfiles.conf makes /var/log/regalia-esp-advance on a host: the esp-advances shipper's group reads the trail
             n.log.mkdir(mode=0o750)
             shutil.chown(n.log, "root", "regalia-audit-esp-advances")
             os.chmod(n.log, 0o750)
@@ -2271,7 +2271,7 @@ class Cluster:
         self.nodes[name], self.time[name], self.services[name] = n, True, ()
         for d in (n.dir / "etc", n.state, n.admission, n.run, n.admission_log):
             d.mkdir(parents=True)
-        os.chmod(n.dir, 0o711)
+        os.chmod(n.dir, 0o711)                    # 0711: as at build: its service users and the tss group reach its directories through it, and read only in them
         self._wire(n)
         self._tpm(n)
         self._wg_keys(n)
@@ -2337,7 +2337,7 @@ class Cluster:
         self.power_cycle(new)
         self._state_files(n)                            # D32: its daemon's stand-in files, as every node's
         sh("chown", "-R", "regalia-sync:regalia-sync", str(n.state))
-        os.chmod(n.state, 0o755)
+        os.chmod(n.state, 0o755)                        # 0755 as regalia-sync.service's StateDirectoryMode=0755 makes it: the root services read the 0644 chain it publishes
         sh("chown", "-R", "regalia-admission:regalia-admission", str(n.admission))
         os.chmod(n.admission, ADMISSION_DIR_MODE)            # as the shipped unit makes it (#345)
         self._admission_log_dir(n)
@@ -3097,7 +3097,7 @@ class Cluster:
             if not os.access(self.audit_bin / binary, os.X_OK):
                 raise RuntimeError("audit=True needs REGALIA_AUDIT_BIN naming a directory with %s" % binary)
         d = self.audit_dir = self.work / "audit"
-        d.mkdir(mode=0o711)
+        d.mkdir(mode=0o711)                        # 0711: the regalia-audit-ship user reaches its binary and head files through it, and reads only in them
         # the binaries as a host installs them: root's, 0755, where the shipper's user can reach them. Built under a
         # runner's home (0750), regalia-audit-ship could not even execute its own binary (#355's CI: status 203/EXEC)
         bin_dir = d / "bin"
@@ -3108,20 +3108,22 @@ class Cluster:
         self.audit_bin = bin_dir
 
         def issue(name, extensions):
+            # P-256: the fixture's one-day sample collector and shipper certificates, as the CA below
             sh("openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(d / (name + ".key")),
                "-out", str(d / (name + ".csr")), "-subj", "/CN=" + name)
             (d / (name + ".ext")).write_text(extensions)
             sh("openssl", "x509", "-req", "-in", str(d / (name + ".csr")), "-CA", str(d / "ca.pem"), "-CAkey", str(d / "ca.key"),
                "-CAcreateserial", "-days", "1", "-out", str(d / (name + ".pem")), "-extfile", str(d / (name + ".ext")))
+        # P-256: the fixture's one-day sample audit CA
         sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(d / "ca.key"),
            "-out", str(d / "ca.pem"), "-subj", "/CN=e2e3-audit-ca", "-days", "1",
            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
         issue("collector", "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
         issue("shipper", "extendedKeyUsage=clientAuth\n")
-        ship = d / "ship"                             # as /etc/regalia/audit-ship: root's, its key the shipper's group's
+        ship = d / "ship"                             # as /etc/regalia/audit-ship (the shipper's unit names 0640 root:regalia-audit-ship): only the shipper's user reads them, through its group
         ship.mkdir(mode=0o750)
         shutil.chown(ship, "root", "regalia-audit-ship")
-        for source, target, mode in (("shipper.pem", "client.crt", 0o644), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o644)):
+        for source, target, mode in (("shipper.pem", "client.crt", 0o640), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o640)):
             shutil.copy(d / source, ship / target)
             shutil.chown(ship / target, "root", "regalia-audit-ship")
             os.chmod(ship / target, mode)
