@@ -51,27 +51,38 @@ while [ $# -gt 0 ]; do case "$1" in
 for t in tpm2_getcap tpm2_dictionarylockout tpm2_changeauth; do command -v "$t" >/dev/null || fail "$t is required (tpm2-tools)"; done
 case "${TPM2TOOLS_TCTI:-}" in *tpm0|*"/dev/tpm0"*) fail "TPM2TOOLS_TCTI points at /dev/tpm0 (no resource manager); use /dev/tpmrm0";; esac
 
-# prop <name>: one value of tpm2_getcap properties-variable, in decimal.
+# The properties this script reads, each once, in the main shell, and each validated before anything is printed or
+# decided (regalia-kms-ptzk): a value read in a $( ) substitution fails() only the subshell, and the script goes on
+# printing the value as unset, or setting on an authorization it never saw.
+PROPERTIES="TPM2_PT_MAX_AUTH_FAIL TPM2_PT_LOCKOUT_INTERVAL TPM2_PT_LOCKOUT_RECOVERY TPM2_PT_LOCKOUT_COUNTER lockoutAuthSet inLockout"
 props=""
-read_props(){ props="$(tpm2_getcap properties-variable 2>/dev/null)" || fail "cannot read the TPM (tpm2_getcap properties-variable)"; }
-prop(){ local v; v="$(awk -v n="$1:" '$1==n{print $2; exit}' <<< "$props")"; [ -n "$v" ] || fail "the TPM did not report $1"; printf '%d' "$v"; }
-is_policy(){ [ "$(prop TPM2_PT_MAX_AUTH_FAIL)" = "$MAX_TRIES" ] && [ "$(prop TPM2_PT_LOCKOUT_INTERVAL)" = "$HEAL_SECONDS" ] \
-  && [ "$(prop TPM2_PT_LOCKOUT_RECOVERY)" = "$LOCKOUT_RECOVERY" ]; }
-record(){ read_props; cat <<REC
+read_props(){
+  props="$(tpm2_getcap properties-variable 2>/dev/null)" || fail "cannot read the TPM (tpm2_getcap properties-variable)"
+  local p raw v
+  for p in $PROPERTIES; do
+    raw="$(awk -v n="$p:" '$1==n{print $2; exit}' <<< "$props")"
+    [ -n "$raw" ] || fail "the TPM did not report $p"
+    v="$(printf '%d' "$raw" 2>/dev/null)" || fail "the TPM reported $p = '$raw', which is not a number"
+    printf -v "VALUE_$p" '%s' "$v"
+  done
+}
+is_policy(){ [ "$VALUE_TPM2_PT_MAX_AUTH_FAIL" = "$MAX_TRIES" ] && [ "$VALUE_TPM2_PT_LOCKOUT_INTERVAL" = "$HEAL_SECONDS" ] \
+  && [ "$VALUE_TPM2_PT_LOCKOUT_RECOVERY" = "$LOCKOUT_RECOVERY" ]; }
+record(){ cat <<REC
 TPM LOCKOUT SETTINGS
-  failed tries before lockout : $(prop TPM2_PT_MAX_AUTH_FAIL)   (policy $MAX_TRIES)
-  seconds for a try to heal   : $(prop TPM2_PT_LOCKOUT_INTERVAL)   (policy $HEAL_SECONDS)
-  lockout-hierarchy recovery  : $(prop TPM2_PT_LOCKOUT_RECOVERY) s   (policy $LOCKOUT_RECOVERY)
-  lockout authorization set   : $([ "$(prop lockoutAuthSet)" = 1 ] && echo yes || echo "NO (anyone on this host can change the above)")
-  failed tries counted now    : $(prop TPM2_PT_LOCKOUT_COUNTER)
-  in lockout                  : $([ "$(prop inLockout)" = 1 ] && echo "YES (no protected key is released)" || echo no)
+  failed tries before lockout : $VALUE_TPM2_PT_MAX_AUTH_FAIL   (policy $MAX_TRIES)
+  seconds for a try to heal   : $VALUE_TPM2_PT_LOCKOUT_INTERVAL   (policy $HEAL_SECONDS)
+  lockout-hierarchy recovery  : $VALUE_TPM2_PT_LOCKOUT_RECOVERY s   (policy $LOCKOUT_RECOVERY)
+  lockout authorization set   : $([ "$VALUE_lockoutAuthSet" = 1 ] && echo yes || echo "NO (anyone on this host can change the above)")
+  failed tries counted now    : $VALUE_TPM2_PT_LOCKOUT_COUNTER
+  in lockout                  : $([ "$VALUE_inLockout" = 1 ] && echo "YES (no protected key is released)" || echo no)
 REC
 }
 AUTH=""; AUTH2=""; trap 'AUTH=""; AUTH2=""' EXIT
 # The authorization goes to the tools on their standard input (file:-), never as an argument.
 ask_current(){
   if [ -t 0 ]; then
-    say "the TPM gets ONE attempt: a wrong lockout authorization blocks the lockout hierarchy for $(prop TPM2_PT_LOCKOUT_RECOVERY) s."
+    say "the TPM gets ONE attempt: a wrong lockout authorization blocks the lockout hierarchy for $VALUE_TPM2_PT_LOCKOUT_RECOVERY s."
     say "type it twice here; the two entries are compared BEFORE anything is sent to the TPM."
     IFS= read -r -s -p "Lockout authorization, from the escrow (hidden): " AUTH; echo >&2
     # Twice, compared here: a slip of the finger is caught by this script, where it costs nothing,
@@ -89,10 +100,10 @@ read_props
 case "$MODE" in
 status)
   record
-  is_policy && [ "$(prop lockoutAuthSet)" = 1 ] && [ "$(prop inLockout)" = 0 ] || exit 1
+  is_policy && [ "$VALUE_lockoutAuthSet" = 1 ] && [ "$VALUE_inLockout" = 0 ] || exit 1
   ;;
 set)
-  if [ "$(prop lockoutAuthSet)" = 1 ]; then
+  if [ "$VALUE_lockoutAuthSet" = 1 ]; then
     if is_policy; then say "the TPM already has the policy and a lockout authorization; nothing to do"; record; exit 0; fi
     ask_current
     printf '%s' "$AUTH" | tpm2_dictionarylockout -Q -s -n "$MAX_TRIES" -t "$HEAL_SECONDS" -l "$LOCKOUT_RECOVERY" -p file:- >/dev/null 2>&1 \
@@ -114,16 +125,17 @@ set)
   fi
   AUTH=""; AUTH2=""
   read_props
-  is_policy && [ "$(prop lockoutAuthSet)" = 1 ] || fail "the TPM does not report the policy after setting it"
+  is_policy && [ "$VALUE_lockoutAuthSet" = 1 ] || fail "the TPM does not report the policy after setting it"
   record
   ;;
 clear)
-  [ "$(prop lockoutAuthSet)" = 1 ] || fail "the lockout authorization is empty: run --set first (it sets one), then --clear"
-  [ "$(prop TPM2_PT_LOCKOUT_COUNTER)" != 0 ] || { say "no failed try is counted; nothing to clear"; record; exit 0; }
+  [ "$VALUE_lockoutAuthSet" = 1 ] || fail "the lockout authorization is empty: run --set first (it sets one), then --clear"
+  [ "$VALUE_TPM2_PT_LOCKOUT_COUNTER" != 0 ] || { say "no failed try is counted; nothing to clear"; record; exit 0; }
   ask_current
   printf '%s' "$AUTH" | tpm2_dictionarylockout -Q -c -p file:- >/dev/null 2>&1 \
     || fail "the TPM refused: a wrong lockout authorization (the lockout hierarchy is now blocked for its recovery time), or it was already blocked. Nothing was cleared"
   AUTH=""
+  read_props
   record
   ;;
 esac
