@@ -520,13 +520,22 @@ because the image carries the script, under `/usr/lib/regalia-kms/deploy` (`buil
 it requires (`image/packages.txt:44-45`). On the host (the login is root, 2.7):
 
 ```sh
-cd /usr/lib/regalia-kms                      # the image's own copy of the repository
-deploy/baremetal/tpm-lockout.sh --status     # BEFORE: record the block; exit 1 is expected here
-deploy/baremetal/tpm-lockout.sh --set
-deploy/baremetal/tpm-lockout.sh --status; echo "exit $?"     # AFTER: must be exit 0
+cd /usr/lib/regalia-kms                          # the image's own copy of the repository
+before=$(deploy/baremetal/tpm-lockout.sh --status)   # BEFORE: exit 1 is expected here; the output is kept for the check
+printf '%s\n' "$before"
+case "$before" in                                 # --set runs only on the NO line below; anything else stops
+  *"lockout authorization set   : NO"*)
+    deploy/baremetal/tpm-lockout.sh --set
+    deploy/baremetal/tpm-lockout.sh --status; echo "exit $?"     # AFTER: must be exit 0
+    ;;
+  *)
+    echo "STOP: the first --status does not say 'lockout authorization set   : NO'; --set was not run. Do not run --set or --clear with the value of 1.8; record the block and bring it to the maintainers."
+    ;;
+esac
 ```
 
-The first --status must say `lockout authorization set   : NO`. If it says `yes` and this step has
+The first --status must say `lockout authorization set   : NO`, and the block runs --set only when it does: on anything
+else it prints STOP and nothing reaches the TPM. If it says `yes` and this step has
 not set one yet, 2.1's clear did not take, or somebody set one since: STOP. Do NOT run --set or --clear with the value
 of 1.8: nothing says it is the one this TPM holds, and a wrong attempt costs the recovery time. Record the block, and
 bring it to the maintainers. With none set, --set asks for a NEW one: the owner types the TEST lockout authorization of

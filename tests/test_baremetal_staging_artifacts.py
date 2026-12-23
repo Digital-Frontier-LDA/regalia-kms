@@ -572,6 +572,34 @@ class TheRunSheet(unittest.TestCase):
         runs = [re.search(r"tpm-lockout\.sh (--\w+)", line) for line in self.commands(self.lockout_step())]
         self.assertEqual([run.group(1) for run in runs if run], ["--status", "--set", "--status"])
 
+    def test_the_set_is_guarded_by_the_before_status_no_line(self):
+        # one paste must not be able to reach --set while an authorization is already set: an unguarded block
+        # runs --set straight after the BEFORE --status, before the STOP below the block can be applied, and a
+        # drifted policy then spends one attempt on the existing authorization (its recovery time). The block
+        # captures the first --status, runs --set only under its exact NO line, and stops on anything else.
+        step = self.lockout_step()
+        blocks = re.findall(r"(?ms)^`{3}sh\n(.*?)^`{3}$", step)
+        set_blocks = [b for b in blocks if "tpm-lockout.sh --set" in b]
+        self.assertEqual(len(set_blocks), 1, "exactly one sh block of 2.7a may run --set")
+        lines = set_blocks[0].splitlines()
+        status = [i for i, line in enumerate(lines) if "tpm-lockout.sh --status" in line]
+        seti = [i for i, line in enumerate(lines) if "tpm-lockout.sh --set" in line]
+        self.assertEqual(len(status), 2, "the block runs --status twice: BEFORE and AFTER")
+        self.assertEqual(len(seti), 1, "the block runs --set once")
+        self.assertTrue(status[0] < seti[0] < status[1],
+                        "--set must run after the BEFORE --status and before the AFTER --status")
+        capture = [line for line in lines
+                   if re.match(r"\s*\w+=\$\(deploy/baremetal/tpm-lockout\.sh --status\b", line)]
+        self.assertEqual(len(capture), 1, "the BEFORE --status must be captured into a variable, exactly once")
+        var = re.match(r"\s*(\w+)=", capture[0]).group(1)
+        guard = [i for i, line in enumerate(lines) if re.match(r'\s*case "\$(%s)" in\b' % var, line)]
+        self.assertEqual(len(guard), 1, "--set must be guarded by a case on the captured output")
+        no = [i for i, line in enumerate(lines) if "lockout authorization set   : NO" in line]
+        self.assertTrue(any(guard[0] < i < seti[0] for i in no),
+                        "the NO line must be the branch --set stands under")
+        stop = [line for line in lines[guard[0]:] if "STOP" in line and "1.8" in line]
+        self.assertTrue(stop, "the branch that does not say NO must stop, and name why no value of 1.8 is run")
+
     def test_the_lockout_step_comes_before_any_further_reboot(self):
         step = flat(self.lockout_step())
         self.assertIn("before any further reboot (owner).**", step)
