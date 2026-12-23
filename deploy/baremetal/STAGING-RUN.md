@@ -297,6 +297,17 @@ nothing.
 *Expected:* every line OK, `TEST-rootfs.tar OK`; the checkout at the recorded commit, clean. *Duration:* 5 min. *STOP:* any mismatch —
 do not install from an unverified set, and do not install from a checkout that is not the recorded commit.
 
+**2.3a Confirm this is the staging host (manual stop, until the installer refuses a TEST set itself, bead
+regalia-kms-kk0p).** Nothing in `install-host.sh` refuses this set on a production host (see "Not a production
+artifact" above), so the one guard before the disk is written is the operator's own check. At the console, read the
+server's serial number (`cat /sys/class/dmi/id/product_serial`, as root) and the target disk's serial and size
+(`lsblk -d -o NAME,SERIAL,SIZE,MODEL`), and compare both with the staging host and disk the owner named in the private run record before the day
+(and the server serial recorded at 2.1). A second person, or an agent reading the console output the operator pastes,
+confirms the two pairs match before 2.4 starts, and the run record says who confirmed.
+*Expected:* both serials equal the recorded ones, confirmed by a second reader. *Duration:* 2 min. *STOP:* any
+difference, a serial that reads empty, or no second reader — do not run the installer; this may not be the staging
+host.
+
 **2.4 Install the image (owner-typed passphrase).** From the root of the checkout (the installer makes the
 firmware entry through the checkout's own `bootnext.py`, `install-host.sh:81`, `326`), the set's paths beside
 it:
