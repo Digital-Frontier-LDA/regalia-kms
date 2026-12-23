@@ -69,6 +69,22 @@
 #           refused with no prompt, nothing mapped. EXPECTED FAILURE (regalia-kms-8uuc): today the recovery prompt is
 #           held for it, and the run says so; once it is refused, the test fails until that expectation is flipped.
 #           7b-real: it is plugged in once the real disk's attach has begun; the real disk opens unattended, beside it.
+#   boots 7c-e  A PLANT (regalia-kms-8uuc). The real root is DISPLACED (its LUKS2 UUID changed, restored
+#           after) so the only disk carrying the enrolled UUID is a plant attached second:
+#           (7c) a fresh LUKS2 formatted as the installer does (but for the KDF, which the shape guard does
+#           not check), the attacker's own passphrase typed at the recovery prompt; (7d) the real header
+#           with its data segment's cipher edited to the kernel's pass-through (the checksums recomputed,
+#           e2e/lib/luks2edit.py) and the attacker's data in the segment; (7e) the real header unmodified,
+#           the data garbage. 7c is a STRICT EXPECTED FAILURE of its own, not 7b-plant's (it records
+#           "expected failure: regalia-kms-8uuc: 7c-..."): the plant is the guard's shape, so only
+#           8uuc's identity check could refuse it - it asserts the unsafe outcome (the plant's /var)
+#           and fails loudly when the safe one is observed. 7d is a plain pass: the shape guard refuses the
+#           null cipher before attach, and the test stops the guest there (no key, no attach, no mapping,
+#           no root; no attempt at the peers ended before the refusal, and none gave an ALLOW). 7e is a
+#           plain pass of the accepted residual: the key opens the noise, the mapping's
+#           slave is the plant, and /var is never mounted (denial of service, not a chosen /var): udev does not
+#           call a mapping with no filesystem on it ready, so the initrd waits for it with no limit (#70) and
+#           does not reboot by itself; the test stops the guest once that wait is seen.
 #   boot 8  NO PEER, FOR LONGER THAN ANY DEFAULT TIMEOUT (#70). The peers are unreachable; the client keeps
 #           asking, at the backoff's schedule and past its cap; after 150 s a wrong key only brings the
 #           prompt back (tries=0), and the recovery key still opens: neither systemd-cryptsetup nor the
@@ -506,10 +522,15 @@ fi
 if ! grep -q "^$TEST" <<< "$out" || ! grep -q '^Ran 1 test in ' <<< "$out" || ! grep -qx 'OK' <<< "$out"; then
   echo "unlock-boot-qemu: the boot test did not run"; exit 1
 fi
+# regalia-kms-8uuc: the summary below names boot 7c's recorded expected failure, so its line must have been printed (the
+# verity /usr's boots have no boot 7c)
+if [ "$CASES" != verity ] && ! grep -q '^expected failure: regalia-kms-8uuc: 7c-' <<< "$out"; then
+  echo "unlock-boot-qemu: the expected failure of regalia-kms-8uuc (boot 7c) was not recorded"; exit 1
+fi
 # a boot let through as an expected failure is said again here, so that the summary below does not hide it
 grep '^expected failure: ' <<< "$out" || true
 # The initrd's actual module payload and preload entry must belong to the UKI kernel just booted.
 python3 -BEs e2e/tests/image-esp-content.py "$W/initrd-build" --kernel "$KVER"
 [ "$CASES" = verity ] && { echo "unlock-boot-qemu: the verity /usr's boots passed (enrolment and the installer's firmware entry, an entry with options refused, the proof on every boot, the exporter configured and its mTLS probes (trusted, missing and wrong-CA clients), the unconfigured boot (the exporter skipped, no listener, no start limit), the per-host units started after the reboot and gated without their files (the KMS refusing with no firewall), a wrong usrhash, a tampered block, A/B and the fallback, a broken factory /etc)"; exit 0; }
-echo "unlock-boot-qemu: 17 boots passed (enrolment with the recovery key, an undecryptable credential and the recovery key, unattended through a peer, a forked chain refused by the TPM anchor, an older signed image approved and then retired (refused: the recovery key), an SMBIOS drop-in not acted on, four planted ESP credentials refused (one empty), an SMBIOS command line, no peer for 150 s and the recovery key, the peers back after 150 s and an unattended unlock, a new epoch on the ESP ahead of the anchor and with it, the ESP behind the anchor refused)"
+echo "unlock-boot-qemu: 20 boots passed (enrolment with the recovery key, an undecryptable credential and the recovery key, unattended through a peer, a forked chain refused by the TPM anchor, an older signed image approved and then retired (refused: the recovery key), an SMBIOS drop-in not acted on, four planted ESP credentials refused (one empty), an SMBIOS command line, three plants (the enrolled UUID's only disk a plant: 7c its own passphrase typed, the recorded expected failure of regalia-kms-8uuc - the plant's /var is unsafe - that fails loudly when the safe outcome lands, 7d a header copy with a pass-through cipher refused by the shape guard before attach, 7e an unmodified header copy over noise: the key opens it, the mapping's slave is the plant, /var is never mounted and the initrd waits (denial of service, not a chosen /var)), no peer for 150 s and the recovery key, the peers back after 150 s and an unattended unlock, a new epoch on the ESP ahead of the anchor and with it, the ESP behind the anchor refused)"
 

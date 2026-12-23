@@ -1,0 +1,20 @@
+# q-20 (C2, regalia-kms-r1s.12): PID 1 mounts /run, /dev/shm and /dev (devtmpfs) before loading units
+# (systemd mount-setup.c), and the initrd mounts / as a writable tmpfs (root=tmpfs). Remount all four
+# noexec early in boot so every writable filesystem matches os_probe.py's C2 check alongside /var
+# (uki.py VAR_MOUNT), /efi (generators/regalia-boot-esp) and /tmp (units/tmp.mount.d: mounted later, by its own unit).
+[Unit]
+Description=Regalia KMS: remount writable early mounts noexec (q-20)
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=local-fs.target sysinit.target shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount -o remount,noexec /
+ExecStart=/usr/bin/mount -o remount,noexec /run
+ExecStart=/usr/bin/mount -o remount,noexec /dev/shm
+ExecStart=/usr/bin/mount -o remount,noexec /dev
+
+[Install]
+WantedBy=sysinit.target

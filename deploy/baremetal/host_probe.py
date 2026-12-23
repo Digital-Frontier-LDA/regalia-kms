@@ -134,8 +134,10 @@ PLATFORM AND TPM, measured:
   firewall_default_deny     the table `inet regalia_kms` (deploy/baremetal/firewall.py) is loaded, with its
                             input, output and forward base chains all on policy drop. nftables runs every
                             base chain of a hook, and a drop in any one is final, so no other table's
-                            accept can weaken it. What the table lets through is checked by behaviour:
-                            network_probe.py from each zone (e2e/baremetal-firewall-netns.sh in the lab)
+                            accept can weaken it. The loaded table and the persisted fragment are both what
+                            firewall.py renders from this host's site.json, by nft's own JSON listings.
+                            What the table lets through is checked by behaviour: network_probe.py from
+                            each zone (e2e/baremetal-firewall-netns.sh in the lab)
   token_clients_root_only   every token client tool on
                             PATH is root:root and not executable by group or others, so the KMS user
                             cannot run them, and every process connected to pcscd runs the KMS binary
@@ -149,7 +151,8 @@ ATTESTED, NOT MEASURED (what the OS cannot read; in the signed evidence, deploy/
 
 The KMS unit's sandbox, capabilities and AppArmor confinement (#61) are os_probe.py's too, and so are the
 kernel's sysctl baseline (kernel_sysctl_baseline) and the separate bootstrap and KMS users
-(bootstrap_and_kms_users_separate), regalia-kms-r1s.5. Every os_probe control is in MEASURED, so the signed
+(bootstrap_and_kms_users_separate), regalia-kms-r1s.5, and the absence of any SSH server (sshd_absent; q-20: ABSENT,
+ruled under owner delegation 2026-11-25, regalia-kms-r1s.12). Every os_probe control is in MEASURED, so the signed
 evidence must carry each one (evidence.validate holds its host section to MEASURED exactly).
 
 NOT MEASURED YET: a signed PCR 11 policy on the ROOT DISK. root_disk_tpm_unlocked still requires a
@@ -172,7 +175,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
 import os_probe  # noqa: E402  (the Host and the OS-hardening probes)
-from deploy.baremetal import evidence as evidence_mod  # noqa: E402
+from deploy.baremetal import evidence as evidence_mod, firewall as firewall_mod, sitecfg  # noqa: E402
 
 SECURE_BOOT_VAR = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 DB_VAR = "/sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f"
@@ -1417,23 +1420,141 @@ def token_clients_root_only(host):
     return ok, ("token client tools root-only; %s" % why if ok else why)
 
 
+# The per-host fragment every boot loads (README "Host firewall"; /etc/nftables.d/regalia-kms.nft links here on a verity host)
+PERSISTED_FIREWALL = "/var/lib/regalia-etc/nftables.d/regalia-kms.nft"
+SITE_CONFIG = "/etc/regalia/site.json"
+# What "sh -c" runs in a network namespace of its own, which is gone when the command ends: load one ruleset, then list the
+# table as the kernel holds it. nft reads the ruleset, never this file: a hand parser of nft's text missed a quoted table
+# name, took the word "counter" out of an interface's name and did not see a rule's guards go (regalia-kms-r1s.12).
+NFT_TEXT = 'printf %s "$1" | nft -f - && exec nft -j list table inet regalia_kms'                       # $1: a ruleset
+NFT_FILE = 'nft -c -f "$1" && nft -f "$1" && exec nft -j list table inet regalia_kms'                   # $1: a file's path
+
+
+def _text(value):
+    return json.dumps(value, sort_keys=True)
+
+
+def _unordered(value):
+    """A value of nft -j's, with the elements of every set in one order: a set has none of its own."""
+    if isinstance(value, dict):
+        return {k: sorted((_unordered(e) for e in v), key=_text) if k == "set" and isinstance(v, list) else _unordered(v)
+                for k, v in value.items()}
+    return [_unordered(v) for v in value] if isinstance(value, list) else value
+
+
+def _only_accepts(rule):
+    """Whether a rule is matches and then "accept", and nothing else."""
+    expr = rule.get("expr")
+    return (isinstance(expr, list) and bool(expr) and expr[-1] == {"accept": None}
+            and all(isinstance(e, dict) and set(e) == {"match"} for e in expr[:-1]))
+
+
+def _settled(rules):
+    """A chain's rules, with each unbroken run of plain accepts in one order. Two neighbours that only accept may change
+    places and the chain lets through the same packets, so a site.json whose outbound or time.nts entries were reordered
+    since the ruleset was rendered still matches. No rule ever moves past a drop."""
+    out, accepts = [], []
+    for rule in rules:
+        if _only_accepts(rule):
+            accepts.append(rule)
+            continue
+        out += sorted(accepts, key=_text) + [rule]
+        accepts = []
+    return out + sorted(accepts, key=_text)
+
+
+def _listed(out):
+    """What "nft -j list table" printed, in the form two listings are compared in: handles (the kernel's numbering) and
+    comments left out, everything else kept, known to this function or not. ValueError when it is not such a listing."""
+    chains, rules, others = {}, {}, []
+    try:
+        for item in json.loads(out)["nftables"]:
+            (kind, body), = item.items()
+            if kind == "metainfo":
+                continue
+            body = {k: _unordered(v) for k, v in body.items() if k not in ("handle", "comment")}
+            if kind == "chain":
+                chains[body["name"]] = body
+            elif kind == "rule":
+                rules.setdefault(body["chain"], []).append(body)
+            else:
+                others.append({kind: body})
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError("not an nft -j listing: %r" % error) from None
+    return {"chains": chains, "rules": {name: _settled(held) for name, held in rules.items()}, "others": sorted(others, key=_text)}
+
+
+def _differences(held, wanted):
+    """How a listed table differs from the rendered one, each difference named; [] when they are the same."""
+    found = []
+    if held["others"] != wanted["others"]:
+        found.append("the table itself, or an object in it that is neither a chain nor a rule, is not the rendered one")
+    for name in sorted(set(held["chains"]) | set(wanted["chains"])):
+        if held["chains"].get(name) != wanted["chains"].get(name):
+            found.append("chain %s is %s, rendered %s" % (name, _text(held["chains"].get(name)), _text(wanted["chains"].get(name))))
+    for name in sorted(set(held["rules"]) | set(wanted["rules"])):
+        have, want = held["rules"].get(name, []), wanted["rules"].get(name, [])
+        extra, lacking = [r for r in have if r not in want], [r for r in want if r not in have]
+        found += ["the %s chain holds a rule that is not rendered: %s" % (name, _text(r.get("expr"))) for r in extra]
+        found += ["the %s chain lacks the rendered rule %s" % (name, _text(r.get("expr"))) for r in lacking]
+        if have != want and not extra and not lacking:
+            found.append("the %s chain holds the rendered rules in another order, or one of them twice" % name)
+    return found
+
+
 def firewall(host):
     rc, out = host.run(["nft", "-j", "list", "table", "inet", "regalia_kms"])
     if rc != 0:
         return False, "the table inet regalia_kms is not loaded (nft -f the firewall.py output)"
     try:
         items = json.loads(out).get("nftables", [])
-        chains = {c["chain"].get("hook"): c["chain"] for c in items if "chain" in c}
-        flags = [t["table"].get("flags") for t in items if "table" in t]
+        chains = [c["chain"] for c in items if isinstance(c, dict) and isinstance(c.get("chain"), dict)]
+        flags = [t["table"].get("flags") for t in items if isinstance(t, dict) and isinstance(t.get("table"), dict)]
+        loaded = _listed(out)
     except (ValueError, AttributeError):
         return False, "cannot parse nft -j output"
     # A dormant table still lists its chains, but they are detached from the hooks and filter nothing.
     if any(f and "dormant" in (f if isinstance(f, list) else [f]) for f in flags):
         return False, "inet regalia_kms is loaded but DORMANT: its chains filter nothing (nft add table inet regalia_kms '{ flags ; }')"
-    bad = [h for h in ("input", "output", "forward") if (chains.get(h) or {}).get("policy") != "drop"]
+    bad = [h for h in ("input", "output", "forward")
+           if not any(c.get("hook") == h for c in chains) or any(c.get("hook") == h and c.get("policy") != "drop" for c in chains)]
     if bad:
         return False, "inet regalia_kms is loaded, but %s %s not on policy drop" % (", ".join(bad), "is" if len(bad) == 1 else "are")
-    return True, "inet regalia_kms loaded; input, output and forward default to drop"
+    # The loaded table, and the fragment on /var that every boot reloads, must BE what firewall.py renders from this host's
+    # site configuration: no TCP :22 (a host enrolled before q-20 keeps its old rule in both until the fragment is rendered
+    # again), and no way out but the declared destinations. nft lists all three, so nft does the reading.
+    text = host.read(SITE_CONFIG)
+    if text is None:
+        return False, "%s cannot be read: the ruleset this host should hold is unknown" % SITE_CONFIG
+    try:
+        rendered = firewall_mod.render(sitecfg.parse(text))
+    except sitecfg.InvalidSite as error:
+        return False, "%s is refused, so the ruleset this host should hold is unknown: %s" % (SITE_CONFIG, error)
+    rc, out = host.run(["unshare", "--net", "/bin/sh", "-c", NFT_TEXT, "sh", rendered])
+    try:
+        wanted = _listed(out) if rc == 0 else None
+    except ValueError:
+        wanted = None
+    if wanted is None:
+        return False, "nft does not load and list, in a network namespace of its own, the ruleset firewall.py renders from %s" % SITE_CONFIG
+    again = "render, load and persist the fragment again (README, Host firewall)"
+    differences = _differences(loaded, wanted)
+    if differences:
+        return False, "the loaded inet regalia_kms is not what firewall.py renders from %s: %s; %s" % (SITE_CONFIG, "; ".join(differences), again)
+    rc, out = host.run(["unshare", "--net", "/bin/sh", "-c", NFT_FILE, "sh", PERSISTED_FIREWALL])
+    try:
+        persisted = _listed(out) if rc == 0 else None
+    except ValueError:
+        persisted = None
+    if persisted is None:
+        return False, ("nft refuses the persisted ruleset %s, or it leaves no table inet regalia_kms: the next boot would have no filter; %s"
+                       % (PERSISTED_FIREWALL, again))
+    differences = _differences(persisted, wanted)
+    if differences:
+        return False, "the persisted ruleset %s, which the next boot loads, is not what firewall.py renders from %s: %s; %s" % (
+            PERSISTED_FIREWALL, SITE_CONFIG, "; ".join(differences), again)
+    return True, ("inet regalia_kms loaded; input, output and forward default to drop; the loaded table and the persisted %s are both "
+                  "what firewall.py renders from %s (no TCP :22, no undeclared destination)" % (PERSISTED_FIREWALL, SITE_CONFIG))
 
 
 PROBES = dict(os_probe.PROBES, uefi_boot=uefi_boot, secure_boot_enabled=secure_boot, secure_boot_db_has_image_cert=secure_boot_db,

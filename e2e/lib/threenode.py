@@ -340,7 +340,12 @@ _SYNC_ERROR_CLASSES = ("OSError", "ValueError", "TimeoutError", "ConnectionError
                        # sync.py:704's `type(failure).__name__` from its `except (OSError, ValueError)` transport
                        # (the socket classes a transport raises, named instead of measured by length)
 _SYNC_EVENT_KINDS = ("sync-apply", "sync-heartbeat", "pull")   # the event names that reach a DENY (node.py's RoundLog)
-_SYNC_UNITS = tuple(UNIT_PREFIX + n + "-sync" for n in NAMES)  # the units this diagnostic reads
+# the unit names this fixed vocabulary renders (as the unit prefix on systemd's lines and as the unit on the job
+# line): every node's sync and admission units — the teardown diagnostic renders the sync units' journals, the
+# scenario-failure handler renders the admission units' too. The admission journals carry the service's own
+# free-form refusal and audit lines, which match no template and are counted; only systemd's lifecycle lines for
+# the unit render.
+_JOURNAL_UNITS = tuple(UNIT_PREFIX + n + suffix for n in NAMES for suffix in ("-sync", "-admission"))
 _SYSTEMD_EXIT_CODES = ("exited", "killed", "dumped")
 _SYSTEMD_STATUS_WORDS = ("SUCCESS", "FAILURE")                # a clean exit's `status=N/WORD`
 _SYSTEMD_SIGNALS = ("KILL", "TERM", "ABRT", "SEGV", "BUS", "FPE", "ILL", "QUIT", "ALRM")   # a killed/dumped `signal=WORD`
@@ -375,13 +380,14 @@ def _ncap(words):
 # Every fixed-vocabulary value a template capture may hold: a member of one of the enumerations above, or digits
 # (checked separately in _journal_value_ok). Derived from the same tuples the patterns use, so the two cannot drift.
 _FIXED_JOURNAL_VALUES = (
-    set(_SYNC_NODE_IDS) | set(_SYNC_STATES) | set(_SYNC_ERROR_CLASSES) | set(_SYNC_EVENT_KINDS) | set(_SYNC_UNITS)
+    set(_SYNC_NODE_IDS) | set(_SYNC_STATES) | set(_SYNC_ERROR_CLASSES) | set(_SYNC_EVENT_KINDS) | set(_JOURNAL_UNITS)
     | set(_SYSTEMD_EXIT_CODES) | set(_SYSTEMD_STATUS_WORDS) | set(_SYSTEMD_SIGNALS)
     | set(_SYSTEMD_RESULTS) | set(_SYSTEMD_JOB_OUTCOMES) | set(_SITE_SHAPES) | set(_SITE_PROFILES) | {"none"})
 
-# the optional unit prefix on systemd's per-unit lines (journalctl -o cat, scoped to the sync unit already): the
-# sync unit's name, an optional '.service', a colon and a space — or nothing
-_UNIT_PREFIX = r"(?:" + _ncap(_SYNC_UNITS) + r"(?:\.service)?\:\ )?"
+# the optional unit prefix on systemd's per-unit lines (journalctl -o cat, scoped to the unit already): one of the
+# journal units' names (_JOURNAL_UNITS: the sync and the admission units), an optional '.service', a colon and a
+# space — or nothing
+_UNIT_PREFIX = r"(?:" + _ncap(_JOURNAL_UNITS) + r"(?:\.service)?\:\ )?"
 
 
 def _journal_value_ok(value):
@@ -435,7 +441,7 @@ _JOURNAL_TEMPLATES = (
                 + r" host and the manifest is " + _cap(_SITE_PROFILES)
                 + r": the site's boot mesh is accepted only under the profile it is for$"),
      "REFUSED: the site configuration is for a %s host and the manifest is %s: the site's boot mesh is accepted only under the profile it is for"),
-    # systemd's lines for the unit (journalctl -o cat; the unit prefix, when present, is one of the sync units).
+    # systemd's lines for the unit (journalctl -o cat; the unit prefix, when present, is one of the journal units).
     # NOT templated: the Starting/Started/Stopping/Stopped lines. Their text after the verb is the unit's
     # Description — and these transient units set none, so it is the COMMAND LINE (a path, arguments): not a
     # fixed-vocabulary value, so they are withheld. The old allowlist bounded that text with a sentence cap and
@@ -456,7 +462,7 @@ _JOURNAL_TEMPLATES = (
      "Deactivated successfully."),
     # systemd's job line: `Job for <unit>.service failed.` (the follow-on "See systemctl status ... for details."
     # names a command and is a separate line: withheld)
-    (re.compile(r"^Job for " + _cap(_SYNC_UNITS) + r"\.service " + _cap(_SYSTEMD_JOB_OUTCOMES) + r"\.$"),
+    (re.compile(r"^Job for " + _cap(_JOURNAL_UNITS) + r"\.service " + _cap(_SYSTEMD_JOB_OUTCOMES) + r"\.$"),
      "Job for %s.service %s."),
 )
 
@@ -494,6 +500,84 @@ def render_journal(text):
     if lines:
         parts.append("%d lines withheld" % withheld)
     return "\n".join(parts)
+
+
+# The heartbeat events of a node's sync trail (beat_events): the same rule as the journal — an event is shown only
+# as a re-rendering from a fixed template, every value checked against the fixed vocabulary before it is used. An
+# event whose event name or outcome is not one of the names the code writes (beat.py's and node.py's trail writes,
+# owner.py's) is withheld as a whole; its "reason" — free text, carrying a peer's refusal verbatim — is never shown,
+# only counted. The event names the nodes write to the sync trail: beat.py:199 and :232 and node.py:1211 trail
+# beat-propose (ALLOW, DENY); owner.py:83 trails owner-beat-propose (ALLOW) and owner.py:99-101 trail owner-beat
+# (DENY, ALLOW). No beat-sign answer trails: sync.py records no trail event for it.
+_BEAT_EVENTS = ("beat-propose", "owner-beat", "owner-beat-propose")
+_BEAT_OUTCOMES = ("ALLOW", "DENY")
+# the last N events per node shown (the failure handler's print, as before)
+_BEAT_LAST = 8
+
+
+def _beat_count_ok(value):
+    """epoch and sequence as a count: a non-negative int, bounded to the journal vocabulary's digit bound (a bool is
+    an int subclass — not a count)."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9999999999
+
+
+def render_beat_event(event):
+    """One heartbeat event as a fixed-vocabulary line, or None — withheld as a whole. Only `event` and `outcome`,
+    each a member of the fixed tuples above; `epoch` and `sequence`, each a non-negative int (not a bool) in bounds;
+    and `subject`, one of the fixture's node names. No other field is read and no other text is shown: `reason`
+    (a refusal carrying a peer's own words) and every unknown field are the free text the vocabulary exists to
+    withhold."""
+    if not isinstance(event, dict):
+        return None
+    name = event.get("event")
+    outcome = event.get("outcome")
+    if not isinstance(name, str) or name not in _BEAT_EVENTS:
+        return None
+    if not isinstance(outcome, str) or outcome not in _BEAT_OUTCOMES:
+        return None
+    parts = [name, outcome]
+    for count in ("epoch", "sequence"):
+        value = event.get(count)
+        if _beat_count_ok(value):
+            parts.append("%s=%d" % (count, value))
+    subject = event.get("subject")
+    if isinstance(subject, str) and subject in NAMES:
+        parts.append("subject=%s" % subject)
+    return " ".join(parts)
+
+
+def render_beat_events(cluster):
+    """Every node's heartbeat events as a fixed-vocabulary block, for the scenario-failure handler's print. Reads
+    and renders PER NODE, each node under its own guard, so a trail that cannot be read shows "unavailable: <type
+    name>" for that node only — the other nodes' events stand (as sync_diagnostics isolates a node's unreadable
+    journal). Each shown event is one of the fixed templates above; an event whose event or outcome is not in the
+    fixed tuples is withheld as a whole and counted ("<N> events withheld"), and every "reason" is counted
+    ("<N> reasons withheld"), never shown — a refusal there carries a peer's free text, the same text the journal
+    vocabulary withholds by design. The last _BEAT_LAST events per node, as the handler showed before."""
+    blocks = []
+    for name in sorted(cluster.nodes):
+        try:
+            events = cluster.beat_events([name], last=_BEAT_LAST).get(name) or []
+        except Exception as error:               # noqa: BLE001 - one node's trail costs only that node
+            blocks.append("----- %s heartbeat events\nunavailable: %s" % (name, type(error).__name__))
+            continue
+        if not isinstance(events, list):
+            events = []
+        lines, withheld, reasons = [], 0, 0
+        for event in events:
+            if isinstance(event, dict) and "reason" in event:
+                reasons += 1
+            rendered = render_beat_event(event)
+            if rendered is None:
+                withheld += 1
+            else:
+                lines.append(rendered)
+        parts = list(lines)
+        if events:
+            parts.append("%d events withheld" % withheld)
+            parts.append("%d reasons withheld" % reasons)
+        blocks.append("----- %s heartbeat events\n%s" % (name, "\n".join(parts)))
+    return "\n\n".join(blocks)
 
 
 def _state_value_ok(value):
@@ -2946,13 +3030,15 @@ class Cluster:
                   *[a for p in props for a in ("-p", p)], *args, check=False,
                   **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}))
 
-    def journal(self, name, service, lines=40, timeout=None):
-        """A bounded tail of a node's unit journal (the same call _run and the scenario's failure print use; `timeout`
-        only when the caller is the failure diagnostic: a journalctl that hangs there must end as that node's
-        diagnostics unavailable, never hold the teardown)."""
+    def journal(self, name, service, lines=40, timeout=None, *, check=False):
+        """A bounded tail of a node's unit journal. `timeout` and `check` are for the two failure diagnostics
+        (sync_diagnostics and the theft scenario's failure handler): a journalctl that hangs or exits non-zero there
+        must end as that node's diagnostics unavailable, never hold the teardown or read as an empty journal. With
+        `check` the RuntimeError sh raises quotes the command's stdout and stderr, so such a caller shows its type
+        only. Every other caller takes what stdout holds, whatever the exit code."""
         kw = {"timeout": timeout} if timeout is not None else {}
         return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat",
-                  check=False, **kw).stdout
+                  check=check, **kw).stdout
 
     def sync_diagnostics(self, lines=40):
         """regalia-kms-mxx9: what each node's regalia-sync looked like at the run's end, for a run that failed: its
@@ -2960,8 +3046,8 @@ class Cluster:
         rendered as a fixed-vocabulary line (render_journal). Nothing here can hold key material — the unit list is
         closed (no environment, command line or arguments) and every journal line is either mapped to a known template
         and re-rendered from it, or withheld and counted. Each node's part is read on its own (one node's subprocess
-        failing — a hang that ends as a timeout, or a missing unit — ends as that node's 'diagnostics unavailable'
-        and leaves the other nodes' output, so the node that is up is still read). Returns {node: {"state":
+        failing — a hang that ends as a timeout, or a journalctl that exits non-zero — ends as that node's
+        'diagnostics unavailable' and leaves the other nodes' output, so the node that is up is still read). Returns {node: {"state":
         {property: value} or None, "journal": <rendered tail> or the unavailable note}}."""
         def unavailable(error):                      # the type only: an exception's text can hold journal bytes
             return "diagnostics unavailable: %s" % type(error).__name__
@@ -2973,7 +3059,7 @@ class Cluster:
             except Exception:                        # noqa: BLE001 - be made leaves that node's state None, and the
                 pass                                 # journal still reads (a hang, a missing unit, a failed decode)
             try:
-                journal = render_journal(self.journal(name, "sync", lines, timeout=30))
+                journal = render_journal(self.journal(name, "sync", lines, timeout=30, check=True))
             except Exception as error:               # noqa: BLE001 - one node's failure never costs the others'
                 journal = unavailable(error)
             info[name] = {"state": state, "journal": journal}
@@ -3137,6 +3223,35 @@ class Cluster:
             return []
         return [json.loads(line) for line in found[0].read_text().splitlines() if line.strip()]
 
+    def _trail_lines(self, name, trail):
+        """The node's trail as it is now, line for line: audit_complete's read, a method so the receipt's fresh read
+        re-reads it the same way."""
+        path = self._trail_path(name, trail)
+        return path.read_bytes().splitlines(keepends=True) if path.exists() else []
+
+    def _head_text(self, name, trail):
+        """The shipper's head file for the node's trail, as cmd/regalia-audit-ship's writeHead writes it: a method so
+        the receipt's read of it is one read the scenario may record (the order the fix stands on: the head file is
+        read BEFORE the collector's stream is re-read)."""
+        return (self.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).read_text()
+
+    def _event_problem(self, i, line, event, previous):
+        """What is wrong with the collector's event i against the trail's line: its position (i+1), its chain to
+        `previous` (GENESIS for the first), the line it names by its SHA-256, and a DENY held as anything else. None
+        when it is the line. One copy for every read of a stream: the check's first read and the receipt's fresh one."""
+        detail = event.get("detail") or {}
+        # the type as well: Python's == folds true into 1 and 1.0 into 1, so an event holding its sequence as true
+        # (or 1.0) would == the integer the position names, although it is another JSON value
+        if type(event.get("sequence")) is not int or event.get("sequence") != i + 1:
+            return "event %d carries sequence %r" % (i, event.get("sequence"))
+        if event.get("previous_hash") != previous:
+            return "event %d does not chain to %s" % (i, "the one before" if i else "genesis")
+        if detail.get("line_sha256") != hashlib.sha256(line).hexdigest():
+            return "line %d: the collector holds another line" % i
+        if json.loads(line).get("outcome") == "DENY" and event.get("decision") != "deny":
+            return "line %d is a DENY the collector holds as %r" % (i, event.get("decision"))
+        return None
+
     GENESIS = "sha256:" + "0" * 64            # internal/audit: the previous hash of a stream's first event
 
     def receipt(self, name, trail, sequence):
@@ -3158,22 +3273,22 @@ class Cluster:
         with urllib.request.urlopen(request, context=context, timeout=10) as answer:
             return json.loads(answer.read())
 
-    def _receipt_problem(self, name, trail, lines, stream):
-        """What is wrong at position len(lines) of the node's stream (the SNAPSHOT's end, audit_complete) as its receipt
-        states it, or None: the signature (Ed25519 over internal/audit.ReceiptPreimage, with the receipt key) and what it
-        names, the collector's event there, the snapshot's last line and the running line chain over the snapshot,
-        recomputed here; and the shipper's head file, naming at least that many lines committed (it goes on shipping)."""
-        import ssl
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.exceptions import InvalidSignature
-        n = len(lines)
-        try:
-            got = self.receipt(name, trail, n)
-        except OSError as failure:
-            return "no receipt for the head (%s)" % failure
+    def _line_chain(self, lines):
+        """The running digest the collector signs into its receipts: over the trail's lines, each by its SHA-256
+        (newline included), the first from all zeros (internal/audit's LineChain over LineChainStart)."""
         chain = "0" * 64
         for line in lines:
             chain = hashlib.sha256(bytes.fromhex(chain) + hashlib.sha256(line).digest()).hexdigest()
+        return chain
+
+    def _receipt_check(self, name, trail, got, position, line, event, chain, signature_problem):
+        """What is wrong with the collector's receipt `got` at `position`, or None: its signature (Ed25519 over
+        internal/audit.ReceiptPreimage, under the receipt key), and what it names: the position, the collector's event
+        there, the trail's line by its SHA-256, and the running line chain up to there. `signature_problem` is the
+        message when the signature fails, so each use keeps its own words."""
+        import ssl
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.exceptions import InvalidSignature
         identity = hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.audit_dir / "shipper.pem").read_text())).hexdigest()
         preimage = "\n".join(["regalia.collector.receipt/v1", identity, "e2e3-%s.%s" % (name, trail), str(got.get("sequence")),
                               got.get("event_hash", ""), got.get("line_sha256", ""), got.get("line_chain", "")]).encode()
@@ -3181,17 +3296,81 @@ class Cluster:
         try:
             key.verify(bytes.fromhex(got.get("signature", "")), preimage)
         except (InvalidSignature, ValueError):
-            return "the head receipt's signature does not verify under the receipt key"
-        want = (n, stream[n - 1].get("hash"), hashlib.sha256(lines[-1]).hexdigest(), chain)
+            return signature_problem
+        want = (position, event.get("hash"), hashlib.sha256(line).hexdigest(), chain)
         if (got.get("sequence"), got.get("event_hash"), got.get("line_sha256"), got.get("line_chain")) != want:
-            return "the receipt at %d names %r, not %r" % (n, got, want)
+            return "the receipt at %d names %r, not %r" % (position, got, want)
+        return None
+
+    def _receipt_problem(self, name, trail, lines, stream):
+        """What is wrong at position len(lines) of the node's stream (the SNAPSHOT's end, audit_complete) as its receipt
+        states it, or None: the signature (Ed25519 over internal/audit.ReceiptPreimage, with the receipt key) and what it
+        names, the collector's event there, the snapshot's last line and the running line chain over the snapshot,
+        recomputed here; and the shipper's head file, naming at least that many lines committed (it goes on shipping).
+        A head ahead of the stream we were given is either a real gap, or the shipper's own commit landing between our
+        two reads (regalia-kms-7co: the shipper ships on its own clock, and its head file follows its commit): it is
+        judged against a FRESH re-read of the collector's stream, taken AFTER the head file — the only reading the head
+        may lawfully outgrow, because the shipper writes its head only after the collector has committed the line
+        (cmd/regalia-audit-ship's writeHead counts the last event the collector accepted). The lines the fresh read
+        holds new are judged like the others, and the head's position must carry the collector's signature, as the
+        snapshot's end does. The fresh read is the first read's continuation: one that no longer begins with it is a
+        collector that rewrote its committed stream between the reads, not one that grew it."""
+        n = len(lines)
         try:
-            head = json.loads((self.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).read_text())
+            got = self.receipt(name, trail, n)
+        except OSError as failure:
+            return "no receipt for the head (%s)" % failure
+        problem = self._receipt_check(name, trail, got, n, lines[-1], stream[n - 1], self._line_chain(lines),
+                                      "the head receipt's signature does not verify under the receipt key")
+        if problem:
+            return problem
+        try:
+            head = json.loads(self._head_text(name, trail))
         except (OSError, ValueError) as failure:
             return "the shipper's head file cannot be read (%s)" % failure
-        if not isinstance(head.get("committed"), int) or not n <= head["committed"] <= len(stream):
-            return "the shipper's head file says %r committed: not between the snapshot's %d and the collector's %d" % (
-                head.get("committed"), n, len(stream))
+        # type, not isinstance: isinstance(True, int) is True in Python, so a head file holding "committed": true
+        # would pass the type check and be judged as the integer 1
+        if type(head.get("committed")) is not int or head["committed"] < n:
+            # the head below the snapshot: the shipper claims fewer commits than the collector has signed for; a fresh
+            # re-read would only grow the stream and cannot save it, so it fails as read.
+            return "the shipper's head file says %r committed: below the snapshot's %d" % (head.get("committed"), n)
+        if head["committed"] > len(stream):
+            # the head ahead of the stream we were given: re-read the stream AFTER the head file, and the head must sit
+            # between the snapshot and THAT read. Only here is a re-read needed: with the head at or below the first
+            # read, it already is, and any later, larger read of the same append-only stream only widens the room.
+            first, stream = stream, self.audit_stream(name, trail)   # the fresh read, taken AFTER the head file
+            # the fresh read is the first read's continuation (one collector, one append-only stream): a fresh read that
+            # no longer begins with it is a collector that rewrote its committed stream between the reads, not one that
+            # grew it — and every new event below is judged against the earlier ones, so the prefix must stand as held.
+            # by canonical JSON, not ==: Python's == folds true into 1 and 1.0 into 1, so a prefix holding an integer
+            # field as true (or 1.0) would == the one it rewrote, although it is another line of the stream
+            if [json.dumps(event, sort_keys=True, separators=(",", ":")) for event in stream[:len(first)]] != \
+               [json.dumps(event, sort_keys=True, separators=(",", ":")) for event in first]:
+                return "the collector's fresh read no longer begins with the %d events it held: it was rewritten" % len(first)
+            before = len(first)                       # the first read's length: the new events are at and after it
+            if head["committed"] > len(stream):
+                return "the shipper's head file says %r committed: not between the snapshot's %d and the collector's fresh read of %d" % (
+                    head.get("committed"), n, len(stream))
+            # the lines the fresh stream holds past the first read are judged like the others: position, chain to the one
+            # before, the line it names by its SHA-256, each DENY a deny. Never skipped. Against the TRAIL AS IT IS NOW,
+            # as problems() judges with its own re-read: the snapshot may lawfully sit behind the collector.
+            trail_now = self._trail_lines(name, trail)
+            if len(stream) > len(trail_now):
+                return "the collector holds %d events, the trail only %d lines" % (len(stream), len(trail_now))
+            for i in range(before, len(stream)):
+                problem = self._event_problem(i, trail_now[i], stream[i], stream[i - 1].get("hash") if i else self.GENESIS)
+                if problem:
+                    return problem
+            # the head claims a commit past the first read (it is past it: head > len(first) = before): the collector
+            # must have signed for it, as it signed for the snapshot's end — a head the collector would not sign for is a
+            # gap, not a race.
+            try:
+                got = self.receipt(name, trail, head["committed"])
+            except OSError as failure:
+                return "no receipt for the head (%s)" % failure
+            return self._receipt_check(name, trail, got, head["committed"], trail_now[head["committed"] - 1],
+                                       stream[head["committed"] - 1], self._line_chain(trail_now[:head["committed"]]),
+                                       "the head receipt at %d does not verify under the receipt key" % head["committed"])
         return None
 
     def audit_complete(self, timeout=180, trails=None):
@@ -3221,10 +3400,7 @@ class Cluster:
         for name in self.nodes:
             self._ship_start(name)
 
-        def read(name, trail):
-            path = self._trail_path(name, trail)
-            return path.read_bytes().splitlines(keepends=True) if path.exists() else []
-        snapshot = {(name, trail): read(name, trail) for name in self.nodes for trail in per_node[name]}
+        snapshot = {(name, trail): self._trail_lines(name, trail) for name in self.nodes for trail in per_node[name]}
 
         def problems(receipts=False):
             wrong = {}
@@ -3235,7 +3411,7 @@ class Cluster:
                         wrong[(name, trail)] = "the trail was never written"
                         continue
                     stream = self.audit_stream(name, trail)
-                    now = read(name, trail)
+                    now = self._trail_lines(name, trail)
                     if now[:len(lines)] != lines:
                         wrong[(name, trail)] = "the trail no longer begins with the %d lines it held: it was rewritten" % len(lines)
                         continue
@@ -3246,19 +3422,13 @@ class Cluster:
                     if len(stream) > len(now):
                         wrong[(name, trail)] = "the collector holds %d events, the trail only %d lines" % (len(stream), len(now))
                         continue
+                    problem = None
                     for i, (line, event) in enumerate(zip(now, stream)):
-                        detail = event.get("detail") or {}
-                        if event.get("sequence") != i + 1:
-                            wrong[(name, trail)] = "event %d carries sequence %r" % (i, event.get("sequence"))
-                        elif event.get("previous_hash") != (stream[i - 1].get("hash") if i else self.GENESIS):
-                            wrong[(name, trail)] = "event %d does not chain to %s" % (i, "the one before" if i else "genesis")
-                        elif detail.get("line_sha256") != hashlib.sha256(line).hexdigest():
-                            wrong[(name, trail)] = "line %d: the collector holds another line" % i
-                        elif json.loads(line).get("outcome") == "DENY" and event.get("decision") != "deny":
-                            wrong[(name, trail)] = "line %d is a DENY the collector holds as %r" % (i, event.get("decision"))
-                        else:
-                            continue
-                        break
+                        problem = self._event_problem(i, line, event, stream[i - 1].get("hash") if i else self.GENESIS)
+                        if problem:
+                            break
+                    if problem:
+                        wrong[(name, trail)] = problem
                     else:
                         if receipts:
                             problem = self._receipt_problem(name, trail, lines, stream)

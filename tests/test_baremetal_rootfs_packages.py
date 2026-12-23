@@ -20,7 +20,8 @@ NOT_IMAGE_UNITS = {"regalia-sops-kms.service"}          # a workload-host sideca
 SECTIONS = ("roots", "packages", "built", "upstream", "imported-not-run", "not-on-host")
 
 CALL = re.compile(r"""(?:\brun|\bsh|_run|subprocess\.run|subprocess\.check_output|subprocess\.Popen|self\.run|self\._run|check_output|Popen|_efibootmgr)\(\s*\[\s*["']([^"'\s]+)["']""")
-ABSOLUTE = re.compile(r"""["'](/usr/s?bin/[A-Za-z0-9_.+-]+|/s?bin/[A-Za-z0-9_.+-]+|/usr/lib/systemd/systemd-[A-Za-z0-9_-]+)["']""")
+ABSOLUTE = re.compile(r"""["'](/usr/(?:local/)?s?bin/[A-Za-z0-9_.+-]+|/s?bin/[A-Za-z0-9_.+-]+|/usr/lib/systemd/systemd-[A-Za-z0-9_-]+"""
+                      r"""|/usr/lib(?:exec)?/openssh/[A-Za-z0-9_-]+)["']""")
 TPM2 = re.compile(r"""["']tpm2_[a-z]""")
 EXEC = re.compile(r"^\s*Exec[A-Za-z]*=[-+!@:|]*(/\S+)")
 
@@ -172,6 +173,31 @@ class TheHostsPackages(unittest.TestCase):
         found = unit_executables()
         missing = {e: sorted(u) for e, u in found.items() if not provides(self.provided, e, by_name=False)}
         self.assertEqual(missing, {}, "executables the units name that no [packages] line provides")
+
+    def test_every_path_the_probe_wants_absent_is_declared_not_run(self):
+        """os_probe's sshd_absent names these paths to prove they are NOT in the image: each one is declared
+        [imported-not-run], none is provided, and the scan sees each, so a path added to the probe is declared too."""
+        from deploy.baremetal import os_probe
+        absent = set(os_probe.SSHD_BINARIES)
+        self.assertEqual(sorted(absent - self.not_run), [], "a path sshd_absent wants absent that [imported-not-run] does not declare")
+        self.assertEqual(sorted(absent & self.provided), [], "a path sshd_absent wants absent that a package line provides")
+        self.assertEqual(sorted(absent - set(commands({"os_probe"}))), [], "a path the scan does not see")
+
+    def test_every_mount_the_probe_wants_noexec_is_made_so_by_the_image(self):
+        """os_probe's sshd_absent fails on any writable mount without noexec. Each one a production host has is mounted
+        noexec by the image: by the remount unit, whose program a package provides, by a drop-in of the mount's own
+        unit, by the kernel command line, or by the ESP's generator."""
+        from deploy.baremetal import uki
+        with open(os.path.join(BASE, "units", "regalia-mount-noexec.service")) as f:
+            remounts = re.findall(r"^ExecStart=(\S+) -o remount,noexec (\S+)$", f.read(), re.M)
+        self.assertEqual(sorted(mount for _, mount in remounts), ["/", "/dev", "/dev/shm", "/run"])
+        self.assertEqual({program for program, _ in remounts}, {"/usr/bin/mount"})
+        self.assertIn("/usr/bin/mount", self.provided)
+        with open(os.path.join(BASE, "units", "tmp.mount.d", "noexec.conf")) as f:       # Debian 13's own tmpfs on /tmp
+            self.assertRegex(f.read(), r"(?m)^Options=(\S+,)?noexec(,|$)")
+        self.assertRegex(uki.VAR_MOUNT, r"^systemd\.mount-extra=\S+:/var:\S+,noexec$")
+        with open(os.path.join(BASE, "generators", "regalia-boot-esp")) as f:
+            self.assertRegex(f.read(), r"(?m)^Options=(\S+,)?noexec(,|$)")
 
     def test_every_third_party_import_has_a_package(self):
         missing = {t: sorted(m) for t, m in self.third.items() if "py:" + t not in self.provided}
