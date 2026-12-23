@@ -71,6 +71,10 @@ profile regalia-kms {
   # revoked_serials_path            internal/auth/revocation.go (re-read while running)
   /etc/regalia-kms/ r,
   /etc/regalia-kms/** r,
+  # on the verity image /etc/regalia-kms links to this host's directory on /var (units/00-regalia-etc.tmpfiles.conf),
+  # the name AppArmor checks
+  /var/lib/regalia-etc/regalia-kms/ r,
+  /var/lib/regalia-etc/regalia-kms/** r,
 
   # ---- PINs ----
   # pin_paths: the credentials systemd decrypted for this unit (LoadCredentialEncrypted=), opened
@@ -182,7 +186,11 @@ profile regalia-kms {
   audit deny /dev/tpmrm* rwklx,
   # Nor reads a sealed blob, nor changes its own configuration or binary.
   audit deny /etc/credstore.encrypted/** rwklx,
+  # the same sealed blobs, the name the link resolves to on the verity image (units/00-regalia-etc.tmpfiles.conf)
+  audit deny /var/lib/regalia-etc/credstore.encrypted/** rwklx,
   audit deny /etc/regalia-kms/** wkl,
+  # the same configuration, the name the link resolves to on the verity image (units/00-regalia-etc.tmpfiles.conf)
+  audit deny /var/lib/regalia-etc/regalia-kms/** wkl,
   # Nor writes its own admission: only the lease service says whether this node may serve.
   audit deny /run/regalia/** wkl,
   audit deny /usr/sbin/** wkl,
