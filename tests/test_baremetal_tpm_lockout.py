@@ -18,20 +18,21 @@ SCRIPT = ROOT / "deploy" / "baremetal" / "tpm-lockout.sh"
 TEST_AUTH = "lockout-auth-for-this-test-0001"
 
 
-def getcap(auth=0, max_auth_fail="0x20", drop_auth_line=False):
+def getcap(auth=0, max_auth_fail="0x20", in_lockout=0, lockout_counter="0x0", drop_auth_line=False):
     """What tpm2_getcap properties-variable prints of a TPM with the policy (tests/test_baremetal_host_probe.py's
-    GETCAP captured the same shape from a software TPM): `auth` for lockoutAuthSet, or no line for it at all."""
+    GETCAP captured the same shape from a software TPM): `auth` for lockoutAuthSet, or no line for it at all; the
+    values go in verbatim, so a malformed one (a trailing word, a lone quote, a sign) can be planted."""
     lines = (
         "TPM2_PT_PERMANENT:\n"
         "  ownerAuthSet:              0\n"
-        "  lockoutAuthSet:            %d\n"
-        "  inLockout:                 0\n"
+        "  lockoutAuthSet:            %s\n"
+        "  inLockout:                 %s\n"
         "  disableClear:              0\n"
         "TPM2_PT_HR_NV_INDEX: 0x0\n"
-        "TPM2_PT_LOCKOUT_COUNTER: 0x0\n"
+        "TPM2_PT_LOCKOUT_COUNTER: %s\n"
         "TPM2_PT_MAX_AUTH_FAIL: %s\n"
         "TPM2_PT_LOCKOUT_INTERVAL: 0x258\n"
-        "TPM2_PT_LOCKOUT_RECOVERY: 0x15180\n" % (auth, max_auth_fail))
+        "TPM2_PT_LOCKOUT_RECOVERY: 0x15180\n" % (auth, in_lockout, lockout_counter, max_auth_fail))
     if drop_auth_line:
         lines = "\n".join(line for line in lines.splitlines() if "lockoutAuthSet" not in line) + "\n"
     return lines
@@ -65,8 +66,8 @@ class TpmLockoutScript(unittest.TestCase):
             for name, body in {
                 "id": "#!/bin/sh\nprintf '0\\n'\n",
                 "tpm2_getcap": "#!/bin/sh\ncat '%s'\n" % (stubs / "getcap.txt"),
-                "tpm2_dictionarylockout": "#!/bin/sh\nprintf 'tpm2_dictionarylockout %s\\n' \"$*\" >> '%s'\n" % log,
-                "tpm2_changeauth": "#!/bin/sh\nprintf 'tpm2_changeauth %s\\n' \"$*\" >> '%s'\n" % log,
+                "tpm2_dictionarylockout": "#!/bin/sh\nprintf 'tpm2_dictionarylockout %%s\\n' \"$*\" >> '%s'\n" % log,
+                "tpm2_changeauth": "#!/bin/sh\nprintf 'tpm2_changeauth %%s\\n' \"$*\" >> '%s'\n" % log,
             }.items():
                 path = stubs / name
                 path.write_text(body)
@@ -75,7 +76,8 @@ class TpmLockoutScript(unittest.TestCase):
             real = sorted({os.path.dirname(tool) for tool in (awk, shutil.which("bash"), shutil.which("cat")) if tool})
             env["PATH"] = os.pathsep.join([str(stubs)] + real)
             env.pop("TPM2TOOLS_TCTI", None)
-            done = subprocess.run([shutil.which("bash") or "bash", str(SCRIPT), mode],
+            args = [mode] if isinstance(mode, str) else list(mode)
+            done = subprocess.run([shutil.which("bash") or "bash", str(SCRIPT)] + args,
                                   input=stdin, capture_output=True, text=True, env=env)
             return done, (log.read_text() if log.exists() else "")
 
@@ -103,22 +105,75 @@ class TpmLockoutScript(unittest.TestCase):
                 self.assertEqual(done.stdout, "", "nothing is printed before every property is validated")
                 self.assertEqual(calls, "", "a value that is not a number must never reach a tpm2 write")
 
-    def test_a_property_out_of_range_fails_by_name_before_anything_is_printed_or_sent(self):
-        """lockoutAuthSet is a bit the TPM sets: 2 and -1 are not reports this script can decide on. Both must fail
-        by the property's name, print nothing (no NO line), and never reach a tpm2 write: read as 'none set', the
-        run sheet's 2.7a guard would run --set, and --set would take the empty-authorization branch and reach the
-        write with the authorization it never read."""
-        for value in ("2", "-1"):
-            props = getcap(auth=int(value))
+    def test_malformed_values_after_the_name_fail_by_name_before_anything_is_printed_or_sent(self):
+        """Text after the number ("0 junk") and a value that is one quote character are malformed tool output, not
+        reports: the awk took the second field only, and bash's printf '%d' turns a leading quote into the code of
+        the next character, of which there is none (0), so both used to read as 0 -- lockoutAuthSet would print the
+        NO line, and --set would take the empty-authorization branch to the write. Now the whole value after the name
+        must be decimal digits, or 0x and hex: no sign, no space, nothing after."""
+        for raw in ("0 junk", "'"):
+            props = getcap(auth=raw)
             for mode in ("--status", "--set"):
-                with self.subTest(value=value, mode=mode):
+                with self.subTest(raw=raw, mode=mode):
                     done, calls = self.run_script(mode, props, stdin=TEST_AUTH + "\n")
                     self.assertEqual(done.returncode, 1, done.stderr)
-                    self.assertIn("FAIL: the TPM reported lockoutAuthSet = '%s', which is not 0 or 1" % value,
+                    self.assertIn("FAIL: the TPM reported lockoutAuthSet = '%s', which is not a number" % raw,
                                   done.stderr)
                     self.assertEqual(done.stdout, "", "nothing is printed before every property is validated")
                     self.assertNotIn(RUNSHEET_GUARD_LINE, done.stdout)
-                    self.assertEqual(calls, "", "a flag the TPM does not report as 0 or 1 must never reach a tpm2 write")
+                    self.assertEqual(calls, "", "a malformed value must never reach a tpm2 write")
+
+    def test_a_property_out_of_range_fails_by_name_before_anything_is_printed_or_sent(self):
+        """lockoutAuthSet is a bit the TPM sets: 2 is not a report this script can decide on. It must fail by the
+        property's name, print nothing (no NO line), and never reach a tpm2 write: read as 'none set', the run sheet's
+        2.7a guard would run --set, and --set would take the empty-authorization branch and reach the write with the
+        authorization it never read. A signed value is not a range failure: it fails the form gate (see below)."""
+        props = getcap(auth=2)
+        for mode in ("--status", "--set"):
+            with self.subTest(mode=mode):
+                done, calls = self.run_script(mode, props, stdin=TEST_AUTH + "\n")
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn("FAIL: the TPM reported lockoutAuthSet = '2', which is not 0 or 1", done.stderr)
+                self.assertEqual(done.stdout, "", "nothing is printed before every property is validated")
+                self.assertNotIn(RUNSHEET_GUARD_LINE, done.stdout)
+                self.assertEqual(calls, "", "a flag the TPM does not report as 0 or 1 must never reach a tpm2 write")
+
+    def test_in_lockout_out_of_range_fails_by_name_before_anything_is_printed_or_sent(self):
+        """inLockout is the other bit the TPM sets: 2 is not a report this script can decide on, exactly like a
+        lockoutAuthSet that is not 0 or 1. The check already covered inLockout; no test exercised it."""
+        props = getcap(in_lockout=2)
+        for mode in ("--status", "--set"):
+            with self.subTest(mode=mode):
+                done, calls = self.run_script(mode, props, stdin=TEST_AUTH + "\n")
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn("FAIL: the TPM reported inLockout = '2', which is not 0 or 1", done.stderr)
+                self.assertEqual(done.stdout, "", "nothing is printed before every property is validated")
+                self.assertNotIn(RUNSHEET_GUARD_LINE, done.stdout)
+                self.assertEqual(calls, "", "a flag the TPM does not report as 0 or 1 must never reach a tpm2 write")
+
+    def test_a_negative_count_fails_by_name_before_anything_is_printed_or_sent(self):
+        """None of the four counts is negative; no test covered a negative one. A sign is not part of the accepted
+        form (decimal digits, or 0x and hex), so a negative count now fails at the form gate, by name, where the
+        range check used to catch it."""
+        props = getcap(lockout_counter="-1")
+        for mode in ("--status", "--set"):
+            with self.subTest(mode=mode):
+                done, calls = self.run_script(mode, props, stdin=TEST_AUTH + "\n")
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn("FAIL: the TPM reported TPM2_PT_LOCKOUT_COUNTER = '-1', which is not a number",
+                              done.stderr)
+                self.assertEqual(done.stdout, "", "nothing is printed before every property is validated")
+                self.assertNotIn(RUNSHEET_GUARD_LINE, done.stdout)
+                self.assertEqual(calls, "", "a count the TPM does not report as a non-negative number must never reach a tpm2 write")
+
+    def test_clear_with_an_unknown_flag_fails_before_anything_is_read_or_sent(self):
+        """--clear with a flag the script does not know: the argument loop refuses it, before the root check, before
+        the TPM is read, before any write. No test covered a bad flag."""
+        done, calls = self.run_script(["--clear", "--bogus"], getcap(), stdin=TEST_AUTH + "\n")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("FAIL: unknown argument '--bogus' (see --help)", done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertEqual(calls, "", "a refused flag must never reach a tpm2 write")
 
     def test_the_status_block_is_byte_identical_when_every_property_is_reported(self):
         """The good TPM, authorization not set: the block the run sheet matches, byte for byte, the NO line in it;

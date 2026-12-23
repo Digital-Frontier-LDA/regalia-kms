@@ -60,12 +60,12 @@ read_props(){
   props="$(tpm2_getcap properties-variable 2>/dev/null)" || fail "cannot read the TPM (tpm2_getcap properties-variable)"
   local p raw v
   for p in $PROPERTIES; do
-    raw="$(awk -v n="$p:" '$1==n{print $2; exit}' <<< "$props")"
+    raw="$(awk -v n="$p:" '$1==n{sub(/^[^:]*:[[:space:]]*/, ""); print; exit}' <<< "$props")"
     [ -n "$raw" ] || fail "the TPM did not report $p"
+    [[ "$raw" =~ ^[0-9]+$ ]] || [[ "$raw" =~ ^0x[0-9a-fA-F]+$ ]] || fail "the TPM reported $p = '$raw', which is not a number"
     v="$(printf '%d' "$raw" 2>/dev/null)" || fail "the TPM reported $p = '$raw', which is not a number"
-    # lockoutAuthSet and inLockout are bits the TPM sets; the four others count, so none of them is negative.
-    # Anything else is malformed tool output, not a report this script can decide on: fail by the property's
-    # name, before anything is printed or decided.
+    # The gate above passes only decimal digits or 0x hex: no sign, no space, nothing after, so a "0 junk" or a
+    # lone quote fails by name before anything is printed or decided; the range checks below keep: 0 or 1, non-negative.
     case "$p" in
       lockoutAuthSet|inLockout) [ "$v" = 0 ] || [ "$v" = 1 ] || fail "the TPM reported $p = '$raw', which is not 0 or 1" ;;
       *) case "$v" in -*) fail "the TPM reported $p = '$raw', which is not a non-negative number" ;; esac ;;
