@@ -258,12 +258,19 @@ class LinkTargets(unittest.TestCase):
         return out
 
     def covers(self, rx, path, link):
-        """Whether the rule names the link itself, the link as a directory, or a name under the link:
-        probed at several depths, so any rule that can reach the link or anything under it is found."""
+        """Whether the rule can reach the link or anything under it. A literal rule reaches it when it names the
+        link or a name under it. A glob is judged by its literal part, the text before its first glob
+        character, not by sample names (a glob's tail can match names no sample guesses, e.g.
+        /etc/regalia-*/config.json): it may reach the link when that part leads to the link
+        (/etc/regalia-, /etc/) or already lies under it. Conservative on purpose: a glob that may reach a
+        linked path is rejected by the caller, so its target has to be granted by an explicit rule."""
         if path == link or path == link + "/" or path.startswith(link + "/"):
             return True
-        return any(rx.fullmatch(probe) is not None
-                   for probe in (link, link + "/x", link + "/a/b", link + "/a/b/c"))
+        glob = re.search(r"[*?\[{]", path)
+        if glob is None:
+            return False
+        literal = path[:glob.start()]
+        return link.startswith(literal) or literal.startswith(link + "/")
 
     def target_grants(self, rules, etc, target, rel):
         """Whether an allow rule of a profile reaches the linked path `etc`. For every such rule the
@@ -331,6 +338,15 @@ class LinkTargets(unittest.TestCase):
         self.assertTrue(self.covers(rx, "/etc/regalia-*/*/**", "/etc/regalia-kms"))
         self.assertIsNotNone(rx.fullmatch("/etc/regalia-kms/tls/server.key"))
         self.assertIsNone(rx.fullmatch("/etc/regalia-kms"))
+        # tails no sample name would match: judged by the glob's literal part, not by probes
+        for glob in ("/etc/regalia-*/config.json", "/etc/regalia-*/", "/etc/regalia-*/*.json", "/etc/regalia-*/tls/*",
+                     "/etc/*/config.json", "/etc/regalia*"):
+            with self.subTest(glob=glob):
+                self.assertTrue(self.covers(to_regex(glob), glob, "/etc/regalia-kms"))
+        # globs that cannot reach the link are not flagged
+        for glob in ("/etc/regalia-kmsX/**", "/var/lib/regalia-kms/*.jsonl", "/etc/ssl/certs/*"):
+            with self.subTest(glob=glob):
+                self.assertFalse(self.covers(to_regex(glob), glob, "/etc/regalia-kms"))
 
     def test_a_glob_source_rule_reaching_a_link_is_rejected(self):
         line = "/etc/regalia-*/*/** r,"
