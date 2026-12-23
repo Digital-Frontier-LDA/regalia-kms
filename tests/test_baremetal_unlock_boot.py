@@ -566,17 +566,17 @@ def kms_unit(said):
 
 
 def kms_serving(said):
-    """The REGALIA-E2E-KMS lines (regalia-kms-srke.1) as {"state", "listen", "probe", "denied"}, or None: the daemon
-    that read its configuration through /etc's link to /var, still running after it bound - its unit's state (a
-    refused configuration read leaves it in a restart loop, never "running"), the listener it holds (ss), its live
-    health endpoint's answer, and the boot journal's AppArmor DENIED lines for the profile (the report's own grep,
-    as it reads the journal for the exporter's journal line)."""
-    main = re.search(r"REGALIA-E2E-KMS state=(\S+) listen=(\S+) probe=(.*)", said)
+    """The REGALIA-E2E-KMS lines (regalia-kms-srke.1) as {"state", "restarts", "listen", "probe", "denied"}, or None:
+    the daemon that read its configuration through /etc's link to /var, still running after it bound - its unit's
+    state (a refused configuration read leaves it in a restart loop, never "running"), its restart count (NRestarts),
+    the listener it holds (ss), its live health endpoint's answer, and the boot journal's AppArmor DENIED lines for
+    the profile (the report's own grep, as it reads the journal for the exporter's journal line)."""
+    main = re.search(r"REGALIA-E2E-KMS state=(\S+) restarts=(\S+) listen=(\S+) probe=(.*)", said)
     if not main:
         return None
     denied = re.search(r"REGALIA-E2E-KMS denied=(\S+)", said)
-    return {"state": main.group(1), "listen": main.group(2), "probe": main.group(3).rstrip("\r\n "),
-            "denied": denied.group(1) if denied else ""}
+    return {"state": main.group(1), "restarts": main.group(2), "listen": main.group(3),
+            "probe": main.group(4).rstrip("\r\n "), "denied": denied.group(1) if denied else ""}
 
 
 def machine(said):
@@ -1017,19 +1017,20 @@ class VerityReport(unittest.TestCase):
 
     def test_the_kms_serving_lines(self):
         """regalia-kms-srke.1: the KMS's serving lines, as e2e-report writes them. The green shape is the daemon
-        that read its configuration through /etc's link to /var: still running (not in a restart loop), its
-        listener bound, its live health endpoint answering, and the boot journal's AppArmor lines for the profile
-        empty. The red shape is the same boot with the profile's /var grant removed: the configuration read is
-        refused, the process is gone (auto-restart), nothing is bound, the endpoint is unreachable, and the
-        journal holds the DENIED lines."""
-        green = ("REGALIA-E2E-KMS state=active/running listen=127.0.0.1:8443 probe=ok 200 {\"status\":\"ok\"}\n"
+        that read its configuration through /etc's link to /var: still running (not in a restart loop) with zero
+        restarts, its listener bound, its live health endpoint answering, and the boot journal's AppArmor lines
+        for the profile empty. The red shape is the same boot with the profile's /var grant removed: the
+        configuration read is refused, the unit is activating/auto-restart with restarts recorded, nothing is
+        bound, the endpoint is unreachable, and the journal holds the DENIED lines."""
+        green = ("REGALIA-E2E-KMS state=active/running restarts=0 listen=127.0.0.1:8443 probe=ok 200 {\"status\":\"ok\"}\n"
                  "REGALIA-E2E-KMS denied=0\n")
-        self.assertEqual(kms_serving(green), {"state": "active/running", "listen": "127.0.0.1:8443",
-                                              "probe": "ok 200 {\"status\":\"ok\"}", "denied": "0"})
-        red = ("REGALIA-E2E-KMS state=active/auto-restart listen=none probe=refused no-listener\n"
+        self.assertEqual(kms_serving(green), {"state": "active/running", "restarts": "0",
+                                              "listen": "127.0.0.1:8443", "probe": "ok 200 {\"status\":\"ok\"}",
+                                              "denied": "0"})
+        red = ("REGALIA-E2E-KMS state=activating/auto-restart restarts=1 listen=none probe=refused no-listener\n"
                "REGALIA-E2E-KMS denied=2\n")
-        self.assertEqual(kms_serving(red), {"state": "active/auto-restart", "listen": "none",
-                                            "probe": "refused no-listener", "denied": "2"})
+        self.assertEqual(kms_serving(red), {"state": "activating/auto-restart", "restarts": "1",
+                                            "listen": "none", "probe": "refused no-listener", "denied": "2"})
         # the KMSUNIT line is another report with the same prefix: it is not a serving line
         self.assertIsNone(kms_serving(self.SAID))
         self.assertIsNone(kms_serving("nothing"))
@@ -1089,15 +1090,42 @@ class KmsConfigStaging(unittest.TestCase):
 
     def test_the_report_says_what_started_asserts(self):
         report = self._guest_script("e2e-report")
-        # the two lines the assertions parse, the probe's endpoint, the listener's port (the config's own), and
-        # the journal's AppArmor grep, as the profile's own header greps it
-        for line in ('echo "REGALIA-E2E-KMS state=$kms_state listen=$kms_listen probe=$kms_live" > /dev/console',
+        # the two lines the assertions parse, NRestarts, the probe's endpoint, the listener's port (the config's
+        # own), and the journal's AppArmor grep, as the profile's own header greps it
+        for line in ('systemctl show -P NRestarts regalia-kms.service',
+                     'echo "REGALIA-E2E-KMS state=$kms_state restarts=${kms_restarts:-none} listen=$kms_listen probe=$kms_live" > /dev/console',
                      'echo "REGALIA-E2E-KMS denied=${kms_denied:-0}" > /dev/console',
                      'apparmor="DENIED"',
                      'profile="regalia-kms"',
                      "/v1/health/live",
                      ":8443"):
             self.assertIn(line, report, "e2e-report lacks %r" % line)
+
+    def test_the_exporter_listener_excludes_only_the_kms_process(self):
+        """regalia-kms-srke.1: e2e-report's exporter listener measurement keeps every listening socket except
+        regalia-kms's own, identified strictly by its ss -ltnp users: process field (not by port alone), so a
+        package-default wildcard :9100 or any unexpected listener still appears."""
+        report = self._guest_script("e2e-report")
+        start = report.index('listen="$(ss -ltnp ')
+        end = report.index("\netclink=", start)
+        block = report[start:end]
+        script = "ss() { cat; }\n" + block + '\nprintf "%s\\n" "$listen"\n'
+        header = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+        kms_row = 'LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*         users:(("regalia-kms",pid=412,fd=7))\n'
+        samples = (
+            ("kms alone", header + kms_row, "none"),
+            ("kms + exporter", header + kms_row + 'LISTEN 0      4096   192.0.2.10:9100    0.0.0.0:*         users:(("prometheus-node",pid=501,fd=3))\n', "192.0.2.10:9100"),
+            ("kms + wildcard exporter", header + kms_row + 'LISTEN 0      4096   *:9100             *:*               users:(("prometheus-node",pid=501,fd=3))\n', "*:9100"),
+            ("kms + stranger on another port", header + kms_row + 'LISTEN 0      128    0.0.0.0:8080       0.0.0.0:*         users:(("stranger",pid=600,fd=4))\n', "0.0.0.0:8080"),
+            ("stranger on 8443", header + 'LISTEN 0      128    127.0.0.1:8443     0.0.0.0:*         users:(("impostor",pid=601,fd=4))\n', "127.0.0.1:8443"),
+            ("prefix process on 8443", header + 'LISTEN 0      128    127.0.0.1:8443     0.0.0.0:*         users:(("regalia-kms-fake",pid=602,fd=4))\n', "127.0.0.1:8443"),
+            ("shared socket with stranger", header + 'LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*         users:(("regalia-kms",pid=412,fd=7),("stranger",pid=603,fd=4))\n', "127.0.0.1:8443"),
+            ("unattributed socket on 8443", header + "LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*\n", "127.0.0.1:8443"),
+        )
+        for name, sample, expected in samples:
+            with self.subTest(name):
+                done = subprocess.run(["/bin/sh", "-c", script], input=sample, capture_output=True, text=True, check=True)
+                self.assertEqual(done.stdout.rstrip("\n"), expected)
 
     def _guest_script(self, name):
         with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / name)) as f:
@@ -4991,7 +5019,9 @@ class OnQemuVerity(OnQemu):
         self.assertIsNotNone(serving, "no REGALIA-E2E-KMS line: the report did not run")
         self.assertEqual(serving["state"], "active/running",
                          "regalia-kms.service is not still running after it bound (a refused configuration read leaves it in a restart loop): %r" % serving)
-        self.assertEqual(serving["listen"], "127.0.0.1:8443",
+        self.assertEqual(serving["restarts"], "0",
+                         "regalia-kms.service restarted (the daemon bounced before or after binding): %r" % serving)
+        self.assertEqual(serving["listen"], self.KMS_LISTEN,
                          "the KMS listener is not bound (the daemon died before its net.Listen): %r" % serving)
         self.assertRegex(serving["probe"], r'^ok 200 \{"status":"ok"\}$',
                          "the daemon did not answer GET /v1/health/live on its listener: %r" % serving)
@@ -5359,6 +5389,7 @@ class OnQemuVerity(OnQemu):
         said = self.boot("v7-fallback-a", credentials, nvram="host")
         unattended(self, said)
         self.proven(said, "a")
+        self.started(said)
 
         # boot v8, A BROKEN FACTORY /etc (#723's runtime case): image C, the image with /usr/share/factory/etc taken out,
         # in slot B. regalia-etc-factory.service's assert fails; systemd-sysusers and apparmor.service require it and do

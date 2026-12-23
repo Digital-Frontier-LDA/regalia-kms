@@ -93,11 +93,12 @@ restarts="$(systemctl show -P NRestarts prometheus-node-exporter.service 2>/dev/
 journal="$(journalctl -b -u prometheus-node-exporter.service -o cat --no-pager 2>/dev/null | tail -8 | tr '\n' '|' | cut -c1-800)"
 echo "REGALIA-E2E-EXPORTER unit=$(systemctl show -P ActiveState prometheus-node-exporter.service 2>/dev/null)/$(systemctl show -P SubState prometheus-node-exporter.service 2>/dev/null)/$(systemctl show -P ConditionResult prometheus-node-exporter.service 2>/dev/null || echo none) result=$(systemctl show -P Result prometheus-node-exporter.service 2>/dev/null || echo none) restarts=${restarts:-none}" > /dev/console
 echo "REGALIA-E2E-EXPORTER journal=${journal:-none}" > /dev/console
-# its listener, MEASURED (ss -ltnp, every address, not derived from the file's presence): 9100 on the address the
-# per-host ARGS configure (only) when configured; nothing at all when the unit skipped (a package-default start
-# would show the wildcard address, not 127.0.0.1). Also: the dangling /etc link (its target absent) and the
-# unconfigured host's health (the settled is-system-running comes from the probe's line, after the report)
-listen="$(ss -ltnp 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
+# its listener, MEASURED (ss -ltnp, every address except regalia-kms's own socket identified by its process field,
+# not by port alone): 9100 on the address the per-host ARGS configure (only) when configured; nothing at all when
+# the unit skipped (a package-default start would show the wildcard address, not 127.0.0.1, and any other
+# unexpected listener still appears). Also: the dangling /etc link (its target absent) and the unconfigured
+# host's health (the settled is-system-running comes from the probe's line, after the report)
+listen="$(ss -ltnp 2>/dev/null | awk 'NR>1 && !(NF==6 && $6 ~ /^users:\(\("regalia-kms",pid=[0-9]+,fd=[0-9]+\)(,\("regalia-kms",pid=[0-9]+,fd=[0-9]+\))*\)$/) {print $4}' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
 listen="$(printf '%s' "$listen" | tr '\n' ' ' | sed 's/ $//')"
 [ -z "$listen" ] && listen=none
 etclink="$(readlink /etc/default/prometheus-node-exporter 2>/dev/null || echo none)"
@@ -324,8 +325,10 @@ code = head.split(b" ", 2)[1].decode() if head.startswith(b"HTTP") else "?"
 print("ok %s %s" % (code, body.strip().decode(errors="replace")))
 PYEOF
 )"
+kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
+kms_restarts="$(systemctl show -P NRestarts regalia-kms.service 2>/dev/null || echo none)"
 kms_denied="$(journalctl -b -o cat --no-pager 2>/dev/null | grep 'apparmor="DENIED"' | grep 'profile="regalia-kms"' | wc -l | tr -d ' ')"
-echo "REGALIA-E2E-KMS state=$kms_state listen=$kms_listen probe=$kms_live" > /dev/console
+echo "REGALIA-E2E-KMS state=$kms_state restarts=${kms_restarts:-none} listen=$kms_listen probe=$kms_live" > /dev/console
 echo "REGALIA-E2E-KMS denied=${kms_denied:-0}" > /dev/console
 # What is left, on the running host, of what opened the root volume. MEASURED: nothing that names the
 # key file. The unit the initrd generated is not loaded after switch-root (LoadState=not-found) and
