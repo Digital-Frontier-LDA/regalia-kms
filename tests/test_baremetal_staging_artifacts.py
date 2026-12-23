@@ -40,6 +40,23 @@ def block(text, begin, end):
     return snippet
 
 
+def array(script, name):
+    """The bash array named NAME, from its NAME=( line to the line that closes it."""
+    lines = script.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line.startswith(name + "="):
+            start = i
+            break
+    assertTrue(start is not None, "no array named %s in the script" % name)
+    body = []
+    for line in lines[start:]:
+        body.append(line)
+        if line.rstrip().endswith(")"):
+            break
+    return "\n".join(body)
+
+
 def run_block(snippet, *args):
     """Run an extracted block as bash with the given $1..$n (never the whole script: no build, no root)."""
     return subprocess.run(["bash", "-c", snippet, "__", *args], capture_output=True, text=True)
@@ -90,6 +107,22 @@ class TheScript(unittest.TestCase):
         self.assertIn("openssl genrsa", self.script)
         self.assertIn("openssl genrsa", self.qemu)
 
+    def test_the_sign_gets_no_build_only_input(self):
+        # uki.py's sign parser has no --linux-package, --stub-package or --unlock-client (they are on build
+        # alone: the verified package archives, the client build compiled into the initrd): a sign given them
+        # is refused by argparse before it signs, after the long builds. build takes them; sign takes the
+        # shared inputs only.
+        shared = array(self.script, "UKI_IN")
+        build_only = array(self.script, "UKI_BUILD_ONLY")
+        for flag in ("--linux-package", "--stub-package", "--unlock-client"):
+            self.assertIn(flag, build_only, "the build-only inputs hold no %r" % flag)
+            self.assertNotIn(flag, shared, "%s is build-only: uki.py's sign has none of them" % flag)
+        for line in self.script.splitlines():
+            if "deploy.baremetal.uki build" in line:
+                self.assertIn("UKI_BUILD_ONLY", line, "the build must take the build-only inputs")
+            if "deploy.baremetal.uki sign" in line:
+                self.assertNotIn("UKI_BUILD_ONLY", line, "the sign must not take the build-only inputs")
+
     def test_it_records_the_commit_the_builders_check(self):
         self.assertIn("repo_git_check", self.script)
         self.assertIn("rev-parse --verify HEAD", self.script)
@@ -122,7 +155,7 @@ class TheUsrhashCheck(unittest.TestCase):
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.addCleanup(self.dir.cleanup)
 
     def records(self, uki_roothash, cmdline_roothash):
         uki = os.path.join(self.dir.name, "signed.json")
@@ -194,6 +227,9 @@ class TheManifest(unittest.TestCase):
     def test_it_writes_the_digests_and_the_usrhash(self):
         out = tempfile.mkdtemp()
         try:
+            # the record the set holds: its on-disk bytes are the JSON the fixture writes, not its path
+            rootfs_json = json.dumps({"commit": "b" * 40, "snapshot": "20261023T210712Z", "variant": "staging",
+                                      "usr": {"roothash": ROOTHASH}})
             rootfs = os.path.join(out, "rootfs", "rootfs-build.json")
             for rel in self.FILES:
                 path = os.path.join(out, rel)
@@ -201,8 +237,7 @@ class TheManifest(unittest.TestCase):
                 with open(path, "wb") as f:      # different content per file: a mix-up would change a digest
                     f.write(("/%s" % rel).encode())
             with open(rootfs, "w") as f:
-                json.dump({"commit": "b" * 40, "snapshot": "20261023T210712Z", "variant": "staging",
-                           "usr": {"roothash": ROOTHASH}}, f)
+                f.write(rootfs_json)
             proc = run_block(self.manifest, out, "staging")
             self.assertEqual(proc.returncode, 0, "the manifest writer failed: %s%s" % (proc.stdout, proc.stderr))
             with open(os.path.join(out, "manifest.json")) as f:
@@ -213,7 +248,8 @@ class TheManifest(unittest.TestCase):
             self.assertEqual(manifest["usrhash"], ROOTHASH)
             self.assertEqual(sorted(manifest["files"]), sorted(self.FILES))
             for rel in self.FILES:
-                want = hashlib.sha256(("/%s" % rel).encode()).hexdigest()
+                content = rootfs_json.encode() if rel == "rootfs/rootfs-build.json" else ("/%s" % rel).encode()
+                want = hashlib.sha256(content).hexdigest()
                 self.assertEqual(manifest["files"][rel], want, "the digest of %s is wrong" % rel)
             # the install inputs, as sha256sum -c lines, with the manifest's digests
             with open(os.path.join(out, "checksums.txt")) as f:
@@ -225,6 +261,56 @@ class TheManifest(unittest.TestCase):
                 self.assertEqual(digest, manifest["files"][rel])
         finally:
             shutil.rmtree(out, ignore_errors=True)
+
+
+class TheOutCheck(unittest.TestCase):
+    """The script's --out check, extracted and run on made-up paths: a missing directory is accepted (the
+    script makes it), an occupied one is refused, and one inside the checkout is refused before anything
+    is built."""
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("python3") is None:
+            raise unittest.SkipTest("no python3 on this machine")
+        cls.check = block(text(SCRIPT), "# OUT-CHECK-BEGIN", "# OUT-CHECK-END")
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.repo = os.path.join(self.dir.name, "checkout")
+        os.mkdir(self.repo)
+
+    def run(self, out, repo):
+        return subprocess.run(["bash", "-c", self.check, "out_check", out, repo], capture_output=True, text=True)
+
+    def test_it_accepts_a_missing_out_outside_the_checkout(self):
+        proc = self.run(os.path.join(self.dir.name, "staging-artifacts"), self.repo)
+        self.assertEqual(proc.returncode, 0, "a missing --out must be accepted (the script makes it): %s" % proc.stderr)
+
+    def test_it_accepts_an_empty_out(self):
+        out = os.path.join(self.dir.name, "staging-artifacts")
+        os.mkdir(out)
+        proc = self.run(out, self.repo)
+        self.assertEqual(proc.returncode, 0, "an empty --out must be accepted: %s" % proc.stderr)
+
+    def test_it_refuses_a_non_empty_out(self):
+        out = os.path.join(self.dir.name, "staging-artifacts")
+        os.mkdir(out)
+        with open(os.path.join(out, "leftover"), "w") as f:
+            f.write("x")
+        proc = self.run(out, self.repo)
+        self.assertNotEqual(proc.returncode, 0, "a non-empty --out must be refused")
+        self.assertIn("empty", proc.stderr)
+
+    def test_it_refuses_an_out_inside_the_checkout(self):
+        # a set inside the checkout would leave the tree the builders refuse dirty: refused, missing or not
+        for make in (False, True):
+            out = os.path.join(self.repo, "staging-artifacts")
+            if make:
+                os.mkdir(out)
+            proc = self.run(out, self.repo)
+            self.assertNotEqual(proc.returncode, 0, "an --out inside the checkout must be refused (made=%s)" % make)
+            self.assertIn("inside the checkout", proc.stderr)
 
 
 if __name__ == "__main__":
