@@ -175,6 +175,17 @@ class TpmLockoutScript(unittest.TestCase):
         self.assertEqual(done.stdout, "")
         self.assertEqual(calls, "", "a refused flag must never reach a tpm2 write")
 
+    def test_help_prints_the_header_but_not_the_shellcheck_directive(self):
+        """--help prints the comment header down to the first command; the ShellCheck directive that sits there is
+        for the linter, not the operator, and is left out. Nothing is read or sent."""
+        done, calls = self.run_script("--help", getcap())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("tpm-lockout.sh", done.stdout.splitlines()[0])
+        self.assertIn("raw /dev/tpm0 is refused", done.stdout)
+        self.assertNotIn("shellcheck", done.stdout)
+        self.assertNotIn("set -uo pipefail", done.stdout)
+        self.assertEqual(calls, "")
+
     def test_the_status_block_is_byte_identical_when_every_property_is_reported(self):
         """The good TPM, authorization not set: the block the run sheet matches, byte for byte, the NO line in it;
         --status still exits 1, for the missing authorization, not for a value it could not read."""

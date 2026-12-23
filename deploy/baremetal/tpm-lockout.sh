@@ -44,7 +44,7 @@ say(){ printf 'tpm-lockout: %s\n' "$*" >&2; }
 MODE=""
 while [ $# -gt 0 ]; do case "$1" in
   --status|--set|--clear) [ -z "$MODE" ] || fail "one of --status, --set, --clear"; MODE="${1#--}"; shift;;
-  -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!p}' "$0"; exit 0;;
+  -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!{/^# shellcheck /!p;};}' "$0"; exit 0;;
   *) fail "unknown argument '$1' (see --help)";; esac; done
 [ -n "$MODE" ] || fail "one of --status, --set, --clear is required (see --help)"
 [ "$(id -u)" = 0 ] || fail "run as root (sudo)"

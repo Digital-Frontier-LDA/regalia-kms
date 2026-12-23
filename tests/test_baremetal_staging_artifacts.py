@@ -599,12 +599,16 @@ class TheRunSheet(unittest.TestCase):
                         "the NO line must be the branch --set stands under")
         # The arm --set stands under is the NO pattern and nothing else: an alternative added to it (a "|*yes*", a
         # "|*") would let --set run on another first status while every assertion above still held.
-        arms = [i for i in range(guard[0] + 1, seti[0]) if lines[i].strip().endswith(")")]
-        self.assertTrue(arms, "--set must stand under a case arm")
-        self.assertEqual(lines[arms[-1]].strip(), '*"lockout authorization set   : NO"*)',
-                         "the arm --set stands under must be the NO pattern alone, with no other alternative")
-        self.assertFalse([i for i in range(arms[-1] + 1, seti[0]) if lines[i].strip()],
-                         "nothing may stand between the NO arm and --set")
+        # The case line holds nothing after "in" but a comment, the NO arm is the very next line, --set the line
+        # after it, and no line of the block is continued with a backslash: so no alternative can be joined to
+        # the arm from the case line, from a line before it, or from a continued line.
+        self.assertRegex(lines[guard[0]], r'^\s*case "\$%s" in(\s+#.*)?$' % var,
+                         "the case line may hold nothing after 'in' but a comment")
+        self.assertFalse([line for line in lines if line.rstrip().endswith("\\")],
+                         "no line of the --set block may be continued with a backslash")
+        self.assertEqual(lines[guard[0] + 1].strip(), '*"lockout authorization set   : NO"*)',
+                         "the first arm must be the NO pattern alone, with no other alternative")
+        self.assertEqual(seti[0], guard[0] + 2, "--set must be the first line under the NO arm")
         stop = [line for line in lines[guard[0]:] if "STOP" in line and "1.8" in line]
         self.assertTrue(stop, "the branch that does not say NO must stop, and name why no value of 1.8 is run")
 
