@@ -1,0 +1,231 @@
+"""regalia-kms-dx7.15: deploy/baremetal/image/build-staging-artifacts.sh, the repeatable TEST build of the
+staging host's artifacts. Nothing here builds an image (that is the builders' job, and it needs root and the
+network): the test holds the SCRIPT'S STRUCTURE. It calls the same builders e2e/unlock-boot-qemu.sh calls
+(build-rootfs.sh for the /usr image and the rootfs record, build-initrd.sh for the initrd, uki.py build and sign
+for the UKI); it refuses, by its own extracted check, a UKI whose usrhash is not the rootfs record's root hash;
+and it writes the manifest its extracted writer writes, with the sha256 of every file and the usrhash."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(REPO, "deploy", "baremetal", "image", "build-staging-artifacts.sh")
+QEMU = os.path.join(REPO, "e2e", "unlock-boot-qemu.sh")
+
+
+def text(path):
+    with open(path) as f:
+        return f.read()
+
+
+def block(text, begin, end):
+    """The lines strictly between the two marker comment lines, as one bash snippet."""
+    lines = text.splitlines(keepends=True)
+    out, on = [], False
+    for line in lines:
+        if line.strip() == begin:
+            on = True
+            continue
+        if line.strip() == end:
+            on = False
+            continue
+        if on:
+            out.append(line)
+    snippet = "".join(out)
+    assertTrue(snippet.strip(), "no block between %s and %s" % (begin, end))
+    return snippet
+
+
+def run_block(snippet, *args):
+    """Run an extracted block as bash with the given $1..$n (never the whole script: no build, no root)."""
+    return subprocess.run(["bash", "-c", snippet, "__", *args], capture_output=True, text=True)
+
+
+def assertTrue(cond, msg):
+    assert cond, msg
+
+
+class TheScript(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.script = text(SCRIPT)
+        cls.qemu = text(QEMU)
+
+    def test_it_is_bash_the_builder_environment_expects(self):
+        self.assertTrue(self.script.startswith("#!/usr/bin/env bash"), "no bash shebang")
+        for want in ("set -euo pipefail", "export LC_ALL=C TZ=UTC"):
+            self.assertIn(want, self.script, "missing %r" % want)
+
+    def test_it_passes_a_syntax_check(self):
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("no bash on this machine")
+        proc = subprocess.run([bash, "-n", SCRIPT], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, "bash -n: %s" % proc.stderr)
+
+    def test_it_calls_the_same_builders_as_the_qemu_job(self):
+        # the /usr image and the rootfs record: build-rootfs.sh (the QEMU job's verity case boots its output)
+        self.assertIn("deploy/baremetal/image/build-rootfs.sh", self.script)
+        self.assertIn("build-rootfs.sh", self.qemu)
+        # the initrd: the same builder, and the QEMU job's --e2e recorder never reaches a host's initrd
+        self.assertIn("deploy/baremetal/initrd/build-initrd.sh", self.script)
+        self.assertIn("build-initrd.sh --e2e", self.qemu)
+        for line in self.script.splitlines():
+            if "deploy/baremetal/initrd/build-initrd.sh" in line and "=" in line:
+                self.assertNotIn("--e2e", line, "the host's initrd is the production one, not the e2e recorder's")
+        # the UKI: uki.py build and sign, as the QEMU job's uki_image runs them
+        for want in ("deploy.baremetal.uki build", "deploy.baremetal.uki sign"):
+            self.assertIn(want, self.script, "missing %r" % want)
+            self.assertIn(want, self.qemu, "the QEMU job runs %r" % want)
+        # the same inputs the QEMU job gives uki.py, so the same checks apply to the same files
+        for flag in ("--usr-record", "--initrd-build", "--root-key", "--unlock-client",
+                     "--pcrpkey", "--second-record", "--initrd-inventory", "--linux-package", "--stub-package"):
+            self.assertIn(flag, self.script, "missing %r" % flag)
+            self.assertIn(flag, self.qemu, "the QEMU job gives %r" % flag)
+        # the TEST keys, made the way the QEMU job makes its own
+        self.assertIn("openssl genrsa", self.script)
+        self.assertIn("openssl genrsa", self.qemu)
+
+    def test_it_records_the_commit_the_builders_check(self):
+        self.assertIn("repo_git_check", self.script)
+        self.assertIn("rev-parse --verify HEAD", self.script)
+
+    def test_the_usrhash_check_runs_before_the_manifest(self):
+        order = [self.script.find("# USRHASH-CHECK-BEGIN"), self.script.find("# MANIFEST-BEGIN")]
+        self.assertTrue(all(n >= 0 for n in order), "the markers are missing: %r" % order)
+        self.assertTrue(order[0] < order[1], "a refused usrhash must not get a manifest")
+
+    def test_it_names_the_staging_variant_and_its_kernel_word(self):
+        self.assertIn("--variant", self.script)
+        self.assertIn('VARIANT="staging"', self.script)
+        self.assertIn("regalia.staging=1", self.script)
+        self.assertIn("ConditionKernelCommandLine=regalia.staging=1", text(os.path.join(
+            REPO, "deploy", "baremetal", "image", "staging", "regalia-staging-sshd.service")))
+
+
+USRHASH_BEGIN, USRHASH_END = "# USRHASH-CHECK-BEGIN", "# USRHASH-CHECK-END"
+MANIFEST_BEGIN, MANIFEST_END = "# MANIFEST-BEGIN", "# MANIFEST-END"
+ROOTHASH = "818f19df2e16917a9a05f54eb356a77a324ba0029a772d45e5bca8fd87a5cfd3"
+OTHER = ROOTHASH[:-1] + ("0" if ROOTHASH[-1] != "0" else "1")
+
+
+class TheUsrhashCheck(unittest.TestCase):
+    """The check the script runs before the manifest, extracted and run on made-up records: no build."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.check = block(text(SCRIPT), USRHASH_BEGIN, USRHASH_END)
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def records(self, uki_roothash, cmdline_roothash):
+        uki = os.path.join(self.dir.name, "signed.json")
+        rootfs = os.path.join(self.dir.name, "rootfs-build.json")
+        with open(uki, "w") as f:
+            json.dump({"usr_roothash": uki_roothash,
+                       "cmdline": "quiet rootflags=x-systemd.device-timeout=0 usrhash=%s" % cmdline_roothash}, f)
+        with open(rootfs, "w") as f:
+            json.dump({"schema": "regalia.rootfs-build/v1", "commit": "a" * 40, "usr": {"roothash": ROOTHASH}}, f)
+        return uki, rootfs
+
+    def test_it_passes_the_matching_set(self):
+        uki, rootfs = self.records(ROOTHASH, ROOTHASH)
+        proc = run_block(self.check, uki, rootfs)
+        self.assertEqual(proc.returncode, 0, "matching usrhash refused: %s%s" % (proc.stdout, proc.stderr))
+        self.assertIn(ROOTHASH, proc.stdout)
+
+    def test_it_refuses_a_usrhash_one_digit_away(self):
+        uki, rootfs = self.records(OTHER, OTHER)
+        proc = run_block(self.check, uki, rootfs)
+        self.assertNotEqual(proc.returncode, 0, "a UKI that opens another /usr must be refused")
+        self.assertIn("does not match", proc.stdout + proc.stderr)
+
+    def test_it_refuses_a_command_line_that_names_another_usr(self):
+        uki, rootfs = self.records(ROOTHASH, OTHER)
+        proc = run_block(self.check, uki, rootfs)
+        self.assertNotEqual(proc.returncode, 0, "a command line naming another usrhash= must be refused")
+        self.assertIn("does not carry exactly", proc.stdout + proc.stderr)
+
+    def test_it_refuses_a_record_without_a_roothash(self):
+        uki = os.path.join(self.dir.name, "signed.json")
+        rootfs = os.path.join(self.dir.name, "rootfs-build.json")
+        with open(uki, "w") as f:
+            json.dump({"cmdline": "quiet"}, f)
+        with open(rootfs, "w") as f:
+            json.dump({"usr": {}}, f)
+        proc = run_block(self.check, uki, rootfs)
+        self.assertNotEqual(proc.returncode, 0, "a record that names no /usr must be refused")
+
+
+class TheManifest(unittest.TestCase):
+    """The manifest the script writes, extracted and run on a made-up OUT: the sha256 of every file, the usrhash."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.manifest = block(text(SCRIPT), MANIFEST_BEGIN, MANIFEST_END)
+
+    FILES = [
+        "rootfs/rootfs.tar", "rootfs/rootfs-listing.txt", "rootfs/usr.erofs", "rootfs/usr.verity", "rootfs/rootfs-build.json",
+        "initrd/initrd.img", "initrd/regalia-unlock", "initrd/initrd-build.json",
+        "uki/staging.efi", "uki/staging.signed.json",
+        "keys/TEST-initrd.key", "keys/TEST-initrd.pub", "keys/TEST-initrd.crt",
+        "keys/TEST-system.key", "keys/TEST-system.pub", "keys/TEST-system.crt",
+        "keys/TEST-secure-boot.key", "keys/TEST-secure-boot.pub", "keys/TEST-secure-boot.crt",
+        "linux.deb", "stub.deb", "cmdline", "os-release",
+    ]
+    INSTALL_INPUTS = ["rootfs/usr.erofs", "rootfs/usr.verity", "rootfs/rootfs-build.json",
+                      "uki/staging.efi", "uki/staging.signed.json", "keys/TEST-secure-boot.crt"]
+
+    def test_the_writer_covers_every_file_of_the_set(self):
+        for rel in self.FILES:
+            if rel.startswith("uki/"):
+                # the two UKI files are templated on the --name in the script: "uki/%s.efi" % name
+                needle = '"%s" %% name' % rel.replace("staging", "%s")
+            else:
+                needle = json.dumps(rel)
+            self.assertIn(needle, self.manifest, "the manifest's writer names no %r" % rel)
+
+    def test_it_writes_the_digests_and_the_usrhash(self):
+        out = tempfile.mkdtemp()
+        try:
+            rootfs = os.path.join(out, "rootfs", "rootfs-build.json")
+            for rel in self.FILES:
+                path = os.path.join(out, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:      # different content per file: a mix-up would change a digest
+                    f.write(("/%s" % rel).encode())
+            with open(rootfs, "w") as f:
+                json.dump({"commit": "b" * 40, "snapshot": "20261023T210712Z", "variant": "staging",
+                           "usr": {"roothash": ROOTHASH}}, f)
+            proc = run_block(self.manifest, out, "staging")
+            self.assertEqual(proc.returncode, 0, "the manifest writer failed: %s%s" % (proc.stdout, proc.stderr))
+            with open(os.path.join(out, "manifest.json")) as f:
+                manifest = json.load(f)
+            self.assertEqual(manifest["commit"], "b" * 40)
+            self.assertEqual(manifest["snapshot"], "20261023T210712Z")
+            self.assertEqual(manifest["variant"], "staging")
+            self.assertEqual(manifest["usrhash"], ROOTHASH)
+            self.assertEqual(sorted(manifest["files"]), sorted(self.FILES))
+            for rel in self.FILES:
+                want = hashlib.sha256(("/%s" % rel).encode()).hexdigest()
+                self.assertEqual(manifest["files"][rel], want, "the digest of %s is wrong" % rel)
+            # the install inputs, as sha256sum -c lines, with the manifest's digests
+            with open(os.path.join(out, "checksums.txt")) as f:
+                lines = f.read().splitlines()
+            self.assertEqual(len(lines), len(self.INSTALL_INPUTS))
+            for line, rel in zip(lines, self.INSTALL_INPUTS):
+                digest, _, name = line.partition("  ")
+                self.assertEqual(name, rel)
+                self.assertEqual(digest, manifest["files"][rel])
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
