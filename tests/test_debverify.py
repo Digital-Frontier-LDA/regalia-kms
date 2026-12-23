@@ -19,6 +19,14 @@ from deploy.baremetal import debverify as dv
 BASE = "https://snapshot.example/archive/debian/20261003T121500Z"
 
 
+def gpg_run(args, data=None):
+    """gpg, failing with its own stderr: its exit status alone (2) does not say why."""
+    done = subprocess.run(args, input=data, capture_output=True)
+    if done.returncode != 0:
+        raise AssertionError("%s exited %d: %s" % (" ".join(args), done.returncode, done.stderr.decode(errors="replace").strip()))
+    return done
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -78,12 +86,11 @@ class Archive(unittest.TestCase):
         self.packages = []
 
     def fingerprint(self, home=None):
-        colons = subprocess.run(["gpg", "--homedir", home or self.home, "--with-colons", "--fingerprint"], capture_output=True, check=True).stdout
+        colons = gpg_run(["gpg", "--homedir", home or self.home, "--with-colons", "--fingerprint"]).stdout
         return next(l.split(":")[9] for l in colons.decode().splitlines() if l.startswith("fpr:"))
 
     def gpg(self, *args, data=None):
-        return subprocess.run(["gpg", "--homedir", self.home, "--batch", "--pinentry-mode", "loopback", *args],
-                              input=data, capture_output=True, check=True)
+        return gpg_run(["gpg", "--homedir", self.home, "--batch", "--pinentry-mode", "loopback", *args], data)
 
     def publish(self, name, version, files, base=BASE, suite="trixie", tamper_deb=False):
         body = deb(files)
@@ -162,10 +169,10 @@ class Archive(unittest.TestCase):
             self.run_verify([])
         other = os.path.join(self.d, "other")
         os.mkdir(other, 0o700)
-        subprocess.run(["gpg", "--homedir", other, "--batch", "--pinentry-mode", "loopback", "--passphrase", "", "--quick-gen-key",
-                        "intruder <x@example>", "ed25519", "sign", "never"], capture_output=True, check=True)
+        gpg_run(["gpg", "--homedir", other, "--batch", "--pinentry-mode", "loopback", "--passphrase", "", "--quick-gen-key",
+                 "intruder <x@example>", "ed25519", "sign", "never"])
         text = b"Origin: Debian\nSHA256:\n"
-        forged = subprocess.run(["gpg", "--homedir", other, "--batch", "--clearsign"], input=text, capture_output=True, check=True).stdout
+        forged = gpg_run(["gpg", "--homedir", other, "--batch", "--clearsign"], text).stdout
         self.served["%s/dists/trixie/InRelease" % BASE] = forged
         with self.assertRaisesRegex(dv.Refused, "signature does not verify"):
             self.run_verify([])
@@ -178,17 +185,32 @@ class Archive(unittest.TestCase):
         # a key in the keyring that is not pinned: refused, though gpgv exits 0
         with self.assertRaisesRegex(dv.Refused, "no good signature by a pinned key"):
             self.run_verify([], signers={"A" * 40: "another"})
-        # the pinned key, expired: refused (a key made and used in 2020, expired a day later)
+        # the pinned key, expired: refused (a key made and used in 2020, expired a day later). The faked clock is
+        # FROZEN (the trailing "!"): each gpg process otherwise starts its own clock at that instant and lets it
+        # run, so a key generation of a second or more leaves the key newer than the signing process's clock,
+        # and gpg refuses a key from the future (regalia-kms-l3w0; the test below shows that refusal)
         old = os.path.join(self.d, "old")
         os.mkdir(old, 0o700)
-        past = ["gpg", "--homedir", old, "--batch", "--pinentry-mode", "loopback", "--faked-system-time", "20200101T000000"]
-        subprocess.run(past + ["--passphrase", "", "--quick-gen-key", "old archive <old@example>", "ed25519", "sign", "1d"], capture_output=True, check=True)
+        past = ["gpg", "--homedir", old, "--batch", "--pinentry-mode", "loopback", "--faked-system-time", "20200101T000000!"]
+        gpg_run(past + ["--passphrase", "", "--quick-gen-key", "old archive <old@example>", "ed25519", "sign", "1d"])
         text = b"Origin: Debian\nSHA256:\n"
-        self.served["%s/dists/trixie/InRelease" % BASE] = subprocess.run(past + ["--clearsign"], input=text, capture_output=True, check=True).stdout
+        self.served["%s/dists/trixie/InRelease" % BASE] = gpg_run(past + ["--clearsign"], text).stdout
         with open(self.keyring, "wb") as f:
-            f.write(subprocess.run(["gpg", "--homedir", old, "--export"], capture_output=True, check=True).stdout)
+            f.write(gpg_run(["gpg", "--homedir", old, "--export"]).stdout)
         with self.assertRaisesRegex(dv.Refused, "signature by the pinned key [0-9A-F]{40} is EXPKEYSIG"):
             self.run_verify([], signers={self.fingerprint(old): "old"})
+
+    def test_gpg_will_not_sign_with_a_key_newer_than_its_clock(self):
+        """Why the expired-key case freezes its faked clock (regalia-kms-l3w0): a key made one second after the
+        signing process's clock is a key from the future, and gpg refuses it with the exit status 2 a hosted run
+        once showed, naming the time. If this ever passes without that refusal, the l3w0 explanation is wrong."""
+        home = os.path.join(self.d, "clock")
+        os.mkdir(home, 0o700)
+        at = lambda t: ["gpg", "--homedir", home, "--batch", "--pinentry-mode", "loopback", "--faked-system-time", t]
+        gpg_run(at("20200101T000001!") + ["--passphrase", "", "--quick-gen-key", "clock <clock@example>", "ed25519", "sign", "1d"])
+        done = subprocess.run(at("20200101T000000!") + ["--clearsign"], input=b"x\n", capture_output=True)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertRegex(done.stderr.decode(errors="replace"), r"created \d+ seconds? in the future|time warp|clock problem")
 
     def test_dracut_s_overwrites_are_held_to_the_pinned_list_and_dracut_core(self):
         unit = b"[Unit]\nDescription=dracut mount hook\n"

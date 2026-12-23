@@ -212,6 +212,274 @@ class Profile(unittest.TestCase):
                 self.assertIn(setting, PROFILE.read_text())
 
 
+class LinkTargets(unittest.TestCase):
+    """On the verity image /etc is made at boot and this host's own files are kept on /var
+    (units/00-regalia-etc.tmpfiles.conf): /etc/regalia-kms is a link to /var/lib/regalia-etc/regalia-kms, and so on.
+    AppArmor mediates the name a link resolves to (the chronyd local include grants the /var names its /etc names
+    resolve to; this profile grants /etc/resolv.conf beside /var/lib/regalia-etc/resolv.conf), so a shipped profile
+    that grants a linked /etc path must also grant the link's target the same way: the same permission letters,
+    the same rule shape (a directory link, its directory and its contents). A deny is held to the same rule in both
+    directions (deny_mismatches)."""
+
+    # the lines of the shipped files that are not file rules; any other line rules() cannot read fails the test
+    NOT_FILE_RULES = frozenset((
+        "abi <abi/4.0>,", "include <tunables/global>", "include <abstractions/base>", "profile regalia-kms {", "}",
+        "unix (connect, send, receive) type=stream peer=(addr=none),", "network inet stream,", "network inet6 stream,"))
+    # the linked /etc names chronyd reads; its /etc grants are in the distribution's profile, not in this repository
+    CHRONYD_READS = {"/etc/chrony/regalia.conf": "/var/lib/regalia-etc/chrony/regalia.conf",
+                     "/etc/resolv.conf": "/var/lib/regalia-etc/resolv.conf"}
+
+    TMPFILES = ROOT / "deploy/baremetal/units/00-regalia-etc.tmpfiles.conf"
+    APPARMOR = ROOT / "deploy/baremetal/apparmor"
+
+    def links(self, path=None):
+        """Every `L <path> ... <target>` line of a tmpfiles file: the /etc name, the name it resolves to.
+        Separators are runs of spaces or tabs and trailing whitespace is allowed; an L line the pattern
+        does not read fails the test with the line rather than being dropped."""
+        path = path or self.TMPFILES
+        text = re.sub(r"(?m)^#.*$", "", path.read_text())
+        pattern = re.compile(r"^L\+?[ \t]+(\S+)(?:[ \t]+\S+){4}[ \t]+(\S+)[ \t]*$")
+        out = {}
+        for raw in text.splitlines():
+            if not raw.lstrip().startswith("L"):
+                continue
+            found = pattern.match(raw.lstrip())
+            self.assertIsNotNone(found, "an L line this test cannot read: " + raw)
+            out[found.group(1)] = found.group(2)
+        return out
+
+    def expanded(self, glob):
+        """The rule path with the profile's variables substituted, as AppArmor sees it."""
+        for name, value in VARIABLES.items():
+            glob = glob.replace(name, value)
+        assert "@{" not in glob, "a variable this test does not know: " + glob
+        return glob
+
+    def rules(self, path):
+        """The file rules of a shipped profile or local include: (deny, path as regex, path as written, rule line).
+        A quoted path is read as the same path without its quotes. A line that is neither a file rule this test
+        reads nor one of NOT_FILE_RULES fails the test with the line rather than being dropped: a path with a
+        space or an escape, a rule over two lines, another rule form, the old "#include" (not a comment)."""
+        text = re.sub(r"(?m)#(?!include\b).*$", "", path.read_text())
+        out = []
+        for raw in text.splitlines():
+            line = " ".join(raw.split())
+            if not line or line in self.NOT_FILE_RULES:
+                continue
+            line = re.sub(r'"([/@][^"\s]*)"(?= )', r"\1", line, count=1)
+            found = FILE_RULE.fullmatch(line)
+            if found is None or re.search(r'["\\]', found["path"]):
+                self.fail("%s: a line this test cannot read: %s" % (path.name, raw.strip()))
+            out.append((bool(found["deny"]), to_regex(found["path"]), self.expanded(found["path"]), line))
+        return out
+
+    def covers(self, rx, path, link):
+        """Whether the rule can reach the link or anything under it. A literal rule reaches it when it names the
+        link or a name under it. A glob is judged by its literal part, the text before its first glob
+        character, not by sample names (a glob's tail can match names no sample guesses, e.g.
+        /etc/regalia-*/config.json): it may reach the link when that part leads to the link
+        (/etc/regalia-, /etc/) or already lies under it. Conservative on purpose: a glob that may reach a
+        linked path is rejected by the caller, so its target has to be granted by an explicit rule."""
+        if path == link or path == link + "/" or path.startswith(link + "/"):
+            return True
+        glob = re.search(r"[*?\[{]", path)
+        if glob is None:
+            return False
+        literal = path[:glob.start()]
+        return link.startswith(literal) or literal.startswith(link + "/")
+
+    def target_grants(self, rules, etc, target, rel):
+        """Whether an allow rule of a profile reaches the linked path `etc`. For every such rule the
+        profile must carry the same rule with the target instead of the /etc name (the name AppArmor
+        checks); a rule that reaches the path without naming it literally is rejected, because its
+        grant of the target cannot be checked rule against rule."""
+        lines = {line for _, _, _, line in rules}
+        reached = False
+        for deny, rx, path, line in rules:
+            if deny or not self.covers(rx, path, etc):
+                continue
+            reached = True
+            if etc not in path:
+                self.fail("%s reaches %s without naming it: the link's target %s must be granted by an "
+                          "explicit rule this test can check (a glob source is not supported here)"
+                          % (line, etc, target))
+            expected = line.replace(etc, target, 1)
+            with self.subTest(profile=rel, rule=line):
+                self.assertNotEqual(expected, line)
+                self.assertIn(expected, lines,
+                              "%s grants %s, but not %s, the name AppArmor checks (the link's target)"
+                              % (rel, line, expected))
+        return reached
+
+    def deny_mismatches(self, rules, etc, target):
+        """The deny rules on the link or its target that lack the same rule, "audit" and letters included, on the
+        other name. AppArmor checks the resolved name, and there a deny wins over every allow whatever their order.
+        So a deny on the /etc name alone refuses nothing through the link (the target is looser than the profile
+        says), and a deny on the target alone refuses what the /etc rules grant (the target is stricter). A deny
+        that reaches either name without naming it is reported too: it has no counterpart this test can check."""
+        lines = {line for _, _, _, line in rules}
+        out = []
+        for deny, rx, path, line in rules:
+            if not deny:
+                continue
+            for here, there in ((etc, target), (target, etc)):
+                if not self.covers(rx, path, here):
+                    continue
+                if here not in path:
+                    out.append("%s reaches %s without naming it: an explicit rule is needed" % (line, here))
+                elif line.replace(here, there, 1) not in lines:
+                    out.append("%s has no counterpart %s" % (line, line.replace(here, there, 1)))
+        return out
+
+    def chronyd_missing(self, path):
+        """The reads of a linked file's target that chronyd's local include does not grant."""
+        lines = {line for _, _, _, line in self.rules(path)}
+        return [target for target in self.CHRONYD_READS.values() if target + " r," not in lines]
+
+    def test_a_granted_linked_etc_path_grants_the_target_the_same_way(self):
+        links = self.links()
+        # not vacuous: the links the image makes, and (below) the /etc grants the profiles carry
+        for etc in ("/etc/regalia-kms", "/etc/chrony/regalia.conf", "/etc/resolv.conf"):
+            self.assertIn(etc, links)
+        self.assertGreaterEqual(len(links), 9)
+        shipped = sorted((p for p in self.APPARMOR.rglob("*") if p.is_file()),
+                         key=lambda p: p.relative_to(self.APPARMOR).as_posix())
+        self.assertEqual([p.relative_to(self.APPARMOR).as_posix() for p in shipped],
+                         ["local/usr.sbin.chronyd", "usr.sbin.regalia-kms"])
+        granted = set()
+        for profile in shipped:
+            rel = profile.relative_to(self.APPARMOR).as_posix()
+            rules = self.rules(profile)
+            for etc, target in sorted(links.items()):
+                if self.target_grants(rules, etc, target, rel):
+                    granted.add(etc)
+                with self.subTest(profile=rel, link=etc):
+                    self.assertEqual(self.deny_mismatches(rules, etc, target), [])
+        # not vacuous: the /etc grants the profiles carry, so a missing target fails above rather than passing
+        # with no rule to check
+        self.assertIn("/etc/regalia-kms", granted)
+        self.assertIn("/etc/resolv.conf", granted)
+
+    def test_the_chronyd_include_grants_the_targets_of_the_links_chronyd_reads(self):
+        """The distribution's profile carries the /etc grants, so no rule here leads the test above to the targets."""
+        links = self.links()
+        for etc, target in self.CHRONYD_READS.items():
+            self.assertEqual(links.get(etc), target)
+        include = self.APPARMOR / "local/usr.sbin.chronyd"
+        self.assertEqual(self.chronyd_missing(include), [])
+        # the control: without either rule the check fails
+        for target in self.CHRONYD_READS.values():
+            with self.subTest(removed=target), tempfile.TemporaryDirectory() as d:
+                kept = [raw for raw in include.read_text().splitlines() if raw.strip() != target + " r,"]
+                path = Path(d) / "chronyd"
+                path.write_text("\n".join(kept) + "\n")
+                self.assertEqual(self.chronyd_missing(path), [target])
+
+    def rules_of(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "profile"
+            path.write_text(text)
+            return self.rules(path)
+
+    def test_a_quoted_rule_is_read(self):
+        etc, target = "/etc/chrony/regalia.conf", "/var/lib/regalia-etc/chrony/regalia.conf"
+        rules = self.rules_of('"%s" r,\naudit deny "%s" w,\n' % (etc, etc))
+        self.assertEqual([(deny, path, line) for deny, _, path, line in rules],
+                         [(False, etc, etc + " r,"), (True, etc, "audit deny %s w," % etc)])
+        # and compared with its target like any other rule
+        self.assertEqual(len(self.deny_mismatches(rules, etc, target)), 1)
+        self.assertTrue(self.target_grants(self.rules_of('"%s" r,\n%s r,\n' % (etc, target)), etc, target, "synthetic"))
+
+    def test_a_line_that_cannot_be_read_as_a_rule_fails(self):
+        for line in ('"/etc/chrony/a file" r,', '"/etc/chrony/regalia.conf r,', "/etc/chrony/regalia\\.conf r,",
+                     "r /etc/chrony/regalia.conf,", "file /etc/chrony/regalia.conf r,", "allow /etc/chrony/regalia.conf r,",
+                     "/etc/chrony/regalia.conf Px,", "/etc/chrony/regalia.conf", "/etc/hosts r, /etc/resolv.conf r,",
+                     "file,", "include <local/other>", "#include <local/other>"):
+            with self.subTest(line=line):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.rules_of("# a comment\n/etc/hosts r,\n" + line + "\n")
+                self.assertIn(line, str(ctx.exception))
+
+    def test_the_shipped_profile_without_a_targets_deny_fails(self):
+        shipped = self.rules(PROFILE)
+        for etc, target, perms in (("/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms", "wkl"),
+                                   ("/etc/credstore.encrypted", "/var/lib/regalia-etc/credstore.encrypted", "rwklx")):
+            with self.subTest(link=etc):
+                self.assertEqual(self.deny_mismatches(shipped, etc, target), [])
+                removed = "audit deny %s/** %s," % (target, perms)
+                rules = [rule for rule in shipped if rule[3] != removed]
+                self.assertEqual(len(rules), len(shipped) - 1)
+                found = self.deny_mismatches(rules, etc, target)
+                self.assertEqual(len(found), 1)
+                self.assertIn(removed, found[0])
+
+    def test_a_deny_on_the_target_alone_fails(self):
+        etc, target = "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms"
+        stricter = "audit deny %s/tls/** r," % target
+        found = self.deny_mismatches(self.rules(PROFILE) + self.rules_of(stricter + "\n"), etc, target)
+        self.assertEqual(len(found), 1)
+        self.assertIn(stricter, found[0])
+
+    def test_a_deny_that_differs_or_reaches_a_name_by_a_glob_fails(self):
+        etc, target = "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms"
+        pair = "audit deny %s/** wkl,\n" % etc
+        self.assertEqual(self.deny_mismatches(self.rules_of(pair + pair.replace(etc, target)), etc, target), [])
+        for label, other in (("no audit", "deny %s/** wkl," % target), ("other letters", "audit deny %s/** w," % target)):
+            with self.subTest(label):
+                self.assertEqual(len(self.deny_mismatches(self.rules_of(pair + other + "\n"), etc, target)), 2)
+        for glob in ("deny /etc/regalia-*/** w,", "deny /var/lib/regalia-etc/*/** w,"):
+            with self.subTest(glob=glob):
+                found = self.deny_mismatches(self.rules_of(glob + "\n"), etc, target)
+                self.assertEqual(len(found), 1)
+                self.assertIn("without naming it", found[0])
+
+    def test_links_reads_tabs_repeated_spaces_and_trailing_whitespace(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "tmpfiles.conf"
+            path.write_text("L\t/etc/a\t-\t-\t-\t-\t/var/lib/a\n"
+                            "L+  /etc/b - - - - /var/lib/b   \n"
+                            "# L /etc/commented-out - - - - /var/lib/c\n")
+            self.assertEqual(self.links(path), {"/etc/a": "/var/lib/a", "/etc/b": "/var/lib/b"})
+
+    def test_links_fails_on_an_l_line_it_cannot_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "tmpfiles.conf"
+            path.write_text("L /etc/broken - - -\n")
+            with self.assertRaises(AssertionError) as ctx:
+                self.links(path)
+            self.assertIn("/etc/broken", str(ctx.exception))
+
+    def test_covers_finds_a_rule_that_reaches_the_link_only_at_depth(self):
+        rx = to_regex("/etc/regalia-*/*/**")
+        self.assertTrue(self.covers(rx, "/etc/regalia-*/*/**", "/etc/regalia-kms"))
+        self.assertIsNotNone(rx.fullmatch("/etc/regalia-kms/tls/server.key"))
+        self.assertIsNone(rx.fullmatch("/etc/regalia-kms"))
+        # tails no sample name would match: judged by the glob's literal part, not by probes
+        for glob in ("/etc/regalia-*/config.json", "/etc/regalia-*/", "/etc/regalia-*/*.json", "/etc/regalia-*/tls/*",
+                     "/etc/*/config.json", "/etc/regalia*"):
+            with self.subTest(glob=glob):
+                self.assertTrue(self.covers(to_regex(glob), glob, "/etc/regalia-kms"))
+        # globs that cannot reach the link are not flagged
+        for glob in ("/etc/regalia-kmsX/**", "/var/lib/regalia-kms/*.jsonl", "/etc/ssl/certs/*"):
+            with self.subTest(glob=glob):
+                self.assertFalse(self.covers(to_regex(glob), glob, "/etc/regalia-kms"))
+
+    def test_a_glob_source_rule_reaching_a_link_is_rejected(self):
+        line = "/etc/regalia-*/*/** r,"
+        rules = [(False, to_regex("/etc/regalia-*/*/**"), "/etc/regalia-*/*/**", line)]
+        with self.assertRaises(AssertionError) as ctx:
+            self.target_grants(rules, "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms", "synthetic")
+        self.assertIn("/etc/regalia-kms", str(ctx.exception))
+        self.assertIn("explicit rule", str(ctx.exception))
+
+    def test_a_literal_rule_that_grants_the_target_passes(self):
+        a = "/etc/regalia-kms/** r,"
+        b = "/var/lib/regalia-etc/regalia-kms/** r,"
+        rules = [(False, to_regex("/etc/regalia-kms/**"), "/etc/regalia-kms/**", a),
+                 (False, to_regex("/var/lib/regalia-etc/regalia-kms/**"), "/var/lib/regalia-etc/regalia-kms/**", b)]
+        self.assertTrue(self.target_grants(rules, "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms", "synthetic"))
+
+
 class Parses(unittest.TestCase):
     """apparmor_parser compiles the profile without loading it. No AppArmor kernel is needed, so none is proven."""
 
