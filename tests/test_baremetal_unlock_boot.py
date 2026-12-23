@@ -274,11 +274,15 @@ def usr_device_missing(said, roothash, booted):
     boot fails exactly as on main), the three earlier lines -- the absent-PARTUUID timeout and the veritysetup
     dependency failure among them -- are all present in order, the place it would hold shows exactly that cut
     (USR_TRUNCATED_LINE, strictly between the third line and the first "Reached target emergency.target"; the cut
-    marks a gap, and one gap can hide more than one line), /usr never arrived (no "Found device dev-mapper-usr.device",
-    no "Mounting" or "Mounted" for sysusr-usr.mount or sysroot-usr.mount, and no line naming sysroot-usr.mount other
-    than the failure's own two lines, the dependency failure and its "Job ... failed with result 'dependency'"),
+    marks a gap, and one gap can hide more than one line), /usr never arrived, judged over the WHOLE console the same
+    way a complete console is (no "Found device dev-mapper-usr.device", no "Finished systemd-veritysetup@usr" or
+    "Finished systemd-fsck-usr.service" (the status lines shorten the first unit's name, so it is a prefix), no
+    "Reached target veritysetup.target" or "Reached target initrd-usr-fs.target", no "Mounting" or "Mounted" for
+    sysusr-usr.mount, sysroot-usr.mount or usr.mount, and no line naming sysroot-usr.mount other than the failure's
+    own two lines, the dependency failure and its "Job ... failed with result 'dependency'"),
     and the window the gap holds shows no "Failed to start", no "Failed with result", no "Job <unit>/start failed
-    with result" of a unit outside the failure's own chain, no "Timed out waiting for device", and no "Dependency
+    with result" of a unit outside the failure's own chain (the mapper device's own Job line with the timeout
+    result, which a timed-out device says after its dependents' failures, stands), no "Timed out waiting for device", and no "Dependency
     failed for" line but the designed failure's own (a different unit's failure), and the boot still fails BECAUSE
     the /usr never came (the emergency target
     reached, then the reboot, judged as rebooted_by_itself judges one: never at the test's time limit, and the
@@ -297,6 +301,34 @@ def usr_device_missing(said, roothash, booted):
             at = found + len(line)
     if missing:
         return missing
+    # /usr never arrived, judged over the WHOLE console BEFORE the complete-console return, so a console where the
+    # fourth line is lost in a cut and a console where all four lines stand are judged the same: a lost line may
+    # hide an arrival, and a complete console that shows the /usr arriving is no proof the /usr was absent.
+    # The mapper device found, the veritysetup on it or the fsck of it finished, the verity target or the initrd
+    # /usr target reached, or a mount on the /usr started or done (the initrd's own sysusr-usr and sysroot-usr
+    # mounts, or /usr under its own unit name) all stand wherever in the console. The serial console's status
+    # lines shorten long unit names ("systemd-veritysetup@usr.s..."), so these are the prefixes the journal and
+    # the status lines both print, over the escape-stripped console: none of them stands in the wrong-usrhash
+    # boot's own console, and the other boots' consoles print them when the /usr arrives.
+    for evidence in ("Found device dev-mapper-usr.device",        # the mapper device found: the /usr came up
+                     "Finished systemd-veritysetup@usr",          # the veritysetup on it finished (shortened name)
+                     "Finished systemd-fsck-usr.service",         # the fsck of the mapper finished
+                     "Reached target veritysetup.target",         # the verity target reached
+                     "Reached target initrd-usr-fs.target",       # the initrd /usr target reached
+                     "Mounting sysusr-usr.mount",                 # a mount on the /usr started or done
+                     "Mounted sysusr-usr.mount",
+                     "Mounting sysroot-usr.mount",
+                     "Mounted sysroot-usr.mount",
+                     "Mounting usr.mount",
+                     "Mounted usr.mount",
+                     # what the real consoles print: a boot whose /usr arrived stops these at switch-root, and the
+                     # wrong-usrhash boot, whose /usr never started, prints none of them
+                     "Stopped systemd-veritysetup@usr",
+                     "Stopped systemd-fsck-usr.service",
+                     "Stopped target veritysetup.target",
+                     "Stopped target initrd-usr-fs.target"):
+        if evidence in said:
+            return [usr_line]
     if said.find(usr_line, at) >= 0:                  # the /usr mount's line stands after the third line, in its
         return missing                                # place: the complete console, nothing is lost
     if said.find(usr_line) >= 0:                      # the line stands in the console but BEFORE the third line
@@ -341,10 +373,14 @@ def usr_device_missing(said, roothash, booted):
             return [usr_line]                         # with a lower case: a "Failed with result" line in the window
                                                       # is a different unit's
         if "/start failed with result" in line:       # systemd's own Job form, lower case: the designed failure's
-            job = re.search(r"systemd\[1\]: (\S+): Job \1/start failed with result", line)  # own name only the
-            if not job or job.group(1) not in depfail_units:  # chain's units: a Job line of another unit, or one
-                return [usr_line]                     # whose unit does not stand in both places, is a different
-                                                      # failure
+            job = re.search(r"systemd\[1\]: (\S+): Job \1/start failed with result '(\w+)'", line)  # own name only
+            if not job or (job.group(1) not in depfail_units            # the chain's units, and the mapper device
+                and not (job.group(1) == "dev-mapper-usr.device"  # itself, whose timeout its own Job line says: a
+                          and job.group(2) == "timeout")):  # timed-out device says so after its dependents'
+                return [usr_line]                     # failures, as the absent-PARTUUID device's Job line does
+                                                      # in the wrong-usrhash boot's own console: the mapper's is
+                                                      # allowed (a shorter cut may leave it); a different unit, or
+                                                      # the mapper with another result, is a different failure
         if "Timed out waiting for device" in line:    # the designed failure's two timeouts stand before the third
             return [usr_line]                         # line: a timeout in the window is for another device
         if ("Dependency failed for " in line
@@ -1317,11 +1353,14 @@ class UsrDeviceMissing(unittest.TestCase):
     stand in a gap the serial console lost mid-write, where the journal's forwards and systemd's own status lines share
     a writer (regalia-kms-pset). The allowance is only for the real failure: the fourth line is passed over only when it
     stands NOWHERE in the console (anywhere, even out of order, it is there and the boot fails as on main), the cut it
-    leaves stands strictly between the third line and the first emergency target, /usr never arrived (no "Found device
-    dev-mapper-usr.device", no "Mounting" or "Mounted" for the mounts on it, and no line naming sysroot-usr.mount other
-    than the failure's own two lines), the window the gap holds shows no failure of another unit (a "Failed to start",
-    a "Failed with result", a "Job <unit>/start failed with result" of a unit outside the chain, another device's
-    "Timed out waiting for device", or a "Dependency failed" of a unit the designed failure never fails), and the
+    leaves stands strictly between the third line and the first emergency target, /usr never arrived, judged over the
+    whole console for both a complete and a cut console (no "Found device dev-mapper-usr.device", no "Finished
+    systemd-veritysetup@usr" or "Finished systemd-fsck-usr.service", no "Reached target veritysetup.target" or
+    "Reached target initrd-usr-fs.target", no "Mounting" or "Mounted" for the mounts on it, and no line naming
+    sysroot-usr.mount other than the failure's own two lines), the window the gap holds shows no failure of another
+    unit (a "Failed to start", a "Failed with result", a "Job <unit>/start failed with result" of a unit outside the
+    chain -- the mapper device's own Job line with the timeout result stands -- another device's "Timed out waiting
+    for device", or a "Dependency failed" of a unit the designed failure never fails), and the
     boot still ends in the emergency target and the reboot (judged as rebooted_by_itself judges one: the recorder's
     lines taken out first, never at the test's time limit). On main the
     four lines are required in order with no allowance, so the cases where the fourth line is genuinely absent fail on
@@ -1511,19 +1550,95 @@ class UsrDeviceMissing(unittest.TestCase):
                           extra=("Failed to start other.service - Another unit.",))
         self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
 
-    def test_a_found_usr_device_and_a_mounted_sysusr_usr_are_contrary_evidence_fails(self):
-        # Console C of the review: the /usr DID arrive -- the mapper device was found and /usr was mounted at
-        # /sysusr/usr (the initrd's FIRST mount for it, the one the fourth line is the failure of) -- while the fourth
-        # line was lost in a cut. No line names sysroot-usr.mount, so 1df4b39b's check (a) never sees it, and neither
-        # 3d7c8ea0 (no contrary-evidence check) nor 1df4b39b looks for the /usr arriving at the device or the
-        # sysusr-usr mount: both return [] (the boot PASSES) -- the false pass this round fixes. Rejected here: "Found
-        # device dev-mapper-usr.device" stands in the console, and "Mounted sysusr-usr.mount" does. Main rejects it
-        # too (the fourth line is absent).
+    def test_a_found_usr_device_is_contrary_evidence_fails(self):
+        # the /usr DID arrive -- the mapper device was found -- while the fourth line was lost in a cut. No line
+        # names sysroot-usr.mount, and the sysusr-usr mount stands nowhere, so the mount check never sees the
+        # arrival; only the whole-console "Found device dev-mapper-usr.device" check catches it. PASSES at eee048fc
+        # (the early return after the three lines in order comes before any contrary-evidence check) -- the false
+        # pass the arrival check fixes. Main rejects it (the fourth line is absent).
         said = self.build(proof=(0, 1, 2), truncated=True,
-                          extra=("Found device dev-mapper-usr.device - /dev/mapper/usr.",
-                                 "Mounted sysusr-usr.mount - /sysusr/usr."))
+                          extra=("Found device dev-mapper-usr.device - /dev/mapper/usr.",))
         self.assertIn("Found device dev-mapper-usr.device", said)
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_the_real_consoles_switch_root_stops_are_contrary_evidence(self):
+        # the lines the real consoles print when the /usr DID arrive: every boot of the hosted run whose /usr came
+        # up stops these four at switch-root, word for word, and the wrong-usrhash boot prints none. Each, with the
+        # fourth line lost in a cut, PASSES at eee048fc and must fail.
+        for stopped in ("[  OK  ] Stopped systemd-veritysetup@usr.service.",
+                        "[  OK  ] Stopped systemd-fsck-usr.service.",
+                        "[  OK  ] Stopped target veritysetup.target - Local Verity Protected Volumes.",
+                        "[  OK  ] Stopped target initrd-usr-fs.target - Initrd /usr File System."):
+            with self.subTest(line=stopped):
+                said = self.build(proof=(0, 1, 2), truncated=True, extra=(stopped,))
+                self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_mounted_sysusr_usr_is_contrary_evidence_fails(self):
+        # the /usr DID arrive -- it was mounted at /sysusr/usr (the initrd's FIRST mount for it, the one the fourth
+        # line is the failure of) -- while the fourth line was lost in a cut. No line names sysroot-usr.mount, so
+        # only the whole-console "Mounted sysusr-usr.mount" check catches it. PASSES at eee048fc (the sysusr-usr
+        # mount was never judged) -- the false pass the arrival check fixes. Main rejects it (the fourth line is
+        # absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Mounted sysusr-usr.mount - /sysusr/usr.",))
         self.assertIn("Mounted sysusr-usr.mount", said)
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_found_usr_device_is_contrary_evidence_also_in_a_complete_console_fails(self):
+        # the same arrival with the fourth line present, all four in order: the complete console's own early return
+        # used to stand BEFORE any contrary-evidence check, so the arrival was never judged. The arrival is judged
+        # over the whole console for both paths, so this fails too. PASSES at eee048fc (the early return) -- the
+        # false pass the arrival check fixes. Main passes it (all four lines in order).
+        said = self.build(proof=(0, 1, 2, 3),
+                          extra=("Found device dev-mapper-usr.device - /dev/mapper/usr.",))
+        for n in self.lines():
+            self.assertIn(n, said)
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_finished_veritysetup_is_contrary_evidence_fails(self):
+        # the /usr DID arrive -- the veritysetup on it FINISHED (the status line shortens the unit's name, so the
+        # check is on the prefix) -- while the fourth line was lost in a cut. None of eee048fc's checks judged a
+        # finished veritysetup, the fsck, or a reached /usr target, so the console passed there. Rejected here.
+        # Main rejects it (the fourth line is absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Finished systemd-veritysetup@usr.s\u2026Integrity Protection Setup for usr.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_reached_initrd_usr_fs_target_is_contrary_evidence_fails(self):
+        # the /usr DID arrive -- the initrd /usr target was REACHED -- while the fourth line was lost in a cut.
+        # eee048fc judged no reached /usr target anywhere in the console, so the console passed there. Rejected
+        # here. Main rejects it (the fourth line is absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Reached target initrd-usr-fs.target - Initrd /usr File System.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_cut_console_with_the_mappers_own_job_timeout_line_passes(self):
+        # the mapper device's own Job line, with the timeout result, stands in the window after its dependents'
+        # failures -- exactly as the absent-PARTUUID device's Job line with the same result stands in the wrong-
+        # usrhash boot's own console after its dependents' failures: a timed-out device says it. A shorter cut may
+        # leave the line where the fourth one was lost. eee048fc's window scan rejects it (the mapper device is not
+        # in the designed failure's chain of units), a false failure of a boot that failed exactly as designed --
+        # the red run the allowance must not leave. Must PASS here (and here only: main rejects it, the fourth line
+        # is absent).
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("dev-mapper-usr.device: Job dev-mapper-usr.device/start failed with result 'timeout'.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [])
+
+    def test_a_foreign_devices_job_timeout_line_in_the_gap_fails(self):
+        # the same Job-line form, with the timeout result, of a device outside the failure's chain (dev-mapper-
+        # other.device): the allowance is for the mapper device ITSELF (the one the designed failure's third line is
+        # the timeout of) -- a foreign device's Job line, even with the timeout result, is another failure. Rejected
+        # here, as at eee048fc and on main. Holds the mapper allowance against loosening to any device.
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("dev-mapper-other.device: Job dev-mapper-other.device/start failed with result 'timeout'.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_mapper_job_line_with_another_result_in_the_gap_fails(self):
+        # the mapper device's own Job line with a result but not the timeout (exit-code): the device did not fail by
+        # timing out, so the designed failure did not happen. The allowance is for the timeout result only. Rejected
+        # here, as at eee048fc and on main.
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("dev-mapper-usr.device: Job dev-mapper-usr.device/start failed with result 'exit-code'.",))
         self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
 
     def test_a_foreign_dependency_failure_in_the_gap_fails(self):
@@ -1554,15 +1669,21 @@ class UsrDeviceMissing(unittest.TestCase):
         self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
 
     def test_a_boot_killed_at_the_test_s_time_limit_fails(self):
-        # the fourth line is lost with a cut in the window and the emergency target is reached, but the boot did not
-        # then say "Boot has failed" and "Rebooting" -- the test's time limit killed the guest instead: it stalled
-        # rather than failing closed. Rejected here (the time-limit check) and already at 3d7c8ea0 (its reboot check)
-        # and on main (the fourth line is absent). Guards the time-limit branch, which no test held before this round.
-        said = self.build(proof=(0, 1, 2), truncated=True, reboot=False)
+        # the truncated console as designed (the three earlier lines, the cut in the window, the window clean, the
+        # emergency target), but the boot still said "Boot has failed" and "Rebooting", and the test's time limit also
+        # stands in the console: the time-limit guard rejects the console on its own, before the reboot is even
+        # judged. It needs "Boot has failed" and "Rebooting." to hold the guard ALONE: without the time-limit line the
+        # same console passes (the cut is excused and the boot ends in the failure and the reboot), so removing the
+        # time-limit branch would let it through. Rejected here by the time-limit guard alone.
+        said = self.build(proof=(0, 1, 2), truncated=True, recorder=True)
         self.assertIn("Reached target emergency.target", said)
-        self.assertNotIn("Rebooting.", said)
+        self.assertIn("Boot has failed.", said)
+        self.assertIn("Rebooting.", said)
+        self.assertNotIn(self.lines()[3], said)                       # the fourth line is genuinely absent
         said += "[the test's time limit of 120 s was reached: the guest was killed]\n"
         self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+        self.assertEqual(usr_device_missing(self.build(proof=(0, 1, 2), truncated=True, recorder=True),
+                                            self.ROOT, self.BOOTED), [])   # without the time-limit line it passes
 
     def test_the_fourth_line_standing_before_the_third_fails(self):
         # Console B of the review: the /usr mount's failure stands BEFORE the third line (nothing was lost, the order
