@@ -558,7 +558,7 @@ journalctl -b -g 'verity' --no-pager
 ```
 
 *[findmnt is a standard tool.]* Expected, one line each: `/` from `tmpfs`, `/usr` from `/dev/mapper/usr` (the
-verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:852`), `/var` from
+verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:4782-4783`), `/var` from
 `/dev/mapper/root`; the journald/veritysetup lines name the root hash, and it equals the set's usrhash
 (section 1.5).
 *Duration:* 2 min. *STOP:* `/usr` is not a dm-verity mapping, or the hash differs from the manifest — the
