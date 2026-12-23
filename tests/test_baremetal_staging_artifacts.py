@@ -5,7 +5,10 @@ network): the test holds the SCRIPT'S STRUCTURE. It calls the same builders e2e/
 for the UKI); it refuses, by its own extracted check, a UKI whose usrhash is not the rootfs record's root hash;
 and it writes the manifest its extracted writer writes, with the sha256 of every file and the usrhash. Nothing it
 makes may be mistaken for a production image or key: every file carries TEST in its name, the manifest is marked
-test_only and names the TEST certificates, and no option builds another variant."""
+test_only and names the TEST certificates, and no option builds another variant. The staging run sheet's own
+pinned steps are held the same way, against their text: the TEST lockout authorization made and escrowed before the
+day, the TPM lockout policy set and verified before any further reboot, and the hand-run recount, which gives its
+lock back itself and whose lock the operator checks before the sync starts again."""
 import hashlib
 import json
 import os
@@ -18,6 +21,8 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "deploy", "baremetal", "image", "build-staging-artifacts.sh")
 QEMU = os.path.join(REPO, "e2e", "unlock-boot-qemu.sh")
+SHEET = os.path.join(REPO, "deploy", "baremetal", "STAGING-RUN.md")
+LOCKOUT = os.path.join(REPO, "deploy", "baremetal", "tpm-lockout.sh")
 
 
 def text(path):
@@ -437,6 +442,328 @@ class TheOutCheck(unittest.TestCase):
             proc = self.out_check(out, self.repo)
             self.assertNotEqual(proc.returncode, 0, "an --out inside the checkout must be refused (made=%s)" % make)
             self.assertIn("inside the checkout", proc.stderr)
+
+
+def flat(passage):
+    """The passage on one line, single-spaced: a pinned sentence may be wrapped anywhere."""
+    return " ".join(passage.split())
+
+
+class TheRunSheet(unittest.TestCase):
+    """deploy/baremetal/STAGING-RUN.md's pinned steps (regalia-kms-dx7.15): the TEST lockout authorization made and
+    escrowed before the day, the TPM lockout policy set and verified before any further reboot (dx7.15.1), and the
+    hand-run recount, which gives its lock back and whose lock the operator checks before the sync starts (dx7.15.2).
+    Each is pinned to its section, its commands, its values and its STOP; the values and the refusals are compared
+    with tpm-lockout.sh itself."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sheet = text(SHEET)
+        cls.script = text(LOCKOUT)
+
+    def section(self, name, *stops):
+        """The sheet's section headed NAME: from its ** line to the next of STOPS."""
+        start = self.sheet.find("\n" + name)
+        self.assertNotEqual(start, -1, "no section headed %r" % name)
+        ends = [self.sheet.find(stop, start + 1) for stop in stops]
+        ends = [end for end in ends if end > start]
+        return self.sheet[start:min(ends) if ends else len(self.sheet)]
+
+    def escrow_step(self):
+        return self.section("**1.8 The TEST lockout authorization", "\n## 2.")
+
+    def lockout_step(self):
+        return self.section("**2.7a The TPM lockout", "**2.8 The TEST config", "\n## 3.")
+
+    def commands(self, step):
+        """The lines of the step's sh blocks."""
+        return "".join(re.findall(r"(?ms)^`{3}sh\n(.*?)^`{3}$", step)).splitlines()
+
+    def stop_case(self, title):
+        """One bullet of 2.7a's STOP, by its bold title, on one line."""
+        step = self.lockout_step()
+        self.assertIn("*STOP:*", step, "the step lost its STOP gate")
+        cases = [flat(case) for case in step[step.index("*STOP:*"):].split("\n- ")[1:]]
+        found = [case for case in cases if case.startswith("**" + title)]
+        self.assertEqual(len(found), 1, "the STOP has %d cases titled %r" % (len(found), title))
+        return found[0]
+
+    def policy(self):
+        """tpm-lockout.sh's own constants: (tries, heal seconds, recovery seconds)."""
+        found = re.search(r"(?m)^MAX_TRIES=(\d+); HEAL_SECONDS=(\d+); LOCKOUT_RECOVERY=(\d+)$", self.script)
+        self.assertIsNotNone(found, "tpm-lockout.sh's policy constants moved")
+        return found.groups()
+
+    def assertQuotes(self, case, message, line):
+        """The case quotes the script's message, cites its line, and the script says it on that line."""
+        self.assertIn(message, case, "the STOP no longer quotes the script")
+        self.assertIn("tpm-lockout.sh:%d" % line, case, "the STOP lost its citation")
+        self.assertIn('fail "%s"' % message, self.script.splitlines()[line - 1], "tpm-lockout.sh:%d says something else" % line)
+
+    def test_the_sections_keep_their_order(self):
+        # the value is escrowed before day 1; the lockout step stands on the booted host, before 2.8
+        order = []
+        for heading in ("**1.7 Name", "**1.8 The TEST lockout authorization", "## 2. Day 1", "**2.4 Install",
+                        "**2.5 Stage", "**2.6 First boot", "**2.7 Staging sshd", "**2.7a The TPM lockout",
+                        "**2.8 The TEST config"):
+            order.append(self.sheet.find("\n" + heading))
+            self.assertNotEqual(order[-1], -1, "the sheet lost %r" % heading)
+        self.assertEqual(order, sorted(order), "the sections moved out of order")
+
+    def test_the_authorization_is_generated_in_the_form_the_script_takes(self):
+        step = self.escrow_step()
+        makes = [line for line in self.commands(step) if "secrets.choice" in line]
+        self.assertEqual(len(makes), 1, "section 1.8 must generate the value, once")
+        made = re.search(r'a="([^"]+)".*range\((\d+)\).* > ~/staging-build/TEST-lockout\.value \)$', makes[0])
+        self.assertIsNotNone(made, "the value must go to its file, not to the terminal")
+        self.assertIn("umask 077; set -C;", makes[0], "the file must be the owner's alone, and never written over")
+        bounds = re.search(r"\[\[:graph:\]\]\{(\d+),(\d+)\}", self.script)
+        self.assertIsNotNone(bounds, "tpm-lockout.sh's length rule moved")
+        low, high = map(int, bounds.groups())
+        self.assertTrue(low <= int(made.group(2)) <= high, "tpm-lockout.sh would refuse the generated length")
+        self.assertRegex(made.group(1), r"\A[!-~]{50,}\Z", "tpm-lockout.sh would refuse a character of the alphabet")
+        self.assertIn("%d-%d printable characters with no space" % (low, high), flat(step), "the rule is not stated")
+
+    def test_the_authorization_is_escrowed_and_read_back_before_the_day(self):
+        step = flat(self.escrow_step())
+        self.assertIn("The owner copies the value into the escrow, with this run's other TEST secrets", step)
+        self.assertIn("by typing it from the escrow, not from the file", step, "the read-back is gone")
+        self.assertIn("getpass.getpass(", step, "the read-back must be hidden")
+        self.assertIn("The value is never printed on a terminal, given as an argument, pasted into a tool or an agent, "
+                      "or written in the run record", step)
+        stop = step[step.index("*STOP:*"):]
+        self.assertIn("missing from the escrow, cannot be read back, or does not match", stop)
+        self.assertIn("do not start the day without it", stop)
+
+    def test_the_copy_into_the_escrow_shows_nothing_on_a_terminal(self):
+        step = flat(self.escrow_step())
+        self.assertIn("It is not shown on a terminal for this (no `cat`) and does not go through the clipboard", step)
+        self.assertIn("A mismatch keeps the file: correct the escrow copy from it", step)
+        for line in self.commands(self.escrow_step()):
+            self.assertNotRegex(line, r"\b(cat|less|more|pbcopy|xclip|wl-copy)\b", "a command of 1.8 shows or copies the value")
+
+    def test_an_empty_file_of_a_failed_generation_has_a_way_out(self):
+        step = flat(self.escrow_step())
+        self.assertIn("Empty (0 bytes): a failed run left it, and it blocks the next one; remove it "
+                      "(`rm ~/staging-build/TEST-lockout.value`) and run the command again.", step)
+        self.assertIn("Not empty: it already holds a value; do not remove it or make another", step)
+
+    def test_the_values_file_is_never_carried_to_the_machine(self):
+        step = flat(self.escrow_step())
+        self.assertIn("**The value's file is never carried to the machine**, whichever way it was made.", step)
+        self.assertIn("It sits at the top of the directory `testgenesis.py` wrote (its `--out`)", step)
+        self.assertIn("Leave a `testgenesis.py` one where it was made, out of whatever is copied from that directory", step)
+        self.assertIn("never the whole directory", step)
+        readme = text(os.path.join(REPO, "deploy", "baremetal", "README.md")).splitlines()
+        for line, says in ((1832, "`TEST-lockout.value`"), (1845, '--set < "$TEST_INPUTS/TEST-lockout.value"')):
+            self.assertIn("README:%d" % line, step, "1.8 no longer says how the README's procedure differs")
+            self.assertIn(says, readme[line - 1], "README:%d says something else" % line)
+        # no other step may name the file: it is in neither the set, nor the per-host inputs, nor a host command
+        self.assertNotIn("TEST-lockout.value", self.sheet.replace(self.escrow_step(), ""), "a step outside 1.8 names the file")
+        brings = self.section("**The owner brings", "**What the owner does, at the machine, in order:**")
+        self.assertIn("The value's own file is not brought (1.8).", flat(brings))
+
+    def test_the_owner_brings_the_escrow_copy(self):
+        brings = self.section("**The owner brings", "**What the owner does, at the machine, in order:**")
+        self.assertIn("**The escrow copy of the TEST TPM lockout authorization**, made, escrowed and read back at "
+                      "section 1.8", flat(brings))
+
+    def test_the_lockout_step_records_status_then_sets_then_verifies(self):
+        runs = [re.search(r"tpm-lockout\.sh (--\w+)", line) for line in self.commands(self.lockout_step())]
+        self.assertEqual([run.group(1) for run in runs if run], ["--status", "--set", "--status"])
+
+    def test_the_set_is_guarded_by_the_before_status_no_line(self):
+        # one paste must not be able to reach --set while an authorization is already set: an unguarded block
+        # runs --set straight after the BEFORE --status, before the STOP below the block can be applied, and a
+        # drifted policy then spends one attempt on the existing authorization (its recovery time). The block
+        # captures the first --status, runs --set only under its exact NO line, and stops on anything else.
+        step = self.lockout_step()
+        blocks = re.findall(r"(?ms)^`{3}sh\n(.*?)^`{3}$", step)
+        set_blocks = [b for b in blocks if "tpm-lockout.sh --set" in b]
+        self.assertEqual(len(set_blocks), 1, "exactly one sh block of 2.7a may run --set")
+        lines = set_blocks[0].splitlines()
+        status = [i for i, line in enumerate(lines) if "tpm-lockout.sh --status" in line]
+        seti = [i for i, line in enumerate(lines) if "tpm-lockout.sh --set" in line]
+        self.assertEqual(len(status), 2, "the block runs --status twice: BEFORE and AFTER")
+        self.assertEqual(len(seti), 1, "the block runs --set once")
+        self.assertTrue(status[0] < seti[0] < status[1],
+                        "--set must run after the BEFORE --status and before the AFTER --status")
+        capture = [line for line in lines
+                   if re.match(r"\s*\w+=\$\(deploy/baremetal/tpm-lockout\.sh --status\b", line)]
+        self.assertEqual(len(capture), 1, "the BEFORE --status must be captured into a variable, exactly once")
+        var = re.match(r"\s*(\w+)=", capture[0]).group(1)
+        guard = [i for i, line in enumerate(lines) if re.match(r'\s*case "\$(%s)" in\b' % var, line)]
+        self.assertEqual(len(guard), 1, "--set must be guarded by a case on the captured output")
+        no = [i for i, line in enumerate(lines) if "lockout authorization set   : NO" in line]
+        self.assertTrue(any(guard[0] < i < seti[0] for i in no),
+                        "the NO line must be the branch --set stands under")
+        # The arm --set stands under is the NO pattern and nothing else: an alternative added to it (a "|*yes*", a
+        # "|*") would let --set run on another first status while every assertion above still held.
+        # The case line holds nothing after "in" but a comment, the NO arm is the very next line, --set the line
+        # after it, and no line of the block is continued with a backslash: so no alternative can be joined to
+        # the arm from the case line, from a line before it, or from a continued line.
+        self.assertRegex(lines[guard[0]], r'^\s*case "\$%s" in(\s+#.*)?$' % var,
+                         "the case line may hold nothing after 'in' but a comment")
+        self.assertFalse([line for line in lines if line.rstrip().endswith("\\")],
+                         "no line of the --set block may be continued with a backslash")
+        self.assertEqual(lines[guard[0] + 1].strip(), '*"lockout authorization set   : NO"*)',
+                         "the first arm must be the NO pattern alone, with no other alternative")
+        self.assertEqual(seti[0], guard[0] + 2, "--set must be the first line under the NO arm")
+        stop = [line for line in lines[guard[0]:] if "STOP" in line and "1.8" in line]
+        self.assertTrue(stop, "the branch that does not say NO must stop, and name why no value of 1.8 is run")
+
+    def test_the_lockout_step_comes_before_any_further_reboot(self):
+        step = flat(self.lockout_step())
+        self.assertIn("before any further reboot (owner).**", step)
+        self.assertIn("before anything reboots the host and before a PIN is sealed on it", step)
+        self.assertNotIn("first unattended boot", self.sheet, "every boot of this host needs the passphrase typed")
+
+    def test_the_limits_after_the_clear_are_not_claimed(self):
+        self.assertIn("The limits a DL360's TPM holds after that clear are **not measured**", flat(self.lockout_step()))
+
+    def test_the_expected_block_is_the_scripts_policy(self):
+        tries, heal, recovery = self.policy()
+        step = self.lockout_step()
+        expected = step[step.index("*Expected:*"):step.index("*Duration:*")]
+        for line in ("  failed tries before lockout : %s   (policy %s)" % (tries, tries),
+                     "  seconds for a try to heal   : %s   (policy %s)" % (heal, heal),
+                     "  lockout-hierarchy recovery  : %s s   (policy %s)" % (recovery, recovery),
+                     "  lockout authorization set   : yes",
+                     "  in lockout                  : no"):
+            self.assertIn(line, expected.splitlines(), "the Expected block and tpm-lockout.sh disagree")
+            self.assertIn("\n" + line.split(":")[0] + ":", self.script, "tpm-lockout.sh prints no such line")
+
+    def test_the_stop_names_the_exit_the_values_and_the_authorization(self):
+        case = self.stop_case("Anything else:**")
+        self.assertIn("a non-zero exit from the second --status", case)
+        self.assertIn("any of the three values not %s / %s / %s" % self.policy(), case)
+        self.assertIn("the authorization not set", case)
+        self.assertIn("STOP: no further --set or --clear; bring the --status block and the message to the maintainers.", case)
+        self.assertIn("Do not reboot the host and do not go on to 2.8", case)
+
+    def test_an_existing_authorization_before_set_is_a_stop(self):
+        self.assertIn("If it says `yes` and this step has not set one yet, 2.1's clear did not take, or somebody set "
+                      "one since: STOP. Do NOT run --set or --clear with the value of 1.8: nothing says it is the one this "
+                      "TPM holds, and a wrong attempt costs the recovery time. Record the block, and bring it to the "
+                      "maintainers.", flat(self.lockout_step()))
+
+    def test_an_entry_the_script_refused_is_retried(self):
+        case = self.stop_case("The script refused the entry; the TPM heard nothing.**")
+        self.assertQuotes(case, "the two entries differ; nothing was changed", 124)
+        self.assertQuotes(case, "the lockout authorization must be 16-32 printable characters with no space; "
+                                "nothing was changed", 127)
+        self.assertQuotes(case, "the two entries differ; nothing was tried on the TPM", 98)
+        self.assertQuotes(case, "no authorization given; nothing was tried on the TPM", 100)
+        self.assertIn("tpm-lockout.sh:104", case, "the STOP lost its citation")
+        for part in ("that value has a space, a tab or a character that is not printable ASCII", "Nothing was tried on the TPM"):
+            self.assertIn(part, case, "the STOP no longer quotes the script")
+            self.assertIn(part, self.script.splitlines()[103], "tpm-lockout.sh:104 says something else")
+        self.assertIn("A retry is safe after any of these: no attempt was used. Fix the entry and run the same command "
+                      "again.", case)
+
+    def test_a_refused_existing_authorization_is_not_tried_again(self):
+        case = self.stop_case("The TPM refused an EXISTING authorization.**")
+        self.assertQuotes(case, "the TPM refused: a wrong lockout authorization (the lockout hierarchy is now blocked for "
+                                "its recovery time), or it was already blocked. Nothing was changed", 117)
+        self.assertIn("STOP: no second try, with --set or --clear, until the recovery time has passed.", case)
+        self.assertIn("make no other: bring it to the maintainers", case)
+        self.assertIn("%s s under this policy" % self.policy()[2], case)
+        self.assertNotIn("run --set again", case.lower(), "an immediate second try is the unsafe advice")
+        self.assertIn("In every case the value comes from the escrow, never a guess", flat(self.lockout_step()))
+
+    def test_an_authorization_still_empty_is_set_at_once(self):
+        case = self.stop_case("The settings were accepted, but the authorization is still EMPTY.**")
+        self.assertQuotes(case, "the settings are in place but the TPM refused the new lockout authorization: it is still "
+                                "EMPTY. Run --set again", 131)
+        self.assertIn("Run --set again before anything else, and never leave the host so", case)
+        self.assertIn("If the TPM refuses again, with this message or the next one, STOP, and bring the output to the "
+                      "maintainers.", case)
+
+    def test_settings_refused_with_no_authorization_are_a_stop(self):
+        case = self.stop_case("The TPM refused the settings with no authorization set.**")
+        self.assertQuotes(case, "the TPM refused the settings with an empty lockout authorization; nothing was changed", 129)
+        self.assertIn("STOP: record --status and bring it to the maintainers.", case)
+        self.assertIn("no policy either unless an earlier --set stopped at the case above", case)
+
+    def test_the_way_out_of_lockout_is_named(self):
+        case = self.stop_case("In lockout**")
+        self.assertIn("`deploy/baremetal/tpm-lockout.sh --clear`, with the escrowed authorization", case)
+        self.assertIn("`yes`, and this step did not set it: STOP, no --clear and no --set; bring it to the maintainers.", case)
+        self.assertIn("`NO`: the script refuses --clear while the authorization is empty (`tpm-lockout.sh:139`). Run --set "
+                      "first", case)
+        self.assertIn("the lockout authorization is empty: run --set first", self.script.splitlines()[138])
+        self.assertIn("there is no other way out here than the maintainers", case)
+        self.assertIn("no second try until the recovery time has passed", case)
+
+    def test_the_lockout_authorization_is_typed_from_the_escrow_never_recorded(self):
+        step = flat(self.lockout_step())
+        self.assertIn("typed from the escrow", step, "the authorization's source moved")
+        self.assertIn("never typed into the run record", step, "the authorization may now be recorded")
+
+    def test_the_new_steps_have_a_duration(self):
+        for step in (self.escrow_step(), self.lockout_step()):
+            self.assertIn("*Duration:*", step, "every step of the sheet gives a duration")
+
+    def test_the_in_order_summary_names_both_steps(self):
+        summary = self.section("**What the owner does, at the machine, in order:**", "**What this run cannot prove")
+        self.assertIn("escrowing the TEST lockout authorization, also before the day (1.8)", flat(summary))
+        self.assertIn("set and verified before any further reboot (2.7a", flat(summary))
+
+    def test_the_recount_limit_allows_the_hand_run_and_checks_the_lock(self):
+        limits = self.section("**What this run cannot prove", "**Commands this run sheet names")
+        found = [flat(limit) for limit in limits.split("\n- ") if limit.startswith("**The hand-run recount")]
+        self.assertEqual(len(found), 1, "section 4 lost the recount limit")
+        limit = found[0]
+        self.assertIn("MEMBERSHIP-RECOVERY.md", limit, "the limit no longer names the recovery guide")
+        self.assertIn("gives it back itself", limit, "the lock hand-back is gone")
+        self.assertNotIn("on every exit", limit, "the hand-back is claimed for exits that report they failed")
+        self.assertIn("except when the give-back fails — it then says the lock could not be given back and prints what to do",
+                      limit, "the give-back's failure is not named")
+        steps = [limit.find(step) for step in ("the operator stops the sync, runs it", "before regalia-sync starts again",
+                                               "checks the owner of `/var/lib/regalia-sync/heartbeat-counter.lock`")]
+        self.assertNotIn(-1, steps, "the limit lost one of: stop the sync, run, check before the start")
+        self.assertEqual(steps, sorted(steps), "stop the sync, run, then check before the start")
+        self.assertIn("a regular file, not a link, with one name", limit, "the check reads the owner only")
+        self.assertIn("an absent lock is acceptable", limit, "an absent lock is not said acceptable")
+        self.assertIn("however the recount ended, a killed or abnormally ended run included", limit)
+        self.assertIn("can still leave a root-owned lock", limit, "the hand-back's known limit is gone")
+        self.assertIn("whatever the outcome of the replacement", limit,
+                      "the second give-back is claimed for outcomes that never reach it")
+        stop = limit[limit.index("*STOP*"):]
+        for action in ("if the owner is not the sync's user", "do not start regalia-sync", "do not reboot",
+                       "do not chown the lock by hand", "to the maintainers"):
+            self.assertIn(action, stop, "the STOP lost an action")
+        self.assertIn("or if the recount says the lock could not be given back", stop,
+                      "the STOP has no give-back-failure trigger")
+        self.assertIn("including the chown the recount itself prints", stop,
+                      "the ban does not reach the chown the recount prints")
+        self.assertIn("tells you to run on exit 4: this sheet's ban wins on this run", stop,
+                      "the sheet does not say it wins over the recovery guide on this run")
+
+    def test_the_recount_limits_citations_hold(self):
+        limit = flat(self.section("- **The hand-run recount", "\n- **Behaviour the run does not exercise"))
+        for path, line, says in (("node.py", 765, '"heartbeat-counter.lock"'),
+                                 ("recount.py", 191, "counter.remains()"),
+                                 ("heartbeat.py", 247, "membership._exclusive(self.lock_path)"),
+                                 ("recount.py", 194, "given = _give_back(counter.lock_path)"),
+                                 ("recount.py", 268, "given = _give_back(counter.lock_path)"),
+                                 ("recount.py", 80, "the counter's lock could not be given back"),
+                                 ("recount.py", 85, "chown -h --reference="),
+                                 ("membership.py", 362, "os.O_CREAT"),
+                                 ("MEMBERSHIP-RECOVERY.md", 345, "exit status 4 means the"),
+                                 ("units/regalia-sync.service", 21, "User=regalia-sync"),
+                                 ("units/regalia-sync.service", 29, "StateDirectory=regalia-sync"),
+                                 ("units/regalia-sync.service", 57, "WantedBy=multi-user.target")):
+            self.assertIn("%s:%d" % (os.path.basename(path), line), limit, "the limit lost a citation")
+            source = text(os.path.join(REPO, "deploy", "baremetal", path)).splitlines()
+            self.assertIn(says, source[line - 1], "%s:%d says something else" % (path, line))
+        for gone in ("recount.py:156", "recount.py:213"):
+            self.assertNotIn(gone, limit, "the pre-hand-back citation %s is back" % gone)
+        membership = text(os.path.join(REPO, "deploy", "baremetal", "membership.py")).splitlines()
+        self.assertIn("membership.py:334-339", limit, "the limit lost the give-back's own file check")
+        self.assertIn("O_NOFOLLOW", membership[333], "membership.py:334 says something else")
+        self.assertIn("stat.S_ISREG(held.st_mode) and held.st_nlink == 1", membership[338],
+                      "membership.py:339 says something else")
 
 
 if __name__ == "__main__":
