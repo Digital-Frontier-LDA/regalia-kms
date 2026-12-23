@@ -41,7 +41,14 @@ date: `git rev-parse HEAD`. The builders each refuse a checkout that is not exac
 (`deploy/baremetal/image/build-rootfs.sh:130-135`, `repo_git_check`), and the UKI signer re-checks the initrd
 record's provenance against the same checkout (`deploy/baremetal/uki.py`, #266). The pinned archive snapshot is
 `20261023T210712Z` (the kernel and stub of `deploy/baremetal/boot-inputs.json`; the CI build's snapshot,
-`e2e/rootfs-reproducible.sh:20`).
+`e2e/rootfs-reproducible.sh:20`). The commit must include the fix of bead regalia-kms-srke: the KMS's
+AppArmor profile grants the name the daemon uses, `/etc/regalia-kms/`, but in the image `/etc/regalia-kms`
+is a link to `/var/lib/regalia-etc/regalia-kms` (`units/00-regalia-etc.tmpfiles.conf:30`), and AppArmor
+checks what the link resolves to (the profile's own rule for `/etc/resolv.conf`,
+`deploy/baremetal/apparmor/usr.sbin.regalia-kms:164-165`) — without the grant the bead makes for
+`/var/lib/regalia-etc/regalia-kms`, the daemon, which the image loads in enforce mode at every boot
+(README:252), cannot read its own config, and a build from an earlier commit fails section 2.8 on a
+correctly staged host (the day-before check, section 1.5; the AppArmor case, section 2.8).
 *Expected:* a 40-hex SHA. *Duration:* 2 min. *STOP:* the checkout is not clean at the recorded commit — the
 builders will refuse; record and fix before building.
 
@@ -99,6 +106,22 @@ checks itself: `cd ~/staging-build/staging-artifacts && sha256sum -c checksums.t
 *Expected:* every line `OK`. *Duration:* 2 min. *STOP:* any line that is not OK — the set is not what was
 built; rebuild.
 
+Also before the day, the built AppArmor profile must grant the per-host config path (the bead
+regalia-kms-srke fix, section 1.1): the profile ships in the built rootfs at
+`/etc/apparmor.d/usr.sbin.regalia-kms` (`build-rootfs.sh:348`), and the set holds the built rootfs at
+`rootfs/rootfs.tar`:
+
+```sh
+tar -xOf ~/staging-build/staging-artifacts/rootfs/rootfs.tar ./etc/apparmor.d/usr.sbin.regalia-kms \
+  | grep -F '/var/lib/regalia-etc/regalia-kms'
+```
+
+*Expected:* the lines granting read of `/var/lib/regalia-etc/regalia-kms/` and
+`/var/lib/regalia-etc/regalia-kms/**` (and the `audit deny` line for that path). *STOP:* no such line —
+the recorded commit predates the bead regalia-kms-srke fix, and the daemon, loaded in enforce mode at
+every boot (README:252), would be denied its own config: back to 1.1 with a commit that includes the
+fix, and rebuild.
+
 **1.6 The per-host TEST inputs (off-box, on the build machine or the owner's laptop).** These are per-host
 files the image gates on (`deploy/baremetal/image/etc-inventory.txt` [per-host], `deploy/baremetal/image/units-enabled.txt`
 [per-host]), staged onto /var in section 2.5. None of them is written by a repository command: **[NOT ON MAIN]**
@@ -121,7 +144,10 @@ there is no staging per-host installer on main (the units' comments refer to one
 - **The TEST site.json and the TEST ruleset**, a single-site host: `"boot_mesh": null` and
   `"service_mesh": null` (README, "Host firewall", the `site.example.json` shape), declaring this host's
   staging address and the networks the TEST firewall admits. Render the production base the way the README does
-  it (README:437-446, the `D=…` block): `python3 -Es deploy/baremetal/firewall.py site.json > regalia-kms.nft`.
+  it (README:437-446, the `D=…` block): `python3 -Es deploy/baremetal/firewall.py site.json > ~/staging-build/regalia-kms.nft`
+  — written OUTSIDE the checkout (section 1.3's directory on the build machine; any directory beside the
+  checkout on the laptop): the checkout goes to the machine in sections 2.3-2.4, and an untracked file in
+  it fails 2.3's clean check.
   Then give the ruleset the one opening the production render has no room for, the staging sshd: the production
   `firewall.py` admits SSH from no zone (`firewall.py:9-15`; q-20: ABSENT, `SSH.md`), and the staging host's
   firewall is its own TEST ruleset, "not the production `firewall.py` output" (`SSH.md:67-69`) — **[NOT ON
@@ -131,7 +157,7 @@ there is no staging per-host installer on main (the units' comments refer to one
   `    ip daddr <this host's staging address> tcp dport 22 ip saddr <the staging management net, CIDR> ct state new accept comment "STAGING TEST: the staging operator sshd, from the staging management net only (SSH.md)"`
 
   Nothing else is changed: every other line is the production render's. Validate the result before carrying it:
-  `nft -c -f regalia-kms.nft` **[nft is a standard tool]**.
+  `nft -c -f ~/staging-build/regalia-kms.nft` **[nft is a standard tool]**.
 - **The TEST config.json** for the daemon (`deploy/systemd/regalia-kms.service:11` starts it with
   `-config /etc/regalia-kms/config.json`, which on this host is a link to
   `/var/lib/regalia-etc/regalia-kms/config.json`, `etc-inventory.txt`). Compose it from
@@ -148,12 +174,22 @@ there is no staging per-host installer on main (the units' comments refer to one
   client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:593-603`) — so put the TEST files
   at those /etc names on the build machine first, a local `/etc/regalia-kms/` holding the very files that go
   on the host, the e2e's own order, install then check (`kms-hardened-serve.sh:157-158, 179`), and then build
-  the daemon (`go build -tags piv -trimpath ./cmd/regalia-kms`, README "Runtime admission") and
-  `./regalia-kms -config /etc/regalia-kms/config.json -check-config`.
+  the daemon OUTSIDE the checkout (`go build -tags piv -trimpath -o ~/staging-build/regalia-kms
+  ./cmd/regalia-kms`, README "Runtime admission") and
+  `~/staging-build/regalia-kms -config /etc/regalia-kms/config.json -check-config` — the checkout goes to
+  the machine in sections 2.3-2.4, and an untracked file in it fails 2.3's clean check.
   **[NOT ON MAIN: no repository command writes the TEST config or the TEST registry/RBAC/policy/TLS files; the
   e2e's own runs stand in — its openssl for the client CA and the server certificate and key
   (`kms-hardened-serve.sh:105-117`), its heredocs for the registry, the RBAC, the policy and the
-  secure-channel evidence (`kms-hardened-serve.sh:121-146`); the content is per-host]** The host gets each of
+  secure-channel evidence (`kms-hardened-serve.sh:121-146`); the content is per-host. Three of the e2e's
+  choices are made for the e2e's own single day, and a set built before the day must change them: the e2e's
+  certificates last 2 days (`kms-hardened-serve.sh:108, 114`) — give the CA and every leaf a validity that
+  covers the gap between when the set is made and checked and the run day, with margin (the daemon's
+  preflight refuses an expired server certificate, `cmd/regalia-kms/preflight.go:211-214`); the e2e's server
+  certificate names only 127.0.0.1 (`kms-hardened-serve.sh:115`) — the host's server certificate must name
+  the host's staging address, the config's `listen_address`; and the e2e's secure-channel evidence expires
+  the next day (`kms-hardened-serve.sh:120-123`) — its `expires_at` must be after the run day (the preflight
+  refuses expired evidence, `cmd/regalia-kms/preflight.go:142-145`)]** The host gets each of
   those files in section 2.5, at its /var name, the same bytes that passed the check. Also carry
   `deploy/opensc/ignore-yubikey.conf`
   as `/var/lib/regalia-etc/regalia-kms/opensc.conf` (README, "OpenSC leaves the YubiKey to the PIV backend":
@@ -359,7 +395,13 @@ answers from the staging net (the TEST config's `listen_address`, over the TEST 
 *Duration:* 10 min. *STOP:* `regalia-kms` fails to start — `journalctl -u regalia-kms --no-pager -n 40` names
 the cause: the ruleset assert (`units/regalia-kms.service.d/firewall.conf`, `AssertPathExists=` and the
 `ExecStartPre` that lists the table), the apparmor assert (`units/regalia-kms.service.d/apparmor.conf`), or
-the configuration itself. Fix the staged file; do not weaken the unit.
+the configuration itself. Fix the staged file; do not weaken the unit. One named exception to stopping: the
+journal's lines are AppArmor denials of profile `regalia-kms` on the host's config paths — the bead
+regalia-kms-srke case (section 1.1), expected of a profile whose header says it has never confined a running
+daemon (`deploy/baremetal/apparmor/usr.sbin.regalia-kms:41-43`): then do not stop the day — record the
+denial lines in the private run record, and go on to the complain-mode exercise of section 2.9 (complain
+logs denials and refuses nothing, so the daemon comes up and its event list is the diagnosis), fixing the
+profile in the repository the way 2.9 says.
 
 **2.9 The complain-mode exercise, then restore enforcement.** The image loads the daemon's profile in
 **enforce** mode at every boot (`apparmor.service`, README "AppArmor"); a live reload covers the complain
@@ -444,11 +486,19 @@ verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:683`
 *Duration:* 2 min. *STOP:* `/usr` is not a dm-verity mapping, or the hash differs from the manifest — the
 host is not running the built /usr.
 
-**3.2 Unit state.** `systemctl list-units --state=failed --no-pager`: a good host's list holds the eleven
-`regalia-audit-ship@` instances the staged `audit-ship.env` (section 2.5) started at boot — sync and admission
-refused where their trail paths come from, the missing `/etc/regalia/node.json` of an unenrolled host
-(`trails.py:127-133`), and the rest failing against the collector that is not here — recorded with their
-journals, not a STOP; any other failed unit is recorded with its journal. Then `systemctl is-active` for every
+**3.2 Unit state.** `systemctl list-units --state=failed --no-pager`: a good host's list holds no
+`regalia-audit-ship@` instance. The staged `audit-ship.env` (section 2.5) started the eleven instances at
+boot, but the unit restarts on failure (`regalia-audit-ship@.service:44-46`: `Restart=on-failure`,
+`RestartSec=30s`, `RestartPreventExitStatus=3` — the 3 is a tampered trail, and no start limit is reached
+at a 30-second cadence), so none sits failed. What a good host shows: the nine fixed-path shippers
+(enrol, time, esp-advances, reanchor, recount, update, recovery-key, recovery-reconcile, survivor) are
+**active** — each passed the `ExecStartPre` check against the staged TEST files, and the missing collector
+is retried inside the process, every 30 seconds (`cmd/regalia-audit-ship/main.go`, the loop; its journal
+lines say so) — and sync and admission are **activating (auto-restart)**: their `ExecStart`'s
+`trails.py exec-ship` exits 2 where the trail paths come from, the missing `/etc/regalia/node.json` of an
+unenrolled host (`trails.py:127-133`, `708-712`), and exit 2 is not the 3 the unit does not restart from.
+Record each instance's state and its journal, not a STOP; any other failed unit is recorded with its
+journal. Then `systemctl is-active` for every
 `[enabled]` unit of `units-enabled.txt` (the file governs; today: regalia-mount-noexec, apparmor,
 systemd-pstore, regalia-kms, chrony, prometheus-node-exporter, remote-fs.target, pcscd.socket, getty@tty1) and
 for each
@@ -550,8 +600,8 @@ signed UKI as built.
 record but the private run record):**
 
 - **Physical access:** the console (serial or iLO console), the iLO with virtual-media and power control,
-  and RBSU at the keyboard. The iLO's automation account has no virtual-media or power privilege on the
-  staging host (the 2026-11-18 run found it); every virtual-media and power action is a console action.
+  and RBSU at the keyboard. The BMC (iLO) account the owner uses must allow power and virtual media on the
+  staging host; what it cannot do is a console action.
 - **The set:** the section-1 directory with `manifest.json` and `checksums.txt`, `keys/TEST-secure-boot.crt`
   for the db enrol (section 2.6), and the clean checkout at the recorded commit (sections 0, 2.3).
 - **Their own credentials, typed by them, at the console or the token prompt, never read by any tool, log or

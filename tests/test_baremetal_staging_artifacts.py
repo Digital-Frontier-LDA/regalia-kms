@@ -117,11 +117,18 @@ class TheScript(unittest.TestCase):
         for flag in ("--linux-package", "--stub-package", "--unlock-client"):
             self.assertIn(flag, build_only, "the build-only inputs hold no %r" % flag)
             self.assertNotIn(flag, shared, "%s is build-only: uki.py's sign has none of them" % flag)
-        for line in self.script.splitlines():
-            if "deploy.baremetal.uki build" in line:
-                self.assertIn("UKI_BUILD_ONLY", line, "the build must take the build-only inputs")
-            if "deploy.baremetal.uki sign" in line:
-                self.assertNotIn("UKI_BUILD_ONLY", line, "the sign must not take the build-only inputs")
+        # the real command lines only: the script's usage comment also names "build" and "sign", and letting
+        # it match would assert about a comment, not a command
+        builds = [line for line in self.script.splitlines()
+                  if "deploy.baremetal.uki build" in line and not line.lstrip().startswith("#")]
+        signs = [line for line in self.script.splitlines()
+                 if "deploy.baremetal.uki sign" in line and not line.lstrip().startswith("#")]
+        self.assertEqual(len(builds), 2, "the UKI is built twice (the two slots): two build command lines expected")
+        self.assertEqual(len(signs), 1, "the UKI is signed once: one sign command line expected")
+        for line in builds:
+            self.assertIn("UKI_BUILD_ONLY", line, "the build must take the build-only inputs")
+        for line in signs:
+            self.assertNotIn("UKI_BUILD_ONLY", line, "the sign must not take the build-only inputs")
 
     def test_it_records_the_commit_the_builders_check(self):
         self.assertIn("repo_git_check", self.script)
