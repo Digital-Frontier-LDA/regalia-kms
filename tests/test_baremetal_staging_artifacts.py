@@ -416,6 +416,27 @@ class TheManifest(unittest.TestCase):
                 self.assertIn("is not a TEST certificate", proc.stderr)
                 self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
 
+    def test_it_judges_every_cn_of_a_subject_that_carries_two(self):
+        # the RFC 2253 subject shows the CNs in the reverse of -subj's order: the one given first here is the second one
+        # read. The two are kept apart: as one literal, the subject reads as a credential to the secret scanner
+        # (.gitleaks.toml: compose, never allowlist)
+        production, second = "/CN=regalia-kms %s key", ",CN=TEST key"
+        for ends, shown in (("/", ""), ("\\\\/", "\\\\")):     # ... and an escaped backslash before the comma still separates them
+            with self.subTest(ends=ends):
+                self.fill(subject="/CN=TEST key" + production + ends)
+                manifest = self.manifest_of()
+                for role in self.ROLES:
+                    self.assertEqual(manifest["test_certificates"]["keys/TEST-%s.crt" % role], production[1:] % role + shown + second)
+                os.unlink(os.path.join(self.out, "TEST-manifest.json"))
+        # the word rule is the same for each CN: TESTNET is not TEST, and a comma escaped into a value starts no second CN
+        for subject in ("/CN=TESTNET key" + production + "/", production + second + "/"):
+            with self.subTest(subject=subject):
+                self.fill(subject=subject)
+                proc = self.write()
+                self.assertNotEqual(proc.returncode, 0, "a certificate with no CN that says TEST got a TEST manifest")
+                self.assertIn("is not a TEST certificate", proc.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
+
 
 class TheOutCheck(unittest.TestCase):
     """The script's --out check, extracted and run on made-up paths: a missing directory is accepted (the

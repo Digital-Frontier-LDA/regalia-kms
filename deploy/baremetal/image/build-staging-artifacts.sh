@@ -230,7 +230,7 @@ if ! usrhash_check "$OUT/uki/$NAME.signed.json" "$OUT/rootfs/TEST-rootfs-build.j
 fi
 
 # 8. the manifest: the marker (test_only, and the subjects read from the certificates themselves — a TEST
-# certificate by its CN, the attribute, at whatever position in the subject and whatever its case), the commit,
+# certificate by any CN of its subject, at whatever position and whatever its case), the commit,
 # the snapshot, the variant, the usrhash, and the sha256 of the files it lists. A set whose rootfs is not the
 # staging variant, or with a certificate that does not say TEST, gets no manifest.
 # As the check, it takes its inputs as $1 and $2 (tests/test_baremetal_staging_artifacts.py runs it on a made-up OUT).
@@ -240,12 +240,12 @@ write_manifest(){  # $1 OUT, $2 NAME (with its TEST- prefix)
 import hashlib, json, os, re, subprocess, sys
 out, name = sys.argv[1], sys.argv[2]
 
-def cn_of(subject):
-    # the subject's CN attribute (RFC 2253) as its value, whatever position it holds and whatever its case;
-    # the same judgement uki.py's says_test and install-host.sh's marker make of the same subjects (keep the
-    # three in step). Split on ',' or '+' only when preceded by an even number of backslashes.
+def cns_of(subject):
+    # every CN attribute of the subject (RFC 2253), as its values, whatever position each holds and whatever its
+    # case; the same judgement uki.py's says_test and install-host.sh's marker make of the same subjects (keep
+    # the three in step). Split on ',' or '+' only when preceded by an even number of backslashes.
     if not isinstance(subject, str):
-        return None
+        return []
     parts, start, backslashes = [], 0, 0
     for i, ch in enumerate(subject):
         if ch == "\\":
@@ -256,15 +256,15 @@ def cn_of(subject):
             start = i + 1
         backslashes = 0
     parts.append(subject[start:])
+    cns = []
     for part in parts:
         name, sep, value = part.strip().partition("=")
         if sep and name.strip().casefold() == "cn":
-            return value.strip()
-    return None
+            cns.append(value.strip())
+    return cns
 
 def says_test(subject):
-    cn = cn_of(subject)
-    return cn is not None and re.match(r"test(?![0-9a-z])", cn.casefold()) is not None
+    return any(re.match(r"test(?![0-9a-z])", cn.casefold()) is not None for cn in cns_of(subject))
 
 rootfs = json.load(open(os.path.join(out, "rootfs", "TEST-rootfs-build.json")))
 if rootfs["variant"] != "staging":
@@ -275,7 +275,7 @@ for rel in ("keys/TEST-initrd.crt", "keys/TEST-system.crt", "keys/TEST-secure-bo
                            check=True, stdout=subprocess.PIPE, text=True).stdout
     subjects[rel] = shown.strip().removeprefix("subject=").strip()
     if not says_test(subjects[rel]):
-        sys.exit("%s is not a TEST certificate (its subject is %s, and its CN does not say TEST): no manifest is written" % (rel, subjects[rel]))
+        sys.exit("%s is not a TEST certificate (its subject is %s, and no CN in it says TEST): no manifest is written" % (rel, subjects[rel]))
 files = [
     "rootfs/TEST-rootfs.tar", "rootfs/TEST-rootfs-listing.txt", "rootfs/TEST-usr.erofs", "rootfs/TEST-usr.verity",
     "rootfs/TEST-rootfs-build.json",

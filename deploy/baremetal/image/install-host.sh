@@ -202,8 +202,8 @@ import json, re, sys
 
 def cns_of(subject):
     # every CN attribute of the subject (RFC 2253), as its values, whatever position each holds and whatever its
-    # case: uki.py's certificate_cns, of the same subjects (keep the two in step). Split on ',' or '+' only when
-    # preceded by an even number of backslashes.
+    # case; the same judgement uki.py's says_test and build-staging-artifacts.sh's manifest make of the same subjects
+    # (keep the three in step). Split on ',' or '+' only when preceded by an even number of backslashes.
     if not isinstance(subject, str):
         return []
     parts, start, backslashes = [], 0, 0
