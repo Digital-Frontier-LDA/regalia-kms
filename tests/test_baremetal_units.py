@@ -504,15 +504,15 @@ class AuditPruneReadsTheShipperFiles(unittest.TestCase):
     @staticmethod
     def reaches(user, groups, owner, group, mode, kind):
         """Whether the user -- its groups `groups`, and no capability -- may read a file (kind "file": the r
-        bit) or pass a directory (kind "directory": the x bit), as POSIX asks: the owner's bits if the user is
+        bit) or pass a directory (kind "directory": the x bit alone; r does not let a path through), as POSIX asks: the owner's bits if the user is
         the owner, the group's bits if the file's group is one of the user's, other's bits otherwise. An empty
         CapabilityBoundingSet leaves even root the owner's bits alone."""
-        need = 0o4 if kind == "file" else 0o5
+        need = 0o4 if kind == "file" else 0o1     # a directory on the path is passed with x alone; r without x is no way through
         if user == owner:
-            return bool(mode & (need << 6))
+            return mode & (need << 6) == need << 6
         if group in groups:
-            return bool(mode & (need << 3))
-        return bool(mode & need)
+            return mode & (need << 3) == need << 3
+        return mode & need == need
 
     def instance_users(self):
         """{trail: the user its prune instance runs as}: the drop-ins the units ship, one per trail of the

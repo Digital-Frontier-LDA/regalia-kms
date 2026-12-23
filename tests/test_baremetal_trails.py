@@ -659,9 +659,10 @@ class RegistryPaths(unittest.TestCase):
             f.write("{}")
         pub = os.path.join(self.d, "receipt.pub")
         with open(pub, "w") as f:
-            f.write("# none\n")
+            f.write("ab" * 32 + "\n")      # a well-formed pin: only the certificate can be what is refused
         done = subprocess.run([sys.executable, "-Es", script, "prune", head, "--trail", "enrol", "--site", "sitea",
                                "--client-cert", os.path.join(self.d, "absent.crt"), "--receipt-keys", pub],
                               capture_output=True, text=True)
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("REFUSED", done.stderr)
+        self.assertIn(os.path.join(self.d, "absent.crt"), done.stderr, "refused for the certificate, not for anything else")
