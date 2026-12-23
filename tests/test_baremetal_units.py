@@ -1,5 +1,6 @@
 """deploy/baremetal/units (#80, step 3b): what each unit may do, pinned. The processes are node.py's; a run
 of the units under a real systemd is the end-to-end step that follows."""
+import ast
 import configparser
 import json
 import os
@@ -626,6 +627,47 @@ class AuditPruneReadsTheShipperFiles(unittest.TestCase):
                     denied.append("prune@%s (User=%s) cannot %s %s (%s %s:%s)"
                                   % (name, user, "read" if kind == "file" else "pass", path, oct(mode), owner, group))
         self.assertEqual(denied, [])
+
+
+class AuditFixtureHoldsItsLayoutWhateverTheUmask(unittest.TestCase):
+    """regalia-kms-facm: the e2e fixture's audit tree (e2e/lib/threenode.py _audit_start) lays out the
+    host's /etc/regalia/audit-ship in miniature -- 0711 and 0755 directories the non-root shipper user
+    and the non-root prune units pass by the other's bits. A mkdir's mode is masked by the process's
+    umask, and no harness resets it before the fixture (under a 0027 one they come out 0710 and 0750,
+    and the non-root users stop where the documentation says they walk). A mode the umask could change
+    must therefore be set by an explicit chmod after the mkdir; a mode with the owner's bits alone
+    (0700) no umask can change, and needs none. The test reads the fixture's source; it runs rootless."""
+
+    FIXTURE = pathlib.Path(__file__).resolve().parents[1] / "e2e" / "lib" / "threenode.py"
+
+    def test_a_mode_the_umask_could_change_is_set_by_an_explicit_chmod(self):
+        text = self.FIXTURE.read_text()
+        lines = text.splitlines()
+        methods = [node for node in ast.walk(ast.parse(text))
+                   if isinstance(node, ast.FunctionDef) and node.name == "_audit_start"]
+        self.assertEqual(len(methods), 1, "one _audit_start in %s, found %d" % (self.FIXTURE, len(methods)))
+        body = methods[0]
+        block = lines[body.lineno - 1:body.body[-1].end_lineno]
+        mkdirs = []
+        for number, line in enumerate(block, body.lineno):
+            for call in re.finditer(r"(\w+)\s*\.\s*mkdir\(\s*mode\s*=\s*(0o[0-7]+)", line):
+                mkdirs.append((number, call.group(1), int(call.group(2), 8)))
+        self.assertTrue(mkdirs, "no mkdir(mode=...) left in _audit_start: the test's search no longer finds the fixture")
+        chmods = []
+        for number, line in enumerate(block, body.lineno):
+            for pattern in (r"os\s*\.\s*chmod\(\s*(\w+)\s*,\s*(0o[0-7]+)\s*\)",
+                            r"(\w+)\s*\.\s*chmod\(\s*(0o[0-7]+)\s*\)"):
+                for call in re.finditer(pattern, line):
+                    chmods.append((number, call.group(1), int(call.group(2), 8)))
+        problems = []
+        for number, target, mode in mkdirs:
+            if mode & 0o077 == 0:
+                continue                            # the owner's bits alone: no umask can change them
+            if not any(after > number and after_target == target and after_mode == mode
+                       for after, after_target, after_mode in chmods):
+                problems.append("%s.mkdir(mode=%04o), line %d: no os.chmod(%s, %04o) after it, so the mode is whatever the umask allows"
+                                % (target, mode, number, target, mode))
+        self.assertEqual(problems, [])
 
 
 class NodeMetricsDirectories(unittest.TestCase):
