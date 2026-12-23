@@ -637,22 +637,22 @@ class TheRunSheet(unittest.TestCase):
 
     def test_an_entry_the_script_refused_is_retried(self):
         case = self.stop_case("The script refused the entry; the TPM heard nothing.**")
-        self.assertQuotes(case, "the two entries differ; nothing was changed", 106)
+        self.assertQuotes(case, "the two entries differ; nothing was changed", 124)
         self.assertQuotes(case, "the lockout authorization must be 16-32 printable characters with no space; "
-                                "nothing was changed", 109)
-        self.assertQuotes(case, "the two entries differ; nothing was tried on the TPM", 80)
-        self.assertQuotes(case, "no authorization given; nothing was tried on the TPM", 82)
-        self.assertIn("tpm-lockout.sh:86", case, "the STOP lost its citation")
+                                "nothing was changed", 127)
+        self.assertQuotes(case, "the two entries differ; nothing was tried on the TPM", 98)
+        self.assertQuotes(case, "no authorization given; nothing was tried on the TPM", 100)
+        self.assertIn("tpm-lockout.sh:104", case, "the STOP lost its citation")
         for part in ("that value has a space, a tab or a character that is not printable ASCII", "Nothing was tried on the TPM"):
             self.assertIn(part, case, "the STOP no longer quotes the script")
-            self.assertIn(part, self.script.splitlines()[85], "tpm-lockout.sh:86 says something else")
+            self.assertIn(part, self.script.splitlines()[103], "tpm-lockout.sh:104 says something else")
         self.assertIn("A retry is safe after any of these: no attempt was used. Fix the entry and run the same command "
                       "again.", case)
 
     def test_a_refused_existing_authorization_is_not_tried_again(self):
         case = self.stop_case("The TPM refused an EXISTING authorization.**")
         self.assertQuotes(case, "the TPM refused: a wrong lockout authorization (the lockout hierarchy is now blocked for "
-                                "its recovery time), or it was already blocked. Nothing was changed", 99)
+                                "its recovery time), or it was already blocked. Nothing was changed", 117)
         self.assertIn("STOP: no second try, with --set or --clear, until the recovery time has passed.", case)
         self.assertIn("make no other: bring it to the maintainers", case)
         self.assertIn("%s s under this policy" % self.policy()[2], case)
@@ -662,14 +662,14 @@ class TheRunSheet(unittest.TestCase):
     def test_an_authorization_still_empty_is_set_at_once(self):
         case = self.stop_case("The settings were accepted, but the authorization is still EMPTY.**")
         self.assertQuotes(case, "the settings are in place but the TPM refused the new lockout authorization: it is still "
-                                "EMPTY. Run --set again", 113)
+                                "EMPTY. Run --set again", 131)
         self.assertIn("Run --set again before anything else, and never leave the host so", case)
         self.assertIn("If the TPM refuses again, with this message or the next one, STOP, and bring the output to the "
                       "maintainers.", case)
 
     def test_settings_refused_with_no_authorization_are_a_stop(self):
         case = self.stop_case("The TPM refused the settings with no authorization set.**")
-        self.assertQuotes(case, "the TPM refused the settings with an empty lockout authorization; nothing was changed", 111)
+        self.assertQuotes(case, "the TPM refused the settings with an empty lockout authorization; nothing was changed", 129)
         self.assertIn("STOP: record --status and bring it to the maintainers.", case)
         self.assertIn("no policy either unless an earlier --set stopped at the case above", case)
 
@@ -677,9 +677,9 @@ class TheRunSheet(unittest.TestCase):
         case = self.stop_case("In lockout**")
         self.assertIn("`deploy/baremetal/tpm-lockout.sh --clear`, with the escrowed authorization", case)
         self.assertIn("`yes`, and this step did not set it: STOP, no --clear and no --set; bring it to the maintainers.", case)
-        self.assertIn("`NO`: the script refuses --clear while the authorization is empty (`tpm-lockout.sh:121`). Run --set "
+        self.assertIn("`NO`: the script refuses --clear while the authorization is empty (`tpm-lockout.sh:139`). Run --set "
                       "first", case)
-        self.assertIn("the lockout authorization is empty: run --set first", self.script.splitlines()[120])
+        self.assertIn("the lockout authorization is empty: run --set first", self.script.splitlines()[138])
         self.assertIn("there is no other way out here than the maintainers", case)
         self.assertIn("no second try until the recovery time has passed", case)
 

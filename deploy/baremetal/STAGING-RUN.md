@@ -253,7 +253,7 @@ compare the machine against on the day.
 
 **1.8 The TEST lockout authorization, made and escrowed (owner).** Section 2.7a sets a lockout authorization on the
 TPM, typed from the escrow, so it must exist, and be readable there, before the day. The script takes 16-32
-printable characters with no space (`tpm-lockout.sh:108-109`; README section 4, step 0). If this run's TEST secrets
+printable characters with no space (`tpm-lockout.sh:126-127`; README section 4, step 0). If this run's TEST secrets
 were made by `testgenesis.py`, its `TEST-lockout.value` is this value (`testgenesis.py:54`, `674`): do not make a
 second one; escrow that one, and check it with the second command below on its own path, without the `rm` (the
 bundle's `TEST-SHA256SUMS` lists it). It sits at the top of the directory `testgenesis.py` wrote (its `--out`), which
@@ -562,35 +562,35 @@ itself: it can come from an unclean end of 2.6's boot, or from before this run (
 *STOP:* by what the script says. In every case the value comes from the escrow, never a guess:
 
 - **The script refused the entry; the TPM heard nothing.** `the two entries differ; nothing was changed`
-  (`tpm-lockout.sh:106`) or `the lockout authorization must be 16-32 printable characters with no space; nothing was
-  changed` (`tpm-lockout.sh:109`). When an authorization is already set, --set and --clear say instead `the two entries
-  differ; nothing was tried on the TPM` (`tpm-lockout.sh:80`), `no authorization given; nothing was tried on the TPM`
-  (`tpm-lockout.sh:82`), or `that value has a space, a tab or a character that is not printable ASCII` …
-  `Nothing was tried on the TPM` (`tpm-lockout.sh:86`). A retry is safe after any of these: no attempt was used. Fix the
+  (`tpm-lockout.sh:124`) or `the lockout authorization must be 16-32 printable characters with no space; nothing was
+  changed` (`tpm-lockout.sh:127`). When an authorization is already set, --set and --clear say instead `the two entries
+  differ; nothing was tried on the TPM` (`tpm-lockout.sh:98`), `no authorization given; nothing was tried on the TPM`
+  (`tpm-lockout.sh:100`), or `that value has a space, a tab or a character that is not printable ASCII` …
+  `Nothing was tried on the TPM` (`tpm-lockout.sh:104`). A retry is safe after any of these: no attempt was used. Fix the
   entry and run the same command again.
 - **The TPM refused an EXISTING authorization.** `the TPM refused: a wrong lockout authorization (the lockout
   hierarchy is now blocked for its recovery time), or it was already blocked. Nothing was changed`
-  (`tpm-lockout.sh:99`). STOP: no second try, with --set or --clear, until the recovery time has passed.
-  That time is the one the prompt named (`tpm-lockout.sh:74`), 86400 s under this policy; until then even the right value is refused. Record the time of the
+  (`tpm-lockout.sh:117`). STOP: no second try, with --set or --clear, until the recovery time has passed.
+  That time is the one the prompt named (`tpm-lockout.sh:92`), 86400 s under this policy; until then even the right value is refused. Record the time of the
   refusal, and check the escrow copy before the next attempt. If the copy is in doubt, or that attempt is refused too,
   make no other: bring it to the maintainers.
 - **The settings were accepted, but the authorization is still EMPTY.** `the settings are in place but the TPM refused
-  the new lockout authorization: it is still EMPTY. Run --set again` (`tpm-lockout.sh:113`). Something was changed
+  the new lockout authorization: it is still EMPTY. Run --set again` (`tpm-lockout.sh:131`). Something was changed
   here. Run --set again before anything else, and never leave the host so: with an empty authorization anyone on the
   host can change the policy. If the TPM refuses again, with this message or the next one, STOP, and bring the output
   to the maintainers.
 - **The TPM refused the settings with no authorization set.** `the TPM refused the settings with an empty lockout
-  authorization; nothing was changed` (`tpm-lockout.sh:111`). The typed value is not the cause. STOP: record --status
+  authorization; nothing was changed` (`tpm-lockout.sh:129`). The typed value is not the cause. STOP: record --status
   and bring it to the maintainers. The host has no authorization, and no policy either unless an earlier --set stopped
   at the case above; the --status shows which.
 - **In lockout** (`in lockout : YES`, in either --status). No protected key is released. What to do goes by the
   `lockout authorization set` line of the same block:
   - `yes`, and this step set it: run `deploy/baremetal/tpm-lockout.sh --clear`, with the escrowed authorization
-    (`tpm-lockout.sh:7`). It gets ONE attempt: if the TPM refuses it (`tpm-lockout.sh:125`), the rule above holds, no
+    (`tpm-lockout.sh:7`). It gets ONE attempt: if the TPM refuses it (`tpm-lockout.sh:143`), the rule above holds, no
     second try until the recovery time has passed. If it is accepted, run --status again; still `YES`: STOP, and bring
     the output to the maintainers.
   - `yes`, and this step did not set it: STOP, no --clear and no --set; bring it to the maintainers.
-  - `NO`: the script refuses --clear while the authorization is empty (`tpm-lockout.sh:121`). Run --set first, then
+  - `NO`: the script refuses --clear while the authorization is empty (`tpm-lockout.sh:139`). Run --set first, then
     --status, and --clear only if that still says `YES`. If the TPM refuses the --set, its message is one of the two
     cases above, and what they say holds: there is no other way out here than the maintainers.
 - **Anything else:** a non-zero exit from the second --status, any of the three values not 32 / 600 / 86400, the

@@ -63,6 +63,13 @@ read_props(){
     raw="$(awk -v n="$p:" '$1==n{print $2; exit}' <<< "$props")"
     [ -n "$raw" ] || fail "the TPM did not report $p"
     v="$(printf '%d' "$raw" 2>/dev/null)" || fail "the TPM reported $p = '$raw', which is not a number"
+    # lockoutAuthSet and inLockout are bits the TPM sets; the four others count, so none of them is negative.
+    # Anything else is malformed tool output, not a report this script can decide on: fail by the property's
+    # name, before anything is printed or decided.
+    case "$p" in
+      lockoutAuthSet|inLockout) [ "$v" = 0 ] || [ "$v" = 1 ] || fail "the TPM reported $p = '$raw', which is not 0 or 1" ;;
+      *) case "$v" in -*) fail "the TPM reported $p = '$raw', which is not a non-negative number" ;; esac ;;
+    esac
     printf -v "VALUE_$p" '%s' "$v"
   done
 }
