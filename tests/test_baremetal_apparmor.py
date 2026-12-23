@@ -218,8 +218,9 @@ class LinkTargets(unittest.TestCase):
     AppArmor mediates the name a link resolves to (the chronyd local include grants the /var names its /etc names
     resolve to; this profile grants /etc/resolv.conf beside /var/lib/regalia-etc/resolv.conf), so a shipped profile
     that grants a linked /etc path must also grant the link's target the same way: the same permission letters,
-    the same rule shape (a directory link, its directory and its contents). A deny is held to the same rule in both
-    directions (deny_mismatches)."""
+    the same rule shape (a directory link, its directory and its contents). The reverse holds too: an allow on the
+    target needs the same rule on the /etc name (target_only_allows), or the linked file is granted more than its
+    /etc name says. A deny is held to the same rule in both directions (deny_mismatches)."""
 
     # the lines of the shipped files that are not file rules; any other line rules() cannot read fails the test
     NOT_FILE_RULES = frozenset((
@@ -228,6 +229,9 @@ class LinkTargets(unittest.TestCase):
     # the linked /etc names chronyd reads; its /etc grants are in the distribution's profile, not in this repository
     CHRONYD_READS = {"/etc/chrony/regalia.conf": "/var/lib/regalia-etc/chrony/regalia.conf",
                      "/etc/resolv.conf": "/var/lib/regalia-etc/resolv.conf"}
+    # the /etc rules a shipped file relies on that are outside this repository, by file: chronyd's two reads and
+    # nothing else, so any other allow on a target in its include still fails. A file not named here has none.
+    ETC_RULES_ELSEWHERE = {"local/usr.sbin.chronyd": frozenset(etc + " r," for etc in CHRONYD_READS)}
 
     TMPFILES = ROOT / "deploy/baremetal/units/00-regalia-etc.tmpfiles.conf"
     APPARMOR = ROOT / "deploy/baremetal/apparmor"
@@ -311,6 +315,22 @@ class LinkTargets(unittest.TestCase):
                               % (rel, line, expected))
         return reached
 
+    def target_only_allows(self, rules, etc, target, elsewhere=frozenset()):
+        """The allow rules on the link's target that lack the same rule, "owner" and letters included, on the /etc
+        name: each grants the linked file more than its /etc name does. `elsewhere` holds the /etc rules known to be
+        in a profile outside this repository (ETC_RULES_ELSEWHERE). An allow that reaches the target without naming
+        it is reported too: it has no counterpart this test can check. target_grants checks the other direction."""
+        lines = {line for _, _, _, line in rules} | elsewhere
+        out = []
+        for deny, rx, path, line in rules:
+            if deny or not self.covers(rx, path, target):
+                continue
+            if target not in path:
+                out.append("%s reaches %s without naming it: an explicit rule is needed" % (line, target))
+            elif line.replace(target, etc, 1) not in lines:
+                out.append("%s has no counterpart %s" % (line, line.replace(target, etc, 1)))
+        return out
+
     def deny_mismatches(self, rules, etc, target):
         """The deny rules on the link or its target that lack the same rule, "audit" and letters included, on the
         other name. AppArmor checks the resolved name, and there a deny wins over every allow whatever their order.
@@ -355,6 +375,9 @@ class LinkTargets(unittest.TestCase):
                     granted.add(etc)
                 with self.subTest(profile=rel, link=etc):
                     self.assertEqual(self.deny_mismatches(rules, etc, target), [])
+                with self.subTest(profile=rel, target=target):
+                    self.assertEqual(self.target_only_allows(rules, etc, target,
+                                                             self.ETC_RULES_ELSEWHERE.get(rel, frozenset())), [])
         # not vacuous: the /etc grants the profiles carry, so a missing target fails above rather than passing
         # with no rule to check
         self.assertIn("/etc/regalia-kms", granted)
@@ -374,6 +397,50 @@ class LinkTargets(unittest.TestCase):
                 path = Path(d) / "chronyd"
                 path.write_text("\n".join(kept) + "\n")
                 self.assertEqual(self.chronyd_missing(path), [target])
+
+    def test_an_allow_on_the_target_alone_fails(self):
+        shipped = self.rules(PROFILE)
+        for etc, target, tail in (("/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms", "/** a,"),
+                                  ("/etc/resolv.conf", "/var/lib/regalia-etc/resolv.conf", " w,")):
+            with self.subTest(target=target):
+                self.assertEqual(self.target_only_allows(shipped, etc, target), [])
+                rules = shipped + self.rules_of(target + tail + "\n")
+                self.assertEqual(self.target_only_allows(rules, etc, target),
+                                 ["%s has no counterpart %s" % (target + tail, etc + tail)])
+
+    def test_an_allow_on_the_target_with_other_letters_or_owner_fails(self):
+        etc, target = "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms"
+        pair = "%s/** r,\n" % etc
+        self.assertEqual(self.target_only_allows(self.rules_of(pair + "%s/** r,\n" % target), etc, target), [])
+        for other in ("%s/** rw," % target, "%s/** m," % target, "owner %s/** r," % target):
+            with self.subTest(rule=other):
+                self.assertEqual(self.target_only_allows(self.rules_of(pair + other + "\n"), etc, target),
+                                 ["%s has no counterpart %s" % (other, other.replace(target, etc))])
+
+    def test_an_allow_that_reaches_the_target_by_a_glob_fails(self):
+        etc, target = "/etc/regalia-kms", "/var/lib/regalia-etc/regalia-kms"
+        for glob in ("/var/lib/regalia-etc/** r,", "/var/lib/regalia-etc/regalia-*/config.json r,", "/var/lib/*/** r,"):
+            with self.subTest(glob=glob):
+                self.assertEqual(self.target_only_allows(self.rules_of(glob + "\n"), etc, target),
+                                 ["%s reaches %s without naming it: an explicit rule is needed" % (glob, target)])
+
+    def test_the_chronyd_include_may_only_read_the_two_targets(self):
+        rel = "local/usr.sbin.chronyd"
+        self.assertEqual(set(self.ETC_RULES_ELSEWHERE), {rel})      # the KMS profile has no such allowance
+        elsewhere = self.ETC_RULES_ELSEWHERE[rel]
+        self.assertEqual(elsewhere, {"/etc/chrony/regalia.conf r,", "/etc/resolv.conf r,"})
+        include = self.rules(self.APPARMOR / rel)
+        links = self.links()
+        for etc, target in self.CHRONYD_READS.items():
+            with self.subTest(target=target):
+                self.assertEqual(self.target_only_allows(include, etc, target, elsewhere), [])
+                # the control: without the allowance the include's read has no counterpart
+                self.assertEqual(len(self.target_only_allows(include, etc, target)), 1)
+        for etc, letters in (("/etc/chrony/regalia.conf", "w"), ("/etc/resolv.conf", "rw"), ("/etc/regalia-kms", "r")):
+            extra = "%s %s," % (links[etc], letters)
+            with self.subTest(extra=extra):
+                found = self.target_only_allows(include + self.rules_of(extra + "\n"), etc, links[etc], elsewhere)
+                self.assertEqual(found, ["%s has no counterpart %s %s," % (extra, etc, letters)])
 
     def rules_of(self, text):
         with tempfile.TemporaryDirectory() as d:
