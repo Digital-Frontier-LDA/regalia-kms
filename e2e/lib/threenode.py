@@ -54,6 +54,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import sys
@@ -580,6 +581,43 @@ def render_beat_events(cluster):
     return "\n\n".join(blocks)
 
 
+_STATE_NAME = re.compile(r"[A-Za-z0-9._/-]{1,160}")
+
+
+def render_state_files(cluster):
+    """regalia-kms-mx6f: who owns what in every node's state directory, for a run that failed: each entry's name, uid, gid,
+    type and mode (lstat), never its contents, with the uid and gid the directory itself has first (a file of another uid is
+    one the node's sync may be refused). A name outside the plain characters is withheld. One node's failure costs that
+    node's part only, and nothing here raises: it runs before the teardown."""
+    def line(path, shown):
+        try:
+            st = os.lstat(path)
+        except OSError as error:                     # renamed away since the listing (a temporary file)
+            return "%s unavailable: %s" % (shown, type(error).__name__)
+        return "%s uid=%d gid=%d %s" % (shown, st.st_uid, st.st_gid, stat.filemode(st.st_mode))
+
+    def refused(error):
+        raise error
+    try:
+        blocks = []
+        for name in sorted(cluster.nodes):
+            try:
+                top = str(cluster.nodes[name].state)
+                lines = [line(top, ".")]
+                for where, directories, files in os.walk(top, onerror=refused):
+                    directories.sort()
+                    for entry in sorted(directories + files):
+                        path = os.path.join(where, entry)
+                        shown = os.path.relpath(path, top)
+                        lines.append(line(path, shown if _STATE_NAME.fullmatch(shown) else "(a name withheld)"))
+            except Exception as error:               # noqa: BLE001 - one node's directory costs only that node
+                lines = ["unavailable: %s" % type(error).__name__]
+            blocks.append("----- %s state files (owner and mode)\n%s" % (name, "\n".join(lines)))
+        return "\n".join(blocks)
+    except Exception as error:                       # noqa: BLE001 - a diagnostic never stops the teardown
+        return "----- state files unavailable: %s" % type(error).__name__
+
+
 def _state_value_ok(value):
     """A unit-state value is shown only if it is a fixed enumeration member (a systemd state word) or bounded
     digits. A property whose value is outside it (an InvocationID's UUID, a long hash) is dropped and shown empty."""
@@ -825,12 +863,31 @@ def _replace(path, text):
     os.replace(tmp, path)
 
 
+# regalia-kms-mx6f: the methods of deploy.baremetal's state objects that take their own lock file (membership._exclusive:
+# O_CREAT, 0600). This process is root, and a node's state directory is regalia-sync's: a lock made from here first is
+# root's, and the node's sync is refused it (EACCES) every round from then on. So Through calls none of them while the lock
+# does not exist. By class name; tests/test_threenode_state_files.py holds the table to deploy.baremetal's source
+_ANCHOR_LOCKS = frozenset({"define", "redefine", "advance", "unusable", "remains", "record", "slots", "pinned", "verify", "anchor"})
+LOCK_TAKING = {"HighWater": _ANCHOR_LOCKS, "Counter": _ANCHOR_LOCKS | {"define_at"},
+               "Store": frozenset({"load", "envelopes", "restore", "reanchor", "commit"}),
+               "Freshness": frozenset({"held", "accept", "accept_first", "check", "live_until", "window"})}
+
+
+class LockNotMade(RuntimeError):
+    """A call from this process would have made a node's lock file as root. Not a membership.Refused: the fixture's callers
+    read that as the node's own refusal."""
+
+
 class Through:
     """A deploy.baremetal object of node `name`'s, seen from this process (Cluster.node): every method call is
     made inside cluster.tpm_of(name), and what it returns, while it is another of deploy.baremetal's objects (its store,
     its anchor, an attester), is seen the same way. So a scenario's `cluster.node(n).store().load()` reaches n's TPM
     through n's tpm2-abrmd, without the scenario naming the route (regalia-afi: three-node-recovery's step 7 read a
-    store outside it, and failed closed, as tpm_of means it to). Attributes that are not methods (cfg, tcti) are as they are."""
+    store outside it, and failed closed, as tpm_of means it to). Attributes that are not methods (cfg, tcti) are as they are.
+
+    It never makes a node's lock file (LOCK_TAKING, regalia-kms-mx6f): while the node's own sync has not made its freshness
+    lock it has taken no heartbeat, so `freshness().held()` is None; any other call that takes a missing lock is
+    LockNotMade. A lock, once made, is never removed, so what is seen here still holds when the call opens it."""
 
     def __init__(self, cluster, name, target):
         self._cluster, self._name, self._target = cluster, name, target
@@ -839,9 +896,16 @@ class Through:
         value = getattr(self._target, attr)
         if not callable(value):
             return value
+        kind = type(self._target).__name__
+        locks = attr in LOCK_TAKING.get(kind, ())
 
         def call(*args, **kwargs):
             with self._cluster.tpm_of(self._name):
+                if locks and not os.path.lexists(self._target.lock_path):
+                    if (kind, attr) == ("Freshness", "held"):
+                        return None
+                    raise LockNotMade("%s's %s does not exist yet: %s.%s from here would make it root's, and the node's sync could "
+                                      "not take it" % (self._name, os.path.basename(self._target.lock_path), kind, attr))
                 return through(self._cluster, self._name, value(*args, **kwargs))
         return call
 
@@ -2813,7 +2877,8 @@ class Cluster:
         self.member(name).in_ns("nft", "delete", "table", "inet", "e2e3cut", check=False)
 
     def heartbeat_left(self, name):
-        """Seconds until the heartbeat the node holds expires (its freshness state, read as root), or None."""
+        """Seconds until the heartbeat the node holds expires (its freshness state, read as root), or None: also while
+        its sync has not made the state's lock yet (Through)."""
         import calendar
         with self.tpm_of(name):
             held = self.node(name).freshness().held()
