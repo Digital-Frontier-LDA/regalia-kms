@@ -1181,13 +1181,13 @@ def inventory_package_origins(path=None):
 
 
 
-def check_root_key(inputs):
+def check_root_key(inputs, raw=None):
     """The membership root given (--root-key): the canonical bytes of one root, or of a list of one to eight for a
     rotation's overlap (membership.root_entries). Returns [(alg, key hex), ...]; None when none was given (a
-    library caller's fixture: the build and sign commands require one)."""
+    library caller's fixture: the build and sign commands require one). `raw`: its bytes, already read and checked."""
     if not inputs.get("root_key"):
         return None
-    raw = read(inputs["root_key"], 65536)
+    raw = read(inputs["root_key"], 65536) if raw is None else raw
     value = membership.load(raw, 65536)
     entries = membership.root_entries(value, "--root-key")
     require(membership.canonical(value) == raw, "--root-key is not canonical JSON (sorted keys, no whitespace, no newline): "
@@ -1750,13 +1750,13 @@ def _offline_key(fd, fingerprint, role, opened, run, tools):
 STAGING_VARIANT_WORD = "regalia.staging=1"    # the staging variant's own kernel word, always on its measured command line
 
 
-def certificate_cn(subject):
-    """The subject's CN attribute (RFC 2253, as `certificate_subject` reads it) as its value, whatever position
-    it holds in the subject and whatever its case: None if the subject names no CN. Attributes are separated by
-    ',' or '+' only when preceded by an even number of backslashes, so an escaped comma (\\,) stays inside its
-    value while an escaped backslash before a comma (\\\\,) still separates attributes."""
+def certificate_cns(subject):
+    """Every CN attribute of the subject (RFC 2253, as `certificate_subject` reads it), as its values in the
+    subject's order, whatever position each holds and whatever its case: empty if the subject names no CN.
+    Attributes are separated by ',' or '+' only when preceded by an even number of backslashes, so an escaped
+    comma (\\,) stays inside its value while an escaped backslash before a comma (\\\\,) still separates attributes."""
     if not isinstance(subject, str):
-        return None
+        return []
     parts, start, backslashes = [], 0, 0
     for i, ch in enumerate(subject):
         if ch == "\\":
@@ -1767,25 +1767,31 @@ def certificate_cn(subject):
             start = i + 1
         backslashes = 0
     parts.append(subject[start:])
+    cns = []
     for part in parts:
         name, sep, value = part.strip().partition("=")
         if sep and name.strip().casefold() == "cn":
-            return value.strip()
-    return None
+            cns.append(value.strip())
+    return cns
+
+
+def certificate_cn(subject):
+    """The subject's first CN (certificate_cns): None if the subject names no CN."""
+    cns = certificate_cns(subject)
+    return cns[0] if cns else None
 
 
 def says_test(subject):
-    """A certificate that says TEST of itself: its CN's value is TEST as a word — TEST, TEST-… or TEST …, whatever
-    the case (TESTNET is not TEST, and TEST in another attribute is not its word). The staging build's TEST
-    certificates say so in their subject's CN, at whatever position the subject gives it."""
-    cn = certificate_cn(subject)
-    return cn is not None and re.match(r"test(?![0-9a-z])", cn.casefold()) is not None
+    """A certificate that says TEST of itself: the value of ANY of its CNs is TEST as a word — TEST, TEST-… or
+    TEST …, whatever the case (TESTNET is not TEST, and TEST in another attribute is not its word). A subject may
+    carry more than one CN, and one that says TEST is enough, at whatever position the subject gives it."""
+    return any(re.match(r"test(?![0-9a-z])", cn.casefold()) is not None for cn in certificate_cns(subject))
 
 
 def check_signing_keys(subjects, cmdline, usr_record_raw):
     """The signer's check of the three certificates: a TEST key signs only the staging variant (regalia-kms-kk0p).
-    `subjects`: the certificates' subjects, as `certificate_subject` reads them; a certificate whose CN says TEST
-    is a TEST key, by its own word (the attribute, at any position in the subject, whatever the case), never by its
+    `subjects`: the certificates' subjects, as `certificate_subject` reads them; a certificate with a CN that
+    says TEST is a TEST key, by its own word (says_test: any CN of the subject, whatever the case), never by its
     file's name. The staging variant is what the build itself says, in
     the two places the staging build always writes: regalia.staging=1 on the measured command line, once, and
     "variant": "staging" in the /usr record (build-rootfs.sh's). A production build signed with a TEST key is the
@@ -1867,15 +1873,21 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
         fingerprints = [public[role][0] for role in ("initrd", "system", "secure_boot")]
         require(len(set(fingerprints)) == 3, "the two PCR keys and the Secure Boot key must be three different keys")
         require(public["system"][0] == record["pcrpkey_pkfp"], "the system-phase certificate is not for the key the image carries (.pcrpkey)")
+        # each input is read once here, and what is judged or shown before the copies are made is judged from the very
+        # bytes whose digest matched, never from a second read of the original path (regalia-kms-kk0p.1)
+        checked = {}
         for key, entry in record["inputs"].items():
-            require(inputs.get(key) and sha256(read(inputs[key])) == entry["sha256"], "the input --%s is not the one the record was built from"
+            content = read(inputs[key]) if inputs.get(key) else None
+            require(content is not None and sha256(content) == entry["sha256"], "the input --%s is not the one the record was built from"
                     % key.replace("_", "-"))
+            if key in ("usr_record", "root_key"):
+                checked[key] = content
         require(set(k for k in INPUTS if inputs.get(k)) == set(record["inputs"]), "the inputs given are not the record's set of inputs")
         # the certificates' own word, before anything is written: a TEST key (its subject says so) signs only the
         # staging variant; a production build signed with a TEST key is the confusable one (regalia-kms-kk0p)
         subjects = {role: certificate_subject(cert_bytes[role], "the %s certificate" % role.replace("_", " "), run, tools)
                     for role in keys}
-        check_signing_keys(subjects, record["cmdline"], read(inputs["usr_record"]))
+        check_signing_keys(subjects, record["cmdline"], checked["usr_record"])
         name, uname = record["name"], record["uname"]
         os.makedirs(out_dir, exist_ok=True)
         for path in (os.path.join(out_dir, name + ".efi"), os.path.join(out_dir, name + ".signed.json")):
@@ -1884,7 +1896,7 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
         (report or (lambda line: print(line, file=sys.stderr)))(
             "signing %s: unsigned image %s; inputs %s; the initrd trusts membership root %s" % (name, record["unsigned_sha256"],
                 ", ".join("%s %s" % (k, e["sha256"][:16]) for k, e in sorted(record["inputs"].items())),
-                ", ".join("%s %s" % (alg, key[:16]) for alg, key in (check_root_key(inputs) or [])) or "NONE GIVEN"))
+                ", ".join("%s %s" % (alg, key[:16]) for alg, key in (check_root_key(inputs, checked.get("root_key")) or [])) or "NONE GIVEN"))
         opened = []                                   # the offline keys' memfds: closed whatever happens
         with tempfile.TemporaryDirectory(dir=out_dir) as work, _closing(opened):
             inputs = _stage(inputs, work)

@@ -187,8 +187,8 @@ MANIFEST="$SNAP/manifest.json"
 
 # 1. the set's marker, judged first of the inputs, before anything else is read or written (regalia-kms-kk0p): what
 # the set is, said positively by the set itself. The staging build's manifest says "test_only": true and names the
-# TEST certificates' subjects (a TEST certificate is one whose CN says TEST — the attribute, at any position in
-# the subject, whatever its case, the same judgement uki.py's says_test makes); such a set installs only with
+# TEST certificates' subjects (a TEST certificate is one with a CN that says TEST — any CN of the subject,
+# whatever its case, the same judgement uki.py's says_test makes); such a set installs only with
 # --staging, the staging run's explicit word. A production set's marker says "test_only": false, and a marker that
 # says production beside a TEST certificate, or beside a variant that is not production, contradicts itself and is
 # refused. A marker that is missing, unreadable or malformed is never read
@@ -200,12 +200,12 @@ set_marker(){
   python3 -I - "$1" "$2" <<'PY'
 import json, re, sys
 
-def cn_of(subject):
-    # the subject's CN attribute (RFC 2253) as its value, whatever position it holds and whatever its case;
-    # the same judgement uki.py's says_test makes of the same subjects (keep the three in step). Split on
-    # ',' or '+' only when preceded by an even number of backslashes.
+def cns_of(subject):
+    # every CN attribute of the subject (RFC 2253), as its values, whatever position each holds and whatever its
+    # case: uki.py's certificate_cns, of the same subjects (keep the two in step). Split on ',' or '+' only when
+    # preceded by an even number of backslashes.
     if not isinstance(subject, str):
-        return None
+        return []
     parts, start, backslashes = [], 0, 0
     for i, ch in enumerate(subject):
         if ch == "\\":
@@ -216,17 +216,17 @@ def cn_of(subject):
             start = i + 1
         backslashes = 0
     parts.append(subject[start:])
+    cns = []
     for part in parts:
         name, sep, value = part.strip().partition("=")
         if sep and name.strip().casefold() == "cn":
-            return value.strip()
-    return None
+            cns.append(value.strip())
+    return cns
 
 def says_test(subject):
-    # TEST as a word: TEST, TEST-… or TEST …, whatever the case. TESTNET is not TEST; TEST in another
-    # attribute (an O=) is not the certificate's word
-    cn = cn_of(subject)
-    return cn is not None and re.match(r"test(?![0-9a-z])", cn.casefold()) is not None
+    # any CN that is TEST as a word: TEST, TEST-… or TEST …, whatever the case. TESTNET is not TEST; TEST in
+    # another attribute (an O=) is not the certificate's word
+    return any(re.match(r"test(?![0-9a-z])", cn.casefold()) is not None for cn in cns_of(subject))
 
 try:
     with open(sys.argv[1], "rb") as f:

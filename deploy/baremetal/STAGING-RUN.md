@@ -59,11 +59,11 @@ five, or a different digest for one of them, and installs nothing (`install-host
 `install-host.sh:408-410`). And the files say what they are, whatever the marker says: a production install (no
 `--staging`) takes no set whose rootfs record is not the production variant (`install-host.sh:392-393`) or whose
 UKI's signed command line carries `regalia.staging=1` (`install-host.sh:400-401`). Nor does `uki.py sign` sign a
-TEST key onto a non-staging build: a certificate whose CN says TEST signs only the staging variant —
+TEST key onto a non-staging build: a certificate with any CN that says TEST signs only the staging variant —
 `regalia.staging=1` on the measured command line, once, and `"variant": "staging"` in the /usr record — and the
-signing refuses it before anything is written (`uki.py:1785-1807`, run at `uki.py:1878`, before the output
-directory is made at `uki.py:1880`); on any build it still checks that the three keys differ and that the system
-key is the image's (`uki.py:1867-1869`). What stays the operator's is the release check: the records are
+signing refuses it before anything is written (`uki.py:1791-1813`, run at `uki.py:1890`, before the output
+directory is made at `uki.py:1892`); on any build it still checks that the three keys differ and that the system
+key is the image's (`uki.py:1873-1875`). What stays the operator's is the release check: the records are
 signed by nothing, and the marker is signed by nothing (`install-host.sh:80-89`), so the operator compares the
 printed root hash and UKI digest with the ceremony's (`install-host.sh:424`).
 
