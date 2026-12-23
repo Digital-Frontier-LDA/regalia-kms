@@ -2651,14 +2651,23 @@ class NoShellOffered(unittest.TestCase):
 # once its guest and its TPM have ended, but a connection the guest opened as it ended is still being
 # answered: a since = len(self.events) taken then is taken before that answer's event, and the event
 # lands in the NEXT boot's slice (a late DENY broke boot 7b-plant's "no peer was asked"; a late ALLOW
-# could pass an assertIn the boot's own answer never earned). The wait below ends at the connection's
-# own end, which serve makes observable: it closes every connection it accepted exactly once - an
-# unadmitted one, or one of an unknown caller, in the accept loop, an answered one in answer()'s
-# `with conn:` - and only after everything the connection has recorded (the peer's event inside
-# peer.handle, the loop's own error events) is out. A listener that counts its accepted connections
-# and its closed ones is quiet exactly when no answer can still record. PEER_QUIET_SECONDS bounds the
-# wait: an answer that long after its guest is a fault, and the test says so instead of waiting on it.
+# could pass an assertIn the boot's own answer never earned). The wait below ends when no answer can
+# still record, which three things say at once: every accepted connection is finished (serve closes
+# every connection it accepted exactly once - an unadmitted one, or one of an unknown caller, in the
+# accept loop, an answered one in answer()'s `with conn:`); the listening socket has NO PENDING
+# connection (a one in the kernel's backlog is not in the counters yet, and serve's loop is out of
+# accept() while it processes the connection it just accepted - so the counters alone can say quiet
+# while an answer is still on its way); and the shared event count is UNCHANGED across a settle (two
+# paths in serve close a connection before its event is recorded - the over-limit "unlock-caller"
+# DENY, deploy/baremetal/unlock.py:816 before :828, and a thread that could not start, :836 before
+# :839 - so "finished" counts those first, and a connection's end is not its silence). The event
+# count is read from the caller, as a callable, so the wait holds for the test's shared list. Every
+# other path records before it closes: an answered connection's event is inside the `with conn:`
+# (unlock.py:771-783), an unknown caller's error at :806 before its close at :808. PEER_QUIET_SECONDS
+# bounds the wait: an answer that long after its guest is a fault, and the test says so instead of
+# waiting on it. PEER_QUIET_SETTLE is the settle of the event count.
 PEER_QUIET_SECONDS = 30
+PEER_QUIET_SETTLE = 0.2
 
 
 class QuietConnection:
@@ -2694,8 +2703,12 @@ class QuietListener:
     counters are read and written under one lock: the accept loop, the answer threads and the test
     all touch them."""
 
-    def __init__(self, listener, test):
+    def __init__(self, listener, test, events=None):
         self._listener, self._test = listener, test
+        self._events = events    # a count of the events recorded so far (the test's shared list, as a
+                                 # callable): a connection serve closed before its event (over the
+                                 # limit, a thread that could not start) still records after finished,
+                                 # so quiet() also requires this count to stop moving
         self.lock = threading.Lock()
         self.accepted = self.finished = 0
 
@@ -2712,18 +2725,43 @@ class QuietListener:
         self._listener.close()
 
     def quiet(self):
-        """PEER_QUIET_SECONDS at most until every accepted connection is finished, and the test fails
-        with what is still open if not. Called after the guest has ended and before since is taken:
-        it is what keeps an earlier boot's late answer out of the next boot's self.events[since:]."""
+        """PEER_QUIET_SECONDS at most until, at once: every accepted connection is finished, the
+        listening socket has no pending connection, and (when an event count is held) the count is
+        unchanged across PEER_QUIET_SETTLE seconds. The test fails with what is still open, pending
+        or moving if not. Called after the guest has ended and before since is taken: it is what
+        keeps an earlier boot's late answer out of the next boot's self.events[since:]."""
         deadline = time.monotonic() + PEER_QUIET_SECONDS
+        settle_since, seen = None, None
         while True:
             with self.lock:
-                if self.accepted == self.finished:
-                    return
-                open_ = self.accepted - self.finished
+                # the pending check is under the SAME lock as the counters: a connection accepted
+                # into them cannot slip in between, and a one still in the kernel's backlog shows
+                # here though it is in neither counter - a counters-only read could say quiet
+                # while its answer (and its event) are still on their way
+                pending = bool(select.select([self._listener], [], [], 0)[0])
+                busy = pending or self.accepted != self.finished
+                still_open = self.accepted - self.finished
+            if busy:
+                settle_since = None
+                if time.monotonic() >= deadline:
+                    self._test.fail("a peer's %d connection(s) were still open, and %d more pending on "
+                                    "its listener, after %ds, its guest having ended: an answer outlives "
+                                    "the guest that asked" % (still_open, pending, PEER_QUIET_SECONDS))
+                time.sleep(0.01)                      # outside the lock: the accept loop and the answer threads take it to count
+                continue
+            # nothing open and nothing pending at one instant: now for the events a connection
+            # serve ALREADY closed may still record (the over-limit DENY and a thread that could not
+            # start, both closed before their event: unlock.py:816/:828, :836/:839)
+            if self._events is None:
+                return
+            now = self._events()
+            if settle_since is None or now != seen:
+                settle_since, seen = time.monotonic(), now
+            elif time.monotonic() - settle_since >= PEER_QUIET_SETTLE:
+                return
             if time.monotonic() >= deadline:
-                self._test.fail("a peer's %d connection(s) were still open after %ds, its guest having ended: "
-                                "an answer outlives the guest that asked" % (open_, PEER_QUIET_SECONDS))
+                self._test.fail("a peer's event count moved within %ds of its last connection ending, its "
+                                "guest having ended: an answer outlives the guest that asked" % PEER_QUIET_SECONDS)
             time.sleep(0.01)
 
 
@@ -2738,7 +2776,12 @@ class PeerLateAnswer(unittest.TestCase):
     is in the NEXT boot's slice; with the wait it is taken after, and the slice is clean. Run on
     the code before the wait, the second boot's since is taken as the first's, while its DENY is
     still on its way, and its slice holds what the first boot already showed - the late answer, in
-    it. That is why this test is red there: traced, not as an error of its own."""
+    it. That is why this test is red there: traced, not as an error of its own. Two more shapes are
+    held here: a late ALLOW is judged in its OWN boot's slice (the security half of the race: a
+    peer releasing the key late must not slip into the next boot's slice unjudged), and a
+    connection still PENDING in the listener's backlog holds the wait (a one in the kernel's
+    backlog is in neither counter, and serve's loop is out of accept() while it processes the
+    connection it just accepted)."""
 
     LATE = 0.3
 
@@ -2763,7 +2806,7 @@ class PeerLateAnswer(unittest.TestCase):
         events = []
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
-        quiet = QuietListener(listener, self)
+        quiet = QuietListener(listener, self, events=lambda: len(events))
         threading.Thread(target=unlock.serve, args=(self.SlowPeer(events), quiet), daemon=True).start()
         port = listener.getsockname()[1]
 
@@ -2792,6 +2835,93 @@ class PeerLateAnswer(unittest.TestCase):
         self.assertEqual([(e.get("event"), e.get("outcome")) for e in events[:since]],
                          [("unlock", "DENY"), ("unlock", "DENY")], "the second answer is not in before its since")
         self.assertEqual(events[since:], [], "a late answer is still in the next slice: the wait did not hold")
+        self.assertEqual((quiet.accepted, quiet.finished), (2, 2))
+
+    class AllowPeer(SlowPeer):
+        """The same slow answer, an ALLOW: the security half of the race - a peer releasing the
+        key to the boot's command line, late, into the connection of the boot that asked for it."""
+
+        def handle(self, raw, caller=None):
+            time.sleep(PeerLateAnswer.LATE)
+            self.audit({"event": "unlock", "peer": self.peer_id, "subject": "a", "outcome": "ALLOW",
+                        "reason": "late: recorded %g s into the connection" % PeerLateAnswer.LATE})
+            return {"v": 1, "return": {}}
+
+    def test_a_late_allow_is_in_its_own_boot_slice(self):
+        """regalia-kms-8uuc.1: THIS boot's answer is judged in THIS boot's slice. The guest ends
+        while its ALLOW is still in flight: a since taken then - the way the code before the wait
+        took it - reads the boot without its own answer, and the ALLOW lands in the NEXT boot's
+        slice unjudged. The wait the boot now ends with (QuietListener.quiet, as boot() does before
+        it returns) puts the ALLOW in its own slice: in before this since, and not in what the next
+        boot's slice would be."""
+        events = []
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        quiet = QuietListener(listener, self, events=lambda: len(events))
+        threading.Thread(target=unlock.serve, args=(self.AllowPeer(events), quiet), daemon=True).start()
+        port = listener.getsockname()[1]
+
+        def guest():
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                client.sendall(b'{"v":1,"op":"unlock","node_id":"a"}')
+
+        guest()
+        # this boot's slice, read the way the code before the wait read it: the guest has ended,
+        # and the ALLOW is still in flight - nothing to judge yet
+        since_without_wait = len(events)
+        self.assertEqual(events[since_without_wait:], [], "the ALLOW is still in flight when the guest ends")
+        # the boot ends as it now does: the wait, before the since
+        quiet.quiet()
+        since = len(events)
+        self.assertEqual([(e.get("event"), e.get("outcome")) for e in events[since_without_wait:since]],
+                         [("unlock", "ALLOW")], "the late ALLOW is not in its OWN boot's slice")
+        self.assertEqual(events[since:], [], "the late ALLOW leaked into the NEXT boot's slice")
+        self.assertEqual((quiet.accepted, quiet.finished), (1, 1))
+
+    def test_quiet_holds_while_a_connection_is_pending_on_the_listener(self):
+        """regalia-kms-8uuc.1 (a): a connection in the listener's BACKLOG is in neither counter, so
+        a counters-only quiet() returns while it - and the event its answer records - are still on
+        their way. serve's loop is out of accept() exactly while it processes the connection it
+        just accepted (its caller, its limits): a connection arriving then waits in the backlog.
+        Here the accept thread stands in for that loop, parked where the loop is: every accepted
+        connection closed, the next accept not called. The counters say quiet; the listener does
+        not, and quiet() holds until the parked accept takes the pending one and it too is done."""
+        events = []
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        quiet = QuietListener(listener, self, events=lambda: len(events))
+        port = listener.getsockname()[1]
+        taken, release = threading.Event(), threading.Event()
+
+        def acceptor():
+            conn, _ = quiet.accept()
+            conn.close()
+            taken.set()
+            release.wait()                        # parked: as serve's loop is while it is not in accept()
+            conn2, _ = quiet.accept()
+            conn2.close()
+
+        thread = threading.Thread(target=acceptor, daemon=True)
+        thread.start()
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        self.assertTrue(taken.wait(5), "the accept thread never took its connection")
+        self.assertEqual((quiet.accepted, quiet.finished), (1, 1), "the counters say quiet")
+        c2 = socket.create_connection(("127.0.0.1", port), timeout=5)   # PENDING in the backlog: the
+        self.assertEqual(quiet.accepted, 1, "c2 is in the backlog, not in the counters yet")  # accept thread is parked
+        returned = []
+
+        def waiter():
+            quiet.quiet()
+            returned.append(True)
+
+        waiter_thread = threading.Thread(target=waiter, daemon=True)
+        waiter_thread.start()
+        time.sleep(0.5)                           # longer than PEER_QUIET_SETTLE: a counters-only quiet()
+        self.assertEqual(returned, [], "quiet() returned while c2 was still pending on the listener")
+        release.set()
+        self.assertTrue(waiter_thread.join(PEER_QUIET_SECONDS + 5), "quiet() never returned")
+        c2.close()
+        self.assertEqual(returned, [True], "quiet() never returned")
         self.assertEqual((quiet.accepted, quiet.finished), (2, 2))
 
 
@@ -2887,16 +3017,17 @@ class OnQemu(tub.OnSwtpm):
             self.ip("nft", "-f", "-", ns=ns, stdin=firewall.render(cfg).encode())
             listener = self.listen_in(ns, TUNNEL[peer], cfg["boot_mesh"]["unlock_port"])
             self.addCleanup(listener.close)
-            self.quiet[peer] = QuietListener(listener, self)
+            self.quiet[peer] = QuietListener(listener, self, events=lambda: len(self.events))
             threading.Thread(target=unlock.serve, args=(self.served[peer], self.quiet[peer]), daemon=True,
                              kwargs={"caller": lambda address, peer=peer, cfg=cfg: bootnet.caller_of(cfg, self.stores[peer].load())(address)}).start()
 
     def peers_quiet(self):
         """Every peer's accepted connections finished (QuietListener.quiet, bounded by
-        PEER_QUIET_SECONDS), after the guest has ended: boot() returns once its guest and its TPM
-        have, and a since = len(self.events) taken beside an answer still in flight would leave an
-        earlier boot's late event in the next boot's slice (regalia-kms-8uuc.1). Taken at every
-        since, immediately before it, in this class and OnQemuVerity's (which inherits it)."""
+        PEER_QUIET_SECONDS), after the guest has ended: boot() waits for it before it returns, once
+        for every boot (this boot's late answer must be in before its events are read), and the
+        since = len(self.events) taken beside an answer still in flight would leave an earlier
+        boot's late event in the next boot's slice (regalia-kms-8uuc.1). Taken at every since,
+        immediately before it, in this class and OnQemuVerity's (which inherits it), as well."""
         for quiet in self.quiet.values():
             quiet.quiet()
 
@@ -3124,6 +3255,11 @@ class OnQemu(tub.OnSwtpm):
             finally:
                 tpm.terminate()
                 tpm.wait(30)
+        self.peers_quiet()              # the guest and its TPM have ended: this boot's late answer (recorded by the
+                                        # peer's serve threads, not by the guest) must be in BEFORE this boot's events
+                                        # are read - a since = len(self.events) taken beside an answer still in flight
+                                        # would leave it for the NEXT boot's slice (regalia-kms-8uuc.1). The callers'
+                                        # own peers_quiet() before each since stay: they bound the reads there too
         if os.path.exists(tpm_log):
             shutil.copyfile(tpm_log, "%s/swtpm-%s.log" % (BOOT, label))      # e2e/unlock-boot-qemu.sh keeps it on a failure
         text = said.decode(errors="replace")
