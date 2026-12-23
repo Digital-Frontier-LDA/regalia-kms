@@ -306,17 +306,15 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   login also leaves the PIN latch set: after its return it needs the fresh lease **and** an operator's
   PIN-block reset, as any failed login does. This holds for every key the daemon serves: the HSM's, a
   YubiKey's PIV slots and its OpenPGP applet; the daemon refuses to start with a provider that cannot
-  wait. Measured: `kms_runtime_admission_required` (the configuration the running daemon was started
-  with: its command line is exactly `/usr/sbin/regalia-kms -config P`, three words, with `P` an absolute
-  path holding no whitespace or control character and no `..` component; and the unit's `ExecStart`,
-  read as its one closed record, names exactly those same words; and the file is not newer than the
-  process, by mtime and ctime. These controls need the daemon running: a stopped service names no
-  command line, and the check fails while it is stopped. What the check cannot see is a change to the
-  file within the same second as the daemon's start, or a user who forges file times. The follow-up is
-  a digest of the loaded configuration, written by the daemon when it starts, for the host probe to
-  compare. When the check passes, the configuration says `"required"`; `"disabled-for-lab"` fails it;
-  and `regalia-admission.service` runs as the user that configuration names, not root, with
-  `NoNewPrivileges=yes` and no capability, as the kernel reports for its running process).
+  wait. Measured: `kms_runtime_admission_required`, on the configuration the running `regalia-kms` loaded; it fails
+  while the service is stopped. The daemon's command line must be exactly `/usr/sbin/regalia-kms -config P`, the unit's
+  `ExecStart=` that program with those words, and `P` a plain absolute path that leads to itself or to this host's own
+  file for it on `/var`. That file must be older, by mtime and ctime, than the start systemd recorded for the process:
+  after any change, restart the service. It says `"required"`; `"disabled-for-lab"` fails it; and
+  `regalia-admission.service` runs as the user it names, not root, with `NoNewPrivileges=yes` and no capability, as the
+  kernel reports for its process. **Not seen:** file times or mounts root forged, a clock stepped back since the start,
+  and quoting in `ExecStart=`, which systemd's print drops. A clock stepped back between the file's last change and the
+  start fails a sound host until the service is restarted at a later time than the file's.
 - **Authenticated time (`authtime.py`; the unit is NOT BUILT yet, #80).** Every expiry here (a
   heartbeat's, a lease's) is judged against the clock, so the clock itself must be vouched for. It counts
   as authenticated only while chrony is synchronised to **NTS** sources, **at least two of which agree**
@@ -414,18 +412,15 @@ PKCS#11 module locks its PIV backend out (measured, regalia#541).
 - One host's YubiKeys then serve PIV only, not the OpenPGP applet through OpenSC
   (`deploy/opensc/yubikey-openpgp.conf` asks OpenSC to drive the card; this asks it not to).
 
-Measured: `kms_opensc_leaves_piv_cards` (when the configuration the running daemon was started with
-names both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries
-`OPENSC_CONF`, and in that file the block `opensc-pkcs11.so` reads, `app opensc-pkcs11` if there is
-one and else `app default`, has an `ignored_readers` entry naming a YubiKey's reader). The
-configuration is read the way `kms_runtime_admission_required` reads it: the daemon's command line
-is exactly three words, the unit's `ExecStart` names the same words, and the file is no newer than
-the process. These controls need the daemon running: a stopped service fails them, including
-`kms_opensc_leaves_piv_cards`, which is a control about a file but cannot read the file the daemon
-loaded while the daemon is stopped. The block and the statement are chosen as OpenSC chooses them,
-and a file that is not well formed (braces that do not balance, a list not ended by `;`) fails the
-control rather than being guessed at. An `EnvironmentFile=` on the unit fails it too: what it sets
-is not seen.
+Measured: `kms_opensc_leaves_piv_cards`, on the same configuration as `kms_runtime_admission_required`, read with the
+same checks and the same limits (so it too fails while `regalia-kms` is stopped, and after a change to the file until
+the service is restarted):
+when that file names both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries `OPENSC_CONF`, and
+in that file the block `opensc-pkcs11.so` reads, `app opensc-pkcs11` if there is one and else
+`app default`, has an `ignored_readers` entry naming a YubiKey's reader. The block and the statement
+are chosen as OpenSC chooses them, and a file that is not well formed (braces that do not balance,
+a list not ended by `;`) fails the control rather than being guessed at. An `EnvironmentFile=` on
+the unit fails it too: what it sets is not seen.
 
 ### Host firewall (default deny, both directions)
 

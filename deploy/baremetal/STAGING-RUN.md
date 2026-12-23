@@ -37,7 +37,7 @@ people: no production code reads them. What the production path itself refuses:
 - **An image the root did not approve.** Enrolment seals nothing to an image whose PCR 11 and three signing keys are
   not in the root-signed measurements (`enrol.py:2174-2184`); a peer gives no disk share for a quote outside the
   approved sets (`attest.py:614-626`); an update stops on a host running an unapproved image (`update.py:89-92`);
-  and the host probe fails an unapproved usrhash (`os_probe.py:1292-1294`).
+  and the host probe fails an unapproved usrhash (`os_probe.py:1437-1439`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
   pins another root than the `--root-key` given (`uki.py:1104-1105`, `1379-1380`). Booted, it accepts only a chain
   signed by its own root (`cmd/regalia-unlock/render.go:217`, `248`), so a production chain is refused.
@@ -45,7 +45,7 @@ people: no production code reads them. What the production path itself refuses:
   the firmware's check, not this repository's. The probe requires the recorded certificate in db
   (`host_probe.py:514-517`), but does not flag an extra one: never append the TEST certificate on a production host.
 - **Staging content.** A production build that holds any of it is refused (`imagevariant.py:112-123`, run by
-  `build-rootfs.sh:631-632`), and a host that runs it fails `sshd_absent` (`os_probe.py:1482-1508`).
+  `build-rootfs.sh:631-632`), and a host that runs it fails `sshd_absent` (`os_probe.py:1627-1653`).
 
 **`install-host.sh` does not refuse this set.** It checks that the files agree with their own records
 (`install-host.sh:134-197`), has no release check (`install-host.sh:66-68`), and would write the set to a production

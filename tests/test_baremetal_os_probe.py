@@ -31,6 +31,9 @@ SANDBOX_SHOW = ("systemctl", "show", os_probe.SERVICE, "-p", ",".join(os_probe.S
 CAPS_SHOW = ("systemctl", "show", os_probe.SERVICE, "-p", "CapabilityBoundingSet,AmbientCapabilities,LoadState")
 PID_SHOW = ("systemctl", "show", os_probe.SERVICE, "-p", "MainPID")
 EXEC_SHOW = ("systemctl", "show", os_probe.SERVICE, "-p", "ExecStart,LoadState")
+# The daemon's pid and the time systemd started it, in one reply; and that time, a quarter of a second into its second
+MAIN_SHOW = ("systemctl", "show", os_probe.SERVICE, "-p", "MainPID,ExecMainStartTimestamp", "--timestamp=us+utc")
+STARTED, STARTED_NS = "Sat 2025-11-29 07:06:41.250000 UTC", 1764400001250000000
 CONFIG = "/etc/regalia-kms/config.json"
 ADMISSION = {"listen_address": "0.0.0.0:8443", "runtime_admission": "required", "runtime_admission_path": "/run/regalia/admission/admission.json",
              "runtime_admission_owner": "regalia-admission", "node_id": "site-a", "boot_session_path": "/run/regalia/boot-session",
@@ -221,10 +224,8 @@ class FakeHost:
             "/proc/swaps": "Filename\tType\tSize\tUsed\tPriority\n",
             "/sys/module/apparmor/parameters/enabled": "Y\n",
             "/proc/20/status": proc_status(),
-            # The running daemon's own start time, as the kernel prints it: field 22, after the closing
-            # parenthesis (the comm may hold spaces or parentheses, so the read starts there).
-            "/proc/20/stat": "20 (regalia-kms) S 1 20 20 0 -1 4194560 0 0 0 0 0 0 0 0 0 0 0 20 0 100 0 1 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0",
-            "/proc/stat": "cpu  100 0 100 3000 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 1764400000\n",
+            # The running daemon's own start time, as the kernel prints it (read() writes the ticks in: field 22)
+            "/proc/20/stat": "20 (regalia-kms) S",
             "/proc/30/status": "Name:\tpython3\nUid:\t991\t991\t991\t991\nGid:\t991\t991\t991\t991\n",
             "/proc/20/attr/apparmor/current": "regalia-kms (enforce)\n",
             CONFIG: json.dumps(ADMISSION),
@@ -303,12 +304,13 @@ class FakeHost:
                            "/proc/1/ns/mnt": ROOT_MNTNS, "/proc/self/ns/mnt": ROOT_MNTNS}
         # what the ceremony approved, or the exception its verification raises (the real one: tests/test_baremetal_approved_usrhash.py)
         self.approved = (APPROVED, {USR_HASH})
-        # The clock the fake host ticks at: the kernel's rate, and the host's own stat times. The daemon
-        # (pid 20) started at btime + 100 ticks (one second after the boot the fake /proc/stat names), and
-        # the configuration is older than it: a host where the file changed after the daemon loaded it is
-        # not the default. A test that moves either side names the other out of the way.
-        self.clock_tck = 100
-        self.config_times = [1763990000, 1763990000]
+        # When the configuration was last modified and last changed: long before the daemon started. And where each path
+        # leads: to itself, unless a test makes it a link.
+        self.config_times = [1763990000 * 10**9, 1763990000 * 10**9]
+        self.realpaths = {}
+        # When systemd says it started the daemon, and the program image's auxv, per read as the MainPID is
+        self.started = STARTED
+        self.auxv = b"\x19\x00\x00\x00\x00\x00\x00\x00\x39\xf1\xff\xff\xfc\x7f\x00\x00"
         for target in os_probe.HIBERNATING_TARGETS:
             self.commands[("systemctl", "is-enabled", target)] = "masked\n"
         self.installed = set()
@@ -364,6 +366,8 @@ class FakeHost:
             if value is None:
                 return None
             return value.encode() if isinstance(value, str) else value
+        if path == "/proc/20/auxv":
+            return self._next(self.auxv, "auxv")
         text = self.files.get(path)
         return None if text is None else text.encode()
 
@@ -374,13 +378,18 @@ class FakeHost:
         if tuple(argv) == PID_SHOW:
             # the unit's MainPID, per read: a daemon can restart between two reads of the same property
             return (0, out.replace("MainPID=20", "MainPID=" + self._main_pid())) if out is not None else (1, "")
+        if tuple(argv) == MAIN_SHOW:
+            # the same MainPID, with the start systemd recorded for it
+            out = self.commands.get(PID_SHOW)
+            return (0, out.replace("MainPID=20", "MainPID=" + self._main_pid())
+                    + "ExecMainStartTimestamp=%s\n" % self._next(self.started, "started")) if out is not None else (1, "")
         return (0, out) if out is not None else (1, "")
 
     def which(self, tool):
         return f"/usr/bin/{tool}" if tool in self.installed else None
 
     def readlink(self, path):
-        return self.links.get(path)
+        return self._next(self.links.get(path), "link " + path)
 
     def lookup(self, path):
         if path in self.lookup_errors:
@@ -403,15 +412,15 @@ class FakeHost:
             raise self.approved
         return self.approved
 
-    def sysconf(self, name):
-        return self.clock_tck if name == "SC_CLK_TCK" else None
+    def realpath(self, path):
+        return self.realpaths.get(path, path)
 
-    def stat(self, path):
-        # The host's own stat times for every file it carries, and nothing for a path it does not.
+    def file_stamp(self, path):
+        # the same file, with the times above, for every file this host carries; a list of times moves on each read
         if path not in self.files:
             return None
-        mtime, ctime = self.config_times
-        return type("Times", (), {"st_mtime": mtime, "st_ctime": ctime})()
+        times = self._next(self.config_times, "times") if isinstance(self.config_times[0], tuple) else self.config_times
+        return os_probe.FileStamp(1, 2, *times)
 
 
 def add_pcscd_client(host, inode, name, pid, exe):
@@ -829,12 +838,11 @@ class OSProbeTests(unittest.TestCase):
         — three words, P absolute, with no whitespace or control character, no .. component, UTF-8 — and
         the unit's ExecStart, read by its one closed record, must name exactly those same words: a word
         that held a space, or the daemon's own parser's way of not taking a flag, the words no longer
-        agree and the check refuses. The identity is read around the binary, with no retry: MainPID,
-        the cmdline and the process start time, then /proc/<pid>/exe, then the cmdline and the start
-        time and MainPID again; a cmdline, a start time or a MainPID that differs between the two sides
-        is a re-exec or a reused pid, and it pairs one process's command line with another process's
-        identity, so it fails. The file must not be newer than the process: the daemon loaded it at
-        start, and a rewrite since is not the configuration it runs with."""
+        agree and the check refuses. The process is read twice, around the file, with no retry: MainPID and
+        the start systemd recorded, the cmdline, the auxv, the kernel's start time and the binary; any of
+        them that differs is a restart, a re-exec or a reused pid, and it pairs one program's command line
+        with another's identity, so it fails. The file must be older than the process: the daemon loaded it
+        at start, and a rewrite since is not the configuration it runs with."""
         def started(arguments, load="loaded"):
             return lambda g: g.commands.__setitem__(EXEC_SHOW, exec_start(arguments, load))
 
@@ -850,7 +858,7 @@ class OSProbeTests(unittest.TestCase):
 
         def reexec(before, after):
             """The daemon's command line, per read: a list of byte strings that moves on each read, so
-            the read taken before the exe and the read taken after it are of different words. The list
+            the first read of the process and the second are of different words. The list
             alternates for the three daemon_config reads a case makes (the direct one, and the two
             controls inside measure): each of the three pairs must be a move for all three to fail the
             same check."""
@@ -858,18 +866,14 @@ class OSProbeTests(unittest.TestCase):
                 g.cmdline = [before, after] * 3
             return set_cmdline
 
-        def start_ticks(first, second):
-            """The daemon's start time, per read: two values that alternate, once per side of the exe
-            read, for each of the three daemon_config reads a case makes (above)."""
-            def set_ticks(g):
-                g.stat_ticks = [first, second] * 3
-            return set_ticks
+        def moves(name, first, second):
+            """One of the fake's per-read values, as two that alternate: once per read of the process, for each of
+            the three daemon_config reads a case makes (above)."""
+            return lambda g: setattr(g, name, [first, second] * 3)
 
-        # The daemon's start is btime + 100 ticks of the fake host's 100 Hz clock: one second after
-        # btime. A configuration whose times sit either side of that start names the check by the value
-        # it fails on.
-        start_newer_mtime = lambda g: g.config_times.__setitem__(0, 1764400001.9)
-        start_newer_ctime = lambda g: g.config_times.__setitem__(1, 1764400001.9)
+        # A configuration whose times are after the start names the check by the value it fails on.
+        start_newer_mtime = lambda g: g.config_times.__setitem__(0, STARTED_NS + 650000000)
+        start_newer_ctime = lambda g: g.config_times.__setitem__(1, STARTED_NS + 650000000)
 
         cases = (
             # Go's flag parser stops at the first non-flag word and at --: the -config after either is
@@ -912,8 +916,8 @@ class OSProbeTests(unittest.TestCase):
             ("the unit's words differ from the daemon's",
              (started("-listen 0.0.0.0:8443 -config " + CONFIG),),
              "differs from what its unit starts (drift)"),
-            # A re-exec: the same MainPID, the same binary, but the words read before the exe and the
-            # words read after it are different instances. The pair of reads is what fails it, on the
+            # A re-exec: the same MainPID, the same binary, but the words of the first read and of the
+            # second are different program images'. The pair of reads is what fails it, on the
             # value: the old check compared only the MainPID, which a re-exec does not move.
             ("a re-exec: the command line differs between the two reads",
              (reexec(("/usr/sbin/regalia-kms\x00-config\x00" + CONFIG + "\x00").encode(),
@@ -924,9 +928,49 @@ class OSProbeTests(unittest.TestCase):
             # command line. The start time is read on both sides and compared, and a move between them
             # names another instance.
             ("a reused pid: the start time differs between the two reads",
-             (start_ticks("100", "101"),
+             (moves("stat_ticks", "100", "101"),
               cmdline(["/usr/sbin/regalia-kms", "-config", CONFIG])),
-             "different start time on the second read"),
+             "start time changed between the two reads"),
+            # A re-exec with the same words, and even of the same binary: the pid, the words and the start time
+            # all stay, and only the new image's auxv tells it.
+            ("a re-exec with the same words",
+             (moves("auxv", b"\x19" + b"\x00" * 7 + b"\x39" * 8, b"\x19" + b"\x00" * 7 + b"\x49" * 8),),
+             "program image (auxv) changed between the two reads"),
+            ("a re-exec of another binary, after the binary was read",
+             (lambda g: g.links.__setitem__("/proc/20/exe", ["/usr/sbin/regalia-kms", "/tmp/regalia-kms"] * 3),),
+             "binary changed between the two reads"),
+            ("the daemon restarted under the same pid",
+             (moves("started", STARTED, "Sat 2025-11-29 07:06:41.250001 UTC"),),
+             "start systemd recorded changed between the two reads"),
+            # Words the unit prints as the daemon holds them, so nothing but the word's own shape refuses
+            ("a space in the daemon's -config",
+             (started("-config /etc/a b.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a b.json"]),
+              lambda g: g.files.__setitem__("/etc/a b.json", json.dumps(ADMISSION))),
+             "whitespace or a control character"),
+            ("a control character in the daemon's -config",
+             (started("-config /etc/a\x01b.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a\x01b.json"]),
+              lambda g: g.files.__setitem__("/etc/a\x01b.json", json.dumps(ADMISSION))),
+             "whitespace or a control character"),
+            ("a control character beyond ASCII",
+             (started("-config /etc/a\x9bb.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a\x9bb.json"]),
+              lambda g: g.files.__setitem__("/etc/a\x9bb.json", json.dumps(ADMISSION))),
+             "whitespace or a control character"),
+            ("an invisible format character",
+             (started("-config /etc/a\u200bb.json"), cmdline(["/usr/sbin/regalia-kms", "-config", "/etc/a\u200bb.json"]),
+              lambda g: g.files.__setitem__("/etc/a\u200bb.json", json.dumps(ADMISSION))),
+             "whitespace or a control character"),
+            # ExecStart=@: the words are the daemon's own, and the program systemd would run is another
+            ("the unit runs another program under the daemon's name",
+             (lambda g: g.commands.__setitem__(EXEC_SHOW, exec_start().replace("{ path=/usr/sbin/regalia-kms ;", "{ path=/tmp/regalia-kms ;")),),
+             "a program that its own first word does not name"),
+            # A link turned after the start shows its new target's times, which can be as old as one likes
+            ("the -config leads to a file that is not this host's own",
+             (lambda g: g.realpaths.__setitem__(CONFIG, "/var/tmp/config.json"),
+              lambda g: g.files.__setitem__("/var/tmp/config.json", json.dumps(ADMISSION))),
+             "leads to /var/tmp/config.json"),
+            ("the configuration changed while it was read",
+             (lambda g: setattr(g, "config_times", [(1763990000 * 10**9,) * 2, (1763990001 * 10**9,) * 2] * 3),),
+             "changed while it was read"),
             # A binary removed from the host is not the one the image installs: the live path names the
             # deletion, and the read of the exe refuses a path it cannot hold.
             ("the binary was deleted after the start",
@@ -945,13 +989,16 @@ class OSProbeTests(unittest.TestCase):
               lambda g: g.files.__setitem__("/etc/other.json", json.dumps(ADMISSION))),
              "differs from what its unit starts (drift)"),
             # The daemon loaded its configuration at its start: a file changed since, by its mtime or by
-            # its ctime, is not the configuration it runs with, whatever its content says now. The start
-            # is btime + 100 ticks; the fake configuration's times sit either side of it.
+            # its ctime, is not the configuration it runs with, whatever its content says now.
             ("the configuration changed after the daemon loaded it",
              (start_newer_mtime,),
              "not what the daemon loaded"),
             ("the configuration's status changed after the daemon loaded it",
              (start_newer_ctime,),
+             "not what the daemon loaded"),
+            # The kernel rounds a file's times down: one that equals the start is a change at the start or after it.
+            ("the configuration's times equal the daemon's start",
+             (lambda g: setattr(g, "config_times", [STARTED_NS, STARTED_NS]),),
              "not what the daemon loaded"),
             # No daemon, no measurement: this check needs regalia-kms running, and it never passes on a
             # unit alone.
@@ -990,12 +1037,22 @@ class OSProbeTests(unittest.TestCase):
             ("the daemon's start time cannot be read",
              (lambda g: g.files.pop("/proc/20/stat"),),
              "cannot be read"),
-            ("the daemon's start time cannot be read, no clock tick rate",
-             (lambda g: setattr(g, "clock_tck", None),),
+            ("the daemon's auxv cannot be read",
+             (lambda g: setattr(g, "auxv", None),),
              "cannot be read"),
-            ("the daemon's start time cannot be read, no boot time",
-             (lambda g: g.files.pop("/proc/stat"),),
+            ("the daemon's auxv is empty, as a process with no program has it",
+             (lambda g: setattr(g, "auxv", b""),),
              "cannot be read"),
+            ("systemd gives no start time",
+             (lambda g: setattr(g, "started", ""),),
+             "does not say to the microsecond"),
+            # What systemctl prints without --timestamp=us+utc: up to a second before the start
+            ("systemd gives the start to the second",
+             (lambda g: setattr(g, "started", "Sat 2025-11-29 07:06:41 UTC"),),
+             "does not say to the microsecond"),
+            ("systemd gives a start that is no date",
+             (lambda g: setattr(g, "started", "Sat 2025-13-29 07:06:41.250000 UTC"),),
+             "does not say to the microsecond"),
             # The unit's MainPID moved between the two reads: the command line is one daemon's, the
             # identity another's. The MainPID is read, in order: the direct daemon_config (the move,
             # 20 then 31), capabilities (20), apparmor (20), then the two daemon_config reads inside
@@ -1039,12 +1096,16 @@ class OSProbeTests(unittest.TestCase):
         self.assertEqual(path, CONFIG)
         self.assertEqual(config, ADMISSION)
         self.assertEqual(why, "")
-        # A file changed in the start's own second is not newer than the start: the residual the check
-        # names in the README (a change within the second the daemon started is not detected), and the
-        # one such a change escapes. The start is btime + 100 ticks, one second after btime.
+        # A configuration written just before the start, in the start's own second, is what the daemon loaded:
+        # the start is known to the microsecond, not rounded down to a time before the write.
         host = FakeHost()
-        host.config_times = (1764400001, 1764400001)
+        host.config_times = [STARTED_NS - 1000, STARTED_NS - 1000]
         self.assertEqual(os_probe.daemon_config(host)[1], CONFIG)
+        # The image's layout: /etc/regalia-kms is a link to this host's own directory on /var, and the file is there.
+        host = FakeHost()
+        host.realpaths[CONFIG] = "/var/lib/regalia-etc/regalia-kms/config.json"
+        host.files["/var/lib/regalia-etc/regalia-kms/config.json"] = host.files.pop(CONFIG)
+        self.assertEqual(os_probe.daemon_config(host), (ADMISSION, CONFIG, ""))
         # Every flag spelling but the one the daemon runs is the daemon's own word: the unit must name
         # the exact words, so a unit that spells the flag another way drifts from the daemon's own argv.
         for arguments in ("--config " + CONFIG, "-config=" + CONFIG, "--config=" + CONFIG):

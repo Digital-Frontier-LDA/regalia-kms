@@ -2597,5 +2597,170 @@ class FirewallIsTheRenderedOne(unittest.TestCase):
                 self.assertIn("does not load and list", why)
 
 
+
+KMS, LEASE = host_probe.os_probe.SERVICE, host_probe.os_probe.ADMISSION_SERVICE
+ETC_CONFIG = "/etc/regalia-kms/config.json"
+KMS_CONFIG = {"runtime_admission": "required", "runtime_admission_path": "/run/regalia/admission/admission.json",
+              "runtime_admission_owner": "regalia-admission", "node_id": "site-a", "boot_session_path": "/run/regalia/boot-session",
+              "membership_chain_path": "/var/lib/regalia-sync/chain.json", "membership_chain_owner": "regalia-sync"}
+
+
+def shipped_command():
+    """The one ExecStart command of the daemon's unit as the image has it: the shipped unit, whose drop-ins set none."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    files = [root / "deploy/systemd/regalia-kms.service", *sorted((root / "deploy/baremetal/units/regalia-kms.service.d").glob("*.conf"))]
+    commands = [line.split("=", 1)[1] for f in files for line in f.read_text().splitlines() if line.startswith("ExecStart=")]
+    assert len(commands) == 1, commands
+    return commands[0]
+
+
+class TreeHost(host_probe.Host):
+    """The production host class over a directory that stands for "/": every file is read by host_probe.Host's own methods,
+    from a real file, and only the commands' answers are scripted. The tree is the image's: the shipped unit's daemon runs as
+    pid 20, /etc/regalia-kms is a link to this host's directory on /var, and the configuration there is older than the daemon."""
+
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+        self.between_the_reads = None       # called once, after the first read of the process and before the second
+        self.command = self.unit = shipped_command()
+        stored = self.root + "/var/lib/regalia-etc/regalia-kms"
+        for directory in (stored, self.root + "/etc", self.root + "/proc/20", self.root + "/proc/30"):
+            os.makedirs(directory)
+        os.symlink(stored, self.root + "/etc/regalia-kms")
+        os.symlink("/usr/sbin/regalia-kms", self.root + "/proc/20/exe")
+        self.put("/proc/20/cmdline", self.command.replace(" ", "\0") + "\0")
+        self.put("/proc/20/auxv", "the first image's addresses")
+        self.put("/proc/20/stat", "20 (regalia-kms) S 1 20 20 0 -1 4194560 0 0 0 0 0 0 0 0 0 0 20 0 9 0 4242 0 0\n")
+        self.put("/proc/30/status", "Name:\tpython3\nUid:\t991\t991\t991\t991\n")
+        self.put(ETC_CONFIG, json.dumps(KMS_CONFIG))
+        self.start(+1)
+
+    def put(self, path, text):
+        with open(self.root + path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def start(self, milliseconds):
+        """systemd started the daemon this long after the configuration's last change (before it, if negative)."""
+        changed = os.stat(self.root + ETC_CONFIG).st_ctime_ns
+        moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(microseconds=changed // 1000 + 1000 * milliseconds)
+        self.started = "Wed " + moment.strftime("%Y-%m-%d %H:%M:%S.%f UTC")
+
+    def read(self, path): return super().read(self.root + path)
+    def read_bytes(self, path): return super().read_bytes(self.root + path)
+    def file_stamp(self, path): return super().file_stamp(self.root + path)
+    def stat(self, path): return super().stat(self.root + path)
+
+    def realpath(self, path):
+        real = super().realpath(self.root + path)
+        return real[len(self.root):] if real.startswith(self.root + "/") else real
+
+    def readlink(self, path):
+        target = super().readlink(self.root + path)
+        if path == "/proc/20/exe" and self.between_the_reads:
+            change, self.between_the_reads = self.between_the_reads, None
+            change()
+        return target
+
+    def run(self, argv):
+        show = {
+            (KMS, "MainPID"): "MainPID=20\n",
+            (KMS, "MainPID,ExecMainStartTimestamp"): "MainPID=20\nExecMainStartTimestamp=%s\n" % self.started,
+            (KMS, "ExecStart,LoadState"): "ExecStart={ path=%s ; argv[]=%s ; ignore_errors=no ; start_time=[%s] ; stop_time=[n/a] ; "
+                                          "pid=20 ; code=(null) ; status=0/0 }\nLoadState=loaded\n" % (self.unit.split()[0], self.unit, self.started),
+            (LEASE, "User,NoNewPrivileges,CapabilityBoundingSet,MainPID,LoadState"):
+                "User=regalia-admission\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nMainPID=30\nLoadState=loaded\n",
+        }
+        if argv == ["getent", "passwd", "regalia-admission"]:
+            return 0, "regalia-admission:x:991:991::/var/lib/regalia-admission:/usr/sbin/nologin\n"
+        if argv[:2] == ["systemctl", "show"] and argv[3] == "-p" and (argv[2], argv[4]) in show:
+            return 0, show[argv[2], argv[4]]
+        return 1, ""
+
+
+class TheDaemonsConfigurationOnTheProductionHost(unittest.TestCase):
+    """os_probe's daemon_config through host_probe.Host, the class the commissioning run uses (regalia-kms-36aj). os_probe's own
+    tests use a fake host, which cannot show that a method os_probe added means something else on this class."""
+
+    def judge(self, change=lambda host: None):
+        """What both controls that read the daemon's configuration say of the image's host after `change`: (value, why) twice."""
+        out = []
+        for control in ("kms_runtime_admission_required", "kms_opensc_leaves_piv_cards"):
+            with tempfile.TemporaryDirectory() as root:
+                host = TreeHost(root)
+                change(host)
+                out.append(host_probe.PROBES[control](host))
+        return out
+
+    def test_the_images_own_daemon_with_an_untouched_configuration_passes(self):
+        admission, opensc = self.judge()
+        self.assertTrue(admission[0], admission[1])
+        self.assertIn(ETC_CONFIG + ": runtime_admission required, node site-a", admission[1])
+        self.assertTrue(opensc[0], opensc[1])
+        self.assertIn("nothing to keep apart", opensc[1])
+
+    def test_each_way_to_judge_a_configuration_the_daemon_did_not_load_refuses(self):
+        other = "/var/lib/other/config.json"
+
+        def flags_stopped(host):            # the unit says the same, so only the shape of the words can refuse
+            host.command = host.unit = host.command.replace(" -config", " -- -config")
+            host.put("/proc/20/cmdline", host.command.replace(" ", "\0") + "\0")
+
+        def reexec(host):                   # same pid, words, start time and binary: a new image of the program
+            host.between_the_reads = lambda: host.put("/proc/20/auxv", "the second image's addresses")
+
+        def reexec_of_another_binary(host):
+            def change():
+                os.unlink(host.root + "/proc/20/exe")
+                os.symlink("/tmp/regalia-kms", host.root + "/proc/20/exe")
+            host.between_the_reads = change
+
+        def unit_word_with_a_space(host):   # -config "P new.json", which systemd prints as two words
+            host.unit += " new.json"
+
+        def modified_with_the_old_change_time(host):
+            later = os.stat(host.root + ETC_CONFIG).st_mtime_ns + 3600 * 10**9
+            os.utime(host.root + ETC_CONFIG, ns=(later, later))
+            host.start(+1)
+
+        def rewritten_with_its_old_modification_time(host):
+            os.utime(host.root + ETC_CONFIG, ns=(10**18, 10**18))
+            host.start(-1)
+
+        def link_turned_to_an_older_file(host):
+            os.makedirs(host.root + os.path.dirname(other))
+            host.put(other, json.dumps(KMS_CONFIG))
+            os.unlink(host.root + "/etc/regalia-kms")
+            os.symlink(host.root + os.path.dirname(other), host.root + "/etc/regalia-kms")
+            host.start(+1)
+
+        for label, change, reason in (
+            ("F1: the daemon's flag parser stops before -config", flags_stopped, "is not started with exactly the words"),
+            ("F2: a re-exec of the same binary with the same words", reexec, "program image (auxv) changed between the two reads"),
+            ("F2: a re-exec of another binary", reexec_of_another_binary, "binary changed between the two reads"),
+            ("F3: the unit's -config is one word with a space", unit_word_with_a_space, "differs from what its unit starts (drift)"),
+            ("F4: changed a millisecond after the start", lambda host: host.start(-1), "not what the daemon loaded"),
+            ("F4: a modification time after the start", modified_with_the_old_change_time, "was modified at"),
+            ("F4: rewritten, its modification time set back", rewritten_with_its_old_modification_time, "had its status changed at"),
+            ("F4: the link turned to an older file", link_turned_to_an_older_file, "leads to " + other),
+        ):
+            with self.subTest(label):
+                for value, why in self.judge(change):
+                    self.assertFalse(value, why)
+                    self.assertIn(reason, why)
+
+    def test_no_method_os_probe_calls_means_something_else_on_the_production_host(self):
+        """A method host_probe.Host redefines answers os_probe's own calls too. read_bytes is the one both have, and it is the same
+        read; any other is a contract os_probe wrote for one answer and gets another."""
+        both = {name for name in set(vars(host_probe.os_probe.Host)) & set(vars(host_probe.Host)) if not name.startswith("__")}
+        self.assertEqual(both, {"read_bytes"})
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"one\xff")
+            f.flush()
+            self.assertEqual(host_probe.Host().read_bytes(f.name), host_probe.os_probe.Host().read_bytes(f.name))
+            st = os.stat(f.name)
+            self.assertEqual(tuple(host_probe.Host().file_stamp(f.name)), (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+            self.assertEqual(host_probe.Host().stat(f.name), (st.st_uid, st.st_gid, st.st_mode))
+
+
 if __name__ == "__main__":
     unittest.main()
