@@ -676,16 +676,29 @@ class TheRunSheet(unittest.TestCase):
         limit = found[0]
         self.assertIn("MEMBERSHIP-RECOVERY.md", limit, "the limit no longer names the recovery guide")
         self.assertIn("gives it back itself", limit, "the lock hand-back is gone")
+        self.assertNotIn("on every exit", limit, "the hand-back is claimed for exits that report they failed")
+        self.assertIn("except when the give-back fails — it then says the lock could not be given back and prints what to do",
+                      limit, "the give-back's failure is not named")
         steps = [limit.find(step) for step in ("the operator stops the sync, runs it", "before regalia-sync starts again",
                                                "checks the owner of `/var/lib/regalia-sync/heartbeat-counter.lock`")]
         self.assertNotIn(-1, steps, "the limit lost one of: stop the sync, run, check before the start")
         self.assertEqual(steps, sorted(steps), "stop the sync, run, then check before the start")
+        self.assertIn("a regular file, not a link, with one name", limit, "the check reads the owner only")
+        self.assertIn("an absent lock is acceptable", limit, "an absent lock is not said acceptable")
         self.assertIn("however the recount ended, a killed or abnormally ended run included", limit)
         self.assertIn("can still leave a root-owned lock", limit, "the hand-back's known limit is gone")
+        self.assertIn("whatever the outcome of the replacement", limit,
+                      "the second give-back is claimed for outcomes that never reach it")
         stop = limit[limit.index("*STOP*"):]
         for action in ("if the owner is not the sync's user", "do not start regalia-sync", "do not reboot",
                        "do not chown the lock by hand", "to the maintainers"):
             self.assertIn(action, stop, "the STOP lost an action")
+        self.assertIn("or if the recount says the lock could not be given back", stop,
+                      "the STOP has no give-back-failure trigger")
+        self.assertIn("including the chown the recount itself prints", stop,
+                      "the ban does not reach the chown the recount prints")
+        self.assertIn("tells you to run on exit 4: this sheet's ban wins on this run", stop,
+                      "the sheet does not say it wins over the recovery guide on this run")
 
     def test_the_recount_limits_citations_hold(self):
         limit = flat(self.section("- **The hand-run recount", "\n- **Behaviour the run does not exercise"))
@@ -694,6 +707,10 @@ class TheRunSheet(unittest.TestCase):
                                  ("heartbeat.py", 247, "membership._exclusive(self.lock_path)"),
                                  ("recount.py", 194, "given = _give_back(counter.lock_path)"),
                                  ("recount.py", 268, "given = _give_back(counter.lock_path)"),
+                                 ("recount.py", 80, "the counter's lock could not be given back"),
+                                 ("recount.py", 85, "chown -h --reference="),
+                                 ("membership.py", 362, "os.O_CREAT"),
+                                 ("MEMBERSHIP-RECOVERY.md", 345, "exit status 4 means the"),
                                  ("units/regalia-sync.service", 21, "User=regalia-sync"),
                                  ("units/regalia-sync.service", 29, "StateDirectory=regalia-sync"),
                                  ("units/regalia-sync.service", 57, "WantedBy=multi-user.target")):
@@ -702,6 +719,11 @@ class TheRunSheet(unittest.TestCase):
             self.assertIn(says, source[line - 1], "%s:%d says something else" % (path, line))
         for gone in ("recount.py:156", "recount.py:213"):
             self.assertNotIn(gone, limit, "the pre-hand-back citation %s is back" % gone)
+        membership = text(os.path.join(REPO, "deploy", "baremetal", "membership.py")).splitlines()
+        self.assertIn("membership.py:334-339", limit, "the limit lost the give-back's own file check")
+        self.assertIn("O_NOFOLLOW", membership[333], "membership.py:334 says something else")
+        self.assertIn("stat.S_ISREG(held.st_mode) and held.st_nlink == 1", membership[338],
+                      "membership.py:339 says something else")
 
 
 if __name__ == "__main__":

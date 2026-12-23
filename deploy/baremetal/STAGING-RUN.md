@@ -909,17 +909,24 @@ host-specific value (serials, addresses, PCRs, the machine ID, the digests of se
   and NICs after switch-root; a gap found is recorded for resolution before hardware acceptance, and other
   Gen9 hosts' inventories are not established by one host.
 - **The hand-run recount.** Per `MEMBERSHIP-RECOVERY.md`, the recount may be run by hand on a DL360:
-  run as root it takes the sync's heartbeat-counter lock and gives it back itself, on every exit; the
-  operator stops the sync, runs it, and — before regalia-sync starts again — checks the owner of
+  run as root it takes the sync's heartbeat-counter lock and gives it back itself, except when the
+  give-back fails — it then says the lock could not be given back and prints what to do (`recount.py:80-88`);
+  the operator stops the sync, runs it, and — before regalia-sync starts again — checks the owner of
   `/var/lib/regalia-sync/heartbeat-counter.lock` (the sync's state directory, `regalia-sync.service:29`;
   the lock the counter takes, `node.py:765`; the e2e's own unit writes the same path,
-  `e2e/node-units-systemd.py:505`). The check is made however the recount ended, a killed or abnormally
-  ended run included: the plan takes the lock (`recount.py:191`, `heartbeat.py:247`) and gives it back
-  before the phrase is asked for (`recount.py:194`), and the run gives it back again at the end, whatever
-  the outcome (`recount.py:268`) — a run killed in the few reads before its first give-back can still leave a
-  root-owned lock. *STOP* if the owner is not the sync's user (`regalia-sync`, `regalia-sync.service:21`):
-  do not start regalia-sync, do not reboot (a boot starts it, `regalia-sync.service:57`), do not chown
-  the lock by hand, and bring the `ls -l` of the lock and the recount's output to the maintainers.
+  `e2e/node-units-systemd.py:505`) and its nature: a regular file, not a link, with one name
+  (`membership.py:334-339`, the check the give-back itself makes); an absent lock is acceptable — the
+  sync's own take of it (`membership.py:362`) makes it, owned by the sync. The check is made however the
+  recount ended, a killed or abnormally ended run included: the plan takes the lock (`recount.py:191`,
+  `heartbeat.py:247`) and gives it back before the phrase is asked for (`recount.py:194`), and the run
+  gives it back again at the end, whatever the outcome of the replacement (`recount.py:268`) — a run
+  killed in the few reads before its first give-back can still leave a root-owned lock. *STOP* if the
+  owner is not the sync's user (`regalia-sync`, `regalia-sync.service:21`) or if the recount says the
+  lock could not be given back: do not start regalia-sync, do not reboot (a boot starts it,
+  `regalia-sync.service:57`), do not chown the lock by hand — including the chown the recount itself
+  prints (`recount.py:85-86`), which `MEMBERSHIP-RECOVERY.md:345-347` tells you to run on exit 4: this
+  sheet's ban wins on this run — and bring the `ls -l` of the lock and the recount's output, the printed
+  command among it, to the maintainers.
 - **Behaviour the run does not exercise:** power-cut and TPM lockout behaviour (README section 4, #57; the
   policy itself is set and verified at 2.7a, and the DL360's own behaviour under real power cuts is the
   PoC the README names), kernel updates on the A/B slots (KERNEL-UPDATE.md), and the audit collector's
