@@ -492,7 +492,11 @@ exercise — no separate complain image or second usrhash is needed (the profile
 sequence, `deploy/baremetal/apparmor/usr.sbin.regalia-kms`; the same sequence, README:254-261). The profile file the host loads is the factory copy's, in `/etc/apparmor.d` (the profile itself,
 `deploy/baremetal/apparmor/usr.sbin.regalia-kms`, whose header carries this sequence):
 
+First record the mode the boot loaded, before anything changes it, and save the line in the private run record
+(the journal's profile-load lines do not name the mode; section 3.5 cites this line):
+
 ```sh
+grep '^regalia-kms (' /sys/kernel/security/apparmor/profiles     # expected: regalia-kms (enforce)
 apparmor_parser -r -C /etc/apparmor.d/usr.sbin.regalia-kms   # complain: logs, refuses nothing
 systemctl restart regalia-kms
 ```
@@ -636,7 +640,7 @@ is empty — nothing an operator enables under /etc survives
 a boot, so none may be there (`units-enabled.txt` header). *Duration:* 5 min. *STOP:* a per-host file present
 only under /etc (it will be gone at the next boot), or a staged file missing from /var.
 
-**3.5 AppArmor.** The mode at boot (enforce, from `apparmor.service`; the boot's journal lines), the
+**3.5 AppArmor.** The mode at boot (enforce, as `apparmor.service` loads it: the line recorded at the start of section 2.9, before the complain reload; the journal's load lines do not name the mode), the
 complain exercise's event list (section 2.9), and the final mode after the restore
 (`grep '^regalia-kms (' /sys/kernel/security/apparmor/profiles`: `regalia-kms (enforce)` — the profile's name;
 `usr.sbin.regalia-kms` is the file, the name and no attachment path, `deploy/baremetal/apparmor/usr.sbin.regalia-kms:49`).
@@ -692,7 +696,7 @@ journalctl --directory=/mnt/log/journal/$(cat /mnt/lib/dbus/machine-id) --no-pag
 offline read, what the journal holds: the verity lines (3.1); the kernel's AppArmor lines — the profile loads and
 reloads (`apparmor="STATUS"`, which do not name the mode) and the complain exercise's events; systemd's lines for
 the `regalia-kms` and nftables units; and the prune instances' lines and exit codes (3.3). It does not hold what a
-command printed on the terminal (`findmnt`, `systemctl`, 3.4's `readlink`, `sha256sum` and `ls`, 3.5's final mode,
+command printed on the terminal (`findmnt`, `systemctl`, 3.4's `readlink`, `sha256sum` and `ls`, 3.5's boot and final modes,
 3.6's lists, 3.7's PCR): the evidence for those is the private run record. Then
 `umount /mnt && cryptsetup close regalia-var`.
 *Expected:* the boots' journals, complete to their power-off. *Duration:* 15-20 min, the shutdown and the live boot included.
