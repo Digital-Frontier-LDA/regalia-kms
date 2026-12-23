@@ -174,7 +174,9 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   certificate and key, and the TEST client CA, under the /etc names of the same directory (the e2e's own
   names, `kms-hardened-serve.sh:149-151`), and `"runtime_admission": "disabled-for-lab"` — and the
   example's fields beyond the e2e's come out: `issuer_*`, `fencing_*`, the `runtime_admission_path` and
-  `runtime_admission_owner` pair, `node_id`, `boot_session_path`, `membership_chain_*` and
+  `runtime_admission_owner` pair, `node_id`, `boot_session_path`, `membership_chain_*`, `audit_sink_url` (no
+  collector runs on this day: a host with no sink is a journal-only host, `internal/audit/reconcile.go:33-35`,
+  and with a bench token a configured sink would be asked and fail the start) and
   `metrics_reader_principals`. The hardware
   fields are all or nothing: the configuration refuses `pkcs11_module_path` without `pin_paths`,
   `secure_channel_evidence_path` and `audit_journal_path` (`internal/config/config.go:463-473`), so the four
@@ -403,7 +405,8 @@ systemctl start nftables.service regalia-kms.service
 (README:480, "Loaded now, without a reboot").
 *Expected:* both active; `systemctl show regalia-kms -p ExecStart --value` names
 `-config /etc/regalia-kms/config.json` (`deploy/systemd/regalia-kms.service:11`); the daemon's live endpoint
-answers from the staging net — `curl --cacert <the TEST client CA, section 1.6>
+answers from the staging net — from the owner's machine on the staging management net, not the host (the image
+carries no curl, `image/packages.txt`), `curl --cacert <the TEST client CA, section 1.6>
 https://<the TEST config's listen_address>/v1/health/live` answers 200 over the TEST firewall's admitted net
 (no token, no client certificate: `internal/auth/auth.go:148`) — not the ready endpoint: without a bench
 token the daemon's token probe stays nil, so `/v1/health/ready` answers 503 by design
