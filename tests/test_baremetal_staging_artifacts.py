@@ -392,6 +392,30 @@ class TheManifest(unittest.TestCase):
         self.assertIn("is not a TEST certificate", proc.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
 
+    def test_it_accepts_a_test_cn_after_an_escaped_backslash(self):
+        self.fill(subject="/CN=TEST %s key/O=staging\\\\/")
+        manifest = self.manifest_of()
+        for role in self.ROLES:
+            subject = manifest["test_certificates"]["keys/TEST-%s.crt" % role]
+            self.assertTrue(subject.startswith("O=staging\\\\,CN=TEST %s key" % role), subject)
+        self.fill(subject="/CN=TEST %s key, not for production/O=staging\\\\/")
+        manifest = self.manifest_of()
+        for role in self.ROLES:
+            subject = manifest["test_certificates"]["keys/TEST-%s.crt" % role]
+            self.assertEqual(subject, "O=staging\\\\,CN=TEST %s key\\, not for production" % role)
+
+    def test_it_refuses_a_test_cn_hidden_behind_an_escaped_comma(self):
+        for subject in ("/CN=regalia-kms %s key/O=regalia,CN=TEST key/",
+                        "/CN=regalia-kms %s key/O=staging\\\\,CN=TEST key/"):
+            with self.subTest(subject=subject):
+                if os.path.exists(os.path.join(self.out, "TEST-manifest.json")):
+                    os.unlink(os.path.join(self.out, "TEST-manifest.json"))
+                self.fill(subject=subject)
+                proc = self.write()
+                self.assertNotEqual(proc.returncode, 0, "a non-TEST CN with an escaped comma inside O= got a TEST manifest")
+                self.assertIn("is not a TEST certificate", proc.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
+
 
 class TheOutCheck(unittest.TestCase):
     """The script's --out check, extracted and run on made-up paths: a missing directory is accepted (the

@@ -153,6 +153,38 @@ NAME="$(basename "$UKI" .efi)"
 [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "the UKI's name '$NAME' is not a plain file name"
 for f in "$USR" "$USR_VERITY" "$ROOTFS_RECORD" "$UKI" "$UKI_RECORD" "$MANIFEST"; do [ -f "$f" ] || die "$f is not a file"; done
 
+# Snapshot the six input files once into a private directory before any check, write or readback so a concurrent
+# writer cannot swap an input between validation and installation (regalia-kms-kk0p).
+# INPUT-SNAPSHOT-BEGIN
+SNAP="$(mktemp -d "${TMPDIR:-/tmp}/regalia-install-inputs.XXXXXX")"
+chmod 0700 "$SNAP"
+W=""
+MAPPED="regalia-install-$$"
+cleanup(){
+  if [ -n "$W" ]; then
+    for m in "$W/esp" "$W/var"; do mountpoint -q "$m" 2>/dev/null && umount "$m"; done
+  fi
+  [ -e "/dev/mapper/$MAPPED" ] && cryptsetup close "$MAPPED"
+  [ -n "$W" ] && rm -rf --one-file-system -- "$W"
+  [ -n "$SNAP" ] && rm -rf --one-file-system -- "$SNAP"
+  unset PASSPHRASE
+}
+trap cleanup EXIT
+USR_ORIG="$USR" USR_VERITY_ORIG="$USR_VERITY" ROOTFS_RECORD_ORIG="$ROOTFS_RECORD" UKI_ORIG="$UKI" UKI_RECORD_ORIG="$UKI_RECORD"
+cp -- "$USR" "$SNAP/usr.erofs"
+cp -- "$USR_VERITY" "$SNAP/usr.verity"
+cp -- "$ROOTFS_RECORD" "$SNAP/rootfs-build.json"
+cp -- "$UKI" "$SNAP/uki.efi"
+cp -- "$UKI_RECORD" "$SNAP/uki.signed.json"
+cp -- "$MANIFEST" "$SNAP/manifest.json"
+USR="$SNAP/usr.erofs"
+USR_VERITY="$SNAP/usr.verity"
+ROOTFS_RECORD="$SNAP/rootfs-build.json"
+UKI="$SNAP/uki.efi"
+UKI_RECORD="$SNAP/uki.signed.json"
+MANIFEST="$SNAP/manifest.json"
+# INPUT-SNAPSHOT-END
+
 # 1. the set's marker, judged first of the inputs, before anything else is read or written (regalia-kms-kk0p): what
 # the set is, said positively by the set itself. The staging build's manifest says "test_only": true and names the
 # TEST certificates' subjects (a TEST certificate is one whose CN says TEST — the attribute, at any position in
@@ -170,10 +202,21 @@ import json, re, sys
 
 def cn_of(subject):
     # the subject's CN attribute (RFC 2253) as its value, whatever position it holds and whatever its case;
-    # the same judgement uki.py's says_test makes of the same subjects (keep the three in step)
+    # the same judgement uki.py's says_test makes of the same subjects (keep the three in step). Split on
+    # ',' or '+' only when preceded by an even number of backslashes.
     if not isinstance(subject, str):
         return None
-    for part in re.split(r"(?<!\\),", subject):
+    parts, start, backslashes = [], 0, 0
+    for i, ch in enumerate(subject):
+        if ch == "\\":
+            backslashes += 1
+            continue
+        if ch in (",", "+") and backslashes % 2 == 0:
+            parts.append(subject[start:i])
+            start = i + 1
+        backslashes = 0
+    parts.append(subject[start:])
+    for part in parts:
         name, sep, value = part.strip().partition("=")
         if sep and name.strip().casefold() == "cn":
             return value.strip()
@@ -216,6 +259,7 @@ PY
 }
 set_marker "$MANIFEST" "$STAGING" || die "the set's marker is refused (above): nothing was written"
 
+# RECORD-CHECKS-BEGIN
 # the inputs, against their records, before anything is written
 UKI_SHA="$(sha256sum < "$UKI" | cut -d' ' -f1)"
 UKI_WANT="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["signed"]["image_sha256"])' "$UKI_RECORD" 2>/dev/null)" || UKI_WANT=""
@@ -283,6 +327,7 @@ veritysetup verify "$USR" "$USR_VERITY" "$ROOTHASH" >/dev/null 2>&1 \
   || die "the UKI opens the /usr with root hash $UKI_USRHASH (its usrhash=), not this one ($ROOTHASH): it would boot no /usr from this disk. Nothing was written"
 [ "$EROFS_SIZE" -le "$USR_SIZE" ] || die "usr.erofs ($EROFS_SIZE bytes) is larger than a usr partition ($USR_SIZE)"
 [ "$VERITY_SIZE" -le "$USR_VERITY_SIZE" ] || die "usr.verity ($VERITY_SIZE bytes) is larger than a usr verity partition ($USR_VERITY_SIZE)"
+# RECORD-CHECKS-END
 
 # the marker's word on the files, before anything is written (regalia-kms-kk0p): the marker is the set's own word
 # on its five install inputs — their sha256 digests, in its files map — so a marker that is not this set's (another
@@ -292,9 +337,15 @@ veritysetup verify "$USR" "$USR_VERITY" "$ROOTHASH" >/dev/null 2>&1 \
 # flag as 0 or 1, then the five inputs: the UKI, its signed record, the rootfs record, usr.erofs, usr.verity)
 set_bind(){
 # SET-BIND-BEGIN
-  python3 -I - "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY'
+  python3 -I - "$@" <<'PY'
 import hashlib, json, re, sys
-manifest_path, staging, uki, uki_record, rootfs_record, usr, usr_verity = sys.argv[1:8]
+if len(sys.argv) not in (8, 13):
+    sys.exit("set_bind expects 7 or 12 arguments")
+manifest_path, staging = sys.argv[1:3]
+copy_paths = sys.argv[3:8]
+orig_paths = sys.argv[8:13] if len(sys.argv) == 13 else copy_paths
+uki, uki_record, rootfs_record, usr, usr_verity = copy_paths
+uki_orig, uki_record_orig, rootfs_record_orig, usr_orig, usr_verity_orig = orig_paths
 try:
     with open(manifest_path, "rb") as f:
         manifest = json.load(f)
@@ -309,10 +360,15 @@ def digest(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-for label, path in (("usr.erofs (--usr)", usr), ("usr.verity (--usr-verity)", usr_verity),
-                    ("the rootfs record (--rootfs-record)", rootfs_record), ("the UKI (--uki)", uki),
-                    ("the UKI's signed record (--uki-record)", uki_record)):
-    listed = [v for k, v in files.items() if path == k or path.endswith("/" + k)]
+bound = {}
+for field, label, path, orig in (
+    ("MARKER_EROFS_SHA", "usr.erofs (--usr)", usr, usr_orig),
+    ("MARKER_VERITY_SHA", "usr.verity (--usr-verity)", usr_verity, usr_verity_orig),
+    (None, "the rootfs record (--rootfs-record)", rootfs_record, rootfs_record_orig),
+    ("MARKER_UKI_SHA", "the UKI (--uki)", uki, uki_orig),
+    (None, "the UKI's signed record (--uki-record)", uki_record, uki_record_orig),
+):
+    listed = [v for k, v in files.items() if orig == k or orig.endswith("/" + k)]
     if not listed:
         sys.exit("the set's marker does not list %s by a sha256 digest: it is not this set's marker, and nothing was written" % label)
     listed = [v for v in listed if re.fullmatch(r"[0-9a-f]{64}", v)]
@@ -322,6 +378,8 @@ for label, path in (("usr.erofs (--usr)", usr), ("usr.verity (--usr-verity)", us
     got = digest(path)
     if want != got:
         sys.exit("the set's marker names a different sha256 for %s (the marker says %s, the file is %s): the file is not the one the marker describes, and nothing was written" % (label, want, got))
+    if field is not None:
+        bound[field] = want
 if staging != "1":
     # the files say what they are: without --staging, only a set that says production installs
     try:
@@ -341,11 +399,26 @@ if staging != "1":
     words = cmdline.split() if isinstance(cmdline, str) else []
     if "regalia.staging=1" in words:
         sys.exit("the UKI's signed command line carries regalia.staging=1: the set says staging, and this install has no --staging, so nothing was written")
+for field in ("MARKER_EROFS_SHA", "MARKER_VERITY_SHA", "MARKER_UKI_SHA"):
+    print("%s=%s" % (field, bound[field]))
 print("binding: the set's five install inputs are the files its marker's digests name" + ("" if staging == "1" else ", and the files say production"))
 PY
 # SET-BIND-END
 }
-set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY" || die "the set's files are refused (above): nothing was written"
+BIND_FIELDS="$(set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY" \
+  "$UKI_ORIG" "$UKI_RECORD_ORIG" "$ROOTFS_RECORD_ORIG" "$USR_ORIG" "$USR_VERITY_ORIG")" \
+  || die "the set's files are refused (above): nothing was written"
+bind_field(){ sed -n "s/^$1=//p" <<< "$BIND_FIELDS"; }
+MARKER_EROFS_SHA="$(bind_field MARKER_EROFS_SHA)"
+MARKER_VERITY_SHA="$(bind_field MARKER_VERITY_SHA)"
+MARKER_UKI_SHA="$(bind_field MARKER_UKI_SHA)"
+[ -n "$MARKER_EROFS_SHA" ] && [ "$MARKER_EROFS_SHA" = "$EROFS_SHA" ] \
+  || die "the marker's usr.erofs digest does not match the record's: nothing was written"
+[ -n "$MARKER_VERITY_SHA" ] && [ "$MARKER_VERITY_SHA" = "$VERITY_SHA" ] \
+  || die "the marker's usr.verity digest does not match the record's: nothing was written"
+[ -n "$MARKER_UKI_SHA" ] && [ "$MARKER_UKI_SHA" = "$UKI_SHA" ] \
+  || die "the marker's UKI digest does not match the record's: nothing was written"
+sed -n '/^binding: /p' <<< "$BIND_FIELDS"
 say "inputs: /usr usrhash=$ROOTHASH (usr.erofs $EROFS_SHA), commit $COMMIT; UKI $NAME $UKI_SHA"
 say "the UKI's usrhash= is this /usr's root hash"
 say "COMPARE the root hash and the UKI digest with the ceremony's before going on (no release check yet: the header's limitations)"
@@ -396,14 +469,6 @@ fi
 [ "${#PASSPHRASE}" -ge 12 ] || die "the installer passphrase is shorter than 12 characters"
 
 W="$(mktemp -d /run/regalia-install.XXXXXX)"
-MAPPED="regalia-install-$$"
-cleanup(){
-  for m in "$W/esp" "$W/var"; do mountpoint -q "$m" 2>/dev/null && umount "$m"; done
-  [ -e "/dev/mapper/$MAPPED" ] && cryptsetup close "$MAPPED"
-  rm -rf --one-file-system -- "$W"
-  unset PASSPHRASE
-}
-trap cleanup EXIT
 
 # 3. GPT
 say "partitioning $DISK (GPT: esp, usr-a, usr-a-verity, usr-b, usr-b-verity, regalia-root)"
@@ -429,7 +494,7 @@ say "writing usr.erofs to $USR_A and usr.verity to $USR_A_VERITY"
 dd if="$USR" of="$USR_A" bs=4M iflag=fullblock conv=fsync status=none
 dd if="$USR_VERITY" of="$USR_A_VERITY" bs=4M iflag=fullblock conv=fsync status=none
 udevadm settle
-for pv in "$USR_A $USR_PARTUUID $EROFS_SIZE $EROFS_SHA" "$USR_A_VERITY $USR_VERITY_PARTUUID $VERITY_SIZE $VERITY_SHA"; do
+for pv in "$USR_A $USR_PARTUUID $EROFS_SIZE $MARKER_EROFS_SHA" "$USR_A_VERITY $USR_VERITY_PARTUUID $VERITY_SIZE $MARKER_VERITY_SHA"; do
   read -r p uuid size sha <<< "$pv"
   [ "$(blkid -p -s PART_ENTRY_UUID -o value "$p" | tr '[:upper:]' '[:lower:]')" = "$uuid" ] || die "$p's PARTUUID is not $uuid after partitioning"
   [ "$(head -c "$size" "$p" | sha256sum | cut -d' ' -f1)" = "$sha" ] || die "$p does not read back as the image written to it"
@@ -460,7 +525,7 @@ cp "$UKI" "$W/esp/EFI/Linux/$NAME.efi"
 cp "$UKI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 sync
 for f in "EFI/Linux/$NAME.efi" EFI/BOOT/BOOTX64.EFI; do
-  [ "$(sha256sum < "$W/esp/$f" | cut -d' ' -f1)" = "$UKI_SHA" ] || die "the ESP's $f is not the UKI after writing"
+  [ "$(sha256sum < "$W/esp/$f" | cut -d' ' -f1)" = "$MARKER_UKI_SHA" ] || die "the ESP's $f is not the UKI after writing"
 done
 umount "$W/esp"
 
@@ -479,7 +544,7 @@ fi
 
 # 8. the install record
 # (values as arguments, never pasted into the code: a disk's serial is the firmware's text)
-python3 -I - "$RECORD" "$SERIAL" "$NAME" "$UKI_SHA" "$STAGING" "$EFI_ENTRY" "$COMMIT" "$ROOTHASH" "$EROFS_SHA" "$VERITY_SHA" \
+python3 -I - "$RECORD" "$SERIAL" "$NAME" "$MARKER_UKI_SHA" "$STAGING" "$EFI_ENTRY" "$COMMIT" "$ROOTHASH" "$MARKER_EROFS_SHA" "$MARKER_VERITY_SHA" \
   "$ESP_UUID" "$USR_PARTUUID" "$USR_VERITY_PARTUUID" "$USR_B_UUID" "$USR_B_VERITY_UUID" "$VAR_UUID" "$LUKS_UUID" \
   "$USR_SIZE" "$USR_VERITY_SIZE" <<'PY'
 import json, sys, time

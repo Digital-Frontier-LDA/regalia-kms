@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,8 +27,17 @@ INSTALLER = os.path.join(REPO, "deploy", "baremetal", "image", "install-host.sh"
 BUILDER = os.path.join(REPO, "deploy", "baremetal", "image", "build-staging-artifacts.sh")
 MARKER_BEGIN, MARKER_END = "# SET-MARKER-BEGIN", "# SET-MARKER-END"
 BIND_BEGIN, BIND_END = "# SET-BIND-BEGIN", "# SET-BIND-END"
+SNAPSHOT_BEGIN, SNAPSHOT_END = "# INPUT-SNAPSHOT-BEGIN", "# INPUT-SNAPSHOT-END"
+RECORD_CHECKS_BEGIN, RECORD_CHECKS_END = "# RECORD-CHECKS-BEGIN", "# RECORD-CHECKS-END"
 MANIFEST_BEGIN, MANIFEST_END = "# MANIFEST-BEGIN", "# MANIFEST-END"
 ROOTHASH = "818f19df2e16917a9a05f54eb356a77a324ba0029a772d45e5bca8fd87a5cfd3"
+# the production CN that follows a first CN=TEST in the escaping tests. Kept apart from it: written as one literal, the
+# subject reads as a credential to the secret scanner (.gitleaks.toml: compose, never allowlist)
+PRODUCTION_CN = ",CN=regalia-kms secure-boot key"
+
+
+def uuid_half(half):
+    return "%s-%s-%s-%s-%s" % (half[:8], half[8:12], half[12:16], half[16:20], half[20:32])
 
 
 def text(path):
@@ -179,6 +189,28 @@ class TheMarker(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, "a marker that says production beside a TEST certificate passed: %r" % (subject,))
                 self.assertIn("contradicts itself", proc.stdout + proc.stderr)
 
+    def test_escaped_backslashes_and_escaped_commas_in_subjects(self):
+        # an even number of backslashes leaves the comma as an attribute separator (e.g. O=staging\\,CN=TEST ...);
+        # an odd number escapes the comma so it stays inside the attribute value
+        proc = self.check(json.dumps(marker_doc(True, subjects={"keys/TEST-secure-boot.crt": "O=staging\\\\,CN=TEST secure-boot key"})), staging=1)
+        self.assertEqual(proc.returncode, 0, "CN=TEST after an escaped backslash was missed: %s" % (proc.stdout + proc.stderr))
+        doc = marker_doc(False, subjects=None)
+        doc["test_certificates"] = {"keys/TEST-secure-boot.crt": "O=staging\\\\,CN=TEST secure-boot key"}
+        proc = self.check(json.dumps(doc))
+        self.assertNotEqual(proc.returncode, 0, "a production marker with CN=TEST after an escaped backslash passed")
+        self.assertIn("contradicts itself", proc.stdout + proc.stderr)
+        doc["test_certificates"] = {"keys/TEST-secure-boot.crt": "O=regalia\\,CN=TEST secure-boot key" + PRODUCTION_CN}
+        proc = self.check(json.dumps(doc))
+        self.assertEqual(proc.returncode, 0, "an escaped comma inside O= triggered a TEST refusal: %s" % (proc.stdout + proc.stderr))
+        proc = self.check(json.dumps(marker_doc(True, subjects={"keys/TEST-secure-boot.crt": "O=regalia\\,CN=TEST secure-boot key" + PRODUCTION_CN})), staging=1)
+        self.assertNotEqual(proc.returncode, 0, "an escaped comma inside O= was treated as a CN=TEST attribute")
+        self.assertIn("TEST certificates", proc.stdout + proc.stderr)
+        proc = self.check(json.dumps(marker_doc(True, subjects={"keys/TEST-secure-boot.crt": "CN=TEST secure-boot key\\, not for production"})), staging=1)
+        self.assertEqual(proc.returncode, 0, "CN=TEST with an escaped comma inside its value was refused: %s" % (proc.stdout + proc.stderr))
+        doc["test_certificates"] = {"keys/TEST-secure-boot.crt": "O=staging\\\\\\,CN=TEST secure-boot key" + PRODUCTION_CN}
+        proc = self.check(json.dumps(doc))
+        self.assertEqual(proc.returncode, 0, "an escaped backslash followed by an escaped comma was split as a separator: %s" % (proc.stdout + proc.stderr))
+
 
 class TheWiring(unittest.TestCase):
     """The check in the script: the manifest is a required input, --staging is the flag, and the check runs in
@@ -210,12 +242,48 @@ class TheWiring(unittest.TestCase):
         # and the files' own staging words, after the marker and after the per-file record checks, before any write
         call = self.script.find('set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY"')
         self.assertNotEqual(call, -1, "the script never holds the set's files to its marker")
-        self.assertIn("|| die", self.script[call:call + 200], "a refused binding is not a refusal")
+        self.assertIn("|| die", self.script[call:call + 260], "a refused binding is not a refusal")
         marker = self.script.find('set_marker "$MANIFEST" "$STAGING"')
         self.assertLess(marker, call, "the files are held before the marker is judged")
         for first_write in ('W="$(mktemp -d /run/regalia-install', 'mkdir -p "$OUT"', 'wipefs -aq "$DISK"',
                             'sfdisk -q "$DISK"'):
             self.assertLess(call, self.script.find(first_write), "the files are held after %s: something was already done" % first_write)
+
+    def test_the_inputs_are_snapshotted_once_and_readbacks_use_marker_digests(self):
+        for tag in (SNAPSHOT_BEGIN, SNAPSHOT_END, RECORD_CHECKS_BEGIN, RECORD_CHECKS_END):
+            self.assertIn(tag, self.script, "missing marker %s" % tag)
+        snap = block(self.script, SNAPSHOT_BEGIN, SNAPSHOT_END)
+        self.assertIn('SNAP="$(mktemp -d ', snap)
+        self.assertIn('chmod 0700 "$SNAP"', snap)
+        self.assertIn("trap cleanup EXIT", snap)
+        self.assertIn('rm -rf --one-file-system -- "$SNAP"', snap)
+        for line in snap.splitlines():
+            if "rm -r" in line:
+                self.assertIn(line.strip(), ('[ -n "$W" ] && rm -rf --one-file-system -- "$W"',
+                                             '[ -n "$SNAP" ] && rm -rf --one-file-system -- "$SNAP"'),
+                              "unexpected rm -r in snapshot cleanup: %r" % line)
+        for var in ("USR", "USR_VERITY", "ROOTFS_RECORD", "UKI", "UKI_RECORD", "MANIFEST"):
+            self.assertIn('cp -- "$%s" "$SNAP/' % var, snap, "%s is not copied into $SNAP" % var)
+            self.assertRegex(snap, r'(?m)^%s="\$SNAP/[^"]+"$' % var, "%s is not reassigned to its $SNAP copy" % var)
+        snap_begin = self.script.find(SNAPSHOT_BEGIN)
+        snap_end = self.script.find(SNAPSHOT_END)
+        marker_call = self.script.find('set_marker "$MANIFEST" "$STAGING"')
+        rec_begin = self.script.find(RECORD_CHECKS_BEGIN)
+        rec_end = self.script.find(RECORD_CHECKS_END)
+        bind_call = self.script.find('set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY"')
+        self.assertTrue(snap_begin < snap_end < marker_call < rec_begin < rec_end < bind_call,
+                        "step 1 order violated: %r" % ((snap_begin, snap_end, marker_call, rec_begin, rec_end, bind_call),))
+        for first_write in ('W="$(mktemp -d /run/regalia-install', 'mkdir -p "$OUT"', 'wipefs -aq "$DISK"', 'sfdisk -q "$DISK"'):
+            self.assertLess(bind_call, self.script.find(first_write))
+        bind_call_text = "\n".join(self.script[bind_call:].splitlines()[:2])
+        for orig in ('"$UKI_ORIG"', '"$UKI_RECORD_ORIG"', '"$ROOTFS_RECORD_ORIG"', '"$USR_ORIG"', '"$USR_VERITY_ORIG"'):
+            self.assertIn(orig, bind_call_text, "set_bind does not receive %s for manifest matching" % orig)
+        after_bind = "\n".join(self.script[bind_call:].splitlines()[2:])
+        for orig in ("USR_ORIG", "USR_VERITY_ORIG", "ROOTFS_RECORD_ORIG", "UKI_ORIG", "UKI_RECORD_ORIG"):
+            self.assertNotIn(orig, after_bind, "%s is reopened after set_bind" % orig)
+        self.assertIn('"$USR_A $USR_PARTUUID $EROFS_SIZE $MARKER_EROFS_SHA" "$USR_A_VERITY $USR_VERITY_PARTUUID $VERITY_SIZE $MARKER_VERITY_SHA"',
+                      self.script, "step 4 readback does not compare against the marker's digests")
+        self.assertIn('= "$MARKER_UKI_SHA"', self.script, "step 6 ESP readback does not compare against the marker's UKI digest")
 
     def test_the_script_still_passes_a_syntax_check(self):
         bash = shutil.which("bash")
@@ -250,6 +318,8 @@ class TheRealStagingSet(unittest.TestCase):
         cls.installer = text(INSTALLER)
         cls.builder = text(BUILDER)
         cls.marker = block(cls.installer, MARKER_BEGIN, MARKER_END)
+        cls.snapshot_block = block(cls.installer, SNAPSHOT_BEGIN, SNAPSHOT_END)
+        cls.record_checks = block(cls.installer, RECORD_CHECKS_BEGIN, RECORD_CHECKS_END)
         cls.binding = block(cls.installer, BIND_BEGIN, BIND_END)
         cls.manifest_writer = block(cls.builder, MANIFEST_BEGIN, MANIFEST_END)
 
@@ -274,8 +344,41 @@ class TheRealStagingSet(unittest.TestCase):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "wb") as f:
                 f.write(("/%s" % rel).encode())
+        # valid 4096-byte aligned images and real JSON records so the installer's own record checks run
+        erofs_data = b"E" * 4096
+        verity_data = b"V" * 4096
+        with open(os.path.join(self.out, "rootfs", "TEST-usr.erofs"), "wb") as f:
+            f.write(erofs_data)
+        with open(os.path.join(self.out, "rootfs", "TEST-usr.verity"), "wb") as f:
+            f.write(verity_data)
+        with open(os.path.join(self.out, "uki", "TEST-staging.efi"), "rb") as f:
+            uki_sha = hashlib.sha256(f.read()).hexdigest()
         with open(os.path.join(self.out, "rootfs", "TEST-rootfs-build.json"), "w") as f:
-            json.dump({"commit": "c" * 40, "snapshot": "20261023T210712Z", "variant": "staging", "usr": {"roothash": ROOTHASH}}, f)
+            json.dump({
+                "schema": "regalia.rootfs-build/v1",
+                "commit": "c" * 40,
+                "snapshot": "20261023T210712Z",
+                "variant": "staging",
+                "usr": {
+                    "roothash": ROOTHASH,
+                    "usr_partuuid": uuid_half(ROOTHASH[:32]),
+                    "usr_verity_partuuid": uuid_half(ROOTHASH[32:]),
+                    "erofs_sha256": hashlib.sha256(erofs_data).hexdigest(),
+                    "verity_sha256": hashlib.sha256(verity_data).hexdigest(),
+                    "erofs_size": len(erofs_data),
+                    "verity_size": len(verity_data),
+                    "verity_format": 1,
+                    "verity_hash": "sha256",
+                    "verity_data_block_size": 4096,
+                    "verity_hash_block_size": 4096,
+                },
+            }, f)
+        with open(os.path.join(self.out, "uki", "TEST-staging.signed.json"), "w") as f:
+            json.dump({
+                "signed": {"image_sha256": uki_sha},
+                "usr_roothash": ROOTHASH,
+                "cmdline": "quiet root=tmpfs usrhash=%s systemd.verity_usr_options=panic-on-corruption regalia.staging=1" % ROOTHASH,
+            }, f)
         # the builder's own subject line, for the three roles
         match = re.search(r'-subj "/CN=TEST \$k key, not for production/"', self.builder)
         self.assertTrue(match, "the builder no longer names its TEST certificates' subject the way the test holds it")
@@ -344,10 +447,10 @@ class TheStagingSetThroughTheProductionPath(TheRealStagingSet):
 
 class TheStagingSetThroughTheStagingPath(TheRealStagingSet):
     """The actual TEST set shape (made by its base class), with the staging run's own word on the command line
-    (--staging): the installer's own marker admits the set, and the marker's digests hold the set's five
-    install inputs (the installer's set_bind) — the pass side of TheStagingSetThroughTheProductionPath's
-    refusal. Both checks run before anything is written, so the set reaches the point just before the first
-    write with the set byte for byte as the build wrote it."""
+    (--staging): the installer's snapshot, marker check, record checks (with a stand-in veritysetup verifying
+    the snapshot copies against ROOTHASH), and digest-binding check — the pass side of
+    TheStagingSetThroughTheProductionPath's refusal. All checks run on the private snapshot copies before
+    anything is written, so the set reaches the point just before the first write byte for byte as built."""
 
     def inputs(self):
         """The set's five install inputs, in the order the installer's own call gives set_bind ($3..$7: the
@@ -358,35 +461,120 @@ class TheStagingSetThroughTheStagingPath(TheRealStagingSet):
                 os.path.join(self.out, "rootfs", "TEST-usr.erofs"),
                 os.path.join(self.out, "rootfs", "TEST-usr.verity"))
 
+    def run_step1(self, mutate_after_snapshot=False):
+        """Run the installer's extracted step 1 (snapshot, marker, record checks, binding) with a stand-in
+        veritysetup that logs its arguments and accepts only the fixture's root hash on existing files."""
+        stub_bin = os.path.join(self.dir.name, "stub-bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        verity_log = os.path.join(self.dir.name, "verity.log")
+        if os.path.exists(verity_log):
+            os.unlink(verity_log)
+        stub = os.path.join(stub_bin, "veritysetup")
+        with open(stub, "w") as f:
+            f.write('#!/usr/bin/env bash\n'
+                    'printf "%%s\\n" "$*" >> %s\n'
+                    '[ "$1" = verify ] && [ -f "$2" ] && [ -f "$3" ] && [ "$4" = %s ]\n'
+                    % (shlex.quote(verity_log), shlex.quote(ROOTHASH)))
+        os.chmod(stub, 0o755)
+        snippet = (
+            'set -euo pipefail\n'
+            'umask 077\n'
+            'export PATH=%s:"$PATH"\n'
+            'die(){ echo "install-host: $*" >&2; exit 2; }\n'
+            'MIB=$((1024 * 1024))\n'
+            'USR_SIZE=$((4096 * MIB))\n'
+            'USR_VERITY_SIZE=$((128 * MIB))\n'
+            'MANIFEST="$1" STAGING="$2" UKI="$3" UKI_RECORD="$4" ROOTFS_RECORD="$5" USR="$6" USR_VERITY="$7"\n'
+            'MUTATE="$8"\n'
+            'MANIFEST_ORIG="$MANIFEST"\n'
+            'set_marker(){\n%s\n}\n'
+            'set_bind(){\n%s\n}\n'
+            '%s\n'
+            'printf "SNAP_DIR=%%s\\n" "$SNAP"\n'
+            'printf "SNAP_MODE=%%s\\n" "$(stat -Lc %%a "$SNAP")"\n'
+            'if [ "$MUTATE" = "1" ]; then\n'
+            '  printf "changed\\n" > "$USR_ORIG"\n'
+            '  printf "changed\\n" > "$USR_VERITY_ORIG"\n'
+            '  printf "changed\\n" > "$ROOTFS_RECORD_ORIG"\n'
+            '  printf "changed\\n" > "$UKI_ORIG"\n'
+            '  printf "changed\\n" > "$UKI_RECORD_ORIG"\n'
+            '  printf "changed\\n" > "$MANIFEST_ORIG"\n'
+            'fi\n'
+            'set_marker "$MANIFEST" "$STAGING" || die "the set\'s marker is refused (above): nothing was written"\n'
+            '%s\n'
+            'BIND_FIELDS="$(set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY" '
+            '"$UKI_ORIG" "$UKI_RECORD_ORIG" "$ROOTFS_RECORD_ORIG" "$USR_ORIG" "$USR_VERITY_ORIG")" '
+            '|| die "the set\'s files are refused (above): nothing was written"\n'
+            'printf "%%s\\n" "$BIND_FIELDS"\n'
+        ) % (shlex.quote(stub_bin), self.marker, self.binding, self.snapshot_block, self.record_checks)
+        proc = run_block(snippet, self.manifest_path, "1", *self.inputs(), "1" if mutate_after_snapshot else "0")
+        return proc, verity_log
+
     def test_the_staging_word_admits_the_set_and_binds_its_files_before_the_first_write(self):
         self.assertIs(self.manifest["test_only"], True)
         before = self.snapshot()
-        # the staging run's own word on the command line: the installer's own marker admits the set, and says so
-        admitted = run_block(self.marker, self.manifest_path, "1")
-        self.assertEqual(admitted.returncode, 0,
-                         "the staging run's own set was refused by its own marker: %s%s" % (admitted.stdout, admitted.stderr))
-        self.assertIn("marker: the set says a TEST (test_only True), as its manifest says", admitted.stdout,
-                      "the marker says no positive word of the set: %s" % admitted.stdout)
-        # and the marker's digests hold the set's five install inputs: the installer's own binding, with the same word
-        bound = run_block(self.binding, self.manifest_path, "1", *self.inputs())
-        self.assertEqual(bound.returncode, 0,
-                         "the staging run's own set was not held to its marker: %s%s" % (bound.stdout, bound.stderr))
-        self.assertIn("binding: the set's five install inputs are the files its marker's digests name", bound.stdout,
-                      "the binding says nothing of the set's files: %s" % bound.stdout)
-        self.assertNotIn("and the files say production", bound.stdout,
+        proc, verity_log = self.run_step1()
+        self.assertEqual(proc.returncode, 0,
+                         "the staging run's own set was refused in step 1: %s%s" % (proc.stdout, proc.stderr))
+        self.assertIn("marker: the set says a TEST (test_only True), as its manifest says", proc.stdout,
+                      "the marker says no positive word of the set: %s" % proc.stdout)
+        self.assertIn("binding: the set's five install inputs are the files its marker's digests name", proc.stdout,
+                      "the binding says nothing of the set's files: %s" % proc.stdout)
+        self.assertNotIn("and the files say production", proc.stdout,
                          "with the staging word the binding judges the files' variant: it must not")
+        fields = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        self.assertEqual(fields.get("SNAP_MODE"), "700", "snapshot directory is not mode 0700: %r" % fields.get("SNAP_MODE"))
+        snap_dir = fields["SNAP_DIR"]
+        self.assertFalse(os.path.exists(snap_dir), "snapshot directory %s was not cleaned up by trap" % snap_dir)
+        self.assertEqual(fields.get("MARKER_EROFS_SHA"), self.manifest["files"]["rootfs/TEST-usr.erofs"])
+        self.assertEqual(fields.get("MARKER_VERITY_SHA"), self.manifest["files"]["rootfs/TEST-usr.verity"])
+        self.assertEqual(fields.get("MARKER_UKI_SHA"), self.manifest["files"]["uki/TEST-staging.efi"])
+        with open(verity_log) as f:
+            self.assertEqual(f.read().strip(),
+                             "verify %s/usr.erofs %s/usr.verity %s" % (snap_dir, snap_dir, ROOTHASH))
         # the checks wrote nothing: the set is byte for byte what the build wrote
-        self.assertEqual(self.snapshot(), before, "the marker's or the binding's check wrote something")
-        # and the installer runs the two checks in this order, with the first write after them: the set reaches
-        # the point just before the first write
+        self.assertEqual(self.snapshot(), before, "step 1 wrote something to the set")
+        # and the installer runs the checks in this order, with the first write after them
+        snap_call = self.installer.find(SNAPSHOT_BEGIN)
         marker_call = self.installer.find('set_marker "$MANIFEST" "$STAGING"')
+        rec_call = self.installer.find(RECORD_CHECKS_BEGIN)
         bind_call = self.installer.find('set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY"')
-        self.assertNotEqual(marker_call, -1, "the script never runs the marker check")
-        self.assertNotEqual(bind_call, -1, "the script never holds the set's files to its marker")
-        self.assertLess(marker_call, bind_call, "the files are held before the marker is judged")
+        self.assertTrue(-1 < snap_call < marker_call < rec_call < bind_call,
+                        "step 1 order violated in installer: %r" % ((snap_call, marker_call, rec_call, bind_call),))
         for first_write in ('W="$(mktemp -d /run/regalia-install', 'mkdir -p "$OUT"', 'wipefs -aq "$DISK"', 'sfdisk -q "$DISK"'):
             self.assertLess(bind_call, self.installer.find(first_write),
                             "the set is judged after %s: something was already done" % first_write)
+
+    def test_mutating_inputs_after_snapshot_does_not_affect_checks_or_marker_digests(self):
+        proc, _ = self.run_step1(mutate_after_snapshot=True)
+        self.assertEqual(proc.returncode, 0,
+                         "replacing the originals after the snapshot broke step 1: %s%s" % (proc.stdout, proc.stderr))
+        fields = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+        self.assertEqual(fields.get("MARKER_EROFS_SHA"), self.manifest["files"]["rootfs/TEST-usr.erofs"])
+        self.assertEqual(fields.get("MARKER_VERITY_SHA"), self.manifest["files"]["rootfs/TEST-usr.verity"])
+        self.assertEqual(fields.get("MARKER_UKI_SHA"), self.manifest["files"]["uki/TEST-staging.efi"])
+        self.assertFalse(os.path.exists(fields["SNAP_DIR"]), "snapshot directory was not cleaned up by trap")
+
+    def test_record_checks_refuse_malformed_uki_or_rootfs_records(self):
+        # non-JSON UKI signed record must fail the record check even when the manifest lists its digest
+        with open(os.path.join(self.out, "uki", "TEST-staging.signed.json"), "wb") as f:
+            f.write(b"not json")
+        self.assertEqual(run_block(self.manifest_writer, self.out, "TEST-staging").returncode, 0)
+        proc, _ = self.run_step1()
+        self.assertNotEqual(proc.returncode, 0, "a non-JSON UKI signed record passed step 1")
+        self.assertIn("the UKI is not the file its signed record names", proc.stdout + proc.stderr)
+        # rootfs record missing usr_partuuid must fail the record check
+        self.make_set()
+        rootfs_path = os.path.join(self.out, "rootfs", "TEST-rootfs-build.json")
+        with open(rootfs_path) as f:
+            rootfs = json.load(f)
+        del rootfs["usr"]["usr_partuuid"]
+        with open(rootfs_path, "w") as f:
+            json.dump(rootfs, f)
+        self.assertEqual(run_block(self.manifest_writer, self.out, "TEST-staging").returncode, 0)
+        proc, _ = self.run_step1()
+        self.assertNotEqual(proc.returncode, 0, "a rootfs record missing usr_partuuid passed step 1")
+        self.assertIn("usr_partuuid", proc.stdout + proc.stderr)
 
 
 class TheFilesHeldToTheMarker(unittest.TestCase):

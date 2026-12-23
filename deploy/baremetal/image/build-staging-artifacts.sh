@@ -41,7 +41,7 @@
 #   OUT/TEST-checksums.txt      sha256sum -c lines for the install inputs (what install-host.sh reads)
 #
 # THE USRHASH CHECK, before the manifest: the signed record's usr_roothash, and the one usrhash= of its measured
-# command line, must be the rootfs record's usr.roothash (the same judgement install-host.sh:118-197 makes of the
+# command line, must be the rootfs record's usr.roothash (the same judgement install-host.sh:264-329 makes of the
 # same two files). A mismatch refuses the set: the UKI would open no /usr from the disk, and no manifest is written.
 #
 # THE KERNEL COMMAND LINE: uki-build.sh:121's base (a physical host: no serial console word), plus
@@ -198,7 +198,7 @@ python3 -BEs -m deploy.baremetal.uki sign "${UKI_IN[@]}" --record "$OUT/uki/$NAM
   --second-record "$OUT/uki-second/$NAME.record.json" --out "$OUT/uki" "${UKI_KEYS[@]}" > "$OUT/uki-sign.log" 2>&1 \
   || { tail -20 "$OUT/uki-sign.log"; die "uki.py sign refused (above)"; }
 
-# 7. the usrhash check, before anything is declared a set (the same judgement install-host.sh:118-197 makes).
+# 7. the usrhash check, before anything is declared a set (the same judgement install-host.sh:264-329 makes).
 # The check takes its two records as $1 and $2, so it can be run on made-up records without a build
 # (tests/test_baremetal_staging_artifacts.py extracts it between the markers).
 usrhash_check(){  # $1 the signed UKI record, $2 the rootfs record
@@ -243,10 +243,20 @@ out, name = sys.argv[1], sys.argv[2]
 def cn_of(subject):
     # the subject's CN attribute (RFC 2253) as its value, whatever position it holds and whatever its case;
     # the same judgement uki.py's says_test and install-host.sh's marker make of the same subjects (keep the
-    # three in step)
+    # three in step). Split on ',' or '+' only when preceded by an even number of backslashes.
     if not isinstance(subject, str):
         return None
-    for part in re.split(r"(?<!\\),", subject):
+    parts, start, backslashes = [], 0, 0
+    for i, ch in enumerate(subject):
+        if ch == "\\":
+            backslashes += 1
+            continue
+        if ch in (",", "+") and backslashes % 2 == 0:
+            parts.append(subject[start:i])
+            start = i + 1
+        backslashes = 0
+    parts.append(subject[start:])
+    for part in parts:
         name, sep, value = part.strip().partition("=")
         if sep and name.strip().casefold() == "cn":
             return value.strip()

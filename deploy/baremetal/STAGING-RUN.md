@@ -21,7 +21,7 @@ From section 1, one directory (the script's `--out`), checked by its own `TEST-c
 
 | File | What it is |
 |---|---|
-| `TEST-manifest.json` | `"test_only": true`, the TEST certificates' subjects, the commit, the snapshot, the variant, the usrhash, the sha256 of each file of its fixed list (`build-staging-artifacts.sh:269-278` — not every file of the set: `initrd/TEST-initrd-listing.txt` is in the set, not in the list) |
+| `TEST-manifest.json` | `"test_only": true`, the TEST certificates' subjects, the commit, the snapshot, the variant, the usrhash, the sha256 of each file of its fixed list (`build-staging-artifacts.sh:279-288` — not every file of the set: `initrd/TEST-initrd-listing.txt` is in the set, not in the list) |
 | `TEST-checksums.txt` | `sha256sum -c` lines for the install inputs |
 | `rootfs/TEST-usr.erofs`, `rootfs/TEST-usr.verity`, `rootfs/TEST-rootfs-build.json` | the /usr image, its hash tree, its record |
 | `uki/TEST-staging.efi`, `uki/TEST-staging.signed.json` | the signed UKI and its signed record |
@@ -30,7 +30,7 @@ From section 1, one directory (the script's `--out`), checked by its own `TEST-c
 **Not a production artifact.** Every artifact of the set carries `TEST-` in its file name, whatever `--name` says
 (`build-staging-artifacts.sh:86-100`; only Debian's own pinned packages and the build logs do not), and
 `TEST-manifest.json` says `"test_only": true` and names the TEST certificates' subjects
-(`build-staging-artifacts.sh:262-268`, `287-288`). The image is always the staging variant, with
+(`build-staging-artifacts.sh:272-278`, `297-298`). The image is always the staging variant, with
 `regalia.staging=1` on its signed command line (`build-staging-artifacts.sh:175`). The names are for people: no
 code reads a file's name, so the set is judged by what its files and its marker say, not by what they are
 called. The marker is the set's own word on itself — what the set is, said positively by the set — and the
@@ -52,23 +52,23 @@ installer reads it (what each check reads, below). What the production path itse
 **`install-host.sh` refuses this set, on three independent grounds, before anything is written.** Its first
 input is the set's marker, the manifest given as `--manifest`: a marker that says `"test_only": true` installs
 only with `--staging`, the staging run's explicit word on that command line, and a marker that is missing,
-unreadable or malformed is refused, never read as production (`install-host.sh:198-199`, the check runs at
-`install-host.sh:217`). The marker then holds the set's five install inputs to its own sha256 digests: a marker
+unreadable or malformed is refused, never read as production (`install-host.sh:241-242`, the check runs at
+`install-host.sh:260`). The marker then holds the set's five install inputs to its own sha256 digests: a marker
 that is not this set's — another set's, or a one-line production word beside these files — lists none of the
-five, or a different digest for one of them, and installs nothing (`install-host.sh:315-324`, the check runs at
-`install-host.sh:348`). And the files say what they are, whatever the marker says: a production install (no
-`--staging`) takes no set whose rootfs record is not the production variant (`install-host.sh:334-335`) or whose
-UKI's signed command line carries `regalia.staging=1` (`install-host.sh:342-343`). Nor does `uki.py sign` sign a
+five, or a different digest for one of them, and installs nothing (`install-host.sh:364-380`, the check runs at
+`install-host.sh:408-410`). And the files say what they are, whatever the marker says: a production install (no
+`--staging`) takes no set whose rootfs record is not the production variant (`install-host.sh:392-393`) or whose
+UKI's signed command line carries `regalia.staging=1` (`install-host.sh:400-401`). Nor does `uki.py sign` sign a
 TEST key onto a non-staging build: a certificate whose CN says TEST signs only the staging variant —
 `regalia.staging=1` on the measured command line, once, and `"variant": "staging"` in the /usr record — and the
-signing refuses it before anything is written (`uki.py:1774-1796`, run at `uki.py:1856`, before the output
-directory is made at `uki.py:1858`); on any build it still checks that the three keys differ and that the system
-key is the image's (`uki.py:1845-1847`). What stays the operator's is the release check: the records are
+signing refuses it before anything is written (`uki.py:1785-1807`, run at `uki.py:1878`, before the output
+directory is made at `uki.py:1880`); on any build it still checks that the three keys differ and that the system
+key is the image's (`uki.py:1867-1869`). What stays the operator's is the release check: the records are
 signed by nothing, and the marker is signed by nothing (`install-host.sh:80-89`), so the operator compares the
-printed root hash and UKI digest with the ceremony's (`install-host.sh:351`).
+printed root hash and UKI digest with the ceremony's (`install-host.sh:424`).
 
 Plus the clean checkout at the recorded commit (1.1): the installer makes the firmware entry through the
-checkout's own `bootnext.py` (`install-host.sh:102`, `475`), so section 2.4 runs from the checkout's root, and
+checkout's own `bootnext.py` (`install-host.sh:102`, `540`), so section 2.4 runs from the checkout's root, and
 2.3 checks the checkout holds the recorded commit and nothing else.
 
 Plus the per-host TEST inputs of section 1.6 (host key pair, authorized_keys line, TEST site.json and the TEST
@@ -339,7 +339,7 @@ manifest's.
 check, on the live system:
 
 ```sh
-ls /sys/firmware/efi                # must exist: install-host.sh:384-385 refuses a non-UEFI live medium
+ls /sys/firmware/efi                # must exist: install-host.sh:457-458 refuses a non-UEFI live medium
 for t in sfdisk wipefs losetup blockdev cryptsetup veritysetup mkfs.ext4 mkfs.vfat dd python3 lsblk blkid udevadm efibootmgr git; do command -v "$t" >/dev/null || echo "MISSING: $t"; done
 lsblk -o NAME,SERIAL,SIZE,MODEL
 ```
@@ -394,7 +394,7 @@ difference, a serial that reads empty, a disk to erase that 1.7 does not name, o
 not run the installer; this may not be the staging host.
 
 **2.4 Install the image (owner-typed passphrase).** From the root of the checkout (the installer makes the
-firmware entry through the checkout's own `bootnext.py`, `install-host.sh:102`, `475`), the set's paths beside
+firmware entry through the checkout's own `bootnext.py`, `install-host.sh:102`, `540`), the set's paths beside
 it:
 
 ```sh
@@ -411,17 +411,17 @@ marker — the file section 1.4 wrote and section 2.3 verified — and `--stagin
 is the TEST set: without it the marker refuses the set before anything is read (section 0). The script checks
 the marker first, then the inputs against their records — the UKI's digest against its signed record, the
 images against `TEST-rootfs-build.json`, every verity block, and the UKI's `usrhash=` against the root hash
-(`install-host.sh:217`, `220-283`) — then holds the five inputs to the marker's digests
-(`install-host.sh:348`) — and only then asks, at the console: the disk serial (twice, because `--wipe`), and
+(`install-host.sh:260`, `264-327`) — then holds the five inputs to the marker's digests
+(`install-host.sh:408-410`) — and only then asks, at the console: the disk serial (twice, because `--wipe`), and
 the **installer passphrase for the /var volume, typed twice by the owner, at least 12 characters**
-(`install-host.sh:391-396`). It is the slot the recovery key later replaces (README section 3, "The recovery
+(`install-host.sh:464-467`). It is the slot the recovery key later replaces (README section 3, "The recovery
 key"). The owner alone types it; no one else sees or records it.
 *Expected:* `marker: the set says a TEST (test_only True), as its manifest says`, then
 `binding: the set's five install inputs are the files its marker's digests name`, then
 `inputs: /usr usrhash=… (…); commit …`, then `installed on /dev/sdX (SERIAL): usr-a usrhash=…, /var
 LUKS … on …. Record: <set>/install/install-SERIAL.json` (the script's final lines). *Duration:* 5-10 min.
 *STOP:* any refusal line — in particular `the UKI opens the /usr with root hash …, not this one`
-(`install-host.sh:283`), which cannot happen after section 1.4 and means the set and the manifest disagree.
+(`install-host.sh:327`), which cannot happen after section 1.4 and means the set and the manifest disagree.
 *Carry the record off before the first boot:* `install-<SERIAL>.json` lives at `<set>/install/`, on the live
 system (the `--out` you gave): copy it over the transfer path, or record its SHA-256 — the live system is gone
 after the reboot.
@@ -483,7 +483,7 @@ stop; do not retry passphrases at the console).
 the file on iLO virtual media (README "Our certificate in db"; the README's order, README:69: **install, then
 db, then reboot** — a db change moves PCR 7, which the TEST seals would bind to; the certificate's digest is the
 `host.secure_boot_cert_sha256` section 2.1 recorded). Then boot the installed disk: the installer made the
-firmware entry "regalia TEST-staging", first in BootOrder, through `bootnext.py` (`install-host.sh:475-477`); select
+firmware entry "regalia TEST-staging", first in BootOrder, through `bootnext.py` (`install-host.sh:540-542`); select
 it in the firmware boot menu if the host does not take it by itself. The initrd cannot yet unlock the disk unattended
 (no enrolment, no peer), so **the console asks for the LUKS passphrase and the owner types it** (the manual
 path, README section 3 "the initrd": "with no credential on the ESP the client gives nothing, the console
@@ -498,7 +498,7 @@ staging host is the staging-only sshd of section 2.7.
 with no usable account.
 *Duration:* 5-15 min (first boot runs the factory /etc copy, sysusers, AppArmor, the preset pass).
 *STOP:* the console asks for the **recovery key** (the disk's header is not the one the installer
-wrote: that one has a single passphrase slot and no recovery token, `install-host.sh:446-447`, so its prompt asks for the
+wrote: that one has a single passphrase slot and no recovery token, `install-host.sh:511-512`, so its prompt asks for the
 passphrase; the unlock client is no cause, it is skipped by design on this unenrolled host — record the prompt and the
 console lines before it); a kernel
 panic (the image's `systemd.verity_usr_options=panic-on-corruption` — `uki.py` adds it; a corrupted /usr);
@@ -893,7 +893,7 @@ record but the private run record):**
 - **The set:** `~/staging-build/staging-artifacts` only (never all of `~/staging-build`), with `TEST-manifest.json` and `TEST-checksums.txt`, `keys/TEST-secure-boot.crt`
   for the db enrol (section 2.6), and the clean checkout at the recorded commit (sections 0, 2.3).
 - **Their own credentials, typed by them, at the console or the token prompt, never read by any tool, log or
-  record:** the throwaway LUKS installer passphrase (twice at the install, `install-host.sh:391-393`, and at
+  record:** the throwaway LUKS installer passphrase (twice at the install, `install-host.sh:464-466`, and at
   every later console unlock, sections 2.6 and 3.8); the operator's SSH private key (the staging sshd); any
   bench token's PIN (section 2.9); the TEST TPM lockout authorization (2.7a, typed from the escrow, never
   recorded). The passphrase is throwaway: it is replaced by the recovery key and wiped

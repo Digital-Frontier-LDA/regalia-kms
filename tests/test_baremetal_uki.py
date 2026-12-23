@@ -38,6 +38,9 @@ USRHASH = hashlib.sha256(b"the TEST /usr image").hexdigest()
 VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid,noexec"
 VERITY = "root=tmpfs usrhash=%s systemd.verity_usr_options=panic-on-corruption %s" % (USRHASH, VAR_MOUNT)
 BASE = "quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot rootflags=x-systemd.device-timeout=0"
+# the production CN (of a role) that follows a first CN=TEST in the escaping tests. Kept apart from it: written as one
+# literal, the subject reads as a credential to the secret scanner (.gitleaks.toml: compose, never allowlist)
+PRODUCTION_CN = ",CN=regalia-kms %s key"
 
 
 def uuid(half):
@@ -836,8 +839,10 @@ class Sign(Case):
         self.assertEqual(len(json.loads(dict(uki.sections(image))[".pcrsig"])["sha256"]), 2)
         # each signature was asked of its own key, for its own phase, with a certificate; the second appended to the first
         asked = [FakeTools.options(c[2:]) for c in self.tools.calls if c[:2] == [uki.TOOLS["measure"], "sign"]]
-        self.assertEqual([(o["--phase"], o["--private-key"], o["--certificate"]) for o in asked],
-                         [([uki.PHASE_PATHS[p]], [self.key(p, "key")], [self.key(p, "crt")]) for p in attest.PHASES])
+        self.assertEqual([(o["--phase"], o["--private-key"]) for o in asked],
+                         [([uki.PHASE_PATHS[p]], [self.key(p, "key")]) for p in attest.PHASES])
+        self.assertTrue(all(len(o["--certificate"]) == 1 and o["--certificate"][0] != self.key(p, "crt")
+                            for o, p in zip(asked, attest.PHASES)))
         self.assertEqual(["--append" in o for o in asked], [False, True])
         self.assertFalse([o for o in asked if "--private-key-source" in o])
         with open(os.path.join(self.out, "image-7.signed.json"), "rb") as f:
@@ -1109,6 +1114,110 @@ class TestKeys(Case):
             production[role] = (self.key(role, "key"), base + ".crt")
         signed = self.sign(record, keys=production)
         self.assertIn("signed", signed)
+
+    def test_escaped_backslashes_and_escaped_commas_in_subjects(self):
+        # an even number of backslashes leaves the comma as an attribute separator; an odd number escapes it
+        self.assertEqual(uki.certificate_cn("O=staging\\\\,CN=TEST initrd key"), "TEST initrd key")
+        self.assertTrue(uki.says_test("O=staging\\\\,CN=TEST initrd key"))
+        self.refused("a TEST key signs only the staging variant", uki.check_signing_keys,
+                     {"initrd": "O=staging\\\\,CN=TEST initrd key"}, BASE, usr_record(variant="production"))
+        self.assertEqual(uki.certificate_cn("O=regalia\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"), "regalia-kms initrd key")
+        self.assertFalse(uki.says_test("O=regalia\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"))
+        self.assertIsNone(uki.certificate_cn("O=regalia\\,CN=TEST initrd key"))
+        self.assertFalse(uki.says_test("O=regalia\\,CN=TEST initrd key"))
+        self.assertEqual(uki.certificate_cn("O=staging\\\\\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"), "regalia-kms initrd key")
+        self.assertFalse(uki.says_test("O=staging\\\\\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"))
+        self.assertEqual(uki.certificate_cn("CN=TEST initrd key\\, not for production"), "TEST initrd key\\, not for production")
+        self.assertTrue(uki.says_test("CN=TEST initrd key\\, not for production"))
+        uki.check_signing_keys(
+            {"initrd": "O=regalia\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd",
+             "system": "O=staging\\\\\\,CN=TEST system key" + PRODUCTION_CN % "system",
+             "secure_boot": "O=regalia\\,CN=TEST secure_boot key"},
+            BASE, usr_record(variant="production"))
+        # real certificates with a trailing backslash in O before CN=TEST
+        keys = {}
+        for role in ("initrd", "system", "secure_boot"):
+            base = os.path.join(self.d, "esc-bs-" + role)
+            subprocess.run(["openssl", "req", "-new", "-x509", "-key", self.key(role, "key"),
+                            "-out", base + ".crt", "-days", "1", "-subj", "/CN=TEST %s key/O=staging\\\\/" % role],
+                           check=True, capture_output=True)
+            shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", base + ".crt"],
+                                   check=True, stdout=subprocess.PIPE, text=True).stdout
+            self.assertTrue(shown.strip().removeprefix("subject=").strip().startswith("O=staging\\\\,"), shown)
+            keys[role] = (self.key(role, "key"), base + ".crt")
+        record = self.build()
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=keys)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")))
+        # real certificates with an escaped comma inside O and a production CN
+        production = {}
+        for role in ("initrd", "system", "secure_boot"):
+            base = os.path.join(self.d, "esc-comma-" + role)
+            subprocess.run(["openssl", "req", "-new", "-x509", "-key", self.key(role, "key"),
+                            "-out", base + ".crt", "-days", "1", "-subj", "/CN=regalia-kms %s key/O=regalia,CN=TEST key/" % role],
+                           check=True, capture_output=True)
+            shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", base + ".crt"],
+                                   check=True, stdout=subprocess.PIPE, text=True).stdout
+            self.assertTrue(shown.strip().removeprefix("subject=").strip().startswith("O=regalia\\,CN=TEST key,"), shown)
+            production[role] = (self.key(role, "key"), base + ".crt")
+        signed = self.sign(record, keys=production)
+        self.assertIn("signed", signed)
+
+    def test_certificates_replaced_after_the_subject_check_are_not_what_signs(self):
+        record = self.build()
+        certs, orig_bytes, keys = {}, {}, {}
+        for role in ("initrd", "system", "secure_boot"):
+            orig_bytes[role] = uki.read(self.key(role, "crt"))
+            certs[role] = self.write("mutable-%s.crt" % role, orig_bytes[role])
+            keys[role] = (self.key(role, "key"), certs[role])
+        replaced = []
+
+        def swap(options):
+            if not replaced:
+                replaced.append(True)
+                for role in ("initrd", "system", "secure_boot"):
+                    with open(certs[role], "wb") as f:
+                        f.write(uki.read(self.key(role, "test.crt")))
+
+        self.tools.on_ukify = swap
+        recorded = []
+        orig_measure = self.tools.systemd_measure
+        orig_sbsign = self.tools.sbsign
+        orig_sbverify = self.tools.sbverify
+
+        def measure_spy(argv, ok):
+            if argv[1] == "sign":
+                opts = FakeTools.options(argv[2:])
+                phase = opts["--phase"][0]
+                role = "initrd" if phase == uki.PHASE_PATHS["initrd"] else "system"
+                path = opts["--certificate"][0]
+                recorded.append(("measure", role, path, uki.read(path)))
+            return orig_measure(argv, ok)
+
+        def sbsign_spy(argv, ok):
+            opts = FakeTools.options(argv[1:-1])
+            path = opts["--cert"][0]
+            recorded.append(("sbsign", "secure_boot", path, uki.read(path)))
+            return orig_sbsign(argv, ok)
+
+        def sbverify_spy(argv, ok):
+            opts = FakeTools.options(argv[1:-1])
+            path = opts["--cert"][0]
+            recorded.append(("sbverify", "secure_boot", path, uki.read(path)))
+            return orig_sbverify(argv, ok)
+
+        self.tools.systemd_measure = measure_spy
+        self.tools.sbsign = sbsign_spy
+        self.tools.sbverify = sbverify_spy
+        signed = self.sign(record, keys=keys)
+        self.assertTrue(replaced, "the swap hook never ran")
+        self.assertEqual([(step, role) for step, role, _, _ in recorded],
+                         [("measure", "initrd"), ("measure", "system"), ("sbsign", "secure_boot"), ("sbverify", "secure_boot")])
+        for step, role, path, data in recorded:
+            self.assertNotEqual(path, certs[role], "%s read the mutable certificate path instead of its copy" % step)
+            self.assertEqual(data, orig_bytes[role], "%s read replaced certificate bytes" % step)
+        der = subprocess.run(["openssl", "x509", "-outform", "der"], input=orig_bytes["secure_boot"],
+                             check=True, capture_output=True).stdout
+        self.assertEqual(signed["signed"]["secure_boot_cert_sha256"], uki.sha256(der))
 
 
 class Verify(Case):

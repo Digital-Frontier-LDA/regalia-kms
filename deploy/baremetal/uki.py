@@ -1752,11 +1752,22 @@ STAGING_VARIANT_WORD = "regalia.staging=1"    # the staging variant's own kernel
 
 def certificate_cn(subject):
     """The subject's CN attribute (RFC 2253, as `certificate_subject` reads it) as its value, whatever position
-    it holds in the subject and whatever its case: None if the subject names no CN. Attributes are
-    comma-separated, an escaped comma (\\,) staying inside its value; each is NAME=value."""
+    it holds in the subject and whatever its case: None if the subject names no CN. Attributes are separated by
+    ',' or '+' only when preceded by an even number of backslashes, so an escaped comma (\\,) stays inside its
+    value while an escaped backslash before a comma (\\\\,) still separates attributes."""
     if not isinstance(subject, str):
         return None
-    for part in re.split(r"(?<!\\),", subject):
+    parts, start, backslashes = [], 0, 0
+    for i, ch in enumerate(subject):
+        if ch == "\\":
+            backslashes += 1
+            continue
+        if ch in (",", "+") and backslashes % 2 == 0:
+            parts.append(subject[start:i])
+            start = i + 1
+        backslashes = 0
+    parts.append(subject[start:])
+    for part in parts:
         name, sep, value = part.strip().partition("=")
         if sep and name.strip().casefold() == "cn":
             return value.strip()
@@ -1841,87 +1852,98 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
         require(key_fds is None, "key descriptors are offline keys (source fd)")
         for role in ("initrd", "system", "secure_boot"):
             _key_argument(keys[role][0], source, "the %s key" % role.replace("_", " "))
-    public = {role: public_key(read(keys[role][1], 65536), "the %s certificate" % role.replace("_", " "), run, tools) for role in keys}
-    fingerprints = [public[role][0] for role in ("initrd", "system", "secure_boot")]
-    require(len(set(fingerprints)) == 3, "the two PCR keys and the Secure Boot key must be three different keys")
-    require(public["system"][0] == record["pcrpkey_pkfp"], "the system-phase certificate is not for the key the image carries (.pcrpkey)")
-    for key, entry in record["inputs"].items():
-        require(inputs.get(key) and sha256(read(inputs[key])) == entry["sha256"], "the input --%s is not the one the record was built from"
-                % key.replace("_", "-"))
-    require(set(k for k in INPUTS if inputs.get(k)) == set(record["inputs"]), "the inputs given are not the record's set of inputs")
-    # the certificates' own word, before anything is written: a TEST key (its subject says so) signs only the
-    # staging variant; a production build signed with a TEST key is the confusable one (regalia-kms-kk0p)
-    subjects = {role: certificate_subject(read(keys[role][1], 65536), "the %s certificate" % role.replace("_", " "), run, tools)
-                for role in keys}
-    check_signing_keys(subjects, record["cmdline"], read(inputs["usr_record"]))
-    name, uname = record["name"], record["uname"]
-    os.makedirs(out_dir, exist_ok=True)
-    for path in (os.path.join(out_dir, name + ".efi"), os.path.join(out_dir, name + ".signed.json")):
-        require(not os.path.lexists(path), "%s already exists: nothing is overwritten" % path)
-    # what is about to be signed, shown before any key is touched
-    (report or (lambda line: print(line, file=sys.stderr)))(
-        "signing %s: unsigned image %s; inputs %s; the initrd trusts membership root %s" % (name, record["unsigned_sha256"],
-            ", ".join("%s %s" % (k, e["sha256"][:16]) for k, e in sorted(record["inputs"].items())),
-            ", ".join("%s %s" % (alg, key[:16]) for alg, key in (check_root_key(inputs) or [])) or "NONE GIVEN"))
-    opened = []                                   # the offline keys' memfds: closed whatever happens
-    with tempfile.TemporaryDirectory(dir=out_dir) as work, _closing(opened):
-        inputs = _stage(inputs, work)
-        for key, entry in record["inputs"].items():               # the copies, not the originals, are what is built
-            require(sha256(read(inputs[key])) == entry["sha256"], "the input --%s changed while it was copied" % key.replace("_", "-"))
-        # the review again, here, on the copy that is about to be built and signed: not taken on the record's word
-        # the client held to the hash the record states: the one both builders compiled
-        mine = review_initrd(inputs["initrd"], run, tools, inventory, record["initrd_review"]["clients"].get(UNLOCK_BINARIES[0]),
-                             record["initrd_review"]["root_key"])
-        require(mine == record["initrd_review"],
-                "this machine's review of the initrd is not the record's: nothing is signed")
-        # load_record checked the UKI pin against the manifest and the staged
-        # input check above bound its payload digest to this copy of --linux.
-        check_initrd_build(inputs, record["initrd_review"]["clients"].get(UNLOCK_BINARIES[0]), inventory,
-                           uname=uname, kernel_pin=record.get("boot_pins", {}).get("linux"))
-        # the third build: this machine must get the bytes the record names before it signs anything
-        data = _ukify(inputs, uname, os.path.join(work, "unsigned.efi"), run, tools)
-        require(sha256(data) == record["unsigned_sha256"], "this machine built another image than the record's (%s, not %s): "
-                "nothing is signed" % (sha256(data), record["unsigned_sha256"]))
-        parts = measured(data)
-        values, flags = _predict(parts, run, tools, work)
-        require(values == record["pcr11"], "the image does not measure what its record says")
-        require(stub_sections(data) == record["stub_sections"], "the image's stub is not the record's")
-        if source == "fd":
-            # every check has passed: only now are the offline keys read, each into its own sealed memfd, and each must
-            # be the key of its certificate before any tool signs with it
-            keys = {role: (_offline_key(unread.pop(role), public[role][0], role, opened, run, tools), keys[role][1]) for role in key_fds}
-        pcrsig = None
-        for phase in attest.PHASES:
-            argv = [tools["measure"], "sign", "--bank=sha256", "--phase=" + PHASE_PATHS[phase], "--private-key=" + keys[phase][0],
-                    "--certificate=" + keys[phase][1]] + ["%s=%s" % (flags[n], os.path.join(work, "section." + n)) for n in parts]
-            if source == "engine:pkcs11":
-                argv.append("--private-key-source=" + source)
-            if pcrsig:
-                argv.append("--append=" + pcrsig)
-            _purge_pin(run)
-            try:
-                out = _run(run, argv, "signing the %s-phase PCR 11" % phase, env=_clean_env(), **handed(keys[phase][0]))
-            finally:
+    # Snapshot each certificate once into a private directory before any check, so the public-key check,
+    # TEST-subject check, signing tools and recorded digest all read the exact same bytes (regalia-kms-kk0p).
+    with tempfile.TemporaryDirectory(prefix="uki-sign-certs-") as cert_work:
+        cert_bytes = {role: read(keys[role][1], 65536) for role in ("initrd", "system", "secure_boot")}
+        cert_copies = {}
+        for role, content in cert_bytes.items():
+            copy_path = os.path.join(cert_work, role + ".crt")
+            with open(copy_path, "xb") as stream:
+                stream.write(content)
+            cert_copies[role] = copy_path
+        keys = {role: (keys[role][0], cert_copies[role]) for role in ("initrd", "system", "secure_boot")}
+        public = {role: public_key(cert_bytes[role], "the %s certificate" % role.replace("_", " "), run, tools) for role in keys}
+        fingerprints = [public[role][0] for role in ("initrd", "system", "secure_boot")]
+        require(len(set(fingerprints)) == 3, "the two PCR keys and the Secure Boot key must be three different keys")
+        require(public["system"][0] == record["pcrpkey_pkfp"], "the system-phase certificate is not for the key the image carries (.pcrpkey)")
+        for key, entry in record["inputs"].items():
+            require(inputs.get(key) and sha256(read(inputs[key])) == entry["sha256"], "the input --%s is not the one the record was built from"
+                    % key.replace("_", "-"))
+        require(set(k for k in INPUTS if inputs.get(k)) == set(record["inputs"]), "the inputs given are not the record's set of inputs")
+        # the certificates' own word, before anything is written: a TEST key (its subject says so) signs only the
+        # staging variant; a production build signed with a TEST key is the confusable one (regalia-kms-kk0p)
+        subjects = {role: certificate_subject(cert_bytes[role], "the %s certificate" % role.replace("_", " "), run, tools)
+                    for role in keys}
+        check_signing_keys(subjects, record["cmdline"], read(inputs["usr_record"]))
+        name, uname = record["name"], record["uname"]
+        os.makedirs(out_dir, exist_ok=True)
+        for path in (os.path.join(out_dir, name + ".efi"), os.path.join(out_dir, name + ".signed.json")):
+            require(not os.path.lexists(path), "%s already exists: nothing is overwritten" % path)
+        # what is about to be signed, shown before any key is touched
+        (report or (lambda line: print(line, file=sys.stderr)))(
+            "signing %s: unsigned image %s; inputs %s; the initrd trusts membership root %s" % (name, record["unsigned_sha256"],
+                ", ".join("%s %s" % (k, e["sha256"][:16]) for k, e in sorted(record["inputs"].items())),
+                ", ".join("%s %s" % (alg, key[:16]) for alg, key in (check_root_key(inputs) or [])) or "NONE GIVEN"))
+        opened = []                                   # the offline keys' memfds: closed whatever happens
+        with tempfile.TemporaryDirectory(dir=out_dir) as work, _closing(opened):
+            inputs = _stage(inputs, work)
+            for key, entry in record["inputs"].items():               # the copies, not the originals, are what is built
+                require(sha256(read(inputs[key])) == entry["sha256"], "the input --%s changed while it was copied" % key.replace("_", "-"))
+            # the review again, here, on the copy that is about to be built and signed: not taken on the record's word
+            # the client held to the hash the record states: the one both builders compiled
+            mine = review_initrd(inputs["initrd"], run, tools, inventory, record["initrd_review"]["clients"].get(UNLOCK_BINARIES[0]),
+                                 record["initrd_review"]["root_key"])
+            require(mine == record["initrd_review"],
+                    "this machine's review of the initrd is not the record's: nothing is signed")
+            # load_record checked the UKI pin against the manifest and the staged
+            # input check above bound its payload digest to this copy of --linux.
+            check_initrd_build(inputs, record["initrd_review"]["clients"].get(UNLOCK_BINARIES[0]), inventory,
+                               uname=uname, kernel_pin=record.get("boot_pins", {}).get("linux"))
+            # the third build: this machine must get the bytes the record names before it signs anything
+            data = _ukify(inputs, uname, os.path.join(work, "unsigned.efi"), run, tools)
+            require(sha256(data) == record["unsigned_sha256"], "this machine built another image than the record's (%s, not %s): "
+                    "nothing is signed" % (sha256(data), record["unsigned_sha256"]))
+            parts = measured(data)
+            values, flags = _predict(parts, run, tools, work)
+            require(values == record["pcr11"], "the image does not measure what its record says")
+            require(stub_sections(data) == record["stub_sections"], "the image's stub is not the record's")
+            if source == "fd":
+                # every check has passed: only now are the offline keys read, each into its own sealed memfd, and each must
+                # be the key of its certificate before any tool signs with it
+                keys = {role: (_offline_key(unread.pop(role), public[role][0], role, opened, run, tools), keys[role][1]) for role in key_fds}
+            pcrsig = None
+            for phase in attest.PHASES:
+                argv = [tools["measure"], "sign", "--bank=sha256", "--phase=" + PHASE_PATHS[phase], "--private-key=" + keys[phase][0],
+                        "--certificate=" + keys[phase][1]] + ["%s=%s" % (flags[n], os.path.join(work, "section." + n)) for n in parts]
+                if source == "engine:pkcs11":
+                    argv.append("--private-key-source=" + source)
+                if pcrsig:
+                    argv.append("--append=" + pcrsig)
                 _purge_pin(run)
-            pcrsig = os.path.join(work, "pcrsig-%s.json" % phase)
-            with open(pcrsig, "wb") as f:
-                f.write(out)
-        signatures = check_pcrsig(read(pcrsig, 65536), record, public, run, tools)
-        carrying = _ukify(inputs, uname, os.path.join(work, "pcrsigned.efi"), run, tools, pcrsig=pcrsig)
-        # EVERY section, the stub's code included, must be the third build's, apart from the added .pcrsig
-        require([s for s in sections(carrying) if s[0] != ".pcrsig"] == sections(data),
-                "attaching the PCR signatures changed a section of the image (the stub's or a measured one)")
-        check_pcrsig(dict(sections(carrying))[".pcrsig"], record, public, run, tools)
-        final = os.path.join(work, "signed.efi")
-        argv = [tools["sbsign"], "--key", keys["secure_boot"][0], "--cert", keys["secure_boot"][1], "--output", final, os.path.join(work, "pcrsigned.efi")]
-        if source == "engine:pkcs11":
-            argv[1:1] = ["--engine", source.split(":", 1)[1]]
-        _run(run, argv, "the Secure Boot signature", **handed(keys["secure_boot"][0]))
-        _run(run, [tools["sbverify"], "--cert", keys["secure_boot"][1], final], "checking the Secure Boot signature")
-        signed = read(final)
-        require(sections(signed) == sections(carrying), "the Secure Boot signature changed a section of the image")
-        certificate = _run(run, [tools["openssl"], "x509", "-outform", "der"], "reading the Secure Boot certificate", input=read(keys["secure_boot"][1], 65536))
-        _place(final, os.path.join(out_dir, name + ".efi"))
+                try:
+                    out = _run(run, argv, "signing the %s-phase PCR 11" % phase, env=_clean_env(), **handed(keys[phase][0]))
+                finally:
+                    _purge_pin(run)
+                pcrsig = os.path.join(work, "pcrsig-%s.json" % phase)
+                with open(pcrsig, "wb") as f:
+                    f.write(out)
+            signatures = check_pcrsig(read(pcrsig, 65536), record, public, run, tools)
+            carrying = _ukify(inputs, uname, os.path.join(work, "pcrsigned.efi"), run, tools, pcrsig=pcrsig)
+            # EVERY section, the stub's code included, must be the third build's, apart from the added .pcrsig
+            require([s for s in sections(carrying) if s[0] != ".pcrsig"] == sections(data),
+                    "attaching the PCR signatures changed a section of the image (the stub's or a measured one)")
+            check_pcrsig(dict(sections(carrying))[".pcrsig"], record, public, run, tools)
+            final = os.path.join(work, "signed.efi")
+            argv = [tools["sbsign"], "--key", keys["secure_boot"][0], "--cert", keys["secure_boot"][1], "--output", final, os.path.join(work, "pcrsigned.efi")]
+            if source == "engine:pkcs11":
+                argv[1:1] = ["--engine", source.split(":", 1)[1]]
+            _run(run, argv, "the Secure Boot signature", **handed(keys["secure_boot"][0]))
+            _run(run, [tools["sbverify"], "--cert", keys["secure_boot"][1], final], "checking the Secure Boot signature")
+            signed = read(final)
+            require(sections(signed) == sections(carrying), "the Secure Boot signature changed a section of the image")
+            certificate = _run(run, [tools["openssl"], "x509", "-outform", "der"], "reading the Secure Boot certificate", input=cert_bytes["secure_boot"])
+            _place(final, os.path.join(out_dir, name + ".efi"))
     result = dict(record, signed=dict({"image_sha256": sha256(signed), "pcr_signatures": signatures, "secure_boot_cert_sha256": sha256(certificate)},
                                       **({"key_provenance": key_provenance} if key_provenance else {})))
     _write(os.path.join(out_dir, name + ".signed.json"), result)
