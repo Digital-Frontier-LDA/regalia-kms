@@ -3,10 +3,13 @@ staging host's artifacts. Nothing here builds an image (that is the builders' jo
 network): the test holds the SCRIPT'S STRUCTURE. It calls the same builders e2e/unlock-boot-qemu.sh calls
 (build-rootfs.sh for the /usr image and the rootfs record, build-initrd.sh for the initrd, uki.py build and sign
 for the UKI); it refuses, by its own extracted check, a UKI whose usrhash is not the rootfs record's root hash;
-and it writes the manifest its extracted writer writes, with the sha256 of every file and the usrhash."""
+and it writes the manifest its extracted writer writes, with the sha256 of every file and the usrhash. Nothing it
+makes may be mistaken for a production image or key: every file carries TEST in its name, the manifest is marked
+test_only and names the TEST certificates, and no option builds another variant."""
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -142,19 +145,80 @@ class TheScript(unittest.TestCase):
     def test_it_runs_the_check_and_the_writer(self):
         # the extracted blocks passing is not the point: the script must RUN them. A dropped call leaves a set
         # with no usrhash check and no manifest, and the blocks would still pass on their own.
-        check_call = 'usrhash_check "$OUT/uki/$NAME.signed.json" "$OUT/rootfs/rootfs-build.json"'
+        check_call = 'usrhash_check "$OUT/uki/$NAME.signed.json" "$OUT/rootfs/TEST-rootfs-build.json"'
         manifest_call = 'write_manifest "$OUT" "$NAME"'
         self.assertIn(check_call, self.script, "the script never runs the usrhash check")
         self.assertIn(manifest_call, self.script, "the script never runs the manifest writer")
         self.assertTrue(self.script.find(check_call) < self.script.find(manifest_call),
                         "a refused usrhash must not get a manifest: the check call is after the writer call")
 
-    def test_it_names_the_staging_variant_and_its_kernel_word(self):
-        self.assertIn("--variant", self.script)
-        self.assertIn('VARIANT="staging"', self.script)
-        self.assertIn("regalia.staging=1", self.script)
+    def code(self):
+        """The script's lines that run: no comment lines (its header names what it does not do)."""
+        return [line for line in self.script.splitlines() if not line.lstrip().startswith("#")]
+
+    def test_it_builds_the_staging_variant_only(self):
+        # a production-variant UKI signed with TEST keys is the confusable thing: no option may ask for one
+        self.assertFalse([line for line in self.code() if "VARIANT" in line], "the variant is not a choice")
+        self.assertFalse([line for line in self.code() if re.search(r"\bproduction\)|--variant\)", line)],
+                         "the script still parses a variant")
+        rootfs = [line for line in self.code() if "image/build-rootfs.sh" in line]
+        self.assertEqual(len(rootfs), 1, "one build-rootfs.sh command line expected")
+        self.assertIn("--variant staging", rootfs[0])
+
+    def test_it_refuses_a_variant_option(self):
+        # refused while the arguments are read, before the root check: nothing is built, whoever runs this
+        for value in ("production", "staging"):
+            proc = subprocess.run(["bash", SCRIPT, "--variant", value], capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("unknown argument --variant", proc.stderr)
+
+    def test_the_staging_kernel_word_is_always_on_the_command_line(self):
+        assigned = [line for line in self.code() if re.search(r"\bCMDLINE=", line)]
+        self.assertEqual(len(assigned), 1, "the command line is set once, with no condition: %r" % assigned)
+        self.assertTrue(assigned[0].startswith("CMDLINE="), "the command line is set under a condition")
+        self.assertIn(" regalia.staging=1", assigned[0])
         self.assertIn("ConditionKernelCommandLine=regalia.staging=1", text(os.path.join(
             REPO, "deploy", "baremetal", "image", "staging", "regalia-staging-sshd.service")))
+
+    def test_the_builders_outputs_are_renamed_before_they_are_used(self):
+        for directory, first_use in (("rootfs", "$OUT/rootfs/TEST-rootfs.tar"), ("initrd", "$OUT/initrd/TEST-initrd.img")):
+            call = 'mark_test "$OUT/%s"' % directory
+            self.assertIn(call, self.script, "the %s builder's files keep their production names" % directory)
+            self.assertIn(first_use, self.script)
+            self.assertTrue(self.script.find(call) < self.script.find(first_use))
+
+
+class TheTestName(unittest.TestCase):
+    """The UKI's name and the builders' files, by the script's own extracted blocks: always TEST-, whatever --name says."""
+
+    def test_the_script_takes_the_name_from_the_block(self):
+        self.assertIn('NAME="$(test_name "$NAME")"', text(SCRIPT))
+
+    def test_every_name_gets_the_prefix(self):
+        snippet = block(text(SCRIPT), "# NAME-BEGIN", "# NAME-END")
+        for given in ("staging", "production", "regalia-kms", "test", "TEST", "a" * 43):
+            proc = run_block(snippet, given)
+            self.assertEqual(proc.returncode, 0, "%r refused: %s" % (given, proc.stderr))
+            self.assertEqual(proc.stdout, "TEST-%s\n" % given)
+
+    def test_a_name_that_could_drop_the_prefix_is_refused(self):
+        snippet = block(text(SCRIPT), "# NAME-BEGIN", "# NAME-END")
+        # a path would leave TEST- on a directory; 44 characters is over uki.py's 48 with the prefix
+        for given in ("", "../staging", "x/../staging", "/staging", "..", "-staging", "a b", "a\nb", "a" * 44):
+            proc = run_block(snippet, given)
+            self.assertNotEqual(proc.returncode, 0, "%r must be refused" % given)
+            self.assertEqual(proc.stdout, "")
+
+    def test_the_builders_files_get_the_prefix(self):
+        snippet = block(text(SCRIPT), "# MARK-BEGIN", "# MARK-END")
+        with tempfile.TemporaryDirectory() as out:
+            for name in ("usr.erofs", "rootfs-build.json"):
+                with open(os.path.join(out, name), "w") as f:
+                    f.write(name)
+            proc = run_block(snippet, out)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(sorted(os.listdir(out)), ["TEST-rootfs-build.json", "TEST-usr.erofs"])
+            self.assertEqual(text(os.path.join(out, "TEST-usr.erofs")), "usr.erofs")
 
 
 USRHASH_BEGIN, USRHASH_END = "# USRHASH-CHECK-BEGIN", "# USRHASH-CHECK-END"
@@ -221,63 +285,106 @@ class TheManifest(unittest.TestCase):
         cls.manifest = block(text(SCRIPT), MANIFEST_BEGIN, MANIFEST_END)
 
     FILES = (
-        "rootfs/rootfs.tar", "rootfs/rootfs-listing.txt", "rootfs/usr.erofs", "rootfs/usr.verity", "rootfs/rootfs-build.json",
-        "initrd/initrd.img", "initrd/regalia-unlock", "initrd/initrd-build.json",
-        "uki/staging.efi", "uki/staging.signed.json",
+        "rootfs/TEST-rootfs.tar", "rootfs/TEST-rootfs-listing.txt", "rootfs/TEST-usr.erofs", "rootfs/TEST-usr.verity",
+        "rootfs/TEST-rootfs-build.json",
+        "initrd/TEST-initrd.img", "initrd/TEST-regalia-unlock", "initrd/TEST-initrd-build.json",
+        "uki/TEST-staging.efi", "uki/TEST-staging.signed.json",
         "keys/TEST-initrd.key", "keys/TEST-initrd.pub", "keys/TEST-initrd.crt",
         "keys/TEST-system.key", "keys/TEST-system.pub", "keys/TEST-system.crt",
         "keys/TEST-secure-boot.key", "keys/TEST-secure-boot.pub", "keys/TEST-secure-boot.crt",
-        "linux.deb", "stub.deb", "cmdline", "os-release",
+        "linux.deb", "stub.deb", "TEST-cmdline", "TEST-os-release",
     )
-    INSTALL_INPUTS = ("rootfs/usr.erofs", "rootfs/usr.verity", "rootfs/rootfs-build.json",
-                      "uki/staging.efi", "uki/staging.signed.json", "keys/TEST-secure-boot.crt")
+    # Debian's own packages, pinned and fetched, not made by the build: they keep their names
+    DEBIAN = ("linux.deb", "stub.deb")
+    INSTALL_INPUTS = ("rootfs/TEST-usr.erofs", "rootfs/TEST-usr.verity", "rootfs/TEST-rootfs-build.json",
+                      "uki/TEST-staging.efi", "uki/TEST-staging.signed.json", "keys/TEST-secure-boot.crt")
+    ROLES = ("initrd", "system", "secure-boot")
 
-    def test_the_writer_covers_every_file_of_the_set(self):
+    def setUp(self):
+        if shutil.which("openssl") is None:
+            self.skipTest("no openssl on this machine")
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.out = self.dir.name
+
+    def fill(self, variant="staging", subject="/CN=TEST %s key, not for production/"):
+        """A made-up OUT: different content per file (a mix-up would change a digest), a rootfs record, and real
+        certificates, whose subjects the writer reads."""
         for rel in self.FILES:
-            if rel.startswith("uki/"):
-                # the two UKI files are templated on the --name in the script: "uki/%s.efi" % name
-                needle = '"%s" %% name' % rel.replace("staging", "%s")
-            else:
-                needle = json.dumps(rel)
-            self.assertIn(needle, self.manifest, "the manifest's writer names no %r" % rel)
+            path = os.path.join(self.out, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(("/%s" % rel).encode())
+        with open(os.path.join(self.out, "rootfs", "TEST-rootfs-build.json"), "w") as f:
+            json.dump({"commit": "b" * 40, "snapshot": "20261023T210712Z", "variant": variant, "usr": {"roothash": ROOTHASH}}, f)
+        for role in self.ROLES:
+            base = os.path.join(self.out, "keys", "TEST-" + role)
+            subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", base + ".key",
+                            "-out", base + ".crt", "-days", "1", "-subj", subject % role if "%s" in subject else subject],
+                           check=True, capture_output=True)
+
+    def write(self):
+        return run_block(self.manifest, self.out, "TEST-staging")
+
+    def manifest_of(self):
+        proc = self.write()
+        self.assertEqual(proc.returncode, 0, "the manifest writer failed: %s%s" % (proc.stdout, proc.stderr))
+        with open(os.path.join(self.out, "TEST-manifest.json")) as f:
+            return json.load(f)
 
     def test_it_writes_the_digests_and_the_usrhash(self):
-        out = tempfile.mkdtemp()
-        try:
-            # the record the set holds: its on-disk bytes are the JSON the fixture writes, not its path
-            rootfs_json = json.dumps({"commit": "b" * 40, "snapshot": "20261023T210712Z", "variant": "staging",
-                                      "usr": {"roothash": ROOTHASH}})
-            rootfs = os.path.join(out, "rootfs", "rootfs-build.json")
-            for rel in self.FILES:
-                path = os.path.join(out, rel)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "wb") as f:      # different content per file: a mix-up would change a digest
-                    f.write(("/%s" % rel).encode())
-            with open(rootfs, "w") as f:
-                f.write(rootfs_json)
-            proc = run_block(self.manifest, out, "staging")
-            self.assertEqual(proc.returncode, 0, "the manifest writer failed: %s%s" % (proc.stdout, proc.stderr))
-            with open(os.path.join(out, "manifest.json")) as f:
-                manifest = json.load(f)
-            self.assertEqual(manifest["commit"], "b" * 40)
-            self.assertEqual(manifest["snapshot"], "20261023T210712Z")
-            self.assertEqual(manifest["variant"], "staging")
-            self.assertEqual(manifest["usrhash"], ROOTHASH)
-            self.assertEqual(sorted(manifest["files"]), sorted(self.FILES))
-            for rel in self.FILES:
-                content = rootfs_json.encode() if rel == "rootfs/rootfs-build.json" else ("/%s" % rel).encode()
-                want = hashlib.sha256(content).hexdigest()
-                self.assertEqual(manifest["files"][rel], want, "the digest of %s is wrong" % rel)
-            # the install inputs, as sha256sum -c lines, with the manifest's digests
-            with open(os.path.join(out, "checksums.txt")) as f:
-                lines = f.read().splitlines()
-            self.assertEqual(len(lines), len(self.INSTALL_INPUTS))
-            for line, rel in zip(lines, self.INSTALL_INPUTS):
-                digest, _, name = line.partition("  ")
-                self.assertEqual(name, rel)
-                self.assertEqual(digest, manifest["files"][rel])
-        finally:
-            shutil.rmtree(out, ignore_errors=True)
+        self.fill()
+        manifest = self.manifest_of()
+        self.assertEqual(manifest["commit"], "b" * 40)
+        self.assertEqual(manifest["snapshot"], "20261023T210712Z")
+        self.assertEqual(manifest["variant"], "staging")
+        self.assertEqual(manifest["name"], "TEST-staging")
+        self.assertEqual(manifest["usrhash"], ROOTHASH)
+        self.assertEqual(sorted(manifest["files"]), sorted(self.FILES))
+        for rel in self.FILES:
+            with open(os.path.join(self.out, rel), "rb") as f:
+                self.assertEqual(manifest["files"][rel], hashlib.sha256(f.read()).hexdigest(), "the digest of %s is wrong" % rel)
+        # the install inputs, as sha256sum -c lines, with the manifest's digests
+        with open(os.path.join(self.out, "TEST-checksums.txt")) as f:
+            lines = f.read().splitlines()
+        self.assertEqual(len(lines), len(self.INSTALL_INPUTS))
+        for line, rel in zip(lines, self.INSTALL_INPUTS):
+            digest, _, name = line.partition("  ")
+            self.assertEqual(name, rel)
+            self.assertEqual(digest, manifest["files"][rel])
+
+    def test_every_file_it_names_or_writes_carries_test(self):
+        self.fill()
+        manifest = self.manifest_of()
+        for rel in manifest["files"]:
+            if rel not in self.DEBIAN:
+                self.assertTrue(os.path.basename(rel).startswith("TEST-"), "%s has no TEST in its file name" % rel)
+        written = {name for name in os.listdir(self.out) if os.path.isfile(os.path.join(self.out, name))} - set(self.FILES)
+        self.assertEqual(written, {"TEST-manifest.json", "TEST-checksums.txt"})
+
+    def test_it_marks_the_set_test_only_and_names_the_certificates(self):
+        self.fill()
+        manifest = self.manifest_of()
+        self.assertIs(manifest["test_only"], True)
+        self.assertEqual(sorted(manifest["test_certificates"]), sorted("keys/TEST-%s.crt" % role for role in self.ROLES))
+        for role in self.ROLES:
+            subject = manifest["test_certificates"]["keys/TEST-%s.crt" % role]
+            self.assertTrue(subject.startswith("CN=TEST %s key" % role), subject)
+            self.assertIn("not for production", subject)
+
+    def test_it_refuses_a_set_that_is_not_the_staging_variant(self):
+        self.fill(variant="production")
+        proc = self.write()
+        self.assertNotEqual(proc.returncode, 0, "a production /usr must not get a TEST manifest")
+        self.assertIn("not the staging variant", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
+
+    def test_it_refuses_a_certificate_that_does_not_say_test(self):
+        self.fill(subject="/CN=regalia secure boot/")
+        proc = self.write()
+        self.assertNotEqual(proc.returncode, 0, "a certificate not named TEST must not get a TEST manifest")
+        self.assertIn("is not a TEST certificate", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
 
 
 class TheOutCheck(unittest.TestCase):

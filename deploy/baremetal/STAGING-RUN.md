@@ -17,15 +17,41 @@ the run, record the exact output in the private run record, and do not continue 
 
 ## 0. The set you bring to the machine
 
-From section 1, one directory (the script's `--out`), checked by its own `checksums.txt`:
+From section 1, one directory (the script's `--out`), checked by its own `TEST-checksums.txt`:
 
 | File | What it is |
 |---|---|
-| `manifest.json` | the commit, the snapshot, the variant, the usrhash, the sha256 of each file of its fixed list (`build-staging-artifacts.sh:213-221` — not every file of the set: `initrd/initrd-listing.txt` is in the set, not in the list) |
-| `checksums.txt` | `sha256sum -c` lines for the install inputs |
-| `rootfs/usr.erofs`, `rootfs/usr.verity`, `rootfs/rootfs-build.json` | the /usr image, its hash tree, its record |
-| `uki/staging.efi`, `uki/staging.signed.json` | the signed UKI and its signed record |
+| `TEST-manifest.json` | `"test_only": true`, the TEST certificates' subjects, the commit, the snapshot, the variant, the usrhash, the sha256 of each file of its fixed list (`build-staging-artifacts.sh:248-257` — not every file of the set: `initrd/TEST-initrd-listing.txt` is in the set, not in the list) |
+| `TEST-checksums.txt` | `sha256sum -c` lines for the install inputs |
+| `rootfs/TEST-usr.erofs`, `rootfs/TEST-usr.verity`, `rootfs/TEST-rootfs-build.json` | the /usr image, its hash tree, its record |
+| `uki/TEST-staging.efi`, `uki/TEST-staging.signed.json` | the signed UKI and its signed record |
 | `keys/TEST-secure-boot.crt` | the TEST Secure Boot certificate appended to db (section 2.6) |
+
+**Not a production artifact.** Every artifact of the set carries `TEST-` in its file name, whatever `--name` says
+(`build-staging-artifacts.sh:85-99`; only Debian's own pinned packages and the build logs do not), and
+`TEST-manifest.json` says `"test_only": true` and names the TEST certificates' subjects
+(`build-staging-artifacts.sh:241-247`, `266-267`). The image is always the staging variant, with
+`regalia.staging=1` on its signed command line (`build-staging-artifacts.sh:172`). The name and the marker are for
+people: no production code reads them. What the production path itself refuses:
+
+- **An image the root did not approve.** Enrolment seals nothing to an image whose PCR 11 and three signing keys are
+  not in the root-signed measurements (`enrol.py:2174-2184`); a peer gives no disk share for a quote outside the
+  approved sets (`attest.py:614-626`); an update stops on a host running an unapproved image (`update.py:89-92`);
+  and the host probe fails an unapproved usrhash (`os_probe.py:1292-1294`).
+- **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
+  pins another root than the `--root-key` given (`uki.py:1104-1105`, `1379-1380`). Booted, it accepts only a chain
+  signed by its own root (`cmd/regalia-unlock/render.go:217`, `248`), so a production chain is refused.
+- **The TEST Secure Boot signature.** The firmware refuses the UKI while the TEST certificate is not in db; that is
+  the firmware's check, not this repository's. The probe requires the recorded certificate in db
+  (`host_probe.py:514-517`), but does not flag an extra one: never append the TEST certificate on a production host.
+- **Staging content.** A production build that holds any of it is refused (`imagevariant.py:112-123`, run by
+  `build-rootfs.sh:631-632`), and a host that runs it fails `sshd_absent` (`os_probe.py:1482-1508`).
+
+**`install-host.sh` does not refuse this set.** It checks that the files agree with their own records
+(`install-host.sh:134-197`), has no release check (`install-host.sh:66-68`), and would write the set to a production
+host's disk. Nor does `uki.py sign` refuse a TEST key: it checks that the three keys differ and that the system key is
+the image's (`uki.py:1784-1787`). There, the `TEST-` name and the operator's comparison with the ceremony's digests
+(`install-host.sh:202`) are the guard.
 
 Plus the clean checkout at the recorded commit (1.1): the installer makes the firmware entry through the
 checkout's own `bootnext.py` (`install-host.sh:81`, `326`), so section 2.4 runs from the checkout's root, and
@@ -83,36 +109,37 @@ sudo deploy/baremetal/image/build-staging-artifacts.sh --snapshot 20261023T21071
     --go "$(command -v go)"
 ```
 
-(`build-staging-artifacts.sh:8-10`; `--name staging` and `--variant staging` are the defaults.) `--go` is
+(`build-staging-artifacts.sh:8-9`; `--name staging` is the default and makes `TEST-staging`: the prefix is always
+added, and there is no variant option.) `--go` is
 explicit: the command runs under sudo, whose PATH is not yours (a go in `/usr/local/go/bin` is not seen by
-it), and the script's own lookup — the caller's go, taken before its PATH reset (`build-staging-artifacts.sh:51`),
-refused when it finds none (`build-staging-artifacts.sh:98`) — would die. The script
+it), and the script's own lookup — the caller's go, taken before its PATH reset (`build-staging-artifacts.sh:60`),
+refused when it finds none (`build-staging-artifacts.sh:121`) — would die. The script
 refuses, before anything is built, a dirty checkout (`repo-git.sh`'s `repo_git_check` and `repo_git_clean`, as
 the builders re-check) and an `--out` inside the checkout (the set must not be in the tree it is built from);
 it makes `--out` when it is missing. It runs the existing builders in order — `build-rootfs.sh --variant staging` (the staging variant adds the key-only
 operator sshd, systemd-networkd and a persistent journal, `deploy/baremetal/image/staging/`), `build-initrd.sh`
 without `--e2e`, `bootpins.py` for the pinned kernel and stub, the TEST keys, and `uki.py build` twice then
 `sign` — then refuses the set if the UKI's usrhash is not the rootfs record's root hash, and writes
-`manifest.json` only if the check passes.
+`TEST-manifest.json` only if the check passes. Each builder's files get the `TEST-` prefix as soon as they are built.
 *Expected:* the final lines name the usrhash, the UKI's SHA-256 and the Secure Boot certificate's SHA-256, and
-`manifest.json`. *Duration:* 30-60 min. *STOP:* any builder's refusal, or `REFUSED: the UKI's usrhash … does
+`TEST-manifest.json`. *Duration:* 30-60 min. *STOP:* any builder's refusal, or `REFUSED: the UKI's usrhash … does
 not match the rootfs's …`.
 
-**1.5 Record the checksums.** Record in the run record: the SHA-256 of `manifest.json`; the usrhash, the UKI
+**1.5 Record the checksums.** Record in the run record: the SHA-256 of `TEST-manifest.json`; the usrhash, the UKI
 digest and the Secure Boot certificate's SHA-256 (the script's final lines; the certificate's digest is also
-`signed.secure_boot_cert_sha256` in `staging.signed.json`, and is what section 2.1 records as
+`signed.secure_boot_cert_sha256` in `TEST-staging.signed.json`, and is what section 2.1 records as
 `host.secure_boot_cert_sha256`, README section 2 "Our certificate in db"). On the build machine, the set
-checks itself: `cd ~/staging-build/staging-artifacts && sha256sum -c checksums.txt`.
+checks itself: `cd ~/staging-build/staging-artifacts && sha256sum -c TEST-checksums.txt`.
 *Expected:* every line `OK`. *Duration:* 2 min. *STOP:* any line that is not OK — the set is not what was
 built; rebuild.
 
 Also before the day, the built AppArmor profile must grant the per-host config path (the bead
 regalia-kms-srke fix, section 1.1): the profile ships in the built rootfs at
 `/etc/apparmor.d/usr.sbin.regalia-kms` (`build-rootfs.sh:348`), and the set holds the built rootfs at
-`rootfs/rootfs.tar`:
+`rootfs/TEST-rootfs.tar`:
 
 ```sh
-tar -xOf ~/staging-build/staging-artifacts/rootfs/rootfs.tar ./etc/apparmor.d/usr.sbin.regalia-kms \
+tar -xOf ~/staging-build/staging-artifacts/rootfs/TEST-rootfs.tar ./etc/apparmor.d/usr.sbin.regalia-kms \
   | grep -Fx -e '  /var/lib/regalia-etc/regalia-kms/ r,' \
              -e '  /var/lib/regalia-etc/regalia-kms/** r,' \
              -e '  audit deny /var/lib/regalia-etc/regalia-kms/** wkl,'
@@ -254,20 +281,20 @@ nameable by serial (`install-host.sh` refuses a disk that reports none).
 
 **2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set) and the clean
 checkout at the recorded commit over the owner's transfer path (section 0). In the set: `sha256sum -c
-checksums.txt` (the install inputs), then `sha256sum manifest.json` against the recorded value (section 1.5),
-then `rootfs/rootfs.tar` — not among the install inputs, but the source of section 2.5's group numbers —
-against its own digest in `manifest.json`:
+TEST-checksums.txt` (the install inputs), then `sha256sum TEST-manifest.json` against the recorded value (section 1.5),
+then `rootfs/TEST-rootfs.tar` — not among the install inputs, but the source of section 2.5's group numbers —
+against its own digest in `TEST-manifest.json`:
 
 ```sh
-[ "$(sha256sum < rootfs/rootfs.tar | cut -d' ' -f1)" = \
-  "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["files"]["rootfs/rootfs.tar"])' manifest.json)" ] \
-  && echo "rootfs.tar OK"
+[ "$(sha256sum < rootfs/TEST-rootfs.tar | cut -d' ' -f1)" = \
+  "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["files"]["rootfs/TEST-rootfs.tar"])' TEST-manifest.json)" ] \
+  && echo "TEST-rootfs.tar OK"
 ```
 
 In the checkout:
 `git rev-parse HEAD` equals the recorded commit, and `git status --porcelain --untracked-files=all` prints
 nothing.
-*Expected:* every line OK, `rootfs.tar OK`; the checkout at the recorded commit, clean. *Duration:* 5 min. *STOP:* any mismatch —
+*Expected:* every line OK, `TEST-rootfs.tar OK`; the checkout at the recorded commit, clean. *Duration:* 5 min. *STOP:* any mismatch —
 do not install from an unverified set, and do not install from a checkout that is not the recorded commit.
 
 **2.4 Install the image (owner-typed passphrase).** From the root of the checkout (the installer makes the
@@ -277,13 +304,14 @@ it:
 ```sh
 cd <the checkout at the recorded commit>
 sudo deploy/baremetal/image/install-host.sh --disk /dev/sdX \
-    --usr <set>/rootfs/usr.erofs --usr-verity <set>/rootfs/usr.verity --rootfs-record <set>/rootfs/rootfs-build.json \
-    --uki <set>/uki/staging.efi --uki-record <set>/uki/staging.signed.json --out <set>/install --wipe
+    --usr <set>/rootfs/TEST-usr.erofs --usr-verity <set>/rootfs/TEST-usr.verity \
+    --rootfs-record <set>/rootfs/TEST-rootfs-build.json \
+    --uki <set>/uki/TEST-staging.efi --uki-record <set>/uki/TEST-staging.signed.json --out <set>/install --wipe
 ```
 
 (the usage, `install-host.sh:5-6`; `/dev/sdX` the target by the recorded serial). The script checks the inputs
 against their records first — the UKI's digest against its signed record, the images against
-`rootfs-build.json`, every verity block, and the UKI's `usrhash=` against the root hash
+`TEST-rootfs-build.json`, every verity block, and the UKI's `usrhash=` against the root hash
 (`install-host.sh:110-197`) — then asks, at the console: the disk serial (twice, because `--wipe`), and the
 **installer passphrase for the /var volume, typed twice by the owner, at least 12 characters**
 (`install-host.sh:242-247`). It is the slot the recovery key later replaces (README section 3, "The recovery
@@ -312,8 +340,8 @@ then the two groups the staged files name, by the image's numbers (the live ISO 
 `etc-inventory.txt`):
 
 ```sh
-KMS_GID="$(tar -xOf <set>/rootfs/rootfs.tar ./etc/group | awk -F: '$1=="regalia-kms"{print $3}')"
-SHIP_GID="$(tar -xOf <set>/rootfs/rootfs.tar ./etc/group | awk -F: '$1=="regalia-audit-ship"{print $3}')"
+KMS_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="regalia-kms"{print $3}')"
+SHIP_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="regalia-audit-ship"{print $3}')"
 ```
 
 then write, under `/mnt/lib/`, the files of section 1.6 at their /var names:
@@ -342,7 +370,7 @@ stop; do not retry passphrases at the console).
 the file on iLO virtual media (README "Our certificate in db"; the README's order, README:69: **install, then
 db, then reboot** — a db change moves PCR 7, which the TEST seals would bind to; the certificate's digest is the
 `host.secure_boot_cert_sha256` section 2.1 recorded). Then boot the installed disk: the installer made the
-firmware entry "regalia staging", first in BootOrder, through `bootnext.py` (`install-host.sh:326-328`); select
+firmware entry "regalia TEST-staging", first in BootOrder, through `bootnext.py` (`install-host.sh:326-328`); select
 it in the firmware boot menu if the host does not take it by itself. The initrd cannot yet unlock the disk unattended
 (no enrolment, no peer), so **the console asks for the LUKS passphrase and the owner types it** (the manual
 path, README section 3 "the initrd": "with no credential on the ESP the client gives nothing, the console
@@ -625,7 +653,7 @@ hardware acceptance** (this run records the gap; it does not fix it). *Duration:
 if so, record exactly what `/proc/modules` and the inventory each say).
 
 **3.7 PCRs.** `tpm2_pcrread sha256:11` **[the tpm2 tools, as the repository's own TPM runs use them,
-`e2e/uki-build.sh:267-271`]** and compare with the signed record's `pcr11.system` (`staging.signed.json`; the
+`e2e/uki-build.sh:267-271`]** and compare with the signed record's `pcr11.system` (`TEST-staging.signed.json`; the
 QEMU boots hold the running PCR 11 to the build record's value, `e2e/unlock-boot-qemu.sh` boot 1). Record the
 values privately. *Duration:* 2 min. *STOP:* PCR 11 differs from the record — the host is not booting the
 signed UKI as built.
@@ -638,7 +666,7 @@ record but the private run record):**
 - **Physical access:** the console (serial or iLO console), the iLO with virtual-media and power control,
   and RBSU at the keyboard. The BMC (iLO) account the owner uses must allow power and virtual media on the
   staging host; what it cannot do is a console action.
-- **The set:** the section-1 directory with `manifest.json` and `checksums.txt`, `keys/TEST-secure-boot.crt`
+- **The set:** the section-1 directory with `TEST-manifest.json` and `TEST-checksums.txt`, `keys/TEST-secure-boot.crt`
   for the db enrol (section 2.6), and the clean checkout at the recorded commit (sections 0, 2.3).
 - **Their own credentials, typed by them, at the console or the token prompt, never read by any tool, log or
   record:** the throwaway LUKS installer passphrase (twice at the install, `install-host.sh:242-244`, and at
