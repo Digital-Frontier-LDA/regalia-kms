@@ -597,6 +597,14 @@ class TheRunSheet(unittest.TestCase):
         no = [i for i, line in enumerate(lines) if "lockout authorization set   : NO" in line]
         self.assertTrue(any(guard[0] < i < seti[0] for i in no),
                         "the NO line must be the branch --set stands under")
+        # The arm --set stands under is the NO pattern and nothing else: an alternative added to it (a "|*yes*", a
+        # "|*") would let --set run on another first status while every assertion above still held.
+        arms = [i for i in range(guard[0] + 1, seti[0]) if lines[i].strip().endswith(")")]
+        self.assertTrue(arms, "--set must stand under a case arm")
+        self.assertEqual(lines[arms[-1]].strip(), '*"lockout authorization set   : NO"*)',
+                         "the arm --set stands under must be the NO pattern alone, with no other alternative")
+        self.assertFalse([i for i in range(arms[-1] + 1, seti[0]) if lines[i].strip()],
+                         "nothing may stand between the NO arm and --set")
         stop = [line for line in lines[guard[0]:] if "STOP" in line and "1.8" in line]
         self.assertTrue(stop, "the branch that does not say NO must stop, and name why no value of 1.8 is run")
 

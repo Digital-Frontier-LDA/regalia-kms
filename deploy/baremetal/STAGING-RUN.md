@@ -538,7 +538,9 @@ The first --status must say `lockout authorization set   : NO`, and the block ru
 else it prints STOP and nothing reaches the TPM. If it says `yes` and this step has
 not set one yet, 2.1's clear did not take, or somebody set one since: STOP. Do NOT run --set or --clear with the value
 of 1.8: nothing says it is the one this TPM holds, and a wrong attempt costs the recovery time. Record the block, and
-bring it to the maintainers. With none set, --set asks for a NEW one: the owner types the TEST lockout authorization of
+bring it to the maintainers. Once this block has ended on the AFTER --status with exit 0, do not paste it again: a
+second run finds `yes` and stops by design; to look again, run `deploy/baremetal/tpm-lockout.sh --status` alone, which
+only reads the TPM. With none set, --set asks for a NEW one: the owner types the TEST lockout authorization of
 section 1.8, hidden, twice — the two entries are compared before anything reaches the TPM.
 It is typed from the escrow and never stored on the host (`tpm-lockout.sh:25`; README section 4, step 0). It never
 reaches argv or the environment of any command (`tpm-lockout.sh:26`), and is never typed into the run record
