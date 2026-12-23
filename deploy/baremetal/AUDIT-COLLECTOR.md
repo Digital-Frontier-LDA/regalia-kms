@@ -81,7 +81,7 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
 | `client.crt` | this node's client certificate (0644 root:regalia-audit-ship: a certificate is public, and `regalia-audit-prune@` reads it as the trail's owner with no capability) |
 | `client.key` | this node's client key (0640 root:regalia-audit-ship) |
 | `collector-ca.pem` | the CA the collector's server certificate must chain to (0644 root:regalia-audit-ship) |
-| `collector-receipt.pub` | the pinned receipt key(s), one 64-hex Ed25519 public key a line, `#` comments (0644 root:regalia-audit-ship: `regalia-audit-prune@` reads it as the trail's owner with no capability) |
+| `collector-receipt.pub` | the pinned receipt key(s), one 64-hex Ed25519 public key a line, `#` comments (0644 root:regalia-audit-ship: prune reads it without capabilities) |
 
 - Before every start, each `regalia-audit-ship@<trail>` runs `regalia-audit-ship check`. That validates all of
   it together: the https origin (no path, query, fragment or user), the site, the certificate and key as a pair
