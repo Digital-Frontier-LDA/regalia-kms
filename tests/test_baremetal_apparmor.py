@@ -212,6 +212,78 @@ class Profile(unittest.TestCase):
                 self.assertIn(setting, PROFILE.read_text())
 
 
+class LinkTargets(unittest.TestCase):
+    """On the verity image /etc is made at boot and this host's own files are kept on /var
+    (units/00-regalia-etc.tmpfiles.conf): /etc/regalia-kms is a link to /var/lib/regalia-etc/regalia-kms, and so on.
+    AppArmor mediates the name a link resolves to (the chronyd local include grants the /var names its /etc names
+    resolve to; this profile grants /etc/resolv.conf beside /var/lib/regalia-etc/resolv.conf), so a shipped profile
+    that grants a linked /etc path must also grant the link's target the same way: the same permission letters,
+    the same rule shape (a directory link, its directory and its contents)."""
+
+    TMPFILES = ROOT / "deploy/baremetal/units/00-regalia-etc.tmpfiles.conf"
+    APPARMOR = ROOT / "deploy/baremetal/apparmor"
+
+    def links(self):
+        """Every `L <path> ... <target>` line of the tmpfiles file: the /etc name, the name it resolves to."""
+        text = re.sub(r"(?m)^#.*$", "", self.TMPFILES.read_text())
+        return dict(re.findall(r"(?m)^L\+? (\S+) \S+ \S+ \S+ \S+ (\S+)$", text))
+
+    def expanded(self, glob):
+        """The rule path with the profile's variables substituted, as AppArmor sees it."""
+        for name, value in VARIABLES.items():
+            glob = glob.replace(name, value)
+        assert "@{" not in glob, "a variable this test does not know: " + glob
+        return glob
+
+    def rules(self, path):
+        """The file rules of a shipped profile or local include: (deny, path as regex, path as written, rule line)."""
+        text = re.sub(r"(?m)#.*$", "", path.read_text())
+        out = []
+        for raw in text.splitlines():
+            line = " ".join(raw.split())
+            found = FILE_RULE.fullmatch(line)
+            if found:
+                out.append((bool(found["deny"]), to_regex(found["path"]), self.expanded(found["path"]), line))
+        return out
+
+    def covers(self, rx, path, link):
+        """Whether the rule names the link itself, the link as a directory, or a name under the link."""
+        if path == link or path == link + "/" or path.startswith(link + "/"):
+            return True
+        return rx.fullmatch(link) is not None or rx.fullmatch(link + "/x") is not None
+
+    def test_a_granted_linked_etc_path_grants_the_target_the_same_way(self):
+        links = self.links()
+        # not vacuous: the links the image makes, and (below) the /etc grants the profiles carry
+        for etc in ("/etc/regalia-kms", "/etc/chrony/regalia.conf", "/etc/resolv.conf"):
+            self.assertIn(etc, links)
+        self.assertGreaterEqual(len(links), 9)
+        shipped = sorted((p for p in self.APPARMOR.rglob("*") if p.is_file()),
+                         key=lambda p: p.relative_to(self.APPARMOR).as_posix())
+        self.assertEqual([p.relative_to(self.APPARMOR).as_posix() for p in shipped],
+                         ["local/usr.sbin.chronyd", "usr.sbin.regalia-kms"])
+        granted = set()
+        for profile in shipped:
+            rel = profile.relative_to(self.APPARMOR).as_posix()
+            rules = self.rules(profile)
+            lines = {line for _, _, _, line in rules}
+            for etc, target in sorted(links.items()):
+                for deny, rx, path, line in rules:
+                    if deny or not self.covers(rx, path, etc):
+                        continue
+                    granted.add(etc)
+                    # the same rule, the target instead of the /etc name
+                    expected = line.replace(etc, target, 1)
+                    with self.subTest(profile=rel, rule=line):
+                        self.assertIn(expected, lines,
+                                      "%s grants %s, but not %s, the name AppArmor checks (the link's target)"
+                                      % (rel, line, expected))
+        # not vacuous: the /etc grants the profiles carry, so a missing target fails above rather than passing
+        # with no rule to check
+        self.assertIn("/etc/regalia-kms", granted)
+        self.assertIn("/etc/resolv.conf", granted)
+
+
 class Parses(unittest.TestCase):
     """apparmor_parser compiles the profile without loading it. No AppArmor kernel is needed, so none is proven."""
 
