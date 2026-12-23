@@ -3120,10 +3120,10 @@ class Cluster:
            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
         issue("collector", "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
         issue("shipper", "extendedKeyUsage=clientAuth\n")
-        ship = d / "ship"                             # as /etc/regalia/audit-ship (the shipper's unit names 0640 root:regalia-audit-ship): only the shipper's user reads them, through its group
-        ship.mkdir(mode=0o750)
-        shutil.chown(ship, "root", "regalia-audit-ship")
-        for source, target, mode in (("shipper.pem", "client.crt", 0o640), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o640)):
+        ship = d / "ship"                             # as AUDIT-COLLECTOR.md lays out /etc/regalia/audit-ship: 0755 root's, so the non-root prune units reach it
+        ship.mkdir(mode=0o755)
+        shutil.chown(ship, "root", "root")
+        for source, target, mode in (("shipper.pem", "client.crt", 0o644), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o644)):
             shutil.copy(d / source, ship / target)
             shutil.chown(ship / target, "root", "regalia-audit-ship")
             os.chmod(ship / target, mode)
