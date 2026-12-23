@@ -3163,10 +3163,12 @@ class Cluster:
                 raise RuntimeError("audit=True needs REGALIA_AUDIT_BIN naming a directory with %s" % binary)
         d = self.audit_dir = self.work / "audit"
         d.mkdir(mode=0o711)                        # 0711: the regalia-audit-ship user reaches its binary and head files through it, and reads only in them
+        os.chmod(d, 0o711)                         # whatever the umask: a mkdir's mode takes the process's, and a 0027 one would make it 0710
         # the binaries as a host installs them: root's, 0755, where the shipper's user can reach them. Built under a
         # runner's home (0750), regalia-audit-ship could not even execute its own binary (#355's CI: status 203/EXEC)
         bin_dir = d / "bin"
         bin_dir.mkdir(mode=0o755)
+        os.chmod(bin_dir, 0o755)                   # whatever the umask: the shipper executes its binary from here by the other's bits
         for binary in ("regalia-audit-ship", "regalia-audit-collector"):
             shutil.copy(self.audit_bin / binary, bin_dir / binary)
             os.chmod(bin_dir / binary, 0o755)
@@ -3185,10 +3187,11 @@ class Cluster:
            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
         issue("collector", "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
         issue("shipper", "extendedKeyUsage=clientAuth\n")
-        ship = d / "ship"                             # as /etc/regalia/audit-ship (the shipper's unit names 0640 root:regalia-audit-ship): only the shipper's user reads them, through its group
-        ship.mkdir(mode=0o750)
-        shutil.chown(ship, "root", "regalia-audit-ship")
-        for source, target, mode in (("shipper.pem", "client.crt", 0o640), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o640)):
+        ship = d / "ship"                             # as AUDIT-COLLECTOR.md lays out /etc/regalia/audit-ship: 0755 root's, so the non-root prune units reach it
+        ship.mkdir(mode=0o755)
+        os.chmod(ship, 0o755)                      # whatever the umask: the non-root prune units pass it by the other's x to read the certificate
+        shutil.chown(ship, "root", "root")
+        for source, target, mode in (("shipper.pem", "client.crt", 0o644), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o644)):
             shutil.copy(d / source, ship / target)
             shutil.chown(ship / target, "root", "regalia-audit-ship")
             os.chmod(ship / target, mode)
