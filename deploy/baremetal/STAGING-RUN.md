@@ -342,7 +342,7 @@ serial**, privately, before anything is written to it.
 *Duration:* 15 min. *STOP:* no `/sys/firmware/efi`; a required tool missing with no fix; the target disk not
 nameable by serial (`install-host.sh` refuses a disk that reports none).
 
-**2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set) and the clean
+**2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set: `~/staging-build/staging-artifacts` only, never all of `~/staging-build`, which also holds the root key and the TEST lockout value) and the clean
 checkout at the recorded commit over the owner's transfer path (section 0). In the set, first `sha256sum TEST-manifest.json` against the recorded value (section 1.5): STOP here if
 it differs. Then every install input, the Secure Boot certificate included, and `rootfs/TEST-rootfs.tar` (not an install
 input, but the source of section 2.5's group numbers), against its digest in that manifest — not against
@@ -858,7 +858,7 @@ record but the private run record):**
 - **Physical access:** the console (serial or iLO console), the iLO with virtual-media and power control,
   and RBSU at the keyboard. The BMC (iLO) account the owner uses must allow power and virtual media on the
   staging host; what it cannot do is a console action.
-- **The set:** the section-1 directory with `TEST-manifest.json` and `TEST-checksums.txt`, `keys/TEST-secure-boot.crt`
+- **The set:** `~/staging-build/staging-artifacts` only (never all of `~/staging-build`), with `TEST-manifest.json` and `TEST-checksums.txt`, `keys/TEST-secure-boot.crt`
   for the db enrol (section 2.6), and the clean checkout at the recorded commit (sections 0, 2.3).
 - **Their own credentials, typed by them, at the console or the token prompt, never read by any tool, log or
   record:** the throwaway LUKS installer passphrase (twice at the install, `install-host.sh:242-244`, and at
