@@ -460,7 +460,45 @@ active only if the section-1.6 TEST config satisfied the daemon; if it failed, i
 that is expected until section 2.8. *Duration:* 5 min.
 *STOP:* nftables not active (`journalctl -u nftables --no-pager` names the ruleset's fault); the sshd unit
 failed (`journalctl -u regalia-staging-sshd --no-pager` names the refused key or drop-in — fix the staged
-file, reboot, do not weaken the check).
+file, reboot — the restarted host comes back to section 2.7a first — do not weaken the check).
+
+**2.7a The TPM lockout policy, set and verified, before the first unattended boot (owner).** The TPM was
+cleared at 2.1, so it now sits at the vendor's default dictionary-attack limits: a boot that ends without a
+clean TPM shutdown after a protected use costs one counted try, and at a default limit a run of power cuts
+locks the host out of its own unlock (the policy's own why, `tpm-lockout.sh`'s header; README section 4,
+step 0). The step runs on the booted host, not the live ISO: the script's own requirements — root,
+`tpm2_getcap`, `tpm2_dictionarylockout`, `tpm2_changeauth`, the TPM resource manager — are the image's
+(`image/packages.txt:44-45`), and the image carries the script itself, under `/usr/lib/regalia-kms/deploy`
+(`build-rootfs.sh:324`); the live ISO carries no tpm2 tools at all (2.2's check has none of them). It is
+the first thing done on the host, before anything reboots it: the first boot (2.6) is the only attended
+boot — the owner is at the console through it — and no boot before it ever used a TPM protected key (the
+live ISO holds no TPM-sealed credential), so the first unattended boot — the first one that can end unclean
+without the owner acting on it — is the first reboot. On the host (the login is root, 2.7):
+
+```sh
+cd /usr/lib/regalia-kms                      # the image's own copy of the repository
+deploy/baremetal/tpm-lockout.sh --set
+deploy/baremetal/tpm-lockout.sh --status
+```
+
+The TPM has no lockout authorization yet (2.1's clear), so --set asks for a NEW one: the owner types the
+TEST lockout authorization, hidden, twice — the two entries are compared before anything reaches the TPM.
+It is a ceremony secret: generated and escrowed with the others, typed from the escrow, never stored on
+the host (`tpm-lockout.sh:25`; README section 4, step 0). It never reaches argv or the environment of any
+command (the script gives it to the tools on their standard input, `tpm-lockout.sh:26`), is never written
+to a file on the host, and is never typed into the run record (section 4: the owner's credentials are
+"never read by any tool, log or record"). If the settings drift later, --set gets ONE attempt at the
+existing authorization, and a wrong one blocks the lockout hierarchy for a day: the value is read from the
+escrow, never guessed (`tpm-lockout.sh:30`).
+*Expected:* --set's `TPM LOCKOUT SETTINGS` block with `failed tries before lockout : 32   (policy 32)`,
+`seconds for a try to heal   : 600   (policy 600)` and `lockout-hierarchy recovery  : 86400 s   (policy
+86400)` and `lockout authorization set   : yes`; then --status the same block and exit 0. Record the
+`failed tries counted now` line: 0 unless 2.6's boot ended unclean — that is expected and recorded, not a
+STOP.
+*Duration:* 5 min. *STOP:* a refusal line from --set (the two entries differ, a value with a space or a
+non-printable, or the TPM refused — nothing was changed: fix the cause and run --set again, with the
+escrow's value, never a guess); a non-zero exit from --status; any of the three values not 32 / 600 / 86400;
+the authorization not set; in lockout.
 
 **2.8 The TEST config and the firewall, then the KMS.** If section 2.5 did not already stage
 `/var/lib/regalia-etc/regalia-kms/config.json`, the KMS's own files the config names (the registry, the RBAC
@@ -737,7 +775,8 @@ record but the private run record):**
 - **Their own credentials, typed by them, at the console or the token prompt, never read by any tool, log or
   record:** the throwaway LUKS installer passphrase (twice at the install, `install-host.sh:242-244`, and at
   every later console unlock, sections 2.6 and 3.8); the operator's SSH private key (the staging sshd); any
-  bench token's PIN (section 2.9). The passphrase is throwaway: it is replaced by the recovery key and wiped
+  bench token's PIN (section 2.9); the TEST TPM lockout authorization (2.7a, typed from the escrow, never
+  recorded). The passphrase is throwaway: it is replaced by the recovery key and wiped
   (README section 3) once the host has a peer path — on single-node staging the replacement is the exit of
   this run, not a step in it.
 - **The per-host TEST inputs of section 1.6**, made off-box: the staging SSH host key pair (with the
@@ -749,7 +788,9 @@ record but the private run record):**
 **What the owner does, at the machine, in order:** naming the staging host before the day (1.7), the host
 check with a second reader (2.0), the firmware (2.1), the live-ISO preflight (2.2), the copy and verify (2.3),
 the host and disk check with a second reader, then the disk erasure (2.3a), the install (2.4, passphrase typed), the /var staging (2.5), the db enrol and first boot
-(2.6, passphrase typed), the evidence of sections 2.7-2.9 and 3.1-3.7 on the installed host, its
+(2.6, passphrase typed), the staging sshd access and first-boot unit state (2.7), the TPM lockout policy
+set and verified before the first unattended boot (2.7a, the TEST lockout authorization typed from the
+escrow, never recorded), the evidence of sections 2.8-2.9 and 3.1-3.7 on the installed host, its
 output saved, then the power-off and the offline journal read from the live ISO (3.8, passphrase typed), and the private recording of every
 host-specific value (serials, addresses, PCRs, the machine ID, the digests of section 3.4).
 
@@ -776,9 +817,19 @@ host-specific value (serials, addresses, PCRs, the machine ID, the digests of se
 - **Drivers on other hosts.** Section 3.6 proves the modules the initrd carries cover this host's storage
   and NICs after switch-root; a gap found is recorded for resolution before hardware acceptance, and other
   Gen9 hosts' inventories are not established by one host.
-- **Behaviour the run does not exercise:** power-cut and TPM lockout behaviour (README section 4, #57),
-  kernel updates on the A/B slots (KERNEL-UPDATE.md), and the audit collector's receipts (the prune
-  instances judge against staged TEST inputs, section 3.3).
+- **The hand-run recount (bead regalia-kms-q6hy, not merged).** Until it is, nobody runs the recount
+  tool by hand on a DL360: run as root it takes the sync's heartbeat-counter lock and never hands it back
+  (the issue's own words), and if it creates the lock first (root:root 0600), regalia-sync is refused it
+  and cannot accept heartbeats. If a recount is truly needed, the operator stops the sync, runs it, and —
+  before regalia-sync starts again — checks the owner of
+  `/var/lib/regalia-sync/heartbeat-counter.lock` (the sync's state directory, `regalia-sync.service:29`;
+  the lock the counter takes, `node.py:765`; the e2e's own unit writes the same path,
+  `e2e/node-units-systemd.py:505`), and STOPs if it is not the sync's user (`regalia-sync`,
+  `regalia-sync.service:21`).
+- **Behaviour the run does not exercise:** power-cut and TPM lockout behaviour (README section 4, #57; the
+  policy itself is set and verified at 2.7a, and the DL360's own behaviour under real power cuts is the
+  PoC the README names), kernel updates on the A/B slots (KERNEL-UPDATE.md), and the audit collector's
+  receipts (the prune instances judge against staged TEST inputs, section 3.3).
 
 **Commands this run sheet names that are not on main** (each marked **[NOT ON MAIN]** above): the staging
 per-host installer (the /var staging of 2.5 — "stage-perhost" is referenced by the staging units' comments,

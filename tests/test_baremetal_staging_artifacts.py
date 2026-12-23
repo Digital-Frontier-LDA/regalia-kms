@@ -5,7 +5,9 @@ network): the test holds the SCRIPT'S STRUCTURE. It calls the same builders e2e/
 for the UKI); it refuses, by its own extracted check, a UKI whose usrhash is not the rootfs record's root hash;
 and it writes the manifest its extracted writer writes, with the sha256 of every file and the usrhash. Nothing it
 makes may be mistaken for a production image or key: every file carries TEST in its name, the manifest is marked
-test_only and names the TEST certificates, and no option builds another variant."""
+test_only and names the TEST certificates, and no option builds another variant. The staging run sheet's own
+two pinned steps are held the same way, against their text: the TPM lockout policy set and verified before
+the first unattended boot, and the no-hand-run-recount limit until the recount lock fix merges."""
 import hashlib
 import json
 import os
@@ -18,6 +20,7 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "deploy", "baremetal", "image", "build-staging-artifacts.sh")
 QEMU = os.path.join(REPO, "e2e", "unlock-boot-qemu.sh")
+SHEET = os.path.join(REPO, "deploy", "baremetal", "STAGING-RUN.md")
 
 
 def text(path):
@@ -437,6 +440,75 @@ class TheOutCheck(unittest.TestCase):
             proc = self.out_check(out, self.repo)
             self.assertNotEqual(proc.returncode, 0, "an --out inside the checkout must be refused (made=%s)" % make)
             self.assertIn("inside the checkout", proc.stderr)
+
+
+class TheRunSheet(unittest.TestCase):
+    """deploy/baremetal/STAGING-RUN.md's two pinned steps (regalia-kms-dx7.15): the TPM lockout policy, set
+    and verified before the first unattended boot (dx7.15.1), and the no-hand-run-recount limit until the
+    recount lock fix merges (dx7.15.2). Each is pinned to its section, its commands, its values and its
+    STOP: removing a step, moving a value, or losing a gate fails here."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sheet = text(SHEET)
+
+    def section(self, name, *stops):
+        """The sheet's section headed NAME: from its ** line to the next of STOPS."""
+        start = self.sheet.find("\n" + name)
+        self.assertNotEqual(start, -1, "no section headed %r" % name)
+        ends = [self.sheet.find(stop, start + 1) for stop in stops]
+        ends = [end for end in ends if end > start]
+        return self.sheet[start:min(ends) if ends else len(self.sheet)]
+
+    def lockout_step(self):
+        return self.section("**2.7a The TPM lockout", "**2.8 The TEST config", "\n## 3.")
+
+    def test_the_sections_keep_their_order(self):
+        # the lockout step stands after the install and the /var staging, on the booted host, before 2.8
+        for heading in ("**2.4 Install", "**2.5 Stage", "**2.6 First boot", "**2.7 Staging sshd",
+                        "**2.7a The TPM lockout", "**2.8 The TEST config"):
+            self.assertNotEqual(self.sheet.find(heading), -1, "the sheet lost %r" % heading)
+        order = [self.sheet.find(heading) for heading in
+                 ("**2.4 Install", "**2.5 Stage", "**2.6 First boot", "**2.7 Staging sshd",
+                  "**2.7a The TPM lockout", "**2.8 The TEST config")]
+        self.assertTrue(all(first < second for first, second in zip(order, order[1:])),
+                        "the sections moved out of order: %r" % order)
+
+    def test_the_lockout_step_runs_set_then_status(self):
+        step = self.lockout_step()
+        set_at = step.find("deploy/baremetal/tpm-lockout.sh --set")
+        status_at = step.find("deploy/baremetal/tpm-lockout.sh --status")
+        self.assertNotEqual(set_at, -1, "the step never runs --set")
+        self.assertTrue(0 <= set_at < status_at, "the step must run --set, then --status")
+
+    def test_the_lockout_step_stops_unless_the_policy_is_32_600_86400(self):
+        step = self.lockout_step()
+        self.assertIn("32 / 600 / 86400", step, "the policy's values moved")
+        self.assertIn("*STOP:*", step, "the step lost its STOP gate")
+        self.assertIn("--status", step, "the gate is --status's exit, not the operator's read")
+
+    def test_the_lockout_authorization_is_typed_from_the_escrow_never_recorded(self):
+        step = self.lockout_step()
+        self.assertIn("typed from the escrow", step, "the authorization's source moved")
+        self.assertIn("never typed into the run record", step, "the authorization may now be recorded")
+
+    def test_the_lockout_step_has_a_duration(self):
+        self.assertIn("*Duration:*", self.lockout_step(), "every step of the sheet gives a duration")
+
+    def test_the_in_order_summary_names_the_lockout_step(self):
+        start = self.sheet.find("**What the owner does, at the machine, in order:**")
+        self.assertNotEqual(start, -1, "the owner's in-order summary is gone")
+        self.assertIn("2.7a", self.sheet[start:start + 3000], "the summary never reaches the lockout step")
+
+    def test_the_recount_limit_sits_in_the_limits_with_its_lock_path(self):
+        start = self.sheet.find("What this run cannot prove")
+        self.assertNotEqual(start, -1, "section 4's limits are gone")
+        limits = self.sheet[start:]
+        self.assertIn("regalia-kms-q6hy", limits, "the limit lost its issue")
+        self.assertIn("recount", limits)
+        self.assertIn("/var/lib/regalia-sync/heartbeat-counter.lock", limits, "the lock's path moved")
+        self.assertIn("node.py:765", limits, "the lock's construction site moved")
+        self.assertIn("not the sync's user", limits, "the STOP on the lock's owner is gone")
 
 
 if __name__ == "__main__":
