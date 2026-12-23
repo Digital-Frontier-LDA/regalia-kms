@@ -311,13 +311,14 @@ def anchor_lock(membership_path):
     return os.path.join(os.path.dirname(os.path.abspath(membership_path)), "highwater.lock")
 
 
-def hand_back(membership_path, euid=os.geteuid, chown=os.fchown):
+def hand_back(membership_path, euid=os.geteuid, chown=os.fchown, files=None):
     """The membership file and the locks a re-anchor run as root may have made, given back to the owner of the directory
     that holds them (regalia-sync's state directory, enrol._hand_over): written by root, mkstemp's 0600 would leave the
     node's own sync unable to read its chain (#388). Each is opened without following a link and must be a regular file
     with one name (a hard link could name another file: regalia-sync controls the directory's entries), owned by root or
     by the directory's owner already, never a third user's; only one whose owner is not the directory's is changed, and
-    only when root runs this and the directory is not root's. Returns the paths changed."""
+    only when root runs this and the directory is not root's. `files` names other files of the same directory to give back
+    instead of those three, under the same checks (recount.py: the heartbeat counter's lock). Returns the paths changed."""
     directory = os.path.dirname(os.path.abspath(membership_path))
     try:
         owner = os.stat(directory)
@@ -326,7 +327,9 @@ def hand_back(membership_path, euid=os.geteuid, chown=os.fchown):
     if euid() != 0 or owner.st_uid == 0:
         return []
     changed = []
-    for path in (os.path.abspath(membership_path), os.path.abspath(membership_path) + ".lock", anchor_lock(membership_path)):
+    if files is None:
+        files = (os.path.abspath(membership_path), os.path.abspath(membership_path) + ".lock", anchor_lock(membership_path))
+    for path in files:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)      # a pipe is refused below, not waited on
         except FileNotFoundError:
