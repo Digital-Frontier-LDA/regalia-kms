@@ -241,7 +241,19 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
 *Duration:* 30 min. *STOP:* the TEST config fails `-check-config` — fix it off-box; do not carry a config the
 daemon would refuse.
 
+**1.7 Name the staging host (owner).** In the private run record, the owner writes which server is the staging host and
+which disk the image goes on: the server serial number (as the BMC shows it under System Information) and the target
+disk's serial and size. Sections 2.0 and 2.3a compare the machine against these two entries; nothing in the
+installer does yet (bead regalia-kms-kk0p). *Duration:* 5 min. *STOP:* either entry missing — there is nothing to
+compare the machine against on the day.
+
 ## 2. Day 1 (at the machine)
+
+**2.0 Confirm this is the staging host, before anything is changed (manual stop).** Before 2.1 clears the TPM or
+touches a disk, read the server serial number in the BMC (System Information) and compare it with the one recorded
+at 1.7; a second person, or an agent reading the value the operator pastes, confirms the match, and the run record
+says who confirmed. *Expected:* equal, confirmed. *Duration:* 2 min. *STOP:* a difference, an empty serial, or no
+second reader — this may not be the staging host; change nothing on it.
 
 **2.1 Firmware, Secure Boot, TPM 2.0 (console and iLO).** Do the README's two commissioning halves in their
 staging form, README sections 1-2: intake of the used server (update the System ROM and iLO, RBSU restore
@@ -301,8 +313,8 @@ do not install from an unverified set, and do not install from a checkout that i
 regalia-kms-kk0p).** Nothing in `install-host.sh` refuses this set on a production host (see "Not a production
 artifact" above), so the one guard before the disk is written is the operator's own check. At the console, read the
 server's serial number (`cat /sys/class/dmi/id/product_serial`, as root) and the target disk's serial and size
-(`lsblk -d -o NAME,SERIAL,SIZE,MODEL`), and compare both with the staging host and disk the owner named in the private run record before the day
-(and the server serial recorded at 2.1). A second person, or an agent reading the console output the operator pastes,
+(`lsblk -d -o NAME,SERIAL,SIZE,MODEL`), and compare both with the staging host and disk the owner named at 1.7 (the server serial was already
+confirmed at 2.0; this second check is at the console, on the live ISO, just before the disk is written). A second person, or an agent reading the console output the operator pastes,
 confirms the two pairs match before 2.4 starts, and the run record says who confirmed.
 *Expected:* both serials equal the recorded ones, confirmed by a second reader. *Duration:* 2 min. *STOP:* any
 difference, a serial that reads empty, or no second reader — do not run the installer; this may not be the staging
