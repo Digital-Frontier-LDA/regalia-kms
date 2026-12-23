@@ -34,6 +34,8 @@ ROOTHASH = "818f19df2e16917a9a05f54eb356a77a324ba0029a772d45e5bca8fd87a5cfd3"
 # the production CN that follows a first CN=TEST in the escaping tests. Kept apart from it: written as one literal, the
 # subject reads as a credential to the secret scanner (.gitleaks.toml: compose, never allowlist)
 PRODUCTION_CN = ",CN=regalia-kms secure-boot key"
+# ... and the TEST CN that follows a first, production CN, kept apart from it for the same reason
+TEST_CN = ",CN=TEST secure-boot key"
 
 
 def uuid_half(half):
@@ -210,6 +212,40 @@ class TheMarker(unittest.TestCase):
         doc["test_certificates"] = {"keys/TEST-secure-boot.crt": "O=staging\\\\\\,CN=TEST secure-boot key" + PRODUCTION_CN}
         proc = self.check(json.dumps(doc))
         self.assertEqual(proc.returncode, 0, "an escaped backslash followed by an escaped comma was split as a separator: %s" % (proc.stdout + proc.stderr))
+
+    def test_any_cn_that_says_test_contradicts_a_production_marker_as_the_signer_judges_it(self):
+        # a subject may carry more than one CN: the marker's check and uki.py's signer say TEST of the same subjects
+        first = "CN=regalia-kms secure-boot key"
+        for subject, says in ((first + TEST_CN, True),
+                              ("CN=TEST secure-boot key" + PRODUCTION_CN, True),
+                              (first + "+" + TEST_CN[1:], True),
+                              (first + ",O=staging" + TEST_CN, True),
+                              (first + PRODUCTION_CN + TEST_CN, True),
+                              ("CN=" + TEST_CN, True),
+                              (first + "\\\\" + TEST_CN, True),
+                              (first + "\\" + TEST_CN, False),
+                              (first + "\\\\\\" + TEST_CN, False),
+                              (first + TEST_CN.replace("TEST", "TESTNET"), False),
+                              (first + PRODUCTION_CN + ",O=TEST site", False)):
+            with self.subTest(subject=subject):
+                proc = self.check(json.dumps(marker_doc(False, subjects={"keys/TEST-secure-boot.crt": subject})))
+                shown = proc.stdout + proc.stderr
+                if says:
+                    self.assertNotEqual(proc.returncode, 0, "a marker that says production beside a TEST certificate passed: %r" % (subject,))
+                    self.assertIn("contradicts itself", shown)
+                else:
+                    self.assertEqual(proc.returncode, 0, "a production marker was refused for a subject that does not say TEST: %s" % shown)
+                self.assertIs(uki.says_test(subject), says)
+
+    def test_a_test_marker_may_name_a_certificate_whose_second_cn_says_test(self):
+        # the same judgement on the TEST set's side: the certificate is a TEST one, so the marker is not malformed ...
+        subjects = {"keys/TEST-secure-boot.crt": "CN=regalia-kms secure-boot key" + TEST_CN}
+        proc = self.check(json.dumps(marker_doc(True, subjects=subjects)), staging=1)
+        self.assertEqual(proc.returncode, 0, "a certificate whose second CN says TEST was not taken as a TEST one: %s" % (proc.stdout + proc.stderr))
+        # ... and the set still installs only with --staging
+        proc = self.check(json.dumps(marker_doc(True, subjects=subjects)))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--staging", proc.stdout + proc.stderr)
 
 
 class TheWiring(unittest.TestCase):
