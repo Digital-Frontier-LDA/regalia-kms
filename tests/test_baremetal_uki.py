@@ -44,11 +44,15 @@ def uuid(half):
     return "-".join((half[:8], half[8:12], half[12:16], half[16:20], half[20:]))
 
 
-def usr_record(roothash=USRHASH, **usr):
-    """build-rootfs.sh's rootfs-build.json, the fields uki.py reads: "usr", its root hash and the PARTUUIDs its halves."""
+def usr_record(roothash=USRHASH, variant=None, **usr):
+    """build-rootfs.sh's rootfs-build.json, the fields uki.py reads: "usr", its root hash and the PARTUUIDs its
+    halves, and the variant the build says (build-rootfs.sh --variant: its record's "variant")."""
     fields = {"roothash": roothash, "usr_partuuid": uuid(roothash[:32]), "usr_verity_partuuid": uuid(roothash[32:])}
     fields.update(usr)
-    return json.dumps({"schema": "regalia.rootfs-build/v1", "commit": "ab" * 20, "usr": fields}).encode()
+    record = {"schema": "regalia.rootfs-build/v1", "commit": "ab" * 20, "usr": fields}
+    if variant is not None:
+        record["variant"] = variant
+    return json.dumps(record).encode()
 
 
 def pe(sections, virtual=None, addresses=None, size_of_image=None):
@@ -187,8 +191,11 @@ def write_inventory(data, directory):
 
 
 def setUpModule():
-    """The TEST keys, once for the module: three signing keys, a fourth, one too large and one that is not RSA.
-    And the inventory the fixture's initrd is reviewed against, in place of the reviewed image's (#198)."""
+    """The signing keys, once for the module: three, a fourth, one too large and one that is not RSA. The
+    fixture's build is a production one, and uki.py sign refuses a TEST certificate on it (regalia-kms-kk0p):
+    the fixture's certificates carry production subjects, and the three roles' keys are made a second time with
+    the staging build's TEST subjects ("CN=TEST <role> key, not for production"), for the refusal tests. And the
+    inventory the fixture's initrd is reviewed against, in place of the reviewed image's (#198)."""
     global KEYS
     KEYS = tempfile.mkdtemp()
     unittest.addModuleCleanup(shutil.rmtree, KEYS, True)
@@ -200,7 +207,9 @@ def setUpModule():
         key = os.path.join(KEYS, name)
         run("genrsa", "-out", key + ".key", str(bits))
         run("rsa", "-in", key + ".key", "-pubout", "-out", key + ".pub")
-        run("req", "-new", "-x509", "-key", key + ".key", "-out", key + ".crt", "-subj", "/CN=TEST %s key, not for production/" % name, "-days", "30")
+        run("req", "-new", "-x509", "-key", key + ".key", "-out", key + ".crt", "-subj", "/CN=regalia-kms %s key/" % name, "-days", "30")
+        if name in ("initrd", "system", "secure_boot"):
+            run("req", "-new", "-x509", "-key", key + ".key", "-out", key + ".test.crt", "-subj", "/CN=TEST %s key, not for production/" % name, "-days", "30")
     run("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", os.path.join(KEYS, "ec.key"))
     run("pkey", "-in", os.path.join(KEYS, "ec.key"), "-pubout", "-out", os.path.join(KEYS, "ec.pub"))
 
@@ -364,6 +373,11 @@ class Case(unittest.TestCase):
         keys = {role: (self.key(role, "key"), self.key(role, "crt")) for role in ("initrd", "system", "secure_boot")}
         keys.update(change)
         return keys
+
+    def test_signing_keys(self):
+        """The same three keys, their certificates saying TEST (the staging build's subject): for the refusal
+        tests. The keys are the record's and the image's; only the certificates' word changes."""
+        return {role: (self.key(role, "key"), self.key(role, "test.crt")) for role in ("initrd", "system", "secure_boot")}
 
     def sign(self, record=None, keys=None, source="file", inputs=None, second=None):
         record = record or self.build()
@@ -1005,6 +1019,54 @@ class Hardening(Case):
         os.symlink(os.path.join(self.d, "elsewhere.json"), os.path.join(self.out, "image-7.record.json"))
         self.refused("already exists: nothing is overwritten", self.build)
         self.assertFalse(os.path.exists(os.path.join(self.d, "elsewhere.json")))
+
+
+class TestKeys(Case):
+    """A TEST key signs only the staging variant (regalia-kms-kk0p): the certificates say so in their subjects
+    (the staging build makes them "CN=TEST <role> key, not for production"), and the staging variant is what the
+    build itself says — regalia.staging=1 on the measured command line, once, and "variant": "staging" in the
+    /usr record. A production build with a TEST key is refused at signing, before anything is written; the
+    refusal rests on the certificates' subjects, not on the files' names."""
+
+    def test_a_test_key_is_refused_on_a_production_build(self):
+        record = self.build()
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=self.test_signing_keys())
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")), "a refused signing wrote an image")
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.signed.json")), "a refused signing wrote a record")
+
+    def test_a_test_key_signs_the_staging_variant(self):
+        inputs = dict(self.inputs,
+                      cmdline=self.write("cmdline-staging", (BASE + " regalia.staging=1\n").encode()),
+                      usr_record=self.write("usr-record-staging", usr_record(variant="staging")))
+        record = self.build(inputs=inputs)
+        signed = self.sign(record, keys=self.test_signing_keys(), inputs=inputs)
+        self.assertIn("signed", signed)
+
+    def test_the_staging_variant_is_both_words_not_either(self):
+        # only the command line's word: the /usr record is not the staging variant
+        inputs = dict(self.inputs, cmdline=self.write("cmdline-staging", (BASE + " regalia.staging=1\n").encode()))
+        record = self.build(inputs=inputs, name="only-the-word")
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=self.test_signing_keys(), inputs=inputs)
+        # only the record's variant: the measured command line has no staging word
+        inputs = dict(self.inputs, usr_record=self.write("usr-record-staging", usr_record(variant="staging")))
+        record = self.build(inputs=inputs, name="only-the-variant")
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=self.test_signing_keys(), inputs=inputs)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "only-the-word.efi")))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "only-the-variant.signed.json")))
+
+    def test_the_refusal_rests_on_the_certificates_not_their_names(self):
+        record = self.build()
+        # the TEST certificates renamed to production names: the subject still says TEST, and the refusal stands
+        renamed = {}
+        for role in ("initrd", "system", "secure_boot"):
+            renamed[role] = (self.key(role, "key"), self.write(role + "-signing.crt", uki.read(self.key(role, "test.crt"))))
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=renamed)
+        # ... and a production certificate renamed to a TEST name signs: the name is not the word
+        production = {}
+        for role in ("initrd", "system", "secure_boot"):
+            production[role] = (self.key(role, "key"), self.write("TEST-" + role + "-named.crt", uki.read(self.key(role, "crt"))))
+        signed = self.sign(record, keys=production)
+        self.assertIn("signed", signed)
 
 
 class Verify(Case):

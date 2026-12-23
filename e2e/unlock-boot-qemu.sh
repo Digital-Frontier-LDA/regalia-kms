@@ -7,7 +7,8 @@
 #
 # A Debian 13 guest in QEMU (KVM when the machine has it) under UEFI (OVMF), with a software TPM as its
 # TPM. MEASURED BOOT: the guest boots a unified kernel image built and signed by deploy/baremetal/uki.py
-# (TEST keys made here), whose initrd is built REPRODUCIBLY by deploy/baremetal/initrd/build-initrd.sh (#248:
+# (TEST keys made here, their certificates not saying so: uki.py sign refuses a TEST certificate on a build that
+# is not the staging variant), whose initrd is built REPRODUCIBLY by deploy/baremetal/initrd/build-initrd.sh (#248:
 # the archive snapshot of the guest, dracut with the module deploy/baremetal/initrd/dracut/90regalia-unlock,
 # the client compiled by the builder) and is the same for every host; here with --e2e, so with one test-only dracut module
 # more (e2e/lib/boot-initrd: the recorder whose REGALIA-E2E-NOSHELL line every boot must show). Its disk is laid out by
@@ -347,12 +348,14 @@ json.dump(record, sys.stdout, indent=1, sort_keys=True)
 PY
 fi
 
-echo "### the unified kernel image, built and signed by deploy/baremetal/uki.py with TEST keys"
+echo "### the unified kernel image, built and signed by deploy/baremetal/uki.py"
 mkdir "$W/keys"
 for k in initrd system secure-boot; do
   openssl genrsa -out "$W/keys/TEST-$k.key" 2048 2>/dev/null
   openssl rsa -in "$W/keys/TEST-$k.key" -pubout -out "$W/keys/TEST-$k.pub" 2>/dev/null
-  openssl req -new -x509 -key "$W/keys/TEST-$k.key" -out "$W/keys/TEST-$k.crt" -subj "/CN=TEST $k key, not for production/" -days 30 2>/dev/null
+  # the guest's images are production builds, and uki.py sign refuses a TEST certificate on one (regalia-kms-kk0p):
+  # the certificates' subjects say so, and these stand-ins for the production signing keys do not
+  openssl req -new -x509 -key "$W/keys/TEST-$k.key" -out "$W/keys/TEST-$k.crt" -subj "/CN=regalia-kms $k key/" -days 30 2>/dev/null
 done
 mkdir -p "$ROOT/tmp/uki/src" "$ROOT/tmp/uki/out"
 # #266: uki.py builds and signs only from a clean checkout at the commit the initrd was built from, and holds the
@@ -473,9 +476,11 @@ echo "### the disk, as install-host.sh lays out a host's (#61 K61V-4, its test m
 truncate -s 14G "$W/disk.img"
 LOOP="$(losetup --find --show --partscan "$W/disk.img")"
 mkdir "$W/install"
+# the set's marker, as install-host.sh now requires it (regalia-kms-kk0p): this set is a production one
+printf '{"test_only": false}\n' > "$W/manifest.json"
 printf '%s\n' "$RECOVERY" | REGALIA_INSTALL_TEST=1 deploy/baremetal/image/install-host.sh --disk "$LOOP" --usr "$W/usr-a/usr.erofs" \
   --usr-verity "$W/usr-a/usr.verity" --rootfs-record "$W/usr-a/rootfs-build.json" --uki "$W/e2e.efi" --uki-record "$W/e2e.record.json" \
-  --out "$W/install" > "$W/install.log" 2>&1 || { cat "$W/install.log"; echo "unlock-boot-qemu: install-host.sh refused the guest's disk"; exit 2; }
+  --manifest "$W/manifest.json" --out "$W/install" > "$W/install.log" 2>&1 || { cat "$W/install.log"; echo "unlock-boot-qemu: install-host.sh refused the guest's disk"; exit 2; }
 cat "$W/install.log"
 PART="${LOOP}p6"
 for _ in $(seq 1 50); do [ -b "$PART" ] && break; sleep 0.1; done

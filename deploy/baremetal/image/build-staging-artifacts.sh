@@ -52,8 +52,9 @@
 #
 # LIMITATIONS: as the builders' (their headers): network at the pinned snapshot, an unsigned build record, checked
 # once and used later. The staging variant is a STAGING-ONLY image (deploy/baremetal/imagevariant.py refuses a
-# production build that holds any of it); never install this set on a production host: install-host.sh reads neither the
-# name nor the marker and would write it (STAGING-RUN.md, "Not a production artifact", says what does refuse it).
+# production build that holds any of it); never install this set on a production host: install-host.sh reads the
+# set's marker (its manifest) and refuses the TEST set without --staging (regalia-kms-kk0p; STAGING-RUN.md,
+# "Not a production artifact", says what does refuse it).
 
 set -euo pipefail
 umask 022
@@ -157,7 +158,9 @@ python3 -BEs -m deploy.baremetal.bootpins unpack linux "$OUT/linux.deb" "$OUT/li
 python3 -BEs -m deploy.baremetal.bootpins fetch stub "$OUT/stub.deb"
 python3 -BEs -m deploy.baremetal.bootpins unpack stub "$OUT/stub.deb" "$OUT/stub"
 
-# 4. the TEST keys, the way e2e/unlock-boot-qemu.sh:352-356 makes its own: one RSA-2048 key per role, named TEST
+# 4. the TEST keys: one RSA-2048 key per role, self-signed, their certificates' subjects saying TEST, not for
+#    production (uki.py sign takes these subjects only for the staging variant: this build is it, and the e2e
+#    jobs' stand-ins for the production signing keys do not say so)
 mkdir -p "$OUT/keys"
 for k in initrd system secure-boot; do
   openssl genrsa -out "$OUT/keys/TEST-$k.key" 2048 2>/dev/null
@@ -297,4 +300,4 @@ say "  UKI       $NAME.efi $UKI_SHA"
 SB_SHA=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["signed"]["secure_boot_cert_sha256"])' "$OUT/uki/$NAME.signed.json")
 say "  SB cert   sha256 $SB_SHA (the record's; the operator appends the certificate itself to db)"
 say "  manifest  $OUT/TEST-manifest.json; install inputs check with: cd $OUT && sha256sum -c TEST-checksums.txt"
-say "next, on the staging host: deploy/baremetal/image/install-host.sh (STAGING-RUN.md, day 1)"
+say "next, on the staging host: deploy/baremetal/image/install-host.sh --staging --manifest $OUT/TEST-manifest.json (STAGING-RUN.md, day 1)"

@@ -6,6 +6,9 @@ record of what it will measure, and signed in a separate step by keys that are o
     python3 -Es -m deploy.baremetal.uki sign    INPUTS --record DIR/NAME.record.json --second-record OTHER/NAME.record.json --out DIR
                                             --initrd-key K --initrd-cert C --system-key K --system-cert C
                                             --secure-boot-key K --secure-boot-cert C [--key-source file|engine:pkcs11]
+                                            (a TEST key — a certificate whose subject says CN=TEST — signs only the staging
+                                             variant: regalia.staging=1 on the measured command line and "variant": "staging" in the /usr
+                                             record; a production build is refused at signing, before anything is written)
     python3 -Es -m deploy.baremetal.uki verify  --image IMAGE --record RECORD --initrd-pub P --system-pub P --secure-boot-cert C
     python3 -Es -m deploy.baremetal.uki set     --record RECORD --label LABEL --tpm-firmware-version HEX --pcrs FILE
                                             --esp ROOT [--credentials-record OUT]
@@ -320,6 +323,14 @@ def public_key(pem, what, run=subprocess.run, tools=TOOLS):
     require(re.search(r"^Exponent: 65537 \(0x10001\)$", text, re.M) is not None, "%s's exponent is not 65537: a TPM loads no other" % what)
     der = _run(run, [tools["openssl"], "rsa", "-pubin", "-RSAPublicKey_out", "-outform", "der"], "reading %s" % what, input=pem)
     return sha256(der), pem
+
+
+def certificate_subject(pem, what, run=subprocess.run, tools=TOOLS):
+    """The certificate's subject, RFC 2253, as `openssl x509 -noout -subject -nameopt RFC2253` shows it: what
+    the key calls itself. The staging build's TEST certificates say TEST there ("CN=TEST …"); a file's name
+    says nothing, and is read by no check in this module."""
+    shown = _run(run, [tools["openssl"], "x509", "-noout", "-subject", "-nameopt", "RFC2253"], "reading the subject of %s" % what, input=pem)
+    return shown.decode("ascii", "replace").strip().removeprefix("subject=").strip()
 
 
 def cmdline_text(raw):
@@ -1736,6 +1747,34 @@ def _offline_key(fd, fingerprint, role, opened, run, tools):
     return "/dev/fd/%d" % opened[-1]
 
 
+TEST_CERT_PREFIX = "CN=TEST "           # the staging build's TEST certificates say so in their subject
+STAGING_VARIANT_WORD = "regalia.staging=1"    # the staging variant's own kernel word, always on its measured command line
+
+
+def check_signing_keys(subjects, cmdline, usr_record_raw):
+    """The signer's check of the three certificates: a TEST key signs only the staging variant (regalia-kms-kk0p).
+    `subjects`: the certificates' subjects, as `certificate_subject` reads them; a subject that begins CN=TEST is
+    a TEST key, by its own word, never by its file's name. The staging variant is what the build itself says, in
+    the two places the staging build always writes: regalia.staging=1 on the measured command line, once, and
+    "variant": "staging" in the /usr record (build-rootfs.sh's). A production build signed with a TEST key is the
+    one image that could be taken for the real one: refused here, before anything is written. A production
+    certificate is not judged here: the build's own checks decide it."""
+    values = subjects.values() if isinstance(subjects, dict) else subjects
+    if not any(isinstance(subject, str) and subject.startswith(TEST_CERT_PREFIX) for subject in values):
+        return
+    words = cmdline.split() if isinstance(cmdline, str) else []
+    require(words.count(STAGING_VARIANT_WORD) == 1,
+            "a TEST key signs only the staging variant: the command line does not carry %s, once (it carries %s): nothing is signed"
+            % (STAGING_VARIANT_WORD, " ".join(w for w in words if w == STAGING_VARIANT_WORD) or "none"))
+    try:
+        record = json.loads(usr_record_raw)
+        variant = record.get("variant") if isinstance(record, dict) else None
+    except (TypeError, ValueError):
+        variant = None
+    require(variant == "staging",
+            "a TEST key signs only the staging variant: the /usr record says %r, not staging: nothing is signed" % (variant,))
+
+
 def sign(inputs, record, keys, source, out_dir, run=subprocess.run, tools=TOOLS, second_record=None, report=None, inventory=None,
          key_provenance=None, key_fds=None):
     """_signed, with every key descriptor of `key_fds` closed when it returns: those it read (keyfd.read closes each) and
@@ -1789,6 +1828,11 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
         require(inputs.get(key) and sha256(read(inputs[key])) == entry["sha256"], "the input --%s is not the one the record was built from"
                 % key.replace("_", "-"))
     require(set(k for k in INPUTS if inputs.get(k)) == set(record["inputs"]), "the inputs given are not the record's set of inputs")
+    # the certificates' own word, before anything is written: a TEST key (its subject says so) signs only the
+    # staging variant; a production build signed with a TEST key is the confusable one (regalia-kms-kk0p)
+    subjects = {role: certificate_subject(read(keys[role][1], 65536), "the %s certificate" % role.replace("_", " "), run, tools)
+                for role in keys}
+    check_signing_keys(subjects, record["cmdline"], read(inputs["usr_record"]))
     name, uname = record["name"], record["uname"]
     os.makedirs(out_dir, exist_ok=True)
     for path in (os.path.join(out_dir, name + ".efi"), os.path.join(out_dir, name + ".signed.json")):

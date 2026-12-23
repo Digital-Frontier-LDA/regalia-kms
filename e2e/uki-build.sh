@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # uki-build.sh — the boot image of a KMS host, built, signed and replayed on a software TPM.
 # regalia-kms#57. The tools are real (ukify, systemd-measure, sbsign, OpenSSL's pkcs11 engine, systemd-creds,
-# swtpm); the keys are TEST keys made here and named as such; nothing is booted.
+# swtpm); the keys are named TEST as the files they are, their certificates not saying so (uki.py sign refuses a
+# TEST certificate — one whose subject says so — on a build that is not the staging variant); nothing is booted.
 #
 #   e2e/uki-build.sh
 #
@@ -134,7 +135,9 @@ printf 'ID=debian\nVERSION_ID=13\nPRETTY_NAME="Regalia KMS host (TEST image)"\n'
 for k in initrd system secure-boot other; do
   openssl genrsa -out "$W/TEST-$k.key" 2048 2>/dev/null
   openssl rsa -in "$W/TEST-$k.key" -pubout -out "$W/TEST-$k.pub" 2>/dev/null
-  openssl req -new -x509 -key "$W/TEST-$k.key" -out "$W/TEST-$k.crt" -subj "/CN=TEST $k key, not for production/" -days 30 2>/dev/null
+  # this image is a production build, and uki.py sign refuses a certificate that says TEST on one (regalia-kms-kk0p):
+  # the stand-ins for the production signing keys do not say so; their files are named TEST as the files they are
+  openssl req -new -x509 -key "$W/TEST-$k.key" -out "$W/TEST-$k.crt" -subj "/CN=regalia-kms $k key/" -days 30 2>/dev/null
 done
 IN=(--linux "$LINUX" --initrd "$W/initrd" --cmdline "$W/cmdline" --os-release "$W/os-release" --uname "$UNAME" --stub "$STUB" --pcrpkey "$W/TEST-system.pub"
     --initrd-build "$W/initrd-build.json" --root-key "$W/root-key.json" --usr-record "$W/rootfs-build.json")

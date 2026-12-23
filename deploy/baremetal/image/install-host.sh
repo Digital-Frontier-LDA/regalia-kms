@@ -3,7 +3,14 @@
 # volume key (#61: the installer slice, then the dm-verity design of 2026-10-05, its second slice).
 #
 #   sudo deploy/baremetal/image/install-host.sh --disk /dev/sdX --usr usr.erofs --usr-verity usr.verity \
-#        --rootfs-record rootfs-build.json --uki NAME.efi --uki-record NAME.signed.json --out DIR [--wipe] [--no-efi-entry]
+#        --rootfs-record rootfs-build.json --uki NAME.efi --uki-record NAME.signed.json \
+#        --manifest SET-manifest.json --out DIR [--wipe] [--no-efi-entry] [--staging]
+#
+# The set's manifest is its marker: what the set is, said positively by the set itself. The staging build's set
+# (build-staging-artifacts.sh) says "test_only": true and names the TEST certificates' subjects, and it installs
+# only with --staging, the staging run's explicit word on this command line; a production set's marker says
+# "test_only": false. A marker that is missing, unreadable or malformed is refused, never read as production:
+# the TEST set is the one thing a production install must not take (regalia-kms-kk0p).
 #
 # Run as root from a live medium ON the host (a Debian 13 live USB, the iLO's virtual media). The reproducible
 # artifacts are usr.erofs and usr.verity (build-rootfs.sh: /usr as erofs and its dm-verity hash tree, the root hash
@@ -25,7 +32,9 @@
 # The LUKS2 label regalia-root is what the initrd opens before genesis; after it, only the LUKS2 UUID (README.md).
 #
 # In order, refusing at the first failure, nothing written before step 3:
-#   1. the inputs: the UKI's sha256 is its record's signed.image_sha256; rootfs-build.json's "usr" is read whole (the
+#   1. the inputs: the set's marker (its manifest, --manifest) says positively what the set is — test_only true
+#      (the TEST set) installs only with --staging, and a missing, unreadable or malformed marker is refused,
+#      never read as production; then the UKI's sha256 is its record's signed.image_sha256; rootfs-build.json's "usr" is read whole (the
 #      root hash, the two PARTUUIDs, which must BE its halves, the sizes, the sha256s, the verity parameters);
 #      usr.erofs and usr.verity have those sizes and sha256s; then `veritysetup verify` reads every block of
 #      usr.erofs against usr.verity and the root hash. The UKI's signed record must name THIS root hash: its
@@ -63,8 +72,10 @@
 #     initrd, the firmware entry bootnext makes, a tampered block, a wrong usrhash and the A/B slots. Not on a DL360,
 #     and the image has no kernel modules yet (build-rootfs.sh's limitations): a host installed by it does not yet boot
 #     to the KMS by itself.
-#   * NO RELEASE CHECK YET: the inputs are checked against their own build records, which nothing signs. Which
-#     root-committed document names both the /usr image and the UKI is #61's open question 1; until it lands, the
+#   * NO RELEASE CHECK YET: the inputs are checked against their own build records, which nothing signs, and the
+#     set's marker (--manifest) is read but signed by nothing: the set says what it is (test_only, or not), and a
+#     TEST set installs only with --staging (regalia-kms-kk0p), but which root-committed document names both the
+#     /usr image and the UKI is #61's open question 1; until it lands, the
 #     operator compares the printed root hash and UKI digest with the ceremony's.
 #   * /var IS CONFIDENTIAL, NOT INTEGRITY-PROTECTED: LUKS2 keeps it secret, not unaltered (the design's limitation).
 #   * /var's PARTUUID is random: systemd-gpt-auto-generator mounts a var-type partition only if its UUID is derived
@@ -95,7 +106,7 @@ ESP_SIZE=$((1024 * MIB))
 USR_SIZE=$((4096 * MIB))
 USR_VERITY_SIZE=$((128 * MIB))
 VAR_MIN=$((4096 * MIB))
-DISKS=() USR="" USR_VERITY="" ROOTFS_RECORD="" UKI="" UKI_RECORD="" OUT="" WIPE=0 EFI_ENTRY=1
+DISKS=() USR="" USR_VERITY="" ROOTFS_RECORD="" UKI="" UKI_RECORD="" MANIFEST="" OUT="" WIPE=0 EFI_ENTRY=1 STAGING=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --disk) DISKS+=("${2:-}"); shift 2 ;;
@@ -104,8 +115,10 @@ while [ $# -gt 0 ]; do
     --rootfs-record) ROOTFS_RECORD="${2:-}"; shift 2 ;;
     --uki) UKI="${2:-}"; shift 2 ;;
     --uki-record) UKI_RECORD="${2:-}"; shift 2 ;;
+    --manifest) MANIFEST="${2:-}"; shift 2 ;;
     --out) OUT="${2:-}"; shift 2 ;;
     --wipe) WIPE=1; shift ;;
+    --staging) STAGING=1; shift ;;
     --no-efi-entry) EFI_ENTRY=0; shift ;;
     --rootfs) die "--rootfs: rootfs.tar is no longer installed; /usr is the verity image (--usr usr.erofs --usr-verity usr.verity, #61)" ;;
     *) die "unknown argument $1 (see the header)" ;;
@@ -114,7 +127,7 @@ done
 [ "$(id -u)" = 0 ] || die "run as root"
 [ "${#DISKS[@]}" -ge 1 ] || die "--disk is required"
 [ "${#DISKS[@]}" = 1 ] || die "--disk is given once: a mirror (#544) of the verity layout is refused (the same PARTUUIDs on two disks; the header's limitations). Nothing was written"
-for v in USR USR_VERITY ROOTFS_RECORD UKI UKI_RECORD OUT; do [ -n "${!v}" ] || die "--$(tr '[:upper:]_' '[:lower:]-' <<< "$v") is required"; done
+for v in USR USR_VERITY ROOTFS_RECORD UKI UKI_RECORD MANIFEST OUT; do [ -n "${!v}" ] || die "--$(tr '[:upper:]_' '[:lower:]-' <<< "$v") is required"; done
 for t in sfdisk wipefs losetup blockdev cryptsetup veritysetup mkfs.ext4 mkfs.vfat dd python3 lsblk blkid udevadm; do command -v "$t" >/dev/null || die "$t is required"; done
 DISK="${DISKS[0]}"
 [ -b "$DISK" ] || die "$DISK is not a block device"
@@ -128,9 +141,43 @@ if [ "${REGALIA_INSTALL_TEST:-}" = 1 ]; then
 fi
 NAME="$(basename "$UKI" .efi)"
 [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "the UKI's name '$NAME' is not a plain file name"
-for f in "$USR" "$USR_VERITY" "$ROOTFS_RECORD" "$UKI" "$UKI_RECORD"; do [ -f "$f" ] || die "$f is not a file"; done
+for f in "$USR" "$USR_VERITY" "$ROOTFS_RECORD" "$UKI" "$UKI_RECORD" "$MANIFEST"; do [ -f "$f" ] || die "$f is not a file"; done
 
-# 1. the inputs, against their records, before anything is written
+# 1. the set's marker, judged first of the inputs, before anything else is read or written (regalia-kms-kk0p): what
+# the set is, said positively by the set itself. The staging build's manifest says "test_only": true and names the
+# TEST certificates' subjects; such a set installs only with --staging, the staging run's explicit word. A
+# production set's marker says "test_only": false. A marker that is missing, unreadable or malformed is never read
+# as production: the TEST set is the one thing a production install must not take. The files' names say nothing —
+# the marker's content decides ($1 the manifest, $2 the --staging flag as 0 or 1)
+set_marker(){
+# SET-MARKER-BEGIN
+  python3 -I - "$1" "$2" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        manifest = json.load(f)
+except Exception as e:
+    sys.exit("the set's marker cannot be read (%s: %s): a set that says nothing about itself is never read as production" % (sys.argv[1], type(e).__name__))
+if not isinstance(manifest, dict):
+    sys.exit("the set's marker is not a JSON object: a set that says nothing about itself is never read as production")
+test_only = manifest.get("test_only")
+if type(test_only) is not bool:
+    sys.exit("the set's marker says no positive word of what the set is (test_only is %r, not true or false): a missing, unreadable or malformed marker is never read as production" % (test_only,))
+if test_only and sys.argv[2] != "1":
+    sys.exit("the set's marker says test_only (the TEST set, the staging build's): it installs only with --staging, the staging run's explicit word; this install has none, and nothing was written")
+if not test_only and sys.argv[2] == "1":
+    sys.exit("the set's marker says production (test_only is false), but this install says staging (--staging): they must agree, and nothing was written")
+if test_only:
+    named = manifest.get("test_certificates")
+    if not (isinstance(named, dict) and named and all(isinstance(s, str) and s.startswith("CN=TEST ") for s in named.values())):
+        sys.exit("the set's marker says test_only but does not name its TEST certificates (test_certificates must be a non-empty map whose subjects all begin CN=TEST): the marker is malformed, and nothing was written")
+print("marker: the set says %s (test_only %s), as its manifest says" % ("a TEST" if test_only else "production", test_only))
+PY
+# SET-MARKER-END
+}
+set_marker "$MANIFEST" "$STAGING" || die "the set's marker is refused (above): nothing was written"
+
+# the inputs, against their records, before anything is written
 UKI_SHA="$(sha256sum < "$UKI" | cut -d' ' -f1)"
 UKI_WANT="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["signed"]["image_sha256"])' "$UKI_RECORD" 2>/dev/null)" || UKI_WANT=""
 [ "$UKI_SHA" = "$UKI_WANT" ] || die "the UKI is not the file its signed record names (sha256 $UKI_SHA)"

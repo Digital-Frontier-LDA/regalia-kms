@@ -17,7 +17,8 @@
 #   ext4 labelled regalia-var holding nothing (rootfs.tar is not extracted);
 #   the ESP holding the UKI at \EFI\Linux\<name>.efi and \EFI\BOOT\BOOTX64.EFI, byte for byte, and nothing else;
 #   the install record (v3), naming the root hash, every PARTUUID and the LUKS UUID.
-# And refused, each before anything is written: an image that is not its record's, AN IMAGE WHOSE RECORD NAMES ITS
+# And refused, each before anything is written: a TEST set whose marker says test_only without --staging (the marker's
+# content decides, regalia-kms-kk0p), an image that is not its record's, AN IMAGE WHOSE RECORD NAMES ITS
 # sha256 BUT WHOSE BLOCKS veritysetup REFUSES, a record whose PARTUUIDs are not the root hash's halves, a record with no
 # "usr", a UKI that is not its record's, --rootfs (no longer installed), a mirror (--disk twice), a disk too small for
 # the layout, the test mode on a disk that is not a loop device or on a loop device over a block device, a whole-device
@@ -73,6 +74,8 @@ record "$W/rootfs-build.json"
 ROOTHASH="$(sed -n 's/^roothash=//p' "$W/img/usr-verity.txt")"
 USR_PARTUUID="$(sed -n 's/^usr_partuuid=//p' "$W/img/usr-verity.txt")" USR_VERITY_PARTUUID="$(sed -n 's/^usr_verity_partuuid=//p' "$W/img/usr-verity.txt")"
 head -c 300000 /dev/urandom > "$W/e2e-test.efi"
+# the set's marker, as install-host.sh now requires it (regalia-kms-kk0p): this stand-in set is a production one
+printf '{"test_only": false}\n' > "$W/manifest.json"
 # the UKI's signed record: its digest, and the /usr it names (#61 K61V-3: usr_roothash and its command line's usrhash=)
 uki_record(){   # uki_record OUT IMAGE_SHA USR_ROOTHASH CMDLINE_USRHASH
   printf '{"signed": {"image_sha256": "%s"}, "usr_roothash": "%s", "cmdline": "rd.shell=0 root=tmpfs usrhash=%s systemd.verity_usr_options=panic-on-corruption"}\n' \
@@ -83,7 +86,7 @@ truncate -s 16G "$W/disk.img"
 LOOP="$(losetup --find --show --partscan "$W/disk.img")"
 # install DISK RECORD [USR] [VERITY] [more arguments]
 install(){ REGALIA_INSTALL_TEST=1 "$INSTALLER" --disk "$1" --usr "${3:-$USR}" --usr-verity "${4:-$VER}" --rootfs-record "$2" \
-             --uki "$W/e2e-test.efi" --uki-record "$W/e2e-test.signed.json" --out "$W/out" "${@:5}" <<< "$PASS"; }
+             --uki "$W/e2e-test.efi" --uki-record "$W/e2e-test.signed.json" --manifest "$W/manifest.json" --out "$W/out" "${@:5}" <<< "$PASS"; }
 untouched(){ for d in "$@"; do [ -z "$(lsblk -no NAME "$d" | tail -n +2)" ] && [ -z "$(wipefs --noheadings "$d")" ] || return 1; done; }
 refused(){   # refused WHY DISK RECORD [USR] [VERITY] [more]: the installer fails, saying WHY, and DISK is untouched
   local why="$1" out rc; shift
@@ -127,6 +130,11 @@ ok $? "a UKI whose usrhash= is another /usr's (one digit) is refused, the disk u
 uki_record "$W/e2e-test.signed.json" "$UKI_SHA" "$ROOTHASH" "$OTHERHASH"
 refused "the UKI's command line does not carry exactly usrhash=$ROOTHASH" "$LOOP" "$W/rootfs-build.json"
 ok $? "a UKI record whose usr_roothash is not its command line's usrhash= is refused"
+# the set's marker (regalia-kms-kk0p): the TEST set (its manifest says test_only, and names the TEST certificates'
+# subjects) is refused without --staging, the disk untouched — the marker's content decides, as the files are named
+printf '{"schema": "regalia.staging-artifacts/v1", "test_only": true, "test_certificates": {"keys/TEST-secure-boot.crt": "CN=TEST secure-boot key\\\\, not for production"}}\n' > "$W/test-manifest.json"
+refused "the set's marker says test_only" "$LOOP" "$W/rootfs-build.json" "" "" --manifest "$W/test-manifest.json"
+ok $? "a TEST set (its manifest says test_only) is refused without --staging, the disk untouched"
 printf '{"signed": {"image_sha256": "%s"}}\n' "$UKI_SHA" > "$W/e2e-test.signed.json"
 refused "the UKI's record names no /usr" "$LOOP" "$W/rootfs-build.json"; ok $? "a UKI record built before usrhash= (no usr_roothash) is refused"
 cp "$W/uki-good.json" "$W/e2e-test.signed.json"
@@ -139,7 +147,7 @@ truncate -s 8G "$W/small.img"; SMALL="$(losetup --find --show "$W/small.img")"
 refused "the layout needs" "$SMALL" "$W/rootfs-build.json"; ok $? "a disk too small for the layout and a /var is refused, untouched"
 losetup -d "$SMALL"; SMALL=""
 out="$(REGALIA_INSTALL_TEST=1 "$INSTALLER" --disk /dev/null --usr "$USR" --usr-verity "$VER" --rootfs-record "$W/rootfs-build.json" --uki "$W/e2e-test.efi" \
-         --uki-record "$W/e2e-test.signed.json" --out "$W/out" <<< "$PASS" 2>&1)" && rc=0 || rc=$?
+         --uki-record "$W/e2e-test.signed.json" --manifest "$W/manifest.json" --out "$W/out" <<< "$PASS" 2>&1)" && rc=0 || rc=$?
 [ "$rc" != 0 ] && grep -qE "not a block device|is for a /dev/loopN only" <<< "$out"; ok $? "the test mode is refused for anything but a loop device"
 # a loop device over a block device is that device: the test mode asks no serial, so it is refused there too
 OVER="$(losetup --find --show "$LOOP")"
