@@ -251,6 +251,34 @@ aside, not erased. A disk not named here is never erased. Sections 2.0 and 2.3a 
 entries; nothing in the installer does yet (bead regalia-kms-kk0p). *Duration:* 5 min. *STOP:* any entry missing — there is nothing to
 compare the machine against on the day.
 
+**1.8 The TEST lockout authorization, made and escrowed (owner).** Section 2.7a sets a lockout authorization on the
+TPM, typed from the escrow, so it must exist, and be readable there, before the day. The script takes 16-32
+printable characters with no space (`tpm-lockout.sh:108-109`; README section 4, step 0). If this run's TEST secrets
+were made by `testgenesis.py`, its `TEST-lockout.value` is this value (`testgenesis.py:54`, `674`): do not make a
+second one; escrow that one, and check it with the second command below on its own path, without the `rm`. Otherwise make it here, 32 characters of the same alphabet
+(`testgenesis.py:145-146`), into a file only the owner reads, outside the checkout and outside the set, so that it is
+not carried to the machine. The command prints nothing, and refuses to write over an existing file:
+
+```sh
+( umask 077; set -C; python3 -I -c 'import secrets; a="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"; print("".join(secrets.choice(a) for _ in range(32)))' > ~/staging-build/TEST-lockout.value )
+```
+
+The owner copies the value into the escrow, with this run's other TEST secrets (the installer passphrase of 2.4, a
+bench token's PIN), marked TEST and with this host's name. Then the owner confirms the escrow copy can be read back,
+by typing it from the escrow, not from the file; the file is removed only when the two are equal:
+
+```sh
+python3 -I -c 'import getpass,sys; v=open(sys.argv[1]).read().rstrip("\n"); sys.exit(0 if 16<=len(v)<=32 and getpass.getpass("From the escrow copy (hidden): ")==v else "the escrow copy does NOT match")' \
+  ~/staging-build/TEST-lockout.value && rm ~/staging-build/TEST-lockout.value && echo "escrow copy OK"
+```
+
+**[NOT ON MAIN: no repository command makes this one value alone; both lines are standard Python.]** The value is never
+printed on a terminal, given as an argument, pasted into a tool or an agent, or written in the run record: the record
+says only that it was made, escrowed and read back, and when.
+*Expected:* `escrow copy OK`. *Duration:* 10 min. *STOP:* the value is missing from the escrow, cannot be read back, or
+does not match — do not start the day without it: 2.7a cannot be done, and a value invented at the console has no
+escrowed copy.
+
 ## 2. Day 1 (at the machine)
 
 **2.0 Confirm this is the staging host, before anything is changed (manual stop).** Before 2.1 clears the TPM,
@@ -462,43 +490,72 @@ that is expected until section 2.8. *Duration:* 5 min.
 failed (`journalctl -u regalia-staging-sshd --no-pager` names the refused key or drop-in — fix the staged
 file, reboot — the restarted host comes back to section 2.7a first — do not weaken the check).
 
-**2.7a The TPM lockout policy, set and verified, before the first unattended boot (owner).** The TPM was
-cleared at 2.1, so it now sits at the vendor's default dictionary-attack limits: a boot that ends without a
-clean TPM shutdown after a protected use costs one counted try, and at a default limit a run of power cuts
-locks the host out of its own unlock (the policy's own why, `tpm-lockout.sh`'s header; README section 4,
-step 0). The step runs on the booted host, not the live ISO: the script's own requirements — root,
-`tpm2_getcap`, `tpm2_dictionarylockout`, `tpm2_changeauth`, the TPM resource manager — are the image's
-(`image/packages.txt:44-45`), and the image carries the script itself, under `/usr/lib/regalia-kms/deploy`
-(`build-rootfs.sh:324`); the live ISO carries no tpm2 tools at all (2.2's check has none of them). It is
-the first thing done on the host, before anything reboots it: the first boot (2.6) is the only attended
-boot — the owner is at the console through it — and no boot before it ever used a TPM protected key (the
-live ISO holds no TPM-sealed credential), so the first unattended boot — the first one that can end unclean
-without the owner acting on it — is the first reboot. On the host (the login is root, 2.7):
+**2.7a The TPM lockout policy, set and verified, before any further reboot (owner).** Do this as soon as the staging
+sshd gives a shell, before anything reboots the host and before a PIN is sealed on it. Why now: when a protected key
+was used since the last start and the TPM gets no clean shutdown, the next start counts one failed try
+(`tpm-lockout.sh:10-11`); at the limit the TPM releases no PIN (README section 4, step 0). Every boot of this host
+needs the passphrase typed (2.6, section 4), but that does not protect the counter: a power cut needs nobody at the
+console. A lockout does not close the disk, which opens by the passphrase; it withholds what the TPM protects, the
+sealed PIN. The one reboot that can come before this step is 2.7's failed sshd, where there is no shell to run it in.
+
+The TPM was cleared at 2.1. The limits a DL360's TPM holds after that clear are **not measured**, and this sheet
+claims no number: the first --status below records them, before --set changes them. The step runs on the booted host
+because the image carries the script, under `/usr/lib/regalia-kms/deploy` (`build-rootfs.sh:324`), and the tpm2 tools
+it requires (`image/packages.txt:44-45`). On the host (the login is root, 2.7):
 
 ```sh
 cd /usr/lib/regalia-kms                      # the image's own copy of the repository
+deploy/baremetal/tpm-lockout.sh --status     # BEFORE: record the block; exit 1 is expected here
 deploy/baremetal/tpm-lockout.sh --set
-deploy/baremetal/tpm-lockout.sh --status
+deploy/baremetal/tpm-lockout.sh --status; echo "exit $?"     # AFTER: must be exit 0
 ```
 
-The TPM has no lockout authorization yet (2.1's clear), so --set asks for a NEW one: the owner types the
-TEST lockout authorization, hidden, twice — the two entries are compared before anything reaches the TPM.
-It is a ceremony secret: generated and escrowed with the others, typed from the escrow, never stored on
-the host (`tpm-lockout.sh:25`; README section 4, step 0). It never reaches argv or the environment of any
-command (the script gives it to the tools on their standard input, `tpm-lockout.sh:26`), is never written
-to a file on the host, and is never typed into the run record (section 4: the owner's credentials are
-"never read by any tool, log or record"). If the settings drift later, --set gets ONE attempt at the
-existing authorization, and a wrong one blocks the lockout hierarchy for a day: the value is read from the
-escrow, never guessed (`tpm-lockout.sh:30`).
-*Expected:* --set's `TPM LOCKOUT SETTINGS` block with `failed tries before lockout : 32   (policy 32)`,
-`seconds for a try to heal   : 600   (policy 600)` and `lockout-hierarchy recovery  : 86400 s   (policy
-86400)` and `lockout authorization set   : yes`; then --status the same block and exit 0. Record the
-`failed tries counted now` line: 0 unless 2.6's boot ended unclean — that is expected and recorded, not a
-STOP.
-*Duration:* 5 min. *STOP:* a refusal line from --set (the two entries differ, a value with a space or a
-non-printable, or the TPM refused — nothing was changed: fix the cause and run --set again, with the
-escrow's value, never a guess); a non-zero exit from --status; any of the three values not 32 / 600 / 86400;
-the authorization not set; in lockout.
+The first --status must say `lockout authorization set   : NO`. If it says `yes` and this step has
+not set one yet, 2.1's clear did not take, or somebody set one since: do not run --set, STOP. With none set, --set
+asks for a NEW one: the owner types the TEST lockout authorization of section 1.8, hidden, twice — the two entries
+are compared before anything reaches the TPM.
+It is typed from the escrow and never stored on the host (`tpm-lockout.sh:25`; README section 4, step 0). It never
+reaches argv or the environment of any command (`tpm-lockout.sh:26`), and is never typed into the run record
+(section 4). Once the TPM has the policy and an authorization, --set changes nothing and asks for nothing
+(`tpm-lockout.sh:28`). If the settings drift later, --set gets ONE attempt at the existing authorization, and a
+wrong one blocks the lockout hierarchy for its recovery time, a day under this policy: the value is read from the
+escrow, never guessed (`tpm-lockout.sh:29-30`).
+*Expected:* --set, then the second --status, each print the block with these lines, and `exit 0`:
+
+```
+  failed tries before lockout : 32   (policy 32)
+  seconds for a try to heal   : 600   (policy 600)
+  lockout-hierarchy recovery  : 86400 s   (policy 86400)
+  lockout authorization set   : yes
+  in lockout                  : no
+```
+
+Record the `failed tries counted now` line of both blocks. A count that is not 0 is recorded and is not a STOP by
+itself: it can come from an unclean end of 2.6's boot, or from before this run (this is a used server).
+*Duration:* 5 min.
+*STOP:* by what the script says. In every case the value comes from the escrow, never a guess:
+
+- **The script refused the entry; the TPM heard nothing.** `the two entries differ; nothing was changed`
+  (`tpm-lockout.sh:106`) or `the lockout authorization must be 16-32 printable characters with no space; nothing was
+  changed` (`tpm-lockout.sh:109`). Fix the entry and run --set again.
+- **The TPM refused an EXISTING authorization.** `the TPM refused: a wrong lockout authorization (the lockout
+  hierarchy is now blocked for its recovery time), or it was already blocked. Nothing was changed`
+  (`tpm-lockout.sh:99`). STOP: no second try until the recovery time has passed. That time is the one the prompt named
+  (`tpm-lockout.sh:74`), 86400 s under this policy; until then even the right value is refused. Record the time of the
+  refusal, and check the escrow copy before the next attempt.
+- **The settings were accepted, but the authorization is still EMPTY.** `the settings are in place but the TPM refused
+  the new lockout authorization: it is still EMPTY. Run --set again` (`tpm-lockout.sh:113`). Something was changed
+  here. Run --set again before anything else, and never leave the host so: with an empty authorization anyone on the
+  host can change the policy. If it is refused again, STOP, and bring the output to the maintainers.
+- **The TPM refused the settings with no authorization set.** `the TPM refused the settings with an empty lockout
+  authorization; nothing was changed` (`tpm-lockout.sh:111`). The typed value is not the cause. STOP: record --status
+  and bring it to the maintainers; the host has neither the policy nor an authorization.
+- **In lockout** (`in lockout : YES`, in either --status). No protected key is released. The way out is
+  `deploy/baremetal/tpm-lockout.sh --clear`, with the escrowed authorization (`tpm-lockout.sh:7`). It needs one set: if
+  the authorization is empty, --set first (`tpm-lockout.sh:121`). --clear also gets ONE attempt: if the TPM refuses it
+  (`tpm-lockout.sh:125`), the rule above holds, no second try until the recovery time has passed. Then --status again.
+- **Anything else:** a non-zero exit from the second --status, any of the three values not 32 / 600 / 86400, the
+  authorization not set, or another `FAIL` line. Do not reboot the host and do not go on to 2.8.
 
 **2.8 The TEST config and the firewall, then the KMS.** If section 2.5 did not already stage
 `/var/lib/regalia-etc/regalia-kms/config.json`, the KMS's own files the config names (the registry, the RBAC
@@ -779,17 +836,20 @@ record but the private run record):**
   recorded). The passphrase is throwaway: it is replaced by the recovery key and wiped
   (README section 3) once the host has a peer path — on single-node staging the replacement is the exit of
   this run, not a step in it.
+- **The escrow copy of the TEST TPM lockout authorization**, made, escrowed and read back at section 1.8: without it
+  2.7a cannot be done.
 - **The per-host TEST inputs of section 1.6**, made off-box: the staging SSH host key pair (with the
   fingerprint pinned from it), the operator's `authorized_keys` line, the TEST site.json and the TEST ruleset
   (`regalia-kms.nft`), the TEST config.json with its PKI and policy files (validated by `-check-config`),
   `opensc.conf`, the audit-ship TEST inputs, the networkd file and the sshd drop-in.
 - **The build inputs:** the recorded main commit, the pinned snapshot, and the TEST root key (section 1.3).
 
-**What the owner does, at the machine, in order:** naming the staging host before the day (1.7), the host
+**What the owner does, at the machine, in order:** naming the staging host before the day (1.7), making and
+escrowing the TEST lockout authorization, also before the day (1.8), the host
 check with a second reader (2.0), the firmware (2.1), the live-ISO preflight (2.2), the copy and verify (2.3),
 the host and disk check with a second reader, then the disk erasure (2.3a), the install (2.4, passphrase typed), the /var staging (2.5), the db enrol and first boot
 (2.6, passphrase typed), the staging sshd access and first-boot unit state (2.7), the TPM lockout policy
-set and verified before the first unattended boot (2.7a, the TEST lockout authorization typed from the
+set and verified before any further reboot (2.7a, the TEST lockout authorization typed from the
 escrow, never recorded), the evidence of sections 2.8-2.9 and 3.1-3.7 on the installed host, its
 output saved, then the power-off and the offline journal read from the live ISO (3.8, passphrase typed), and the private recording of every
 host-specific value (serials, addresses, PCRs, the machine ID, the digests of section 3.4).
@@ -824,8 +884,11 @@ host-specific value (serials, addresses, PCRs, the machine ID, the digests of se
   before regalia-sync starts again — checks the owner of
   `/var/lib/regalia-sync/heartbeat-counter.lock` (the sync's state directory, `regalia-sync.service:29`;
   the lock the counter takes, `node.py:765`; the e2e's own unit writes the same path,
-  `e2e/node-units-systemd.py:505`), and STOPs if it is not the sync's user (`regalia-sync`,
-  `regalia-sync.service:21`).
+  `e2e/node-units-systemd.py:505`). The check is made however the recount ended, a refused or unconfirmed
+  one included: the plan takes the lock (`recount.py:156`, `heartbeat.py:247`) before the phrase is asked for
+  (`recount.py:213`). *STOP* if the owner is not the sync's user (`regalia-sync`, `regalia-sync.service:21`):
+  do not start regalia-sync, do not reboot (a boot starts it, `regalia-sync.service:57`), do not chown the lock
+  by hand, and bring the `ls -l` of the lock and the recount's output to the maintainers.
 - **Behaviour the run does not exercise:** power-cut and TPM lockout behaviour (README section 4, #57; the
   policy itself is set and verified at 2.7a, and the DL360's own behaviour under real power cuts is the
   PoC the README names), kernel updates on the A/B slots (KERNEL-UPDATE.md), and the audit collector's
@@ -840,5 +903,5 @@ writer (1.6: composed from `config/daemon.example.json` and the e2e's configurat
 `etc-inventory.txt`, so tty1 is read-only and the staging sshd is the interactive path); the per-host content
 of the networkd file and the sshd drop-in (1.6: per-host, not in the repository); and the standard-tool steps,
 which are the operating system's, not this repository's: `journalctl --directory` (3.8), `nft` (1.6),
-`ssh-keygen` (1.6), `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
+`ssh-keygen` (1.6), the two Python lines of 1.8, `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
 tools), `tpm2_pcrread` (3.7), `date -u -s` (2.2).
