@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # build-staging-artifacts.sh — the TEST host artifacts for the staging DL360, from a recorded main commit
 # (regalia-kms-dx7.15, acceptance 1): usr.erofs, usr.verity and the rootfs record, the initrd and its record,
-# and a signed UKI whose usrhash= is the rootfs record's root hash. Every build step is the existing builder,
-# invoked as e2e/unlock-boot-qemu.sh invokes it: nothing here builds, signs or hashes an image itself.
+# and a signed UKI whose usrhash= is the rootfs record's root hash. Every build step is the existing builder
+# (build-rootfs.sh as e2e/rootfs-reproducible.sh invokes it; build-initrd.sh and uki.py as e2e/unlock-boot-qemu.sh
+# invokes them): nothing here builds, signs or hashes an image itself.
 #
 #   sudo deploy/baremetal/image/build-staging-artifacts.sh --snapshot 20261023T210712Z --root-key FILE --out DIR
 #                                                          [--go GO] [--keyring FILE] [--name staging]
@@ -12,12 +13,16 @@
 #   the /usr image + rootfs record   deploy/baremetal/image/build-rootfs.sh (its --variant staging, its header)
 #   the initrd + client + record     deploy/baremetal/initrd/build-initrd.sh, the production initrd (no --e2e)
 #   the kernel and the stub          deploy/baremetal/bootpins.py fetch/unpack, the pinned packages of boot-inputs.json
-#   the UKI                          python3 -Es -m deploy.baremetal.uki build, twice, then sign, with the TEST keys
+#   the UKI                          python3 -BEs -m deploy.baremetal.uki build, twice, then sign, with the TEST keys
 #                                    this script makes the way e2e/unlock-boot-qemu.sh:352-356 makes its own
 #
 # THE KEYS ARE TEST KEYS, NAMED AS SUCH: one RSA-2048 key per role (initrd, system, secure-boot), self-signed
 # 30-day certificates, "not for production". The Secure Boot certificate is the one the operator appends to db
 # on the staging host; its sha256 is in the signed record and in the manifest.
+#
+# OUT must not exist or be an empty directory (it is made when missing), and it must not live in the checkout:
+# the builders refuse a dirty checkout (repo_git_clean), and the set must not be written into the tree it is built
+# from. The script says so, and refuses such a directory before anything is built (out_check below).
 #
 # OUT, written only when the usrhash check passes (a refusal leaves nothing after the builders' own output):
 #   OUT/rootfs/…            build-rootfs.sh's OUT (rootfs.tar, rootfs-listing.txt, usr.erofs, usr.verity, rootfs-build.json)
@@ -43,12 +48,30 @@
 
 set -euo pipefail
 umask 022
+CALLER_GO="$(command -v go || true)"               # the caller's go, taken before the PATH reset (build-rootfs.sh's rule, :84)
 export LC_ALL=C TZ=UTC PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 REPO="$(cd "$(dirname "$0")/../../.." && pwd -P)"     # the checkout this runs from, as the builders do
 cd "$REPO"
 SCRIPT="deploy/baremetal/image/build-staging-artifacts.sh"
 die(){ echo "$SCRIPT: $*" >&2; exit 2; }
 say(){ echo "$SCRIPT: $*"; }
+
+# the --out directory, judged before anything is built (tests/test_baremetal_staging_artifacts.py extracts it and
+# runs it on made-up paths): it must not exist or be empty (a missing one is made), and it must not live in the
+# checkout (the builders refuse a dirty tree, repo_git_clean, and the set would be written into it)
+out_check(){  # $1 the --out directory, $2 the checkout
+# OUT-CHECK-BEGIN
+  python3 -I - "$1" "$2" <<'PY'
+import os, sys
+out, repo = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
+if out == repo or out.startswith(repo.rstrip("/") + "/"):
+    sys.exit("%s is inside the checkout %s: the builders refuse a dirty checkout (repo_git_clean), and the set must not be written into it" % (sys.argv[1], repo))
+if os.path.exists(sys.argv[1]):
+    if not os.path.isdir(sys.argv[1]) or os.listdir(sys.argv[1]):
+        sys.exit("%s is not an empty directory: --out must not exist, or be empty (the builders' own --out dirs must be empty too)" % sys.argv[1])
+PY
+# OUT-CHECK-END
+}
 
 SNAPSHOT="" ROOT_KEY="" OUT="" GO="" KEYRING="" NAME="staging" VARIANT="staging"
 while [ $# -gt 0 ]; do
@@ -64,24 +87,25 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ "$(id -u)" = 0 ] || die "run as root (the builders chroot into the trees they make)"
+for t in openssl python3 tar sha256sum; do command -v "$t" >/dev/null || die "$t is required"; done
 [[ "$SNAPSHOT" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "--snapshot must be a snapshot.debian.org time, e.g. 20261023T210712Z"
 [ -n "$ROOT_KEY" ] && [ -f "$ROOT_KEY" ] && [ -r "$ROOT_KEY" ] || die "--root-key FILE is required: the membership root the initrd trusts (build-initrd.sh's --root-key)"
 [ -n "$OUT" ] || die "--out DIR is required"
-[ ! -e "$OUT" ] || [ -d "$OUT" ] || die "--out $OUT is not a directory"
-[ -d "$OUT" ] && [ -z "$(ls -A "$OUT")" ] || die "--out $OUT must not exist or must be empty (the builders' own --out dirs must be empty too)"
+out_check "$OUT" "$REPO" || die "the --out directory is refused (above): it must not exist or be empty, and must not be inside the checkout $REPO"
 case "$VARIANT" in staging|production) ;; *) die "--variant must be staging or production, not '$VARIANT'" ;; esac
 [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "the UKI's name '$NAME' is not a plain file name (install-host.sh's rule)"
-[ -n "$GO" ] && [ -x "$GO" ] || GO="$(command -v go || true)"
-[ -n "$GO" ] || die "no go to launch the pinned toolchain with (put go on PATH, or --go FILE)"
-for t in openssl python3 tar sha256sum; do command -v "$t" >/dev/null || die "$t is required"; done
+[ -n "$GO" ] && [ -x "$GO" ] || GO="$CALLER_GO"
+[ -n "$GO" ] || die "no go to launch the pinned toolchain with (put go on your PATH, or --go FILE)"
 
-# the commit, clean, read as its owner: the builders each re-check (build-rootfs.sh:130-134, build-initrd.sh's
-# repo_git_check), and uki.py re-checks the initrd record's provenance against this checkout (#266). Checked once
-# here so a dirty checkout refuses before the hour of building.
+# the commit, clean, read as its owner: the builders each re-check (build-rootfs.sh:130-136, build-initrd.sh:
+# repo_git_check and repo_git_clean), and uki.py re-checks the initrd record's provenance against this checkout
+# (#266). Checked once here, in both the configuration and the tree, so a dirty checkout refuses before the hour
+# of building (an untracked file in the checkout — a root key, a previous --out — is a refusal).
 # shellcheck source=deploy/baremetal/initrd/repo-git.sh
 . "$REPO/deploy/baremetal/initrd/repo-git.sh"
 repo_git_check || die "the checkout is refused (above): record a clean commit first"
 COMMIT="$(repo_git rev-parse --verify HEAD)" || die "$REPO is not a git checkout"
+repo_git_clean || die "the checkout is not exactly commit $COMMIT (above): the builders would refuse it; nothing is built"
 say "building from commit $COMMIT (snapshot $SNAPSHOT, variant $VARIANT)"
 
 mkdir -p "$OUT"
@@ -128,18 +152,22 @@ tar -xOf "$OUT/rootfs/rootfs.tar" ./usr/lib/os-release > "$OUT/os-release" || di
 # 6. the UKI: built twice (the signer requires two builders' identical records), then signed, with the inputs the
 #    QEMU job gives uki.py (e2e/unlock-boot-qemu.sh's uki_image, the committed initrd inventory for a production initrd)
 say "### the UKI $NAME (uki.py build x2, then sign, TEST keys)"
+# the inputs BOTH build and sign take: uki.py's sign parser has no --linux-package, --stub-package or
+# --unlock-client (they are build-only: the verified package archives, the client build compiled into the
+# initrd), and a sign given them is refused by argparse before it signs
 UKI_IN=(--linux "$OUT/linux" --initrd "$OUT/initrd/initrd.img" --cmdline "$OUT/cmdline" --os-release "$OUT/os-release"
   --uname "$KVER" --stub "$OUT/stub" --pcrpkey "$OUT/keys/TEST-system.pub" --initrd-build "$OUT/initrd/initrd-build.json"
-  --root-key "$ROOT_KEY" --usr-record "$OUT/rootfs/rootfs-build.json" --initrd-inventory deploy/baremetal/initrd/initrd-inventory.txt
-  --linux-package "$OUT/linux.deb" --stub-package "$OUT/stub.deb" --unlock-client "$OUT/initrd/regalia-unlock")
+  --root-key "$ROOT_KEY" --usr-record "$OUT/rootfs/rootfs-build.json" --initrd-inventory deploy/baremetal/initrd/initrd-inventory.txt)
+# the build-only inputs, added by build alone (uki.py's build takes them; sign has none of them)
+UKI_BUILD_ONLY=(--linux-package "$OUT/linux.deb" --stub-package "$OUT/stub.deb" --unlock-client "$OUT/initrd/regalia-unlock")
 UKI_KEYS=(--initrd-key "$OUT/keys/TEST-initrd.key" --initrd-cert "$OUT/keys/TEST-initrd.crt"
   --system-key "$OUT/keys/TEST-system.key" --system-cert "$OUT/keys/TEST-system.crt"
   --secure-boot-key "$OUT/keys/TEST-secure-boot.key" --secure-boot-cert "$OUT/keys/TEST-secure-boot.crt")
-python3 -Es -m deploy.baremetal.uki build "${UKI_IN[@]}" --name "$NAME" --out "$OUT/uki" > "$OUT/uki-build.log" 2>&1 \
+python3 -BEs -m deploy.baremetal.uki build "${UKI_IN[@]}" "${UKI_BUILD_ONLY[@]}" --name "$NAME" --out "$OUT/uki" > "$OUT/uki-build.log" 2>&1 \
   || { tail -20 "$OUT/uki-build.log"; die "uki.py build refused (above)"; }
-python3 -Es -m deploy.baremetal.uki build "${UKI_IN[@]}" --name "$NAME" --out "$OUT/uki-second" > "$OUT/uki-build-2.log" 2>&1 \
+python3 -BEs -m deploy.baremetal.uki build "${UKI_IN[@]}" "${UKI_BUILD_ONLY[@]}" --name "$NAME" --out "$OUT/uki-second" > "$OUT/uki-build-2.log" 2>&1 \
   || { tail -20 "$OUT/uki-build-2.log"; die "the second uki.py build refused (above)"; }
-python3 -Es -m deploy.baremetal.uki sign "${UKI_IN[@]}" --record "$OUT/uki/$NAME.record.json" \
+python3 -BEs -m deploy.baremetal.uki sign "${UKI_IN[@]}" --record "$OUT/uki/$NAME.record.json" \
   --second-record "$OUT/uki-second/$NAME.record.json" --out "$OUT/uki" "${UKI_KEYS[@]}" > "$OUT/uki-sign.log" 2>&1 \
   || { tail -20 "$OUT/uki-sign.log"; die "uki.py sign refused (above)"; }
 
