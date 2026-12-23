@@ -703,8 +703,9 @@ record but the private run record):**
   `opensc.conf`, the audit-ship TEST inputs, the networkd file and the sshd drop-in.
 - **The build inputs:** the recorded main commit, the pinned snapshot, and the TEST root key (section 1.3).
 
-**What the owner does, at the machine, in order:** the firmware (2.1), the live-ISO preflight (2.2), the copy
-and verify (2.3), the install (2.4, passphrase typed), the /var staging (2.5), the db enrol and first boot
+**What the owner does, at the machine, in order:** naming the staging host before the day (1.7), the host
+check with a second reader (2.0), the firmware (2.1), the live-ISO preflight (2.2), the copy and verify (2.3),
+the host and disk check with a second reader (2.3a), the install (2.4, passphrase typed), the /var staging (2.5), the db enrol and first boot
 (2.6, passphrase typed), the evidence of sections 2.7-2.10 and 3, and the private recording of every
 host-specific value (serials, addresses, PCRs, the machine ID, the digests of section 3.4).
 
