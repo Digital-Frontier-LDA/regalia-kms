@@ -503,12 +503,16 @@ if [ "$CASES" = verity ]; then CLASS=OnQemuVerity TEST=test_the_verity_usr_boots
 echo "### the boots ($CASES): tests.test_baremetal_unlock_boot.$CLASS"
 out="$(REGALIA_EXPECT_QEMU=1 REGALIA_EXPECT_KVM="${REGALIA_EXPECT_KVM:-0}" REGALIA_BOOT_DIR="$W" REGALIA_OVMF="$OVMF" REGALIA_UNLOCK_BIN="$BIN" python3 -BEs -m unittest -v "tests.test_baremetal_unlock_boot.$CLASS" </dev/null 2>&1)" && rc=0 || rc=$?
 printf '%s\n' "$out"
+# regalia-kms-8uuc.2: $W is removed on exit, so every run's swtpm logs (level 20) and the TPM's lockout count after each boot
+# are copied out first, green or red: a green run is what a red one is compared with
+if [ -n "${REGALIA_DIAG_DIR:-}" ]; then
+  mkdir -p "$REGALIA_DIAG_DIR" && cp -- "$W"/swtpm-*.log "$W"/lockout-counters.txt "$REGALIA_DIAG_DIR"/ 2>/dev/null || true
+fi
 if [ "$rc" != 0 ]; then
   for log in "$W"/console-*.log; do [ -e "$log" ] && { echo "----- $(basename "$log") (last 80 lines)"; tail -80 "$log"; }; done
-  # regalia-zga/a0y: $W is removed on exit, so a failing run's consoles and swtpm logs (level 20) are copied out first,
-  # for the job to upload (.github/actions/tpm-diagnostics)
+  # regalia-zga/a0y: a failing run's consoles too, for the job to upload (.github/actions/tpm-diagnostics)
   if [ -n "${REGALIA_DIAG_DIR:-}" ]; then
-    mkdir -p "$REGALIA_DIAG_DIR"; cp -- "$W"/console-*.log "$W"/swtpm-*.log "$REGALIA_DIAG_DIR"/ 2>/dev/null || true
+    mkdir -p "$REGALIA_DIAG_DIR"; cp -- "$W"/console-*.log "$REGALIA_DIAG_DIR"/ 2>/dev/null || true
   fi
   # regalia-a0y: a boot whose firmware could not measure is the host's QEMU/swtpm, named apart from a product failure
   faulted="$(grep -l 'Failed to measure data for event [0-9]*: 0x8000000000000007' "$W"/console-*.log 2>/dev/null | wc -l | tr -d ' ')"

@@ -197,7 +197,10 @@ class NodeThrough(unittest.TestCase):
 
         def bus():
             return os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-        Store = type("Store", (), {"__module__": "deploy.baremetal.membership", "load": lambda self: seen.append(("load", bus())) or {"epoch": 3}})
+        lock = self.work / "membership.json.lock"      # the real Store has one (membership.py), and the node made it: Through
+        lock.touch()                                      # takes no lock it would have to create (regalia-kms-mx6f)
+        Store = type("Store", (), {"__module__": "deploy.baremetal.membership", "lock_path": str(lock),
+                                   "load": lambda self: seen.append(("load", bus())) or {"epoch": 3}})
 
         class Node:
             def __init__(self, cfg):
