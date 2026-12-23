@@ -64,7 +64,7 @@ import json, sys
 usr = dict(l.rstrip("\n").partition("=")[::2] for l in open(sys.argv[1]) if l.strip())
 for key in ("source_date_epoch", "erofs_size", "verity_size", "verity_format", "verity_data_block_size", "verity_hash_block_size"):
     usr[key] = int(usr[key])
-r = {"schema": "regalia.rootfs-build/v1", "commit": sys.argv[2], "usr": usr}
+r = {"schema": "regalia.rootfs-build/v1", "commit": sys.argv[2], "variant": "production", "usr": usr}
 exec(sys.argv[4])
 with open(sys.argv[3], "w") as f:
     json.dump(r, f, indent=1, sort_keys=True)
@@ -74,14 +74,24 @@ record "$W/rootfs-build.json"
 ROOTHASH="$(sed -n 's/^roothash=//p' "$W/img/usr-verity.txt")"
 USR_PARTUUID="$(sed -n 's/^usr_partuuid=//p' "$W/img/usr-verity.txt")" USR_VERITY_PARTUUID="$(sed -n 's/^usr_verity_partuuid=//p' "$W/img/usr-verity.txt")"
 head -c 300000 /dev/urandom > "$W/e2e-test.efi"
-# the set's marker, as install-host.sh now requires it (regalia-kms-kk0p): this stand-in set is a production one
-printf '{"test_only": false}\n' > "$W/manifest.json"
 # the UKI's signed record: its digest, and the /usr it names (#61 K61V-3: usr_roothash and its command line's usrhash=)
 uki_record(){   # uki_record OUT IMAGE_SHA USR_ROOTHASH CMDLINE_USRHASH
   printf '{"signed": {"image_sha256": "%s"}, "usr_roothash": "%s", "cmdline": "rd.shell=0 root=tmpfs usrhash=%s systemd.verity_usr_options=panic-on-corruption"}\n' \
     "$2" "$3" "$4" > "$1"; }
 UKI_SHA="$(sha256sum < "$W/e2e-test.efi" | cut -d' ' -f1)"
 uki_record "$W/e2e-test.signed.json" "$UKI_SHA" "$ROOTHASH" "$ROOTHASH"
+# the set's marker, as install-host.sh requires it (regalia-kms-kk0p): this stand-in set is a production one, and
+# the marker holds the set's five install inputs to their sha256 (the installer's own binding check)
+python3 -I - "$W" > "$W/manifest.json" <<'PY'
+import hashlib, json, sys
+w = sys.argv[1]
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+inputs = (w + "/img/usr.erofs", w + "/img/usr.verity", w + "/rootfs-build.json", w + "/e2e-test.efi", w + "/e2e-test.signed.json")
+json.dump({"test_only": False, "files": {p.rsplit("/", 1)[1]: digest(p) for p in inputs}}, sys.stdout, indent=1, sort_keys=True)
+sys.stdout.write("\n")
+PY
 truncate -s 16G "$W/disk.img"
 LOOP="$(losetup --find --show --partscan "$W/disk.img")"
 # install DISK RECORD [USR] [VERITY] [more arguments]
@@ -257,6 +267,7 @@ assert r["usr"]["roothash"] == roothash and r["usr"]["slot"] == "a" and r["usr"]
 assert r["uki_sha256"] == uki and r["luks_uuid"] == luks and r["rootfs_commit"] == commit, r
 assert r["partuuids"] == {"esp": esp, "usr_a": ua, "usr_a_verity": uav, "usr_b": ub, "usr_b_verity": ubv, "var": var}, r["partuuids"]
 assert r["usr_partition_size"] == 4 * 1024 ** 3 and r["usr_verity_partition_size"] == 128 * 1024 ** 2, r
+assert r["test_only"] is False, r
 assert r["efi_entry"] is False and "rootfs_sha256" not in r
 PY
 

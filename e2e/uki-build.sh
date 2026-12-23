@@ -136,8 +136,9 @@ for k in initrd system secure-boot other; do
   openssl genrsa -out "$W/TEST-$k.key" 2048 2>/dev/null
   openssl rsa -in "$W/TEST-$k.key" -pubout -out "$W/TEST-$k.pub" 2>/dev/null
   # this image is a production build, and uki.py sign refuses a certificate that says TEST on one (regalia-kms-kk0p):
-  # the stand-ins for the production signing keys do not say so; their files are named TEST as the files they are
-  openssl req -new -x509 -key "$W/TEST-$k.key" -out "$W/TEST-$k.crt" -subj "/CN=regalia-kms $k key/" -days 30 2>/dev/null
+  # the stand-ins for the production signing keys say stand-in in their subject — not production, and not TEST;
+  # their files are named TEST as the files they are
+  openssl req -new -x509 -key "$W/TEST-$k.key" -out "$W/TEST-$k.crt" -subj "/CN=e2e stand-in for the $k key/" -days 30 2>/dev/null
 done
 IN=(--linux "$LINUX" --initrd "$W/initrd" --cmdline "$W/cmdline" --os-release "$W/os-release" --uname "$UNAME" --stub "$STUB" --pcrpkey "$W/TEST-system.pub"
     --initrd-build "$W/initrd-build.json" --root-key "$W/root-key.json" --usr-record "$W/rootfs-build.json")

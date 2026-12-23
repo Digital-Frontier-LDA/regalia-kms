@@ -322,7 +322,7 @@ import json, sys
 usr = dict(l.rstrip("\n").partition("=")[::2] for l in open(sys.argv[1]) if l.strip())
 for key in ("source_date_epoch", "erofs_size", "verity_size", "verity_format", "verity_data_block_size", "verity_hash_block_size"):
     usr[key] = int(usr[key])
-json.dump({"schema": "regalia.rootfs-build/v1", "commit": sys.argv[2], "usr": usr}, sys.stdout, indent=1, sort_keys=True)
+json.dump({"schema": "regalia.rootfs-build/v1", "commit": sys.argv[2], "variant": "production", "usr": usr}, sys.stdout, indent=1, sort_keys=True)
 PY
   echo "/usr $name: usrhash=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["usr"]["roothash"])' "$W/usr-$name/rootfs-build.json")"
 }
@@ -354,8 +354,8 @@ for k in initrd system secure-boot; do
   openssl genrsa -out "$W/keys/TEST-$k.key" 2048 2>/dev/null
   openssl rsa -in "$W/keys/TEST-$k.key" -pubout -out "$W/keys/TEST-$k.pub" 2>/dev/null
   # the guest's images are production builds, and uki.py sign refuses a TEST certificate on one (regalia-kms-kk0p):
-  # the certificates' subjects say so, and these stand-ins for the production signing keys do not
-  openssl req -new -x509 -key "$W/keys/TEST-$k.key" -out "$W/keys/TEST-$k.crt" -subj "/CN=regalia-kms $k key/" -days 30 2>/dev/null
+  # the stand-ins for the production signing keys say stand-in in their subject — not production, and not TEST
+  openssl req -new -x509 -key "$W/keys/TEST-$k.key" -out "$W/keys/TEST-$k.crt" -subj "/CN=e2e stand-in for the $k key/" -days 30 2>/dev/null
 done
 mkdir -p "$ROOT/tmp/uki/src" "$ROOT/tmp/uki/out"
 # #266: uki.py builds and signs only from a clean checkout at the commit the initrd was built from, and holds the
@@ -476,8 +476,17 @@ echo "### the disk, as install-host.sh lays out a host's (#61 K61V-4, its test m
 truncate -s 14G "$W/disk.img"
 LOOP="$(losetup --find --show --partscan "$W/disk.img")"
 mkdir "$W/install"
-# the set's marker, as install-host.sh now requires it (regalia-kms-kk0p): this set is a production one
-printf '{"test_only": false}\n' > "$W/manifest.json"
+# the set's marker, as install-host.sh requires it (regalia-kms-kk0p): this set is a production one, and the marker
+# holds the set's five install inputs to their sha256 (the installer's own binding check)
+python3 -I - > "$W/manifest.json" <<PY
+import hashlib, json, sys
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+inputs = ("$W/usr-a/usr.erofs", "$W/usr-a/usr.verity", "$W/usr-a/rootfs-build.json", "$W/e2e.efi", "$W/e2e.record.json")
+json.dump({"test_only": False, "files": {p.rsplit("/", 1)[1]: digest(p) for p in inputs}}, sys.stdout, indent=1, sort_keys=True)
+sys.stdout.write("\n")
+PY
 printf '%s\n' "$RECOVERY" | REGALIA_INSTALL_TEST=1 deploy/baremetal/image/install-host.sh --disk "$LOOP" --usr "$W/usr-a/usr.erofs" \
   --usr-verity "$W/usr-a/usr.verity" --rootfs-record "$W/usr-a/rootfs-build.json" --uki "$W/e2e.efi" --uki-record "$W/e2e.record.json" \
   --manifest "$W/manifest.json" --out "$W/install" > "$W/install.log" 2>&1 || { cat "$W/install.log"; echo "unlock-boot-qemu: install-host.sh refused the guest's disk"; exit 2; }

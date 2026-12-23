@@ -160,7 +160,7 @@ python3 -BEs -m deploy.baremetal.bootpins unpack stub "$OUT/stub.deb" "$OUT/stub
 
 # 4. the TEST keys: one RSA-2048 key per role, self-signed, their certificates' subjects saying TEST, not for
 #    production (uki.py sign takes these subjects only for the staging variant: this build is it, and the e2e
-#    jobs' stand-ins for the production signing keys do not say so)
+#    jobs' stand-ins for the production signing keys say stand-in in theirs, not TEST)
 mkdir -p "$OUT/keys"
 for k in initrd system secure-boot; do
   openssl genrsa -out "$OUT/keys/TEST-$k.key" 2048 2>/dev/null
@@ -229,15 +229,33 @@ if ! usrhash_check "$OUT/uki/$NAME.signed.json" "$OUT/rootfs/TEST-rootfs-build.j
   die "the usrhash check refused the set (above): the UKI's usrhash is not the rootfs's root hash, and no manifest is written"
 fi
 
-# 8. the manifest: the marker (test_only, and the subjects read from the certificates themselves), the commit, the
-# snapshot, the variant, the usrhash, and the sha256 of the files it lists. A set whose rootfs is not the staging
-# variant, or with a certificate that does not say TEST, gets no manifest.
+# 8. the manifest: the marker (test_only, and the subjects read from the certificates themselves — a TEST
+# certificate by its CN, the attribute, at whatever position in the subject and whatever its case), the commit,
+# the snapshot, the variant, the usrhash, and the sha256 of the files it lists. A set whose rootfs is not the
+# staging variant, or with a certificate that does not say TEST, gets no manifest.
 # As the check, it takes its inputs as $1 and $2 (tests/test_baremetal_staging_artifacts.py runs it on a made-up OUT).
 write_manifest(){  # $1 OUT, $2 NAME (with its TEST- prefix)
 # MANIFEST-BEGIN
   python3 -I - "$1" "$2" <<'PY'
-import hashlib, json, os, subprocess, sys
+import hashlib, json, os, re, subprocess, sys
 out, name = sys.argv[1], sys.argv[2]
+
+def cn_of(subject):
+    # the subject's CN attribute (RFC 2253) as its value, whatever position it holds and whatever its case;
+    # the same judgement uki.py's says_test and install-host.sh's marker make of the same subjects (keep the
+    # three in step)
+    if not isinstance(subject, str):
+        return None
+    for part in re.split(r"(?<!\\),", subject):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip().casefold() == "cn":
+            return value.strip()
+    return None
+
+def says_test(subject):
+    cn = cn_of(subject)
+    return cn is not None and re.match(r"test(?![0-9a-z])", cn.casefold()) is not None
+
 rootfs = json.load(open(os.path.join(out, "rootfs", "TEST-rootfs-build.json")))
 if rootfs["variant"] != "staging":
     sys.exit("the rootfs is the %s variant, not the staging variant: no TEST manifest is written for it" % rootfs["variant"])
@@ -246,8 +264,8 @@ for rel in ("keys/TEST-initrd.crt", "keys/TEST-system.crt", "keys/TEST-secure-bo
     shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", os.path.join(out, rel)],
                            check=True, stdout=subprocess.PIPE, text=True).stdout
     subjects[rel] = shown.strip().removeprefix("subject=").strip()
-    if not subjects[rel].startswith("CN=TEST "):
-        sys.exit("%s is not a TEST certificate (its subject is %s): no manifest is written" % (rel, subjects[rel]))
+    if not says_test(subjects[rel]):
+        sys.exit("%s is not a TEST certificate (its subject is %s, and its CN does not say TEST): no manifest is written" % (rel, subjects[rel]))
 files = [
     "rootfs/TEST-rootfs.tar", "rootfs/TEST-rootfs-listing.txt", "rootfs/TEST-usr.erofs", "rootfs/TEST-usr.verity",
     "rootfs/TEST-rootfs-build.json",

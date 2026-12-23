@@ -3,11 +3,14 @@ judged before anything is read or written. The staging build's set (build-stagin
 "test_only": true and names the TEST certificates' subjects, and it installs only with --staging, the staging
 run's explicit word on the installer's command line; a production set's marker says "test_only": false. A marker
 that is missing, unreadable or malformed is refused, never read as production: the TEST set is the one thing a
-production install must not take (regalia-kms-kk0p). The refusal rests on the marker's content, not on the
-files' names. Nothing here needs root or a disk: the marker check is the installer's own block, extracted
-between its markers and run on made-up manifests, the way test_baremetal_staging_artifacts.py runs
-build-staging-artifacts.sh's own blocks."""
-import ast
+production install must not take (regalia-kms-kk0p). The marker is the set's own word on its files too: the five
+install inputs are held to the sha256 digests the marker lists, a production install takes no set whose files
+say staging, and a marker that says production beside a TEST certificate, or beside a non-production variant,
+contradicts itself. The refusal rests on content — the marker's, and the files' — never on the files' names.
+Nothing here needs root or a disk: the checks are the installer's own blocks, extracted between their markers
+and run on made-up sets, the way test_baremetal_staging_artifacts.py runs build-staging-artifacts.sh's own
+blocks."""
+import hashlib
 import json
 import os
 import re
@@ -22,6 +25,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLER = os.path.join(REPO, "deploy", "baremetal", "image", "install-host.sh")
 BUILDER = os.path.join(REPO, "deploy", "baremetal", "image", "build-staging-artifacts.sh")
 MARKER_BEGIN, MARKER_END = "# SET-MARKER-BEGIN", "# SET-MARKER-END"
+BIND_BEGIN, BIND_END = "# SET-BIND-BEGIN", "# SET-BIND-END"
 MANIFEST_BEGIN, MANIFEST_END = "# MANIFEST-BEGIN", "# MANIFEST-END"
 ROOTHASH = "818f19df2e16917a9a05f54eb356a77a324ba0029a772d45e5bca8fd87a5cfd3"
 
@@ -103,12 +107,12 @@ class TheMarker(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, "the staging run's own set was refused: %s" % (proc.stdout + proc.stderr))
 
     def test_a_production_set_passes_without_the_flag(self):
-        proc = self.check(json.dumps(marker_doc(False)))
+        proc = self.check(json.dumps(marker_doc(False, subjects=None)))
         self.assertEqual(proc.returncode, 0, "a production set was refused: %s" % (proc.stdout + proc.stderr))
 
     def test_the_staging_flag_on_a_production_set_is_refused(self):
         # the flag says staging, the marker says production: they must agree, so the operator sees the mix-up
-        proc = self.check(json.dumps(marker_doc(False)), staging=1)
+        proc = self.check(json.dumps(marker_doc(False, subjects=None)), staging=1)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("agree", proc.stdout + proc.stderr)
 
@@ -151,8 +155,29 @@ class TheMarker(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("test_only", proc.stdout + proc.stderr)
         # ... and a production marker under the TEST set's own file name passes: the content decides, not the name
-        proc = self.check(json.dumps(marker_doc(False)), name="TEST-manifest.json")
+        proc = self.check(json.dumps(marker_doc(False, subjects=None)), name="TEST-manifest.json")
         self.assertEqual(proc.returncode, 0, "a production marker was refused for its file name: %s" % (proc.stdout + proc.stderr))
+
+    def test_a_test_certificate_is_judged_by_its_cn_at_any_position(self):
+        # the CN says TEST, but another attribute stands before it in the subject: it is still a TEST certificate
+        proc = self.check(json.dumps(marker_doc(True, subjects={"keys/TEST-secure-boot.crt": "O=staging,CN=TEST secure-boot key"})), staging=1)
+        self.assertEqual(proc.returncode, 0, "a TEST certificate whose CN is not first in its subject was not named: %s" % (proc.stdout + proc.stderr))
+
+    def test_a_production_marker_with_test_outside_the_cn_is_not_refused(self):
+        # TEST in another attribute is not the certificate's word: no refusal, no self-contradiction
+        proc = self.check(json.dumps(marker_doc(False, subjects={"keys/TEST-secure-boot.crt": "O=regalia TEST site,CN=regalia-kms secure-boot key"})))
+        self.assertEqual(proc.returncode, 0, "a production marker was refused for a TEST outside the CN: %s" % (proc.stdout + proc.stderr))
+
+    def test_a_production_marker_that_names_a_test_certificate_is_refused(self):
+        # the marker says production, but one of its certificates says TEST in its CN: the marker contradicts itself
+        for subject in ("CN=TEST secure-boot key, not for production",
+                        "O=staging,CN=TEST secure-boot key"):
+            with self.subTest(subject=subject):
+                doc = marker_doc(False, subjects=None)
+                doc["test_certificates"] = {"keys/TEST-secure-boot.crt": subject}
+                proc = self.check(json.dumps(doc))
+                self.assertNotEqual(proc.returncode, 0, "a marker that says production beside a TEST certificate passed: %r" % (subject,))
+                self.assertIn("contradicts itself", proc.stdout + proc.stderr)
 
 
 class TheWiring(unittest.TestCase):
@@ -180,6 +205,18 @@ class TheWiring(unittest.TestCase):
             self.assertNotEqual(at, -1, "the script no longer has %r: the test holds the check to the wrong line" % first_write)
             self.assertLess(call, at, "the marker is judged after %s: something was already done" % first_write)
 
+    def test_the_files_are_held_to_the_marker_before_anything_is_written(self):
+        # the marker's word on the files (regalia-kms-kk0p): the five install inputs against the marker's digests,
+        # and the files' own staging words, after the marker and after the per-file record checks, before any write
+        call = self.script.find('set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY"')
+        self.assertNotEqual(call, -1, "the script never holds the set's files to its marker")
+        self.assertIn("|| die", self.script[call:call + 200], "a refused binding is not a refusal")
+        marker = self.script.find('set_marker "$MANIFEST" "$STAGING"')
+        self.assertLess(marker, call, "the files are held before the marker is judged")
+        for first_write in ('W="$(mktemp -d /run/regalia-install', 'mkdir -p "$OUT"', 'wipefs -aq "$DISK"',
+                            'sfdisk -q "$DISK"'):
+            self.assertLess(call, self.script.find(first_write), "the files are held after %s: something was already done" % first_write)
+
     def test_the_script_still_passes_a_syntax_check(self):
         bash = shutil.which("bash")
         if bash is None:
@@ -189,10 +226,24 @@ class TheWiring(unittest.TestCase):
 
 
 class TheStagingSetThroughTheProductionPath(unittest.TestCase):
-    """The one test the bead asks for: the actual TEST set shape the staging build produces — as
-    build-staging-artifacts.sh writes it (the TEST- names, the manifest's fields, the certificates' subjects,
-    from the builder's own manifest writer and its own subject line) — fed through the production path, to show
-    which layer refuses it and that nothing is written without the staging flag."""
+    """The actual TEST set shape the staging build produces — as build-staging-artifacts.sh writes it (the
+    TEST- names, the manifest's fields, the certificates' subjects, from the builder's own manifest writer and
+    its own subject line) — fed through the production path: the marker's word on the set (test_only) refuses
+    it without the staging flag, nothing is written, and the signing layer already refused these keys on a
+    production build (the files' word is held by TheFilesHeldToTheMarker)."""
+
+    # the set's shape, as the builder's manifest writer lists it (its one formatting expression given its name):
+    # held to the builder below, so neither can drift
+    FILES = (
+        "rootfs/TEST-rootfs.tar", "rootfs/TEST-rootfs-listing.txt", "rootfs/TEST-usr.erofs", "rootfs/TEST-usr.verity",
+        "rootfs/TEST-rootfs-build.json",
+        "initrd/TEST-initrd.img", "initrd/TEST-regalia-unlock", "initrd/TEST-initrd-build.json",
+        "uki/TEST-staging.efi", "uki/TEST-staging.signed.json",
+        "keys/TEST-initrd.key", "keys/TEST-initrd.pub", "keys/TEST-initrd.crt",
+        "keys/TEST-system.key", "keys/TEST-system.pub", "keys/TEST-system.crt",
+        "keys/TEST-secure-boot.key", "keys/TEST-secure-boot.pub", "keys/TEST-secure-boot.crt",
+        "linux.deb", "stub.deb", "TEST-cmdline", "TEST-os-release",
+    )
 
     @classmethod
     def setUpClass(cls):
@@ -210,10 +261,13 @@ class TheStagingSetThroughTheProductionPath(unittest.TestCase):
         self.make_set()
 
     def make_set(self):
-        """A made-up OUT with the builder's own file list and the builder's own TEST certificates' subject,
-        then the builder's own manifest writer: the set's shape, as the build writes it."""
+        """A made-up OUT with the builder's own file list (its one formatting expression given its name, so the
+        list is values, not an expression ast.literal_eval would refuse) and the builder's own TEST certificates'
+        subject, then the builder's own manifest writer: the set's shape, as the build writes it."""
         start = self.manifest_writer.index("files = [")
-        files = ast.literal_eval(self.manifest_writer[start + len("files = "):self.manifest_writer.index("]", start) + 1])
+        list_text = self.manifest_writer[start + len("files = "):self.manifest_writer.index("]", start) + 1]
+        files = eval(compile(list_text, "<the builder's files>", "eval"), {"__builtins__": {}}, {"name": "TEST-staging"})
+        self.assertEqual(sorted(files), sorted(self.FILES), "the builder's file list is not the set's shape the test holds it to")
         for rel in files:
             path = os.path.join(self.out, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -279,6 +333,142 @@ class TheStagingSetThroughTheProductionPath(unittest.TestCase):
         # and with the staging flag the installer's own marker admits the set: the flag is the staging run's word
         admitted = run_block(self.marker, self.manifest_path, "1")
         self.assertEqual(admitted.returncode, 0, "the staging run's own set was refused by its own flag: %s" % (admitted.stdout + admitted.stderr))
+
+
+class TheFilesHeldToTheMarker(unittest.TestCase):
+    """The marker is the set's own word on its files (regalia-kms-kk0p): the five install inputs are held to the
+    sha256 digests the marker lists, whatever the marker says, so a marker that is not this set's installs
+    nothing; and the files say what they are, whatever the marker says — a production install (no --staging)
+    takes no set whose rootfs record is not the production variant or whose UKI's signed command line carries
+    regalia.staging=1. A marker that says production beside a TEST certificate, or beside a non-production
+    variant, contradicts itself. The set is a TEST set's shape (a staging-variant record, the staging word on
+    the UKI's signed command line, TEST- named files), made up but with real files to digest."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.installer = text(INSTALLER)
+        cls.marker = block(cls.installer, MARKER_BEGIN, MARKER_END)
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.out = os.path.join(self.dir.name, "staging-artifacts")
+        self.make_set()
+
+    def make_set(self):
+        """A TEST set's shape: the five install inputs, a staging-variant rootfs record, and a UKI record whose
+        command line carries the staging word — the set that says staging in its files."""
+        for rel, content in (("rootfs/TEST-usr.erofs", b"the TEST /usr image"),
+                             ("rootfs/TEST-usr.verity", b"the TEST /usr hash tree"),
+                             ("uki/TEST-staging.efi", b"the TEST UKI")):
+            path = os.path.join(self.out, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(content)
+        with open(os.path.join(self.out, "rootfs", "TEST-rootfs-build.json"), "w") as f:
+            json.dump({"commit": "c" * 40, "variant": "staging", "usr": {"roothash": ROOTHASH}}, f)
+        with open(os.path.join(self.out, "uki", "TEST-staging.signed.json"), "w") as f:
+            json.dump({"signed": {"image_sha256": "e" * 64}, "usr_roothash": ROOTHASH,
+                       "cmdline": "quiet root=tmpfs usrhash=%s regalia.staging=1" % ROOTHASH}, f)
+        self.paths = {
+            "usr": os.path.join(self.out, "rootfs", "TEST-usr.erofs"),
+            "usr_verity": os.path.join(self.out, "rootfs", "TEST-usr.verity"),
+            "rootfs_record": os.path.join(self.out, "rootfs", "TEST-rootfs-build.json"),
+            "uki": os.path.join(self.out, "uki", "TEST-staging.efi"),
+            "uki_record": os.path.join(self.out, "uki", "TEST-staging.signed.json"),
+        }
+
+    def digest_of(self, rel):
+        with open(os.path.join(self.out, rel), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    def manifest_with_files(self, test_only, variant=None):
+        """A marker that lists the set's own five files by their real digests (its own word on them)."""
+        doc = {"test_only": test_only,
+               "files": {"rootfs/TEST-usr.erofs": self.digest_of("rootfs/TEST-usr.erofs"),
+                         "rootfs/TEST-usr.verity": self.digest_of("rootfs/TEST-usr.verity"),
+                         "rootfs/TEST-rootfs-build.json": self.digest_of("rootfs/TEST-rootfs-build.json"),
+                         "uki/TEST-staging.efi": self.digest_of("uki/TEST-staging.efi"),
+                         "uki/TEST-staging.signed.json": self.digest_of("uki/TEST-staging.signed.json")}}
+        if variant is not None:
+            doc["variant"] = variant
+        path = os.path.join(self.out, "marker.json")
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        return path
+
+    def check_set(self, manifest_path, staging="0"):
+        """The installer's own checks, in the order the installer runs them: the marker's content, then the set's
+        files held to the marker (the per-file record checks between them have their own tests)."""
+        marker = run_block(self.marker, manifest_path, staging)
+        if marker.returncode != 0:
+            return marker
+        bind = block(self.installer, BIND_BEGIN, BIND_END)
+        return run_block(bind, manifest_path, staging, self.paths["uki"], self.paths["uki_record"],
+                         self.paths["rootfs_record"], self.paths["usr"], self.paths["usr_verity"])
+
+    def test_the_test_set_with_a_one_line_production_marker_is_refused(self):
+        # the stand-in production word ({"test_only": false}, no digests) beside the TEST set's own files:
+        # the marker names none of those files, so the production path takes nothing
+        path = os.path.join(self.out, "production-marker.json")
+        with open(path, "w") as f:
+            f.write('{"test_only": false}\n')
+        proc = self.check_set(path, "0")
+        self.assertNotEqual(proc.returncode, 0, "the production path took the TEST set on a one-line production marker")
+        shown = proc.stdout + proc.stderr
+        self.assertIn("lists no digests", shown, "the refusal does not say the marker holds the files to nothing: %s" % shown)
+        self.assertIn("nothing was written", shown)
+
+    def test_the_test_set_with_another_sets_marker_is_refused_by_digest(self):
+        # a marker that does list five digests — the digests of another set's files: a mismatch, not a missing word
+        other = {}
+        for key in ("rootfs/TEST-usr.erofs", "rootfs/TEST-usr.verity", "rootfs/TEST-rootfs-build.json",
+                    "uki/TEST-staging.efi", "uki/TEST-staging.signed.json"):
+            other[key] = hashlib.sha256(("another set's " + key).encode()).hexdigest()
+        path = os.path.join(self.out, "another-set-manifest.json")
+        with open(path, "w") as f:
+            json.dump({"test_only": False, "files": other}, f)
+        proc = self.check_set(path, "0")
+        self.assertNotEqual(proc.returncode, 0, "a marker for another set installed this one")
+        shown = proc.stdout + proc.stderr
+        self.assertIn("different sha256", shown, "the refusal is not the digest mismatch: %s" % shown)
+        self.assertIn("nothing was written", shown)
+
+    def test_the_files_say_staging_whatsoever_the_marker_says(self):
+        # the marker is the set's own word on its files (their digests, test_only false) — but the files say
+        # staging: the rootfs record is the staging variant, and the UKI's signed command line carries the word
+        # a production install takes neither, and nothing is written
+        proc = self.check_set(self.manifest_with_files(False), "0")
+        self.assertNotEqual(proc.returncode, 0, "a production install took a set whose files say staging")
+        shown = proc.stdout + proc.stderr
+        self.assertIn("staging variant", shown, "the refusal does not name the record's variant: %s" % shown)
+        self.assertIn("nothing was written", shown)
+        # ... and with a production-variant record, the UKI's signed command line alone says staging
+        with open(self.paths["rootfs_record"], "w") as f:
+            json.dump({"commit": "c" * 40, "variant": "production", "usr": {"roothash": ROOTHASH}}, f)
+        self.manifest_with_files(False)     # the marker's digests cover the record the set holds
+        proc = self.check_set(os.path.join(self.out, "marker.json"), "0")
+        self.assertNotEqual(proc.returncode, 0, "a production install took a set whose UKI says staging")
+        shown = proc.stdout + proc.stderr
+        self.assertIn("regalia.staging=1", shown, "the refusal does not name the command line's word: %s" % shown)
+        self.assertIn("nothing was written", shown)
+
+    def test_a_marker_that_says_production_beside_the_test_set_is_refused(self):
+        # the TEST certificates' subjects, and the set's own variant, in a marker that says production:
+        # the marker contradicts itself, whatever the files' digests
+        docs = (
+            {"test_only": False, "test_certificates": dict(TEST_SUBJECTS)},
+            {"test_only": False, "test_certificates": {"keys/TEST-secure-boot.crt": "O=staging,CN=TEST secure-boot key"}},
+            {"test_only": False, "variant": "staging"},
+        )
+        for number, doc in enumerate(docs):
+            with self.subTest(number=number, says=sorted(doc)):
+                path = os.path.join(self.out, "contradicting-marker.json")
+                with open(path, "w") as f:
+                    json.dump(doc, f)
+                proc = run_block(self.marker, path, "0")
+                self.assertNotEqual(proc.returncode, 0, "a self-contradicting marker was read as production: %r" % (doc,))
+                self.assertIn("contradicts itself", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

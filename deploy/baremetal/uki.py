@@ -6,7 +6,7 @@ record of what it will measure, and signed in a separate step by keys that are o
     python3 -Es -m deploy.baremetal.uki sign    INPUTS --record DIR/NAME.record.json --second-record OTHER/NAME.record.json --out DIR
                                             --initrd-key K --initrd-cert C --system-key K --system-cert C
                                             --secure-boot-key K --secure-boot-cert C [--key-source file|engine:pkcs11]
-                                            (a TEST key — a certificate whose subject says CN=TEST — signs only the staging
+                                            (a TEST key — a certificate whose CN says TEST — signs only the staging
                                              variant: regalia.staging=1 on the measured command line and "variant": "staging" in the /usr
                                              record; a production build is refused at signing, before anything is written)
     python3 -Es -m deploy.baremetal.uki verify  --image IMAGE --record RECORD --initrd-pub P --system-pub P --secure-boot-cert C
@@ -327,7 +327,7 @@ def public_key(pem, what, run=subprocess.run, tools=TOOLS):
 
 def certificate_subject(pem, what, run=subprocess.run, tools=TOOLS):
     """The certificate's subject, RFC 2253, as `openssl x509 -noout -subject -nameopt RFC2253` shows it: what
-    the key calls itself. The staging build's TEST certificates say TEST there ("CN=TEST …"); a file's name
+    the key calls itself. The staging build's TEST certificates say TEST in their CN ("CN=TEST …"); a file's name
     says nothing, and is read by no check in this module."""
     shown = _run(run, [tools["openssl"], "x509", "-noout", "-subject", "-nameopt", "RFC2253"], "reading the subject of %s" % what, input=pem)
     return shown.decode("ascii", "replace").strip().removeprefix("subject=").strip()
@@ -1747,20 +1747,41 @@ def _offline_key(fd, fingerprint, role, opened, run, tools):
     return "/dev/fd/%d" % opened[-1]
 
 
-TEST_CERT_PREFIX = "CN=TEST "           # the staging build's TEST certificates say so in their subject
 STAGING_VARIANT_WORD = "regalia.staging=1"    # the staging variant's own kernel word, always on its measured command line
+
+
+def certificate_cn(subject):
+    """The subject's CN attribute (RFC 2253, as `certificate_subject` reads it) as its value, whatever position
+    it holds in the subject and whatever its case: None if the subject names no CN. Attributes are
+    comma-separated, an escaped comma (\\,) staying inside its value; each is NAME=value."""
+    if not isinstance(subject, str):
+        return None
+    for part in re.split(r"(?<!\\),", subject):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip().casefold() == "cn":
+            return value.strip()
+    return None
+
+
+def says_test(subject):
+    """A certificate that says TEST of itself: its CN's value is TEST as a word — TEST, TEST-… or TEST …, whatever
+    the case (TESTNET is not TEST, and TEST in another attribute is not its word). The staging build's TEST
+    certificates say so in their subject's CN, at whatever position the subject gives it."""
+    cn = certificate_cn(subject)
+    return cn is not None and re.match(r"test(?![0-9a-z])", cn.casefold()) is not None
 
 
 def check_signing_keys(subjects, cmdline, usr_record_raw):
     """The signer's check of the three certificates: a TEST key signs only the staging variant (regalia-kms-kk0p).
-    `subjects`: the certificates' subjects, as `certificate_subject` reads them; a subject that begins CN=TEST is
-    a TEST key, by its own word, never by its file's name. The staging variant is what the build itself says, in
+    `subjects`: the certificates' subjects, as `certificate_subject` reads them; a certificate whose CN says TEST
+    is a TEST key, by its own word (the attribute, at any position in the subject, whatever the case), never by its
+    file's name. The staging variant is what the build itself says, in
     the two places the staging build always writes: regalia.staging=1 on the measured command line, once, and
     "variant": "staging" in the /usr record (build-rootfs.sh's). A production build signed with a TEST key is the
     one image that could be taken for the real one: refused here, before anything is written. A production
     certificate is not judged here: the build's own checks decide it."""
     values = subjects.values() if isinstance(subjects, dict) else subjects
-    if not any(isinstance(subject, str) and subject.startswith(TEST_CERT_PREFIX) for subject in values):
+    if not any(says_test(subject) for subject in values):
         return
     words = cmdline.split() if isinstance(cmdline, str) else []
     require(words.count(STAGING_VARIANT_WORD) == 1,
