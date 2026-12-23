@@ -488,16 +488,18 @@ class AuditPruneReadsTheShipperFiles(unittest.TestCase):
             table.append(line)
         for line in table:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-            if len(cells) < 2 or set(cells[0]) <= {"-"}:
+            if set(cells[0]) <= {"-"}:                    # the header's separator row
                 continue
             names = re.findall(r"`([^`]+)`", cells[0])
-            if not names:
-                continue
+            if len(cells) < 2 or not names:
+                raise AssertionError("AUDIT-COLLECTOR.md's layout table has a row this test cannot read: %r" % line)
             mode = re.search(r"\b(0[0-7]{3}) ([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)", cells[1])
             for name in names:
                 path = name if name.startswith("/") else self.SHIPPER_DIR + "/" + name
                 if path in layout:
                     raise AssertionError("AUDIT-COLLECTOR.md's table names %s twice" % path)
+                if mode is None and (path == self.SHIPPER_DIR or path.startswith(self.SHIPPER_DIR + "/")):
+                    raise AssertionError("AUDIT-COLLECTOR.md's row for %s names no mode and owner:group" % path)
                 layout[path] = (int(mode.group(1), 8), mode.group(2), mode.group(3)) if mode else None
         return layout
 
