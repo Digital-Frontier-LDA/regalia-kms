@@ -214,6 +214,8 @@ def main():
         for name in cluster.nodes:
             print("----- %s sync\n%s" % (name, cluster.journal(name, "sync")))
     finally:
+        if failed:
+            print(threenode.render_state_files(cluster))      # before the close: whose each state file is (regalia-kms-mx6f)
         cluster.close()
         sh("rm", "-rf", "--", str(work), check=False)
         print("\nthree-node-netns: %d passed, %d failed" % (passed, failed))
