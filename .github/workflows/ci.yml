@@ -995,6 +995,17 @@ jobs:
         uses: ./.github/actions/tpm-diagnostics
         with:
           name: unlock-boot-qemu
+      # the step above keeps a failing run's, with its consoles
+      - name: Keep a green run's software TPM logs and lockout count after each boot (regalia-kms-8uuc.2)
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: unlock-boot-qemu-tpm
+          path: |
+            ${{ runner.temp }}/unlock-diag/swtpm-*.log
+            ${{ runner.temp }}/unlock-diag/lockout-counters.txt
+          if-no-files-found: warn
+          retention-days: 7
 
   # regalia-kms#61 K61V-4: the VERITY /usr BOOTS, in a job of their own beside the boots through a peer. The REAL image
   # (build-rootfs.sh at the boot's snapshot), its /usr as an erofs image under dm-verity on a disk install-host.sh lays

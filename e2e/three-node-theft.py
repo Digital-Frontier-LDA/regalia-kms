@@ -317,6 +317,7 @@ def _teardown(cluster, work):
             print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded journal tail per node, "
                   "every line rendered as a fixed-vocabulary line or withheld)")
             print(diag)
+            print(threenode.render_state_files(cluster))      # names, owners and modes only (regalia-kms-mx6f)
     finally:
         cluster.close()
         sh("rm", "-rf", "--", str(work), check=False)
