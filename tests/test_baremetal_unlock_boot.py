@@ -2651,8 +2651,8 @@ class NoShellOffered(unittest.TestCase):
 # once its guest and its TPM have ended, but a connection the guest opened as it ended is still being
 # answered: a since = len(self.events) taken then is taken before that answer's event, and the event
 # lands in the NEXT boot's slice (a late DENY broke boot 7b-plant's "no peer was asked"; a late ALLOW
-# could pass an assertIn the boot's own answer never earned). The wait below ends when no answer can
-# still record, which three things say at once: every accepted connection is finished (serve closes
+# could pass an assertIn the boot's own answer never earned). The wait below ends when, as far as a test can
+# see, no answer can still record (a settle, not a guarantee), which three things say at once: every accepted connection is finished (serve closes
 # every connection it accepted exactly once - an unadmitted one, or one of an unknown caller, in the
 # accept loop, an answered one in answer()'s `with conn:`); the listening socket has NO PENDING
 # connection (a one in the kernel's backlog is not in the counters yet, and serve's loop is out of
@@ -2919,7 +2919,8 @@ class PeerLateAnswer(unittest.TestCase):
         time.sleep(0.5)                           # longer than PEER_QUIET_SETTLE: a counters-only quiet()
         self.assertEqual(returned, [], "quiet() returned while c2 was still pending on the listener")
         release.set()
-        self.assertTrue(waiter_thread.join(PEER_QUIET_SECONDS + 5), "quiet() never returned")
+        waiter_thread.join(PEER_QUIET_SECONDS + 5)    # join() returns None: is_alive() is what says it ended
+        self.assertFalse(waiter_thread.is_alive(), "quiet() never returned")
         c2.close()
         self.assertEqual(returned, [True], "quiet() never returned")
         self.assertEqual((quiet.accepted, quiet.finished), (2, 2))
