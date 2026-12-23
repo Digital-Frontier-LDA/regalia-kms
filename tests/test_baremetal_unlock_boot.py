@@ -2645,6 +2645,156 @@ class NoShellOffered(unittest.TestCase):
         self.assertLessEqual(both, {called for _, called, _ in calls(proven)})
 
 
+# regalia-kms-8uuc.1: the peers' answers come from serve's worker threads, not from the boot. unlock.serve
+# (deploy/baremetal/unlock.py:743) accepts on the listener in its loop, one answer() thread per connection,
+# and every event goes to the peer's audit - here self.events.append - on those threads. boot() returns
+# once its guest and its TPM have ended, but a connection the guest opened as it ended is still being
+# answered: a since = len(self.events) taken then is taken before that answer's event, and the event
+# lands in the NEXT boot's slice (a late DENY broke boot 7b-plant's "no peer was asked"; a late ALLOW
+# could pass an assertIn the boot's own answer never earned). The wait below ends at the connection's
+# own end, which serve makes observable: it closes every connection it accepted exactly once - an
+# unadmitted one, or one of an unknown caller, in the accept loop, an answered one in answer()'s
+# `with conn:` - and only after everything the connection has recorded (the peer's event inside
+# peer.handle, the loop's own error events) is out. A listener that counts its accepted connections
+# and its closed ones is quiet exactly when no answer can still record. PEER_QUIET_SECONDS bounds the
+# wait: an answer that long after its guest is a fault, and the test says so instead of waiting on it.
+PEER_QUIET_SECONDS = 30
+
+
+class QuietConnection:
+    """A connection of a peer's listener, as unlock.serve's threads see it: what they use of it
+    (settimeout, recv, sendall, `with`) is delegated to the socket, and its one close() - by the one
+    who owns the connection, in the path serve closes it in - is what counts it finished."""
+
+    def __init__(self, conn, quiet):
+        self._conn, self._quiet, self._closed = conn, quiet, False
+
+    def close(self):
+        with self._quiet.lock:
+            if not self._closed:
+                self._closed = True
+                self._quiet.finished += 1
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *excinfo):
+        self.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class QuietListener:
+    """A peer's listening socket, wrapped so the test counts every connection it has accepted and
+    knows when each is finished. unlock.serve's loop only ever calls accept() and fileno() on the
+    listener (and the test's cleanup closes the socket it wraps), so that is all it serves. Its
+    counters are read and written under one lock: the accept loop, the answer threads and the test
+    all touch them."""
+
+    def __init__(self, listener, test):
+        self._listener, self._test = listener, test
+        self.lock = threading.Lock()
+        self.accepted = self.finished = 0
+
+    def accept(self):
+        conn, source = self._listener.accept()
+        with self.lock:
+            self.accepted += 1
+        return QuietConnection(conn, self), source
+
+    def fileno(self):
+        return self._listener.fileno()
+
+    def close(self):
+        self._listener.close()
+
+    def quiet(self):
+        """PEER_QUIET_SECONDS at most until every accepted connection is finished, and the test fails
+        with what is still open if not. Called after the guest has ended and before since is taken:
+        it is what keeps an earlier boot's late answer out of the next boot's self.events[since:]."""
+        deadline = time.monotonic() + PEER_QUIET_SECONDS
+        while True:
+            with self.lock:
+                if self.accepted == self.finished:
+                    return
+                open_ = self.accepted - self.finished
+            if time.monotonic() >= deadline:
+                self._test.fail("a peer's %d connection(s) were still open after %ds, its guest having ended: "
+                                "an answer outlives the guest that asked" % (open_, PEER_QUIET_SECONDS))
+            time.sleep(0.01)
+
+
+class PeerLateAnswer(unittest.TestCase):
+    """regalia-kms-8uuc.1, rootless (no QEMU, no TPM): the race, and the wait that removes it, in the
+    test's own serving. A peer is served the way OnQemu serves its peers - unlock.serve in a daemon
+    thread on a listener behind QuietListener, its events in one shared list, as OnSwtpm hands
+    self.events.append to the peer's audit - but its answer records its DENY 0.3 s into the
+    connection, longer than the guest below lives. The guest's client connects and sends as the
+    guest ends, and the boot's since = len(self.events) is taken once the guest has ended, as
+    boot() returning allows: without the wait it is taken before the DENY is recorded, and the DENY
+    is in the NEXT boot's slice; with the wait it is taken after, and the slice is clean. Run on
+    the code before the wait, the second boot's since is taken as the first's, while its DENY is
+    still on its way, and its slice holds what the first boot already showed - the late answer, in
+    it. That is why this test is red there: traced, not as an error of its own."""
+
+    LATE = 0.3
+
+    class SlowPeer:
+        """A peer of the shape unlock.serve uses of it (handle, audit, peer_id): its answer takes
+        LATE seconds, and its DENY - recorded through the audit, as a real peer's unlock event is -
+        is what lands late."""
+
+        def __init__(self, events):
+            self.events, self.peer_id = events, "b"
+
+        def audit(self, event):
+            self.events.append(event)
+
+        def handle(self, raw, caller=None):
+            time.sleep(PeerLateAnswer.LATE)
+            self.audit({"event": "unlock", "peer": self.peer_id, "subject": "a", "outcome": "DENY",
+                        "reason": "late: recorded %g s into the connection" % PeerLateAnswer.LATE})
+            return {"v": 1, "error": "DENIED"}
+
+    def test_a_late_answer_is_in_the_next_slice_without_the_wait_and_before_since_with_it(self):
+        events = []
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        quiet = QuietListener(listener, self)
+        threading.Thread(target=unlock.serve, args=(self.SlowPeer(events), quiet), daemon=True).start()
+        port = listener.getsockname()[1]
+
+        def guest():
+            """One boot's guest: its client connects and sends, and the guest ends - the connection
+            still open when this returns, as it is when boot() has returned."""
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                client.sendall(b'{"v":1,"op":"unlock","node_id":"a"}')
+
+        # boot 1, judged the way the code before the wait judged it: the guest has ended, and since
+        # is taken now, with no wait
+        guest()
+        since = len(events)
+        self.assertEqual(events, [], "nothing is recorded yet: the answer is still in flight")
+        deadline = time.monotonic() + 5
+        while not any(e.get("outcome") == "DENY" for e in events):
+            self.assertLess(time.monotonic(), deadline, "the peer never answered")
+            time.sleep(0.01)
+        # and it landed in the NEXT slice: what the next boot's since = len(self.events) would keep
+        self.assertIn(("unlock", "DENY"), [(e.get("event"), e.get("outcome")) for e in events[since:]])
+
+        # boot 2, with the wait: the guest ends the same way, and since is taken once the peer is quiet
+        guest()
+        quiet.quiet()
+        since = len(events)
+        self.assertEqual([(e.get("event"), e.get("outcome")) for e in events[:since]],
+                         [("unlock", "DENY"), ("unlock", "DENY")], "the second answer is not in before its since")
+        self.assertEqual(events[since:], [], "a late answer is still in the next slice: the wait did not hold")
+        self.assertEqual((quiet.accepted, quiet.finished), (2, 2))
+
+
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh")
 class OnQemu(tub.OnSwtpm):
     # the fixtures of OnSwtpm are reused, not its tests
@@ -2717,7 +2867,7 @@ class OnQemu(tub.OnSwtpm):
         self.ip("ip", "link", "set", "br0", "up", ns=self.switch)
         self.ip("ip", "tuntap", "add", "tap0", "mode", "tap", ns=self.switch)
         self.ip("ip", "link", "set", "tap0", "master", "br0", "up", ns=self.switch)
-        self.peer_ns = {}
+        self.peer_ns, self.quiet = {}, {}
         for peer in ("b", "c"):
             ns = self.peer_ns[peer] = "ru-%s-%s" % (peer, tag)
             self.ip("ip", "netns", "add", ns)
@@ -2737,8 +2887,18 @@ class OnQemu(tub.OnSwtpm):
             self.ip("nft", "-f", "-", ns=ns, stdin=firewall.render(cfg).encode())
             listener = self.listen_in(ns, TUNNEL[peer], cfg["boot_mesh"]["unlock_port"])
             self.addCleanup(listener.close)
-            threading.Thread(target=unlock.serve, args=(self.served[peer], listener), daemon=True,
+            self.quiet[peer] = QuietListener(listener, self)
+            threading.Thread(target=unlock.serve, args=(self.served[peer], self.quiet[peer]), daemon=True,
                              kwargs={"caller": lambda address, peer=peer, cfg=cfg: bootnet.caller_of(cfg, self.stores[peer].load())(address)}).start()
+
+    def peers_quiet(self):
+        """Every peer's accepted connections finished (QuietListener.quiet, bounded by
+        PEER_QUIET_SECONDS), after the guest has ended: boot() returns once its guest and its TPM
+        have, and a since = len(self.events) taken beside an answer still in flight would leave an
+        earlier boot's late event in the next boot's slice (regalia-kms-8uuc.1). Taken at every
+        since, immediately before it, in this class and OnQemuVerity's (which inherits it)."""
+        for quiet in self.quiet.values():
+            quiet.quiet()
 
     def apply_wireguard(self, peer):
         """The peer's WireGuard list under the manifest it holds now, with its key added in memory."""
@@ -3144,6 +3304,7 @@ class OnQemu(tub.OnSwtpm):
         Returns the console. That no shell was offered is NOT judged here: the caller does, by both witnesses, right after
         each plant boot, as after every boot()."""
         self.reference = reference
+        self.peers_quiet()
         since = len(self.events)
         # the enrolled UUID is the one boot 2 pinned the real disk by, not what the disk says now: an earlier plant boot whose
         # restore did not happen left the displaced one, and it is put back before anything else
@@ -3372,6 +3533,7 @@ class OnQemu(tub.OnSwtpm):
 
         # boot 2, UNATTENDED: nobody types anything
         self.reference = reference(expected["pcr12"])
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("2-unattended", credentials)
         unattended(self, said)
@@ -3431,6 +3593,7 @@ class OnQemu(tub.OnSwtpm):
         # (the chain is not measured): it is the anchor, not the peers, that refuses it.
         good = self.chain
         self.chain = [self.signed(dict(self.m1, policy_version="forked"))]
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("2e-forked-chain", credentials, recovery=True)
         self.chain = good
@@ -3444,6 +3607,7 @@ class OnQemu(tub.OnSwtpm):
         # boot 2c, AN OLDER SIGNED IMAGE, APPROVED (#135): the same build with one word more on its command line, so
         # another PCR 11, signed by the same keys. The peers' document lists both images; it boots unattended.
         self.reference = reference(expected["pcr12"], (("e2e", record), ("e2e-old", older)))
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("2c-older-approved", credentials, image="e2e-old")
         unattended(self, said)
@@ -3481,6 +3645,7 @@ class OnQemu(tub.OnSwtpm):
         # first NOT approved: the document lists the current image only. Both peers refuse it, naming PCR 11 (the
         # security half: a different kernel is refused until the root approves it; 2d refuses a RETIRED image)
         self.reference = reference(expected["pcr12"])
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("2k-other-kernel-unapproved", credentials, recovery=after_attempt(1), image="e2e-k2")
         print("boot 2k-unapproved: the peers' decisions: %s" % [(e.get("event"), e.get("peer"), e.get("outcome"), (e.get("reason") or "")[:160])
@@ -3501,6 +3666,7 @@ class OnQemu(tub.OnSwtpm):
         # then approved as NEXT beside CURRENT (a node's document holds at most two sets, attest.MAX_SETS: CURRENT and
         # NEXT; listing a third refuses every request before a nonce): it boots unattended
         self.reference = reference(expected["pcr12"], (("e2e", record), ("e2e-k2", other_kernel)))
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("2k-other-kernel", credentials, image="e2e-k2")
         # what the peers decided, said whatever happens (a refusal at hello names its reason only here)
@@ -3526,6 +3692,7 @@ class OnQemu(tub.OnSwtpm):
         # cadence; the console asked from the start, and the recovery key typed there (once both refused) opens.
         # A refusal never ends in a shell (rd.shell=0, rd.emergency=reboot).
         self.reference = reference(expected["pcr12"])
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("2d-older-retired", credentials, recovery=after_attempt(1), image="e2e-old")
         self.assertRegex(said, r"regalia-unlock: attempt 1: .*; asking again in ")
@@ -3574,6 +3741,7 @@ class OnQemu(tub.OnSwtpm):
                    "regalia.empty": b""}
         for n, (name, content) in enumerate(sorted(planted.items()), 3):
             with self.subTest(planted=name):
+                self.peers_quiet()
                 since = len(self.events)
                 said = self.boot("%d-planted" % n, dict(credentials, **{name: content}), recovery=after_attempt(1))
                 no_shell_offered(self, said)
@@ -3596,6 +3764,7 @@ class OnQemu(tub.OnSwtpm):
         # /usr/lib/regalia/cmdline copy and the initrd refuses the boot before root attach (emergency reboot). Where the
         # stub ignores it, the command line and PCR 12 are unchanged and the unlock goes on. In neither case does
         # anything planted run.
+        self.peers_quiet()
         since = len(self.events)
         extra_unit = {"systemd.extra-unit.regalia-planted.service":
                       b"[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo \"<2>REGALIA-E2E-PLANTED-RAN\" > /dev/kmsg'\n",
@@ -3626,6 +3795,7 @@ class OnQemu(tub.OnSwtpm):
 
         # boot 7a (regalia-kms-dc7, G1 by construction): an SMBIOS io.systemd.stub.kernel-cmdline-extra carrying
         # systemd.mount-extra MUST make the initrd refuse the boot BEFORE root attach (emergency reboot, no attach).
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("7a-cmdline-mount-extra", credentials, recovery=False, timeout=120,
                          smbios_strings=["io.systemd.stub.kernel-cmdline-extra=systemd.mount-extra=/dev/mapper/root:/mnt/extra:ext4:x-initrd.mount"])
@@ -3663,6 +3833,7 @@ class OnQemu(tub.OnSwtpm):
         def held_at_the_prompt(text, _elapsed):
             return (NO_PATH in text and in_initrd_root_mapping(text) == "absent" and pinned_root_device(text) is not None
                     and PROMPT.search(text.encode(errors="replace")) is not None)
+        self.peers_quiet()
         since = len(self.events)
         try:
             # inside the try: a write that lands but whose read-back fails is still undone below
@@ -3677,6 +3848,7 @@ class OnQemu(tub.OnSwtpm):
         # 7b-real: the real disk is pinned, and the plant is plugged in under the same UUID once its attach has begun: a LIVE
         # collision. The pin, not the UUID, names the disk from there on: the peers' key opens the real one, unattended, and
         # the mapping's one slave is the real disk, never the plant, which the running guest sees beside it.
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("7b-real", credentials, hot_disk=planted, watch=once_attaching(self.plug_in_hot_disk))
         self.assertEqual(len(self.watched), 1, "the planted disk was never plugged in")
@@ -3747,6 +3919,7 @@ class OnQemu(tub.OnSwtpm):
             return
         for peer in ("b", "c"):
             self.ip("ip", "link", "set", "eth0", "down", ns=self.peer_ns[peer])
+        self.peers_quiet()
         since = len(self.events)
         attempts, mistyped = {}, []           # attempt -> (seconds since start when its line arrived, the pause it announced)
         def seen(said, elapsed):
@@ -3792,6 +3965,7 @@ class OnQemu(tub.OnSwtpm):
                 self.ip("ip", "link", "set", "eth0", "up", ns=self.peer_ns[peer])
                 self.ip("ip", "route", "replace", "default", "dev", "eth0", ns=self.peer_ns[peer])
             return True
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("9-peers-return", credentials, watch=back, timeout=1200)
         self.assertEqual(len(self.watched), 1, "the peers were never brought back")
@@ -3828,6 +4002,7 @@ class OnQemu(tub.OnSwtpm):
         # boot 12, THE ORDER REVERSED: an ESP left at epoch 1 under an anchor at 2 (what a sync that anchored first
         # would leave after a crash) is a ROLLBACK to the initrd: nothing rendered, no peer asked, the recovery key
         self.chain = two[:1]
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("12-esp-behind", credentials, recovery=True)
         self.assertRegex(said, r"regalia-unlock: the boot configuration cannot be rendered: ROLLBACK")
@@ -4366,6 +4541,7 @@ class OnQemuVerity(OnQemu):
         # its file is the ruleset's, not the exporter's)
         self.reference = reference(expected["pcr12"])
         self.var_rename([(self.EXPORTER_VAR, self.EXPORTER_VAR + ".aside")])
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("v2-unconfigured", credentials, nvram="host")
         unattended(self, said)
@@ -4415,6 +4591,7 @@ class OnQemuVerity(OnQemu):
         for name in ("monitoring-ca.pem", "node-exporter.client.crt", "node-exporter.client.key",
                      "node-exporter.client-wrong.crt", "node-exporter.client-wrong.key"):
             self.var_write("lib/regalia-etc/regalia/node-exporter/" + name, materials[name])
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("v2c-control", credentials, nvram="host")
         unattended(self, said)
@@ -4459,6 +4636,7 @@ class OnQemuVerity(OnQemu):
         # peer gives a key (the client still asks in the initrd, and is refused by PCR 11: no ALLOW)
         self.assertNotEqual(records["e2e-badhash"]["usr_roothash"], self.usr["a"]["roothash"])
         self.assertEqual(sum(x != y for x, y in zip(records["e2e-badhash"]["usr_roothash"], self.usr["a"]["roothash"])), 1)
+        self.peers_quiet()
         since = len(self.events)
         said = self.boot("v3-wrong-usrhash", credentials, image="e2e-badhash", nvram="host")
         print("boot v3: the peers' decisions: %s" % [(e.get("event"), e.get("peer"), e.get("outcome"), (e.get("reason") or "")[:120])
