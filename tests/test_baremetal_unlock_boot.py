@@ -32,7 +32,7 @@ from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, membership, os_probe, sitecfg, trails, uki, unlock
+from deploy.baremetal import attest, bootcreds, bootnet, espcreds, firewall, host_probe, membership, os_probe, sitecfg, trails, uki, unlock
 import tests.test_baremetal_unlock as tub
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "e2e", "lib"))
@@ -61,6 +61,16 @@ PLANT_MARKER = "lib/regalia-e2e-owner"            # on /var (inside the plant's 
 PLANT_OWNER = "attacker-plant"                    # what a plant writes there; the real /var never does (VAROWNER=none)
 PLANT_DISPLACED_UUID = "11112222-3333-4444-5555-666677778888"   # the real disk's UUID while displaced (restored after)
 PLANT_WAIT = 30                                   # 7e: seconds the initrd is seen waiting for /var's device once the plant is mapped
+# regalia-kms-8uuc.2: the guest's TPM gets the product's lockout policy from the product's own command, with a test
+# authorization (OnQemu.commission_lockout), and its count of failed tries is read after every boot.
+LOCKOUT_TOOL = str(Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "tpm-lockout.sh")
+LOCKOUT_TEST_AUTH = "lockout-auth-for-this-test-0001"
+LOCKOUT_COUNTERS = "lockout-counters.txt"         # in BOOT: a line per boot; e2e/unlock-boot-qemu.sh keeps it, green or red
+# The count at which the test stops, in failed tries. A guest ended without TPM2_Shutdown after a protected read counts
+# one, and three boots are ended so by design (7b-plant, 7d, 7e), so a sound run stays well below 8. It is the policy's 32
+# less 24, one try for each boot of the longest run: a change that makes every boot count stops here, by name, and never
+# reaches the lockout that would show as an unrelated boot asking for the recovery key.
+LOCKOUT_ALARM = 8
 # regalia-a0y: on ubuntu-26.04's QEMU 10.2.1 + swtpm 0.10.1 the FIRMWARE fails to extend a PCR about one boot in
 # fifteen: swtpm answers the PCR_Extend at once, QEMU cancels it (CMD_CANCEL_TPM_CMD) and systemd-stub logs
 # EFI_DEVICE_ERROR. The host's emulation, never the product: a boot that says so fails as exactly that, by name.
@@ -71,6 +81,31 @@ def host_tpm_fault(console):
     """The firmware's own line when the host's TPM emulation dropped a measurement (regalia-a0y), or None."""
     found = HOST_TPM_FAULT.search(console)
     return found.group(0) if found else None
+
+
+def lockout_state(tcti):
+    """The TPM's lockout settings and its count of failed tries, as tpm2_getcap reports them (in hexadecimal). Read only."""
+    done = run(["tpm2_getcap", "-T", tcti, "properties-variable"], capture_output=True, text=True)
+    found = {}
+    for line in done.stdout.splitlines():
+        key, _, value = line.strip().partition(":")
+        if key in ("TPM2_PT_LOCKOUT_COUNTER", "lockoutAuthSet", *host_probe.LOCKOUT_POLICY):
+            found[key] = int(value.strip(), 0)
+    if done.returncode or len(found) != 2 + len(host_probe.LOCKOUT_POLICY):
+        raise AssertionError("cannot read the guest TPM's lockout state (rc=%d, read %s): %s" % (done.returncode, found, done.stderr.strip()))
+    return found
+
+
+def lockout_refusal(label, state):
+    """Why the run must stop after `label`, or None: the policy is not the product's, or the count reached LOCKOUT_ALARM."""
+    drift = ["%s is %d, not %d" % (name, state[name], want) for name, want in host_probe.LOCKOUT_POLICY.items() if state[name] != want]
+    if drift or state["lockoutAuthSet"] != 1:
+        return "after %s the guest's TPM does not have the product's lockout policy: %s" % (label, "; ".join(drift) or "no lockout authorization")
+    if state["TPM2_PT_LOCKOUT_COUNTER"] >= LOCKOUT_ALARM:
+        return ("after %s the guest's TPM counts %d failed tries, and the test stops at %d (the TPM locks at %d): more boots than the "
+                "ones stopped by design end without TPM2_Shutdown, or an authorization is wrong (regalia-kms-8uuc.2; every boot's count is in %s)"
+                % (label, state["TPM2_PT_LOCKOUT_COUNTER"], LOCKOUT_ALARM, state["TPM2_PT_MAX_AUTH_FAIL"], LOCKOUT_COUNTERS))
+    return None
 
 
 # regalia-kms-a0g: both the ESP and /var have failed when the runner could not open a loop partition.
@@ -1154,6 +1189,7 @@ class PreGenesisFixture(unittest.TestCase):
             fixture.tcti, fixture.tpms = {"a": "synthetic"}, {"a": guest_tpm}
             fixture.partition = Mock(return_value=("/dev/loop-test", "/dev/loop-testp1"))
             fixture.network = Mock()
+            fixture.commission_lockout = Mock()             # LockoutPolicy's to check
             fixture.on = Mock()
             fixture.addCleanup = Mock()
 
@@ -1174,6 +1210,157 @@ class PreGenesisFixture(unittest.TestCase):
             with self.subTest(evidence="ESP"):
                 self.assertFalse((root / "esp" / bootcreds.CHAIN_ON_ESP).exists(),
                                  "the ESP chain would make render refuse instead of skipping")
+
+
+class LockoutPolicy(unittest.TestCase):
+    """regalia-kms-8uuc.2, without a TPM: the guest's TPM has the product's lockout policy before the first boot, every
+    boot's count is read, recorded and judged, and nothing resets it."""
+    PRODUCTION = (32, 600, 86400)
+
+    @staticmethod
+    def getcap(counter, limit=32, auth=1):
+        """What tpm2_getcap properties-variable prints of these properties."""
+        return ("TPM2_PT_PERSISTENT:\n  ownerAuthSet:              0\n  lockoutAuthSet:            %d\n  inLockout:                 0\n"
+                "TPM2_PT_LOCKOUT_COUNTER: 0x%X\nTPM2_PT_MAX_AUTH_FAIL: 0x%X\nTPM2_PT_LOCKOUT_INTERVAL: 0x258\n"
+                "TPM2_PT_LOCKOUT_RECOVERY: 0x15180\n" % (auth, counter, limit))
+
+    def set_up(self, getcap):
+        """OnQemu.setUp over a TPM that answers `getcap`: the TPM's commands and its stop, in order."""
+        module, done = sys.modules[__name__], []
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == "wg":
+                return subprocess.CompletedProcess(argv, 0, "YWJj", "")
+            done.append((tuple(argv), os.environ.get("TPM2TOOLS_TCTI"), kwargs.get("input")))
+            return subprocess.CompletedProcess(argv, 0, getcap if argv[0] == "tpm2_getcap" else "", "")
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "disk.img").touch()
+            fixture = OnQemu()
+            fixture.d = directory
+            fixture.tcti, fixture.tpms = {"a": "swtpm:path=/test/a.sock"}, {"a": Mock()}
+            fixture.tpms["a"].stop.side_effect = lambda: done.append((("stop",), None, None))
+            fixture.network, fixture.addCleanup = Mock(), Mock()
+            with (patch.object(module, "BOOT", directory), patch.object(module, "run", side_effect=fake_run),
+                  patch.object(tub.OnSwtpm, "setUp"), redirect_stderr(io.StringIO()),
+                  patch.object(attest, "tpm2", side_effect=lambda *args: done.append((args, None, None)))):
+                fixture.setUp()
+        return done
+
+    def test_the_setup_runs_the_product_s_command_before_the_first_boot(self):
+        done = self.set_up(self.getcap(0))
+        self.assertEqual([argv for argv, _, _ in done], [
+            ("bash", LOCKOUT_TOOL, "--set"), ("tpm2_getcap", "-T", "swtpm:path=/test/a.sock", "properties-variable"),
+            ("shutdown", "-c"), ("stop",)])                 # after the stop the TPM is QEMU's: the first boot comes later
+        _, tcti, typed = done[0]
+        self.assertEqual(tcti, "swtpm:path=/test/a.sock", "the command must reach the guest's TPM")
+        self.assertRegex(typed, r"\A[!-~]{16,32}\n\Z")      # what tpm-lockout.sh accepts on its standard input
+
+    def test_the_setup_fails_on_a_tpm_without_the_policy(self):
+        for what, getcap in (("swtpm's default limit", self.getcap(0, limit=3)), ("no authorization", self.getcap(0, auth=0))):
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, "does not have the product's lockout policy"):
+                self.set_up(getcap)
+
+    def test_the_command_sets_the_production_values(self):
+        script = Path(LOCKOUT_TOOL).read_text()
+        values = re.search(r"(?m)^MAX_TRIES=(\d+); HEAL_SECONDS=(\d+); LOCKOUT_RECOVERY=(\d+)$", script)
+        self.assertIsNotNone(values, "tpm-lockout.sh no longer states its policy on one line")
+        self.assertEqual(tuple(map(int, values.groups())), self.PRODUCTION)
+        self.assertEqual(tuple(host_probe.LOCKOUT_POLICY[name] for name in (
+            "TPM2_PT_MAX_AUTH_FAIL", "TPM2_PT_LOCKOUT_INTERVAL", "TPM2_PT_LOCKOUT_RECOVERY")), self.PRODUCTION)
+
+    def booted(self, counter, limit=32):
+        """The real boot() over a guest that ends at once and a TPM that then counts `counter`: what it raised (or None),
+        the counters it recorded, and the commands it sent the TPM."""
+        module, sent = sys.modules[__name__], []
+
+        def fake_run(argv, **kwargs):
+            sent.append(argv[0])
+            return subprocess.CompletedProcess(argv, 0, self.getcap(counter, limit) if argv[0] == "tpm2_getcap" else "", "")
+
+        def fake_popen(argv, **kwargs):
+            process = Mock()
+            process.poll.return_value = 0
+            if argv[0] == "swtpm":
+                for option in ("--server", "--ctrl"):
+                    if option in argv:
+                        Path(argv[argv.index(option) + 1].partition("path=")[2]).touch()
+            else:
+                read_end, write_end = os.pipe()
+                os.close(write_end)                         # the console, already ended
+                process.stdout = os.fdopen(read_end, "rb")
+                self.addCleanup(process.stdout.close)
+            return process
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "OVMF_VARS_4M.fd").touch()
+            fixture = OnQemu()
+            fixture.d, fixture.image, fixture.switch = directory, directory + "/disk.img", "test-switch"
+            fixture.socks, fixture.processes = {"a": directory + "/a.sock"}, []
+            fixture.esp, fixture.peers_quiet = Mock(return_value={}), Mock()
+            raised = None
+            with (patch.object(module, "BOOT", directory), patch.object(module, "OVMF", directory),
+                  patch.object(module, "run", side_effect=fake_run), patch.object(subprocess, "Popen", side_effect=fake_popen),
+                  redirect_stderr(io.StringIO())):
+                try:
+                    fixture.boot("5-example")
+                except AssertionError as error:
+                    raised = str(error)
+            return raised, (Path(directory) / LOCKOUT_COUNTERS).read_text(), sent
+
+    def test_a_boot_fails_by_name_at_the_alarm_and_not_below_it(self):
+        self.assertEqual(LOCKOUT_ALARM, 8)
+        for counter in (0, 7):
+            with self.subTest(counter=counter):
+                raised, recorded, sent = self.booted(counter)
+                self.assertIsNone(raised)
+                self.assertEqual(recorded, "5-example: TPM lockout counter %d of 32 (the test stops at 8)\n" % counter)
+                self.assertEqual(sent, ["tpm2_getcap", "tpm2_shutdown"], "the count is read, and the TPM ends in order")
+        for counter in (8, 9, 32):
+            with self.subTest(counter=counter):
+                raised, recorded, _ = self.booted(counter)
+                self.assertIn("after boot 5-example the guest's TPM counts %d failed tries, and the test stops at 8" % counter, raised or "")
+                self.assertIn("5-example: TPM lockout counter %d of 32" % counter, recorded)
+
+    def test_a_boot_fails_when_the_limit_is_no_longer_the_policy_s(self):
+        raised, recorded, _ = self.booted(0, limit=3)
+        self.assertIn("after boot 5-example the guest's TPM does not have the product's lockout policy: TPM2_PT_MAX_AUTH_FAIL is 3, not 32",
+                      raised or "")
+        self.assertIn("0 of 3", recorded)
+
+    @staticmethod
+    def clears(source):
+        """The strings in `source`, docstrings and this class aside, that would reset the count: a direct dictionary-lockout
+        command (the test has no use for one), the product's clear mode, or a TPM2_Clear."""
+        tree = ast.parse(source)
+        tree.body = [node for node in tree.body if getattr(node, "name", "") != "LockoutPolicy"]
+        documented = {id(node.body[0].value) for node in ast.walk(tree)
+                      if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef)) and node.body and isinstance(node.body[0], ast.Expr)}
+        return [node.value for node in ast.walk(tree)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in documented
+                and re.search(r"dictionarylockout|--clear|\btpm2_clear\b|\Aclear\Z", node.value)]
+
+    def test_nothing_resets_the_count(self):
+        for planted in ('run(["tpm2_dictionarylockout", "-c"])', 'attest.tpm2("dictionarylockout", "--clear-lockout")',
+                        'run(["bash", LOCKOUT_TOOL, "--clear"])', 'attest.tpm2("clear", "-c", "p")', 'run("tpm2_clear -c p", shell=True)'):
+            with self.subTest(planted=planted):
+                self.assertTrue(self.clears(planted), "the guard does not see this one")
+        source = Path(__file__).read_text()
+        for name, text in (("this test", source), ("its fixtures", Path(tub.__file__).read_text())):
+            with self.subTest(name):
+                self.assertEqual(self.clears(text), [])
+        # the product's command is run once, to set the policy
+        tree = ast.parse(source)
+        tree.body = [node for node in tree.body if getattr(node, "name", "") != "LockoutPolicy"]
+        used = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.List)
+                and any(isinstance(item, ast.Name) and item.id == "LOCKOUT_TOOL" for item in node.elts)]
+        self.assertEqual(used, ["['bash', LOCKOUT_TOOL, '--set']"])
+
+    def test_the_runner_keeps_the_tpm_logs_and_the_counters_of_a_green_run(self):
+        runner = (Path(__file__).resolve().parents[1] / "e2e" / "unlock-boot-qemu.sh").read_text()
+        kept = 'cp -- "$W"/swtpm-*.log "$W"/%s "$REGALIA_DIAG_DIR"/' % LOCKOUT_COUNTERS
+        self.assertEqual(runner.count(kept), 1)
+        self.assertLess(runner.index(kept), runner.index('if [ "$rc" != 0 ]; then'), "kept before the result is looked at")
 
 
 class EmergencyStarted(unittest.TestCase):
@@ -2959,12 +3146,42 @@ class OnQemu(tub.OnSwtpm):
         self.image = BOOT + "/disk.img"
         self.disk = None                                    # the LUKS2 partition, through a loop device while the guest is off
         self.chain = None                                   # boot 1 has neither ESP membership nor a TPM anchor
+        # regalia-kms-8uuc.2: every boot below shares this TPM, and each guest ended without TPM2_Shutdown counts a failed
+        # try. It gets the product's own policy (tpm-lockout.sh: 32 tries, one forgiven every 600 s), as a commissioned
+        # host has. The limit of 3 the boots ran under before was swtpm's default, never ours: three stopped guests
+        # locked the TPM, and boot 8 failed or passed by a race. The count is never reset between boots.
+        self.commission_lockout()
         # the guest's TPM is `a`: provisioned above through its socket, from here on QEMU's
         self.on("a", attest.tpm2, "shutdown", "-c")
         self.tpms.pop("a").stop()                           # returns once it has ended, so its state is free
         self.namespaces, self.processes = [], []
         self.addCleanup(self.teardown_network)
         self.network()
+
+    def commission_lockout(self):
+        """The product's lockout policy on the guest's TPM, set by the product's own command and read back."""
+        done = self.on("a", lambda: run(["bash", LOCKOUT_TOOL, "--set"], input=LOCKOUT_TEST_AUTH + "\n", capture_output=True, text=True))
+        self.assertEqual(done.returncode, 0, "tpm-lockout.sh --set failed on the guest's TPM: " + done.stderr)
+        state = lockout_state(self.tcti["a"])
+        self.record_lockout("commissioning", state)
+        refused = lockout_refusal("commissioning", state)
+        self.assertIsNone(refused, refused)
+
+    def record_lockout(self, label, state):
+        line = "%s: TPM lockout counter %d of %d (the test stops at %d)" % (
+            label, state["TPM2_PT_LOCKOUT_COUNTER"], state["TPM2_PT_MAX_AUTH_FAIL"], LOCKOUT_ALARM)
+        with open(os.path.join(BOOT, LOCKOUT_COUNTERS), "a") as f:
+            f.write(line + "\n")
+        print("    " + line, file=sys.stderr)
+
+    def lockout_after(self, label):
+        """The guest TPM's lockout state after boot `label`, read while the guest is off, and recorded. An end without
+        TPM2_Shutdown is counted at the TPM's next start, which is this one, so the count includes the boot just ended.
+        This start uses no protected object and ends in order: it adds no try, and forgives none."""
+        with self.guest_tpm("swtpm-lockout-%s.log" % label) as tcti:
+            state = lockout_state(tcti)
+        self.record_lockout(label, state)
+        return state
 
     def manifest(self, previous, **states):
         manifest = super().manifest(previous, **states)
@@ -3262,7 +3479,8 @@ class OnQemu(tub.OnSwtpm):
                                         # would leave it for the NEXT boot's slice (regalia-kms-8uuc.1). The callers'
                                         # own peers_quiet() before each since stay: they bound the reads there too
         if os.path.exists(tpm_log):
-            shutil.copyfile(tpm_log, "%s/swtpm-%s.log" % (BOOT, label))      # e2e/unlock-boot-qemu.sh keeps it on a failure
+            shutil.copyfile(tpm_log, "%s/swtpm-%s.log" % (BOOT, label))      # e2e/unlock-boot-qemu.sh keeps it
+        lockout = self.lockout_after(label)                                  # judged below, once the console is printed
         text = said.decode(errors="replace")
         fault = host_tpm_fault(text)
         if fault:
@@ -3279,6 +3497,8 @@ class OnQemu(tub.OnSwtpm):
             if re.search(r"REGALIA-E2E|regalia-unlock|wg-boot|Please enter|time limit|cryptsetup\[", line):
                 print("    " + line.strip()[:300], file=sys.stderr)
         print("    %s: %d lines, saying %s" % (NOSHELL_MARK, text.count(NOSHELL_MARK), sorted(set(noshell_verdicts(text)))), file=sys.stderr)
+        refused = lockout_refusal("boot " + label, lockout)
+        self.assertIsNone(refused, refused)
         return text
 
     def plug_in_hot_disk(self):
@@ -4155,11 +4375,14 @@ class OnQemu(tub.OnSwtpm):
         self.anchor_guest(chain, initial=True)
         self.chain = chain
 
-    def anchor_guest(self, envelopes, initial=False):
-        """The guest's TPM anchor moved to the tip of `envelopes` while the guest is off (what regalia-esp-advance
-        does on a running host, after the ESP holds the chain: node.esp_advance)."""
+    @contextmanager
+    def guest_tpm(self, log_name):
+        """The guest's TPM while the guest is off: started on its state, its TCTI given, shut down in order."""
         sock = os.path.join(os.path.dirname(self.socks["a"]), "a-off.sock")
-        tpm_log = self.d + "/swtpm-anchor.log"
+        for leftover in (sock, sock + ".ctrl"):
+            if os.path.exists(leftover):
+                os.unlink(leftover)
+        tpm_log = "%s/%s" % (self.d, log_name)
         tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", "dir=%s/tpm-a" % self.d, "--server", "type=unixio,path=" + sock,
                                 "--ctrl", "type=unixio,path=%s.ctrl" % sock, "--flags", "not-need-init,startup-clear",
                                 "--log", tpmdiag.log_arg(tpm_log)],
@@ -4170,6 +4393,18 @@ class OnQemu(tub.OnSwtpm):
                     break
                 time.sleep(0.1)
             tcti = "swtpm:path=" + sock
+            yield tcti
+            run(["tpm2_shutdown", "-c", "-T", tcti], capture_output=True, check=True)
+        finally:
+            tpm.terminate()
+            tpm.wait(30)
+            if os.path.exists(tpm_log):
+                shutil.copyfile(tpm_log, "%s/%s" % (BOOT, log_name))   # self.d is removed after the test; the script keeps BOOT's
+
+    def anchor_guest(self, envelopes, initial=False):
+        """The guest's TPM anchor moved to the tip of `envelopes` while the guest is off (what regalia-esp-advance
+        does on a running host, after the ESP holds the chain: node.esp_advance)."""
+        with self.guest_tpm("swtpm-anchor.log") as tcti:
             membership.accept_chain(None, envelopes, self.signed({})["signature"]["key"])
             manifests = [e["manifest"] for e in envelopes]
             anchor = membership.HighWater("0x1500016", tcti=tcti, lock_path=self.d + "/a-hw.lock")
@@ -4177,12 +4412,6 @@ class OnQemu(tub.OnSwtpm):
                 anchor.define()
             anchor.anchor(len(manifests), membership.Store._digests(manifests))
             anchor.check(len(manifests))
-            run(["tpm2_shutdown", "-c", "-T", tcti], capture_output=True, check=True)
-        finally:
-            tpm.terminate()
-            tpm.wait(30)
-            if os.path.exists(tpm_log):
-                shutil.copyfile(tpm_log, BOOT + "/swtpm-anchor.log")   # self.d is removed after the test; the script keeps BOOT's
 
 
 @unittest.skipUnless(os.environ.get("REGALIA_EXPECT_QEMU") == "1", "needs a guest built by e2e/unlock-boot-qemu.sh (REGALIA_BOOT_CASES=verity)")
