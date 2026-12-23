@@ -186,6 +186,8 @@ profile regalia-kms {
   audit deny /dev/tpmrm* rwklx,
   # Nor reads a sealed blob, nor changes its own configuration or binary.
   audit deny /etc/credstore.encrypted/** rwklx,
+  # the same sealed blobs, the name the link resolves to on the verity image (units/00-regalia-etc.tmpfiles.conf)
+  audit deny /var/lib/regalia-etc/credstore.encrypted/** rwklx,
   audit deny /etc/regalia-kms/** wkl,
   # the same configuration, the name the link resolves to on the verity image (units/00-regalia-etc.tmpfiles.conf)
   audit deny /var/lib/regalia-etc/regalia-kms/** wkl,
