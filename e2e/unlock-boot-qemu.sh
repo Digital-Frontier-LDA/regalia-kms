@@ -506,7 +506,7 @@ printf '%s\n' "$out"
 # regalia-kms-8uuc.2: $W is removed on exit, so every run's swtpm logs (level 20) and the TPM's lockout count after each boot
 # are copied out first, green or red: a green run is what a red one is compared with
 if [ -n "${REGALIA_DIAG_DIR:-}" ]; then
-  mkdir -p "$REGALIA_DIAG_DIR"; cp -- "$W"/swtpm-*.log "$W"/lockout-counters.txt "$REGALIA_DIAG_DIR"/ 2>/dev/null || true
+  mkdir -p "$REGALIA_DIAG_DIR" && cp -- "$W"/swtpm-*.log "$W"/lockout-counters.txt "$REGALIA_DIAG_DIR"/ 2>/dev/null || true
 fi
 if [ "$rc" != 0 ]; then
   for log in "$W"/console-*.log; do [ -e "$log" ] && { echo "----- $(basename "$log") (last 80 lines)"; tail -80 "$log"; }; done

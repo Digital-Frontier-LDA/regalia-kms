@@ -355,9 +355,10 @@ def usr_device_missing(said, roothash, booted):
     dependency failure among them -- are all present in order, the place it would hold shows exactly that cut
     (USR_TRUNCATED_LINE, strictly between the third line and the first "Reached target emergency.target"; the cut
     marks a gap, and one gap can hide more than one line), /usr never arrived, judged over the WHOLE console the same
-    way a complete console is (no "Found device dev-mapper-usr.device", no "Finished systemd-veritysetup@usr" or
-    "Finished systemd-fsck-usr.service" (the status lines shorten the first unit's name, so it is a prefix), no
-    "Reached target veritysetup.target" or "Reached target initrd-usr-fs.target", no "Mounting" or "Mounted" for
+    way a complete console is (no "Found device dev-mapper-usr.device", no "Finished systemd-veritysetup@usr",
+    "Starting systemd-fsck-usr.service" or "Finished systemd-fsck-usr.service" (the status lines shorten the first
+    unit's name, so it is a prefix), no "Reached target veritysetup.target", "Reached target initrd-usr-fs.target" or
+    "Reached target initrd-fs.target", no "Mounting" or "Mounted" for
     sysusr-usr.mount, sysroot-usr.mount or usr.mount, and no line naming sysroot-usr.mount other than the failure's
     own two lines, the dependency failure and its "Job ... failed with result 'dependency'"),
     and the window the gap holds shows no "Failed to start", no "Failed with result", no "Job <unit>/start failed
@@ -392,9 +393,11 @@ def usr_device_missing(said, roothash, booted):
     # boot's own console, and the other boots' consoles print them when the /usr arrives.
     for evidence in ("Found device dev-mapper-usr.device",        # the mapper device found: the /usr came up
                      "Finished systemd-veritysetup@usr",          # the veritysetup on it finished (shortened name)
+                     "Starting systemd-fsck-usr.service",         # the fsck of the mapper starts only once it is there
                      "Finished systemd-fsck-usr.service",         # the fsck of the mapper finished
                      "Reached target veritysetup.target",         # the verity target reached
                      "Reached target initrd-usr-fs.target",       # the initrd /usr target reached
+                     "Reached target initrd-fs.target",           # reached only once the root and /usr mounts are done
                      "Mounting sysusr-usr.mount",                 # a mount on the /usr started or done
                      "Mounted sysusr-usr.mount",
                      "Mounting sysroot-usr.mount",
@@ -1269,9 +1272,10 @@ class LockoutPolicy(unittest.TestCase):
         self.assertEqual(tuple(host_probe.LOCKOUT_POLICY[name] for name in (
             "TPM2_PT_MAX_AUTH_FAIL", "TPM2_PT_LOCKOUT_INTERVAL", "TPM2_PT_LOCKOUT_RECOVERY")), self.PRODUCTION)
 
-    def booted(self, counter, limit=32):
+    def booted(self, counter, limit=32, quiet=None):
         """The real boot() over a guest that ends at once and a TPM that then counts `counter`: what it raised (or None),
-        the counters it recorded, and the commands it sent the TPM."""
+        the counters it recorded, and the commands it sent the TPM. `quiet` is what peers_quiet() raises, if anything; the
+        boot's TPM log as BOOT keeps it is left in self.kept_log (None: not kept)."""
         module, sent = sys.modules[__name__], []
 
         def fake_run(argv, **kwargs):
@@ -1282,6 +1286,8 @@ class LockoutPolicy(unittest.TestCase):
             process = Mock()
             process.poll.return_value = 0
             if argv[0] == "swtpm":
+                if "--log" in argv:
+                    Path(argv[argv.index("--log") + 1].partition("file=")[2].partition(",")[0]).write_text("the TPM's log")
                 for option in ("--server", "--ctrl"):
                     if option in argv:
                         Path(argv[argv.index(option) + 1].partition("path=")[2]).touch()
@@ -1294,19 +1300,33 @@ class LockoutPolicy(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "OVMF_VARS_4M.fd").touch()
+            kept = Path(directory) / "boot"
+            kept.mkdir()
             fixture = OnQemu()
             fixture.d, fixture.image, fixture.switch = directory, directory + "/disk.img", "test-switch"
             fixture.socks, fixture.processes = {"a": directory + "/a.sock"}, []
-            fixture.esp, fixture.peers_quiet = Mock(return_value={}), Mock()
+            fixture.esp, fixture.peers_quiet = Mock(return_value={}), Mock(side_effect=quiet)
             raised = None
-            with (patch.object(module, "BOOT", directory), patch.object(module, "OVMF", directory),
+            with (patch.object(module, "BOOT", str(kept)), patch.object(module, "OVMF", directory),
                   patch.object(module, "run", side_effect=fake_run), patch.object(subprocess, "Popen", side_effect=fake_popen),
                   redirect_stderr(io.StringIO())):
                 try:
                     fixture.boot("5-example")
                 except AssertionError as error:
                     raised = str(error)
-            return raised, (Path(directory) / LOCKOUT_COUNTERS).read_text(), sent
+            fixture.peers_quiet.assert_called_once_with()
+            log, counters = kept / "swtpm-5-example.log", kept / LOCKOUT_COUNTERS
+            self.kept_log = log.read_text() if log.exists() else None
+            return raised, counters.read_text() if counters.exists() else "", sent
+
+    def test_a_boot_whose_peers_never_go_quiet_keeps_its_tpm_log_and_its_count(self):
+        for counter in (0, 9):                              # below the alarm and over it: the quiet failure is the result
+            with self.subTest(counter=counter):
+                raised, recorded, sent = self.booted(counter, quiet=AssertionError("a peer never went quiet"))
+                self.assertEqual(raised, "a peer never went quiet")
+                self.assertEqual(self.kept_log, "the TPM's log")
+                self.assertEqual(recorded, "5-example: TPM lockout counter %d of 32 (the test stops at 8)\n" % counter)
+                self.assertEqual(sent, ["tpm2_getcap", "tpm2_shutdown"])
 
     def test_a_boot_fails_by_name_at_the_alarm_and_not_below_it(self):
         self.assertEqual(LOCKOUT_ALARM, 8)
@@ -1361,6 +1381,28 @@ class LockoutPolicy(unittest.TestCase):
         kept = 'cp -- "$W"/swtpm-*.log "$W"/%s "$REGALIA_DIAG_DIR"/' % LOCKOUT_COUNTERS
         self.assertEqual(runner.count(kept), 1)
         self.assertLess(runner.index(kept), runner.index('if [ "$rc" != 0 ]; then'), "kept before the result is looked at")
+
+    def test_the_runner_reaches_the_result_when_the_logs_cannot_be_kept(self):
+        """The runner's own block, under its own shell options: neither a failed mkdir nor a failed cp ends the script."""
+        runner = (Path(__file__).resolve().parents[1] / "e2e" / "unlock-boot-qemu.sh").read_text()
+        kept = runner.index('cp -- "$W"/swtpm-*.log')
+        block = runner[runner.rindex("\nif [ -n ", 0, kept):runner.index('\nif [ "$rc" != 0 ]; then', kept)]
+        with tempfile.TemporaryDirectory() as directory:
+            work, a_file = Path(directory) / "work", Path(directory) / "a-file"
+            work.mkdir()
+            a_file.touch()
+            for what, logs, target in (("mkdir fails", True, a_file), ("cp fails", False, Path(directory) / "no-logs"),
+                                       ("both work", True, Path(directory) / "kept")):
+                with self.subTest(what):
+                    for name in ("swtpm-1.log", LOCKOUT_COUNTERS):
+                        if logs:
+                            (work / name).write_text(name)
+                        else:
+                            (work / name).unlink(missing_ok=True)
+                    done = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block + "\necho reached"], capture_output=True, text=True,
+                                          env={**os.environ, "W": str(work), "REGALIA_DIAG_DIR": str(target)})
+                    self.assertEqual((done.returncode, done.stdout), (0, "reached\n"), done.stderr)
+            self.assertEqual(sorted(p.name for p in (Path(directory) / "kept").iterdir()), [LOCKOUT_COUNTERS, "swtpm-1.log"])
 
 
 class EmergencyStarted(unittest.TestCase):
@@ -2101,6 +2143,22 @@ class UsrDeviceMissing(unittest.TestCase):
         # here. Main rejects it (the fourth line is absent).
         said = self.build(proof=(0, 1, 2), truncated=True,
                           extra=("Reached target initrd-usr-fs.target - Initrd /usr File System.",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_starting_fsck_of_the_usr_is_contrary_evidence_fails(self):
+        # the /usr DID arrive -- the fsck of the mapper STARTED, which waits for the device -- while the fourth line was
+        # lost in a cut. The line is the serial console's own form (EmergencyStarted.HOSTED's): coloured, its description
+        # shortened, the unit's name whole. PASSES at de475538 (only the finished fsck was judged). Rejected here.
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Starting \x1b[0;1;39msystemd-fsck-usr.service\x1b[0m \u2026 System Check on /dev/mapper/usr...",))
+        self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
+
+    def test_a_reached_initrd_fs_target_is_contrary_evidence_fails(self):
+        # the /usr DID arrive -- initrd-fs.target was REACHED, which waits for the root and the /usr mounts -- while the
+        # fourth line was lost in a cut. The line is in the serial console's coloured form. PASSES at de475538 (only
+        # initrd-usr-fs.target was judged). Rejected here.
+        said = self.build(proof=(0, 1, 2), truncated=True,
+                          extra=("Reached target \x1b[0;1;39minitrd-fs.target\x1b[0m - Initrd File Systems.",))
         self.assertEqual(usr_device_missing(said, self.ROOT, self.BOOTED), [self.lines()[3]])
 
     def test_a_cut_console_with_the_mappers_own_job_timeout_line_passes(self):
@@ -2892,6 +2950,7 @@ class QuietListener:
 
     def __init__(self, listener, test, events=None):
         self._listener, self._test = listener, test
+        listener.setblocking(False)      # accept() below waits outside the lock, and takes and counts under it
         self._events = events    # a count of the events recorded so far (the test's shared list, as a
                                  # callable): a connection serve closed before its event (over the
                                  # limit, a thread that could not start) still records after finished,
@@ -2900,10 +2959,21 @@ class QuietListener:
         self.accepted = self.finished = 0
 
     def accept(self):
-        conn, source = self._listener.accept()
-        with self.lock:
-            self.accepted += 1
-        return QuietConnection(conn, self), source
+        """The next connection, taken off the socket and counted in ONE critical section: quiet() sees it
+        pending or sees it accepted, never neither. The wait for one is outside the lock."""
+        while True:
+            try:
+                select.select([self._listener], [], [])
+            except ValueError:                        # closed (fileno() is -1): what serve expects of accept()
+                raise OSError("the listener is closed") from None
+            with self.lock:
+                try:
+                    conn, source = self._listener.accept()
+                except BlockingIOError:               # the client gave up between the wait and the accept
+                    continue
+                self.accepted += 1
+            conn.setblocking(True)                    # some systems hand down the listener's non-blocking mode
+            return QuietConnection(conn, self), source
 
     def fileno(self):
         return self._listener.fileno()
@@ -2956,8 +3026,8 @@ class PeerLateAnswer(unittest.TestCase):
     """regalia-kms-8uuc.1, rootless (no QEMU, no TPM): the race, and the wait that removes it, in the
     test's own serving. A peer is served the way OnQemu serves its peers - unlock.serve in a daemon
     thread on a listener behind QuietListener, its events in one shared list, as OnSwtpm hands
-    self.events.append to the peer's audit - but its answer records its DENY 0.3 s into the
-    connection, longer than the guest below lives. The guest's client connects and sends as the
+    self.events.append to the peer's audit - but its answer records its DENY only once the
+    test releases it, after the guest below has ended. The guest's client connects and sends as the
     guest ends, and the boot's since = len(self.events) is taken once the guest has ended, as
     boot() returning allows: without the wait it is taken before the DENY is recorded, and the DENY
     is in the NEXT boot's slice; with the wait it is taken after, and the slice is clean. Run on
@@ -2970,31 +3040,45 @@ class PeerLateAnswer(unittest.TestCase):
     backlog is in neither counter, and serve's loop is out of accept() while it processes the
     connection it just accepted)."""
 
-    LATE = 0.3
-
     class SlowPeer:
-        """A peer of the shape unlock.serve uses of it (handle, audit, peer_id): its answer takes
-        LATE seconds, and its DENY - recorded through the audit, as a real peer's unlock event is -
-        is what lands late."""
+        """A peer of the shape unlock.serve uses of it (handle, audit, peer_id): its answer is held
+        until `release` is set, and its DENY - recorded through the audit, as a real peer's unlock event
+        is - is what lands late."""
 
-        def __init__(self, events):
-            self.events, self.peer_id = events, "b"
+        def __init__(self, events, release):
+            self.events, self.release, self.peer_id = events, release, "b"
 
         def audit(self, event):
             self.events.append(event)
 
         def handle(self, raw, caller=None):
-            time.sleep(PeerLateAnswer.LATE)
+            self.release.wait()
             self.audit({"event": "unlock", "peer": self.peer_id, "subject": "a", "outcome": "DENY",
-                        "reason": "late: recorded %g s into the connection" % PeerLateAnswer.LATE})
+                        "reason": "late: recorded once the test released it"})
             return {"v": 1, "error": "DENIED"}
+
+    def quiet_once_released(self, quiet, release, held):
+        """quiet() in a thread of its own: it must not return while `held` (what `release` holds back) is
+        so, longer than PEER_QUIET_SETTLE; then `release` is set, and it must return."""
+        returned = threading.Event()
+
+        def waiter():
+            quiet.quiet()
+            returned.set()
+
+        threading.Thread(target=waiter, daemon=True).start()
+        self.assertFalse(returned.wait(0.5), "quiet() returned while " + held)
+        release.set()
+        self.assertTrue(returned.wait(PEER_QUIET_SECONDS + 5), "quiet() never returned")
 
     def test_a_late_answer_is_in_the_next_slice_without_the_wait_and_before_since_with_it(self):
         events = []
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
         quiet = QuietListener(listener, self, events=lambda: len(events))
-        threading.Thread(target=unlock.serve, args=(self.SlowPeer(events), quiet), daemon=True).start()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        threading.Thread(target=unlock.serve, args=(self.SlowPeer(events, release), quiet), daemon=True).start()
         port = listener.getsockname()[1]
 
         def guest():
@@ -3008,6 +3092,7 @@ class PeerLateAnswer(unittest.TestCase):
         guest()
         since = len(events)
         self.assertEqual(events, [], "nothing is recorded yet: the answer is still in flight")
+        release.set()
         deadline = time.monotonic() + 5
         while not any(e.get("outcome") == "DENY" for e in events):
             self.assertLess(time.monotonic(), deadline, "the peer never answered")
@@ -3016,8 +3101,10 @@ class PeerLateAnswer(unittest.TestCase):
         self.assertIn(("unlock", "DENY"), [(e.get("event"), e.get("outcome")) for e in events[since:]])
 
         # boot 2, with the wait: the guest ends the same way, and since is taken once the peer is quiet
+        release.clear()
         guest()
-        quiet.quiet()
+        self.assertEqual(len(events), 1, "the second answer is still in flight")
+        self.quiet_once_released(quiet, release, "the second answer was still in flight")
         since = len(events)
         self.assertEqual([(e.get("event"), e.get("outcome")) for e in events[:since]],
                          [("unlock", "DENY"), ("unlock", "DENY")], "the second answer is not in before its since")
@@ -3029,9 +3116,9 @@ class PeerLateAnswer(unittest.TestCase):
         key to the boot's command line, late, into the connection of the boot that asked for it."""
 
         def handle(self, raw, caller=None):
-            time.sleep(PeerLateAnswer.LATE)
+            self.release.wait()
             self.audit({"event": "unlock", "peer": self.peer_id, "subject": "a", "outcome": "ALLOW",
-                        "reason": "late: recorded %g s into the connection" % PeerLateAnswer.LATE})
+                        "reason": "late: recorded once the test released it"})
             return {"v": 1, "return": {}}
 
     def test_a_late_allow_is_in_its_own_boot_slice(self):
@@ -3045,7 +3132,9 @@ class PeerLateAnswer(unittest.TestCase):
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
         quiet = QuietListener(listener, self, events=lambda: len(events))
-        threading.Thread(target=unlock.serve, args=(self.AllowPeer(events), quiet), daemon=True).start()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        threading.Thread(target=unlock.serve, args=(self.AllowPeer(events, release), quiet), daemon=True).start()
         port = listener.getsockname()[1]
 
         def guest():
@@ -3058,11 +3147,48 @@ class PeerLateAnswer(unittest.TestCase):
         since_without_wait = len(events)
         self.assertEqual(events[since_without_wait:], [], "the ALLOW is still in flight when the guest ends")
         # the boot ends as it now does: the wait, before the since
-        quiet.quiet()
+        self.quiet_once_released(quiet, release, "the ALLOW was still in flight")
         since = len(events)
         self.assertEqual([(e.get("event"), e.get("outcome")) for e in events[since_without_wait:since]],
                          [("unlock", "ALLOW")], "the late ALLOW is not in its OWN boot's slice")
         self.assertEqual(events[since:], [], "the late ALLOW leaked into the NEXT boot's slice")
+        self.assertEqual((quiet.accepted, quiet.finished), (1, 1))
+
+    class PausedAccept:
+        """A listening socket whose accept() has taken its connection off the socket and is then held, before
+        it returns, until `release` is set: the accept loop's thread paused between the accept and the count."""
+
+        def __init__(self, listener):
+            self._listener, self.taken, self.release = listener, threading.Event(), threading.Event()
+
+        def accept(self):
+            accepted = self._listener.accept()
+            self.taken.set()
+            self.release.wait()
+            return accepted
+
+        def __getattr__(self, name):
+            return getattr(self._listener, name)
+
+    def test_quiet_holds_while_an_accepted_connection_is_not_yet_counted(self):
+        """regalia-kms-8uuc.1: a connection just taken off the socket is no longer pending, and until it is
+        counted it is in neither counter. quiet() must not return there: the ALLOW this connection's answer
+        then records would be in the NEXT boot's slice."""
+        events, answer = [], threading.Event()
+        answer.set()                              # the answer itself is not held: only the accept is
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        paused = self.PausedAccept(listener)
+        self.addCleanup(paused.release.set)
+        quiet = QuietListener(paused, self, events=lambda: len(events))
+        threading.Thread(target=unlock.serve, args=(self.AllowPeer(events, answer), quiet), daemon=True).start()
+        with socket.create_connection(listener.getsockname(), timeout=5) as client:
+            client.sendall(b'{"v":1,"op":"unlock","node_id":"a"}')
+        self.assertTrue(paused.taken.wait(5), "the accept loop never took the connection")
+        self.assertEqual((quiet.accepted, events), (0, []), "taken off the socket, and not counted yet")
+        self.quiet_once_released(quiet, paused.release, "an accepted connection was not counted yet")
+        self.assertEqual([(e.get("event"), e.get("outcome")) for e in events], [("unlock", "ALLOW")],
+                         "the ALLOW is not in before quiet() returned")
         self.assertEqual((quiet.accepted, quiet.finished), (1, 1))
 
     def test_quiet_holds_while_a_connection_is_pending_on_the_listener(self):
@@ -3473,14 +3599,15 @@ class OnQemu(tub.OnSwtpm):
             finally:
                 tpm.terminate()
                 tpm.wait(30)
+        # the TPM's log and its count first: peers_quiet() below can fail the boot, and they are what it is diagnosed from
+        if os.path.exists(tpm_log):
+            shutil.copyfile(tpm_log, "%s/swtpm-%s.log" % (BOOT, label))      # e2e/unlock-boot-qemu.sh keeps it
+        lockout = self.lockout_after(label)                                  # judged below, once the console is printed
         self.peers_quiet()              # the guest and its TPM have ended: this boot's late answer (recorded by the
                                         # peer's serve threads, not by the guest) must be in BEFORE this boot's events
                                         # are read - a since = len(self.events) taken beside an answer still in flight
                                         # would leave it for the NEXT boot's slice (regalia-kms-8uuc.1). The callers'
                                         # own peers_quiet() before each since stay: they bound the reads there too
-        if os.path.exists(tpm_log):
-            shutil.copyfile(tpm_log, "%s/swtpm-%s.log" % (BOOT, label))      # e2e/unlock-boot-qemu.sh keeps it
-        lockout = self.lockout_after(label)                                  # judged below, once the console is printed
         text = said.decode(errors="replace")
         fault = host_tpm_fault(text)
         if fault:
