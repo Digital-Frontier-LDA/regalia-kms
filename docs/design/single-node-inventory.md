@@ -169,7 +169,7 @@ Not counted (false positives checked and left out):
 | `LIMITATIONS.md:270` | b | "with one node dead … an unplanned reboot of a second node stops lease renewals". This is N=3 arithmetic. |
 | `LIMITATIONS.md:490` | b | "Production must set the three settings, with `membership_chain_path`. Without them … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
 | `LIMITATIONS.md:494` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
-| `LIMITATIONS.md:776` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
+| `LIMITATIONS.md:793` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
 | `tests/test_baremetal_admission.py:104, 112` | c | issuer "c". |
 | `THREE-SITE-THREAT-MODEL.md:24` | a | "needs two signatures from {node a, node b, node c, the owner}, two of the three servers being the normal path". This should become a node-only quorum of floor(N/2)+1 of the nodes, so that any two node quorums intersect. The owner-assisted path stays the separate recovery step behind its conditions (LIMITATIONS.md:262), never a threshold over the nodes plus the owner, which would admit disjoint quorums such as {a, b} and {c, owner}. At N=1 the node quorum is the node itself (decisions Q2 and Q1: self-signed heartbeats and activation; the owner's card at boot). |
 | `THREE-SITE-THREAT-MODEL.md:46` | a | S4: "co-signed by two of the three servers". This should be "a majority of N". At N=1 the node signs its own lease. |
@@ -272,7 +272,7 @@ Not counted (false positives checked and left out):
 | Where | Cat | What it assumes, and what it becomes for N=1 (and odd N) |
 |---|---|---|
 | `.github/workflows/node-units.yml:577` | c | job three-node-theft; count 24 at :605 |
-| `deploy/baremetal/README.md:1555` | a | revocation_signers is "two nodes, each from root at its own console … or the owner alone". The node rule is 2-of-nodes and is impossible at N=1; only the owner rule remains. |
+| `deploy/baremetal/README.md:1559` | a | revocation_signers is "two nodes, each from root at its own console … or the owner alone". The node rule is 2-of-nodes and is impossible at N=1; only the owner rule remains. |
 | `deploy/baremetal/revoke.py:2-4` | b | "REVOKED_STOLEN by two nodes … or by the owner alone". With N=1 there is no other node to revoke and no second node to co-sign; only the owner path (`export` / `import`) applies. Revoking the sole node is a total shutdown. |
 | | | *2026-12-24 (c3163196): the text now reads "by as many nodes as a revocation_signers rule names (two of three)", and names the shutdown case.* |
 | `deploy/baremetal/revoke.py:28` | a | "two counting nodes, or the owner alone": a literal threshold in the docs. Should read the manifest's `revocation_signers`. |
@@ -445,7 +445,7 @@ Not counted (false positives checked and left out):
 | `e2e/wg-boot-netns.sh:84` | c | "the three site configs" |
 | `e2e/wg-boot-netns.sh:293` | c | `wg show wg-boot peers \| wc -l` = 2; becomes N-1 (0 at N=1: the boot mesh is empty) |
 | | | *2026-12-24 (6c1e6a12): at N=1 the boot mesh is not empty: its one peer is the owner.* |
-| `LIMITATIONS.md:770` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
+| `LIMITATIONS.md:787` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
 
 ## Site advance (10)
 
