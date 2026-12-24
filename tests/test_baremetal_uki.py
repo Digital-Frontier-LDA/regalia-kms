@@ -7,6 +7,7 @@ vectors below come from the real systemd-measure. e2e/uki-build.sh runs the same
 """
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -1329,11 +1330,16 @@ class ProductionSet(Case):
         return dict(self.inputs, cmdline=self.write("cmdline-staging", (BASE + " regalia.staging=1\n").encode()),
                     usr_record=self.write("rootfs-build-staging.json", self.image_record(variant="staging")))
 
-    def sign_command(self, *more, keys=None, inputs=None, name="image-7"):
+    def sign_command(self, *more, keys=None, inputs=None, name="image-7", forge=None):
         """`uki sign` on its command line, with the stand-in tools, for an image built here as `name`: the exit code (a
-        command line argparse refuses exits 2) and everything it printed."""
+        command line argparse refuses exits 2) and everything it printed. `forge` changes the build record first: both
+        builders' records are then the changed one, and it must still pass every check a record gets on its own."""
         inputs = inputs or self.inputs
-        record = self.write(name + ".built.json", m.canonical(self.build(inputs=inputs, name=name)))
+        built = self.build(inputs=inputs, name=name)
+        if forge:
+            forge(built)
+            uki.load_record(m.canonical(built), signed=False)
+        record = self.write(name + ".built.json", m.canonical(built))
         argv = ["sign"] + [a for k in uki.INPUTS if k in inputs for a in ("--" + k.replace("_", "-"), inputs[k])]
         argv += ["--uname", self.UNAME, "--record", record, "--second-record", record, "--out", self.out]
         for role, (key, cert) in (keys or self.signing_keys()).items():
@@ -1434,6 +1440,86 @@ class ProductionMarker(ProductionSet):
         self.assertIn("image-7.manifest.json already exists: nothing is overwritten", shown)
         self.assertEqual(self.signatures(), [], "a key was used before the refusal")
         self.assertFalse(os.path.exists(os.path.join(self.d, "elsewhere.json")))
+
+    def test_a_marker_that_could_not_be_written_whole_is_not_there(self):
+        # the disk is full when the marker is written: nothing of it is left under its name, nor beside it
+        real = uki._record_bytes
+
+        def full(record):
+            if "test_only" in record:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(record)
+
+        with mock.patch.object(uki, "_record_bytes", full):
+            code, shown = self.sign_command(*self.usr_images())
+        self.assertEqual(code, 1, shown)
+        self.assertIn("No space left on device", shown)
+        self.assertEqual(sorted(os.listdir(self.out)), ["image-7.efi", "image-7.record.json", "image-7.signed.json", "image-7.unsigned.efi"])
+
+    def test_the_marker_takes_its_name_only_once_it_is_whole_and_on_disk(self):
+        synced, placed, real_fsync, real_link = set(), [], os.fsync, os.link
+
+        def fsync(fd):
+            synced.add(os.fstat(fd).st_ino)
+            return real_fsync(fd)
+
+        def link(source, destination, **kw):
+            if destination == self.marker:
+                placed.append((os.stat(source).st_ino in synced, uki.read(source)))
+            return real_link(source, destination, **kw)
+
+        with mock.patch.object(os, "fsync", fsync), mock.patch.object(os, "link", link):
+            code, shown = self.sign_command(*self.usr_images())
+        self.assertEqual(code, 0, shown)
+        self.assertEqual(placed, [(True, uki.read(self.marker))], "the marker was not placed whole, from a file already on disk")
+
+
+class RecordAndImage(ProductionSet):
+    """What is signed is judged on the image this machine built, never on what the records say of it (regalia-kms-3nct).
+    Each record here is given by both builders alike, agrees with itself, and names the true inputs and the true image
+    hash; only one claim about the image's content is false. Refused before any key is used, marker or no marker."""
+
+    refused_marker = ProductionMarker.refused_marker
+    OTHER_CMDLINE = "is not the one the record states"
+
+    @staticmethod
+    def reworded(old, new):
+        """The record's command line with `old` made `new`, and the digest of that text as its .cmdline section."""
+        def forge(record):
+            assert old in record["cmdline"], record["cmdline"]
+            record["cmdline"] = record["cmdline"].replace(old, new, 1)
+            record["sections"][".cmdline"] = uki.sha256(record["cmdline"].encode())
+        return forge
+
+    def test_a_record_that_hides_the_staging_word_is_refused(self):
+        # --cmdline carries the word, so the image does; the production keys must not sign it, nor a marker call it production
+        inputs = dict(self.inputs, cmdline=self.staging_inputs()["cmdline"])
+        for name, more in (("with-the-marker", self.usr_images()), ("without", ())):
+            with self.subTest(name):
+                self.refused_marker(self.OTHER_CMDLINE, *more, name=name, inputs=inputs, forge=self.reworded(" regalia.staging=1", ""))
+
+    def test_a_record_that_claims_the_staging_word_lets_no_test_key_sign(self):
+        # the other way round: the image does not carry the word, and a TEST key signs only an image that does
+        inputs = dict(self.inputs, usr_record=self.staging_inputs()["usr_record"])
+        last = BASE.split()[-1]
+        self.refused_marker(self.OTHER_CMDLINE, inputs=inputs, keys=self.staging_subject_keys(),
+                            forge=self.reworded(last, last + " regalia.staging=1"))
+
+    def test_a_record_whose_sections_are_not_the_images_is_refused(self):
+        # .linux and .cmdline are held to other things too (the pinned kernel, the record's own text): the rest only to the image
+        for section in (".osrel", ".initrd", ".uname", ".sbat", ".pcrpkey"):
+            with self.subTest(section):
+                self.refused_marker("the image's measured sections are not the record's", *self.usr_images(), name="other-" + section[1:],
+                                    forge=lambda record: record["sections"].update({section: "00" * 32}))
+        with self.subTest("a section the record leaves out"):
+            self.refused_marker("the image's measured sections are not the record's", *self.usr_images(), name="left-out",
+                                forge=lambda record: record["sections"].pop(".sbat"))
+
+    def test_a_record_that_names_another_key_than_the_image_carries_is_refused(self):
+        # the image carries another key as .pcrpkey; the record says it is the system-phase key, whose certificate is given
+        system = uki.public_key(self.public()["system"], "the system key")[0]
+        self.refused_marker("the image's .pcrpkey is not the system-phase key", *self.usr_images(),
+                            inputs=dict(self.inputs, pcrpkey=self.key("other", "pub")), forge=lambda record: record.update(pcrpkey_pkfp=system))
 
 
 class Verify(Case):
