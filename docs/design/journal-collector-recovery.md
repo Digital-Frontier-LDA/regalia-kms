@@ -43,7 +43,7 @@ acknowledgement: an ordinary outage or crash always leaves M <= C.
 | Case | Decision | What the operator sees |
 |---|---|---|
 | **Equal**: C = N, same hash | Start. Nothing to record | The normal start |
-| **Behind, nothing lost**: 0 < C < N, M <= C, and our event C has the collector's hash | Record it, send C+1 to N in order, start. No owner step | Warning: `collector is behind: holds C of N, sending the rest` |
+| **Behind, nothing lost**: 0 < C < N, M <= C, and our event C has the collector's hash | Record it, start, and send M+1 to N in order (the collector acknowledges again the events up to C, and adds none of them). No owner step | Warning: `collector is behind: holds C of N, sending the rest` |
 | **Behind our mark**: 0 < C < M, same hash at C | Refuse until the owner step is done. Alarm at the collector | `a mark ahead of the collector`, C, M, and the command to run |
 | **Collector empty**: C = 0, N > 0 | Refuse until the owner step is done. Alarm if M > 0 | `collector holds nothing for this stream but the journal has N events`, M, and the command to run |
 | **Client certificate changed**: C < M, and the mark was written under another certificate | Refuse, at start and in the owner step. Alarm | Both fingerprints and the hand-over |
@@ -156,18 +156,22 @@ the owner signed.
 `detail` field, already in the event format and bounded at 48 KiB, holds the statement and the signature. The record's
 registry, policy and RBAC digests are those of the configured documents, as in the Cosmos sequence recovery. The
 command then sends C+1 to N+1, checks that the collector's last event is N+1, moves `.shipped` there, appends and sends
-`collector-recovered` (N+2), and moves `.shipped` to N+2.
+`collector-recovered` (N+2), and moves `.shipped` to N+2. Before each of the two sendings it reads the collector's position
+again and holds it to the floor below.
 
 **What an auditor can conclude** from the collector's copy alone: that the key named in the record signed this statement
 over this history. That the key is the owner's takes the membership chain and the pinned root as well.
 
 **If it is interrupted**, run the same command with the same file.
-- It resumes only if the journal ends with the authorization of that very statement, the owner's signature still
-  verifies, and the collector holds an exact point of our chain, no earlier than the signed C. The certificate stays
-  pinned.
+- It resumes only if that very statement is the journal's last authorization, the owner's signature still verifies, and
+  the collector holds an exact point of our chain, at or after the floor. The certificate stays pinned.
+- **The floor** is the signed C until the collector has confirmed the authorization, and from then on everything it has
+  confirmed. A collector that ends lower lost something else, and that needs a new statement. So a finished statement
+  is spent: run again while the collector holds everything it changes nothing, and after any later loss it is refused.
 - The hour limits writing the authorization, not finishing the sending.
 - `.shipped` does not move during the sending. The daemon refuses to start while an authorization has no
-  `collector-recovered` after it, so one event sent cannot turn the case into ordinary catch-up.
+  `collector-recovered` after it, so one event sent cannot turn the case into ordinary catch-up. Other records may follow
+  the authorization, as a Cosmos sequence recovery run meanwhile leaves one: they lift nothing, and are sent with the rest.
 - If it stopped after `collector-recovered` was written, starting the daemon is enough.
 - If the statement expired before the authorization was written, or the collector's certificate, the manifest or the
   collector's position changed since, make a new request. If an authorization is already in the journal it stays, and the
@@ -183,15 +187,15 @@ Each uses the real sink over mutual TLS and this repository's collector unless i
 | Case | Tests |
 |---|---|
 | Equal | starts, and adds no event |
-| Behind, nothing lost | starts with no owner step; every event in order and one record. Ten failed starts, some sending a few events, some refused by the policy journal, add one record at most. Over 4,096 waiting: not ready, then ready |
+| Behind, nothing lost | starts with no owner step; every event in order and one record. Ten starts that each send one more event add one record in all. A start refused by the policy journal adds none. Over 4,096 waiting: not ready, then ready |
 | Behind our mark | refused at C = 1, middle and M-1, nothing sent, journal unchanged, alarm raised; accepted with a statement. Host and collector rolled back to different points: refused |
 | Differ | names the first difference at positions 1, middle and last; with no receipts, with failing and with lying ones, the refusal is the same |
 | Ahead | agree at N, differ at N, no receipts |
 | Empty | refused without a statement; with one, both histories above start, and the signature verifies from the collector's copy |
-| Certificate changed | refused and names the hand-over, also when the old stream is ahead of the journal; starts after a hand-over |
+| Certificate changed | refused and names the hand-over; starts after it. Also when the old stream is ahead of the journal: refused before the hand-over and, as "ahead", after it |
 | Bad statement | one row per signed field changed; signed for C = 0 and used at 5, and the reverse; a node's key; a former owner key; a P-256 owner key (accepted); a node that does not count; time window edges; replayed; daemon running; wrong user; no policy journal; no chain; corrupt journal or mark. Nothing changes on either side |
-| Interrupted | after the record, mid-way, after N+1, after N+2; expired in between; the collector's certificate changed during the sending |
-| After a recovery | `.shipped` at N+2; a rolled-back policy journal is still refused |
+| Interrupted | after the record, mid-way, after N+1 with and without the collector's confirmation, before N+2 is sent; expired in between; the collector's certificate changed during the sending; the collector lost events during the sending; a Cosmos sequence recovery's record after the authorization |
+| After a recovery | `.shipped` at N+2; the same file again changes nothing, and is refused once the collector lost any event, N+2 alone included; a rolled-back policy journal is still refused |
 | The owner's tool | refused on a node; wrong typed line; a card that is not the owner's, before any PIN; `--pin-env` outside tests |
 
 A shared test vector holds the Go and Python statement bytes equal.
@@ -220,7 +224,9 @@ The collector, its contract and the event format do not change.
 - **Root on the node** has the client key and can send events to an empty collector without this step. The collector then
   holds a stream with no owner-signed record, but so does every normal new stream, so that alone proves nothing.
 - **A missing or lowered `.shipped`** reads as "nothing was acknowledged", and the case then looks like ordinary lag. Who
-  can write the state directory can do that.
+  can write the state directory can do that, and so can a write of the mark that failed: the daemon does not report one.
+- **"The last manifest" is the last one in the node's chain file.** The chain is verified from the pinned root, but this step
+  does not notice a file cut back to an older manifest. Someone who can do that and holds a former owner key could sign.
 - **The hour is the node's clock.** A host restored to exactly N within that hour, against a collector at exactly C,
   could use the statement again. What normally stops a second use is that the journal has moved on.
 - **An attacker who restores the host and the collector to matching points** still wins (POLICY-ANCHOR.md, Residuals).

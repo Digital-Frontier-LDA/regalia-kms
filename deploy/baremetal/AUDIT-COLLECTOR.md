@@ -187,8 +187,9 @@ Where the collector lost confirmed events, or the certificate changed, the daemo
 **The certificate changed.** The daemon ships under its own TLS certificate (`tls_certificate_path`), so a renewed one needs
 the same hand-over as the shippers' ([README.md](README.md), "Rotating the audit client certificate"), before the daemon
 starts with it. Use one of:
-- `regalia-audit-ship handover`, with the old certificate and its key. The old certificate must not have expired.
-- If either is gone: `regalia-audit-collector handover -state … -old <fingerprint> -new <fingerprint> -reason …` on the
+- `regalia-audit-ship handover`, with the old certificate and its key. The old certificate must not have expired, and its key
+  must be ECDSA or Ed25519.
+- If that is not possible: `regalia-audit-collector handover -state … -old <fingerprint> -new <fingerprint> -reason …` on the
   collector's host, with the collector stopped. An external service has no such command in this contract: its operator
   must do the same another way.
 
@@ -222,7 +223,7 @@ chain. The statement is good for one hour, one collector and one position.
            --request collector-request.json --out collector-signed.json --module … --serial … --key-id …
 
    It checks the request against the owner's chain and shows every field, C and M side by side. The owner types the line it
-   prints, then the PIN. It refuses a card that is not one of the manifest's `owner_keys` before it signs.
+   prints. It then refuses a card whose key is not one of the manifest's `owner_keys`, before it asks for the PIN.
 5. **Back on the node, within the hour**, with the signed file where `regalia-kms` can read it:
 
        runuser -u regalia-kms -- /usr/sbin/regalia-kms -config /etc/regalia-kms/config.json \
@@ -233,12 +234,16 @@ chain. The statement is good for one hour, one collector and one position.
 6. **Start the daemon:** `systemctl start regalia-kms`. Remove the two files.
 
 **What step 5 prints when it stops:**
-- `collector recovery REFUSED, nothing was sent`: nothing changed on either side. If the hour passed, or the collector, its
-  certificate or the manifest changed, go back to step 2.
+- `collector recovery REFUSED, nothing was sent`: the collector has not changed, and normally the journal has not either. If
+  the hour passed, or the collector, its certificate or the manifest changed, go back to step 2. If the error is about
+  writing the audit record, the statement may be recorded all the same: fix the cause and run step 5 again.
 - `collector recovery NOT FINISHED`: the statement is recorded and the sending stopped. Run step 5 again with the same
-  file, also after the hour. The daemon does not start until it has finished. If the file is lost, its content is in the
-  journal's last event, under `detail`. If the collector's certificate or the manifest has changed since, go back to
-  step 2: the first record stays, and a second one follows it.
+  file, also after the hour. The daemon does not start until it has finished, whatever else is recorded meanwhile. If only
+  the last record, `collector-recovered`, was not sent, starting the daemon is enough. If the file is lost, its content is
+  in the journal's last `collector-recovery-authorized` event, under `detail`. If the collector's certificate or the
+  manifest has changed since, go back to step 2: the first record stays, and a second one follows it.
+- `it lost events again`, after either label: the collector lost events after the owner signed. The signed file does not
+  cover that, also when its recovery had finished. Go back to step 2, and ask the operator again.
 
 No event is dropped or rewritten in any of this. The collector's own copy then holds the owner's statement and signature, so
 an auditor can check them against the membership chain.

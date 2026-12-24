@@ -69,12 +69,15 @@ service. The KMS waits for the collector to confirm each allowed operation befor
   login yet (see "You cannot log in to a production node" below).
 - **What to do instead:** Set up the collector on another machine before you install, and configure it before the KMS first starts: a collector added later is
   empty, so it needs the owner step too. Check it with `regalia-audit-ship conformance`. Run it as carefully as the KMS itself, and back up its records. If the KMS
-  refuses the collector, follow the owner step below. Before the owner signs, ask whoever runs the collector what it lost.
+  refuses the collector because it is empty or lost records, follow the owner step below. Before the owner signs, ask whoever runs the collector what it lost. If
+  the KMS says that its client certificate changed, hand the records over to the new certificate instead. If the two histories differ, or the collector holds more
+  than the KMS, treat it as an incident: no signature lifts that. The same section covers all three.
 - **Source:** [LIMITATIONS, "Audit and monitoring"](LIMITATIONS.md#audit-and-monitoring); [POLICY-ANCHOR, "Availability trade-off"](POLICY-ANCHOR.md#availability-trade-off-a-collector-outage-becomes-a-kms-outage-at-startup)
   and ["Operator recovery"](POLICY-ANCHOR.md#operator-recovery);
   [the owner step](deploy/baremetal/AUDIT-COLLECTOR.md#43-the-daemon-refuses-to-start-a-collector-that-is-empty-or-lost-events); refused operations, in both cases:
   `Execute` in [`coordinator.go`](internal/operations/coordinator.go) and `Record` in [`audit.go`](internal/audit/audit.go); the start, in both cases: `ReconcileContinuity` in
-  [`reconcile.go`](internal/audit/reconcile.go); sending the missing records: `RecordCatchUp` in [`collector_recovery.go`](internal/audit/collector_recovery.go); no collector configured: `auditSinkFor` in [`main.go`](cmd/regalia-kms/main.go).
+  [`reconcile.go`](internal/audit/reconcile.go); sending the missing records: the background shipper in [`shipper.go`](internal/audit/shipper.go), after `RecordCatchUp` in
+  [`collector_recovery.go`](internal/audit/collector_recovery.go) recorded that the collector is behind, and `FinishCollectorRecovery` in the same file for the owner step; no collector configured: `auditSinkFor` in [`main.go`](cmd/regalia-kms/main.go).
 
 #### 5. The node does not restart without the owner
 
