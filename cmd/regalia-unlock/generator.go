@@ -281,10 +281,11 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 	}
 	// That unit's own Conflicts= does not end it in every boot. Switch-root isolates initrd-switch-root.target, which pulls
 	// in initrd-fs.target, /var's mount and so the pin unit, whose Wants= asks for a start of this unit in the transaction
-	// that is to stop it. Seen from the target neither job is binding, and systemd 257 drops one by the order of a hash
-	// table with a random key (src/core/transaction.c, delete_one_unmergeable_job). Conflicts= in the target makes the stop
-	// binding, so it wins. The service that then switches root removes the directory whatever became of the unit; if that
-	// fails the boot goes on, as only root can read the copy, and root can read the disk's own header.
+	// that is to stop it. Seen from the target neither job is binding, and systemd 257 drops one by which unit it comes to
+	// first in a hash table with a random key: at this unit it drops the stop, at the target the start
+	// (src/core/transaction.c, delete_one_unmergeable_job). Conflicts= in the target makes the stop binding, so it wins.
+	// The service that then switches root removes the directory whatever became of the unit; if that fails the boot goes on,
+	// as only root can read the copy, and root with access to the disk can read the disk's own header.
 	for _, dropin := range []struct{ unit, text string }{
 		{"initrd-switch-root.target", "[Unit]\nConflicts=" + rootHeaderUnitName + "\nAfter=" + rootHeaderUnitName + "\n"},
 		{"initrd-switch-root.service", "[Service]\nExecStartPre=-/usr/bin/rm -rf -- /run/" + rootHeaderDirName + "\n"},

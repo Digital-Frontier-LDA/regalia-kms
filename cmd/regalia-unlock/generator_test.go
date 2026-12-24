@@ -234,13 +234,24 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 // unitValues is every word a unit file gives for one key, over all its lines.
 func unitValues(t *testing.T, earlyDir, name, key string) []string {
 	t.Helper()
+	return sectionValues(t, earlyDir, name, "", key)
+}
+
+// sectionValues is unitValues for the lines under one heading, such as "[Unit]": systemd ignores a key under another. With
+// no heading it takes every line.
+func sectionValues(t *testing.T, earlyDir, name, section, key string) []string {
+	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(earlyDir, name))
 	if err != nil {
 		t.Fatalf("missing generated file: %v", err)
 	}
 	var values []string
+	heading := ""
 	for _, line := range strings.Split(string(raw), "\n") {
-		if value, found := strings.CutPrefix(line, key+"="); found {
+		if strings.HasPrefix(line, "[") {
+			heading = line
+		}
+		if value, found := strings.CutPrefix(line, key+"="); found && (section == "" || heading == section) {
 			values = append(values, strings.Fields(value)...)
 		}
 	}
@@ -332,9 +343,9 @@ func TestTheHeaderCopyIsKeptForTheInitrdAndEndsBeforeSwitchRoot(t *testing.T) {
 
 // Switch-root isolates initrd-switch-root.target. That start pulls in initrd-fs.target, /var's mount and the units it
 // requires down to the pin unit, whose Wants= asks for a start of the header copy's unit, in the transaction that is to
-// stop it. With Conflicts= in the copy's unit alone systemd is bound to neither job, and drops one by the order of a hash
-// table with a random key: in some boots the unit, and the keyslots in its directory, stayed. With Conflicts= in the
-// target the stop is binding and always wins.
+// stop it. With Conflicts= in the copy's unit alone systemd is bound to neither job, and drops one by which of the two
+// units, the copy's or the target, it comes to first in a hash table with a random key: in some boots the copy's unit, and
+// the keyslots in its directory, stayed. With Conflicts= in the target the stop is binding and always wins.
 func TestSwitchRootItselfStopsTheHeaderCopysUnit(t *testing.T) {
 	const dropin = "initrd-switch-root.target.d/50-regalia-root-header.conf"
 	for _, device := range []string{testRootDevice, testLabelDevice} {
@@ -344,8 +355,8 @@ func TestSwitchRootItselfStopsTheHeaderCopysUnit(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, key := range []string{"Conflicts", "After"} {
-				if got := unitValues(t, earlyDir, dropin, key); !slices.Equal(got, []string{"regalia-root-header.service"}) {
-					t.Errorf("%s: %s=%v, want the header copy's unit alone", dropin, key, got)
+				if got := sectionValues(t, earlyDir, dropin, "[Unit]", key); !slices.Equal(got, []string{"regalia-root-header.service"}) {
+					t.Errorf("%s: [Unit] %s=%v, want the header copy's unit alone", dropin, key, got)
 				}
 			}
 		})
@@ -353,7 +364,7 @@ func TestSwitchRootItselfStopsTheHeaderCopysUnit(t *testing.T) {
 }
 
 // Whatever became of the copy's unit, the service that switches root removes the directory first. A removal that fails
-// does not stop the boot: only root can read the copy, and root can read the disk's own header.
+// does not stop the boot: only root can read the copy, and root with access to the disk can read the disk's own header.
 func TestTheHeaderCopyIsRemovedJustBeforeSwitchRoot(t *testing.T) {
 	const dropin = "initrd-switch-root.service.d/50-regalia-root-header.conf"
 	dir := filepath.Dir(realPinEnv(rootDevicePinPath, ioDiscardWriter{}, ioDiscardWriter{}).headerPath)
@@ -364,8 +375,8 @@ func TestTheHeaderCopyIsRemovedJustBeforeSwitchRoot(t *testing.T) {
 			if err := writeAttachUnit(earlyDir, newTestGeneratorEnv(t, t.TempDir(), ioDiscardWriter{}), device, device == testLabelDevice); err != nil {
 				t.Fatal(err)
 			}
-			if got := unitValues(t, earlyDir, dropin, "ExecStartPre"); !slices.Equal(got, want) {
-				t.Errorf("%s: ExecStartPre=%v, want %v", dropin, got, want)
+			if got := sectionValues(t, earlyDir, dropin, "[Service]", "ExecStartPre"); !slices.Equal(got, want) {
+				t.Errorf("%s: [Service] ExecStartPre=%v, want %v", dropin, got, want)
 			}
 		})
 	}
