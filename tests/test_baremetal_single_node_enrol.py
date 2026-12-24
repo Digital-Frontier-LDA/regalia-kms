@@ -694,7 +694,7 @@ class BootstrapRefusal(unittest.TestCase):
 
     def test_a_node_no_manifest_names_refuses_before_any_write(self):
         """No manifest in the verified chain names this node (first_epoch is None). check_manifest refuses that earlier
-        (enrol.py:922); the guard's None arm is defence in depth and fails closed, because a signing KMS never treats
+        (enrol.py:951); the guard's None arm is defence in depth and fails closed, because a signing KMS never treats
         "unknown" as genesis."""
         result = self.run_commit({"schema": membership.SCHEMA_V5, "epoch": 1,
                                   "topology": {"profile": membership.SINGLE_NODE}}, counter=None)

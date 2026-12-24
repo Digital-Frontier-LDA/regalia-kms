@@ -513,7 +513,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
 
 - **Not measured**: the owner-card layout (D30.7: its own OWNER pair, owner-main and owner-backup; the
   developer cards hold no KMS key and appear in no KMS record) has not been shown on a staging YubiKey.
-  The layout is the owner key in OpenPGP SIG, owner-auth in DEC, and the KMS admin SSH key in AUT. The
+  The layout is the owner key in OpenPGP SIG, owner-auth in DEC, and an SSH signing key in AUT. The
   three checks still to run are a raw Ed25519 signature from SIG through OpenSC, an OpenPGP certificate
   built on the existing card key with DEC bound to it, and SSH signing from AUT. If the first fails, the
   owner key moves to PIV.

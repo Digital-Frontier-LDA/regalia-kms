@@ -163,7 +163,7 @@ class Witness(Case):
                      keys, "id" * 32, "site-b.sync")
 
     def beat_export(self, sequences, epochs=None):
-        """The collector's export of the node's beat-propose events (beat.py:225 writes the sequence to the trail
+        """The collector's export of the node's beat-propose events (beat.py:232 writes the sequence to the trail
         line), with the same line/receipt mechanics as `export`."""
         out, chain = [], trails.LINE_CHAIN_START
         for i, sequence in enumerate(sequences):
