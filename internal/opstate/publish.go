@@ -42,6 +42,7 @@ type Publisher struct {
 	written time.Duration
 	last    int64
 	any     bool
+	refused string      // the state-epoch refusal last said to Err, "" when the epoch was good since
 	Err     func(error) // hears a write that failed; the next confirmation tries again
 }
 
@@ -63,12 +64,19 @@ func (p *Publisher) Applied(s Snapshot) {
 	}
 	if s.StateEpoch < 0 {
 		// the state-epoch entry does not verify, or was deleted after it was seen: no epoch to report, so nothing
-		// is written and the file goes stale; its readers then refuse it (no lease asked for, none issued)
-		if p.Err != nil {
-			p.Err(errors.New("the store's state-epoch entry does not verify: applied.json is not written"))
+		// is written and the file goes stale; its readers then refuse it (no lease asked for, none issued). Said once
+		// for each reason, not at every confirmation.
+		said := "the store's state-epoch entry does not verify: applied.json is not written"
+		if s.StateEpochRefusal != "" {
+			said += ": " + s.StateEpochRefusal
 		}
+		if p.Err != nil && said != p.refused {
+			p.Err(errors.New(said))
+		}
+		p.refused = said
 		return
 	}
+	p.refused = ""
 	if err := writeApplied(p.Dir, appliedDocument{BootID: p.BootID, BoottimeNs: int64(s.ConfirmedAt), ClusterID: fmt.Sprintf("%016x", s.ClusterID),
 		Revision: s.Revision, StateEpoch: s.StateEpoch}); err != nil {
 		if p.Err != nil {

@@ -563,6 +563,11 @@ func (cfg Config) Validate() error {
 	if stateFields == 3 && cfg.RuntimeAdmission != RuntimeAdmissionRequired {
 		return errors.New("the operational state needs runtime_admission \"required\": the serving lease that names its revision and the session key is admission's")
 	}
+	// Its state-epoch entry is judged against the membership chain. Without one the daemon would run until a restore
+	// writes that entry, and then never get a lease again: refused here instead (regalia-kms-gpg8).
+	if stateFields == 3 && cfg.MembershipChainPath == "" {
+		return errors.New("the operational state needs membership_chain_path: its state-epoch entry is judged against the membership chain")
+	}
 	// THE CHAIN AN ADMISSION IS JUDGED AGAINST (#432): its path and its writer together, with runtime admission.
 	if (cfg.MembershipChainPath == "") != (cfg.MembershipChainOwner == "") {
 		return errors.New("membership_chain_path and membership_chain_owner must be configured together")

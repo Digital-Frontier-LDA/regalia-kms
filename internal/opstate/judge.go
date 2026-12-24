@@ -12,8 +12,9 @@ import (
 // under its key that verified (Transition). So a direct write that regresses a sequence or a quota, or puts
 // back an older approved key state, is refused on every server, whatever etcd's transactions were bypassed.
 // `approverSets` is read at each judgement: the policy's sets, by digest, every one it has had.
-// The state-epoch key is judged by VerifyStateEpoch against `chain` (the verified membership chain, oldest first),
-// bound to where it was read, and above the epoch it replaces.
+// The state-epoch key is judged by VerifyStateEpoch against `chain` (the verified membership chain, oldest first, or
+// why there is none), bound to where it was read, and above the epoch it replaces. The chain is read at each
+// judgement, so an entry refused for it can be judged again once it is published or has caught up (Cache.rejudge).
 func Judge(sessions Sessions, approverSets func() map[string]ApproverSet, chain func() ([]map[string]any, error)) func(key string, value []byte, previous any, at Origin) (any, error) {
 	return func(key string, value []byte, previous any, at Origin) (any, error) {
 		document, err := membership.Load(value, 2*MaxEntryBytes)
@@ -24,7 +25,10 @@ func Judge(sessions Sessions, approverSets func() map[string]ApproverSet, chain 
 		if key == StateEpochKey {
 			var manifests []map[string]any
 			if chain != nil {
-				manifests, _ = chain()
+				// a chain that cannot be read is named as the reason: the refusal is not the entry's fault
+				if manifests, err = chain(); err != nil {
+					return nil, refuse("the membership chain: %v", err)
+				}
 			}
 			store := &StoreRef{ClusterID: fmt.Sprintf("%016x", at.ClusterID), ModRevision: at.ModRevision}
 			entry, err := VerifyStateEpoch(key, document, manifests, nil, store)

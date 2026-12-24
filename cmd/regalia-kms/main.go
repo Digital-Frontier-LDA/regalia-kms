@@ -383,16 +383,21 @@ func run() error {
 	if admissionErr != nil {
 		return admissionErr
 	}
-	// THE OPERATIONAL STATE (D32): watched from here on; its gate joins the fence once the serving lease
-	// names its revision and the session key (#432, the runtime lease v2).
-	_, _, stopState, stateErr := watchOperationalState(ctx, settings, admissionGate.Chain)
+	// THE OPERATIONAL STATE (D32): watched from here on, judged against the chain the admission is judged by. Its gate
+	// joins the runtime admission: a lease serves only on the state it names (cluster, state epoch, revision) and for
+	// this daemon's session key.
+	stateCache, sessionKey, stopState, stateErr := watchOperationalState(ctx, settings, admissionGate.Chain)
 	if stateErr != nil {
 		return stateErr
 	}
 	defer stopState()
+	servingRunner, serving, joinErr := gateOnState(admissionGate, stateCache, sessionKey, admittedRunner, slog.Default())
+	if joinErr != nil {
+		return joinErr
+	}
 	var admissionProbe server.ReadinessProbe
-	if admissionGate != nil {
-		admissionProbe = admissionGate
+	if serving != nil {
+		admissionProbe = serving
 		slog.Info("KMS runtime admission required", "node", settings.NodeID, "file", settings.RuntimeAdmissionPath)
 	} else if settings.RuntimeAdmission == config.RuntimeAdmissionDisabledForLab {
 		slog.Warn("KMS runtime admission is DISABLED FOR LAB: this daemon serves with no runtime lease; never on a production host")
@@ -462,12 +467,12 @@ func run() error {
 		recorder.StartVerifier(ctx, audit.DefaultVerifyInterval)
 
 		coordinator, coordErr = operations.New(rbacPolicy, keyRegistry, policyEngine, recorder,
-			admittedRunner, hardware, purposePolicyDigest, approverKeys, time.Now)
+			servingRunner, hardware, purposePolicyDigest, approverKeys, time.Now)
 		if coordErr != nil {
 			return coordErr
 		}
 		if admissionGate != nil {
-			coordinator.RequireAdmission(admissionGate)
+			coordinator.RequireAdmission(serving)
 			// THE COLLECTOR IS MANDATORY FOR A SINGLE NODE'S STATEFUL OPERATIONS (regalia-kms-dx7.9,
 			// PA decision D2): under the self-issued single lease a stateful operation is refused while
 			// no audit sink is configured (a configured-but-unreachable one is not a refusal: it ships
@@ -879,6 +884,8 @@ const (
 	stateProgressEvery = 5 * time.Second
 	stateRetry         = time.Second
 	stateDialTimeout   = 5 * time.Second
+	// stateMaxStale is one serving lease: a confirmation older than that is a stalled watch, not a quiet store.
+	stateMaxStale = 30 * time.Second
 )
 
 // watchOperationalState starts the watch of the operational state through the local etcd member's unix
@@ -941,8 +948,17 @@ func watchOperationalState(ctx context.Context, settings config.Config, chain fu
 }
 
 // judgedCache is the daemon's cache of the operational state over `source`, its confirmations published by `publisher`.
-func judgedCache(source opstate.Source, publisher *opstate.Publisher, _ func() ([]map[string]any, error), onState func(live bool, reason string)) (*opstate.Cache, error) {
+// Every entry is judged (opstate.Judge), the state epoch against `chain`, and a key's state or the state epoch, once
+// seen, may never be absent (KeyStateTombstone).
+//
+// The daemon has no sessions resolver and no approver sets for the store yet, so the resolvers know none: an entry a
+// node or an approver set signed is refused, and nothing here reads one. They are never nil: Judge calls them, and a
+// nil one would let whoever writes to etcd stop the daemon.
+func judgedCache(source opstate.Source, publisher *opstate.Publisher, chain func() ([]map[string]any, error), onState func(live bool, reason string)) (*opstate.Cache, error) {
+	noSessions := func(nodeID, bootID, key, at string) bool { return false }
+	noApproverSets := func() map[string]opstate.ApproverSet { return nil }
 	return opstate.New(opstate.Options{Source: source, Prefix: opstate.Prefix, Boottime: opstate.KernelBoottime,
+		Verify: opstate.Judge(noSessions, noApproverSets, chain), Tombstone: opstate.KeyStateTombstone,
 		ProgressEvery: stateProgressEvery, Retry: stateRetry, OnApplied: publisher.Applied, OnState: onState})
 }
 
@@ -954,12 +970,56 @@ type servingAdmission interface {
 	operations.ObjectAdmission
 }
 
-// gateOnState joins the state gate to the runtime admission, for the runner and for the coordinator.
-func gateOnState(gate *admission.Gate, _ interface{ Snapshot() opstate.Snapshot }, _ *opstate.SessionKey, base operations.Runner, _ *slog.Logger) (operations.Runner, servingAdmission, error) {
-	if gate == nil {
-		return base, nil, nil
+// stateAdmission is the runtime admission with the state gate joined: Ready is the state gate's answer, which holds
+// only while the lease does (leaseFacts); Mode and RefusesObject stay the admission gate's own.
+type stateAdmission struct {
+	*admission.Gate
+	state *opstate.StateGate
+}
+
+func (joined stateAdmission) Ready(ctx context.Context) bool { return joined.state.Ready(ctx) }
+
+// leaseFacts is what the held lease says of the state it was granted at.
+func leaseFacts(status admission.Status) opstate.LeaseFacts {
+	cluster, err := strconv.ParseUint(status.State.ClusterID, 16, 64)
+	return opstate.LeaseFacts{Admitted: status.Admitted && err == nil, ClusterID: cluster, StateEpoch: int64(status.State.StateEpoch),
+		StateRevision: status.State.StateRevision, SessionKey: status.State.SessionKey}
+}
+
+// gateOnState joins the state gate to the runtime admission, for the runner and for the coordinator (which refuses
+// before any policy state is spent), and for readiness. With no operational state (no session key) both are as they
+// were, and the admission is nil when there is no gate.
+//
+// The runner is an ADMISSION runner, not a fencing one: its refusal is admission.ErrNotAdmitted, which the coordinator
+// audits as not-admitted; fencing's would be audited as the token's failure.
+//
+// Callable for the reason fenceRunner is: a wiring step nothing can call is one nothing notices missing.
+func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snapshot }, key *opstate.SessionKey, base operations.Runner, logger *slog.Logger) (operations.Runner, servingAdmission, error) {
+	if key == nil {
+		if gate == nil {
+			return base, nil, nil // nil itself, not a nil gate in an interface
+		}
+		return base, gate, nil
 	}
-	return base, gate, nil
+	if gate == nil {
+		return nil, nil, errors.New("the operational state needs runtime admission: the lease that names its revision is admission's")
+	}
+	state, err := opstate.NewStateGate(opstate.StateGateOptions{
+		Lease: func(ctx context.Context) opstate.LeaseFacts { return leaseFacts(gate.Check(ctx)) },
+		Cache: cache, Key: key, Boottime: opstate.KernelBoottime, MaxStale: stateMaxStale,
+		OnTransition: func(ready bool, reason string) {
+			if ready {
+				logger.Info("KMS state gate open: this server serves on the state its lease names")
+			} else {
+				logger.Warn("KMS state gate closed: key operations are refused", "reason", reason)
+			}
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	joined := stateAdmission{Gate: gate, state: state}
+	return admission.NewRunner(joined, base), joined, nil
 }
 
 // tokenConfigured reports whether the daemon gets a cryptographic backend, and with it a

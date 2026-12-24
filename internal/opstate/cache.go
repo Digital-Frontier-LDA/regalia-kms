@@ -117,6 +117,10 @@ type entry struct {
 	value   []byte
 	parsed  any
 	refusal error
+	// raw and at are a refused state-epoch entry's bytes and where they were read, to judge it again (rejudge). Never
+	// handed out: a refused entry has no value. Nil for every other key, and for an entry that was deleted.
+	raw []byte
+	at  Origin
 }
 
 // Cache is the operational state as of the last revision applied.
@@ -160,24 +164,25 @@ func (c *Cache) Applied() (revision int64, confirmedAt time.Duration, ok bool) {
 func (c *Cache) Snapshot() Snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Snapshot{ClusterID: c.clusterID, Revision: c.revision, ConfirmedAt: c.confirmedAt, Live: c.live, StateEpoch: c.stateEpoch()}
+	epoch, refusal := c.stateEpoch()
+	return Snapshot{ClusterID: c.clusterID, Revision: c.revision, ConfirmedAt: c.confirmedAt, Live: c.live, StateEpoch: epoch, StateEpochRefusal: refusal}
 }
 
-// stateEpoch is the state epoch the entries hold (Snapshot.StateEpoch); the caller holds mu.
-func (c *Cache) stateEpoch() int64 {
+// stateEpoch is the state epoch the entries hold (Snapshot.StateEpoch), and why it is -1; the caller holds mu.
+func (c *Cache) stateEpoch() (epoch int64, refusal string) {
 	found, ok := c.entries[StateEpochKey]
 	if !ok {
-		return 0
+		return 0, ""
 	}
 	if found.refusal != nil {
-		return -1
+		return -1, found.refusal.Error()
 	}
 	if parsed, ok := found.parsed.(map[string]any); ok {
 		if epoch, err := countOf(parsed["state_epoch"], "state_epoch"); err == nil {
-			return epoch
+			return epoch, ""
 		}
 	}
-	return -1
+	return -1, "the entry at " + StateEpochKey + " was not judged: it names no state epoch"
 }
 
 func (c *Cache) confirmed() {
@@ -244,6 +249,7 @@ func (c *Cache) cycle(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			c.rejudge()
 			if err := c.options.Source.RequestProgress(watch); err != nil {
 				return fmt.Errorf("no progress could be asked of the store: %w", err)
 			}
@@ -277,10 +283,37 @@ func (c *Cache) verify(good map[string]any, key string, value []byte, created bo
 		err = c.options.Fresh(key, parsed)
 	}
 	if err != nil {
-		return entry{refusal: fmt.Errorf("the entry at %s does not verify: %w", key, err)}
+		refused := entry{refusal: fmt.Errorf("the entry at %s does not verify: %w", key, err)}
+		// Fresh judges the moment an entry arrived, which a later judgement cannot: such an entry is not judged again
+		if key == StateEpochKey && !(created && c.options.Fresh != nil) {
+			refused.raw, refused.at = kept, at
+		}
+		return refused
 	}
 	good[key] = parsed
 	return entry{value: kept, parsed: parsed}
+}
+
+// rejudge judges a refused state-epoch entry again, where it is. Its verdict also depends on the membership chain,
+// which may be published, or catch up with the entry, after the entry was read; the key itself may never change
+// again, so without this the refusal would last until the daemon restarts. It is the same judgement, against the same
+// last good entry: a rollback stays refused. The store confirmed nothing new, so the revision and the confirmation's
+// time stay, and the watch goes on. A deleted entry has nothing to judge. Called by the Run goroutine alone, which
+// owns good.
+func (c *Cache) rejudge() {
+	c.mu.Lock()
+	found := c.entries[StateEpochKey]
+	c.mu.Unlock()
+	if found.refusal == nil || found.raw == nil {
+		return
+	}
+	judged := c.verify(c.good, StateEpochKey, found.raw, false, found.at)
+	c.mu.Lock()
+	c.entries[StateEpochKey] = judged
+	c.mu.Unlock()
+	if judged.refusal == nil || judged.refusal.Error() != found.refusal.Error() {
+		c.confirmed() // the publisher writes the epoch now, or says the new reason
+	}
 }
 
 func (c *Cache) tombstoned(key string, good map[string]any) bool {
