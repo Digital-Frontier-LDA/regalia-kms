@@ -116,6 +116,9 @@ func run() error {
 	flag.BoolVar(&recoveryFlags.acknowledgeOrphans, "acknowledge-orphaned-signatures", false, "-recover-cosmos-sequence: proceed although signatures were issued above the observed sequence; they stay live, and their intents must never be re-requested at another sequence")
 	flag.BoolVar(&recoveryFlags.acknowledgeBelowFirstReservation, "acknowledge-below-first-reservation", false, "-recover-cosmos-sequence: re-anchor the account below the first sequence this journal reserved for it, which is the case of an account whose first request carried a sequence above the chain's; give it only for that case, never for a stale or mistyped observation, which it does not make right; it moves the sequence only back and still requires -acknowledge-orphaned-signatures")
 	flag.BoolVar(&recoveryFlags.acknowledgeOrphanedSlotsExecuted, "acknowledge-orphaned-slots-executed", false, "-recover-cosmos-sequence: proceed although the observed sequence is ahead of the journal's, when every sequence it skips is one this journal signed before a below-first-reservation re-anchor, so those slots were spent on chain; it moves the account forward across the orphaned slots and across nothing else")
+	// AN AUDIT COLLECTOR THAT IS EMPTY OR LOST EVENTS (regalia-kms-l7kx, deploy/baremetal/AUDIT-COLLECTOR.md 4.2).
+	collectorRequest := flag.String("collector-recovery-request", "", "with the daemon stopped, write to this new file what the owner must sign before a collector that is empty, or lost events it had confirmed, is sent the journal again, then exit; it sends nothing")
+	recoverCollectorWith := flag.String("recover-collector", "", "with the daemon stopped, check this owner-signed statement, record it in the audit journal, send the collector every event it lacks, then exit")
 	flag.Parse()
 
 	// AN AUDIT TRAIL NOBODY CAN CHECK IS TAMPER-EVIDENT ONLY IN PRINCIPLE.
@@ -215,6 +218,9 @@ func run() error {
 			return reported(recoveryLabel(err), err)
 		}
 		return nil
+	}
+	if *collectorRequest != "" || *recoverCollectorWith != "" {
+		return errCollectorRecoveryNotImplemented
 	}
 	// THE EXPORT SIDE OF #49: the durable, reconstructable control plane leaves the host as
 	// a sealed envelope for the custody procedure — never as a machine image. Runs as the kms
@@ -429,29 +435,9 @@ func run() error {
 			return err
 		}
 
+		var auditSink audit.Sink
 		var auditErr error
-		// COLLECTOR RECONCILIATION before the recorder opens: the off-host copy's committed
-		// position is the only value a host-level attacker cannot rewrite, so the journal is
-		// refused the moment it disagrees with what this site already shipped (#220 rows 2/4).
-		auditSink, sinkErr := auditSinkFor(settings)
-		if sinkErr != nil {
-			return sinkErr
-		}
-		// The signal-aware startup context, not Background: reconciliation is a network
-		// call, and a startup cancellation or deadline must reach it the same way it
-		// reaches every other startup operation.
-		if auditErr := audit.ReconcileContinuity(ctx, settings.AuditJournalPath, auditSink, settings.Site); auditErr != nil {
-			return auditErr
-		}
-		// THE POLICY SPEND JOURNAL AGAINST THE SAME OFF-HOST MEMORY (epic #40 gap .1.2, T09): a journal
-		// restored together with its high-water mark passes every local check, and is refused here when
-		// the collector acknowledged an operation authorized past the restored head.
-		if policyState != nil {
-			if err := operations.ReconcilePolicyState(ctx, policyState, settings.AuditJournalPath, auditSink, settings.Site); err != nil {
-				return err
-			}
-		}
-		recorder, auditErr = openAudit(settings, auditSink)
+		recorder, auditSink, auditErr = startAudit(ctx, settings, policyState, recordDigests(keyRegistry.Digest(), purposePolicyDigest, rbacPolicy))
 		if auditErr != nil {
 			return auditErr
 		}
@@ -795,6 +781,58 @@ func auditSinkFor(settings config.Config) (audit.Sink, error) {
 		}
 		return httpSink, nil
 	}
+}
+
+// startAudit is the daemon's audit startup: the sink, the two checks against the collector's
+// memory, then the recorder. The caller closes the recorder; the sink is nil on a journal-only host.
+func startAudit(ctx context.Context, settings config.Config, policyState *policy.FileState, digests audit.RecordDigests) (*audit.Recorder, audit.Sink, error) {
+	// COLLECTOR RECONCILIATION before the recorder opens: the off-host copy's committed
+	// position is the only value a host-level attacker cannot rewrite, so the journal is
+	// refused the moment it disagrees with what this site already shipped (#220 rows 2/4).
+	auditSink, err := auditSinkFor(settings)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The signal-aware startup context, not Background: reconciliation is a network
+	// call, and a startup cancellation or deadline must reach it the same way it
+	// reaches every other startup operation.
+	if err := audit.ReconcileContinuity(ctx, settings.AuditJournalPath, auditSink, settings.Site); err != nil {
+		return nil, nil, err
+	}
+	// THE POLICY SPEND JOURNAL AGAINST THE SAME OFF-HOST MEMORY (epic #40 gap .1.2, T09): a journal
+	// restored together with its high-water mark passes every local check, and is refused here when
+	// the collector acknowledged an operation authorized past the restored head.
+	if policyState != nil {
+		if err := operations.ReconcilePolicyState(ctx, policyState, settings.AuditJournalPath, auditSink, settings.Site); err != nil {
+			return nil, nil, err
+		}
+	}
+	// A COLLECTOR BEHIND THE JOURNAL that lost nothing it confirmed (regalia-kms-l7kx): recorded only now, so a
+	// start refused above adds nothing, and before the recorder's shipper sends the rest.
+	behind, err := audit.RecordCatchUp(ctx, settings.AuditJournalPath, auditSink, settings.Site, digests)
+	if err != nil {
+		return nil, nil, err
+	}
+	if behind.Held < behind.Journal {
+		slog.Warn(fmt.Sprintf("collector is behind: holds %d of %d, sending the rest", behind.Held, behind.Journal))
+	}
+	recorder, err := openAudit(settings, auditSink)
+	if err != nil {
+		return nil, nil, err
+	}
+	return recorder, auditSink, nil
+}
+
+// recordDigests are what the daemon's own audit records carry; a document that is not configured is said to be so.
+func recordDigests(registryDigest, policyDigest string, rbacPolicy *auth.Policy) audit.RecordDigests {
+	digests := audit.RecordDigests{Registry: registryDigest, Policy: policyDigest, RBAC: "unconfigured"}
+	if policyDigest == "" {
+		digests.Policy = "unconfigured"
+	}
+	if rbacPolicy != nil {
+		digests.RBAC = rbacPolicy.Digest()
+	}
+	return digests
 }
 
 // openAudit opens the recorder on the already-built sink. Reconciliation has already run

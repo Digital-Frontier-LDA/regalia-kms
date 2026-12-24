@@ -110,6 +110,9 @@ type Draft struct {
 	// an event without a position marshals to the bytes it always did, so existing journals verify.
 	PolicySequence uint64
 	PolicyHash     string
+	// Detail is a record's own JSON object, for one that has more to say than the fields above
+	// (collector_recovery.go). validateDetail bounds it; omitted when absent, as on every request's records.
+	Detail json.RawMessage
 }
 
 type Event struct {
@@ -170,6 +173,9 @@ const highWaterSuffix = ".high-water"
 type highWaterMark struct {
 	Sequence uint64 `json:"sequence"`
 	Hash     string `json:"hash"`
+	// ClientCertSHA256 is in the .shipped mark only: the client certificate the collector filed the
+	// events under. Absent from marks written before it existed.
+	ClientCertSHA256 string `json:"client_cert_sha256,omitempty"`
 }
 
 func readMark(file string) (highWaterMark, error) {

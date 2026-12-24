@@ -3,6 +3,8 @@ package audit
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -270,4 +272,22 @@ func (sink *HTTPSink) Receipt(ctx context.Context, sequence uint64) (Receipt, er
 		return Receipt{}, ErrSinkUnavailable
 	}
 	return receipt, nil
+}
+
+// ClientCertificateSHA256 is not implemented yet.
+func (sink *HTTPSink) ClientCertificateSHA256() string { return "" }
+
+// CollectorCertificateSHA256 is not implemented yet.
+func (sink *HTTPSink) CollectorCertificateSHA256(context.Context) (string, error) {
+	return "", errRecoveryNotImplemented
+}
+
+// PinnedTo is not implemented yet.
+func (sink *HTTPSink) PinnedTo(string) (*HTTPSink, error) {
+	return nil, errRecoveryNotImplemented
+}
+
+func certificateSHA256(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
 }

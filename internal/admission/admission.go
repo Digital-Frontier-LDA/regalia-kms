@@ -294,6 +294,11 @@ func verifyChain(raw []byte, root any) (uint64, string, string, error) {
 	return epoch, membership.Digest(tip), profile, nil
 }
 
+// ReadVerifiedTip is not implemented yet.
+func ReadVerifiedTip(string, uint32, any) (map[string]any, error) {
+	return nil, errors.New("reading the verified tip is not implemented")
+}
+
 // Open prepares a gate. It does not need the admission file to exist: until the lease service
 // has written it the node is simply not admitted.
 func Open(options Options) (*Gate, error) {
