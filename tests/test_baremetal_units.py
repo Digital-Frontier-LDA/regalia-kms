@@ -337,6 +337,61 @@ class EtcdUnit(unittest.TestCase):
         self.assertRegex(packages, r"(?m)^etcd \| /usr/bin/etcd ")
 
 
+class SealedCredentialsOpenInTheirPhase(unittest.TestCase):
+    """regalia-kms-03t4: a credential sealed to a signed PCR 11 policy opens only while PCR 11 holds the boot phase that was
+    signed (uki.PHASE_PATHS). A unit that starts before that phase is extended fails on the credential (243/CREDENTIALS), so
+    each one is ordered After= the unit that extends it: systemd-pcrphase-initrd.service ("enter-initrd") in the initrd,
+    systemd-pcrphase.service ("ready", after remote-fs.target) on the booted host.
+
+    After= alone, neither Wants= nor Requires=: systemd's own sysinit.target.wants pulls both booted-host phase units into
+    every boot, so the job is in the transaction. Requires= would stop the daemon whenever that unit is stopped, and refuse to
+    start it where the unit does not exist (a host that boots no UKI, whose PIN is not sealed to PCR 11)."""
+    DEPLOY = UNITS.parents[1]
+    KMS = "systemd/regalia-kms.service"
+    # each file with a LoadCredentialEncrypted= line: the unit that loads it, and the unit that extends the phase it is sealed
+    # to (None: not sealed to PCR 11)
+    LOADERS = {
+        "baremetal/generators/regalia-kms-credentials": (KMS, "systemd-pcrphase.service"),       # the image's PINs (seal-hsm-pin.sh)
+        "systemd/regalia-kms-credentials.conf.example": (KMS, "systemd-pcrphase.service"),       # the same, on another host
+        "baremetal/units/regalia-etcd.service": ("baremetal/units/regalia-etcd.service", "systemd-pcrphase.service"),   # the peer key
+        "baremetal/initrd/regalia-unlock.service": ("baremetal/initrd/regalia-unlock.service", "systemd-pcrphase-initrd.service"),
+        "baremetal/initrd/regalia-wg-boot.service": ("baremetal/initrd/regalia-wg-boot.service", "systemd-pcrphase-initrd.service"),
+        # the SOPS sidecar: a workload host's, not on the image; nothing seals its key to a signed PCR 11
+        "systemd/regalia-sops-kms.service": ("systemd/regalia-sops-kms.service", None),
+    }
+
+    @staticmethod
+    def ordered_after(text):
+        """Every unit named by the [Unit] section's After= lines: they accumulate, and an empty one resets the list."""
+        named, section = [], None
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == "Unit" and line.startswith("After="):
+                value = line[len("After="):].split()
+                named = named + value if value else []
+        return named
+
+    def test_every_file_that_loads_a_sealed_credential_is_listed(self):
+        """A new unit, drop-in or generator with a LoadCredentialEncrypted= line fails here until it says its phase."""
+        found = {str(p.relative_to(self.DEPLOY)) for p in self.DEPLOY.rglob("*")
+                 if p.is_file() and re.search(rb"(?m)^LoadCredentialEncrypted=\S", p.read_bytes())}
+        self.assertEqual(found, set(self.LOADERS))
+
+    def test_each_unit_starts_after_the_phase_its_credential_is_sealed_to(self):
+        for source, (name, phase) in self.LOADERS.items():
+            if phase is None:
+                continue
+            with self.subTest(source, unit=name):
+                self.assertIn(phase, self.ordered_after((self.DEPLOY / name).read_text()),
+                              "%s can start before %s, and its credential would not open" % (name, phase))
+
+    def test_the_reader_accumulates_and_resets(self):
+        self.assertEqual(self.ordered_after("[Unit]\nAfter=a b\nAfter=c\n[Service]\nAfter=d\n"), ["a", "b", "c"])
+        self.assertEqual(self.ordered_after("[Unit]\nAfter=a\nAfter=\nAfter=b\n"), ["b"])
+
+
 class AuditShipUnit(unittest.TestCase):
     """regalia-audit-ship@.service, one instance a trail (#278)."""
 

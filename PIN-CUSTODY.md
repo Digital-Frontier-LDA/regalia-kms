@@ -117,6 +117,8 @@ sudo deploy/seal-hsm-pin.sh --id hsm-site-a --serial DENK0404144 --pcrs 7 \
   running system as `/run/systemd/tpm2-pcr-signature.json`. A kernel update signed by the same key
   opens the same blob: nothing is re-sealed. A kernel nobody signed, one signed by another key, a
   changed PCR 7, or a boot phase the signature does not cover (the initrd, shutdown) does not.
+- The system phase begins when `systemd-pcrphase.service` extends `ready`, so `regalia-kms.service` is ordered
+  `After=` it: a start before that would fail with `243/CREDENTIALS`. *Verified by:* the `verity-boot-qemu` CI job.
 - The key is RSA: the TPM policy systemd builds takes nothing else. The record prints its `pkfp`
   (SHA-256 of the PKCS#1 DER public key), the same fingerprint each signature file carries.
 - Underneath, the key type is **`--with-key=host+tpm2-with-public-key`**. `--with-key=tpm2` and
