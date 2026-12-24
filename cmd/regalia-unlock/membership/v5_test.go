@@ -113,8 +113,8 @@ func TestADamagedV5DocumentIsRefusedNeverAPanic(t *testing.T) {
 
 // dx7.1: a v5 chain tip is production as a v4 one is (Store._judge_by, membership.QUORUM_SCHEMAS): an owner-written
 // anchor is Unusable under it, one node or three. Each vector case that refuses an owner-written anchor under a v4 tip is
-// read again with that tip's schema v5 (the same refusal) and v3 (the control: not refused for that).
-func TestAV5TipRefusesAnOwnerWrittenAnchorAsV4Does(t *testing.T) {
+// read again with that tip's schema v5 and v6 (the same refusal) and v3 (the control: not refused for that).
+func TestAV5OrV6TipRefusesAnOwnerWrittenAnchorAsV4Does(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "tests", "vectors", "highwater-v1.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -145,12 +145,12 @@ func TestAV5TipRefusesAnOwnerWrittenAnchorAsV4Does(t *testing.T) {
 			t.Fatalf("%s: the chain does not read: %v", c["name"], err)
 		}
 		tip := len(manifests) - 1
-		for _, schema := range []string{SchemaV5, SchemaV3} {
+		for _, schema := range []string{SchemaV5, v6Text, SchemaV3} {
 			read := append(append([]map[string]any(nil), manifests[:tip]...), replaced(manifests[tip], "schema", schema))
 			_, err := Anchored(fakeOf(t, c["tpm"].(map[string]any)), read, policyOf(c["policy"]))
 			var unusable *Unusable
 			refusedAlike := errors.As(err, &unusable) && unusable.Reason == reason
-			if refusedAlike != (schema == SchemaV5) {
+			if refusedAlike != (schema != SchemaV3) {
 				t.Errorf("%s, the tip as %s: %v", c["name"], schema, err)
 			}
 		}
