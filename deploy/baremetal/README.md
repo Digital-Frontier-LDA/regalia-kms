@@ -1469,6 +1469,10 @@ section 3, has the order and the recovery.
   certificate shipped before its hand-over anyway (no head file to stop it), add
   `-discard-new-streams`: allowed only when its streams are a prefix of the old one's, moved to
   `discarded/`, kept. Every hand-over is a record in the collector's alarm log.
+
+  **The KMS daemon's certificate is a client of the collector too.** The daemon ships its journal under its own TLS
+  certificate (`tls_certificate_path`), so renewing that one needs the same hand-over, before the daemon starts with it.
+  Without it the daemon refuses to start (`the client certificate changed`): AUDIT-COLLECTOR.md, 4.3.
 - **Client-reported alarms are capped:** 20 an hour per client certificate. Past that the collector
   records one "alarm flood" alarm of its own and answers 429.
 

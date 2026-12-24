@@ -106,8 +106,8 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
 
 ## 4. Failure behaviour and alerts
 
-This section has two parts, because an outage does two different things: the node's trails wait, and the KMS
-daemon refuses to work.
+This section has three parts. An outage does two different things: the KMS daemon refuses to work (4.1), and the
+node's trails wait (4.2). A collector that lost events, or never had them, needs the owner (4.3).
 
 ### 4.1 The KMS daemon: no acknowledgement, no operation
 
@@ -120,7 +120,8 @@ unwrap, certificate-sign) included, with one node or with several. There is no s
 |---|---|---|---|
 | none configured | it starts, but is never ready | all refused | in the local journal only, queued for nobody |
 | configured, unreachable | it refuses to start (`audit collector unreachable at open`) | a daemon already running refuses all of them | in the local journal, and queued |
-| reachable again | it starts; `regalia-kms.service` tries again every 5 seconds | served again, with no restart of a running daemon | the queued ones ship first, in order. The time between attempts grows to 30 seconds, so allow for that |
+| reachable again, and it lost nothing | it starts; `regalia-kms.service` tries again every 5 seconds | served again, with no restart of a running daemon | the queued ones ship first, in order. The time between attempts grows to 30 seconds, so allow for that. A start that finds the collector behind adds one `collector-behind` record |
+| reachable, but empty or without events it had confirmed | it refuses to start, until the owner step (4.3) | a daemon already running refuses all of them: its next event does not follow the collector's last one | in the local journal, and queued |
 
 - **The refusal** is `DEPENDENCY_UNAVAILABLE` (503, retryable). It normally comes after policy reserved the request's
   nonce and quota, and they stay spent, so retry with a new nonce. A refused Cosmos signature has spent its account
@@ -137,7 +138,8 @@ unwrap, certificate-sign) included, with one node or with several. There is no s
   against a collector that holds none of them (`collector holds nothing for this stream`): it cannot tell that from a
   collector that lost its data. Two ordinary histories lead there: a collector configured after the daemon ran
   without one, and a daemon restarted after an outage that began before the collector had acknowledged its first
-  event. There is no procedure for it yet ([POLICY-ANCHOR.md](../../POLICY-ANCHOR.md), "Operator recovery").
+  event. The owner can lift that refusal (4.3). A lab host with no membership chain has no owner key to check, so
+  there it cannot be lifted: start a new audit journal and keep the old one.
 - **Alerts** (`deploy/monitoring/regalia-kms.rules.yml`), from the daemon's own metrics, while events wait:
   `RegaliaAuditBacklogGrowing`, `RegaliaAuditOldestUnshippedStale` and `RegaliaAuditShipperStuck`. With no collector
   configured nothing waits, so none of them fires: `regalia_audit_shipping_configured` is 0 and the daemon is not
@@ -165,6 +167,81 @@ unwrap, certificate-sign) included, with one node or with several. There is no s
   cannot read through its committed size withholds that trail's epoch and is named by
   `RegaliaCollectorWitnessUnreadable`; the collector's log line ("witness stream <path> is unreadable through its
   committed size") names the file and the error. Restore the stream from the collector's backup.
+
+### 4.3 The daemon refuses to start: a collector that is empty, or lost events
+
+The daemon compares its journal with the collector at every start. **N** is the journal's last event, **M** the last
+event a collector acknowledged (the journal's `.shipped` mark), **C** the collector's last event.
+
+| The refusal says | It means | What to do |
+|---|---|---|
+| `collector holds nothing for this stream` | C = 0: a new collector, or one that lost everything | the owner step, below |
+| `a mark ahead of the collector` | C < M: the collector lost events it had confirmed, or the mark was forged | the owner step, below |
+| `the client certificate changed` | the daemon has a new certificate and the collector still files its events under the old one | the hand-over, below. **Never the owner step** |
+| `a collector recovery was authorized at event … and is not finished` | the owner step was interrupted | step 5 again, with the same file |
+| `does not match what this site already shipped` | the two hold different histories. It names the first difference, if the collector gives receipts | an incident: nothing is sent, and no statement lifts it |
+| `the host holds less history than it already shipped` | C > N: this host's journal is the older one | an incident: find the journal that was replaced |
+
+Where the collector lost confirmed events, or the certificate changed, the daemon also raises an alarm at the collector.
+
+**The certificate changed.** The daemon ships under its own TLS certificate (`tls_certificate_path`), so a renewed one needs
+the same hand-over as the shippers' ([README.md](README.md), "Rotating the audit client certificate"), before the daemon
+starts with it. Use one of:
+- `regalia-audit-ship handover`, with the old certificate and its key. The old certificate must not have expired.
+- If either is gone: `regalia-audit-collector handover -state … -old <fingerprint> -new <fingerprint> -reason …` on the
+  collector's host, with the collector stopped. An external service has no such command in this contract: its operator
+  must do the same another way.
+
+Then start the daemon. If the collector has also lost the old stream, do the owner step with the old certificate first, then
+the hand-over.
+
+**The owner step.** You need the owner, one of the owner's approval cards, its PIN, and the owner's own copy of the membership
+chain. The statement is good for one hour, one collector and one position.
+
+1. **On the node's console, stop the daemon.** Otherwise systemd starts it again every 5 seconds:
+
+       systemctl stop regalia-kms
+
+2. **Write the request**, as the daemon's own user. It sends no event:
+
+       runuser -u regalia-kms -- /usr/sbin/regalia-kms -config /etc/regalia-kms/config.json \
+           -collector-recovery-request /var/lib/regalia-kms/collector-request.json
+
+   Any other user is refused, root included: the daemon could not read the files root would leave.
+3. **The owner asks the collector's operator**, by another route than the node:
+   - What is the fingerprint of the collector's certificate? It must be the request's `collector_cert_sha256`.
+   - Which streams does it hold for this site, **under any certificate**, and what is the last sequence and hash of each?
+   - What was lost, or restored from which backup?
+   - What is in its alarm log?
+
+   **If any stream reaches a higher sequence than the request's `journal_sequence`, stop.** This host's journal is then
+   the one that was rolled back.
+4. **On the owner's machine, never on a node, the owner signs:**
+
+       python3 -Es -m deploy.baremetal.owner sign-collector-recovery --chain CHAIN.json --root-key ROOT \
+           --request collector-request.json --out collector-signed.json --module … --serial … --key-id …
+
+   It checks the request against the owner's chain and shows every field, C and M side by side. The owner types the line it
+   prints, then the PIN. It refuses a card that is not one of the manifest's `owner_keys` before it signs.
+5. **Back on the node, within the hour**, with the signed file where `regalia-kms` can read it:
+
+       runuser -u regalia-kms -- /usr/sbin/regalia-kms -config /etc/regalia-kms/config.json \
+           -recover-collector /var/lib/regalia-kms/collector-signed.json
+
+   It checks everything again, records the statement in the journal (`collector-recovery-authorized`), sends every missing
+   event in order, and records the end (`collector-recovered`).
+6. **Start the daemon:** `systemctl start regalia-kms`. Remove the two files.
+
+**What step 5 prints when it stops:**
+- `collector recovery REFUSED, nothing was sent`: nothing changed on either side. If the hour passed, or the collector, its
+  certificate or the manifest changed, go back to step 2.
+- `collector recovery NOT FINISHED`: the statement is recorded and the sending stopped. Run step 5 again with the same
+  file, also after the hour. The daemon does not start until it has finished. If the file is lost, its content is in the
+  journal's last event, under `detail`. If the collector's certificate or the manifest has changed since, go back to
+  step 2: the first record stays, and a second one follows it.
+
+No event is dropped or rewritten in any of this. The collector's own copy then holds the owner's statement and signature, so
+an auditor can check them against the membership chain.
 
 ## 5. How to check a candidate service
 
