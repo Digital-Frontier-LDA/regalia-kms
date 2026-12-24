@@ -1001,13 +1001,20 @@ class VerityReport(unittest.TestCase):
         self.assertIsNone(root_header("REGALIA-E2E-ROOT-PIN absent\r\n"))
         self.assertIsNone(root_header("REGALIA-E2E-ROOT-HEADER-UNIT stopped\r\n"))
 
-    def test_the_report_says_whether_the_header_copys_unit_was_stopped_before_switch_root(self):
-        """e2e-report's own lines, run on a journal of the test's. Only a stop BEFORE switch-root counts: the real root's
-        systemd can stop a unit the initrd left active, but has no unit file for it and leaves its directory."""
+    def header_unit_line(self, journal, status=0, path=None):
+        """What e2e-report's own lines print of the header copy's unit, run on a journal of the test's: journalctl prints
+        `journal` and ends with `status` (None: there is no journalctl). `path`, if given, is the whole PATH."""
         with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / "e2e-report")) as f:
             block = re.search(r'^if initrd_said=.*?^echo "REGALIA-E2E-ROOT-HEADER-UNIT [^\n]*$', f.read(), re.M | re.S)
         self.assertIsNotNone(block, "e2e-report does not say whether regalia-root-header.service was stopped")
-        script = block[0].replace(" > /dev/console", "")
+        stub = "" if journal is None else 'journalctl() { printf "%s" "$JOURNAL"; return "$STATUS"; }\n'
+        env = dict(os.environ, JOURNAL=journal or "", STATUS=str(status), PATH=path or os.environ["PATH"])
+        return subprocess.run(["/bin/sh", "-c", stub + block[0].replace(" > /dev/console", "")], env=env,
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_the_report_says_whether_the_header_copys_unit_was_stopped_before_switch_root(self):
+        """Only a stop BEFORE switch-root counts: the real root's systemd can stop a unit the initrd left active, but has no
+        unit file for it and leaves its directory."""
         started = "Finished regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.\n"
         stopped = "Stopped regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.\n"
         other, switched = "Stopped target initrd-fs.target - Initrd File Systems.\n", "Switching root.\n"
@@ -1019,10 +1026,24 @@ class VerityReport(unittest.TestCase):
                 ("an empty journal", "", 0, "no-switch-root"),
                 ("a journal that cannot be read", started + stopped + switched, 1, "journal-unreadable")):
             with self.subTest(name):
-                said = subprocess.run(["/bin/sh", "-c", 'journalctl() { printf "%s" "$JOURNAL"; return "$STATUS"; }\n' + script],
-                                      env=dict(os.environ, JOURNAL=journal, STATUS=str(status)), capture_output=True, text=True, check=True).stdout
-                self.assertEqual(root_header_unit(said), want)
+                self.assertEqual(root_header_unit(self.header_unit_line(journal, status)), want)
         self.assertIsNone(root_header_unit("REGALIA-E2E-ROOT-HEADER absent\r\n"))
+
+    def test_the_header_copys_unit_line_is_never_empty_and_needs_no_tool_but_journalctl(self):
+        """Debian's /usr/bin/awk is a link through /etc/alternatives. The boot with no factory /etc has no such directory, so
+        no awk, and the line came out empty there. Here PATH is an empty directory: the answer is the same without any tool,
+        and a journal that cannot be read is named."""
+        stopped, switched = "Stopped regalia-root-header.service - Keep the checked LUKS2 header.\n", "Switching root.\n"
+        with tempfile.TemporaryDirectory() as empty:
+            for name, journal, status, want in (
+                    ("stopped in the initrd", stopped + switched, 0, "stopped"),
+                    ("stopped by the real root only", switched + stopped, 0, "not-stopped"),
+                    ("no switch-root in the journal", stopped, 0, "no-switch-root"),
+                    ("an empty journal", "", 0, "no-switch-root"),
+                    ("a journal that cannot be read", stopped + switched, 1, "journal-unreadable"),
+                    ("no journalctl", None, 0, "journal-unreadable")):
+                with self.subTest(name):
+                    self.assertEqual(self.header_unit_line(journal, status, path=empty), "REGALIA-E2E-ROOT-HEADER-UNIT %s\n" % want)
 
     def test_the_root_uuid_holders_line(self):
         self.assertEqual(root_uuid_holders("REGALIA-E2E-ROOT-UUID-HOLDERS vda6(253:6),vdb(253:16)\r\n"), [("vda6", "253:6"), ("vdb", "253:16")])
