@@ -116,6 +116,7 @@ STAGING_PRODUCTION = (
     "that is not this set's \u2014 another set's, or a one-line production word beside these files \u2014 lists none of the",
     "`install-host.sh:0-0`). And the files say what they are, whatever the marker says: a production install (no",
     "`--staging`) takes no set whose rootfs record is not the production variant (`install-host.sh:0-0`) or whose",
+    "key is the image's (`uki.py:0-0`). A production set's marker comes from that same `uki.py sign`, given the two",
     "that net. Do not put it in `admin_cidrs` (ping only; an overlap is refused, `sitecfg.py:0-0`). Render the production base the way the README does",
     "Then give the ruleset the one opening the production render has no room for, the staging sshd: the production",
     "firewall is its own TEST ruleset, \"not the production `firewall.py` output\" (`SSH.md:0-0`) \u2014 **[NOT ON",

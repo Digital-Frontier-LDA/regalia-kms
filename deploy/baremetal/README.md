@@ -66,7 +66,7 @@ still refused). So:
   db, enrol a signature; the menu path is HPE's documentation and has NOT yet been walked on a host).
   iLO 4's Redfish SecureBoot resource only resets or clears keys, so this is a console step, once per host.
 - **Before the first seal:** a db change moves PCR 7, which the PINs and the disk paths are bound to
-  (section 4). The order is install-host, then db, then reboot, then the evidence and the seals.
+  (section 4). The order is install-host (its set: section 10), then db, then reboot, then the evidence and the seals.
 - **Record it** as `host.secure_boot_cert_sha256`: the signed image record's
   `signed.secure_boot_cert_sha256` (the SHA-256 of the certificate's DER). The probe reads db
   (efivarfs) and fails unless an X.509 entry has that digest; a db that does not parse fails too.
@@ -2186,3 +2186,40 @@ node into the approved staging UKI. In a second owner terminal, check for a rece
 `sudo wg show wg-test-owner latest-handshakes`. The node's first owner-assisted quote must match the
 full enrolled ESP. Epoch 2 refuses the site-only PCR 12. Once the console shows the disk opened and the
 boot is complete, stop the owner listener and remove the dedicated TEST interface.
+
+## 10. A production install set and its marker
+
+`deploy/baremetal/image/install-host.sh` installs five files (`usr.erofs`, `usr.verity`, `rootfs-build.json`,
+`NAME.efi`, `NAME.signed.json`) and requires a sixth, the set's marker (`--manifest`), which says what the set is
+and lists the five files' SHA-256. The staging build writes its own marker (`TEST-manifest.json`, STAGING-RUN.md).
+
+**The signing step writes a production set's marker.** On the signing machine, give `uki.py sign`
+(KERNEL-UPDATE.md, step 1.3) the two /usr images beside their record: `--usr-record rootfs-build.json
+--usr usr.erofs --usr-verity usr.verity`. It then also writes `NAME.manifest.json`: `"test_only": false`,
+`"variant": "production"`, and the five digests, taken from the files it was given and the two it signed. The
+marker holds nothing else, and no key material. Never write one by hand.
+
+- **It refuses, before any key is used,** a certificate that says TEST, a command line that carries
+  `regalia.staging`, a /usr record that does not say `production`, and a /usr image that is not the one the record names.
+  The command line is the one the image is built with: build records that state another one, or other sections than the
+  built image has, are refused too.
+- **Give both options at the first signing.** Without them the image is signed, no marker is written, and `sign` still
+  exits 0: only a NOTE on stderr says so. Never install a set without the signer's own marker; the installer takes no
+  production set without one. A marker then needs another signing, with another `--out`.
+- **Keep the five files' names.** The marker lists them by name, and the installer refuses a file it cannot find there.
+
+Then, on the host, without `--staging`:
+
+```bash
+sudo deploy/baremetal/image/install-host.sh --disk /dev/sdX --usr usr.erofs --usr-verity usr.verity \
+    --rootfs-record rootfs-build.json --uki NAME.efi --uki-record NAME.signed.json \
+    --manifest NAME.manifest.json --out DIR
+```
+
+**What the marker does not show:** it is signed by nothing. It says the five files belong together and are a
+production set, not that the ceremony made them. **Someone who can replace the five files can also write a marker that
+matches them.** The two records are signed by nothing either, so they can make those say `production` and leave
+`regalia.staging` out, and the installer accepts the set: its checks catch a mixed-up set, not a forged one. The check
+against a forged set is yours: compare the root hash and the UKI digest the installer prints with the ceremony's own
+record, not with a file that came with the set, before typing the disk's serial. If either differs, stop. Which
+root-committed document should name both the /usr image and the UKI is still open (#61, open question 1).
