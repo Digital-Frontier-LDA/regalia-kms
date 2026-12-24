@@ -78,6 +78,7 @@ YubiKey. What each can serve, and which are qualified, is in [`CONFIGURATIONS.md
   ceremony-controlled workflows ([regalia-ceremony](https://github.com/Digital-Frontier-LDA/regalia-ceremony)).
 
 **Not yet**
+- ⚠️ **Before you install 1.0 on one node**, read what it does not do, and what to do instead, in [`RELEASE-NOTES.md`](RELEASE-NOTES.md).
 - ⚠️ **The full list of current limitations** (not built, not measured, accepted risks) is in [`LIMITATIONS.md`](LIMITATIONS.md).
 - ⚠️ **Not production-qualified** — Nitrokey HSM 2 hardware qualification is open.
 - ⚠️ **No OpenBao plugin yet** — the contract it will meet is [`OPENBAO-COMPATIBILITY.md`](OPENBAO-COMPATIBILITY.md); nothing in it is a support claim until its real-server tests pass.
