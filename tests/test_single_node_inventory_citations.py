@@ -1,10 +1,12 @@
-"""regalia-kms-smyb: docs/design/single-node-inventory.md cites some 100 files by line, and lines move. Each citation is
-held to a short phrase of the text it means, in document order, so a citation whose line now holds other text fails here:
-  * the "Where" cell of each row: tests/vectors/single-node-inventory-anchors.txt, one line per cited line number (both ends
-    of a range), "path<TAB>phrase";
-  * the citations inside a row's text (":422", "lines 53-60", "membership.py:518"): INLINE below, by their first line.
-A text that is gone is cited as "(text gone; was line N at <commit>)", or "line N at <commit>" inside a row: its phrase is
-"-" in the file and None in INLINE. To move a citation, change the line in the inventory; the phrase stays."""
+"""regalia-kms-smyb: docs/design/single-node-inventory.md cites some 100 files by line, and lines move. Every line number of
+a row is held to a short phrase of the text it means, so a citation whose line now holds other text fails here. The phrases
+are in tests/vectors/single-node-inventory-anchors.txt, in document order: a row's "Where" cell, then the citations inside its
+text (":422", "lines 53-60", "membership.py line 518"), one line for each number (both ends of a range, each item of a list):
+  "path<TAB>phrase", and where the line's own text is not unique in its file, "<TAB>phrase" again for the lines after it.
+A phrase is in one place of its file only (REPEATED names the exceptions), so a citation cannot move to a line that looks alike.
+A text that is gone is cited as "(text gone; was line N at <commit>)", or "line N at <commit>" inside a row: its phrase is "-".
+A CI job's "count N at :L" is held to the count the workflow checks. To move a citation, change the line in the inventory; the
+phrase stays. Only rows may cite a line: a dated note or a paragraph that does is refused, since nothing would hold it."""
 import os
 import re
 import unittest
@@ -14,38 +16,21 @@ INVENTORY = os.path.join(REPO, "docs", "design", "single-node-inventory.md")
 ANCHORS = os.path.join(REPO, "tests", "vectors", "single-node-inventory-anchors.txt")
 
 ROW = re.compile(r"\| `([^`:]+)(?::([\d, -]+))?`(?: \(text gone; was line ([\d, -]+) at [0-9a-f]{8}\))? \| (?:a|b|c|a\+b) \| (.*) \|")
-NUMBERS = r"\d+(?:-\d+)?(?:(?:, | and )\d+(?:-\d+)?)*"
-CITATION = re.compile(r"([\w./-]+\.(?:go|json|md|py|service|sh|txt|yml)):(" + NUMBERS + r")"
+NAME = r"(?:[\w./-]+\.[a-z]\w*|(?:[\w./-]*/)?(?:crypttab|wg-boot))"        # any extension, and the inventoried names without one
+NUMBER = r"\d+(?:[-–]\d+)?"
+NUMBERS = NUMBER + r"(?:(?:, and |, | and |/)" + NUMBER + r")*"
+GONE = r"( at [0-9a-f]{8}\b)?"
+CITATION = re.compile(r"(" + NAME + r")(?::|`?(?:'s|,)?(?: at)? \(?[Ll]ines? )(" + NUMBERS + r")" + GONE +
                       r'|(?<![\w":\]]):(' + NUMBERS + r')(?![\w"])'
-                      r"|\b[Ll]ines? (" + NUMBERS + r")( at [0-9a-f]{8}\b)?")
+                      r"|\b[Ll]ines? (" + NUMBERS + r")" + GONE)
+# what still looks like a line number once each citation is replaced by "§": a form CITATION does not read
+UNREAD = re.compile(r"\b[Ll]ines?\W{1,3}\d|[\w.-]*[g-z_][\w.-]*:\d|§(?:[-–—/&+]| to | or |, or | through )\s?\d")
+COUNT = re.compile(r"\bcount (\d+)\b(?: at :(\d+))?")
 
-INLINE = (
-    "three-node-replace:", "def peers(self, manifest)", "no peer to ask for a lease", "if seed is None", "seed = next((name",
-    "three-node-leases:", None, None, "threshold.Cmp(", "require(least <= t <= len(parties)",
-    "require(least <= t <= len(parties)", "manifest4(1", "manifest4(1", "activation_signers", "revocation_signers",
-    "require(least <= t <= len(parties)", "revocation_signers", 'require(isinstance(record["nodes"], dict)',
-    'others = [p for p in rule["parties"]', "for peer in dict.fromkeys(", "verify(done, manifest)", 'fence := auth["fence"]',
-    "The daemon serves nothing in recovery yet", "Activation by the owner plus one node",
-    "Activation by the owner plus one node", "--node b --node c", '"--how"',
-    "no authorization when every other node is RETIRED", "owner's attestation time plus", "A lone survivor serves only",
-    "request.Context.Signer != coordinator.nodeID", "if len(counting) == 1", "three-node-theft:",
-    "def met(current, envelope)", "node a is revoked as stolen", 'enumerate(("a", "b", "c"))', "REGALIA_UNLOCK_BIN=",
-    "if len(pins) > 8", 'len(config["peers"]) <= 8', "config = unlock.boot_config(", "def peers_to_enrol(", "MAX_PEERS",
-    "once a peer has given its half", "TPM-only disk unlock is the single-site baseline", "for n, node in nodes.items()",
-    "Three software TPMs (target a, peers b and c)", "Using it spends it", "def manifest(epoch=1", '"a, with d"',
-    '"a, b only"', '"no peers"', '"nine peers"', "regalia/luks/v1/alder/birch/7", "e2e-netns-disk:",
-    "e2e/regalia-sync-netns.py", "three-node-wan:", "The other nodes the manifest lets do", 'mesh["unlock_port"]',
-    "private-key", "requests, per seconds", "is not on the service mesh over TLS", "three-site transport",
-    "Require the interface's peers", 'names = ["a", "b", "c"]', "three-node-site-advance:", "if len(sets) == 2",
-    "e2e/node-replacement-swtpm.sh", "e2e/convergence-swtpm.sh", "e2e-swtpm:", "rolling-threenode:",
-    'NODES = ("a", "b", "c")', "e2e/three-node-netns.py", "three-node-recovery:", "three-node-outage:",
-    "three-node-reanchor:", "at least two other nodes", "All three servers are down", "A server whose two peers are both destroyed",
-    "two other nodes that agree", "The heartbeats a floor is taken from", "no heartbeat given verifies",
-    "peers gone, recovery is a new", "on all three", "THE TWO RETURNERS CATCH UP TOGETHER", "AS AN ETCD LEARNER",
-    "THE TWO-OF-TWO WINDOW", "shared by the three servers", "Its own availability", None, "issued over two hours ago",
-    "leaves the initrd nothing to render", "no peer that may authorize", "regalia-kms#80, step 3b",
-    "the three-node fixture gives each node its own", "systemd-creds encrypt",
-)
+# (path, phrase) -> why the file holds it twice; the citation means the first of the two
+FILTERS = "the workflow's push filter repeats its pull_request filter's paths, line for line"
+REPEATED = {(".github/workflows/node-units.yml", "- e2e/three-node-netns.py"): FILTERS,
+            (".github/workflows/node-units.yml", "- e2e/three-node-replace.py"): FILTERS}
 
 
 def read(path):
@@ -57,15 +42,20 @@ def numbers(spec):
     return [int(n) for n in re.findall(r"\d+", spec)]
 
 
+def citations(text):
+    """[(the file named, or None for the row's own; every line number cited; whether the text is said to be gone)]."""
+    return [(m[1], numbers(m[2] or m[4] or m[5]), bool(m[3] or m[6])) for m in CITATION.finditer(text)]
+
+
 def rows():
-    """(doc line, path, cited lines or None when the text is said to be gone, how many it cited, the row's text)."""
+    """(doc line, path, cited lines, whether the text is said to be gone, the row's text)."""
     out = []
     for at, line in enumerate(read(INVENTORY).split("\n"), 1):
         if not line.startswith("| `"):
             continue
         m = ROW.fullmatch(line)
         assert m and bool(m[2]) != bool(m[3]), "line %d of the inventory is not a row this test reads: %s" % (at, line[:90])
-        out.append((at, m[1], numbers(m[2]) if m[2] else None, len(numbers(m[2] or m[3])), m[4]))
+        out.append((at, m[1], numbers(m[2] or m[3]), bool(m[3]), m[4]))
     return out
 
 
@@ -74,40 +64,83 @@ class Citations(unittest.TestCase):
 
     def setUp(self):
         self.rows, self.texts = rows(), {}
+        self.anchors = [tuple(line.split("\t", 1)) for line in read(ANCHORS).split("\n")[:-1]]
 
-    def holds(self, path, line, phrase):
+    def lines(self, path):
         if path not in self.texts:
             full = os.path.join(REPO, path)
             self.texts[path] = read(full).split("\n") if os.path.isfile(full) else []
-        lines = self.texts[path]
-        return bool(phrase) and 1 <= line <= len(lines) and phrase in lines[line - 1]
+        return self.texts[path]
+
+    def places(self, path, phrase):
+        """The line numbers of `path` that hold `phrase` (each further part of it on the next line)."""
+        parts, lines = phrase.split("\t"), self.lines(path)
+        return [at + 1 for at in range(len(lines) - len(parts) + 1) if all(part in line for part, line in zip(parts, lines[at:at + len(parts)]))]
 
     def named(self, name, own):
         """The file an inline citation names: the row's own, a path from the root, or the one inventoried file so named."""
-        if own == name or own.endswith("/" + name):
+        if name is None or own == name or own.endswith("/" + name):
             return own
         if os.path.isfile(os.path.join(REPO, name)):
             return name
         found = {path for _, path, _, _, _ in self.rows if path.endswith("/" + name)}
         return found.pop() if len(found) == 1 else name
 
-    def test_each_row_s_line_holds_its_phrase(self):
-        cited = [(at, path, n) for at, path, lines, count, _ in self.rows for n in (lines or [None] * count)]
-        anchors = [line.split("\t", 1) for line in read(ANCHORS).split("\n")[:-1]]
-        self.assertEqual([path for _, path, _ in cited], [path for path, _ in anchors], "the rows and the anchors differ in order")
+    def cited(self):
+        """(doc line, path, line number or None when the text is said to be gone), in document order."""
+        out = []
+        for at, own, lines, gone, claim in self.rows:
+            for name, found, lost in [(None, lines, gone)] + citations(claim):
+                out += [(at, self.named(name, own), None if lost else n) for n in found]
+        return out
+
+    def test_each_cited_line_holds_its_phrase(self):
+        cited = self.cited()
+        self.assertEqual([path for _, path, _ in cited], [path for path, _ in self.anchors], "the citations and the anchors differ in order")
         stale = ["inventory line %d: %s:%s does not hold %r" % (at, path, n, phrase)
-                 for (at, path, n), (_, phrase) in zip(cited, anchors)
-                 if (phrase != "-" if n is None else phrase == "-" or not self.holds(path, n, phrase))]
+                 for (at, path, n), (_, phrase) in zip(cited, self.anchors)
+                 if (phrase != "-" if n is None else phrase == "-" or self.places(path, phrase)[:1] != [n])]
         self.assertEqual(stale, [], "%d of %d stale" % (len(stale), len(cited)))
 
-    def test_each_inline_citation_holds_its_phrase(self):
-        cited = [(at, self.named(m[1], own) if m[1] else own, None if m[5] else numbers(m[2] or m[3] or m[4])[0])
-                 for at, own, _, _, claim in self.rows for m in CITATION.finditer(claim)]
-        self.assertEqual(len(cited), len(INLINE), "the inline citations and INLINE differ in number")
-        stale = ["inventory line %d: %s:%s does not hold %r" % (at, path, n, phrase)
-                 for (at, path, n), phrase in zip(cited, INLINE)
-                 if (phrase is not None if n is None else phrase is None or not self.holds(path, n, phrase))]
-        self.assertEqual(stale, [], "%d of %d stale" % (len(stale), len(cited)))
+    def test_each_phrase_is_in_one_place_of_its_file(self):
+        wrong = ["anchor line %d: %s holds %r at %s" % (at, path, phrase, self.places(path, phrase))
+                 for at, (path, phrase) in enumerate(self.anchors, 1)
+                 if phrase != "-" and len(self.places(path, phrase)) != (2 if (path, phrase) in REPEATED else 1)]
+        self.assertEqual(wrong, [], "%d of %d not unique" % (len(wrong), len(self.anchors)))
+        self.assertEqual(sorted(set(REPEATED) - set(self.anchors)), [], "an exception no citation uses")
+
+    def test_each_count_is_the_one_the_workflow_checks(self):
+        counts = [(at, path, m) for at, path, _, _, claim in self.rows for m in COUNT.finditer(claim)]
+        self.assertTrue(counts, "no row gives a count")
+        wrong = ["inventory line %d: %s does not check %r" % (at, path, m[0]) for at, path, m in counts
+                 if not m[2] or ": %s passed, 0 failed$" % m[1] not in "".join(self.lines(path)[int(m[2]) - 1:int(m[2])])]
+        self.assertEqual(wrong, [], "%d of %d wrong" % (len(wrong), len(counts)))
+
+    def test_no_citation_goes_unread(self):
+        held = {at: claim for at, _, _, _, claim in self.rows}
+        unread = ["inventory line %d: %s" % (at, line[:160]) for at, line in enumerate(read(INVENTORY).split("\n"), 1)
+                  if (UNREAD.search(CITATION.sub("§", held[at])) if at in held else CITATION.search(line) or UNREAD.search(line))]
+        self.assertEqual(unread, [], "a line number outside a row, or in a form this test does not read")
+
+    def test_the_parser_reads_every_name_and_form(self):
+        for path in sorted({path for _, path, _, _, _ in self.rows}):
+            for name in (path, os.path.basename(path)):
+                for text in (name + ":12", name + " line 12", "`" + name + "` (lines 12)"):
+                    with self.subTest(text):
+                        self.assertEqual(citations(text), [(name, [12], False)])
+        for text, expected in (
+                (":12", [(None, [12], False)]), ("(:12)", [(None, [12], False)]), ("Line 12", [(None, [12], False)]),
+                ("lines 3-5", [(None, [3, 5], False)]), ("lines 3–5", [(None, [3, 5], False)]),
+                ("lines 3, 4, and 9", [(None, [3, 4, 9], False)]), ("lines 3, 4-6 and 9", [(None, [3, 4, 6, 9], False)]),
+                (":3/9", [(None, [3, 9], False)]), ("x.py:3, 9", [("x.py", [3, 9], False)]),
+                ("x.yaml:3", [("x.yaml", [3], False)]), ("x.py's lines 3-5", [("x.py", [3, 5], False)]),
+                ("x.py at line 3", [("x.py", [3], False)]), ("a/x.py line 3 at 0123abcd", [("a/x.py", [3], True)]),
+                ("line 3 at 0123abcd", [(None, [3], True)]), ("fd72:6567:6c61::/48", []), ('{"threshold":2}', [])):
+            with self.subTest(text):
+                self.assertEqual(citations(text), expected)
+        for text in ("Makefile:12", "line #12", "§ to 9", "§-9", "§ or 9"):
+            with self.subTest(text):
+                self.assertTrue(UNREAD.search(CITATION.sub("§", text)))
 
 
 if __name__ == "__main__":
