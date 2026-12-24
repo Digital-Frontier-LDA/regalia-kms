@@ -741,7 +741,7 @@ host is not running the built /usr.
 
 **3.2 Unit state.** `systemctl list-units --state=failed --no-pager`: a good host's list holds no
 `regalia-audit-ship@` instance. The staged `audit-ship.env` (section 2.5) started the eleven instances at
-boot, but the unit restarts on failure (`regalia-audit-ship@.service:44-46`: `Restart=on-failure`,
+boot, but the unit restarts on failure (`regalia-audit-ship@.service:47-49`: `Restart=on-failure`,
 `RestartSec=30s`, `RestartPreventExitStatus=3` — the 3 is a tampered trail, and no start limit is reached
 at a 30-second cadence), so none sits failed. What a good host shows: the nine fixed-path shippers
 (enrol, time, esp-advances, reanchor, recount, update, recovery-key, recovery-reconcile, survivor) are
