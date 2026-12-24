@@ -27,6 +27,29 @@ type quietEtcd struct {
 	events   []*clientv3.Event
 	stream   chan clientv3.WatchResponse
 	startRev int64
+	lists    int // Get calls: each is a list of the store
+	watches  int // Watch calls: each is a watch the cache opened
+}
+
+// counts returns how many lists and watches the cache has made.
+func (e *quietEtcd) counts() (lists, watches int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lists, e.watches
+}
+
+// await waits until cond holds for the counts, or fails the test.
+func (e *quietEtcd) await(t *testing.T, what string, cond func(lists, watches int) bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond(e.counts()) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	lists, watches := e.counts()
+	t.Fatalf("%s: %d lists and %d watches so far", what, lists, watches)
 }
 
 const quietCluster = 0xc1
@@ -46,6 +69,7 @@ func (e *quietEtcd) put(key, value string) {
 func (e *quietEtcd) Get(_ context.Context, _ string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.lists++
 	header := e.header()
 	response := &clientv3.GetResponse{Header: &header}
 	for _, event := range e.events {
@@ -58,6 +82,7 @@ func (e *quietEtcd) Watch(ctx context.Context, key string, opts ...clientv3.OpOp
 	stream := make(chan clientv3.WatchResponse, 8)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.watches++
 	e.stream, e.startRev = stream, clientv3.OpGet(key, opts...).Rev()
 	var replayed []*clientv3.Event
 	for _, event := range e.events {
@@ -182,9 +207,16 @@ func TestAWatchThatStopsAnsweringIsListedAgain(t *testing.T) {
 	etcd, clk := &quietEtcd{revision: 1}, &clock{now: time.Hour}
 	_, written := publishing(t, etcd, clk)
 	written("the first list", time.Hour)
+	// the cache writes applied.json before it opens its watch: resuming before the watch exists would be overwritten by
+	// that watch's own start, and the test would pass without the watch ever going unanswered
+	etcd.await(t, "the first watch", func(_, watches int) bool { return watches >= 1 })
 	etcd.resume()
+	listed, _ := etcd.counts()
 	clk.advance(time.Minute)
 	written("after the watch resumed", time.Hour+time.Minute)
+	if lists, _ := etcd.counts(); lists <= listed {
+		t.Fatalf("the store was confirmed again with no new list (%d lists before the watch resumed, %d after)", listed, lists)
+	}
 }
 
 // What the watch was asked to start after is never delivered as a change, whatever the store replays.

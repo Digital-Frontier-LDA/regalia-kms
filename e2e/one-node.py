@@ -1321,7 +1321,7 @@ def main():
         return 2
     # regalia-kms-2kmi: the daemon and etcd run under their real names and paths here, so neither may be there already
     present = [u for u in (KMS_UNIT, ETCD_UNIT) if unit_shows(u, "LoadState").get("LoadState") != "not-found"]
-    present += [str(p) for p in (Etcd.UNIT, Etcd.DATA, Etcd.RUN, pathlib.Path(etcdconf.CONFIG_PATH)) + tuple(
+    present += [str(p) for p in (Etcd.UNIT, Etcd.UNIT.parent / (ETCD_UNIT + ".d"), Etcd.DATA, Etcd.RUN, pathlib.Path(etcdconf.CONFIG_PATH)) + tuple(
         pathlib.Path(p).parent for p in (lease.APPLIED_PATH, lease.SESSION_KEY_PATH)) if os.path.lexists(p)]
     if present:
         print("one-node: refused: %s is here: this host has a KMS or an etcd of its own, or another run's leftovers" % ", ".join(present))
