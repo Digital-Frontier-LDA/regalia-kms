@@ -11,6 +11,7 @@ a fixed scalar, K_sys an RSA-2048 public key generated once and kept here as PEM
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 
@@ -143,4 +144,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # SIGTERM unwinds like an error, so running_swtpm stops this run's swtpm and removes its directories
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     main()

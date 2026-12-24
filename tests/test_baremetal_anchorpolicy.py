@@ -93,9 +93,17 @@ class ConcurrentRegeneration(unittest.TestCase):
                 fresh.pop("measured_with")
                 self.assertEqual(fresh, {k: v for k, v in V.items() if k != "measured_with"})
         finally:
+            # a maker still running is asked to stop, so it stops its own swtpm and removes its directories;
+            # only one that does not exit within 30 s is killed
             for proc in procs:
                 if proc.poll() is None:
+                    proc.terminate()
+            for proc in procs:
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
                     proc.kill()
+                    proc.wait()
 
 
 class Refusals(unittest.TestCase):
