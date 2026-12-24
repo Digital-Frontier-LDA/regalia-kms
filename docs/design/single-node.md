@@ -1,6 +1,6 @@
 # Single-node KMS: analysis and design (regalia-kms-dx7)
 
-> **Status: decided and built, but not run on production hardware yet.** The owner questions were decided on 2026-11-18 (section 7). Slices dx7.1 to dx7.11 are merged; the hardware acceptance (dx7.13) is open. What is still missing is in [LIMITATIONS](../../LIMITATIONS.md#single-node-deployments). Text marked "Proposal" is kept as it was proposed. This document records the owner's requirement, the inventory of what assumed three nodes before this work, the one-node design, what one node loses, and the slices that build it.
+> **Status: decided, and its parts are built, but an installed node does not serve yet (regalia-kms-2kmi), and it has not run on production hardware.** The owner questions were decided on 2026-11-18 (section 7). Slices dx7.1 to dx7.11 are merged; the hardware acceptance (dx7.13) is open. Sections 3 to 6 keep the design's wording, except where they say "Built" or "Not built". The current status, with what is still missing, is in [LIMITATIONS](../../LIMITATIONS.md#single-node-deployments). This document records the owner's requirement, the inventory of what assumed three nodes before this work, the one-node design, what one node loses, and the slices that build it.
 > The full inventory, with file:line for each entry, is in [single-node-inventory.md](single-node-inventory.md).
 
 ## 1. The requirement
@@ -125,7 +125,7 @@ The ones that decide the design:
   - It is a local liveness and binding check, not a vouch: nobody outside the node can stop renewing it.
 - **Admission:** a third mode, `single`, beside `lease` and `recovery` (`admission.py`, `internal/admission`).
   - It serves stateless and stateful operations under the self-issued lease.
-  - `recovery` stays refused under `single-node`: there is nothing to survive. `survivor.py:225` already refuses, and the Go `state_epoch.go:324-345` check must refuse it too instead of passing vacuously.
+  - `recovery` stays refused under `single-node`: there is nothing to survive. `survivor.py` refuses it, and so does the Go check (`verifySurvivorAuthorization` in `internal/opstate/state_epoch.go`), instead of passing vacuously.
 - **Fence, take-over, rejoin:** not applicable.
   - `owner.py sign-survivor`, `fence`, `takeover.py` and `rejoin.py` refuse under `single-node`, naming the profile.
 
@@ -170,11 +170,11 @@ The ones that decide the design:
     - two sets are accepted (both the current and the NEXT image, so the reboot can fall back);
     - the operator passes `--planned-outage`, which the trail records.
   - The judge of the new image is the owner's unlock tool, which refuses an unlisted PCR 11 exactly as a peer does.
-  - **Retire evidence** (`retire_ready`, `stranded`: today "seen on the target set by at least one other node") is the owner tool's record of a **post-boot attestation**: a fresh quote the owner's tool takes from the running node in its booted (system) phase, over the target set's PCR values, after the node has come up and renewed its runtime lease under the new image.
+  - **Retire evidence** (`retire_ready`, `stranded`; with three nodes, "seen on the target set by at least one other node") is the owner tool's record of a **post-boot attestation**: a fresh quote the owner's tool takes from the running node in its booted (system) phase, over the target set's PCR values, after the node has come up and renewed its runtime lease under the new image.
     - The owner's **unlock** record is not enough: it shows only that the initrd phase passed, and a boot that fails after unlock would then retire the working fallback.
     - It never comes from the node's own state, which "says nothing about itself".
 - **Site advance.** It changes PCR 12, and the owner's unlock tool judges it the same way.
-- **Docs.** `KERNEL-UPDATE.md` gets a single-node runbook: a maintenance window, the owner present, the expected downtime.
+- **Docs.** `KERNEL-UPDATE.md` has a single-node runbook: the planned outage, the owner's role and the expected downtime.
 - **Built (dx7.8).** `rollout.may_reboot` takes `--planned-outage` (recorded on the trail) and, under the single-node profile, asks no peer state and no lease: the verdict is `{"authorizers": [], "seconds": None, "planned_outage": True}`. The flag under any other profile is a refusal ("a single-node decision"). `retire_ready` and `stranded` read the owner's state as the only witness under the single-node profile (the CLI refuses any node state: "the owner's state is the only witness"). A record's phase is what counts: an initrd record (an unlock) is never a boot, even under an unphased set. `update.apply` and `update.promote` take `--planned-outage`; under the single-node profile they ask no body for a lease (apply) and take a lease of the node's own for the boot it promotes (promote, the self-issued one). Every trail event carries `planned_outage` and `topology`. `ownerunlock.attest_booted` verifies the node's system-phase quote under the tip's measurements (the same `lease.reattest` an unlock uses, only from the system phase) and writes the record `{"label", "epoch", "phase": "system"}` into the owner's attest state: that record is the retire evidence. A quote given in the initrd is refused, naming the phase; a quote for a manifest the tip no longer holds is refused by the transcript; a quote for an image or a site the tip no longer lists is refused by the PCR that moved. `owner.py attest-booted` is the CLI step (off the nodes, reads the chain, measurements, state, and the evidence file). `KERNEL-UPDATE.md` has the single-node runbook.
 
 ### 4.7 Re-anchor and recovery (decision Q5)
@@ -301,7 +301,7 @@ This table was the source for the user-facing table in README and LIMITATIONS (s
    - A manifest with one node and `multi-node`, or `single-node` without the digest, is invalid (4.1).
 2. **On the node:**
    - `regalia_topology_nodes` is exported in the node's metrics.
-   - Not built: the profile in the `/readyz` detail, and in the daemon's log at start.
+   - Not built: the profile in the `/v1/health/ready` detail, and in the daemon's log at start.
    - Every refusal of a three-node-only operation (survivor, fence, peer unlock, owner beat) names the profile.
 3. **In the docs** (slice dx7.11):
    - README gets "1 node or 3 nodes?" with the table.
