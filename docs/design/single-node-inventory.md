@@ -183,7 +183,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/fence.py:7` | b | "a node holding its peers' power would let one stolen node turn the other two off" → "the other N-1". At N=1 fencing (G1) has nothing to fence. |
 | `deploy/baremetal/fence.py:15` | c | example `--node b --node c` with credentials {"b","c"} (lines 15-18): a 3-node fixture (a survivor plus 2 fenced). |
 | `deploy/baremetal/fence.py:46` | b | "the nodes to fence are every other node but the RETIRED and REVOKED_STOLEN ones (survivor.fenceable)". Empty set at N=1, so the survivor authorization's fence evidence becomes {} (must be explicitly allowed or the flow skipped). |
-| `deploy/baremetal/owner.py:522` | b | sign-survivor: "the owner's ONE authorization for a lone survivor", with `--how` "how the other servers are fenced" (line 518). It is refused when no other counting node exists (LIMITATIONS.md:64). |
+| `deploy/baremetal/owner.py:522` | b | sign-survivor: "the owner's ONE authorization for a lone survivor", with `--how` "how the other servers are fenced" (line 526). It is refused when no other counting node exists (LIMITATIONS.md:64). |
 | `deploy/baremetal/owner.py:806` | a | "give it to the survivor, and to the majority when it returns": majority language. |
 | `deploy/baremetal/survivor.py:15` | a | "it rules out the other two forming a majority". This should read "the other N-1". |
 | `deploy/baremetal/survivor.py:61` | a | The full-scope wait rationale "the far side is 2 of 3" (lines 61-62). For odd N the far side is a majority of N-1. |
