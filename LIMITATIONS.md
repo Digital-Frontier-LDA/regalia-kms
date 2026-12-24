@@ -385,13 +385,18 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   - `reanchor` writes the ESP before the anchor (#391), as the advance does, but does not try the initrd's render first
     as the advance does (`boot_renderable`): a chain this node could not boot under is written and anchored without
     that warning.
-  - **Accepted:** enrolment (`enrol commit`) still anchors epoch 1 before it writes the ESP: its render
-    verifies the chain against the anchor, so the order is not cheap to swap. A crash in between leaves no
-    chain on the ESP. The next boot's render then fails and the console asks for the recovery key, as it
-    does at every boot until `enrol paths` has enrolled the peers' paths. Not stranding, two tooled ways
-    out: re-run `enrol commit`, which resumes from its journal (the anchor step is a no-op on a chain
-    already held, and the rendered files are replaced); or let `regalia-esp-advance` run at boot, which
-    writes the published chain to the ESP.
+  - A first enrolment (`enrol commit`) writes the ESP before it defines the anchor, the site document first
+    (regalia-kms-u3zp). A crash or a refusal at any step leaves a host that boots: the pre-genesis boot until the
+    site document is in place, then the disk it names, with the recovery key asked for at the console, as at every
+    boot until `enrol paths` is done. The way on is the same `enrol commit` again. **Accepted:**
+    - for that time the ESP holds a chain no anchor vouches for. It is verified under the typed root key only, and
+      the initrd renders nothing from it until the anchor is there;
+    - a cut between the TPM calls that define one anchor or counter still leaves it half defined, and the rerun
+      refuses it, as before: the host boots with the recovery key, but its enrolment does not finish by a rerun;
+    - a TPM that already holds an anchor, with no site document on the ESP (an enrolment cut short by the earlier
+      order, or an ESP made again), still has its boot refused before any prompt, on purpose.
+    Shown by unit tests on a fake TPM and by the initrd's own decision code (`tests/vectors/enrol-boot-v1.json`),
+    not by a boot in QEMU or on a physical host.
 - **The ESP advance's trigger is edge-triggered.** `regalia-esp-advance.path` uses `PathChanged=`, and systemd folds
   a publication that lands during a run into that run, starting nothing afterwards. `esp_advance_settled` (#471)
   therefore re-reads the published chain after each run and runs again while it changed (at most 5 runs, then a

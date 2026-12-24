@@ -27,6 +27,8 @@ cmd/regalia-unlock -render, regalia-boot-render.service):
 It still renders the four from the chain (and refuses as render() does, e.g. a host left with no peer), so
 that nothing is written for a chain the initrd would then refuse. The sealed credentials (the local half,
 the WG-BOOT key) are not here: they are made once, at enrolment, by whoever holds the TPM.
+
+first_esp_files() gives the same files for enrolment alone, while the TPM holds no anchor yet.
 """
 import re
 
@@ -117,13 +119,8 @@ def anchored(envelopes, root_key, anchor):
     It reads without the writer's lock (it runs as root, the writer as regalia-sync): a commit racing it can
     show as the crash window (accepted), as "the anchor changed during the read", or as a CONFLICT that is the
     commit and not a fork. Enrolment and the update path are rerun, and a second read decides."""
-    require(isinstance(envelopes, list) and envelopes, "the membership chain must be a non-empty list of envelopes")
-    current, manifests = None, []
-    for envelope in envelopes:
-        nxt = membership.accept(current, envelope, root_key)
-        require(nxt is not current, "the chain repeats epoch %d" % nxt["epoch"])
-        manifests.append(nxt)
-        current = nxt
+    manifests = _accepted(envelopes, root_key)
+    current = manifests[-1]
     high = anchor.value()
     require(current["epoch"] >= high, "ROLLBACK: the chain ends at epoch %d but the TPM high-water is %d; fetch the chain from a peer"
             % (current["epoch"], high))
@@ -145,7 +142,42 @@ def esp_files(site, envelopes, root_key, device, anchor):
     `envelopes` (a list of signed envelopes from epoch 1) verified against `root_key` and this host's TPM
     anchor (`anchored`): the site document, the chain, and the earlier stage's four credentials removed.
     Refused when the chain does not verify, is not the anchored one, or leaves the host no peer."""
-    manifest = anchored(envelopes, root_key, anchor)
+    return _files(anchored(envelopes, root_key, anchor), site, envelopes, device)
+
+
+def first_esp_files(site, envelopes, root_key, device, anchor):
+    """esp_files for a host's FIRST enrolment alone, before its TPM holds any anchor (regalia-kms-u3zp): the ESP is written
+    before the anchor is defined, so that no crash between the two leaves a host whose boot is refused. The chain is
+    verified under `root_key` alone: no anchor exists that it could be older than, or fork from. Refused once the TPM holds
+    any of the anchor's indices (a node in service, or an enrolment past this step: esp_files decides there), and when the
+    TPM does not answer. The initrd still renders nothing from a chain the anchor does not vouch for."""
+    return _files(unanchored(envelopes, root_key, anchor), site, envelopes, device)
+
+
+def unanchored(envelopes, root_key, anchor):
+    """The current manifest of `envelopes`, verified from epoch 1 under `root_key`, on a TPM that says it holds none of
+    `anchor`'s indices. Reads the TPM; changes nothing."""
+    manifests = _accepted(envelopes, root_key)
+    held = anchor._defined() & anchor.indices()
+    require(not held, "the TPM holds a membership anchor, or part of one (%s): only a chain it vouches for is written to the ESP"
+            % ", ".join("0x%x" % index for index in sorted(held)))
+    return manifests[-1]
+
+
+def _accepted(envelopes, root_key):
+    """The manifests of `envelopes`, each accepted after the one before, from the root-signed epoch 1 under `root_key`."""
+    require(isinstance(envelopes, list) and envelopes, "the membership chain must be a non-empty list of envelopes")
+    current, manifests = None, []
+    for envelope in envelopes:
+        nxt = membership.accept(current, envelope, root_key)
+        require(nxt is not current, "the chain repeats epoch %d" % nxt["epoch"])
+        manifests.append(nxt)
+        current = nxt
+    return manifests
+
+
+def _files(manifest, site, envelopes, device):
+    """What the ESP must hold under `manifest`, the verified tip of `envelopes` (esp_files, first_esp_files)."""
     render(manifest, site, device)                    # what the initrd will render must render: refused here, not at boot
     chain = membership.canonical(envelopes)
     require(len(chain) <= membership.MAX_CHAIN_BYTES, "the membership chain is over %d bytes" % membership.MAX_CHAIN_BYTES)

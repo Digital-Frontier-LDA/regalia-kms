@@ -907,11 +907,11 @@ the client are on the console with no kernel argument. It is not secret. When a 
     `--esp-trail` names another file (the three-node fixture gives each node its own).
   - The anchor's run-time writer lock is its own (`/run/regalia-esp-advance/highwater.lock`). Enrolment and
     `reanchor.py`, run by hand, take a different lock, so do not run them while the node's units run.
-  - Enrolment still anchors epoch 1 before it writes the ESP: its render verifies the chain against the anchor,
-    so the order is not cheap to swap. A crash in between leaves no chain on the ESP, and the next boot asks for
-    the recovery key, as every boot does until `enrol paths` is done. The ways out: rerun `enrol commit`, which
-    resumes from its journal (the anchor step is a no-op on a chain already held; the rendered files are
-    replaced), or let `regalia-esp-advance` run at boot, which writes the published chain to the ESP.
+  - A first enrolment writes the ESP before it defines the anchor, the site document first (regalia-kms-u3zp). If
+    `enrol commit` crashes or is refused, the next boot is the pre-genesis boot (no site document yet) or asks for
+    the recovery key at the console, as every boot does until `enrol paths` is done. Then run the same `enrol commit`
+    again: it resumes from its journal. It refuses an anchor or a counter that a crash left half defined; the host
+    still boots with the recovery key. On a TPM that already holds an anchor, the ESP is written after the anchor step.
   - Proven by unit tests (`tests/test_baremetal_esp_advance.py`, `test_baremetal_store_anchors.py`), under a
     real systemd (`e2e/node-units-systemd.py` step 7, on a plain `/efi` directory and not a FAT partition), and
     by QEMU boots of the three ESP/anchor orders (boots 10-12). Those boots write the ESP with the test's own
