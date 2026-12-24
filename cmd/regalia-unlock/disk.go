@@ -79,6 +79,7 @@ var (
 type luksHeader struct {
 	sequence uint64
 	size     uint64
+	uuid     string
 	json     []byte
 }
 
@@ -119,7 +120,8 @@ func readLUKSHeader(device io.ReaderAt, offset int64, magic string) (*luksHeader
 	if end := bytes.IndexByte(area, 0); end >= 0 {
 		area = area[:end]
 	}
-	return &luksHeader{sequence: binary.BigEndian.Uint64(binaryHeader[16:24]), size: size, json: area}, nil
+	rawUUID, _, _ := bytes.Cut(binaryHeader[168:208], []byte{0})
+	return &luksHeader{sequence: binary.BigEndian.Uint64(binaryHeader[16:24]), size: size, uuid: string(rawUUID), json: area}, nil
 }
 
 // luksMetadata returns the JSON metadata of the newer valid copy of the header, as cryptsetup chooses.
