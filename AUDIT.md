@@ -3,14 +3,25 @@
 Every authenticated allow and deny must produce an `audit.Event`. The fixed schema records sequence,
 UTC time, correlation/request ID, workload principal, decision, logical object, purpose, operation,
 commissioned device ID, outcome, latency, registry digest and policy digest. It has no payload,
-signature, plaintext, PIN, key, middleware-error or arbitrary-details field. Suspicious private-key
+signature, plaintext, PIN, key or middleware-error field. Suspicious private-key
 markers and control characters in metadata are rejected before persistence.
+
+One optional field, `detail`, is a JSON object of at most 48 KiB, held to the same private-key markers. No request
+fills it. In the daemon's journal only these records carry it, all with the principal `system:collector-recovery`:
+
+- `collector-behind`: a start found the collector behind, with nothing lost. It names both positions.
+- `collector-recovery-authorized`: the owner's signed statement, recorded before anything is sent to a collector
+  that is empty or lost events it had confirmed.
+- `collector-recovered`: the end of that sending. It names the authorization.
+
+The procedure is in [deploy/baremetal/AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), 4.3.
 
 Events are serialized in deterministic field order and linked by SHA-256 over the complete event and
 previous hash. The local mode-0600 append-only buffer is `fsync`ed before delivery, and that buffer
 is the shipping queue: a background shipper replays the tail past the collector-acknowledged head,
 attempting only the head event so the off-host copy is always a prefix of the chain, and persisting
-each acknowledged head to a `.shipped` sidecar. Every allowed operation, stateless ones included,
+each acknowledged head to a `.shipped` sidecar, with the SHA-256 of the client certificate it was shipped
+under. Every allowed operation, stateless ones included,
 requires remote acknowledgement, so with no collector configured, or an unreachable one, it fails
 closed. The failed event is retained, and with a collector configured it is retried with exponential
 backoff until the collector recovers; every retry carries the same

@@ -641,6 +641,23 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   node doesn't take an epoch (#469).
 - **Collector receipts carry no signed time** (#398), so a stale receipt still verifies. This matters
   for the one-peer recovery witness (#387).
+- **A collector that is empty, or lost events it had confirmed, needs the owner**
+  ([`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md), 4.3; regalia-kms-l7kx). What that step does not cover:
+  - It decides from this host's `.shipped` mark. Whoever can write the state directory can lower or remove the mark, and
+    a collector that lost events then looks like one that is only behind.
+  - If the daemon fails to write that mark, it neither logs nor counts the failure (regalia-kms-fcu9). Until a later write
+    succeeds, the mark says less than the collector confirmed, and a collector that loses just those events also looks like
+    one that is only behind.
+  - Root on the node holds the client key, so it can send events to an empty collector without the owner.
+  - The statement's hour is the node's clock. A host and a collector put back to exactly the signed positions within that
+    hour could use it again.
+  - Someone who restores the host and the collector to matching points is not detected (POLICY-ANCHOR.md, "Residuals").
+  - A host with no membership chain (a lab host) has no such step: configure its collector before its first start.
+  - If the client certificate changed, the old one is gone and the collector lost the old stream too, there is no
+    procedure.
+  - The first difference between two histories is named only if the collector gives receipts. This repository's collector
+    gives them only when started with `-receipt-key`.
+  - The node's trail shippers (`regalia-audit-ship`) still catch up without a record with a collector that lost lines.
 
 ## Single-node deployments
 

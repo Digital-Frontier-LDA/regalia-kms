@@ -71,6 +71,41 @@ class Regenerated(unittest.TestCase):
         self.assertEqual(fresh, {k: v for k, v in V.items() if k != "measured_with"})
 
 
+class ConcurrentRegeneration(unittest.TestCase):
+    """Two full regenerations at once on one host both pass: the maker's swtpm must not take a TCP port a second
+    swtpm on the same host cannot take — the reason the other swtpm tests (tests/swtpm_socket.py, the e2e scripts)
+    use a per-run unix socket."""
+
+    def test_two_makers_run_at_once_on_one_host(self):
+        import shutil
+        import subprocess
+        if not (shutil.which("swtpm") and shutil.which("tpm2_getpolicydigest")):
+            if os.environ.get("CI"):
+                self.fail("swtpm and tpm2-tools are expected in CI")
+            self.skipTest("needs swtpm and tpm2-tools")
+        maker = ["python3", "-B", os.path.join(HERE, "vectors", "make-anchor-policy-v1.py")]
+        procs = [subprocess.Popen(maker, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        try:
+            for i, proc in enumerate(procs):
+                out, err = proc.communicate(timeout=120)
+                self.assertEqual(proc.returncode, 0, "regeneration %d: %s" % (i + 1, err[-600:]))
+                fresh = json.loads(out)
+                fresh.pop("measured_with")
+                self.assertEqual(fresh, {k: v for k, v in V.items() if k != "measured_with"})
+        finally:
+            # a maker still running is asked to stop, so it stops its own swtpm and removes its directories;
+            # only one that does not exit within 30 s is killed
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+            for proc in procs:
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
 class Refusals(unittest.TestCase):
     def test_bad_inputs_are_refused_by_name(self):
         with self.assertRaisesRegex(m.Refused, "K_A is an uncompressed P-256 point"):

@@ -223,7 +223,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   `runtime_admission_owner` pair, `node_id`, `boot_session_path`, `membership_chain_*`, the three operational-state
   settings (`operational_state_endpoint`, `operational_state_dir`, `session_key_dir`: refused unless runtime admission is
   `"required"`, `internal/config/config.go:563-565`; section 5 puts them back), `audit_sink_url` (no
-  collector runs on this day: a host with no sink is a journal-only host, `internal/audit/reconcile.go:33-35`,
+  collector runs on this day: a host with no sink is a journal-only host, `internal/audit/reconcile.go:64-66`,
   and with a bench token a configured sink would be asked and fail the start) and
   `metrics_reader_principals`.
   This run expects day 1 to have no collector, so **send the daemon no operation request on day 1**, bench token or not. A daemon
@@ -235,8 +235,8 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   go in together, only if a bench token and its sealed TEST PIN are staged (section 2.9), and out together
   otherwise. Validate it off-box before the day: the check opens the paths the config names — the registry,
   the RBAC and the policy are loaded by the same preflight the daemon runs at start
-  (`cmd/regalia-kms/preflight.go:77-97`, `cmd/regalia-kms/main.go:239-243`), and the TLS certificate, key and
-  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:598-608`) — so put the TEST files
+  (`cmd/regalia-kms/preflight.go:77-97`, `cmd/regalia-kms/main.go:254-258`), and the TLS certificate, key and
+  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:593-603`) — so put the TEST files
   at those /etc names on the build machine first, a local `/etc/regalia-kms/` holding the very files that go
   on the host, the e2e's own order, install then check (`kms-hardened-serve.sh:157-158, 179`), and then build
   the daemon OUTSIDE the checkout (`go build -tags piv -trimpath -o ~/staging-build/regalia-kms
@@ -285,7 +285,7 @@ into a file only the owner reads, outside the checkout and outside the set.
 
 **The value's file is never carried to the machine**, whichever way it was made. Leave a `testgenesis.py` one where it
 was made, out of whatever is copied from that directory: the README's own procedure lists `TEST-lockout.value` among
-the inputs copied to the node (README:1893) and feeds it to --set from there (README:1906); this run does not, 2.7a
+the inputs copied to the node (README:1897) and feeds it to --set from there (README:1910); this run does not, 2.7a
 types the value from the escrow. From `~/staging-build`, carry the set and the files of 1.6 by name, never the whole
 directory.
 
@@ -656,7 +656,7 @@ https://<the TEST config's listen_address>/v1/health/live` answers 200 over the 
 the site.json's `client_cidrs` (section 1.6; no answer at all: check that list first)
 (no token, no client certificate: `internal/auth/auth.go:148`) — not the ready endpoint: without a bench
 token the daemon's token probe stays nil, so `/v1/health/ready` answers 503 by design
-(`cmd/regalia-kms/main.go:330-336`, `internal/server/health.go:247-253`).
+(`cmd/regalia-kms/main.go:345-351`, `internal/server/health.go:247-253`).
 *Duration:* 10 min. *STOP:* `regalia-kms` fails to start — `journalctl -u regalia-kms --no-pager -n 40` names
 the cause: the ruleset assert (`units/regalia-kms.service.d/firewall.conf`, `AssertPathExists=` and the
 `ExecStartPre` that lists the table), the apparmor assert (`units/regalia-kms.service.d/apparmor.conf`), or

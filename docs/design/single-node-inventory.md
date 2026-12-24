@@ -153,7 +153,7 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (36a36c62): recovery is now refused under `single-node`. The node vouches for itself, with its own lease.* |
 | `e2e/lib/threenode.py:2355` | b | activation_signers {threshold 2, parties nodes}: cannot be met with one node; needs threshold 1 (and a decision whether one node may activate alone) or floor(N/2)+1 |
 | | | *2026-12-24 (0a32a901): built: under `single-node` the fixture's genesis comes from `_single_node_genesis()`, with threshold 1. The cited line is now the multi-node one.* |
-| `internal/admission/admission.go:503-508` | b | ModeRecovery`: "this daemon has no stateless-only gate yet: it serves nothing". An N=1 node can only serve under a peer lease (impossible) or recovery (refused), so today it serves nothing. |
+| `internal/admission/admission.go:521-526` | b | ModeRecovery`: "this daemon has no stateless-only gate yet: it serves nothing". An N=1 node can only serve under a peer lease (impossible) or recovery (refused), so today it serves nothing. |
 | | | *2026-12-24 (36a36c62, 748e6f91): mode `single` is built: the daemon can serve at N=1 under the node's own lease, and CI runs it. An installed node gets its lease once the steps after enrolment are done (README section 9a), and serves once an audit collector is configured (regalia-kms-2kmi). It has not run on production hardware. The quoted refusal still holds for mode `recovery`.* |
 | `internal/opstate/state_epoch.go:461-482` | b | a lone survivor "needs every other node quarantined, revoked or retired". At N=1 `loose` and `must` are empty, so the survivor check passes vacuously. What the fence evidence (lines 484-487) means with no other nodes is undefined. |
 | | | *2026-12-24 (36a36c62): a survivor authorization is now refused first under `single-node`, so the vacuous pass is not reached.* |
@@ -183,8 +183,8 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/fence.py:7` | b | "a node holding its peers' power would let one stolen node turn the other two off" → "the other N-1". At N=1 fencing (G1) has nothing to fence. |
 | `deploy/baremetal/fence.py:15` | c | example `--node b --node c` with credentials {"b","c"} (lines 15-18): a 3-node fixture (a survivor plus 2 fenced). |
 | `deploy/baremetal/fence.py:46` | b | "the nodes to fence are every other node but the RETIRED and REVOKED_STOLEN ones (survivor.fenceable)". Empty set at N=1, so the survivor authorization's fence evidence becomes {} (must be explicitly allowed or the flow skipped). |
-| `deploy/baremetal/owner.py:514` | b | sign-survivor: "the owner's ONE authorization for a lone survivor", with `--how` "how the other servers are fenced" (line 518). It is refused when no other counting node exists (LIMITATIONS.md:64). |
-| `deploy/baremetal/owner.py:792` | a | "give it to the survivor, and to the majority when it returns": majority language. |
+| `deploy/baremetal/owner.py:522` | b | sign-survivor: "the owner's ONE authorization for a lone survivor", with `--how` "how the other servers are fenced" (line 526). It is refused when no other counting node exists (LIMITATIONS.md:64). |
+| `deploy/baremetal/owner.py:806` | a | "give it to the survivor, and to the majority when it returns": majority language. |
 | `deploy/baremetal/survivor.py:15` | a | "it rules out the other two forming a majority". This should read "the other N-1". |
 | `deploy/baremetal/survivor.py:61` | a | The full-scope wait rationale "the far side is 2 of 3" (lines 61-62). For odd N the far side is a majority of N-1. |
 | `FENCING.md:61` | b | "A lone survivor serves only under the owner's recovery authorization", stateless only (lines 61-66). At N=1 the normal state looks like a "lone survivor"; must be distinguished. |
@@ -243,10 +243,10 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (6c009525): no longer today's path at N=1: the node signs its own heartbeat, and `owner.py beat` is refused.* |
 | `deploy/baremetal/owner.py:14` | a | "long enough for the node to unlock the other two" → "the others". |
 | `deploy/baremetal/owner.py:26` | a | "Peers pull it from here." No peers at N=1. |
-| `deploy/baremetal/owner.py:95` | b | parties == [node.node_id, membership.OWNER]` means the owner envelope is exactly node+owner. Not used at N=1: under `single-node` the owner co-signed path is refused (decision Q2, design 4.4). |
+| `deploy/baremetal/owner.py:103` | b | parties == [node.node_id, membership.OWNER]` means the owner envelope is exactly node+owner. Not used at N=1: under `single-node` the owner co-signed path is refused (decision Q2, design 4.4). |
 | `deploy/baremetal/README.md:1136` | b | "signed by two of {the nodes, the owner} … If no two of them can sign … stays locked … or the owner co-signs (owner.py beat, at most an hour)". At N=1 the node self-signs every heartbeat, {1, [n]} (decision Q2), and owner.py beat is refused under `single-node`. |
-| `deploy/baremetal/README.md:1545` | a | "Heartbeats need two signatures from {node a, node b, node c, the owner}". Threshold and party list. |
-| `deploy/baremetal/README.md:1551` | b | "The hand recovery when fewer than two nodes run". Today, with the threshold of 2, N=1 would need it permanently. Under `single-node` there is no hand recovery: the node self-signs {1, [n]} (decision Q2). |
+| `deploy/baremetal/README.md:1549` | a | "Heartbeats need two signatures from {node a, node b, node c, the owner}". Threshold and party list. |
+| `deploy/baremetal/README.md:1555` | b | "The hand recovery when fewer than two nodes run". Today, with the threshold of 2, N=1 would need it permanently. Under `single-node` there is no hand recovery: the node self-signs {1, [n]} (decision Q2). |
 | | | *2026-12-24 (6c009525): no longer needed at N=1: the node signs its own heartbeat, and `owner.py beat` is refused.* |
 | `e2e/lib/threenode.py:2354` | b | heartbeat_signers {threshold 2, parties nodes+OWNER}: with N=1 only node+owner reach 2. Decision Q2: under `single-node` the rule is {1, [n]} and the owner's beat is refused. For odd N the threshold is a majority of the designed nodes (dx7.1). |
 | | | *2026-12-24 (0a32a901): the cited line is now the multi-node rule. The one-node genesis comes from `_single_node_genesis()`, with {1, [n]}.* |
@@ -555,7 +555,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/membership.py:1721` | a | crash window: "convergence.recover then asks for two sources" (literal 2 sources). N=1 → 0 sources available. |
 | | | *2026-12-24 (efabf58e): at N=1 there is now one source, the owner's chain, and one is enough.* |
 | `deploy/baremetal/membership.py:1870` | b | Store.reanchor docstring "reanchor.py takes it from two other nodes that agree". Same as :1711. |
-| `deploy/baremetal/owner.py:480` | b | sign-recovery is "the owner as the second source of a one-peer recovery or re-anchor". It needs a peer chain, so it cannot be used at N=1. |
+| `deploy/baremetal/owner.py:488` | b | sign-recovery is "the owner as the second source of a one-peer recovery or re-anchor". It needs a peer chain, so it cannot be used at N=1. |
 | | | *2026-12-24 (efabf58e): now usable at N=1: `--chain` takes the owner's own chain in place of a peer's.* |
 | `deploy/baremetal/reanchor.py:17` | b | Docstring: a re-anchor needs whole chains from at least two other nodes, "the quorum everything else rests on". With N=1 there is no other node, so a re-anchor is impossible. It needs a rule like `min(2, N-1)` plus the owner, or a root ceremony. For odd N: whole chains from a majority of the other nodes. N=1: the owner's chain plus the collector's cross-check (decision Q5, design 4.7). |
 | | | *2026-12-24 (efabf58e): a re-anchor is now possible at N=1: `--owner-chain`, with the owner's statement and the collector.* |
@@ -707,7 +707,7 @@ Not counted (false positives checked and left out):
 |---|---|---|
 | `.github/workflows/ci.yml:1358` | c | ci-gate needs: covers ci.yml jobs only; the node-units three-node jobs are NOT required checks (node-units.yml:1-3 says so) |
 | `.github/workflows/node-units.yml:10` | c | nightly cron '23 2 * * *' runs every three-node job unfiltered; a one-node job joins it automatically |
-| `deploy/baremetal/image/packages.txt:110` | a | Drill is described as "against the three hosts". |
+| `deploy/baremetal/image/packages.txt:111` | a | Drill is described as "against the three hosts". |
 | | | *2026-12-24 (9be1accc): the description now reads "against staging hosts only".* |
 | `deploy/baremetal/node.py:368` | c | "main's three-node-recovery" fixture reference. |
 | `deploy/baremetal/node.py:1428` | c | --esp-trail help "the three-node fixture gives each node its own" (also :1431 --esp-lock). |

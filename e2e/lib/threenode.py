@@ -651,7 +651,7 @@ def render_journal(text):
 # event whose event name or outcome is not one of the names the code writes (beat.py's and node.py's trail writes,
 # owner.py's) is withheld as a whole; its "reason" — free text, carrying a peer's refusal verbatim — is never shown,
 # only counted. The event names the nodes write to the sync trail: beat.py:199 and :232 and node.py:1211 trail
-# beat-propose (ALLOW, DENY); owner.py:83 trails owner-beat-propose (ALLOW) and owner.py:99-101 trail owner-beat
+# beat-propose (ALLOW, DENY); owner.py:91 trails owner-beat-propose (ALLOW) and owner.py:107-109 trail owner-beat
 # (DENY, ALLOW). No beat-sign answer trails: sync.py records no trail event for it.
 _BEAT_EVENTS = ("beat-propose", "owner-beat", "owner-beat-propose")
 _BEAT_OUTCOMES = ("ALLOW", "DENY")
