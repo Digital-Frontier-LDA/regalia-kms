@@ -4,9 +4,10 @@ Each node is what a host is, less the boot (tier N of #70's design): its own net
 software TPM (EK, AK, the membership anchor and the heartbeat counter in it), its own configuration and
 state directories, and its own processes: the node's real programs (deploy/baremetal/node.py's services),
 each a transient systemd unit (systemd-run) in the node's namespace, with the IDENTITY of its installed unit
-(User, Group, SupplementaryGroups, capabilities, NoNewPrivileges, UMask: read from the unit file itself, so
-the two cannot drift) and no view of the other nodes' directories (InaccessiblePaths). The rest of the
-installed units' sandbox is e2e/node-units-systemd.py's test, for one node.
+(User, Group, SupplementaryGroups, capabilities, NoNewPrivileges, UMask) and its restarts (Restart=,
+RestartSec=...), both read from the unit file itself, so the two cannot drift, and no view of the other nodes'
+directories (InaccessiblePaths). The rest of the installed units' sandbox is e2e/node-units-systemd.py's test,
+for one node.
 
     cluster = Cluster(work)          # namespaces, TPMs, identities, the chain, the configurations
     cluster.build()
@@ -2089,7 +2090,7 @@ class Cluster:
         return "%s%s-%s" % (UNIT_PREFIX, name, service)
 
     IDENTITY = ("User", "Group", "SupplementaryGroups", "CapabilityBoundingSet", "AmbientCapabilities", "NoNewPrivileges", "UMask")
-    RESTART = ("Restart", "RestartSec")
+    RESTART = ("Restart", "RestartSec", "RestartPreventExitStatus", "StartLimitIntervalSec")
 
     @staticmethod
     def identity(service):
@@ -2108,8 +2109,7 @@ class Cluster:
         parser = configparser.ConfigParser(strict=False, interpolation=None, delimiters=("=",))
         parser.optionxform = str
         parser.read(ROOT / "deploy" / "baremetal" / "units" / ("regalia-%s.service" % service))
-        unit = parser["Service"]
-        return {key: unit[key] for key in keys if key in unit}
+        return {key: parser[section][key] for section in ("Unit", "Service") for key in keys if key in parser[section]}
 
     def properties(self, name, service):
         """systemd-run -p for one service of one member: its namespace, the installed unit's identity, and no view
@@ -2286,12 +2286,11 @@ class Cluster:
     def _esp_watch(self, n):
         """#66 B3: regalia-esp-advance.path's stand-in, at every new published chain: the chain to the node's ESP, then
         the TPM anchor. A run that fails is in its journal; anchored() says where the anchor is."""
-        # retried on failure as the installed unit is (Restart=on-failure, StartLimitIntervalSec=0): a transient TPM error on
-        # the shared software TPM must not leave the anchor behind until the next chain, as it would not on a host. 2 s
-        # here, where the unit waits 15 s, so the fixture's 60 s wait for the anchor holds several retries
-        self._run(n, "esp-advance", unit=self.unit(n.name, "esp-watch"), args=self._esp_args(n),
-                  extra=["--path-property=PathChanged=%s" % (n.state / node.PUBLISHED), "-p", "Type=oneshot",
-                         "-p", "Restart=on-failure", "-p", "RestartSec=2s", "-p", "StartLimitIntervalSec=0"])
+        # retried on failure as the installed unit is (_run): a transient TPM error on the shared software TPM must not
+        # leave the anchor behind until the next chain, as it would not on a host. 2 s here, where the unit waits 15 s, so
+        # the fixture's 60 s wait for the anchor holds several retries
+        self._run(n, "esp-advance", unit=self.unit(n.name, "esp-watch"), args=self._esp_args(n), restart={"RestartSec": "2s"},
+                  extra=["--path-property=PathChanged=%s" % (n.state / node.PUBLISHED), "-p", "Type=oneshot"])
 
     def _esp_advance(self, n):
         """regalia-esp-advance's run at start (its unit is WantedBy=multi-user.target), once sync has published: the path
@@ -2327,14 +2326,17 @@ class Cluster:
         path = self.esp(name) / "EFI" / "regalia" / "membership.json"
         return membership.load(path.read_bytes(), membership.MAX_CHAIN_BYTES)[-1]["manifest"]["epoch"] if path.exists() else None
 
-    def _run(self, n, service, oneshot=False, unit=None, extra=(), args=()):
+    def _run(self, n, service, oneshot=False, unit=None, extra=(), args=(), restart=()):
+        """One of the node's services as a transient unit. `oneshot`: run once and waited for. Any other stays, or is
+        triggered later (`unit` and `extra`: a path unit's), and restarts as its installed unit does; `restart` names the
+        settings the fixture gives another value on purpose."""
         argv = ["systemd-run", "--unit", unit or self.unit(n.name, service), "--collect"] + list(extra)
         for prop in self.properties(n.name, service):
             argv += ["-p", prop]
         if oneshot:
             argv += ["--wait", "-p", "Type=oneshot"]
-        elif unit is None:                            # a long-running service (sync, admission), not a path unit's oneshot
-            for setting in self.restarts(service).items():
+        else:
+            for setting in dict(self.restarts(service), **dict(restart)).items():
                 argv += ["-p", "%s=%s" % setting]
         done = sh(*(argv + ["/usr/bin/python3", "-Es", "-m", "deploy.baremetal.node", "--config", str(n.cfg_path), service] + list(args)), check=False)
         if done.returncode != 0:                      # what the unit itself said: a oneshot's own output is in its journal
@@ -3283,17 +3285,20 @@ class Cluster:
     def _ship_start(self, name):
         """regalia-audit-ship for each of the node's own trails, with regalia-audit-ship@<trail>'s identity: its own user, the
         trail's reader group and nothing else (the shipped drop-ins, #286), no capability, a read-only system but for its
-        head files; one stream per node, e2e3-<node>.<trail>. (Not its whole sandbox, nor its metrics file:
-        e2e/audit-ship-systemd.py runs the shipped unit itself.)"""
+        head files; one stream per node, e2e3-<node>.<trail>. It restarts as that unit does: not after exit 3, a trail that
+        no longer holds what was committed. (Not its whole sandbox, nor its metrics file: e2e/audit-ship-systemd.py runs
+        the shipped unit itself.)"""
         d = self.audit_dir
+        restart = [word for setting in self.restarts("audit-ship@").items() for word in ("-p", "%s=%s" % setting)]
         self._trail_groups(name)
         for trail in self._node_trails(name):
             unit = self.unit(name, "ship-" + trail)
             if sh("systemctl", "is-active", unit, check=False).stdout.strip() == "active":
                 continue
+            sh("systemctl", "stop", unit, check=False)     # one that failed and waits out its RestartSec= is started now
             sh("systemctl", "reset-failed", unit, check=False)
             sh("systemd-run", "--unit", unit, "--collect", "-p", "User=regalia-audit-ship", "-p", "SupplementaryGroups=" + self._trail_group(trail),
-               "-p", "CapabilityBoundingSet=", "-p", "NoNewPrivileges=yes", "-p", "ProtectSystem=strict",
+               *restart, "-p", "CapabilityBoundingSet=", "-p", "NoNewPrivileges=yes", "-p", "ProtectSystem=strict",
                "-p", "ReadWritePaths=%s" % (d / "heads"),
                str(self.audit_bin / "regalia-audit-ship"), "-trail", trail, "-path", str(self._trail_path(name, trail)),
                "-collector", "https://127.0.0.1:%d" % COLLECTOR_PORT, "-site", "e2e3-" + name,
