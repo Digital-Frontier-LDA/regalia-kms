@@ -2089,15 +2089,27 @@ class Cluster:
         return "%s%s-%s" % (UNIT_PREFIX, name, service)
 
     IDENTITY = ("User", "Group", "SupplementaryGroups", "CapabilityBoundingSet", "AmbientCapabilities", "NoNewPrivileges", "UMask")
+    RESTART = ("Restart", "RestartSec")
 
     @staticmethod
     def identity(service):
         """The installed unit's identity settings, read from deploy/baremetal/units/regalia-<service>.service."""
+        return Cluster._installed(service, Cluster.IDENTITY)
+
+    @staticmethod
+    def restarts(service):
+        """The installed unit's restart settings, read from the same file. regalia-kms-b4l: regalia-sync exits when its TPM
+        does not answer (fail closed) and its unit starts it again; without them here, a tpm2-abrmd that died and was
+        replaced left the node answering no peer until its next power cycle."""
+        return Cluster._installed(service, Cluster.RESTART)
+
+    @staticmethod
+    def _installed(service, keys):
         parser = configparser.ConfigParser(strict=False, interpolation=None, delimiters=("=",))
         parser.optionxform = str
         parser.read(ROOT / "deploy" / "baremetal" / "units" / ("regalia-%s.service" % service))
         unit = parser["Service"]
-        return {key: unit[key] for key in Cluster.IDENTITY if key in unit}
+        return {key: unit[key] for key in keys if key in unit}
 
     def properties(self, name, service):
         """systemd-run -p for one service of one member: its namespace, the installed unit's identity, and no view
@@ -2321,6 +2333,9 @@ class Cluster:
             argv += ["-p", prop]
         if oneshot:
             argv += ["--wait", "-p", "Type=oneshot"]
+        elif unit is None:                            # a long-running service (sync, admission), not a path unit's oneshot
+            for setting in self.restarts(service).items():
+                argv += ["-p", "%s=%s" % setting]
         done = sh(*(argv + ["/usr/bin/python3", "-Es", "-m", "deploy.baremetal.node", "--config", str(n.cfg_path), service] + list(args)), check=False)
         if done.returncode != 0:                      # what the unit itself said: a oneshot's own output is in its journal
             said = sh("journalctl", "-u", unit or self.unit(n.name, service), "-n", "30", "--no-pager", "-o", "cat", check=False).stdout
