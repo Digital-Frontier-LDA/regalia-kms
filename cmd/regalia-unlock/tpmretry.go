@@ -87,6 +87,9 @@ func (b *bootTPM) ask(request func(membership.NV) error) error {
 			return err
 		}
 		b.env.sleep(pause)
+		if b.env.now().Sub(b.started) > tpmRetryWindow { // a sleep can end later than asked
+			return err
+		}
 		b.retries++
 	}
 }
@@ -110,13 +113,13 @@ func (b *bootTPM) close() {
 	}
 }
 
+// Defined is asked once, with no retry. The render asks for the inventory only to choose the words of a refusal, once a
+// public area was refused for good (membership's highWater.public): whatever it answers, the render refuses.
 func (b *bootTPM) Defined() (map[uint32]bool, error) {
-	var defined map[uint32]bool
-	err := b.ask(func(nv membership.NV) (err error) {
-		defined, err = nv.Defined()
-		return err
-	})
-	return defined, err
+	if err := b.open(); err != nil {
+		return nil, err
+	}
+	return b.nv.Defined()
 }
 
 func (b *bootTPM) Public(index uint32) (uint32, int, []byte, error) {
