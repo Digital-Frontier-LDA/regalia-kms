@@ -63,6 +63,7 @@ the operators' secrets inventory, kept in their private repository.
 | Rollback of a node's disk, or of its manifest | Old manifest, old epoch | Highest accepted epoch kept in physical TPM NV, which disk restore cannot roll back, checked at every decision. Beside it the TPM keeps the digest of the manifest accepted at that epoch, so a substituted chain of the same length (possible only if a key signed two manifests for one epoch) is refused as well, on disk or fetched from a single peer. **Rolling back the TPM NV itself** (a physical attack on the TPM) defeats that node's own anchor; the independent anchor is its peers, which each keep their own highest epoch and refuse a requester whose transcript names an older one. A whole-cluster NV rollback is out of scope |
 | TPM (vendor bug, fTPM, physical attack) | Sealed local secrets on that node | S1 still needs a peer contribution; measured-boot claims are only as good as #65's real PCR mapping |
 | HSM model or batch (Nitrokey batch defect seen on one unit; Pico disclosure GHSA-wq3w-g2fj-q2jq) | Availability of that device kind; for Pico, key protection is unqualified | Heterogeneous fleet only after #62–#64; until then production stays Nitrokey (decision record) |
+| Management controller (iLO), its account or its network | The host's console, its power and its virtual media | A dedicated out-of-band network with no path to or from the service network (attested, not measured); credentials held by the owner, never on a host; Secure Boot and the peers' image check for what it boots; the disk stays shut without a peer or the recovery key. The console's strong login and the session audit are not built ("Break-glass access" below) |
 | YubiKey | Its PIV/OpenPGP keys if the PIN leaks | PIN retry counters; admin credentials never online (S5) |
 | Administrator (single owner) | Everything the owner can authorize | Offline membership root under ceremony custody; independent witness triggers (governance) |
 | Package repository / firmware supply chain | Code on the node | Signed packages and pinned versions, signed firmware (HPE SPP), measured boot + IMA attestation (#65); rolling CURRENT/NEXT policies (#75) |
@@ -88,6 +89,44 @@ the operators' secrets inventory, kept in their private repository.
    anchor (#68) and by retiring old measured policies (#75). Old TPM NV contents on one node: refused
    by the peers' own anchors (the failure-domain row above).
 6. **Independent provider or site failure.** A4 and A3; two sites at one provider are one domain.
+
+## Break-glass access
+
+Production break-glass is the host's console and nothing else: the **physical console**, or the **iLO's virtual serial
+console**. No production host runs a remote login service: the build refuses an sshd in a production image, the firewall admits
+SSH from no zone, and the host probe measures that the running host has no such server. The older administrator-SSH design
+([deploy/baremetal/SSH.md](deploy/baremetal/SSH.md)) is kept as a record only. The rules below are decided; the last list says
+what is not built.
+
+- **An enabled iLO is mandatory at every production site** (the owner decided). A site whose iLO is disabled or unreachable has
+  on-site-only break-glass: a fault to repair, since a manual recovery (A3) and the reset of a hung update (KERNEL-UPDATE.md,
+  step 3.6) then wait for the trip to the host.
+- **The iLO's network.** The iLO is a way in, so it is an asset to defend.
+  - *Address:* one static address per iLO, on the site's dedicated out-of-band network, through the iLO's dedicated port and
+    never a port shared with the host. It is never on the service network, and no address of the KMS or of its tunnels is on
+    the out-of-band network.
+  - *Firewall:* default deny in both directions. In: the operators' management hosts only. Out: the iLO's event log to the audit
+    collector only. Nothing is routed between this network and the service network, and nothing reaches it from the internet.
+  - The addresses themselves are in the operators' private records, not in this public repository.
+- **Console authentication.** The console's shell needs the same strong local authentication as the disk unlock: the owner's card,
+  or an equivalent. A password-only root login is never allowed, over the virtual serial console above all.
+- **Credentials.** The owner holds the production iLO credentials, encrypted with SOPS and never on a host. No automated agent
+  holds or uses them.
+- **Audit (S6).** Every console session and every iLO session is logged to the audit collector, the iLO's by forwarding its
+  event log.
+- **The exception, and its end.** Production is changed through the infrastructure code, never by hand. Break-glass is the one
+  exception: only when that path cannot do the work, always audited, and every change it made is brought back into the
+  infrastructure code by a pull request within a stated time. That time is still to be set.
+
+**Not built** (tracked in regalia-kms-fvg):
+- a console login: every account in the image is locked, so no console admits anybody;
+- the serial console: the iLO path gives no shell;
+- the console's strong authentication;
+- the forwarding of console sessions and of the iLO's event log to the collector;
+- a check that a break-glass change was brought back into the infrastructure code.
+
+Until they are, nothing here claims that break-glass works or is audited. What a check enforces and what is only attested is in
+[deploy/baremetal/README.md](deploy/baremetal/README.md), section 2a.
 
 ## The Phase 0 design questions, answered (to be confirmed by the phases)
 
