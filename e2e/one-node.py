@@ -204,9 +204,9 @@ class Etcd:
         directory = n.dir / "enrol"
         directory.mkdir(mode=0o700)
         journal = enrol.Journal(str(directory), "a")
-        with cluster._as_booted("a"), cluster.tpm_of("a"):
+        with cluster._as_booted("a"), cluster.tpm_of("a") as t:
             system_pub = pathlib.Path(signkey.PCR_PUBLIC_KEY_PATH).read_bytes()
-            enrol.enrol_etcd(journal, cluster.manifest, membership.digest(cluster.chain[0]["manifest"]), n.tcti, system_pub,
+            enrol.enrol_etcd(journal, cluster.manifest, membership.digest(cluster.chain[0]["manifest"]), t.tcti, system_pub,
                              seal=self.seal, prefix=str(self.root))
         return journal.get("etcd")
 
