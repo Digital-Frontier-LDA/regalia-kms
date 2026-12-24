@@ -10,19 +10,25 @@ PRODUCTION is every tracked file except NOT_PRODUCTION below, so a new runbook, 
 commit. Comments and docstrings count: they are where a tool's operator is told how to run it.
 
 A USE is a line that names ssh, sshd, scp, sftp, rsync (its remote form runs over ssh), another SSH server or client (dropbear,
-tinyssh, lsh) or an SSH library, in any case and as part of an identifier (ssh_runner). What is left once IDENTITY is taken out
-of the line is what is judged: a public key's format, a host's key in the manifest and the site file's port field are data, not a
-way in, and Go's big.Int.Lsh( is a shift.
+tinyssh, lsh), a tool that runs ssh by itself (sshuttle, pssh, ansible) or an SSH library, in any case and as part of an
+identifier (ssh_runner). What is left once IDENTITY is taken out of the line is what is judged: a public key's format, a host's key
+in the manifest and the site file's port field are data, not a way in, and .Lsh( in Go's own spelling is big.Int's shift.
 
 ALLOWED gives a file the exact NUMBER of lines it may have, with the reason. One more is a new use, and fails. One fewer, or a
 file that is gone, is a stale entry, and fails too: the list can only shrink with the code.
 
-The staging run sheet logs in to its host over SSH and is left out for what its opening says: never production. problems() holds the
-whole sheet to that: the opening, and the sections after it, which are STAGING_SECTIONS and no other.
+The staging run sheet logs in to its host over SSH, and may only for what its opening says: never production. So the whole sheet is held:
+  * no line names production but those of STAGING_PRODUCTION, which say what production refuses or how it differs;
+  * no more lines than its ALLOWED number name SSH;
+  * every title is in STAGING_SECTIONS: a heading of any level, underlined, in HTML, in a quote or a list item, a paragraph that
+    starts in bold, and any bold that starts a line with a number;
+  * the opening is STAGING_OPENING, word for word.
 
 NOT SEEN: a use swapped for another in an allow-listed file (the count is the same); a command put together at run time; libssh2;
-a camel-case name (sshClient, NewSSHClient); telnet, rsh and rlogin, which are not SSH (imagevariant.py refuses their servers in a
-production image); a step for a production host written inside one of the staging run sheet's own sections.
+a camel-case name (sshClient, NewSSHClient); a method spelled like Go's shift (Lsh); a tool that runs ssh by itself and is not named
+above (pdsh, clush); telnet, rsh, rlogin, rexec and shellinabox, which are not SSH (imagevariant.py refuses their servers, such as
+rexecd, in.rexecd and shellinaboxd, in a production image); in one of the staging run sheet's own sections, a step for a production
+host that names neither production nor SSH and is no title by the rule above.
 Standard library only."""
 import argparse
 import os
@@ -33,23 +39,108 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 USE = re.compile(r"(?<![A-Za-z0-9])(?:sshd?|scp|sftp|rsync|paramiko|asyncssh|sshpass|sshfs|autossh|openssh|ssh2|libssh|sshj|fabric|jsch|plink|pscp|mosh"
-                 r"|dropbear(?:multi)?|dbclient|tinysshd?|lsh[dg]?|lsftp)(?![A-Za-z0-9])", re.I)
-IDENTITY = re.compile(r"(?:sk-)?ssh-(?:ed25519|rsa)(?![A-Za-z0-9])|(?:/etc/ssh/)?ssh_host_(?:pub|key|ed25519_key)|ssh-keygen|ssh_port|ssh host keys?|\.lsh\(", re.I)
+                 r"|dropbear(?:multi)?|dbclient|tinysshd?|lsh[dg]?|lsftp|sshuttle|pssh|ansible)(?![A-Za-z0-9])", re.I)
+IDENTITY = re.compile(r"(?i:(?:sk-)?ssh-(?:ed25519|rsa)(?![A-Za-z0-9])|(?:/etc/ssh/)?ssh_host_(?:pub|key|ed25519_key)|ssh-keygen|ssh_port|ssh host keys?)"
+                      r"|(?<=[\w)\]])\.Lsh\(")            # Go's big.Int shift, called on a value: no other case, or it hides lsh
 
 STAGING_SHEET = "deploy/baremetal/STAGING-RUN.md"
-STAGING_TITLE = "# Staging run: "
 NEVER_PRODUCTION = "**TEST keys and bench tokens only, never production.**"
-# Every section the sheet has. A new one is added here only if it is for the staging host too; a production host's goes in a runbook
-# this guard reads.
+# All the text above the first section, its line breaks aside.
+STAGING_OPENING = (
+    "# Staging run: the first boot of the staging DL360 (regalia-kms-dx7.15) This is the run sheet for the first staging run: "
+    "install the TEST staging image on the staging DL360 Gen9 and prove the evidence path \u2014 boot, verity, AppArmor, per-host "
+    "/etc, the persistent journal read back offline, and the drivers after switch-root. **TEST keys and bench tokens only, never "
+    "production.** The owner runs every step at the machine; nothing here is run remotely, and nothing in this file is a secret. "
+    "Host-specific identity data (serials, addresses, PCRs, EK certificates) is recorded in the private run record only, never in "
+    "this repository. The install set is prepared in advance by `deploy/baremetal/image/build-staging-artifacts.sh` (section 1), "
+    "which this run adds and which itself invokes only the repository's existing builders. Every command below is from the "
+    "repository's existing scripts, cited by file and line; a step whose command does not exist on main is marked **[NOT ON "
+    "MAIN]** with what stands in for it. Each step gives the command, the expected output, a duration estimate and its STOP "
+    "condition. A STOP means: stop the run, record the exact output in the private run record, and do not continue past it."
+)
+# Every title the sheet has, in every style it uses. A new one is added here only if it is for the staging host too; a production
+# host's goes in a runbook, which has no SSH.
 STAGING_SECTIONS = (
     "## 0. The set you bring to the machine",
+    "**Not a production artifact.**",
+    "**`install-host.sh` refuses this set, on three independent grounds, before anything is written.**",
     "## 1. Before the day (on a build machine)",
+    "**1.1 Record the main commit.**",
+    "**1.2 The build machine.**",
+    "**1.3 The TEST root key.**",
+    "**1.4 Build the set.**",
+    "**1.5 Record the checksums.**",
+    "**1.6 The per-host TEST inputs (off-box, on the build machine or the owner's laptop).**",
+    "**1.7 Name the staging host (owner).**",
+    "**1.8 The TEST lockout authorization, made and escrowed (owner).**",
+    "**The value's file is never carried to the machine**",
+    "**[NOT ON MAIN: no repository command makes this one value alone; both lines are standard Python.]**",
     "## 2. Day 1 (at the machine)",
+    "**2.0 Confirm this is the staging host, before anything is changed (manual stop).**",
+    "**2.1 Firmware, Secure Boot, TPM 2.0 (console and iLO).**",
+    "**2.2 Boot the live ISO in UEFI (owner).**",
+    "**2.3 Copy the set and the checkout; verify both.**",
+    "**2.3a Confirm this is the staging host (manual stop).**",
+    "**2.4 Install the image (owner-typed passphrase).**",
+    "**2.5 Stage the per-host files onto /var, before the first boot (on the live ISO).**",
+    "**2.6 First boot; the console on tty1.**",
+    "**2.7 Staging sshd access; first-boot unit state.**",
+    "**2.7a The TPM lockout policy, set and verified, before any further reboot (owner).**",
+    "**2.8 The TEST config and the firewall, then the KMS.**",
+    "**2.9 The complain-mode exercise, then restore enforcement.**",
     "## 3. Acceptance evidence to collect",
+    "**3.1 Verity active, with the built root hash.**",
+    "**3.2 Unit state.**",
+    "**3.3 The audit prune instances, once each.**",
+    "**3.4 Per-host /etc.**",
+    "**3.5 AppArmor.**",
+    "**3.6 Storage and NIC drivers, after switch-root.**",
+    "**3.7 PCRs.**",
+    "**3.8 Last: power off, then read the persistent journal offline from the live ISO.**",
     "## 4. What the owner must bring or do \u2014 and what this run cannot prove",
+    "**The owner brings, or does by hand (nothing here is automated, and no secret passes through any tool or record but the private run record):**",
+    "**What the owner does, at the machine, in order:**",
+    "**What this run cannot prove without the real machine \u2014 and, with it, what stays out of scope:**",
+    "**Commands this run sheet names that are not on main**",
 )
-# a Markdown heading of any level: "## Title", or a title underlined with = or -
-HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t].*)?$|^.*\S.*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
+# Every line of the sheet that names production, NEVER_PRODUCTION aside: each says what production refuses, or how it differs from this
+# run. Never a step to take on a production host. Each number is written 0, so a citation may move.
+STAGING_PRODUCTION = (
+    "**Not a production artifact.** Every artifact of the set carries `TEST-` in its file name, whatever `--name` says",
+    "installer reads it (what each check reads, below). What the production path itself refuses:",
+    "- **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that",
+    "signed by its own root (`cmd/regalia-unlock/render.go:0`, `0`), so a production chain is refused.",
+    "(`host_probe.py:0-0`), but does not flag an extra one: never append the TEST certificate on a production host.",
+    "- **Staging content.** A production build that holds any of it is refused (`imagevariant.py:0-0`, run by",
+    "unreadable or malformed is refused, never read as production (`install-host.sh:0-0`, the check runs at",
+    "that is not this set's \u2014 another set's, or a one-line production word beside these files \u2014 lists none of the",
+    "`install-host.sh:0-0`). And the files say what they are, whatever the marker says: a production install (no",
+    "`--staging`) takes no set whose rootfs record is not the production variant (`install-host.sh:0-0`) or whose",
+    "that net. Do not put it in `admin_cidrs` (ping only; an overlap is refused, `sitecfg.py:0-0`). Render the production base the way the README does",
+    "Then give the ruleset the one opening the production render has no room for, the staging sshd: the production",
+    "firewall is its own TEST ruleset, \"not the production `firewall.py` output\" (`SSH.md:0-0`) \u2014 **[NOT ON",
+    "Nothing else is changed: every other line is the production render's. Validate the result before carrying it:",
+    "`--staging` (see \"Not a production artifact\" above), but the flag says which set is installed, not which host",
+    "(README:0-0): render the production base with `firewall.py` to a temporary name in",
+    "`/var/lib/regalia-etc/nftables.d`, add the section-0.0 staging sshd line (the production render admits no SSH,",
+    "**0.0 Last: power off, then read the persistent journal offline from the live ISO.** This is the evidence path the production",
+    "`Storage=persistent`; the production image keeps journald's volatile default), so a boot's units are readable",
+    "recovery-key ceremony are proven on QEMU with a software TPM (`e0e/unlock-boot-qemu.sh`) and on production",
+    "- **Production sshd.** The staging sshd is a staging-only deviation, recorded as such (the variant is",
+    "refused out of the production image by `deploy/baremetal/imagevariant.py`; `image/staging/packages.txt`).",
+    "The production question is decided, not open: q-0 is **ABSENT** (`deploy/baremetal/SSH.md`) \u2014 a production",
+    "image holds no sshd and the production firewall admits none; this run's sshd is the staging variant's own,",
+    "absent from main); the TEST firewall ruleset (0.0: the production `firewall.py` render plus the one staging",
+    "sshd line \u2014 the staging host's own TEST ruleset, `SSH.md`, not the production output); the TEST config.json",
+)
+NAMES_PRODUCTION = re.compile(r"production|(?<![A-Za-z])prod(?![A-Za-z])", re.I)
+INSIDE = r"(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*"              # any depth of quotes and list items
+TITLE = re.compile(r"^" + INSIDE + r"#{1,6}(?:[ \t].*)?$"                  # ## Title
+                   r"|^[ \t]*\S.*\n" + INSIDE + r"(?:=+|-+)[ \t]*$"       # a title underlined with = or -
+                   r"|^.*<(?:h[1-6]|b|strong|summary)\b.*$"               # <h2>Title</h2>
+                   r"|^" + INSIDE + r"(?:\*{1,3}|_{1,3})\d.*?(?:\*\*|__|$)"  # **1.1 Title.**
+                   r"|^[ \t>]*\n[ \t>]*(?:\*\*|__)[\s\S]*?(?:\*\*|__|\n[ \t>]*\n|\Z)",  # a paragraph that starts in bold
+                   re.M | re.I)
 
 # What never tells anyone how to reach a production host. A path ending in "/" is the directory; the others are one file.
 NOT_PRODUCTION = (
@@ -58,21 +149,18 @@ NOT_PRODUCTION = (
     "docs/design/", "docs/reviews/",        # decision records and past reviews: what was thought then, not a procedure
     "deploy/baremetal/image/staging/",      # the staging variant's sources: imagevariant.py refuses them in a production build
     "deploy/baremetal/testgenesis.py",      # TEST genesis material, for a staging box only
-    # the staging host's run sheet: TEST keys only, never production, and that host's image is the one variant with an sshd.
-    # This one file: a run sheet for a production host is read (staging_sheet_problems() holds the sheet to saying so)
-    STAGING_SHEET,
     "TESTING.md",                           # how the tests are run
     "tools/no_ssh_guard.py",                # this file
 )
 NOT_PRODUCTION_NAME = re.compile(r"_test\.go$|(?:^|/)testdata/")
 
 # The SSH that is left in the drills, for staging hosts only: drill.py refuses to use it without --staging, and redfish.py, which
-# serves production too, opens none: its text names it for a staging host. regalia-kms-fvg (c) replaces it with drills run from the
-# console: each entry goes with its code, and this dict with the last one.
+# serves production too, opens none: its text names it for a staging host. regalia-kms-fvg (c) and regalia-kms-bpb replace it with
+# drills run from the console: each entry goes with its code, and this dict with the last one. Neither bead closes before that.
 DRILLS = {
-    "deploy/baremetal/drill.py": (25, "regalia-kms-fvg (c): ssh_runner cuts and restores a staging server's network from the workstation; refused without --staging"),
-    "deploy/baremetal/redfish.py": (1, "regalia-kms-fvg (c): the module text: a graceful restart is at the console, or over SSH on a staging host only; its code opens none"),
-    "deploy/baremetal/image/packages.txt": (20, "regalia-kms-fvg (c): the drill runner's row, for staging hosts only; the others are the 18 servers os_probe.py proves absent, and ssh_trust's"),
+    "deploy/baremetal/drill.py": (25, "regalia-kms-fvg (c) and regalia-kms-bpb: ssh_runner cuts and restores a staging server's network from the workstation; refused without --staging"),
+    "deploy/baremetal/redfish.py": (1, "regalia-kms-fvg (c) and regalia-kms-bpb: the module text: a graceful restart is at the console, or over SSH on a staging host only; its code opens none"),
+    "deploy/baremetal/image/packages.txt": (20, "regalia-kms-fvg (c) and regalia-kms-bpb: the drill runner's row, for staging hosts only; the others are the 18 servers os_probe.py proves absent, and ssh_trust's"),
 }
 
 # Administrator SSH, designed before production was decided to have no sshd (regalia-kms-r1s.12) and kept as a record: SSH.md
@@ -81,6 +169,11 @@ KEPT_DESIGN = {
     "deploy/baremetal/SSH.md": (46, "the decision that there is none, then the administrator SSH design, deployed on no production host"),
     "deploy/baremetal/ssh_trust.py": (32, "that design's known_hosts, written from the manifest; deployed on no production host"),
     "deploy/baremetal/sshd-regalia-kms.conf.example": (14, "that design's server side, installed by nothing and deployed on no production host"),
+}
+
+# The staging host's run sheet. That host's image is the one variant with an sshd (imagevariant.py).
+STAGING = {
+    STAGING_SHEET: (40, "the staging host's sshd and its key files; TEST keys only, never production, which staging_sheet_problems() holds the sheet to"),
 }
 
 # Lines that name it and are no way into a host.
@@ -113,7 +206,7 @@ NOT_ACCESS = {
     "tools/custody_manifest.py": (1, "a private key header it refuses in a manifest"),
 }
 
-ALLOWED = {**DRILLS, **KEPT_DESIGN, **NOT_ACCESS}
+ALLOWED = {**DRILLS, **KEPT_DESIGN, **STAGING, **NOT_ACCESS}
 
 
 def is_production(name):
@@ -140,18 +233,33 @@ def staging_sheet_problems(root):
             text = f.read()
     except OSError as e:
         return ["%s: cannot read it (%s)" % (STAGING_SHEET, e.strerror)]
-    sections = [(text.count("\n", 0, m.start()) + 1, m.start(), m.group().strip()) for m in HEADING.finditer(text) if m.start()]
-    opening = " ".join(text[:sections[0][1] if sections else None].split())
-    out, expected = [], list(STAGING_SECTIONS)
-    if not (opening.startswith(STAGING_TITLE) and NEVER_PRODUCTION in opening):
-        out.append("%s:1: its opening does not say %r under a title %r: it is left out of the scan only for that"
-                   % (STAGING_SHEET, NEVER_PRODUCTION, STAGING_TITLE))
-    for number, _, section in sections:
-        if section in expected:
-            expected.remove(section)
+    lines, wrong = text.split("\n"), {}                      # wrong: line number -> why, one finding a line
+    sections, production = list(STAGING_SECTIONS), list(STAGING_PRODUCTION)
+
+    def hold(number, what, known, why):
+        if what in known:
+            known.remove(what)                               # each one once
         else:
-            out.append("%s:%d: a section that is not in STAGING_SECTIONS, and nothing in this file is scanned: %s" % (STAGING_SHEET, number, section[:160]))
-    return out + ["%s: STAGING_SECTIONS names a section it does not have: %s" % (STAGING_SHEET, section) for section in expected]
+            wrong.setdefault(number, []).append(why)
+
+    opening_ends = None
+    for m in TITLE.finditer(text):
+        title = m.group().lstrip(" \t\n>")
+        start = m.end() - len(title)
+        if not start:
+            continue                                         # the sheet's own title, which is in its opening
+        title = " ".join(title.split())
+        if opening_ends is None and title == STAGING_SECTIONS[0]:
+            opening_ends = start
+        hold(text.count("\n", 0, start) + 1, title, sections, "a section that is not in STAGING_SECTIONS")
+    if " ".join(text[:opening_ends].split()) != STAGING_OPENING:
+        wrong.setdefault(1, []).append("its opening is not STAGING_OPENING, word for word")
+    for number, line in enumerate(lines, 1):
+        if NAMES_PRODUCTION.search(line.replace(NEVER_PRODUCTION, "")):
+            hold(number, re.sub(r"[0-9]+", "0", " ".join(line.split())), production, "names production, and is not in STAGING_PRODUCTION")
+    return (["%s:%d: %s: %s" % (STAGING_SHEET, number, "; ".join(why), lines[number - 1].strip()[:160]) for number, why in sorted(wrong.items())]
+            + ["%s: STAGING_SECTIONS names a section it does not have: %s" % (STAGING_SHEET, title) for title in sections]
+            + ["%s: STAGING_PRODUCTION names a line it does not have: %s" % (STAGING_SHEET, line) for line in production])
 
 
 def problems(root, names, allowed):

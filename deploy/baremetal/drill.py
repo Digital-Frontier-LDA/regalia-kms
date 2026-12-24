@@ -8,7 +8,7 @@ RUNBOOK-KMS-FAULT-DRILLS.md, "Production burn-in and recurring drills").
 
 STAGING ONLY over SSH (q-20, SSH.md): a production host runs no sshd, so partition, unpartition and restore refuse
 (exit 2) unless --staging says every target is a staging host. On production, drills go through the console
-(regalia-kms-bpb).
+(regalia-kms-bpb and regalia-kms-fvg (c)).
 
 It runs on an operator workstation on the management network, never on the offline signing laptop or a server. It
 INJECTS faults and records evidence; the pass criteria are the predicates shared with tier N (e2e/lib/drills.py,
@@ -372,10 +372,10 @@ def power_on_by_hand(node):
 
 # q-20 (#791 delta review): a production host runs no sshd, so this drill's SSH runner reaches only the STAGING
 # variant's operator sshd. Run over SSH it refuses unless --staging says the targets are staging hosts; the console
-# procedure for production is regalia-kms-bpb.
+# procedure for production is regalia-kms-bpb and regalia-kms-fvg (c).
 STAGING_ONLY = ("drill: STAGING ONLY. Its partition, unpartition and restore reach a server over SSH, and a production host runs "
                 "no sshd (q-20, SSH.md). Pass --staging if every target is a staging host; on production, drills go through "
-                "the console (regalia-kms-bpb).")
+                "the console (regalia-kms-bpb and regalia-kms-fvg (c)).")
 
 
 def main(argv=None, ssh=None):
