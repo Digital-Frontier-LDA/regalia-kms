@@ -5,20 +5,22 @@ held to what a TPM computes, not to a second reading of the specification.
 
     python3 -B tests/vectors/make-anchor-policy-v1.py > tests/vectors/anchor-policy-v1.json
 
-Needs swtpm and tpm2-tools (measured with 5.7). The keys are PUBLIC test keys: K_A is the P-256 point of a fixed
-scalar, K_sys an RSA-2048 public key generated once and kept here as PEM. No private key is written out."""
+Needs swtpm and tpm2-tools (measured with 5.7). The swtpm runs on a unix socket this process owns (tests/swtpm_socket.py),
+so two runs on one host never share a port (regalia-kms-vt3a). The keys are PUBLIC test keys: K_A is the P-256 point of
+a fixed scalar, K_sys an RSA-2048 public key generated once and kept here as PEM. No private key is written out."""
 import json
 import os
-import shutil
+import pathlib
 import subprocess
 import sys
-import tempfile
-import time
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-PORT = 27395
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tests.swtpm_socket import running_swtpm  # noqa: E402
+
 ROTATION_INDEX = 0x01500395
 SCRATCH_INDEX = 0x01500396
 ROTATION_ATTRIBUTES = "nt=counter|authread|policywrite|no_da"
@@ -42,15 +44,8 @@ def main():
     ka = ec.derive_private_key(K_A_SCALAR, ec.SECP256R1()).public_key()
     ka_pem = ka.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
     ka_point = ka.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint).hex()
-    d = tempfile.mkdtemp(prefix="anchor-policy-vectors-")
-    env = dict(os.environ, TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=%d" % PORT)
-    pid = os.path.join(d, "swtpm.pid")
-    os.makedirs(os.path.join(d, "state"))
-    subprocess.run(["swtpm", "socket", "--tpmstate", "dir=" + os.path.join(d, "state"), "--tpm2", "--server", "type=tcp,port=%d" % PORT,
-                    "--ctrl", "type=tcp,port=%d" % (PORT + 1), "--flags", "not-need-init,startup-clear", "--daemon", "--pid", "file=" + pid],
-                   check=True)
-    try:
-        time.sleep(1)
+    with running_swtpm() as (d, sock):                              # d: the scratch dir this run owns, removed on exit
+        env = dict(os.environ, TPM2TOOLS_TCTI="swtpm:path=" + sock)
         p = lambda name: os.path.join(d, name)                      # noqa: E731
         with open(p("ka.pem"), "wb") as f:
             f.write(ka_pem)
@@ -145,13 +140,6 @@ def main():
             "increment": {"first": first, "from": later},           # CC(NV_Increment) + NvWritten(clear); CC + PolicyNV(R == n)
         }, sys.stdout, indent=1, sort_keys=True)
         sys.stdout.write("\n")
-    finally:
-        try:
-            with open(pid) as f:
-                os.kill(int(f.read().strip()), 15)
-        except (OSError, ValueError):
-            pass
-        shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":
