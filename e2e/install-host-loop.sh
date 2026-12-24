@@ -82,6 +82,7 @@ UKI_SHA="$(sha256sum < "$W/e2e-test.efi" | cut -d' ' -f1)"
 uki_record "$W/e2e-test.signed.json" "$UKI_SHA" "$ROOTHASH" "$ROOTHASH"
 # the set's marker, as install-host.sh requires it (regalia-kms-kk0p): this stand-in set is a production one, and
 # the marker holds the set's five install inputs to their sha256 (the installer's own binding check)
+# written here, not by uki.py sign: this UKI is random bytes no signer made (e2e/unlock-boot-qemu.sh uses the signer's)
 python3 -I - "$W" > "$W/manifest.json" <<'PY'
 import hashlib, json, sys
 w = sys.argv[1]

@@ -81,12 +81,12 @@
 #     set's marker (--manifest) is read but signed by nothing: the set says what it is (test_only, or not), the
 #     marker holds the five install inputs to their sha256 digests, a production install refuses a set whose files
 #     say staging (a non-production variant, or regalia.staging=1 on the UKI's signed command line), and a TEST
-#     set installs only with --staging (regalia-kms-kk0p). The staging build writes its own marker
-#     (build-staging-artifacts.sh's TEST-manifest.json); no builder writes a production one yet — the production
-#     marker is the operator's own file (the e2e stand-in is one), which is why the file digests in it are the
-#     binding, and which root-committed document names both the /usr image and the UKI is #61's open question 1;
-#     until it lands, the
-#     operator compares the printed root hash and UKI digest with the ceremony's.
+#     set installs only with --staging (regalia-kms-kk0p). Each build writes its own marker: the staging build its
+#     TEST-manifest.json (build-staging-artifacts.sh), a production build NAME.manifest.json, from the files it was
+#     given and signed (uki.py sign --usr --usr-verity, which refuses a TEST key; regalia-kms-3nct). A marker shows
+#     that the five files belong together, not who made them: which root-committed document names both the /usr
+#     image and the UKI is #61's open question 1, and until it lands the operator compares the printed root hash
+#     and UKI digest with the ceremony's.
 #   * /var IS CONFIDENTIAL, NOT INTEGRITY-PROTECTED: LUKS2 keeps it secret, not unaltered (the design's limitation).
 #   * /var's PARTUUID is random: systemd-gpt-auto-generator mounts a var-type partition only if its UUID is derived
 #     from the machine ID, so it is opened by the initrd's own unit (regalia-cryptsetup-generator) and mounted by the UKI's command line,
