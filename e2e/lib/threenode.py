@@ -100,13 +100,16 @@ ABRMD_NAME = "com.intel.tss2.Tabrmd"
 # says it, and restarts the daemon at most ABRMD_RESTARTS times per node per scenario (one Cluster), each restart counted
 # only once a probe through it answers within ABRMD_READY_S. A death past the bound is not restarted and fails the run
 # (Cluster.abrmd_report, from close). A node's recovery counts only after a fresh admission, and once its own sync, which
-# exits when its TPM does not answer, serves its peers again (recovery_pending, regalia-kms-b4l): until then lease() and
-# fresh() refuse to answer for it. Never a raw-socket retry: the daemon is replaced, and the services' own clients
-# reconnect to it as they would on a host. Fixture only: production units reach /dev/tpmrm0 and refuse tabrmd.
+# exits when its TPM does not answer, serves its peers again, within sync_recovery_s() (recovery_pending, regalia-kms-b4l):
+# until then lease() and fresh() refuse to answer for it, and unlock() waits for the syncs it needs. Never a raw-socket
+# retry: the daemon is replaced, and the services' own clients reconnect to it as they would on a host. Fixture only:
+# production units reach /dev/tpmrm0 and refuse tabrmd.
 ABRMD_RESTARTS = 2
 ABRMD_READY_S = 15                                # a restarted daemon answers TPM2_GetRandom within this (plus one probe's 5 s), or the run fails
 ABRMD_WATCH_S = 0.5                               # how often the supervisor looks at each node's daemon
 ABRMD_AWAIT_S = ABRMD_READY_S + 10                # how long a call (tpm_of) waits for the supervisor's replacement
+PULL_INTERVAL_S = 10                              # the nodes' pull_interval: how long a sync rests between two rounds
+SYNC_START_S = 30                                 # sync_recovery_s: a sync's start on a busy runner, and its round's own TPM work
 
 
 class RecoveryPending(RuntimeError):
@@ -1299,9 +1302,10 @@ class Cluster:
             self.__dict__.setdefault("threads", []).append(self._abrmd_watcher)
 
     def _abrmd_watch(self):
-        """Every ABRMD_WATCH_S, each node's daemon looked at (supervise_abrmd), and a recovery that waits (recovery_pending:
-        a sync that will not come back is named now, whether or not the scenario reads that node). A supervisor that fails
-        is itself a failure of the run, said at once and again at close, never swallowed."""
+        """Every ABRMD_WATCH_S, each node's daemon looked at (supervise_abrmd), and a recovery that waits (recovery_pending: a
+        sync whose unit has ended is named now, one that does not serve within sync_recovery_s() then, whether or not the
+        scenario reads that node and whatever its admission says). A supervisor that fails is itself a failure of the run,
+        said at once and again at close, never swallowed."""
         while not self.stop_threads:
             for name in list(self.nodes):
                 try:
@@ -1428,14 +1432,15 @@ class Cluster:
                 self._abrmd_give_up(name, proc, evidence["outcome"])
                 return evidence
             since = time.time()
-            starting = self.__dict__.get("_abrmd_starting", {}).get(name, ())
-            if "admission" in self.services.get(name, ()) or "admission" in starting:   # starting: CodeRabbit on #800
+            runs = self._runs(name)
+            if "admission" in runs or "sync" in runs:
                 # the gate BEFORE the replacement is in place: whoever sees the new daemon (tpm_of's wait) sees its
                 # recovery pending too (CodeRabbit on #800, fresh()'s read after tpm_of waited out this restart)
                 self.__dict__.setdefault("_abrmd_pending", {})[name] = since
-                counts = "its recovery counts only after a fresh admission"
-            else:                                     # no admission runs there: nothing could ever count it, so nothing is gated
-                counts = "no admission runs on %s, so no fresh admission can count its recovery: reported only" % name
+                counts = "its recovery counts only after a fresh admission" if "admission" in runs else \
+                    "its recovery counts only once its sync serves again"
+            else:                                     # neither runs there: nothing could ever count it, so nothing is gated
+                counts = "no admission runs on %s, nor sync, so nothing can count its recovery: reported only" % name
             n.abrmd = replacement
             self._abrmd_next_generation(name)
             evidence["outcome"] = "restarted (restart %d of at most %d, --flush-all) and answers; %s" % (restart, ABRMD_RESTARTS, counts)
@@ -1468,32 +1473,34 @@ class Cluster:
         given_up = [why for _, p, why in self.__dict__.get("abrmd_given_up", []) if p is proc]
         return "%s | %s" % (dead, ("not restarted: " + given_up[-1]) if given_up else "no supervised restart within %d s" % ABRMD_AWAIT_S)
 
+    def _runs(self, name):
+        """The services node `name` runs, those a start() still under way has begun included (CodeRabbit on #800)."""
+        return tuple(self.services.get(name, ())) + tuple(self.__dict__.get("_abrmd_starting", {}).get(name, ()))
+
     def recovery_pending(self, name):
-        """regalia-q84: whether node `name`'s recovery from a supervised tpm2-abrmd restart still waits for a FRESH
-        admission: its admission file serving, and both it and the lease it holds (lease.json) written after the restart
-        answered. And then for its own sync, where it runs one (regalia-kms-b4l): admission is a client of the peers, and
-        says nothing of the process that serves them (_sync_unserving). Once it has both, the recovery counts (said once)
-        and this is False from then on. A sync that nothing will start again is a FAILURE, said once and at once."""
+        """regalia-q84: whether node `name`'s recovery from a supervised tpm2-abrmd restart is still to be counted. It waits
+        for its own sync, where it runs one (regalia-kms-b4l, _sync_recovering), and for a FRESH admission: its admission
+        file serving, and both it and the lease it holds (lease.json) written after the restart answered. Its sync FIRST: a
+        lone survivor or a single node takes no fresh lease for as long as that sync is gone, and its loss would never be
+        named. A node that runs sync and no admission waits for its sync only. Then the recovery counts (said once) and this
+        is False from then on."""
         pending = self.__dict__.get("_abrmd_pending", {})
         since = pending.get(name)
         if since is None:
             return False
-        n, waits = self.nodes[name], self.__dict__.setdefault("_abrmd_waits", {})
-        started = self.__dict__.get("_sync_expected", {}).get(name)       # before its sync is looked at: a stop since is not a loss
-        try:
-            written = min((n.run / "admission" / "admission.json").stat().st_mtime, (n.admission / "lease.json").stat().st_mtime)
-        except OSError:
-            written = 0
-        if written <= since or self._lease_document(name) is None:
-            waits[name] = "no fresh admission"
+        if self._sync_recovering(name) is not None:
             return True
-        if "sync" in tuple(self.services.get(name, ())) + tuple(self.__dict__.get("_abrmd_starting", {}).get(name, ())):
-            unserving = self._sync_unserving(name, since)
-            if unserving is not None:
-                waits[name], gone = unserving
-                if gone:
-                    self._sync_lost(name, since, started, waits[name])
+        n, waits, runs = self.nodes[name], self.__dict__.setdefault("_abrmd_waits", {}), self._runs(name)
+        counted = "its sync serves, and it runs no admission"
+        if "admission" in runs or "sync" not in runs:
+            try:
+                written = min((n.run / "admission" / "admission.json").stat().st_mtime, (n.admission / "lease.json").stat().st_mtime)
+            except OSError:
+                written = 0
+            if written <= since or self._lease_document(name) is None:
+                waits[name] = "no fresh admission"
                 return True
+            counted = "a fresh admission at %s" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written))
         with self._abrmd_guard():                     # only the entry judged here: a second restart since is still pending
             if pending.get(name) is None:             # counted meanwhile by the supervisor's look, or the scenario's
                 return False
@@ -1501,9 +1508,43 @@ class Cluster:
                 return True
             del pending[name]
             waits.pop(name, None)
-        print("e2e3: %s's recovery from its tpm2-abrmd restart counted: a fresh admission at %s (restart at %s)"
-              % (name, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))), flush=True)
+        print("e2e3: %s's recovery from its tpm2-abrmd restart counted: %s (restart at %s)"
+              % (name, counted, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))), flush=True)
         return False
+
+    @staticmethod
+    def sync_recovery_s():
+        """How long a sync may take to serve again after its node's tpm2-abrmd restart: its installed unit's RestartSec=, then
+        one round at its slowest: the rest between two rounds (a sync that did not exit may be at its start), and both peers
+        silent, each asked twice (the pull, then the heartbeat's co-signature) for sync.DEADLINE each time; then SYNC_START_S.
+        85 s. Longer than any restart that works, because a false loss fails a good run; shorter than the 120 s a scenario
+        waits for a node's lease, so that the loss is named before that wait ends."""
+        restart = Cluster.restarts("sync")["RestartSec"]
+        return int(restart.removesuffix("s")) + PULL_INTERVAL_S + 2 * 2 * node.sync.DEADLINE + SYNC_START_S
+
+    def _sync_recovering(self, name):
+        """Why node `name`'s sync does not serve yet after its tpm2-abrmd restart; None when it does, when the node runs none,
+        or when no restart is pending. A loss is recorded here (_sync_lost), whatever its admission says: at once for a unit
+        that has ended, and after sync_recovery_s() for one that has not served by then, whether it crash-loops, never
+        listens or finishes no round. That time runs from the restart, or from the sync's own start or the last look that
+        found it serving when either is later: a lone survivor's recovery stays pending for as long as its peers are off."""
+        since = self.__dict__.get("_abrmd_pending", {}).get(name)
+        started = self.__dict__.get("_sync_expected", {}).get(name)       # before its sync is looked at: a stop since is not a loss
+        if since is None or "sync" not in self._runs(name):
+            return None
+        served, unserving = self.__dict__.setdefault("_sync_served", {}), self._sync_unserving(name, since)
+        if unserving is None:
+            served[name] = (since, time.monotonic())
+            return None
+        why, gone = unserving
+        self.__dict__.setdefault("_abrmd_waits", {})[name] = why
+        if started is not None:
+            waited = min(time.time() - since, time.monotonic() - started)
+            if served.get(name, (None, 0))[0] == since:
+                waited = min(waited, time.monotonic() - served[name][1])
+            if gone or waited > self.sync_recovery_s():
+                self._sync_lost(name, since, started, why if gone else "%s, for %d s" % (why, waited))
+        return why
 
     def _sync_unserving(self, name, since):
         """None once node `name`'s sync serves its peers after a tpm2-abrmd restart at `since`; until then (why not, whether
@@ -1531,33 +1572,94 @@ class Cluster:
         return None
 
     def _sync_lost(self, name, since, started, why):
-        """A sync that nothing will start again: said once for each broker restart, and kept for close (abrmd_report). Not one
-        the fixture has not started yet, or is stopping: `started` is the start() it belongs to (_sync_expected), taken before
-        its unit was looked at, and stop() ends that before it stops the unit."""
+        """A sync that did not come back: said once for each broker restart, and kept for close (abrmd_report). Not one the
+        fixture has not started yet, or is stopping: `started` is the start() it belongs to (_sync_expected), taken before its
+        unit was looked at, and stop() ends that before it stops the unit. Nor one whose refusal the scenario is there to see
+        (expect_restarts)."""
+        if name in self.__dict__.get("_restarts_expected", {}):
+            return
         with self._abrmd_guard():
             lost = self.__dict__.setdefault("abrmd_sync_lost", {})
             if (name, since) in lost or started is None or self.__dict__.get("_sync_expected", {}).get(name) != started:
                 return
             lost[(name, since)] = why
-        print("e2e3: FAIL %s: it answers no peer until it is started again" % why, flush=True)
+        print("e2e3: FAIL %s: its sync was lost to the restart, and answers no peer" % why, flush=True)
 
-    def _refuse_lost_sync(self, name, what):
-        """regalia-kms-b4l: `what` on node `name` needs its peers. When one of them has lost its sync to a broker restart, it is
-        refused with that reason, instead of failing for want of a peer that the scenario believes is up."""
-        for (peer, since), why in list(self.__dict__.get("abrmd_sync_lost", {}).items()):
-            if peer != name and self.__dict__.get("_abrmd_pending", {}).get(peer) == since and self.services.get(peer):
-                raise RecoveryPending("%s for %s: %s" % (what, name, why))
+    def _await_peer_syncs(self, name, what):
+        """regalia-kms-b4l: `what` on node `name` needs its peers. A peer whose sync is still coming back from a broker restart
+        is waited for, up to sync_recovery_s(); one whose sync is lost, or that does not serve by then, refuses `what` with
+        that reason, instead of leaving it to fail for want of a peer the scenario believes is up. A peer's admission is not
+        waited for: a lone survivor's lease waits for the very nodes it unlocks."""
+        for peer in [other for other in self.nodes if other != name]:
+            deadline = time.monotonic() + self.sync_recovery_s()
+            while True:
+                since = self.__dict__.get("_abrmd_pending", {}).get(peer)
+                why = self._sync_recovering(peer)
+                if why is None:
+                    break
+                if (peer, since) in self.__dict__.get("abrmd_sync_lost", {}) or time.monotonic() >= deadline:
+                    raise RecoveryPending("%s for %s: %s" % (what, name, why))
+                time.sleep(ABRMD_WATCH_S)
+
+    @contextlib.contextmanager
+    def sync_down(self, name):
+        """The scenario stops node `name`'s sync itself, and starts it again (one-node's step 4): meanwhile its absence is not
+        a loss."""
+        self._judge_restarts(name, ("sync",))         # before its unit is gone, as stop() does
+        with self._abrmd_guard():
+            self.__dict__.get("_sync_expected", {}).pop(name, None)
+        try:
+            yield
+        finally:
+            with self._abrmd_guard():
+                self.__dict__.setdefault("_sync_expected", {})[name] = time.monotonic()
+
+    # ---- regalia-kms-b4l: what systemd restarted without a word ----
+
+    def expect_restarts(self, name, why):
+        """The scenario is about to make node `name`'s services refuse and be restarted by their units, for the reason `why`:
+        until its next stop() that is neither an unexpected restart (_judge_restarts) nor a sync lost to a broker restart."""
+        self.__dict__.setdefault("_restarts_expected", {})[name] = why
+
+    def _judge_restarts(self, name, services=("sync", "admission")):
+        """How often systemd restarted node `name`'s sync and admission, read before they are stopped (the units are --collect:
+        nothing remembers it afterwards), and said. As on a host, their units start them again whatever ended them, so the
+        run no longer fails for want of them: a restart is a FAILURE (kept for abrmd_report) unless the node's tpm2-abrmd
+        died since its start, or the scenario said it expects one (expect_restarts). So is a count that cannot be read."""
+        runs, counts = self._runs(name), {}
+        for service in services:
+            if service in runs:
+                said = sh("systemctl", "show", self.unit(name, service), "-p", "NRestarts", check=False).stdout.strip()
+                found = re.fullmatch(r"NRestarts=([0-9]+)", said)
+                counts[service] = int(found.group(1)) if found else None
+        if not counts:
+            return
+        expected = self.__dict__.get("_restarts_expected", {}).get(name)
+        died = self._abrmd_deaths_of(name) > self.__dict__.get("_deaths_at_start", {}).get(name, 0) or self.abrmd_death(name) is not None
+        why = "expected: %s" % expected if expected else "its tpm2-abrmd died" if died else "its tpm2-abrmd did not die"
+        print("e2e3: %s stops; restarted by systemd since their start: %s (%s)"
+              % (name, ", ".join("%s %s" % (service, "unknown" if count is None else count) for service, count in counts.items()), why), flush=True)
+        if expected or died:
+            return
+        for service, count in counts.items():
+            if count != 0:
+                what = "%s's %s %s" % (name, service, "restarts could not be read" if count is None else
+                                       "was restarted %d time(s) by systemd, and %s's tpm2-abrmd did not die: it ended by itself" % (count, name))
+                self.__dict__.setdefault("unexpected_restarts", []).append(what)
+                print("e2e3: FAIL " + what, flush=True)
 
     def abrmd_report(self, say=print):
         """At close: every fixture tpm2-abrmd death of the scenario said again, with its evidence. Raises, so the run fails
         whatever its checks said, when any daemon was given up (past the bound, a restart that did not answer, a supervisor
-        that failed), a node running admission never had its recovery counted (no fresh admission since its restart, or a
-        sync that does not serve, nor a power cycle: lease() and fresh() answered nothing for it meanwhile), or a node's
-        sync was lost to a restart, even when a later power cycle brought it back."""
+        that failed), a node running admission or sync never had its recovery counted (no fresh admission since its restart,
+        or a sync that does not serve, nor a power cycle: lease() and fresh() answered nothing for it meanwhile), a node's
+        sync was lost to a restart, even when a later power cycle brought it back, or a service was restarted with no
+        daemon's death to explain it (_judge_restarts)."""
         evidence = self.__dict__.get("abrmd_evidence", [])
         given_up = self.__dict__.get("abrmd_given_up", [])
         gated = self.__dict__.get("abrmd_gated_answers", [])
-        if not evidence and not given_up and not gated:
+        restarted = self.__dict__.get("unexpected_restarts", [])
+        if not evidence and not given_up and not gated and not restarted:
             say("e2e3: no fixture tpm2-abrmd died in this scenario")
             return
         per_node = {name: self._abrmd_deaths_of(name) for name in self.nodes}
@@ -1569,22 +1671,26 @@ class Cluster:
             say("e2e3: reads refused while a recovery was pending (RecoveryPending): %s" % json.dumps(self.abrmd_gated_reads, sort_keys=True))
         waits = self.__dict__.get("_abrmd_waits", {})
         never = {name: waits.get(name, "no fresh admission") for name in sorted(self.__dict__.get("_abrmd_pending", {}))}
-        for name, why in never.items():               # it ran admission, and its recovery did not complete after the restart
+        for name, why in never.items():               # its recovery did not complete after the restart
             say("e2e3: FAIL %s's recovery from its tpm2-abrmd restart was never counted: %s" % (name, why))
         failures = ["%s: %s" % (name, why) for name, _, why in given_up] + ["%s: recovery never counted (%s)" % kv for kv in never.items()] \
             + ["%s: %s" % (name, why) for (name, _), why in self.__dict__.get("abrmd_sync_lost", {}).items()] \
-            + ["%s: %s answered while its recovery was pending (gated)" % (name, what) for name, what in gated]
+            + ["%s: %s answered while its recovery was pending (gated)" % (name, what) for name, what in gated] + restarted
         if failures:
             raise RuntimeError("fixture tpm2-abrmd supervision failed (regalia-q84): %s" % " || ".join(failures))
 
     def _abrmd_power_off(self, n):
         """power_cycle's stop of the node's daemon, and the end of any recovery it had pending (a new boot, a new daemon),
         both under the guard (review F3 on #800): a supervisor restart in flight finishes before, never between them, so
-        its pending entry cannot outlive the power cycle and fail the run as a recovery never counted."""
+        its pending entry cannot outlive the power cycle and fail the run as a recovery never counted. A sync already lost
+        (stop() looked once more) stays a failure, and is said here."""
         with self._abrmd_guard():
             self._abrmd_down(n)
-            if self.__dict__.get("_abrmd_pending", {}).pop(n.name, None) is not None:
-                print("e2e3: %s powered off before a fresh admission counted its recovery from a tpm2-abrmd restart" % n.name, flush=True)
+            since = self.__dict__.get("_abrmd_pending", {}).pop(n.name, None)
+            if since is not None:
+                lost = self.__dict__.get("abrmd_sync_lost", {}).get((n.name, since))
+                print("e2e3: %s powered off before a fresh admission counted its recovery from a tpm2-abrmd restart%s"
+                      % (n.name, "" if lost is None else ": its sync was lost, which still fails the run (%s)" % lost), flush=True)
 
     def _abrmd_down(self, n, bus=False):
         """The node's tpm2-abrmd stopped (before its TPM is), and with `bus` its dbus-daemon too (close). A daemon that had
@@ -2072,7 +2178,7 @@ class Cluster:
         cfg = dict(example, pcrs=self.attested(example["pcrs"]), node_id=n.name, site=str(n.dir / "etc" / "site.json"), root_key=hbt.pub(hbt.ROOT), tcti=abrmd_tcti(n.name),
                    state_dir=str(n.state), admission_dir=str(n.admission), run_dir=str(n.run), admission_log_dir=str(n.admission_log),
                    wg_service_key=str(n.dir / "etc" / "wg-service.key"), measurements=str(n.dir / "etc" / "measurements.json"),
-                   time_servers=["nts1.e2e3.invalid", "nts2.e2e3.invalid"], pull_interval=10,
+                   time_servers=["nts1.e2e3.invalid", "nts2.e2e3.invalid"], pull_interval=PULL_INTERVAL_S,
                    beat_interval_s=heartbeat.MIN_INTERVAL_S)    # #199: the shortest the product allows (600 s)
         _replace(n.cfg_path, json.dumps(cfg))
 
@@ -2209,6 +2315,7 @@ class Cluster:
         self._authtime_resume(name)                   # its writer runs again once it is booted (halted at power-off)
         with self._abrmd_guard():                     # regalia-q84 (CodeRabbit on #800): a restart from here on is gated as if
             self.__dict__.setdefault("_abrmd_starting", {})[name] = tuple(services)   # these ran (self.services is set below)
+            self.__dict__.setdefault("_deaths_at_start", {}).setdefault(name, self._abrmd_deaths_of(name))   # until stop() (_judge_restarts)
         if "sync" in services:                        # its path unit FIRST, as paths.target precedes the services on a host:
             self._esp_watch(n)                        # sync publishes at once, and a change before the watch is missed
         for service in services:
@@ -2585,8 +2692,10 @@ class Cluster:
         emptied (tmpfs on a host), its tunnels gone, its TPM through the power loss (power_cycle) and its time no
         longer authenticated until it starts again. power=None: the services only, as a crash."""
         n = self.member(name)
+        self._sync_recovering(name)                   # a sync already lost to a broker restart is named before it is stopped
         with self._abrmd_guard():
-            self.__dict__.get("_sync_expected", {}).pop(name, None)       # first: the supervisor's look runs beside this
+            self.__dict__.get("_sync_expected", {}).pop(name, None)       # before any unit: the supervisor's look runs beside this
+        self._judge_restarts(name)                    # while its units are there to be asked
         for unit in [self.unit(name, s) for s in ("admission", "sync", "wg-apply")] + \
                 [self.unit(name, w) + t for w in ("wg-watch", "esp-watch") for t in (".path", ".service")] + \
                 [self.unit(name, "ship-" + trail) for trail in self._node_trails(name)]:
@@ -2594,7 +2703,8 @@ class Cluster:
             sh("systemctl", "reset-failed", unit, check=False)
         with self._abrmd_guard():
             self.services[name] = ()
-            self.__dict__.get("_abrmd_starting", {}).pop(name, None)   # a start() that raised leaves its mark: cleared here
+            for until_now in ("_abrmd_starting", "_deaths_at_start", "_restarts_expected"):   # a start() that raised leaves its mark: cleared here
+                self.__dict__.get(until_now, {}).pop(name, None)
         if os.path.exists("/dev/mapper/e2e3-" + name):
             sh("cryptsetup", "close", "e2e3-" + name, check=False)
         if power:
@@ -2830,7 +2940,7 @@ class Cluster:
         opened it, `marker` whether the filesystem reads back; rc "timeout" when it was still asking. rc 0 with
         no peer is NOT an unlock: an earlier session of this boot was on record, and the client asked nobody.
         `probe_owner_off` samples the client's tunnel traffic before the independent TCP probe on the same boot."""
-        self._refuse_lost_sync(name, "unlock()")
+        self._await_peer_syncs(name, "unlock()")
         n, loop, mapped = self.nodes[name], self.loops[name], "e2e3-" + name
         self._initrd_only(name, "unlock")
         with self.tpm_of(name):
