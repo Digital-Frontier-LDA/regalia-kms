@@ -4,7 +4,7 @@ Companion to [single-node.md](single-node.md). Every place where the code, units
 
 The inventory was swept by area with `rg` and then read file by file. Each line number was checked against the file. Line numbers move with later commits, so treat each entry as a pointer to re-check before editing.
 
-*2026-12-24: every line number below was checked again and re-pointed to `main` at faa0cf5a. The claims are kept as written at the sweep, except the CI check counts, which are today's. Where the cited text is gone, the row says so and keeps its old line at ccb32377. Where a claim was found to hold no longer, a dated note under it names the commit that changed it; most come from the single-node slices (dx7.1 to dx7.10), built since. The notes are not exhaustive: a row without one was not proved current. `tests/test_single_node_inventory_citations.py` holds every cited line number, both ends of a range and each item of a list, to a phrase of its text, and each CI check count to the workflow.*
+*2026-12-24: every line number below was checked again and re-pointed to `main` at 0951c24a. The claims are kept as written at the sweep, except the CI check counts, which are today's. Where the cited text is gone, the row says so and keeps its old line at ccb32377. Where a claim was found to hold no longer, a dated note under it names the commit that changed it; most come from the single-node slices (dx7.1 to dx7.10), built since. The notes are not exhaustive: a row without one was not proved current. `tests/test_single_node_inventory_citations.py` holds every cited line number, both ends of a range and each item of a list, to a phrase of its text, and each CI check count to the workflow.*
 
 **Category:**
 - **a**: a constant or literal to parameterize.
@@ -88,7 +88,7 @@ Not counted (false positives checked and left out):
 | `FENCING.md:27` | b | "A stateful operation is committed by a majority before the HSM is used" (etcd majority). N=1 etcd majority = itself; spend-once then rests on one disk. |
 | `FENCING.md:66` | b | "Stateful keys wait for a majority." |
 | `FENCING.md:104` | a | "Only stateful operations pay a majority round trip": latency claim; 0 at N=1. |
-| `LIMITATIONS.md:450` | a | "EtcdState (one Reserve, one majority transaction before the HSM)". The majority is of the etcd member count. |
+| `LIMITATIONS.md:453` | a | "EtcdState (one Reserve, one majority transaction before the HSM)". The majority is of the etcd member count. |
 | `README.md:43` | a | "every server serves while it holds its own lease, which 2 of the 3 servers co-sign. Stateful operations commit on a majority". This should say "a majority of N". |
 | `tests/test_baremetal_membership_v4.py:66` | c | nodes4()` builds ("a","b","c"); it is reused by `test_baremetal_heartbeat_v4.py:33` and `test_baremetal_revoke.py:35`. |
 | `tests/test_baremetal_membership_v4.py:75-77` | c | heartbeat {2, [a,b,c,owner]}, activation {2, [a,b,c]}, revocation [{2,[a,b,c]},{1,[owner]}]. |
@@ -167,9 +167,9 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (36a36c62): the threshold of 2 is no longer today's at N=1: under `single-node` the node activates itself, {1, [n]}.* |
 | `LIMITATIONS.md:262` | b | "The owner alone never activates." This should stay true at N=1, so the node must always sign. |
 | `LIMITATIONS.md:265` | b | "with one node dead … an unplanned reboot of a second node stops lease renewals". This is N=3 arithmetic. |
-| `LIMITATIONS.md:484` | b | "production must set the three settings. Without them … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
-| `LIMITATIONS.md:487` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
-| `LIMITATIONS.md:740` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
+| `LIMITATIONS.md:487` | b | "production must set the three settings. Without them … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
+| `LIMITATIONS.md:490` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
+| `LIMITATIONS.md:747` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
 | `tests/test_baremetal_admission.py:104, 112` | c | issuer "c". |
 | `THREE-SITE-THREAT-MODEL.md:24` | a | "needs two signatures from {node a, node b, node c, the owner}, two of the three servers being the normal path". This should become a node-only quorum of floor(N/2)+1 of the nodes, so that any two node quorums intersect. The owner-assisted path stays the separate recovery step behind its conditions (LIMITATIONS.md:257), never a threshold over the nodes plus the owner, which would admit disjoint quorums such as {a, b} and {c, owner}. At N=1 the node quorum is the node itself (decisions Q2 and Q1: self-signed heartbeats and activation; the owner's card at boot). |
 | `THREE-SITE-THREAT-MODEL.md:46` | a | S4: "co-signed by two of the three servers". This should be "a majority of N". At N=1 the node signs its own lease. |
@@ -200,9 +200,9 @@ Not counted (false positives checked and left out):
 | Where | Cat | What it assumes, and what it becomes for N=1 (and odd N) |
 |---|---|---|
 | `e2e/three-node-recovery.py:164` | c | sorted(got["leases"]) == ["b","c"]: a's leases come from exactly b and c |
-| `internal/approval/approval.go:76-82` | b | `Binding.Signer` is "the ONE node that may spend this approval … Empty only where no node ID is configured (a single-node deployment)". This hook already exists; with N=1 approvals are not node-bound when NodeID is unset (`coordinator.go:392-399` fills it from the node's configuration). With one node the binding names that node; nothing changes. |
+| `internal/approval/approval.go:76-82` | b | `Binding.Signer` is "the ONE node that may spend this approval … Empty only where no node ID is configured (a single-node deployment)". This hook already exists; with N=1 approvals are not node-bound when NodeID is unset (`coordinator.go:401-408` fills it from the node's configuration). With one node the binding names that node; nothing changes. |
 | `internal/operations/approvals_test.go:208-246` | c | approvals for site-b refused on site-a. Assumes at least 2 nodes, but is harmless at N=1. |
-| `internal/operations/coordinator.go:277-279` | a | "re-enabling it is the majority's act". Assumes a majority of other nodes exists after a lone-survivor period. |
+| `internal/operations/coordinator.go:286-288` | a | "re-enabling it is the majority's act". Assumes a majority of other nodes exists after a lone-survivor period. |
 | `LIMITATIONS.md:196` | b | "An approval is for one node … a client's failover to another node needs fresh approvals". Node-pinning is harmless at N=1, but there is no failover. |
 | `LIMITATIONS.md:206` | b | "A lone survivor's full scope waits that long, plus 60 s". Survivor-only; n/a at N=1. |
 
@@ -244,9 +244,9 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/owner.py:14` | a | "long enough for the node to unlock the other two" → "the others". |
 | `deploy/baremetal/owner.py:26` | a | "Peers pull it from here." No peers at N=1. |
 | `deploy/baremetal/owner.py:95` | b | parties == [node.node_id, membership.OWNER]` means the owner envelope is exactly node+owner. Not used at N=1: under `single-node` the owner co-signed path is refused (decision Q2, design 4.4). |
-| `deploy/baremetal/README.md:1133` | b | "signed by two of {the nodes, the owner} … If no two of them can sign … stays locked … or the owner co-signs (owner.py beat, at most an hour)". At N=1 the node self-signs every heartbeat, {1, [n]} (decision Q2), and owner.py beat is refused under `single-node`. |
-| `deploy/baremetal/README.md:1542` | a | "Heartbeats need two signatures from {node a, node b, node c, the owner}". Threshold and party list. |
-| `deploy/baremetal/README.md:1548` | b | "The hand recovery when fewer than two nodes run". Today, with the threshold of 2, N=1 would need it permanently. Under `single-node` there is no hand recovery: the node self-signs {1, [n]} (decision Q2). |
+| `deploy/baremetal/README.md:1136` | b | "signed by two of {the nodes, the owner} … If no two of them can sign … stays locked … or the owner co-signs (owner.py beat, at most an hour)". At N=1 the node self-signs every heartbeat, {1, [n]} (decision Q2), and owner.py beat is refused under `single-node`. |
+| `deploy/baremetal/README.md:1545` | a | "Heartbeats need two signatures from {node a, node b, node c, the owner}". Threshold and party list. |
+| `deploy/baremetal/README.md:1551` | b | "The hand recovery when fewer than two nodes run". Today, with the threshold of 2, N=1 would need it permanently. Under `single-node` there is no hand recovery: the node self-signs {1, [n]} (decision Q2). |
 | | | *2026-12-24 (6c009525): no longer needed at N=1: the node signs its own heartbeat, and `owner.py beat` is refused.* |
 | `e2e/lib/threenode.py:2352` | b | heartbeat_signers {threshold 2, parties nodes+OWNER}: with N=1 only node+owner reach 2. Decision Q2: under `single-node` the rule is {1, [n]} and the owner's beat is refused. For odd N the threshold is a majority of the designed nodes (dx7.1). |
 | | | *2026-12-24 (0a32a901): the cited line is now the multi-node rule. The one-node genesis comes from `_single_node_genesis()`, with {1, [n]}.* |
@@ -272,7 +272,7 @@ Not counted (false positives checked and left out):
 | Where | Cat | What it assumes, and what it becomes for N=1 (and odd N) |
 |---|---|---|
 | `.github/workflows/node-units.yml:554` | c | job three-node-theft; count 24 at :582 |
-| `deploy/baremetal/README.md:1552` | a | revocation_signers is "two nodes, each from root at its own console … or the owner alone". The node rule is 2-of-nodes and is impossible at N=1; only the owner rule remains. |
+| `deploy/baremetal/README.md:1555` | a | revocation_signers is "two nodes, each from root at its own console … or the owner alone". The node rule is 2-of-nodes and is impossible at N=1; only the owner rule remains. |
 | `deploy/baremetal/revoke.py:2-4` | b | "REVOKED_STOLEN by two nodes … or by the owner alone". With N=1 there is no other node to revoke and no second node to co-sign; only the owner path (`export` / `import`) applies. Revoking the sole node is a total shutdown. |
 | | | *2026-12-24 (c3163196): the text now reads "by as many nodes as a revocation_signers rule names (two of three)", and names the shutdown case.* |
 | `deploy/baremetal/revoke.py:28` | a | "two counting nodes, or the owner alone": a literal threshold in the docs. Should read the manifest's `revocation_signers`. |
@@ -347,9 +347,9 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/README.md:781` | b | "Peer-assisted disk unlock (three-site, #67)". At line 783, TPM-only is "the single-site baseline" that "cannot retire a boot image". N=1 falls back to this weaker baseline. |
 | | | *2026-12-24 (6d03f50e): N=1 no longer falls back to TPM-only: the disk needs the TPM and the owner's contribution.* |
 | `deploy/baremetal/README.md:785` | b | "the disk needs the host's TPM and one peer". |
-| `deploy/baremetal/README.md:1128` | a | "enrol both peer paths". A fixed 2. It should be N-1 paths, which is zero at N=1. |
+| `deploy/baremetal/README.md:1131` | a | "enrol both peer paths". A fixed 2. It should be N-1 paths, which is zero at N=1. |
 | | | *2026-12-24 (6d03f50e): at N=1 there is one path, the owner's, not zero.* |
-| `deploy/baremetal/README.md:1130` | a | unlock.judge_tokens` judges "one path per expected peer". The header check expects N-1 tokens, so at N=1 it must accept zero. |
+| `deploy/baremetal/README.md:1133` | a | unlock.judge_tokens` judges "one path per expected peer". The header check expects N-1 tokens, so at N=1 it must accept zero. |
 | | | *2026-12-24 (6d03f50e): at N=1 the header now has one path, the owner's. A header with none is still refused.* |
 | `deploy/baremetal/unlock.py:2` | b | "root disk opens with its TPM AND one peer, never the TPM alone": the core property. N=1 must either accept TPM-only (reopening #135: old signed images unlock a stolen box) or substitute a non-node second factor (owner YubiKey / recovery key / remote service). |
 | `deploy/baremetal/unlock.py:11` | b | credential = HKDF(local_T \|\| contribution_P->T): one keyslot per peer path. N=1 has no P. |
@@ -411,7 +411,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/initrd/regalia-wg-boot.service:15` | a | "Boot mesh: WireGuard to the peers, before root": the unit is useless at N=1. |
 | | | *2026-12-24 (6c1e6a12, 2764767c): no longer useless at N=1: it brings up the tunnel to the owner.* |
 | `deploy/baremetal/initrd/wg-boot:99` | b | fail "the interface has no key or no peer after the configuration was applied" (lines 99-100). Zero peers is a hard failure. |
-| `deploy/baremetal/README.md:1157` | a | "The running services of the three nodes talk over a second WireGuard interface". The service mesh is meaningless at N=1. |
+| `deploy/baremetal/README.md:1160` | a | "The running services of the three nodes talk over a second WireGuard interface". The service mesh is meaningless at N=1. |
 | `deploy/baremetal/sitecfg.py:24` | a | "boot_mesh: null — a single-site host; or, in a three-site cluster". A null mesh is already allowed, so this is mostly fine for N=1. |
 | `deploy/baremetal/sitecfg.py:41-43` | a | the docstring example lists exactly two peers (birch, acacia). |
 | `deploy/baremetal/sitecfg.py:245` | a | 1 <= len(mesh["peers"]) <= 8`. N=1 must use a null mesh; N≤9 fits. |
@@ -445,7 +445,7 @@ Not counted (false positives checked and left out):
 | `e2e/wg-boot-netns.sh:84` | c | "the three site configs" |
 | `e2e/wg-boot-netns.sh:293` | c | `wg show wg-boot peers \| wc -l` = 2; becomes N-1 (0 at N=1: the boot mesh is empty) |
 | | | *2026-12-24 (6c1e6a12): at N=1 the boot mesh is not empty: its one peer is the owner.* |
-| `LIMITATIONS.md:734` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
+| `LIMITATIONS.md:741` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
 
 ## Site advance (10)
 
@@ -610,7 +610,7 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (efabf58e): no longer impossible at N=1: `reanchor --owner-chain`.* |
 | `LIMITATIONS.md:341` | c | "rehearsed on software TPMs only (#391, e2e/three-node-reanchor.py)". Three-node fixture. |
 | `LIMITATIONS.md:343` | c | "The one-peer and both-peers-destroyed cases aren't rehearsed". The N=1 case (zero peers) is the both-destroyed case. |
-| `LIMITATIONS.md:636` | b | "This matters for the one-peer recovery witness (#387)". Peer-based. |
+| `LIMITATIONS.md:639` | b | "This matters for the one-peer recovery witness (#387)". Peer-based. |
 | `PIN-CUSTODY.md:287` | b | "re-anchored from its two peers' chains, with those peers opened the same way first". This should be "N-1 peers". Impossible at N=1. |
 | | | *2026-12-24 (efabf58e): no longer impossible at N=1: `reanchor --owner-chain`.* |
 | `PIN-CUSTODY.md:290` | b | "With only one peer left, the owner's signature over that peer's chain is the second source". Fixed at 2 sources. |
@@ -697,8 +697,8 @@ Not counted (false positives checked and left out):
 | `e2e/three-node-replace.py:200` | c | len(unlocks) == 2 |
 | `e2e/three-node-replace.py:203` | c | len(leases) == 2 |
 | `LIMITATIONS.md:140` | b | "the majority committing a directive as a key-state change on its return". Majority of N. |
-| `LIMITATIONS.md:616` | c | "never checked end to end in a three-node scenario". |
-| `LIMITATIONS.md:633` | c | "In the three-node fixture, advance() prints the puller's trail". |
+| `LIMITATIONS.md:619` | c | "never checked end to end in a three-node scenario". |
+| `LIMITATIONS.md:636` | c | "In the three-node fixture, advance() prints the puller's trail". |
 | `tests/test_threenode_moving_line.py:2` | c | "three-node scenarios' audit steps": wording only; moving_line itself is N-agnostic |
 
 ## Other docs and wording (31)
@@ -712,7 +712,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/node.py:368` | c | "main's three-node-recovery" fixture reference. |
 | `deploy/baremetal/node.py:1428` | c | --esp-trail help "the three-node fixture gives each node its own" (also :1431 --esp-lock). |
 | `deploy/baremetal/README.md:4` | a | "Three DL360 Gen9 … one per site, all three active (D32), at three sites (regalia#46)". This should be N hosts. |
-| `deploy/baremetal/README.md:1179` | a | "The node's running services (three-site, #80)". A label. |
+| `deploy/baremetal/README.md:1182` | a | "The node's running services (three-site, #80)". A label. |
 | `deploy/baremetal/signkey.py:3` | b | "one party of a quorum ... the three nodes and the owner keep each other fresh". For N=1 the node's key plus the owner's is the whole quorum. |
 | | | *2026-12-24 (6c009525): under `single-node` the node's key alone is the heartbeat quorum, {1, [n]}. The owner does not co-sign.* |
 | `deploy/baremetal/site.example.json:3` | a | "site": "site-a"`, a label from the a/b/c naming scheme (cosmetic). |
@@ -732,9 +732,9 @@ Not counted (false positives checked and left out):
 | `LIMITATIONS.md:49` | c | "In the three-node scenarios, an owner-signed epoch is committed by the harness". The fixture is three-node. |
 | `PIN-CUSTODY.md:69` | a | Example `--id hsm-site-a` uses lettered site IDs. The same at lines 78, 79, 84, 85 and 111. Naming only. |
 | | | *2026-12-24 (5cf92501): the ID is now the placeholder `<credential-id>`. Only the last of these lines still uses `hsm-site-a`.* |
-| `README.md:151` | a | "Two HSMs you buy once, on hosts you already run". This is an older two-device availability story that contradicts both 3-node and 1-node. It should be restated per N. |
-| `README.md:155` | a | Cost row "~€220 once — two Nitrokey HSM 2". This should be N HSMs. |
-| `README.md:162` | b | "Availability: cold standby with a human RTO of hours … two hot signers on one account is worse than an outage". This conflicts with D32 (all active). For N=1 it is accurate. |
+| `README.md:156` | a | "Two HSMs you buy once, on hosts you already run". This is an older two-device availability story that contradicts both 3-node and 1-node. It should be restated per N. |
+| `README.md:160` | a | Cost row "~€220 once — two Nitrokey HSM 2". This should be N HSMs. |
+| `README.md:167` | b | "Availability: cold standby with a human RTO of hours … two hot signers on one account is worse than an outage". This conflicts with D32 (all active). For N=1 it is accurate. |
 | `THREE-SITE-THREAT-MODEL.md:1` | a | The title and scope are "Three-site KMS". This should become an N-site threat model, with N=1 as a named profile. |
 | `THREE-SITE-THREAT-MODEL.md:18` | b | A4: "No single provider, datacenter, network path or device failure stops the cluster from serving". This cannot hold at N=1. It needs N≥3 at distinct providers and should be stated as conditional on N. |
 | `THREE-SITE-THREAT-MODEL.md:59` | a | "two sites may share provider X … The site at provider Y" is a three-site topology with two providers. It should be stated per deployment. |
