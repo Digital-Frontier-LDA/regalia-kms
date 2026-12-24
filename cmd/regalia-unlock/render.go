@@ -45,6 +45,7 @@ type renderEnv struct {
 	mkdtemp  func() (string, error)
 	nv       func() (membership.NV, func(), error)
 	sleep    func(time.Duration)
+	now      func() time.Time
 	write    func(path string, data []byte) error // a new file: it must not exist
 	rename   func(from, to string) error
 	remove   func(path string) error
@@ -81,6 +82,7 @@ func realRenderEnv(tpmPath string) renderEnv {
 			return tpmNV{device}, func() { device.Close() }, nil
 		},
 		sleep: time.Sleep,
+		now:   time.Now,
 		write: func(path string, data []byte) error {
 			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
@@ -249,12 +251,12 @@ func render(dir string, env renderEnv) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	nv, closeNV, err := env.nv()
+	tpm, err := openBootTPM(env)
 	if err != nil {
 		return "", fmt.Errorf("the TPM does not answer: %v", err)
 	}
-	high, err := membership.Anchored(nv, manifests, imagePolicy(env))
-	closeNV()
+	high, err := membership.Anchored(tpm, manifests, imagePolicy(env))
+	tpm.close()
 	if err != nil {
 		return "", err
 	}

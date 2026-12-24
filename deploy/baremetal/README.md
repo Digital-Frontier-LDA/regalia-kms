@@ -916,7 +916,10 @@ the client are on the console with no kernel argument. It is not secret. When a 
   12**: only a change to the site does. Any refusal ends the render with one line, on the console as well as
   the initrd's journal (the unit's `StandardOutput=`/`StandardError=journal+console`, #413: a production command
   line does not forward the journal); the boot mesh and the client do not start, no peer is asked, and the
-  console's prompt takes the recovery key. `esp_files(site,
+  console's prompt takes the recovery key. A TPM that is busy or does not answer is not refused at once: the
+  render asks it again, at most five times and for at most 10 s, and then refuses in the same words. What the
+  TPM does answer is never asked for again: a stale or forked chain, a missing index or a failed policy is
+  refused at the first read. `esp_files(site,
   envelopes, root_key, device, anchor)` is the one call enrolment and the update path make: it verifies the
   chain the same way, renders what the initrd will render (refusing, e.g., a host left with no peer), and
   writes the site document and the chain, and removes the four files an earlier stage rendered onto the ESP.
