@@ -401,7 +401,7 @@ func (recorder *Recorder) Record(ctx context.Context, draft Draft, requireRemote
 		RegistryDigest: draft.RegistryDigest, PolicyDigest: draft.PolicyDigest, RBACDigest: draft.RBACDigest,
 		VerifiedApprovers: draft.VerifiedApprovers,
 		PolicySequence:    draft.PolicySequence, PolicyHash: draft.PolicyHash,
-		PreviousHash: recorder.lastHash,
+		PreviousHash: recorder.lastHash, Detail: draft.Detail,
 	}
 	event.Hash = eventHash(event)
 	line, err := json.Marshal(event)
@@ -561,7 +561,7 @@ func validateDraft(draft Draft) error {
 			return err
 		}
 	}
-	return nil
+	return validateDetail(draft.Detail)
 }
 
 // SafeField is the check every string field of a record must pass: at most 512 bytes, no control

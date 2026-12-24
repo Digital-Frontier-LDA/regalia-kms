@@ -158,7 +158,7 @@ func (shipper *shipper) run() {
 			shipper.shipped = head.Sequence
 			// Losing this write is safe: the next start replays one extra event and
 			// the collector dedupes it on the unchanged Idempotency-Key.
-			_ = writeShippedMark(shipper.path, highWaterMark{Sequence: head.Sequence, Hash: head.Hash})
+			_ = writeShippedMark(shipper.path, highWaterMark{Sequence: head.Sequence, Hash: head.Hash, ClientCertSHA256: clientCertificateOf(shipper.sink)})
 			backoff = minShipBackoff
 			shipper.signalLocked()
 			shipper.mu.Unlock()

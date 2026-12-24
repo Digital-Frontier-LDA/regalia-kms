@@ -116,7 +116,7 @@ func run() error {
 	flag.BoolVar(&recoveryFlags.acknowledgeOrphans, "acknowledge-orphaned-signatures", false, "-recover-cosmos-sequence: proceed although signatures were issued above the observed sequence; they stay live, and their intents must never be re-requested at another sequence")
 	flag.BoolVar(&recoveryFlags.acknowledgeBelowFirstReservation, "acknowledge-below-first-reservation", false, "-recover-cosmos-sequence: re-anchor the account below the first sequence this journal reserved for it, which is the case of an account whose first request carried a sequence above the chain's; give it only for that case, never for a stale or mistyped observation, which it does not make right; it moves the sequence only back and still requires -acknowledge-orphaned-signatures")
 	flag.BoolVar(&recoveryFlags.acknowledgeOrphanedSlotsExecuted, "acknowledge-orphaned-slots-executed", false, "-recover-cosmos-sequence: proceed although the observed sequence is ahead of the journal's, when every sequence it skips is one this journal signed before a below-first-reservation re-anchor, so those slots were spent on chain; it moves the account forward across the orphaned slots and across nothing else")
-	// AN AUDIT COLLECTOR THAT IS EMPTY OR LOST EVENTS (regalia-kms-l7kx, deploy/baremetal/AUDIT-COLLECTOR.md 4.2).
+	// AN AUDIT COLLECTOR THAT IS EMPTY OR LOST EVENTS (regalia-kms-l7kx, deploy/baremetal/AUDIT-COLLECTOR.md 4.3).
 	collectorRequest := flag.String("collector-recovery-request", "", "with the daemon stopped, write to this new file what the owner must sign before a collector that is empty, or lost events it had confirmed, is sent the journal again, then exit; it sends nothing")
 	recoverCollectorWith := flag.String("recover-collector", "", "with the daemon stopped, check this owner-signed statement, record it in the audit journal, send the collector every event it lacks, then exit")
 	flag.Parse()
@@ -220,7 +220,16 @@ func run() error {
 		return nil
 	}
 	if *collectorRequest != "" || *recoverCollectorWith != "" {
-		return errCollectorRecoveryNotImplemented
+		if *collectorRequest != "" && *recoverCollectorWith != "" {
+			return errors.New("-collector-recovery-request and -recover-collector are given one at a time: the owner signs in between")
+		}
+		if *configPath == "" {
+			return errors.New("-collector-recovery-request and -recover-collector require -config")
+		}
+		if err := runCollectorRecovery(settings, *collectorRequest, *recoverCollectorWith, os.Stdout); err != nil {
+			return reported(collectorRecoveryLabel(err), err)
+		}
+		return nil
 	}
 	// THE EXPORT SIDE OF #49: the durable, reconstructable control plane leaves the host as
 	// a sealed envelope for the custody procedure — never as a machine image. Runs as the kms

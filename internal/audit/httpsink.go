@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -274,17 +275,73 @@ func (sink *HTTPSink) Receipt(ctx context.Context, sequence uint64) (Receipt, er
 	return receipt, nil
 }
 
-// ClientCertificateSHA256 is not implemented yet.
-func (sink *HTTPSink) ClientCertificateSHA256() string { return "" }
-
-// CollectorCertificateSHA256 is not implemented yet.
-func (sink *HTTPSink) CollectorCertificateSHA256(context.Context) (string, error) {
-	return "", errRecoveryNotImplemented
+// ClientCertificateSHA256 is the identity the collector files this sink's events under: the SHA-256 of the
+// client certificate it presents (peerIdentity). "" when the client is not one NewMTLSHTTPClient built.
+func (sink *HTTPSink) ClientCertificateSHA256() string {
+	transport := sink.transport()
+	if transport == nil || len(transport.TLSClientConfig.Certificates) == 0 || len(transport.TLSClientConfig.Certificates[0].Certificate) == 0 {
+		return ""
+	}
+	return certificateSHA256(transport.TLSClientConfig.Certificates[0].Certificate[0])
 }
 
-// PinnedTo is not implemented yet.
-func (sink *HTTPSink) PinnedTo(string) (*HTTPSink, error) {
-	return nil, errRecoveryNotImplemented
+// CollectorCertificateSHA256 is the SHA-256 of the certificate the collector presents now. The connection is
+// verified as every other one is; the answer's status does not matter.
+func (sink *HTTPSink) CollectorCertificateSHA256(ctx context.Context) (string, error) {
+	if sink == nil || sink.client == nil {
+		return "", ErrSinkUnavailable
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, sink.timeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodHead, sink.baseURL+"/v1/health/ready", nil)
+	if err != nil {
+		return "", ErrSinkUnavailable
+	}
+	response, err := sink.client.Do(request)
+	if err != nil {
+		return "", ErrSinkUnavailable
+	}
+	if response.Body != nil {
+		defer response.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	}
+	if response.TLS == nil || len(response.TLS.PeerCertificates) == 0 {
+		return "", ErrSinkUnavailable
+	}
+	return certificateSHA256(response.TLS.PeerCertificates[0].Raw), nil
+}
+
+// PinnedTo is a copy of the sink that talks only to a collector presenting exactly this certificate, on every
+// connection it opens. The copy has its own connections: none opened before the pin is used again.
+func (sink *HTTPSink) PinnedTo(collectorSHA256 string) (*HTTPSink, error) {
+	transport := sink.transport()
+	if transport == nil {
+		return nil, errors.New("only an mTLS collector client can be pinned to a certificate")
+	}
+	pinned := transport.Clone()
+	pinned.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 || certificateSHA256(state.PeerCertificates[0].Raw) != collectorSHA256 {
+			return errors.New("the collector presents another certificate than the pinned one")
+		}
+		return nil
+	}
+	client := *sink.client
+	client.Transport = pinned
+	copied := *sink
+	copied.client = &client
+	return &copied, nil
+}
+
+// transport is the sink's own TLS transport, nil when its client has another kind.
+func (sink *HTTPSink) transport() *http.Transport {
+	if sink == nil || sink.client == nil {
+		return nil
+	}
+	transport, ok := sink.client.Transport.(*http.Transport)
+	if !ok || transport == nil || transport.TLSClientConfig == nil {
+		return nil
+	}
+	return transport
 }
 
 func certificateSHA256(der []byte) string {
