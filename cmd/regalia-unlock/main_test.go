@@ -765,9 +765,9 @@ func token(peer, slot string, epoch uint64) map[string]any {
 	return map[string]any{"type": tokenType, "keyslots": []string{slot}, "version": 1, "target": "alder", "peer": peer, "path_epoch": epoch, "local": sealedLocal()}
 }
 
-// luksCopy is one copy of a LUKS2 header as cryptsetup writes it: the 4096-byte binary header with its
-// SHA-256 checksum, then the JSON area.
-func luksCopy(magic string, offset, sequence uint64, metadata []byte) []byte {
+// luksCopyWithUUID is one copy of a LUKS2 header as cryptsetup writes it: the 4096-byte binary header with its
+// SHA-256 checksum and optional UUID at offset 168, then the JSON area.
+func luksCopyWithUUID(magic string, offset, sequence uint64, uuid string, metadata []byte) []byte {
 	const size = luksMinHeader
 	out := make([]byte, size)
 	copy(out, magic)
@@ -775,11 +775,20 @@ func luksCopy(magic string, offset, sequence uint64, metadata []byte) []byte {
 	binary.BigEndian.PutUint64(out[8:], size)
 	binary.BigEndian.PutUint64(out[16:], sequence)
 	copy(out[72:], "sha256")
+	if len(uuid) > 0 {
+		copy(out[168:208], uuid)
+	}
 	binary.BigEndian.PutUint64(out[256:], offset)
 	copy(out[luksBinaryHeader:], metadata)
 	sum := sha256.Sum256(out)
 	copy(out[448:], sum[:])
 	return out
+}
+
+// luksCopy is one copy of a LUKS2 header as cryptsetup writes it: the 4096-byte binary header with its
+// SHA-256 checksum, then the JSON area.
+func luksCopy(magic string, offset, sequence uint64, metadata []byte) []byte {
+	return luksCopyWithUUID(magic, offset, sequence, testRootUUID, metadata)
 }
 
 func luksImage(tokens map[string]any) []byte {

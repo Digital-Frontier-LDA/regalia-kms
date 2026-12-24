@@ -637,10 +637,26 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	pinPath := filepath.Join(root, "regalia-root-device")
+	sysfsRoot := filepath.Join(root, "sys")
+	realInfo, err := os.Stat(realDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realRdev, err := devMajorMinor(realInfo, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sysfsRoot, "dev", "block", realRdev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sysfsRoot, "dev", "block", realRdev, "diskseq"), []byte("11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	var out, diag bytes.Buffer
 	env := realPinEnv(pinPath, &out, &diag)
 	env.requireBlock = false
+	env.sysfsRoot = sysfsRoot
 	env.evalSymlinks = func(path string) (string, error) {
 		if path != testRootDevice {
 			return "", errors.New("unexpected path")
@@ -652,7 +668,7 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pinRootDevice failed: %v", err)
 	}
-	if pin.Device != testRootDevice || pin.Realpath != realDisk || pin.Rdev == "" {
+	if pin.Device != testRootDevice || pin.Realpath != realDisk || pin.Rdev == "" || pin.Diskseq != "11" || pin.LUKSUUID != testRootUUID {
 		t.Fatalf("unexpected pin: %+v", pin)
 	}
 	if !strings.Contains(out.String(), "pinned root device "+testRootDevice+" -> "+realDisk) {
@@ -660,7 +676,6 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 	}
 
 	// Set up a fake sysfs dm-0 mapping whose slave matches the pinned identity.
-	sysfsRoot := filepath.Join(root, "sys")
 	slaveDir := filepath.Join(sysfsRoot, "block", "dm-0", "slaves", "real")
 	if err := os.MkdirAll(slaveDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -668,7 +683,9 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(slaveDir, "dev"), []byte(pin.Rdev+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	env.sysfsRoot = sysfsRoot
+	if err := os.WriteFile(filepath.Join(slaveDir, "diskseq"), []byte("11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	env.mapperPath = "/dev/mapper/root"
 	origEval := env.evalSymlinks
 	env.evalSymlinks = func(path string) (string, error) {
@@ -735,6 +752,15 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(slaveDir, "dev"), []byte("254:6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slaveDir, "diskseq"), []byte("7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(sysfsRoot, "dev", "block", "254:6"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sysfsRoot, "dev", "block", "254:6", "diskseq"), []byte("7\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -840,6 +866,12 @@ func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *test
 	root := t.TempDir()
 	pinPath := filepath.Join(root, "regalia-root-device")
 	sysfsRoot := filepath.Join(root, "sys")
+	if err := os.MkdirAll(filepath.Join(sysfsRoot, "dev", "block", "254:6"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sysfsRoot, "dev", "block", "254:6", "diskseq"), []byte("7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	realNode := filepath.Join(root, "vda6.node")
 	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
@@ -928,6 +960,12 @@ func TestAttachAndVerifyFatalDetachOnFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wrongSlaveDir, "dev"), []byte("254:16\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(sysfsRoot, "dev", "block", "254:6"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sysfsRoot, "dev", "block", "254:6", "diskseq"), []byte("7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	realNode := filepath.Join(root, "vda6.node")
 	writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
@@ -998,6 +1036,17 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 		if err := os.WriteFile(filepath.Join(slaveDir, "dev"), []byte("254:6\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(slaveDir, "diskseq"), []byte("7\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(sysfsRoot, "dev", "block", "254:6"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sysfsRoot, "dev", "block", "254:6", "diskseq"), []byte("7\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		realNode := filepath.Join(root, "vda6.node")
+		writeRootDisk(t, realNode, rootImage(rootMetadata(t)))
 		realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 		var out, diag bytes.Buffer
 		env := realPinEnv(pinPath, &out, &diag)
@@ -1018,6 +1067,13 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 			}
 			return nil, os.ErrNotExist
 		}
+		env.open = func(path string) (*os.File, error) {
+			if path == "/dev/block/254:6" {
+				return os.Open(realNode)
+			}
+			return nil, os.ErrNotExist
+		}
+		env.statFD = func(*os.File) (os.FileInfo, error) { return realBlockInfo, nil }
 		if _, err := pinRootDevice(testRootDevice, env); err != nil {
 			t.Fatalf("pinRootDevice failed: %v", err)
 		}
