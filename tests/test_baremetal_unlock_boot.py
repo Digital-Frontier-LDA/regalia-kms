@@ -657,7 +657,7 @@ def root_pin(said):
     if not found:
         return None
     fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field)
-    required = {"device", "realpath", "rdev", "diskseq", "luks_uuid"}
+    required = {"device", "realpath", "rdev", "diskseq", "luks_uuid", "header_sha256"}
     return fields if required <= fields.keys() else None
 
 
@@ -3907,7 +3907,7 @@ class OnQemu(tub.OnSwtpm):
         # pbkdf2 at 1000 iterations, not argon2id, because this passphrase is TYPED in the guest, where argon2id would take
         # minutes and most of its memory: e2e/unlock-boot-qemu.sh converts the real volume's keyslot for the same reason.
         # Which KDF is not part of the shape the guard checks: cmd/regalia-unlock/rootheader.go:35-41 lists the fields LUKS2
-        # requires of each, and lines 202-210 hold a keyslot to its own KDF's list, no more. So the guard accepts
+        # requires of each, and lines 203-211 hold a keyslot to its own KDF's list, no more. So the guard accepts
         # this plant as it accepts the installer's volume, and only 8uuc's identity check could refuse it.
         run(["cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
              "--sector-size", "512", "--offset", "32768", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",

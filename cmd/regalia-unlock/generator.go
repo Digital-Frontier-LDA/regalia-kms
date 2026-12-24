@@ -292,6 +292,8 @@ func writeAttachUnit(earlyDir string, env generatorEnv, device string, preGenesi
 	pin.WriteString("After=" + rootHeaderUnitName + "\n")
 	pin.WriteString("Conflicts=umount.target\n")
 	pin.WriteString("OnFailure=emergency.target\n")
+	// As the attach and the verification: they require this unit, so an isolate that stopped it would stop them.
+	pin.WriteString("IgnoreOnIsolate=true\n")
 	pin.WriteString("Before=umount.target\n\n")
 	pin.WriteString("[Service]\n")
 	pin.WriteString("Type=oneshot\n")

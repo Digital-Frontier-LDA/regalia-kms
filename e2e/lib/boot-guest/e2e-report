@@ -342,6 +342,10 @@ if [ -f /run/regalia-root-device ]; then
 else
     echo "REGALIA-E2E-ROOT-PIN absent" > /dev/console
 fi
+# the initrd's checked copy of the LUKS2 header holds the keyslots: its directory must be gone after switch-root
+root_header=absent
+if [ -e /run/regalia-root-header ] || [ -L /run/regalia-root-header ]; then root_header=present; fi
+echo "REGALIA-E2E-ROOT-HEADER $root_header" > /dev/console
 verify_journal="$(journalctl -b -u regalia-root-verify.service -o cat --no-pager 2>/dev/null | grep -m1 'verified root mapping' || true)"
 if [ -n "$verify_journal" ]; then
     echo "REGALIA-E2E-ROOT-VERIFY $verify_journal" > /dev/console

@@ -77,7 +77,7 @@ func checkRootHeader(header []byte) error {
 		if found.size != luksMinHeader { // another size puts the second copy where this did not look
 			return refuseHeader("header size is not 16 KiB")
 		}
-		if found.sequence == 0 { // cryptsetup takes no such copy, and would go on to look for another
+		if found.sequence == 0 { // the installer never writes 0; cryptsetup 2.7.5 would accept it
 			return refuseHeader("sequence number is 0")
 		}
 		if err := checkRootMetadata(found.json); err != nil {
@@ -122,8 +122,9 @@ func hasRootLabel(device io.ReaderAt) (bool, error) {
 }
 
 // checkRootMetadata names the first thing that differs, never the value found. Fields the image does not create are
-// refused, not ignored, and so is the lack of one that cryptsetup requires: it would refuse the copy and look for another. The JSON is read strictly: with a duplicate key, or one that differs only in case or after a
-// NUL, this program and cryptsetup's C parser could read two different headers.
+// refused, not ignored, and so is the lack of one that cryptsetup requires: it would refuse the copy and look for
+// another. The JSON is read strictly: with a duplicate key, or one that differs only in case or after a NUL, this
+// program and cryptsetup's C parser could read two different headers.
 func checkRootMetadata(metadata []byte) error {
 	value, err := membership.Load(metadata, luksMinHeader)
 	root := object(value)

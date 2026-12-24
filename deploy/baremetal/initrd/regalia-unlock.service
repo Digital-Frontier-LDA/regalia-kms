@@ -68,8 +68,8 @@ RuntimeDirectoryPreserve=yes
 # it holds secrets for the whole initrd phase: no core file, whatever the image's defaults
 LimitCORE=0
 # The program is root with nothing root can do: no capability, no new privilege, no write anywhere but
-# that directory, no device but the TPM (not the disks: it reads the checked copy of the LUKS2 header, and
-# without one it fails and leaves the console's prompt), no socket family but the three it uses.
+# that directory, no device but the TPM (not the disks: it reads the checked copy of the LUKS2 header; without
+# one the attach refuses too, so there is no prompt either), no socket family but the three it uses.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict

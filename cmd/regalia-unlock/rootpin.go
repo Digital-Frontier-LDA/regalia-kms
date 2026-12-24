@@ -337,8 +337,13 @@ func claimsRootLabel(path string, env pinEnv) (bool, error) {
 // pinRootDevice resolves the root device's link (checkRootDeviceName) once to its realpath, major:minor,
 // kernel diskseq, and LUKS2 header UUID identity, reads and checks its LUKS2 header once, keeps those bytes in
 // env.headerPath for the attach and the unlock client, and records the pin atomically in env.pinPath. A refusal
-// leaves neither, and both of them require this unit.
+// leaves neither, not even an earlier run's, and both of them require this unit.
 func pinRootDevice(device string, env pinEnv) (*rootDevicePin, error) {
+	for _, earlier := range []string{env.pinPath, env.headerPath} {
+		if err := os.Remove(earlier); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("cannot remove what an earlier run pinned: %w", err)
+		}
+	}
 	if err := checkRootDeviceName(device); err != nil {
 		return nil, err
 	}

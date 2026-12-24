@@ -86,7 +86,8 @@ installkernel() {
 }
 
 install() {
-    inst_multiple regalia-unlock wg nft ip sed cat sleep
+    # (true: regalia-root-header.service, which the generator writes at boot, runs it)
+    inst_multiple regalia-unlock wg nft ip sed cat sleep true
     inst_simple /usr/lib/regalia/wg-boot
     inst_simple /usr/lib/regalia/root-key.json
     for unit in regalia-boot-render.service regalia-unlock.service regalia-wg-boot.service; do
