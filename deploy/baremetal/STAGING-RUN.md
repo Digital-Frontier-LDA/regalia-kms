@@ -276,7 +276,7 @@ into a file only the owner reads, outside the checkout and outside the set.
 
 **The value's file is never carried to the machine**, whichever way it was made. Leave a `testgenesis.py` one where it
 was made, out of whatever is copied from that directory: the README's own procedure lists `TEST-lockout.value` among
-the inputs copied to the node (README:1832) and feeds it to --set from there (README:1845); this run does not, 2.7a
+the inputs copied to the node (README:1836) and feeds it to --set from there (README:1849); this run does not, 2.7a
 types the value from the escrow. From `~/staging-build`, carry the set and the files of 1.6 by name, never the whole
 directory.
 
@@ -733,7 +733,7 @@ journalctl -b -g 'verity' --no-pager
 ```
 
 *[findmnt is a standard tool.]* Expected, one line each: `/` from `tmpfs`, `/usr` from `/dev/mapper/usr` (the
-verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:4782-4783`), `/var` from
+verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:4977-4978`), `/var` from
 `/dev/mapper/root`; the journald/veritysetup lines name the root hash, and it equals the set's usrhash
 (section 1.5).
 *Duration:* 2 min. *STOP:* `/usr` is not a dm-verity mapping, or the hash differs from the manifest — the
