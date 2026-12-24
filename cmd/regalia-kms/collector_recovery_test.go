@@ -439,6 +439,34 @@ func (site *recoverySite) takeThrough(last uint64) {
 
 func (site *recoverySite) takeAll() { site.intercept.Store(nil) }
 
+// blockHighWater makes every write of the audit journal's .high-water mark fail, and nothing else, until unblockHighWater.
+func (site *recoverySite) blockHighWater() error {
+	return os.Mkdir(site.settings.AuditJournalPath+".high-water.tmp", 0o700)
+}
+
+func (site *recoverySite) unblockHighWater(t *testing.T) {
+	t.Helper()
+	if err := os.Remove(site.settings.AuditJournalPath + ".high-water.tmp"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// highWater is the event the audit journal's .high-water mark names.
+func (site *recoverySite) highWater(t *testing.T) uint64 {
+	t.Helper()
+	raw, err := os.ReadFile(site.settings.AuditJournalPath + ".high-water")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mark struct {
+		Sequence uint64 `json:"sequence"`
+	}
+	if err := json.Unmarshal(raw, &mark); err != nil {
+		t.Fatal(err)
+	}
+	return mark.Sequence
+}
+
 // A COLLECTOR THAT ENDS BEFORE OUR MARK lost events it had confirmed, wherever it ends: refused with an alarm at the
 // collector, and accepted with the owner's statement.
 func TestACollectorThatLostConfirmedEventsNeedsTheOwner(t *testing.T) {
@@ -868,6 +896,101 @@ func TestAnInterruptedRecoveryGoesOnFromWhereItStopped(t *testing.T) {
 		site.restoreCollector(t, nil)
 		site.recoveryRefused(t, "it lost events again", signed)
 	})
+}
+
+// A RECORD WHOSE .high-water MARK FAILED IS IN THE JOURNAL ALL THE SAME. Once the cause is gone, the same file finishes the
+// recovery and the daemon starts: the mark is one event behind, and it must not stay behind what the collector confirmed,
+// because nothing opens a journal whose .shipped mark is ahead of its .high-water mark.
+func TestARecoveryFinishesAfterTheAuthorizationsHighWaterMarkFailed(t *testing.T) {
+	const history = 3
+	site := newRecoverySite(t, "membership-v5.json")
+	site.local(t, history)
+	before := site.events(t)
+	signed := signedBy(site.owner, site.statement(t))
+	if err := site.blockHighWater(); err != nil {
+		t.Fatal(err)
+	}
+	err := site.recover(t, signed)
+	if err == nil || errors.Is(err, errCollectorRecoveryUnfinished) || !strings.Contains(err.Error(), ".high-water.tmp") {
+		t.Fatalf("got %v, want the failed write of the .high-water mark, before anything was sent", err)
+	}
+	events, marked := site.events(t), site.highWater(t)
+	if len(events) != history+1 || events[history].Operation != "collector-recovery-authorized" || marked != history || len(site.copyHeld(t)) != 0 {
+		t.Fatalf("the journal holds %d events and its mark names %d, want the authorization at %d, the mark one behind and nothing sent", len(events), marked, history+1)
+	}
+	site.unblockHighWater(t)
+	site.startRefused(t, "was authorized at event 4 and is not finished")
+	if err := site.recoverAt(t, signed, time.Now().Add(48*time.Hour)); err != nil {
+		t.Fatalf("the same file did not finish the recovery: %v", err)
+	}
+	site.recovered(t, before, signed)
+}
+
+// stopAtTheClosingMark runs the owner step on a journal of history events, up to a failed write of the .high-water mark for
+// collector-recovered. The mark's writes still fail when it returns.
+func (site *recoverySite) stopAtTheClosingMark(t *testing.T, history int) (before []audit.Event, signed map[string]any) {
+	t.Helper()
+	site.local(t, history)
+	before = site.events(t)
+	signed = signedBy(site.owner, site.statement(t))
+	// The collector gets the authorization after its own mark was written and before collector-recovered is.
+	authorization := uint64(history) + 1
+	var blocked atomic.Bool
+	var gate interceptor = func(_ http.ResponseWriter, request *http.Request) bool {
+		if request.URL.Path != "/v1/events" {
+			return false
+		}
+		if event, err := eventIn(request); err == nil && event.Sequence == authorization && blocked.CompareAndSwap(false, true) {
+			if err := site.blockHighWater(); err != nil {
+				t.Error(err)
+			}
+		}
+		return false
+	}
+	site.intercept.Store(&gate)
+	err := site.recover(t, signed)
+	site.takeAll()
+	if !errors.Is(err, errCollectorRecoveryUnfinished) || !strings.Contains(err.Error(), ".high-water.tmp") {
+		t.Fatalf("got %v, want an unfinished recovery that names the failed write of the .high-water mark", err)
+	}
+	events, marked, shipped := site.events(t), site.highWater(t), site.mark(t).Sequence
+	if len(events) != history+2 || events[history+1].Operation != "collector-recovered" || marked != authorization || shipped != authorization {
+		t.Fatalf("the journal holds %d events, .high-water names %d and .shipped %d, want collector-recovered at %d and both marks one behind", len(events), marked, shipped, history+2)
+	}
+	return before, signed
+}
+
+func TestARecoveryFinishesAfterItsClosingHighWaterMarkFailed(t *testing.T) {
+	site := newRecoverySite(t, "membership-v5.json")
+	before, signed := site.stopAtTheClosingMark(t, 3)
+	site.unblockHighWater(t)
+	if err := site.recoverAt(t, signed, time.Now().Add(48*time.Hour)); err != nil {
+		t.Fatalf("the same file did not finish the recovery: %v", err)
+	}
+	site.recovered(t, before, signed)
+}
+
+// THE DAEMON'S START SENDS THE CLOSING RECORD TOO, and it holds to the same order. It is refused while the mark cannot be
+// written. Once it can be, the daemon starts, sends the rest, and starts again.
+func TestTheDaemonStartsAgainAfterTheClosingHighWaterMarkFailed(t *testing.T) {
+	const history = 3
+	site := newRecoverySite(t, "membership-v5.json")
+	site.stopAtTheClosingMark(t, history)
+	if _, err := site.start(t); err == nil || !strings.Contains(err.Error(), ".high-water.tmp") {
+		t.Fatalf("a start that cannot write the .high-water mark = %v, want that failure", err)
+	}
+	site.unblockHighWater(t)
+	recorder := site.mustStart(t)
+	waitUntilShipped(t, recorder, history+3)
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.mustStart(t).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if events := site.events(t); len(events) != history+3 || events[history+2].Operation != "collector-behind" {
+		t.Fatalf("the journal holds %d events, want the recovery's two records and one collector-behind after the %d", len(events), history)
+	}
 }
 
 // A FINISHED STATEMENT IS SPENT. What the collector loses after the recovery is another loss, also when it is only the
