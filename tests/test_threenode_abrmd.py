@@ -462,6 +462,7 @@ class AbrmdSupervision(unittest.TestCase):
             return replacement
         self.c._abrmd_spawn = spawn
         self.c._abrmd_probe = lambda n: self.answers
+        self.c._sync_unserving = lambda name, since: None    # its sync serves: the gate's other half is tests/test_threenode_unit_restart.py's
         self.out = io.StringIO()
 
     def said(self, fn, *args):
