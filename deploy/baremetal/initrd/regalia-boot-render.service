@@ -65,4 +65,9 @@ RestrictAddressFamilies=AF_UNIX
 # allowlist: it starts after this unit, so after the disk's driver is there.
 LimitCORE=0
 UMask=0077
+# What the render waits for, it bounds itself: 30 s for the ESP's device (render.go), then 10 s in which a TPM that is
+# busy or does not answer is asked again (tpmretry.go). Past either it refuses with its one line. This timeout ends only a
+# start in which the kernel or the TPM holds a single request longer than that leaves room for.
+# No Restart=: the two units that require this one fail with its first failed start, and systemd would repeat a refusal
+# of the chain as readily as a busy TPM.
 TimeoutStartSec=90

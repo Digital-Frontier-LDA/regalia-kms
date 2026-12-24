@@ -210,6 +210,7 @@ func (f *renderFixture) env() renderEnv {
 			return f.tpm, func() {}, nil
 		},
 		sleep: func(d time.Duration) { f.slept += d },
+		now:   func() time.Time { return time.Unix(0, 0).Add(f.slept + f.spent) },
 		write: func(path string, data []byte) error {
 			f.nWrites++
 			if _, exists := f.writes[path]; exists {

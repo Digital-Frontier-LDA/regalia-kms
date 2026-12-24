@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -276,5 +277,42 @@ func TestTheTPMRetriesEndInsideTheUnitsTimeout(t *testing.T) {
 	// the bound is on the time, not only on the number of requests: after one this slow there is no other
 	if f := refused(15 * time.Second); f.slept != espWait {
 		t.Errorf("waited %s for another request after one of 15 s", f.slept-espWait)
+	}
+}
+
+// rawTPM answers every command with the same bytes, or the same error.
+type rawTPM struct {
+	response []byte
+	err      error
+}
+
+func (r rawTPM) Send([]byte) ([]byte, error) { return r.response, r.err }
+
+// The faults above are the test's own errors; these come through go-tpm, as the render meets them.
+func TestAFaultIsToldApartAsGoTPMGivesIt(t *testing.T) {
+	header := func(code tpm2.TPMRC) rawTPM {
+		return rawTPM{response: binary.BigEndian.AppendUint32([]byte{0x80, 0x01, 0, 0, 0, 10}, uint32(code))}
+	}
+	for name, c := range map[string]struct {
+		tpm       rawTPM
+		transient bool
+	}{
+		"TPM_RC_TESTING":                      {header(tpm2.TPMRCTesting), true},
+		"TPM_RC_YIELDED":                      {header(tpm2.TPMRCYielded), true},
+		"the kernel's time ran out":           {rawTPM{err: deviceError(syscall.ETIME)}, true},
+		"TPM_RC_HANDLE, the first handle":     {header(0x18b), false},
+		"TPM_RC_LOCKOUT":                      {header(tpm2.TPMRCLockout), false},
+		"an answer cut short in its header":   {rawTPM{response: []byte{0x80, 0x01, 0, 0, 0, 10}}, false},
+		"no bytes: go-tpm's retries are over": {rawTPM{}, false}, // on /dev/tpmrm0 after about 32 s, past the bound anyway
+	} {
+		t.Run(name, func(t *testing.T) {
+			nv := tpmNV{c.tpm}
+			if _, err := nv.Defined(); err == nil || transientTPM(err) != c.transient {
+				t.Errorf("the list of indices: %v, transient %t", err, !c.transient)
+			}
+			if _, _, _, err := nv.Public(membership.HighWaterIndex); err == nil || transientTPM(err) != c.transient {
+				t.Errorf("a public area: %v, transient %t", err, !c.transient)
+			}
+		})
 	}
 }
