@@ -88,12 +88,13 @@ func reconcilePositions(ctx context.Context, sink PositionedSink, events []Event
 	}
 	lost := head < shipped.Sequence
 	refusal := sameChain(ctx, sink, events, head, headHash)
+	authorization, unfinished := unfinishedRecovery(events)
 	switch {
 	case refusal != nil:
 	case lost && certificateChanged(sink, shipped):
 		refusal = errCertificateChanged(sink, shipped, head)
-	case unfinishedRecovery(events):
-		return fmt.Errorf("a collector recovery was authorized at event %d and is not finished (the collector holds %d): run regalia-kms -recover-collector again with the same signed file, whose content is also in that event", sequenceOf(events), head)
+	case unfinished:
+		return fmt.Errorf("a collector recovery was authorized at event %d and is not finished (the collector holds %d): run regalia-kms -recover-collector again with the same signed file, whose content is also in that event", authorization.Sequence, head)
 	case lost && head > 0:
 		refusal = fmt.Errorf("local shipped mark records sequence %d but the collector committed only through %d — a mark ahead of the collector means that it lost events it had confirmed, or that the mark was forged. %s", shipped.Sequence, head, ownerStep)
 	case head == 0:
@@ -218,10 +219,11 @@ func errCertificateChanged(sink Sink, shipped highWaterMark, head uint64) error 
 	return fmt.Errorf("the client certificate changed: our mark records sequence %d as acknowledged under certificate %s, and the collector holds %d under the current one, %s. The events are filed under the old certificate: hand it over to the new one first (deploy/baremetal/AUDIT-COLLECTOR.md, 4.3). Nothing was sent, and no statement is signed for this case: it would split the stream for good", shipped.Sequence, shipped.ClientCertSHA256, head, clientCertificateOf(sink))
 }
 
-// unfinishedRecovery reports whether the journal ends with an authorization whose sending did not finish.
-// Until it does the daemon stays out: one event sent would otherwise make the case look like ordinary lag.
-func unfinishedRecovery(events []Event) bool {
-	return len(events) > 0 && events[len(events)-1].Operation == CollectorRecoveryAuthorizedOperation
+// unfinishedRecovery is the authorization that no collector-recovered follows, if there is one, whatever other records came
+// after it. Until it is finished the daemon stays out: one event sent would otherwise make the case look like ordinary lag.
+func unfinishedRecovery(events []Event) (authorization Event, unfinished bool) {
+	authorization, finished, ok := LastCollectorAuthorization(events)
+	return authorization, ok && !finished
 }
 
 func sequenceOf(events []Event) uint64 {

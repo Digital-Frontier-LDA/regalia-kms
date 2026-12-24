@@ -156,8 +156,9 @@ func (shipper *shipper) run() {
 		if err == nil {
 			shipper.pending = shipper.pending[1:]
 			shipper.shipped = head.Sequence
-			// Losing this write is safe: the next start replays one extra event and
-			// the collector dedupes it on the unchanged Idempotency-Key.
+			// If this write is lost, the next start replays one extra event and the collector dedupes it on the
+			// unchanged Idempotency-Key. But the mark then says less than the collector confirmed, so if the
+			// collector loses that event too, it reads as ordinary lag (ReconcileContinuity).
 			_ = writeShippedMark(shipper.path, highWaterMark{Sequence: head.Sequence, Hash: head.Hash, ClientCertSHA256: clientCertificateOf(shipper.sink)})
 			backoff = minShipBackoff
 			shipper.signalLocked()

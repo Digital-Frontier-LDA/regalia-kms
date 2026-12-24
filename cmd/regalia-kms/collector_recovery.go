@@ -42,8 +42,8 @@ const (
 )
 
 // errCollectorRecoveryUnfinished: the authorization is in the journal and the sending stopped. The same command, with
-// the same file, goes on from there.
-var errCollectorRecoveryUnfinished = errors.New("the recovery is authorized and recorded, but not finished: run the same command again with the same file")
+// the same file, goes on from there, unless the collector lost events again.
+var errCollectorRecoveryUnfinished = errors.New("the recovery is authorized and recorded, but not finished")
 
 // effectiveUID is os.Geteuid; a variable so a test can be another user.
 var effectiveUID = os.Geteuid
@@ -239,9 +239,9 @@ func recoverCollector(ctx context.Context, settings config.Config, signedPath st
 		return err
 	}
 	content := membership.Canonical(signed)
-	authorization, finished, ok := audit.LastCollectorAuthorization(events)
+	authorization, _, ok := audit.LastCollectorAuthorization(events)
 	if ok && sameDocument(authorization.Detail, content) {
-		if err := requireResumable(statement, authorization, finished, position, events); err != nil {
+		if err := requireResumable(statement, authorization, position, events); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "this statement is already recorded, at event %d: going on from event %d\n", authorization.Sequence, position.CollectorSequence+1)
@@ -261,7 +261,11 @@ func recoverCollector(ctx context.Context, settings config.Config, signedPath st
 		fmt.Fprintf(out, "recorded the owner's authorization at event %d\n", position.JournalSequence+1)
 	}
 	if err := audit.FinishCollectorRecovery(ctx, settings.AuditJournalPath, step.sink, settings.Site, digests); err != nil {
-		return fmt.Errorf("%w: %w", errCollectorRecoveryUnfinished, err)
+		next := "run the same command again with the same file"
+		if errors.Is(err, audit.ErrCollectorLostAgain) {
+			next = "this file does not finish it"
+		}
+		return fmt.Errorf("%w: %s: %w", errCollectorRecoveryUnfinished, next, err)
 	}
 	fmt.Fprintln(out, "the collector holds the whole journal: start the daemon")
 	return nil
@@ -388,9 +392,10 @@ func sameDocument(recorded json.RawMessage, content []byte) bool {
 	return err == nil && string(membership.Canonical(document)) == string(content)
 }
 
-// requireResumable holds an interrupted recovery to its own record: the statement signed exactly the history before
-// it, and the collector stands on our chain (ReadCollectorPosition), no earlier than where the owner was told it stood.
-func requireResumable(statement map[string]any, authorization audit.Event, finished bool, position audit.CollectorPosition, events []audit.Event) error {
+// requireResumable holds a recorded recovery to its own record: the statement signed exactly the history before it, and
+// the collector stands on our chain (ReadCollectorPosition), no earlier than where the owner was told it stood, or than
+// what it confirmed since (RequireRecoveryFloor). So a finished one is spent as soon as the collector loses an event.
+func requireResumable(statement map[string]any, authorization audit.Event, position audit.CollectorPosition, events []audit.Event) error {
 	if statement["journal_sequence"] != any(decimal(authorization.Sequence-1)) || statement["journal_hash"] != any(authorization.PreviousHash) {
 		return errors.New("the recorded statement was not signed over the history before it")
 	}
@@ -401,15 +406,7 @@ func requireResumable(statement map[string]any, authorization audit.Event, finis
 	if held > 0 && statement["collector_hash"] != any(events[held-1].Hash) {
 		return errors.New("the statement's collector_hash is not our event's")
 	}
-	// Once the collector has confirmed the authorization itself, a collector without it lost data again: another
-	// loss, for another statement.
-	if finished || position.ShippedSequence >= authorization.Sequence {
-		held = authorization.Sequence
-	}
-	if position.CollectorSequence < held {
-		return fmt.Errorf("the collector holds %d events but held %d before: it lost events again, and that needs a new request", position.CollectorSequence, held)
-	}
-	return nil
+	return audit.RequireRecoveryFloor(position, events)
 }
 
 // runCollectorRecovery is the two flags: exactly one path is set.

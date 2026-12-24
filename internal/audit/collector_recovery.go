@@ -30,6 +30,10 @@ const (
 	collectorRecoveredSchema   = "regalia.collector-recovered/v1"
 )
 
+// ErrCollectorLostAgain: the collector lost events that the recorded statement does not cover, so the recovery does not go on
+// with it.
+var ErrCollectorLostAgain = errors.New("it lost events again, and that needs a new request")
+
 // RecordDigests are the digests every audit record carries: the custody manifest, the purpose policy and
 // the RBAC policy that are configured.
 type RecordDigests struct {
@@ -47,7 +51,7 @@ type CollectorPosition struct {
 	// .shipped mark was written under; "" when it is not known.
 	ClientCertSHA256         string
 	PreviousClientCertSHA256 string
-	// Unfinished: the journal ends with an authorization whose sending did not finish.
+	// Unfinished: the journal holds an authorization with no collector-recovered after it.
 	Unfinished bool
 }
 
@@ -80,10 +84,11 @@ func ReadCollectorPosition(ctx context.Context, journalPath string, sink Positio
 	if head < shipped.Sequence && certificateChanged(sink, shipped) {
 		return CollectorPosition{}, nil, errCertificateChanged(sink, shipped, head)
 	}
+	_, unfinished := unfinishedRecovery(events)
 	position := CollectorPosition{
 		JournalSequence: sequenceOf(events), ShippedSequence: shipped.Sequence, CollectorSequence: head, CollectorHash: headHash,
 		ClientCertSHA256: clientCertificateOf(sink), PreviousClientCertSHA256: shipped.ClientCertSHA256,
-		Unfinished: unfinishedRecovery(events),
+		Unfinished: unfinished,
 	}
 	if len(events) > 0 {
 		position.JournalHash = events[len(events)-1].Hash
@@ -160,17 +165,53 @@ func AuthorizeCollectorRecovery(journalPath string, digests RecordDigests, signe
 	return appendRecoveryRecord(journalPath, CollectorRecoveryAuthorizedOperation, "authorized", digests, signed)
 }
 
-// LastCollectorAuthorization is the authorization the journal ends with, if it does: its last event, or the one
-// before a collector-recovered record (finished is then true).
+// LastCollectorAuthorization is the authorization the journal still stands on: the last one, if no collector-recovered
+// follows it, whatever else does (another offline command adds its own records), or if collector-recovered is the
+// journal's last event (finished is then true). Once the journal goes on after that, the authorization is history.
 func LastCollectorAuthorization(events []Event) (authorization Event, finished, ok bool) {
 	last := len(events) - 1
-	if last >= 1 && events[last].Operation == CollectorRecoveredOperation {
-		last, finished = last-1, true
+	for i := last; i >= 0; i-- {
+		switch events[i].Operation {
+		case CollectorRecoveredOperation:
+			if i != last {
+				return Event{}, false, false
+			}
+			finished = true
+		case CollectorRecoveryAuthorizedOperation:
+			return events[i], finished, true
+		}
 	}
-	if last < 0 || events[last].Operation != CollectorRecoveryAuthorizedOperation {
-		return Event{}, false, false
+	return Event{}, false, false
+}
+
+// RequireRecoveryFloor refuses to go on with a recorded recovery when the collector ends before its floor: the position
+// the owner signed or, once the collector confirmed the authorization, everything it confirmed since. That is our mark,
+// and collector-recovered is written only after every event before it was confirmed. A collector that ends lower lost
+// something the owner did not sign for. The position and the events are one ReadCollectorPosition's.
+func RequireRecoveryFloor(position CollectorPosition, events []Event) error {
+	authorization, finished, ok := LastCollectorAuthorization(events)
+	if !ok {
+		return errors.New("the journal holds no authorized collector recovery to go on with: nothing was sent")
 	}
-	return events[last], finished, true
+	var recorded struct {
+		Recovery struct {
+			CollectorSequence *uint64 `json:"collector_sequence"`
+		} `json:"recovery"`
+	}
+	if err := json.Unmarshal(authorization.Detail, &recorded); err != nil || recorded.Recovery.CollectorSequence == nil {
+		return fmt.Errorf("the authorization at event %d names no collector_sequence: nothing was sent", authorization.Sequence)
+	}
+	floor := *recorded.Recovery.CollectorSequence
+	if position.ShippedSequence >= authorization.Sequence {
+		floor = position.ShippedSequence
+	}
+	if finished {
+		floor = max(floor, position.JournalSequence-1)
+	}
+	if position.CollectorSequence < floor {
+		return fmt.Errorf("the collector holds %d events but held %d before: %w", position.CollectorSequence, floor, ErrCollectorLostAgain)
+	}
+	return nil
 }
 
 // FinishCollectorRecovery sends every event the collector lacks, the authorization included, in order and each one
@@ -183,7 +224,7 @@ func FinishCollectorRecovery(ctx context.Context, journalPath string, sink Posit
 	}
 	authorization, finished, ok := LastCollectorAuthorization(events)
 	if !ok {
-		return errors.New("the journal does not end with an authorized collector recovery: nothing was sent")
+		return errors.New("the journal holds no authorized collector recovery to go on with: nothing was sent")
 	}
 	if err := sendMissing(ctx, journalPath, sink, site); err != nil {
 		return err
@@ -206,10 +247,14 @@ func FinishCollectorRecovery(ctx context.Context, journalPath string, sink Posit
 }
 
 // sendMissing sends the events after the collector's last one, in order, stops at the first that is not
-// acknowledged, and moves the .shipped mark only once the collector says it holds the journal's last event.
+// acknowledged, and moves the .shipped mark only once the collector says it holds the journal's last event. It holds the
+// position it reads to the recovery's floor, each time: the collector can lose events between two sendings.
 func sendMissing(ctx context.Context, journalPath string, sink PositionedSink, site string) error {
 	position, events, err := ReadCollectorPosition(ctx, journalPath, sink, site)
 	if err != nil {
+		return err
+	}
+	if err := RequireRecoveryFloor(position, events); err != nil {
 		return err
 	}
 	for _, event := range events[position.CollectorSequence:] {
