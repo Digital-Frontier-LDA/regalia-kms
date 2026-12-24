@@ -1,0 +1,25 @@
+{
+ "schema": "regalia.enrol-boot-vectors/v1",
+ "cases": [
+  {"name":"nothing written","esp":[],"nv":[],"boot":"pre-genesis"},
+  {"name":"empty directories","esp":["loader/credentials/","EFI/regalia/"],"nv":[],"boot":"pre-genesis"},
+  {"name":"the site document being written, beside the credentials","esp":["loader/.regalia.site.cred.enrol-new"],"nv":[],"boot":"pre-genesis"},
+  {"name":"the site document being written, among the credentials","esp":["loader/credentials/.regalia.site.cred.enrol-new"],"nv":[],"boot":"refused-before-prompt"},
+  {"name":"the chain being written","esp":["EFI/regalia/.membership.json.enrol-new"],"nv":[],"boot":"pre-genesis"},
+  {"name":"an index that is not the anchor's","esp":[],"nv":["0x150001c"],"boot":"pre-genesis"},
+  {"name":"the site document alone","esp":["loader/credentials/regalia.site.cred"],"nv":[],"boot":"recovery-key"},
+  {"name":"the site document, the chain being written","esp":["loader/credentials/regalia.site.cred","EFI/regalia/.membership.json.enrol-new"],"nv":[],"boot":"recovery-key"},
+  {"name":"the site document and the chain","esp":["loader/credentials/regalia.site.cred","EFI/regalia/membership.json"],"nv":[],"boot":"recovery-key"},
+  {"name":"the site document, the chain and one sealed credential","esp":["loader/credentials/regalia.site.cred","EFI/regalia/membership.json","loader/credentials/regalia.unlock-local.cred"],"nv":[],"boot":"recovery-key"},
+  {"name":"every boot file, no anchor","esp":["loader/credentials/regalia.site.cred","EFI/regalia/membership.json","loader/credentials/regalia.unlock-local.cred","loader/credentials/regalia.wg-boot-key.cred"],"nv":[],"boot":"recovery-key"},
+  {"name":"every boot file, half an anchor","esp":["loader/credentials/regalia.site.cred","EFI/regalia/membership.json","loader/credentials/regalia.unlock-local.cred","loader/credentials/regalia.wg-boot-key.cred"],"nv":["0x1500016"],"boot":"recovery-key"},
+  {"name":"every boot file and the anchor","esp":["loader/credentials/regalia.site.cred","EFI/regalia/membership.json","loader/credentials/regalia.unlock-local.cred","loader/credentials/regalia.wg-boot-key.cred"],"nv":["0x1500016","0x1500017","0x150001a","0x150001b"],"boot":"recovery-key"},
+  {"name":"half an anchor alone","esp":[],"nv":["0x1500016"],"boot":"refused-before-prompt"},
+  {"name":"the anchor alone","esp":[],"nv":["0x1500016","0x1500017","0x150001a","0x150001b"],"boot":"refused-before-prompt"},
+  {"name":"the chain alone","esp":["EFI/regalia/membership.json"],"nv":[],"boot":"refused-before-prompt"},
+  {"name":"the anchor and one sealed credential","esp":["loader/credentials/regalia.unlock-local.cred"],"nv":["0x1500016","0x1500017","0x150001a","0x150001b"],"boot":"refused-by-generator"},
+  {"name":"the anchor and both sealed credentials","esp":["loader/credentials/regalia.unlock-local.cred","loader/credentials/regalia.wg-boot-key.cred"],"nv":["0x1500016","0x1500017","0x150001a","0x150001b"],"boot":"refused-by-generator"},
+  {"name":"the anchor, the sealed credentials and the chain","esp":["EFI/regalia/membership.json","loader/credentials/regalia.unlock-local.cred","loader/credentials/regalia.wg-boot-key.cred"],"nv":["0x1500016","0x1500017","0x150001a","0x150001b"],"boot":"refused-by-generator"},
+  {"name":"a sealed credential alone","esp":["loader/credentials/regalia.unlock-local.cred"],"nv":[],"boot":"refused-by-generator"}
+ ]
+}

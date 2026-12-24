@@ -196,6 +196,47 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class FirstEspFiles(unittest.TestCase):
+    """regalia-kms-u3zp: the one way to the ESP for a chain no TPM anchor vouches for, open only while there is none."""
+    setUp, anchor_to = EspFiles.setUp, EspFiles.anchor_to
+
+    def fresh(self):
+        tpm = hbt.FakeTpm()
+        return tpm, m.HighWater("0x1500016", run=tpm)
+
+    def test_before_any_anchor_they_are_what_esp_files_gives_after_it(self):
+        envelopes = chain(hbt.manifest(), hbt.manifest(c="QUARANTINED"))
+        _, none = self.fresh()
+        with self.assertRaises(m.Refused):                                    # esp_files keeps its refusal
+            bootcreds.esp_files(self.cfg, envelopes, self.root, DEVICE, none)
+        first = bootcreds.first_esp_files(self.cfg, envelopes, self.root, DEVICE, none)
+        self.anchor_to(envelopes)
+        self.assertEqual(first, bootcreds.esp_files(self.cfg, envelopes, self.root, DEVICE, self.anchor))
+
+    def test_any_part_of_an_anchor_closes_it(self):
+        for index in self.anchor._indices():
+            with self.subTest(index):
+                tpm, partial = self.fresh()
+                tpm.nv[index] = [0, None, 8]
+                with self.assertRaisesRegex(m.Refused, "holds a membership anchor"):
+                    bootcreds.first_esp_files(self.cfg, chain(hbt.manifest()), self.root, DEVICE, partial)
+
+    def test_a_tpm_that_does_not_answer_is_not_one_without_an_anchor(self):
+        tpm, anchor = self.fresh()
+        tpm.broken = True
+        with self.assertRaisesRegex(m.Refused, "the TPM does not answer"):
+            bootcreds.first_esp_files(self.cfg, chain(hbt.manifest()), self.root, DEVICE, anchor)
+
+    def test_the_chain_is_still_verified_and_must_still_render(self):
+        _, anchor = self.fresh()
+        good = chain(hbt.manifest())
+        for label, envelopes, root in (("another root", good, hbt.pub(hbt.OTHER)), ("no chain", [], self.root),
+                                       ("a repeated epoch", good + good, self.root),
+                                       ("no peer left", chain(hbt.manifest(), hbt.manifest(b="RETIRED", c="REVOKED_STOLEN")), self.root)):
+            with self.subTest(label), self.assertRaises(m.Refused):
+                bootcreds.first_esp_files(self.cfg, envelopes, root, DEVICE, anchor)
+
+
 class SiteDocument(unittest.TestCase):
     """regalia.site: what the initrd needs of the site configuration (B3), measured, read back strictly."""
 
