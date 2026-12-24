@@ -39,7 +39,7 @@ installer reads it (what each check reads, below). What the production path itse
 - **An image the root did not approve.** Enrolment seals nothing to an image whose PCR 11 and three signing keys are
   not in the root-signed measurements (`enrol.py:2178-2188`); a peer gives no disk share for a quote outside the
   approved sets (`attest.py:614-626`); an update stops on a host running an unapproved image (`update.py:89-92`);
-  and the host probe fails an unapproved usrhash (`os_probe.py:1292-1294`).
+  and the host probe fails an unapproved usrhash (`os_probe.py:1437-1439`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
   pins another root than the `--root-key` given (`uki.py:1124-1125`, `1399-1400`). Booted, it accepts only a chain
   signed by its own root (`cmd/regalia-unlock/render.go:217`, `248`), so a production chain is refused.
@@ -47,7 +47,7 @@ installer reads it (what each check reads, below). What the production path itse
   the firmware's check, not this repository's. The probe requires the recorded certificate in db
   (`host_probe.py:514-517`), but does not flag an extra one: never append the TEST certificate on a production host.
 - **Staging content.** A production build that holds any of it is refused (`imagevariant.py:112-123`, run by
-  `build-rootfs.sh:631-632`), and a host that runs it fails `sshd_absent` (`os_probe.py:1482-1508`).
+  `build-rootfs.sh:631-632`), and a host that runs it fails `sshd_absent` (`os_probe.py:1627-1653`).
 
 **`install-host.sh` refuses this set, on three independent grounds, before anything is written.** Its first
 input is the set's marker, the manifest given as `--manifest`: a marker that says `"test_only": true` installs
@@ -736,7 +736,7 @@ journalctl -b -g 'verity' --no-pager
 ```
 
 *[findmnt is a standard tool.]* Expected, one line each: `/` from `tmpfs`, `/usr` from `/dev/mapper/usr` (the
-verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:5094-5095`), `/var` from
+verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:5153-5154`), `/var` from
 `/dev/mapper/root`; the journald/veritysetup lines name the root hash, and it equals the set's usrhash
 (section 1.5).
 *Duration:* 2 min. *STOP:* `/usr` is not a dm-verity mapping, or the hash differs from the manifest — the

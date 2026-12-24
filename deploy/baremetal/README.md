@@ -360,15 +360,15 @@ A login at each console, and its session at the audit collector, are part of the
   login also leaves the PIN latch set: after its return it needs the fresh lease **and** an operator's
   PIN-block reset, as any failed login does. This holds for every key the daemon serves: the HSM's, a
   YubiKey's PIV slots and its OpenPGP applet; the daemon refuses to start with a provider that cannot
-  wait. Measured: `kms_runtime_admission_required`. It reads the configuration file named after `-config` on the
-  running daemon's command line (`/proc/<MainPID>/cmdline`), so it needs `regalia-kms` running and fails while the
-  service is stopped; the unit's `ExecStart=` must name the same file. That file says `"required"`;
-  `"disabled-for-lab"` fails it; and `regalia-admission.service` runs as the user that configuration names, not
-  root, with `NoNewPrivileges=yes` and no capability, as the kernel reports for its running process. **What
-  this control cannot see** (regalia-kms-36aj): the file is read when the probe runs, not as the daemon loaded
-  it; which `-config` the daemon takes is decided by its own flag parsing, not by the probe; and the unit's
-  `-config` is compared as the unit's printed command splits it, so a value holding a space is compared only
-  up to that space.
+  wait. Measured: `kms_runtime_admission_required`, on the configuration the running `regalia-kms` loaded; it fails
+  while the service is stopped. The daemon's command line must be exactly `/usr/sbin/regalia-kms -config P`, the unit's
+  `ExecStart=` that program with those words, and `P` a plain absolute path that leads to itself or to this host's own
+  file for it on `/var`. That file must be older, by mtime and ctime, than the start systemd recorded for the process:
+  after any change, restart the service. It says `"required"`; `"disabled-for-lab"` fails it; and
+  `regalia-admission.service` runs as the user it names, not root, with `NoNewPrivileges=yes` and no capability, as the
+  kernel reports for its process. **Not seen:** file times or mounts root forged, a clock stepped back since the start,
+  quoting in `ExecStart=`, which systemd's print drops, and a directory on the path renamed into place after the start (root only; regalia-kms-7n7r). A clock stepped back between the file's last change and the
+  start fails a sound host until the service is restarted at a later time than the file's.
 - **Authenticated time (`authtime.py`; the unit is NOT BUILT yet, #80).** Every expiry here (a
   heartbeat's, a lease's) is judged against the clock, so the clock itself must be vouched for. It counts
   as authenticated only while chrony is synchronised to **NTS** sources, **at least two of which agree**
@@ -466,12 +466,12 @@ PKCS#11 module locks its PIV backend out (measured, regalia#541).
 - One host's YubiKeys then serve PIV only, not the OpenPGP applet through OpenSC
   (`deploy/opensc/yubikey-openpgp.conf` asks OpenSC to drive the card; this asks it not to).
 
-Measured: `kms_opensc_leaves_piv_cards`, on the same configuration file as `kms_runtime_admission_required`
-(the one named after `-config` on the running daemon's command line, which the unit must name too; so it also
-needs `regalia-kms` running, fails while the service is stopped, and has the same blind spots, listed there):
+Measured: `kms_opensc_leaves_piv_cards`, on the same configuration as `kms_runtime_admission_required`, read with the
+same checks and the same limits (so it too fails while `regalia-kms` is stopped, and after a change to the file until
+the service is restarted):
 when that file names both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries `OPENSC_CONF`, and
 in that file the block `opensc-pkcs11.so` reads, `app opensc-pkcs11` if there is one and else
-`app default`, has an `ignored_readers` entry naming a YubiKey's reader). The block and the statement
+`app default`, has an `ignored_readers` entry naming a YubiKey's reader. The block and the statement
 are chosen as OpenSC chooses them, and a file that is not well formed (braces that do not balance,
 a list not ended by `;`) fails the control rather than being guessed at. An `EnvironmentFile=` on
 the unit fails it too: what it sets is not seen.

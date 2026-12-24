@@ -33,19 +33,24 @@ and the KMS unit's sandbox (#61):
 
 and that the daemon needs a runtime lease to serve (#74):
 
-  kms_runtime_admission_required  the configuration file named after -config in the running daemon's
-                              /proc/<MainPID>/cmdline (so the check needs regalia-kms running; the unit's
-                              ExecStart -config must name the same file) judges admissions against regalia-sync's chain
-                              (membership_chain_path, #432) and states "runtime_admission": "required" with its
-                              admission file, the lease service's user, this node's ID and the boot
-                              session file. "disabled-for-lab" is a lab setting: a host carrying it is not
-                              commissioned. And the lease service is not root (#191): regalia-admission.service
-                              runs as that user (User=, NoNewPrivileges=yes, an empty capability bounding
-                              set), and the kernel reports its running main process's real, effective,
-                              saved and filesystem uids as that user's, none of them 0. What it cannot see
-                              (regalia-kms-36aj): the file is read now, not as the daemon loaded it; the
-                              daemon's own flag parsing decides which -config it takes; and the unit's -config
-                              is compared as its printed command splits it, up to a space inside the value
+  kms_runtime_admission_required  the configuration the running daemon loaded (daemon_config, below) judges
+                              admissions against regalia-sync's chain (membership_chain_path, #432) and
+                              states "runtime_admission": "required" with its admission file, the lease
+                              service's user, this node's ID and the boot session file. "disabled-for-lab"
+                              is a lab setting: a host carrying it is not commissioned. And the lease
+                              service is not root (#191): regalia-admission.service runs as that user
+                              (User=, NoNewPrivileges=yes, an empty capability bounding set), and the
+                              kernel reports its running main process's real, effective, saved and
+                              filesystem uids as that user's, none of them 0.
+                              Which configuration that is, is settled by shape, not by parsing flags as the
+                              daemon would: its command line is exactly /usr/sbin/regalia-kms -config P, and
+                              the unit's one ExecStart command is that program with those same words. The
+                              process is read twice, around the file, and must be one program image of one
+                              process. P leads to itself or to this host's own /var file for it (hostpaths),
+                              and that file's mtime and ctime are before the start systemd recorded for the
+                              process. A stopped service fails. What it cannot see: file times or mounts
+                              forged by root, a clock stepped back since the start, and quoting in the
+                              unit's ExecStart, which systemd's print drops
 
 and that the daemon's two token backends do not lock each other out (regalia#541):
 
@@ -110,6 +115,7 @@ regalia-kms-r1s.12). Administration goes through the console or the iLO and the 
 Standard library only, but for the membership chain's verification (Host.approved_usrhashes), which needs cryptography.
 """
 import collections
+import datetime
 import errno
 import hashlib
 import json
@@ -185,6 +191,11 @@ PCSCD_SOCKET = "/run/pcscd/pcscd.comm"
 # A pcscd client is identified by the binary its pid runs, not by the name ss prints: a process
 # name is whatever the process set it to.
 ALLOWED_TOKEN_CLIENT_EXES = ("/usr/sbin/regalia-kms",)
+
+
+# Which file a path held, and when it last changed. The kernel sets ctime on every change of the content, the owner, the
+# mode or the name, and no call sets it back.
+FileStamp = collections.namedtuple("FileStamp", "device inode mtime_ns ctime_ns")
 
 
 class Host:
@@ -270,9 +281,21 @@ class Host:
         accepted = measurements.validate(document).get(cfg["node_id"], [])
         return manifest["policy_version"], {entry[attest.USR_KEY] for entry in accepted if attest.USR_KEY in entry}
 
+    def realpath(self, path):
+        return os.path.realpath(path)
 
-def unit_properties(host, *names, service=SERVICE):
-    rc, out = host.run(["systemctl", "show", service, "-p", ",".join(names)])
+    def file_stamp(self, path):
+        """The FileStamp of the file at path, or None when it cannot be read. Not named stat: host_probe.Host has a stat of
+        its own that answers (uid, gid, mode), and the production host is that class."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return FileStamp(st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def unit_properties(host, *names, service=SERVICE, options=()):
+    rc, out = host.run(["systemctl", "show", service, "-p", ",".join(names), *options])
     props = {}
     for line in out.splitlines():
         key, _, value = line.partition("=")
@@ -482,55 +505,169 @@ def _exec_start_record(value):
         # a closed record is the whole value: a second command after it, even one this read could not
         # parse, means what runs is not one command
         return None, "has more than one ExecStart command, so what it starts cannot be read"
+    if not words or fields[0] != "path=" + words[0]:
+        # argv[0] is only a name (ExecStart=@ sets it apart from the program): path= is what systemd runs
+        return None, "ExecStart runs a program that its own first word does not name, so its words do not say what runs"
     return words, ""
 
 
-def _config_paths(argv):
-    """The -config values in a command's words, the four spellings the daemon takes: "-config X",
-    "--config X", "-config=X", "--config=X"."""
-    paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
-    paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
-    return paths
+DAEMON_WORDS = (ALLOWED_TOKEN_CLIENT_EXES[0], "-config")    # and then P: the daemon's whole command line
+
+# What is read of one running process, before and after its configuration is. auxv is what tells two program images apart:
+# the kernel writes it at every execve, with that image's own randomised addresses (kernel.randomize_va_space=2 is in
+# SYSCTL_BASELINE), so it changes even when the same binary is executed again with the same words. The start time does not:
+# an execve keeps it, and it tells one process from another that was given the same pid.
+ProcessImage = collections.namedtuple("ProcessImage", "cmdline auxv ticks exe")
+PROCESS_IMAGE_READS = ProcessImage("command line", "program image (auxv)", "start time", "binary")
 
 
-def _running_command(host):
-    """The running daemon and its own command line: (pid, words, "") or (None, None, why). MainPID, then
-    /proc/<pid>/cmdline — the argv the kernel kept for the process, NUL-separated, so a word the daemon
-    was given is one word, space or no — then /proc/<pid>/exe, which must be the daemon's binary (a
-    process name is whatever a process set it to, and an unreadable binary identifies nothing), then
-    MainPID again: the two reads must agree, or a daemon restarted between them would let one process's
-    command line be judged under another process's identity. A service that is not running fails
-    closed: what its unit would start is not what runs, and this check needs regalia-kms running."""
-    pid = main_pid(host)
+def _process_start_ticks(host, pid):
+    """The running process's start time, the clock ticks the kernel dated it in (field 22 of
+    /proc/<pid>/stat), or None when it cannot be read."""
+    text = host.read(f"/proc/{pid}/stat") or ""
+    tail = text.rsplit(")", 1)
+    if len(tail) != 2:
+        return None
+    fields = tail[1].split()
+    # the comm in parentheses is field 2; the field after the last ) is numbered from 3
+    return fields[19] if len(fields) >= 20 and fields[19].isdigit() else None
+
+
+def _process_image(host, pid):
+    return ProcessImage(host.read_bytes(f"/proc/{pid}/cmdline"), host.read_bytes(f"/proc/{pid}/auxv"),
+                        _process_start_ticks(host, pid), host.readlink(f"/proc/{pid}/exe"))
+
+
+def _systemd_time_ns(text):
+    """A `systemctl show --timestamp=us+utc` time ("Sat 2025-11-29 07:06:41.250000 UTC") in nanoseconds since the
+    epoch, or None for anything else: a time without its microseconds would be up to a second early."""
+    found = re.fullmatch(r"[A-Z][a-z]{2} ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}) UTC", text)
+    if not found:
+        return None
+    try:
+        moment = datetime.datetime.strptime(found.group(1), "%Y-%m-%d %H:%M:%S.%f")
+    except ValueError:
+        return None
+    return (moment - datetime.datetime(1970, 1, 1)) // datetime.timedelta(microseconds=1) * 1000
+
+
+def _main_process(host):
+    """(pid, started) of the unit's main process: the pid, None when it is not running, and the time systemd started
+    it, in nanoseconds since the epoch, None when systemd does not say. One reply carries both, so they are one
+    process's. systemd takes that time just before it forks the process, so it is never later than the daemon's read
+    of its configuration; and it is the clock's reading then, as a file's times are. A start worked out from
+    /proc/stat's btime is neither: btime is in whole seconds, up to one early, and moves when the clock is stepped."""
+    _, props = unit_properties(host, "MainPID", "ExecMainStartTimestamp", options=("--timestamp=us+utc",))
+    pid = props.get("MainPID", "")
+    if not pid.isdigit() or pid == "0":
+        return None, None
+    return pid, _systemd_time_ns(props.get("ExecMainStartTimestamp", ""))
+
+
+def _running_daemon(host):
+    """The running daemon as first read: (pid, started, image, words, "") or (None, None, None, None, why). The words are
+    its command line's, AS BYTES from the kernel, which keeps each word NUL-terminated: a word that held a space is one
+    word. The binary must be the daemon's as a live path (a process name is whatever a process set it to, an unreadable
+    binary identifies nothing, and a deleted one is not the one the image installs). A service that is not running fails
+    closed: what its unit would start is not what runs."""
+    def refused(why):
+        return None, None, None, None, why
+    pid, started = _main_process(host)
     if pid is None:
-        return None, None, f"{SERVICE} is not running, so the -config its daemon runs with cannot be read (this check needs regalia-kms running)"
-    # As bytes, decoded with surrogateescape: a text read would replace an undecodable byte with U+FFFD (two
-    # different words could read alike) and translate a \r; this keeps each word exactly as the kernel holds it.
-    raw = host.read_bytes(f"/proc/{pid}/cmdline")
-    if raw is None:
-        return None, None, f"the running daemon's command line (/proc/{pid}/cmdline) cannot be read, so its -config cannot be read"
-    cmdline = raw.decode("utf-8", "surrogateescape")
-    words = cmdline.split("\x00")
-    if words and words[-1] == "":
+        return refused(f"{SERVICE} is not running, so its configuration cannot be read (this check needs regalia-kms running: "
+                       "a stopped service names no command line and the controls that read it, including "
+                       "kms_opensc_leaves_piv_cards, fail while it is stopped)")
+    if started is None:
+        return refused(f"systemd does not say to the microsecond when it started the running daemon (pid {pid}, "
+                       "ExecMainStartTimestamp), so whether its configuration changed since cannot be read")
+    image = _process_image(host, pid)
+    if image.cmdline is None:
+        return refused(f"the running daemon's command line (/proc/{pid}/cmdline) cannot be read, so its configuration cannot be read")
+    # Decoded strictly: a text read would replace an undecodable byte with U+FFFD (two different words could read
+    # alike) and translate a \r. A word that is not UTF-8 is refused outright, named as bytes.
+    try:
+        words = image.cmdline.decode("utf-8").split("\x00")
+    except UnicodeDecodeError:
+        return refused(f"the running daemon's command line is not UTF-8 ({image.cmdline!r}), so its words cannot be read")
+    if words[-1] == "":
         words = words[:-1]    # the final NUL ends the last word; it is not itself a word
-    exe = host.readlink(f"/proc/{pid}/exe")
-    if exe not in ALLOWED_TOKEN_CLIENT_EXES:
-        return None, None, f"the running process (pid {pid}) runs {exe or 'an unreadable binary'}, not {ALLOWED_TOKEN_CLIENT_EXES[0]}: the daemon cannot be identified"
-    again = main_pid(host)
+    if not image.auxv or image.ticks is None:
+        return refused(f"/proc/{pid}/auxv or the start time in /proc/{pid}/stat cannot be read, so the running daemon cannot be "
+                       "told from another program or process that takes its pid")
+    if image.exe not in ALLOWED_TOKEN_CLIENT_EXES:
+        return refused(f"the running process (pid {pid}) runs {image.exe or 'an unreadable binary'}, not {ALLOWED_TOKEN_CLIENT_EXES[0]} "
+                       "as a live path: the daemon cannot be identified (a deleted binary is not the one the image installs)")
+    return pid, started, image, words, ""
+
+
+def _still_the_same(host, pid, started, image):
+    """Empty when the daemon read again is the one read first, else why not: a restart moves MainPID or systemd's start time,
+    a process that took over the pid has another start time, and an execve, whatever it runs, another auxv. So all that was
+    read between the two reads was read of one program image of one process."""
+    again, started_again = _main_process(host)
     if again != pid:
-        return None, None, (f"MainPID moved from {pid} to {again} between the two reads: the command line could be one daemon's and the "
-                            "identity another's, so the configuration that runs cannot be said")
-    return pid, words, ""
+        return (f"MainPID moved from {pid} to {again} between the two reads: the command line could be one daemon's and the "
+                "identity another's, so the configuration that runs cannot be said")
+    changed = ["start systemd recorded"] if started_again != started else []
+    changed += [name for name, was, now in zip(PROCESS_IMAGE_READS, image, _process_image(host, pid)) if was != now]
+    if changed:
+        return (f"the running daemon's {' and '.join(changed)} changed between the two reads (pid {pid}): what was read could be "
+                "one program's and the identity another's, so the configuration that runs cannot be said")
+    return ""
+
+
+def _config_path(words):
+    """The P of a daemon command line: the path the shape DAEMON_WORDS + (P,) names, or (None, why).
+    Anything else refuses. Go's flag package stops at "--" and at the first word that is no flag, so a -config found
+    by searching the words may be one the daemon never took: it would then run on its built-in defaults."""
+    if len(words) != 3 or tuple(words[:2]) != DAEMON_WORDS:
+        return None, (f"is not started with exactly the words {' '.join(DAEMON_WORDS)} P (command line: "
+                      f"{' '.join(words) or 'unreadable'})")
+    path = words[2]
+    if not path.startswith("/"):
+        return None, f"is not started with an absolute -config file (command line: {' '.join(words)})"
+    # isprintable is False for every control, format and separator character but the plain space, which is the
+    # separator of the unit's print: a path holding one cannot be compared with what the unit says.
+    if any(c == " " or not c.isprintable() for c in path):
+        return None, f"names a -config file with whitespace or a control character that the print cannot say (command line: {' '.join(words)!r})"
+    if ".." in path.split("/"):
+        return None, f"names a -config file with a .. component (command line: {' '.join(words)})"
+    return path, ""
+
+
+def _config_file(host, path):
+    """The file `path` leads to: (file, "") or (None, why). On the image /etc/regalia-kms is a link to this host's own
+    directory on /var, made at every boot, so links are followed, but only there: a link turned to an older file
+    elsewhere would show that file's times, all before the daemon's start."""
+    from deploy.baremetal import hostpaths
+    names = [path]
+    try:
+        names.append(hostpaths.persistent(path))
+    except hostpaths.NotPerHost:
+        pass
+    real = host.realpath(path)
+    if real not in names:
+        return None, f"the daemon's configuration {path} leads to {real}, not to {' or '.join(names)}: what the daemon loaded cannot be said"
+    return real, ""
+
+
+def _seconds(ns):
+    return f"{ns // 10**9}.{ns % 10**9:09d}"
 
 
 def daemon_config(host):
-    """The configuration the daemon runs with: (config, path, "") or (None, None, why). The path is the
-    running process's own -config, word for word from /proc/<MainPID>/cmdline: the kernel keeps each word
-    the daemon was given, so a path with a space is one word, and systemd's space-joined print cannot
-    split it. The unit's ExecStart is still read by its shape — one closed record whose words round-trip
-    the print, exactly one absolute -config — and when the print is unambiguous its -config must be the
-    same file: a daemon running a file its unit would not start at the next boot is drifted, and a drift
-    fails; it does not pass."""
+    """The configuration the running daemon loaded: (config, path, "") or (None, None, why). Four things make
+    the file read here the one the daemon loaded, and any of them missing refuses:
+
+    - the daemon took this -config: its command line is exactly /usr/sbin/regalia-kms -config P (_config_path),
+      so there is no other word for its flag parser to stop at or to prefer;
+    - the unit starts the same: its one ExecStart command is that program with those same words, every one of
+      them, so a word that held a space (printed as two) never passes for a shorter one. The print does not
+      show quoting: a unit that quotes two of the three words as one prints the same;
+    - one program: the process is read before and after the file, and is the same image of the same process;
+    - the content is what was loaded: the file P leads to is P or this host's own file for it, is unchanged
+      while it is read, and was last changed before systemd started the process. A time equal to the start is
+      refused: the kernel rounds a file's times down, so such a change came at the start or after it."""
     rc, props = unit_properties(host, "ExecStart", "LoadState")
     if props.get("LoadState") != "loaded":
         return None, None, f"{SERVICE} is not loaded"
@@ -540,23 +677,31 @@ def daemon_config(host):
     argv, why = _exec_start_record(props.get("ExecStart", ""))
     if argv is None:
         return None, None, f"{SERVICE} {why} (ExecStart: {props.get('ExecStart', '')!r})"
-    unit_paths = _config_paths(argv)
-    if len(unit_paths) != 1 or not unit_paths[0].startswith("/"):
-        return None, None, f"{SERVICE} is not started with exactly one absolute -config file (ExecStart: {' '.join(argv) or 'unreadable'})"
-    pid, words, why = _running_command(host)
+    pid, started, image, words, why = _running_daemon(host)
     if pid is None:
         return None, None, why
-    run_paths = _config_paths(words)
-    if len(run_paths) != 1 or not run_paths[0].startswith("/"):
-        return None, None, (f"the running daemon (pid {pid}) is not started with exactly one absolute -config file (cmdline: "
-                            f"{' '.join(words) or 'unreadable'})")
-    if run_paths[0] != unit_paths[0]:
-        return None, None, (f"the running daemon (pid {pid}) runs -config {run_paths[0]}, but {SERVICE} would start -config "
-                            f"{unit_paths[0]} at the next boot: the running daemon differs from what its unit starts (drift), so it does not pass")
-    path = run_paths[0]
-    text = host.read(path)
-    if text is None:
+    path, why = _config_path(words)
+    if path is None:
+        return None, None, f"the running daemon (pid {pid}) {why}"
+    if words != argv:
+        return None, None, (f"the running daemon (pid {pid}) runs {' '.join(words)}, but {SERVICE} would start {' '.join(argv)} "
+                            "at the next boot: the running daemon differs from what its unit starts (drift), so it does not pass")
+    real, why = _config_file(host, path)
+    if real is None:
+        return None, None, why
+    stamp = host.file_stamp(real)
+    text = host.read(real)
+    if stamp is None or text is None:
         return None, None, f"cannot read the daemon's configuration {path}"
+    for what, when in (("was modified", stamp.mtime_ns), ("had its status changed", stamp.ctime_ns)):
+        if when >= started:
+            return None, None, (f"the daemon's configuration {path} {what} at {_seconds(when)}, not before the daemon (pid {pid}) "
+                                f"started at {_seconds(started)}: the file is not what the daemon loaded (restart {SERVICE} to load it)")
+    if host.file_stamp(real) != stamp or host.realpath(path) != real:
+        return None, None, f"the daemon's configuration {path} changed while it was read"
+    why = _still_the_same(host, pid, started, image)
+    if why:
+        return None, None, why
     try:
         config = json.loads(text)
     except ValueError:
