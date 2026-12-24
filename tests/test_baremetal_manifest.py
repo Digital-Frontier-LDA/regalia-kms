@@ -1090,22 +1090,38 @@ class Genesis(unittest.TestCase):
         self.assertIn("is not the pinned root", err)
         self.assertEqual((self.asked, self.record()), ([], []))
 
-    def test_only_a_fresh_epoch_1_v5_manifest_is_a_genesis(self):
+    def test_the_offline_root_signs_a_v6_genesis_with_its_root_volumes_on_show(self):
+        """regalia-kms-8uuc: v6 is v5 and each node's root_volume, which the operator reads before the digest is typed."""
+        from tests.test_baremetal_membership_v6 import manifest6, nodes6, volume
+        self.first = manifest6(1, "", nodes6())
+        self.write(self.first)
+        code, err = self.run_genesis("--chain-out", self.paths["chain.json"])
+        self.assertEqual(code, 0, err)
+        with open(self.paths["chain.json"]) as f:
+            self.assertEqual(m.accept_chain(None, json.load(f), self.root)["schema"], "regalia.membership/v6")
+        for i in range(3):
+            self.assertIn(json.dumps(volume(i), sort_keys=True), self.out)
+
+    def test_only_a_fresh_epoch_1_v5_or_v6_manifest_is_a_genesis(self):
         """Refused by THIS rule, by its message: a well-formed v3 and v4 epoch 1 (no topology: dx7.2), and a well-formed
-        v5 epoch 2."""
+        v5 and v6 epoch 2."""
         from tests.test_baremetal_membership_v4 import manifest3
+        from tests.test_baremetal_membership_v6 import manifest6, nodes6
         v3 = manifest3(1, "", [{k: v for k, v in n.items() if k != "signing_key"} for n in self.nodes4()])
         m.validate(v3)                                                    # a well-formed manifest: only the schema is wrong
         v4 = self.manifest4(1, "", self.nodes4())
         m.validate(v4)
         later = self.manifest5(2, "cd" * 32, self.nodes4())
         m.validate(later)                                                 # a well-formed epoch 2: only "fresh" is wrong
-        for proposal in (v3, v4, later):
+        later6 = manifest6(2, "cd" * 32, nodes6())
+        m.validate(later6)
+        for proposal in (v3, v4, later, later6):
             with self.subTest(schema=proposal["schema"], epoch=proposal["epoch"]):
                 self.write(proposal)
                 code, err = self.run_genesis()
                 self.assertEqual(code, 2, err)
-                self.assertIn("the genesis is a fresh epoch-1 %s manifest with no prev_digest" % m.SCHEMA_V5, err)
+                self.assertIn("the genesis is a fresh epoch-1 regalia.membership/v5 or regalia.membership/v6 manifest with no "
+                              "prev_digest", err)
         # an epoch 1 naming a previous manifest is not even well-formed: validate's own rule refuses it first
         self.write(self.manifest5(1, "ab" * 32, self.nodes4()))
         self.assertIn("epoch 1 has no previous manifest", self.run_genesis()[1])

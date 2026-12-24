@@ -62,7 +62,7 @@ envelopes), verified from ROOT every time.
      signature that does not verify, or a record that cannot be written, leaves nothing but the refusal.
 
 GENESIS (`sign --genesis`, the first ceremony): there is no chain yet, so step 1 is replaced. The proposal must be
-a fresh epoch-1 manifest of the current schema (v5, with its topology) with no prev_digest, passing membership.validate and the
+a fresh epoch-1 manifest that names its topology (v5 or v6) with no prev_digest, passing membership.validate and the
 first-manifest rule; --chain and --expected-epoch are refused; only the offline root (--key-fd) signs it. At this
 one moment the pin vouches for itself (nothing earlier names the root), so before the epoch and digest the operator
 types the root key's FULL SHA-256 fingerprint, 64 hex, read from the ceremony's own record of the generated key and
@@ -698,8 +698,8 @@ def sign(chain, root, expected_epoch, candidate, signer_role, open_signer, confi
         require(chain == [] and expected_epoch is None and step is None, "the genesis takes no chain, no expected epoch and no "
                 "measurements step: nothing comes before it")
         membership.validate(candidate)
-        require(candidate["schema"] == membership.SCHEMA_V5 and candidate["epoch"] == 1 and candidate["prev_digest"] == "",
-                "the genesis is a fresh epoch-1 %s manifest with no prev_digest" % membership.SCHEMA_V5)
+        require(candidate["schema"] in membership.TOPOLOGY_SCHEMAS and candidate["epoch"] == 1 and candidate["prev_digest"] == "",
+                "the genesis is a fresh epoch-1 %s manifest with no prev_digest" % " or ".join(membership.TOPOLOGY_SCHEMAS))
         topology = candidate["topology"]                                                       # validate checked its shape
         require(topology["profile"] != membership.SINGLE_NODE
                 or hmac.compare_digest(topology["single_node_limits_sha256"], SINGLE_NODE_LIMITS_SHA256),
@@ -874,7 +874,7 @@ def _propose_genesis(args, root, confirm=None, say=print):
     require(typed == order, "the serials typed are not the owner cards above: nothing was written")
     _write_new(args.out, json.dumps(candidate, indent=2, sort_keys=True).encode() + b"\n")
     say("UNSIGNED genesis (epoch 1, %s, %s) written to %s, digest %s: `sign --genesis` it on the offline laptop"
-        % (membership.SCHEMA_V5, describe_topology(candidate["topology"]), args.out, membership.digest(candidate)))
+        % (candidate["schema"], describe_topology(candidate["topology"]), args.out, membership.digest(candidate)))
     return 0
 
 

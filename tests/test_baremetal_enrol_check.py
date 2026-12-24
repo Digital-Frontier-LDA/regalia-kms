@@ -114,6 +114,31 @@ class Check(unittest.TestCase):
         self.refused("a single-node manifest enrols its node at epoch 1, or as the replacement that follows the owner's revocation "
                      "of its only node, not at epoch 2", [self.envelope(first), self.envelope(second)])
 
+    def test_a_v6_manifest_is_refused_until_its_root_volume_is_compared(self):
+        """regalia-kms-8uuc: a v6 manifest says which volume is this host's root, and nothing here reads the disk's header yet. A
+        wrong one must not pass unnoticed, so the manifest is refused for that reason; the same one under v5 is the control. A
+        field that IS compared still gives its own reason."""
+        from tests import test_baremetal_membership_v4 as v4
+        from tests import test_baremetal_membership_v5 as v5
+        from tests import test_baremetal_membership_v6 as v6
+        mine = dict(hsm_serials=self.bundle["hsm_serials"], ek_name=self.bundle["ek_name"], ak_name=self.bundle["ak_name"],
+                    wg_service_pub=bytes(range(32)).hex(), wg_boot_pub=bytes(range(32, 64)).hex(), ssh_host_pub=self.bundle["ssh_host_pub"])
+        with open(self.d + "/bundle.json", "w") as f:
+            json.dump(dict(self.bundle, signing_key=v4.typed(v4.NODE_KEYS["a"])["key"]), f)
+        pv = measurements.version(self.document)
+        named = "names a root_volume for a, and its comparison with this host's disk is not built yet"
+        for name, control, man in (
+                ("one node", v5.single5(1, "", v4.nodes4(b="RETIRED", c="RETIRED"), policy_version=pv),
+                 v6.single6(1, "", v6.nodes6(b="RETIRED", c="RETIRED"), policy_version=pv)),
+                ("three nodes", v5.manifest5(1, "", v4.nodes4(), policy_version=pv), v6.manifest6(1, "", v6.nodes6(), policy_version=pv))):
+            with self.subTest(name):
+                for each in (control, man):
+                    each["nodes"][0].update(mine)
+                self.assertEqual(self.check(self.envelope(control)), control)
+                self.refused(named, self.envelope(man))
+                man["nodes"][0].update(ssh_host_pub="5b" * 32)
+                self.refused("the manifest's ssh_host_pub for a is not this host's", self.envelope(man))
+
     def sole_chain(self, gap=False, after=False, change=None):
         """regalia-kms-dx7.19: a single-node chain. Epoch 1: b alone. Epoch 2, the owner's quorum: b REVOKED_STOLEN. Epoch 3,
         root-signed: this host (d) enrolled, b kept as its tombstone. `gap`: a root-signed epoch between the revocation

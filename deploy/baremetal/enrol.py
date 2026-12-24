@@ -979,6 +979,10 @@ def check_manifest(directory, chain, root_key, typed, document, replace=None):
     require(sorted(node["hsm_serials"]) == sorted(bundle["hsm_serials"]),
             "the manifest's hsm_serials for %s (%s) are not this host's tokens (%s): the daemon would refuse to serve. Nothing was written"
             % (node_id, ", ".join(node["hsm_serials"]), ", ".join(bundle["hsm_serials"])))
+    # v6 (regalia-kms-8uuc): the bundle does not say which volume this host's root is, and nothing here reads the disk's header.
+    # A wrong root_volume must not pass unnoticed: refused until it is compared, as every field above is
+    require("root_volume" not in node, "the manifest names a root_volume for %s, and its comparison with this host's disk is not "
+            "built yet: a wrong one would pass unnoticed. Nothing was written" % node_id)
     try:
         measurements.bind(manifest, document)
     except membership.Refused as refusal:            # measurements raises the same class
