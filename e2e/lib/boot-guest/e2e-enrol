@@ -95,6 +95,18 @@ if [ -s /mnt/enrol/audit-ship.env ]; then
   install -m 0640 -o root -g regalia-audit-ship /mnt/enrol/audit-ship-client.key /var/lib/regalia-etc/regalia/audit-ship/client.key
   install -m 0644 /mnt/enrol/audit-ship.env /var/lib/regalia-etc/regalia/audit-ship.env
 fi
+# THE KMS DAEMON'S OWN FILES (regalia-kms-srke.1), when the enrolment disk carries them: its configuration and the
+# custody manifest it names, at their /var names (/etc/regalia-kms links to /var/lib/regalia-etc/regalia-kms,
+# 00-regalia-etc.tmpfiles.conf; the unit's -config reads the /etc names, and the daemon's AppArmor profile holds
+# the allow on the link's target, deploy/baremetal/apparmor/usr.sbin.regalia-kms). A TEST set, minimal and valid:
+# a loopback listener with no token, no TLS and no fencing (the daemon serves its health and refuses every
+# operation, the posture of an unconfigured host), and a manifest whose one binding is planned (no hardware)
+if [ -s /mnt/enrol/regalia-kms-config.json ]; then
+  install -D -m 0640 -o root -g regalia-kms /mnt/enrol/regalia-kms-config.json /var/lib/regalia-etc/regalia-kms/config.json
+fi
+if [ -s /mnt/enrol/regalia-kms-manifest.json ]; then
+  install -D -m 0640 -o root -g regalia-kms /mnt/enrol/regalia-kms-manifest.json /var/lib/regalia-etc/regalia-kms/manifest.json
+fi
 # (a TEST value, sealed as seal-hsm-pin.sh seals a PIN: to this TPM and host key, PCR 7, under its credential's name)
 if [ -s /mnt/enrol/kms-e2e.pin ]; then
   systemd-creds encrypt --with-key=host+tpm2 --tpm2-pcrs=7 --name=e2e.pin /mnt/enrol/kms-e2e.pin \
