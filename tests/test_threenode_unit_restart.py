@@ -7,8 +7,9 @@ lease from the peers and the fixture counted the node as recovered.
 Three things are held here:
 - Restarted: a sync restarted as the fixture's unit says answers its peers again;
 - EveryUnit: every long-running unit the fixture starts restarts as the installed unit it stands for does;
-- Gate: a node's recovery from a broker restart does not count until its own sync serves again, and a sync that nothing will
-  start again is named at once.
+- Gate: a node's recovery from a broker restart does not count until its own sync serves again; a sync that nothing will
+  start again is named at once, whatever the node's admission says, and one that does not serve within a bound is named then;
+- Restarts: a sync or admission that systemd restarted on a node whose broker did not die fails the run.
 
 No systemd, root, swtpm or tpm2-abrmd is needed: the REAL node.main, Sync.run, pull round, store and unlock listener run in a
 child process on loopback, over a fake TPM whose route can be cut, and Unit below restarts the child by the Restart= the
@@ -233,23 +234,19 @@ class Restarted(unittest.TestCase):
         self.assertEqual((again, codes), (False, [2]))
 
 
-class EveryUnit(unittest.TestCase):
-    """Each unit the fixture leaves running on a node, or to be triggered there, against the installed unit it stands for. The
-    commands are those of the fixture's own start(), _ship_start() and _audit_start()."""
-    STANDS_FOR = {"sync": ("sync",), "admission": ("admission",), "wg-watch": ("wg-apply",), "esp-watch": ("esp-advance",),
-                  "ship-sync": ("audit-ship@", "sync"), "ship-admission": ("audit-ship@", "admission"),
-                  "ship-esp-advances": ("audit-ship@", "esp-advances")}
-    # shorter than the installed unit's 15 s, so that the fixture's 60 s wait for the anchor holds several retries (_esp_watch)
-    ON_PURPOSE = {"esp-watch": {"RestartSec": "2s"}}
-    WAITED_FOR = {"boot-session", "wg-apply"}          # run once at start: the fixture waits for each and raises when it fails
+class Started(unittest.TestCase):
+    """The fixture's own start(), _ship_start(), _audit_start() and stop() on a node, every command they run kept in `ran`.
+    `restarted`: {unit: what systemd says of its restarts}."""
 
     def setUp(self):
         self.work = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.work, True)
-        self.ran, self.shipper = [], ""
+        self.ran, self.shipper, self.restarted = [], "", {}
 
         def sh(*argv, **kw):
             self.ran.append(argv)
+            if argv[:2] == ("systemctl", "show") and argv[-1] == "NRestarts":
+                return subprocess.CompletedProcess(argv, 0, "NRestarts=%s\n" % self.restarted.get(argv[2], 0), "")
             said = "active\n" if argv[:3] == ("systemctl", "is-active", threenode.COLLECTOR_UNIT) else \
                 self.shipper if argv[:2] == ("systemctl", "is-active") else ""
             return subprocess.CompletedProcess(argv, 0, said, "")
@@ -267,6 +264,16 @@ class EveryUnit(unittest.TestCase):
         for directory in (n.state, n.run / "admission", n.log, n.admission_log, c.esp("a")):
             directory.mkdir(parents=True, exist_ok=True)
         (n.state / node.PUBLISHED).write_text("[]")
+
+
+class EveryUnit(Started):
+    """Each unit the fixture leaves running on a node, or to be triggered there, against the installed unit it stands for."""
+    STANDS_FOR = {"sync": ("sync",), "admission": ("admission",), "wg-watch": ("wg-apply",), "esp-watch": ("esp-advance",),
+                  "ship-sync": ("audit-ship@", "sync"), "ship-admission": ("audit-ship@", "admission"),
+                  "ship-esp-advances": ("audit-ship@", "esp-advances")}
+    # shorter than the installed unit's 15 s, so that the fixture's 60 s wait for the anchor holds several retries (_esp_watch)
+    ON_PURPOSE = {"esp-watch": {"RestartSec": "2s"}}
+    WAITED_FOR = {"boot-session", "wg-apply"}          # run once at start: the fixture waits for each and raises when it fails
 
     def units(self):
         """{unit, less the node's prefix: its systemd-run command}, for all that start() starts on a."""
@@ -337,20 +344,106 @@ class EveryUnit(unittest.TestCase):
         self.assertLess(did.index("stop"), did.index("systemd-run"))
 
 
+class Restarts(Started):
+    """systemd starts a sync or an admission that ended again, so a run no longer fails for want of it: stop() reads how often
+    it did before the units are gone. Only a broker that died, or a scenario that said so, explains a restart."""
+
+    def ran_with(self, restarted, before=lambda: None, during=lambda: None):
+        """a started, `during` it, and stopped after systemd restarted its units so often. Returns (what was said, what the
+        report at close raised, or None)."""
+        before()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.c.start("a", ("sync", "wg-apply", "admission"))
+            during()
+            self.restarted = {self.c.unit("a", service): times for service, times in restarted.items()}
+            self.c.stop("a", power=None)
+            try:
+                self.c.abrmd_report()
+                failure = None
+            except RuntimeError as raised:
+                failure = str(raised)
+        return out.getvalue(), failure
+
+    def died(self, name):
+        self.c.__dict__.setdefault("abrmd_evidence", []).append({"node": name, "death": "%s's tpm2-abrmd died while its TPM ran" % name})
+
+    def test_one_that_nothing_explains_fails_the_run(self):
+        for service in ("sync", "admission"):
+            with self.subTest(service):
+                self.setUp()
+                said, failure = self.ran_with({service: 2})
+                self.assertRegex(said, "e2e3: FAIL a's %s was restarted 2 time" % service)
+                self.assertRegex(failure or "", "a's %s was restarted 2 time" % service)
+
+    def test_they_are_read_before_the_units_are_gone(self):
+        """The units are --collect: once stopped, nothing remembers how often they were restarted."""
+        self.ran_with({})
+        for service in ("sync", "admission"):
+            unit = self.c.unit("a", service)
+            did = [argv[1] for argv in self.ran if argv[0] == "systemctl" and unit in argv]
+            self.assertIn("show", did)
+            self.assertLess(did.index("show"), did.index("stop"))
+
+    def test_none_is_said_and_no_failure(self):
+        said, failure = self.ran_with({})
+        self.assertRegex(said, "a stops; .*sync 0, admission 0")
+        self.assertIsNone(failure)
+
+    def test_a_broker_that_died_since_its_start_explains_it(self):
+        said, failure = self.ran_with({"sync": 1}, during=lambda: self.died("a"))
+        self.assertRegex(said, "a stops; .*sync 1, admission 0")
+        self.assertNotIn("FAIL", said)
+        self.assertIsNone(failure)
+
+    def test_another_node_s_broker_or_an_earlier_death_does_not(self):
+        for what, how in (("another node's", {"during": lambda: self.died("b")}), ("before its start", {"before": lambda: self.died("a")})):
+            with self.subTest(what):
+                self.setUp()
+                _, failure = self.ran_with({"sync": 1}, **how)
+                self.assertRegex(failure or "", "a's sync was restarted 1 time")
+
+    def test_a_count_that_cannot_be_read_is_not_none(self):
+        _, failure = self.ran_with({"sync": "?"})
+        self.assertRegex(failure or "", "a's sync .*could not be read")
+
+    def test_one_the_scenario_expects_is_said_until_the_node_stops(self):
+        self.assertTrue(hasattr(self.c, "expect_restarts"), "a scenario cannot say that it expects a restart")
+        said, failure = self.ran_with({"sync": 3}, before=lambda: self.c.expect_restarts("a", "its anchor is gone"))
+        self.assertRegex(said, "a stops; .*sync 3, admission 0.*expected: its anchor is gone")
+        self.assertIsNone(failure)
+        _, failure = self.ran_with({"sync": 3})                    # its next start: expected no more
+        self.assertRegex(failure or "", "a's sync was restarted 3 time")
+
+    def test_the_only_scenario_that_expects_one_says_so_before_the_start(self):
+        """three-node-reanchor's step 5: b's sync refuses its undefined anchor, and its unit starts it again, until it is stopped."""
+        sources = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / "e2e").glob("*.py")}
+        self.assertEqual({name for name, source in sources.items() if ".expect_restarts(" in source}, {"three-node-reanchor.py"})
+        step = sources["three-node-reanchor.py"].split('header("5  ', 1)[1].split("header(", 1)[0]
+        self.assertLess(step.index("cluster.expect_restarts(b, "), step.index("cluster.start(b, SERVICES)"))
+
+
+class Asked(AssertionError):
+    """unlock() went past its gate, to the node's own initrd and the peers."""
+
+
 class Gate(unittest.TestCase):
     """What a's recovery from a tpm2-abrmd restart waits for: a fresh admission, which is a CLIENT of its peers, and its own
-    sync, which serves them. Every test here starts from a fresh, live admission."""
+    sync, which serves them. Every test here starts from a fresh, live admission, 30 s after the restart."""
     LISTENING = ("10.89.0.1:7443", "[fd00::1]:7444")
     GONE = "a's sync is not running after its broker restart"
+    # its unit's RestartSec=, the time between two rounds, a round with both peers silent (each asked twice, 10 s each time),
+    # and 30 s for the process to start and for the round's own TPM work
+    BOUND = 5 + 10 + 2 * 2 * 10 + 30
 
     def setUp(self):
         self.work = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.work, True)
         self.c = c = abrmd.cluster(self.work)
         self.n = n = c.nodes["a"]
-        self.since = time.time() - 30
+        self.since, self.mono = time.time() - 30, time.monotonic() - 30
         c.services["a"] = ("sync", "wg-apply", "admission")
-        c._sync_expected = {"a": 1.0}                                                  # as start() leaves it
+        c._sync_expected = {"a": self.mono - 1000}                                     # as start() leaves it
         c._abrmd_pending = {"a": self.since}
         c.abrmd_evidence = [{"node": "a", "death": "a's tpm2-abrmd died while its TPM ran"}]
         for directory in (n.dir / "etc", n.state, n.admission, n.run / "admission"):
@@ -365,6 +458,8 @@ class Gate(unittest.TestCase):
         def sh(*argv, **kw):
             if argv == ("systemctl", "is-active", "e2e3-a-sync"):
                 said = self.state
+            elif argv == ("systemctl", "show", "e2e3-a-sync", "-p", "NRestarts"):
+                said = "NRestarts=0\n"
             elif argv[:4] == ("ip", "netns", "exec", "e2e3-a"):
                 said = "".join("LISTEN 0 100 %s 0.0.0.0:*\n" % address for address in self.listening)
             else:
@@ -388,6 +483,29 @@ class Gate(unittest.TestCase):
     def said(self, fn, *args):
         with contextlib.redirect_stdout(self.out):
             return fn(*args)
+
+    def at(self, after):
+        """The fixture's clocks, `after` seconds past the broker's restart (`self.after`, which a test may move on)."""
+        self.after = after
+        return unittest.mock.patch.multiple(threenode.time, time=lambda: self.since + self.after, monotonic=lambda: self.mono + self.after)
+
+    def look(self, after):
+        with self.at(after):
+            return self.said(self.c.recovery_pending, "a")
+
+    def admitted(self, at):
+        for path in (self.n.run / "admission" / "admission.json", self.n.admission / "lease.json"):
+            os.utime(path, (at, at))
+
+    def unlock_b(self):
+        """unlock() of b up to where it would ask its peers: Asked, with what a's sync was then in `self.found`."""
+        self.found = []
+
+        def ask(name, what):
+            self.found.append(self.state)
+            raise Asked("unlock() went on to ask its peers while a's sync was %s" % self.state)
+        self.c.loops, self.c._initrd_only = {"b": "/dev/none"}, ask
+        self.said(self.c.unlock, "b")
 
     def test_it_counts_once_sync_serves(self):
         self.assertIs(self.said(self.c.recovery_pending, "a"), False)
@@ -451,18 +569,194 @@ class Gate(unittest.TestCase):
         (self.n.state / "heartbeat-watch.json").unlink()
         self.assertIs(self.said(self.c.recovery_pending, "a"), True)
 
-    def test_a_sync_the_fixture_stops_itself_is_not_a_loss(self):
-        """stop() ends the units, then clears the node's services; the supervisor's look may fall between the two."""
-        self.c.member, self.c.tool_trails, looked = (lambda name: self.c.nodes[name]), {}, []
+    def stopped(self, power, meanwhile=lambda: None):
+        """The fixture's own stop() of a, its sync `self.state` until its unit is stopped; `meanwhile` once it is."""
+        c, asked = self.c, threenode.sh
+        c.member, c.tool_trails, c.time, c._authtime_halt = (lambda name: c.nodes[name]), {}, {"a": True}, (lambda name: None)
+        c.power_cycle = lambda name, orderly: c._abrmd_power_off(c.nodes[name])
 
         def sh(*argv, **kw):
-            if argv[:2] == ("systemctl", "stop") and argv[2] == "e2e3-a-wg-apply":      # admission and sync are stopped by now
-                looked.append(self.c.recovery_pending("a"))
-            return subprocess.CompletedProcess(argv, 0, "inactive" if argv[1] == "is-active" else "", "")
+            if argv[:2] == ("systemctl", "is-active") or argv[-2:] == ("ss", "-Hltn"):
+                return asked(*argv, **kw)
+            if argv[:3] == ("systemctl", "stop", "e2e3-a-sync"):
+                self.state = "inactive"
+            if argv[:3] == ("systemctl", "stop", "e2e3-a-wg-apply"):                    # admission and sync are stopped by now
+                meanwhile()
+            return subprocess.CompletedProcess(argv, 0, "NRestarts=0\n" if argv[:2] == ("systemctl", "show") else "", "")
         with unittest.mock.patch.object(threenode, "sh", sh):
-            self.said(self.c.stop, "a", None)
+            self.said(c.stop, "a", power)
+
+    def test_a_sync_the_fixture_stops_itself_is_not_a_loss(self):
+        """stop() ends the units, then clears the node's services; the supervisor's look may fall between the two."""
+        looked = []
+        self.stopped(None, lambda: looked.append(self.c.recovery_pending("a")))
         self.assertEqual(looked, [True])
         self.assertNotIn("FAIL", self.out.getvalue())
+
+    def test_a_sync_a_scenario_stops_by_hand_is_not_a_loss_meanwhile(self):
+        """one-node's step 4 stops a's sync, and nothing else, to see its admission refuse; the broker may die just then."""
+        self.assertTrue(hasattr(self.c, "sync_down"), "a scenario cannot say that it stops a node's sync itself")
+        self.admitted(self.since - 60)
+        self.state = "inactive"
+        with self.c.sync_down("a"):
+            self.assertIs(self.look(500), True)
+        self.assertNotIn("FAIL", self.out.getvalue())
+        self.assertIs(self.look(500), True)                         # back, says the scenario: from here on it is one
+        self.assertIn("e2e3: FAIL " + self.GONE, self.out.getvalue())
+
+    # ---- a loss, whatever the node's admission says ----
+
+    def test_a_lost_sync_is_named_with_no_fresh_admission(self):
+        """A lone survivor, both its peers off, and a single node whose sync is its only issuer can take no fresh lease: exactly
+        the nodes whose sync the others, or the node itself, wait for."""
+        for what, mesh in (("a lone survivor", {"sync_port": 7444}), ("a single node", None)):
+            with self.subTest(what):
+                self.setUp()
+                self.site(mesh)
+                self.admitted(self.since - 60)
+                self.state = "inactive"
+                self.assertIs(self.said(self.c.recovery_pending, "a"), True)
+                self.assertIn("e2e3: FAIL " + self.GONE, self.out.getvalue())
+                with self.assertRaisesRegex(threenode.RecoveryPending, self.GONE):
+                    self.unlock_b()
+                with self.assertRaisesRegex(RuntimeError, self.GONE):
+                    self.said(self.c.abrmd_report)
+
+    def test_a_node_that_runs_no_admission_waits_for_its_sync(self):
+        """three-node-netns starts sync and wg-apply only."""
+        for path in (self.n.run / "admission" / "admission.json", self.n.admission / "lease.json"):
+            path.unlink()
+        self.c.services["a"], self.state = ("sync", "wg-apply"), "activating"
+        self.assertIs(self.said(self.c.recovery_pending, "a"), True)
+        self.state = "active"
+        self.assertIs(self.said(self.c.recovery_pending, "a"), False)
+        self.assertIn("a's recovery from its tpm2-abrmd restart counted", self.out.getvalue())
+        self.said(self.c.abrmd_report)
+
+    def test_a_power_cycle_drops_no_loss(self):
+        """The power cycle ends the pending recovery: a sync that was gone by then, and not looked at yet, is looked at first."""
+        self.admitted(self.since - 60)
+        self.state = "inactive"
+        self.stopped("cycle")
+        self.assertEqual(self.c._abrmd_pending, {})
+        self.assertRegex(self.out.getvalue(), "a powered off .*its sync was lost")
+        with self.assertRaisesRegex(RuntimeError, self.GONE):
+            self.said(self.c.abrmd_report)
+
+    def test_a_power_cycle_during_its_restart_is_no_loss(self):
+        self.admitted(self.since - 60)
+        self.state = "activating"
+        self.stopped("cycle")
+        self.assertEqual(self.c._abrmd_pending, {})
+        self.assertNotIn("FAIL", self.out.getvalue())
+        self.said(self.c.abrmd_report)
+
+    # ---- the bound ----
+
+    def test_the_bound_is_a_restart_and_a_round(self):
+        self.assertTrue(hasattr(self.c, "sync_recovery_s"), "the wait for a sync has no bound")
+        self.assertEqual((installed("sync")["RestartSec"], node.sync.DEADLINE), ("5s", 10))
+        self.assertEqual(self.c.sync_recovery_s(), self.BOUND)
+        self.assertLess(self.BOUND, 120)                            # the shortest wait a scenario gives a node's lease after a start
+
+    def test_a_sync_that_does_not_serve_by_the_bound_is_lost(self):
+        """Its unit never ends: crash-looping it is active, then activating; hung it stays active."""
+        served = (self.since + 12, self.LISTENING)
+        for what, states, (at, listening), words in (
+                ("crash-looping", ("active", "activating"), (self.since - 5, self.LISTENING), "a's sync "),
+                ("its state cannot be read", ("", ""), served, "a's sync is not running .*unknown"),
+                ("active, not listening", ("active", "active"), (served[0], ()), "a's sync is not listening on .*7443 and 7444"),
+                ("listening, no round since", ("active", "active"), (self.since - 5, self.LISTENING), "a's sync has finished no round")):
+            for fresh in (True, False):
+                with self.subTest(what, fresh_admission=fresh):
+                    self.setUp()
+                    self.listening = listening
+                    self.round(at)
+                    self.admitted(self.since + (10 if fresh else -60))
+                    for after in range(1, self.BOUND):
+                        self.state = states[after % 2]
+                        self.assertIs(self.look(after), True)
+                    self.assertNotIn("FAIL", self.out.getvalue())
+                    for after in (self.BOUND + 1, self.BOUND + 2):
+                        self.state = states[after % 2]
+                        self.assertIs(self.look(after), True)
+                    self.assertEqual(self.out.getvalue().count("e2e3: FAIL a's sync "), 1, self.out.getvalue())
+                    with self.at(self.BOUND + 3), self.assertRaisesRegex(threenode.RecoveryPending, words):
+                        self.unlock_b()
+                    self.c._abrmd_pending.clear()                   # a power cycle later: the run still fails
+                    with self.assertRaisesRegex(RuntimeError, words):
+                        self.said(self.c.abrmd_report)
+
+    def test_an_automatic_restart_within_the_bound_is_never_a_loss(self):
+        """The slowest one there is: sync ends, its unit waits out RestartSec= ("activating", a queued restart too), it listens,
+        and its first round waits for two silent peers, twice each. Looked at every second."""
+        self.admitted(self.since - 60)
+        self.round(self.since - 5)
+        for after in range(60):
+            self.state = "activating" if 1 <= after < 7 else "active"
+            self.listening = self.LISTENING if after == 0 or after >= 10 else ()
+            if after == 50:
+                self.round(self.since + after)
+            if after == 55:
+                self.admitted(self.since + after)
+            self.assertIs(self.look(after), after < 55, "%d s after the restart" % after)
+        self.assertNotIn("FAIL", self.out.getvalue())
+        self.said(self.c.abrmd_report)
+
+    def test_the_bound_runs_from_when_its_sync_last_served(self):
+        """A lone survivor waits for its admission as long as its peers are off. Its sync, served since, may be restarted later."""
+        self.admitted(self.since - 60)
+        self.assertIs(self.look(599), True)
+        self.state = "activating"
+        self.assertIs(self.look(600), True)
+        self.assertNotIn("FAIL", self.out.getvalue())
+        self.assertIs(self.look(599 + self.BOUND + 1), True)
+        self.assertIn("e2e3: FAIL " + self.GONE, self.out.getvalue())
+
+    def test_and_from_its_own_start(self):
+        """A node whose services were stopped with the recovery pending, and started again long after the broker's restart."""
+        self.c._sync_expected["a"], self.state = self.mono + 580, "activating"
+        self.assertIs(self.look(600), True)
+        self.assertNotIn("FAIL", self.out.getvalue())
+        self.assertIs(self.look(580 + self.BOUND + 1), True)
+        self.assertIn("e2e3: FAIL " + self.GONE, self.out.getvalue())
+
+    def test_a_refusal_the_scenario_expects_is_not_a_loss(self):
+        self.assertTrue(hasattr(self.c, "expect_restarts"), "a scenario cannot say that it expects a restart")
+        self.c.expect_restarts("a", "its anchor is gone")
+        self.state = "activating"
+        self.assertIs(self.look(500), True)
+        self.assertNotIn("FAIL", self.out.getvalue())
+
+    # ---- an unlock that needs the node as a peer ----
+
+    def test_an_unlock_waits_for_a_peer_s_sync_to_serve_again(self):
+        self.state = "activating"
+
+        def sleep(seconds):
+            self.after += seconds
+            if self.after >= 40:
+                self.state = "active"
+        with self.at(30), unittest.mock.patch.object(threenode.time, "sleep", sleep), self.assertRaises(Asked):
+            self.unlock_b()
+        self.assertEqual(self.found, ["active"], "its peers were asked while a's sync could not answer")
+
+    def test_and_is_refused_once_the_bound_has_passed(self):
+        self.state = "activating"
+
+        def sleep(seconds):
+            self.after += seconds
+            self.assertLess(self.after, 2 * self.BOUND, "it waits without a bound")
+        with self.at(30), unittest.mock.patch.object(threenode.time, "sleep", sleep), \
+                self.assertRaisesRegex(threenode.RecoveryPending, "unlock.. for b: " + self.GONE):
+            self.unlock_b()
+
+    def test_it_does_not_wait_for_a_peer_s_admission(self):
+        """A lone survivor whose sync serves gives the keys: its own lease waits for the nodes it unlocks."""
+        self.admitted(self.since - 60)
+        with self.at(30), unittest.mock.patch.object(threenode.time, "sleep", side_effect=AssertionError("it waited")), \
+                self.assertRaises(Asked):
+            self.unlock_b()
 
     def test_a_sync_not_started_yet_is_not_a_loss(self):
         """A node started again after a crash of its services: its last admission is still live, its sync not yet started."""

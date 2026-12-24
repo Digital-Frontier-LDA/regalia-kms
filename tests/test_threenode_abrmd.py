@@ -890,8 +890,20 @@ class AbrmdSupervision(unittest.TestCase):
         deaths.assert_called_once_with(c.abrmd_evidence, self.work.name)
         self.assertIn("e2e3: fixture tpm2-abrmd deaths in this scenario", self.out.getvalue())
 
-    def test_a_node_running_no_admission_is_not_gated_and_its_restart_is_said(self):
+    def test_a_node_running_only_sync_is_gated_on_its_sync(self):
+        """regalia-kms-b4l: three-node-netns runs no admission. Its nodes' syncs lose the broker as any other's do."""
         self.c.services["b"] = ("sync", "wg-apply")
+        self.c._sync_unserving = lambda name, since: ("b's sync is not running", False)
+        self.said(self.c.supervise_abrmd, "b")
+        self.assertIn("b", self.c.__dict__.get("_abrmd_pending", {}))
+        with self.assertRaisesRegex(threenode.RecoveryPending, "b's sync is not running"):
+            self.said(self.c.lease, "b")
+        self.c._sync_unserving = lambda name, since: None
+        self.assertIs(self.said(self.c.recovery_pending, "b"), False)
+        self.said(self.c.abrmd_report)
+
+    def test_a_node_running_no_admission_is_not_gated_and_its_restart_is_said(self):
+        self.c.services["b"] = ("wg-apply",)
         evidence = self.said(self.c.supervise_abrmd, "b")
         self.assertEqual(self.c.__dict__.get("_abrmd_pending", {}), {})
         self.assertIn("no admission runs on b", evidence["outcome"])
