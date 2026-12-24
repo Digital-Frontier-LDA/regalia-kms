@@ -154,7 +154,7 @@ Not counted (false positives checked and left out):
 | `e2e/lib/threenode.py:2353` | b | activation_signers {threshold 2, parties nodes}: cannot be met with one node; needs threshold 1 (and a decision whether one node may activate alone) or floor(N/2)+1 |
 | | | *2026-12-24 (0a32a901): built: under `single-node` the fixture's genesis comes from `_single_node_genesis()`, with threshold 1. The cited line is now the multi-node one.* |
 | `internal/admission/admission.go:503-508` | b | ModeRecovery`: "this daemon has no stateless-only gate yet: it serves nothing". An N=1 node can only serve under a peer lease (impossible) or recovery (refused), so today it serves nothing. |
-| | | *2026-12-24 (36a36c62, 748e6f91): mode `single` is built: the daemon can serve at N=1 under the node's own lease, in CI only. An installed node gets no lease yet, so it does not serve (regalia-kms-2kmi). The quoted refusal still holds for mode `recovery`.* |
+| | | *2026-12-24 (36a36c62, 748e6f91): mode `single` is built: the daemon can serve at N=1 under the node's own lease, in CI only. An installed node gets its lease once the steps after enrolment are done (README section 9a), and serves once an audit collector is configured (regalia-kms-2kmi). The quoted refusal still holds for mode `recovery`.* |
 | `internal/opstate/state_epoch.go:461-482` | b | a lone survivor "needs every other node quarantined, revoked or retired". At N=1 `loose` and `must` are empty, so the survivor check passes vacuously. What the fence evidence (lines 484-487) means with no other nodes is undefined. |
 | | | *2026-12-24 (36a36c62): a survivor authorization is now refused first under `single-node`, so the vacuous pass is not reached.* |
 | `LIMITATIONS.md:222` | b | Admission v3 mode: lease (a peer's lease) or recovery (the owner's survivor authorization). Today, at N=1 there is no peer lease, so the node would be permanently in recovery, which "the daemon serves nothing in" (line 230). The design adds a third mode, `single`, under a self-issued lease (design 4.3, dx7.3). |
@@ -229,7 +229,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/heartbeat.py:216-218` | b | an owner-co-signed heartbeat lives at most `owner_heartbeat_lifetime_s` (1 h by genesis default, 300 s minimum). With N=1 today the only valid heartbeat is node + owner, so the owner would have to sign hourly or the node stops. Needs a single-node rule or an hourly owner touch. Decision Q2: a self-signed {1, [n]} rule under `single-node`. |
 | | | *2026-12-24 (6c009525): a `single-node` manifest's heartbeat rule is {1, [n]}: the node signs alone, with no hourly owner signature.* |
 | `deploy/baremetal/lease.py:2` | b | "a running node keeps serving only while a PEER keeps vouching for it". N=1: no peer, so no runtime lease, so it never serves. Needs a self-lease or owner lease, or dropping the condition. |
-| | | *2026-12-24 (36a36c62, 748e6f91): under `single-node` the node can issue its own lease (`issue_self`), and it serves under it in CI only. An installed node gets no lease yet, so it does not serve (regalia-kms-2kmi).* |
+| | | *2026-12-24 (36a36c62, 748e6f91): under `single-node` the node can issue its own lease (`issue_self`), and it serves under it in CI only. An installed node issues its own lease once the steps after enrolment are done (README section 9a), and serves once an audit collector is configured (regalia-kms-2kmi).* |
 | `deploy/baremetal/lease.py:52` | b | "A PEER ISSUES only if… it is not the subject". Single-issuer, but must be another node. |
 | `deploy/baremetal/lease.py:80` | b | PARTITION limit: "issuing peers" bound the lease. Not meaningful at N=1. |
 | `deploy/baremetal/lease.py:474` | b | require(issuer_id != subject_id, "a node does not vouch for itself"). Hard refusal at N=1. |
@@ -419,7 +419,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/sitecfg.py:285` | b | service_mesh` needs a `boot_mesh`. For N=1 the service tunnel, which etcd peers and sync rely on, cannot be configured. |
 | `deploy/baremetal/sync.py:150` | a | The rate bucket `"lease": (18, 60)` is sized for "two asks a renewal ... at one peer when the other is down" (lines 150-153), i.e. exactly two peers. For N=5/7 the per-peer load differs. For N=1 there are no lease peers. |
 | `deploy/baremetal/units/regalia-admission.service:2` | b | "it asks the peers for a lease over the service tunnel". With N=1 there is no peer to issue a lease, so the daemon never serves. This needs a self-lease or owner-lease design (activation area). |
-| | | *2026-12-24 (36a36c62, 69ec44bb, 748e6f91): under `single-node` the lease comes from the node's own sync, and the daemon serves under it in CI only. An installed node gets no lease yet, so its daemon does not serve (regalia-kms-2kmi).* |
+| | | *2026-12-24 (36a36c62, 69ec44bb, 748e6f91): under `single-node` the lease comes from the node's own sync, and the daemon serves under it in CI only. On an installed node the sync gets that lease once the steps after enrolment are done (README section 9a), and the daemon serves once an audit collector is configured (regalia-kms-2kmi).* |
 | `deploy/baremetal/units/regalia-etcd.service:52` | b | IPAddressAllow=fd72:6567:6c61::/48` only. Harmless for N=1 if peer URLs move to localhost, otherwise see `etcdconf.py:273`. |
 | `deploy/baremetal/units/regalia-sync.service:8` | a | Description "between the three sites"; line 1 says "three-site transport". |
 | `deploy/baremetal/units/regalia.sysusers.conf:2` | a | User description "Regalia KMS three-site transport". |
@@ -497,7 +497,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/update.py:97-98` | b | authorizers()` excludes self, so it is empty for N=1. |
 | `deploy/baremetal/update.py:258-259` | a | "Its peers %s vouch" joined with " and ": wording that assumes two peers. |
 | `deploy/baremetal/update.py:343-346` | b | promote` requires at least one peer lease ("no peer gave this boot a lease"). Always refused for N=1. |
-| | | *2026-12-24 (6790883b, 748e6f91): at N=1 the node's own lease for this boot is now the evidence, so `promote` can pass. An installed node gets no lease yet, so there it is still refused (regalia-kms-2kmi).* |
+| | | *2026-12-24 (6790883b, 748e6f91): at N=1 the node's own lease for this boot is now the evidence, so `promote` can pass. On an installed node `promote` can pass once the node has its lease, after the steps after enrolment (README section 9a) (regalia-kms-2kmi).* |
 | `e2e/rolling-policy-swtpm.sh:2` | c | "rolled through three nodes on three software TPMs": runs tests.test_baremetal_rollout.OnSwtpm, NODES = ("a","b","c") at tests/test_baremetal_rollout.py:1083 |
 | `e2e/rolling-policy-swtpm.sh:8` | c | "judges the other two" |
 | `e2e/rolling-policy-swtpm.sh:19` | b | "b goes when it has itself seen a back on NEXT and both peers vouch" |
