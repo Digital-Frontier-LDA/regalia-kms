@@ -318,7 +318,7 @@ class Cluster:
         import pwd
         user = pwd.getpwnam(lease.DAEMON_USER)
         # serialized, each write its own temporary file: _state_writer's thread and the main thread (build, replace)
-        # both write applied.json, and one's replace must never pull the other's file away (CodeRabbit on #489)
+        # both write applied.json, and one's replace must never pull the other's file away (a review finding on #489)
         with self._state_lock:
             tmp = path.with_name(".%s.%d.tmp" % (path.name, threading.get_ident()))
             tmp.write_text(json.dumps(doc))
