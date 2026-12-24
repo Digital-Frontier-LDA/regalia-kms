@@ -369,7 +369,8 @@ class AbrmdDeath(unittest.TestCase):
         self.assertIsNone(self.c.nodes["b"].abrmd)
         self.assertEqual(len(self.c.abrmd_deaths), 1)
         self.assertTrue(self.c.abrmd_deaths[0].startswith("b's tpm2-abrmd died while its TPM ran (killed by SIGABRT)"))
-        self.assertEqual(out.getvalue(), "e2e3: " + self.c.abrmd_deaths[0] + "\n")
+        self.assertEqual(out.getvalue(), "e2e3: " + self.c.abrmd_deaths[0] + "\n"
+                         "e2e3: no stack of b's tpm2-abrmd, death 1: nothing was set up to keep one for this process\n")     # regalia-kms-2xa2
 
     def test_stopping_a_running_abrmd_reports_nothing(self):
         running = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -970,6 +971,7 @@ class AbrmdSpawnAndProbe(unittest.TestCase):
                 bus.touch()
             return object()
 
+        self.c._abrmd_catch_route = lambda n: (None, "a test's")              # regalia-kms-2xa2: tests/test_threenode_abrmd_stack.py's
         with unittest.mock.patch.object(threenode.shutil, "chown") as chown, \
                 unittest.mock.patch.object(threenode.subprocess, "Popen", side_effect=start), \
                 unittest.mock.patch.object(self.c, "abrmd_answers", return_value=True), \
@@ -979,6 +981,7 @@ class AbrmdSpawnAndProbe(unittest.TestCase):
         self.assertEqual(bus.stat().st_mode & 0o777, 0o660)
 
     def test_a_restart_flushes_what_the_dead_daemon_held_and_a_first_start_does_not(self):
+        self.c._abrmd_catch_route = lambda n: (None, "a test's")              # the broker's own command, with nothing around it
         with unittest.mock.patch.object(threenode.subprocess, "Popen") as popen:
             self.c._abrmd_spawn(self.n)
             self.c._abrmd_spawn(self.n, flush=True)

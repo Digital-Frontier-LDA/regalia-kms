@@ -43,6 +43,7 @@ Underlay: a bridge in a switch namespace, node i at 192.0.2.(10*i)/24. Each node
 the others' underlay addresses, its boot mesh (wg-unlock) and its service mesh (wg-svc), as on a host.
 Root only; it changes the machine (namespaces, interfaces, transient units), so its callers run only on a
 throwaway machine (a GitHub-hosted runner)."""
+import collections
 import configparser
 import contextlib
 import grp
@@ -51,6 +52,7 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -108,6 +110,53 @@ ABRMD_RESTARTS = 2
 ABRMD_READY_S = 15                                # a restarted daemon answers TPM2_GetRandom within this (plus one probe's 5 s), or the run fails
 ABRMD_WATCH_S = 0.5                               # how often the supervisor looks at each node's daemon
 ABRMD_AWAIT_S = ABRMD_READY_S + 10                # how long a call (tpm_of) waits for the supervisor's replacement
+# regalia-kms-2xa2: a broker that dies by a signal leaves its STACK in the job's log (Cluster._abrmd_stack), so the next abort
+# says where it was. Evidence only: a death is restarted, counted and judged as before, and one with no stack says why. The
+# kernel's core pattern is the whole system's, so it is read and never set. Where it is a plain file name, a core lands in the
+# broker's own directory, is read by gdb and deleted. Elsewhere (the ubuntu-26.04 runner's image installs systemd-coredump,
+# which takes cores through a pipe and stores them outside this fixture's directory) the broker runs under gdb, which prints
+# the stack and writes no core. The route taken is said in the log with the pattern read. No core, and no value from the
+# broker's memory, is ever logged or kept: the frames are printed without their arguments.
+CATCH_DIR = "abrmd-catch"                         # each started broker's own directory, under its node's: CATCH_DIR-<number>
+GDB_SCRIPT_NAME, STACK_FILE, CRASHED_FILE = "catch.gdb", "stack.txt", "crashed"
+ABRMD_GDB_S = 30                                  # gdb around a broker at its fatal signal: the stack written and gdb ended within this
+ABRMD_CORE_S = 10                                 # gdb reading a core: less than ABRMD_AWAIT_S leaves for the restart after it
+CORE_SHELL = ["sh", "-c", 'ulimit -S -c unlimited; exec "$@"', "sh"]      # the limit is the broker's alone, and the shell becomes it
+CORE_SIGNALS = (signal.SIGABRT, signal.SIGSEGV, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGTRAP, signal.SIGSYS, signal.SIGQUIT)
+GDB = ["gdb", "-q", "-nx", "-batch", "-iex", "set debuginfod enabled off"]                # no init file, no symbols fetched
+# gdb's own output goes to STACK_FILE, the broker's stays in abrmd.log. After `run` returns, the broker has exited, was ended by
+# a signal gdb passes on (SIGTERM: a stop; SIGKILL), or is stopped at its fatal one: gdb's exit status says which
+# (BrokerUnderGdb). CRASHED_FILE is there from the fatal signal on. A command that may fail runs under `thread apply -c`, which
+# goes on, so the last line always gives the signal. The mappings are what turns a frame without a symbol into one later.
+GDB_SCRIPT = """\
+set pagination off
+set confirm off
+set width 0
+set disable-randomization off
+set print thread-events off
+set print inferior-events off
+set print frame-arguments none
+set logging file %(stack)s
+set logging overwrite on
+set logging redirect on
+set logging enabled on
+handle SIGTERM SIGHUP SIGPIPE SIGUSR1 SIGUSR2 SIGCHLD SIGALRM nostop noprint pass
+run
+if ! $_isvoid($_exitcode)
+  quit $_exitcode
+end
+if ! $_isvoid($_exitsignal)
+  quit 128 + $_exitsignal
+end
+set $broker_signal = $_siginfo.si_signo
+shell : > %(crashed)s
+thread apply all -c backtrace 64
+thread apply 1 -c info proc mappings
+kill
+quit 128 + $broker_signal
+""" % {"stack": STACK_FILE, "crashed": CRASHED_FILE}
+# how a started broker's stack is caught: `route` "core", "gdb" or None, `why` (the reason, for None), and its own directory
+Catch = collections.namedtuple("Catch", "route why dir")
 PULL_INTERVAL_S = 10                              # the nodes' pull_interval: how long a sync rests between two rounds
 SYNC_LOOK_S = 5                                   # how long each question of a look at a node's sync may take (_sync_unserving)
 SYNC_START_S = 30                                 # sync_recovery_s: a sync's start on a busy runner, and its round's own TPM work
@@ -122,6 +171,82 @@ class RecoveryPending(RuntimeError):
 
     def __bool__(self):
         raise RuntimeError("regalia-q84: an answer gated by a pending tpm2-abrmd recovery was read as true or false: %s" % self)
+
+
+def catch_route(pattern, hard_limit, gdb):
+    """(route, why) for the kernel's core `pattern`, the `hard_limit` on a core's size and whether `gdb` is installed: "core"
+    where a whole core lands in the broker's working directory (a file name with no directory and no pipe), else "gdb". Either
+    needs gdb, which reads the stack: without it, None, and no core is asked for."""
+    if not gdb:
+        return None, "gdb is not installed (the kernel's core pattern is %r)" % pattern
+    if pattern and not pattern.startswith("|") and "/" not in pattern and hard_limit == resource.RLIM_INFINITY:
+        return "core", "a core in the broker's own directory (the kernel's core pattern is %r), read by gdb and deleted" % pattern
+    return "gdb", "the broker runs under gdb: a core would not land in its own directory (the kernel's core pattern is %r, the hard limit %s)" % (
+        pattern, "none" if hard_limit == resource.RLIM_INFINITY else hard_limit)
+
+
+def gdb_argv(argv):
+    """`argv` under gdb with GDB_SCRIPT, which is in the working directory it is started in."""
+    return GDB + ["-x", GDB_SCRIPT_NAME, "--args", shutil.which(argv[0]) or argv[0]] + argv[1:]
+
+
+def stack_text(out):
+    """The stack in gdb's output `out`, from the line that names the signal on, each mapped file's first address kept and the
+    rest of the mappings dropped; None when `out` holds no such line or no frame after it."""
+    found = re.search(r"^(?:(?:Program|Thread) .*received signal|Program terminated with signal) .*", out, re.M)
+    if found is None or not re.search(r"^#\d+ ", out[found.start():], re.M):
+        return None
+    kept, files = [], set()
+    for line in out[found.start():].splitlines():
+        if re.match(r"\s*0x[0-9a-f]+\s+0x[0-9a-f]+\s", line):
+            words = line.split()
+            if words[-1].startswith("/") and words[-1] not in files:
+                files.add(words[-1])
+                kept.append("%s loaded at %s" % (words[-1], words[0]))
+        elif not re.match(r"process \d+$|Mapped address spaces:|\s*Start Addr\s", line):
+            kept.append(line)
+    return "\n".join(kept).rstrip()
+
+
+class BrokerUnderGdb(subprocess.Popen):
+    """A tpm2-abrmd running under gdb (GDB_SCRIPT), read as the broker itself: gdb's exit status above 128 is the signal that
+    ended the broker (as Popen says one: negative), any other the broker's own. From the broker's fatal signal on (`crashed`
+    exists) it is dead to its clients while gdb still writes its stack: poll() then waits for gdb's end, ABRMD_GDB_S at most, so
+    nobody reads it as running. terminate() reaches the broker, for its orderly end; kill() is gdb's, which takes the broker."""
+    crashed = None
+
+    @property
+    def returncode(self):
+        status = self.__dict__.get("_gdb_status")
+        return 128 - status if status is not None and status > 128 else status
+
+    @returncode.setter
+    def returncode(self, status):
+        self.__dict__["_gdb_status"] = status
+
+    def poll(self):
+        if super().poll() is None and self.crashed is not None and self.crashed.exists():
+            try:
+                self.wait(ABRMD_GDB_S)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(self.pid, signal.SIGKILL)         # not self.kill(): Popen's asks poll() first
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.wait(10)
+        return self.returncode
+
+    def terminate(self):
+        if self.poll() is not None:
+            return
+        reached = False
+        for children in pathlib.Path("/proc/%d/task" % self.pid).glob("*/children"):
+            with contextlib.suppress(OSError):
+                for pid in children.read_text().split():
+                    if pathlib.Path("/proc/%s/comm" % pid).read_text().strip() == "tpm2-abrmd":
+                        os.kill(int(pid), signal.SIGTERM)
+                        reached = True
+        if not reached:                               # gdb has not started it yet, or it is gone
+            super().terminate()
 
 
 def abrmd_name(node_id):
@@ -1280,12 +1405,147 @@ class Cluster:
     def _abrmd_spawn(self, n, flush=False):
         """Node `n`'s tpm2-abrmd started (not waited for), as tss on its own bus, appending to its abrmd.log. `flush`
         (a supervised restart, regalia-q84): --flush-all, so the sessions and objects the dead daemon held for its clients
-        are flushed from the TPM at its start, as a host's resource manager loses them with its process."""
+        are flushed from the TPM at its start, as a host's resource manager loses them with its process. Started so that its
+        stack is caught when it dies by a signal (_abrmd_catch, regalia-kms-2xa2); plainly where that cannot be set up."""
         argv = ["tpm2-abrmd", "--session", "--dbus-name=" + abrmd_name(n.name), "--tcti=" + n.raw_tcti] + (["--flush-all"] if flush else [])
+        env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=n.bus_address)
+        catch = self._abrmd_catch(n)
+        if catch.route == "core":
+            start, argv = subprocess.Popen, CORE_SHELL + argv
+        elif catch.route == "gdb":
+            start, argv = BrokerUnderGdb, gdb_argv(argv)
+            env["SHELL"] = "/bin/sh"                  # what gdb starts the broker through
+        else:
+            start = subprocess.Popen
         with open(n.dir / "abrmd.log", "ab") as log:
-            return subprocess.Popen(argv, user="tss", group="tss", extra_groups=[],
-                                    env=dict(os.environ, DBUS_SESSION_BUS_ADDRESS=n.bus_address),
-                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            proc = start(argv, user="tss", group="tss", extra_groups=[], env=env, cwd=catch.dir,
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        if catch.route == "gdb":
+            proc.crashed = catch.dir / CRASHED_FILE
+        self.__dict__.setdefault("_abrmd_catches", []).append((proc, catch))
+        return proc
+
+    # ---- regalia-kms-2xa2: the stack of a tpm2-abrmd that dies, in the job's log ----
+
+    def _abrmd_catch_route(self, n):
+        """(route, why) for every broker of this Cluster (catch_route), decided and said once. gdb is first tried on a process
+        that aborts (_gdb_check): where it cannot trace, a broker under it would not start, and the run would fail for it."""
+        if self.__dict__.get("_abrmd_route") is None:
+            try:
+                pattern = pathlib.Path("/proc/sys/kernel/core_pattern").read_text().strip()
+            except OSError:
+                pattern = ""
+            route, why = catch_route(pattern, resource.getrlimit(resource.RLIMIT_CORE)[1], shutil.which("gdb") is not None)
+            unable = self._gdb_check(n) if route == "gdb" else None
+            if unable is not None:
+                route, why = None, unable
+            self._abrmd_route = (route, why)
+            print("e2e3: a tpm2-abrmd that dies by a signal %s: %s"
+                  % ("leaves no stack here" if route is None else "leaves its stack in this log", why), flush=True)
+        return self._abrmd_route
+
+    def _gdb_check(self, n):
+        """None when gdb, started as a broker is, gives the stack and the signal of a process that aborts; else why not."""
+        directory = None
+        try:
+            directory = self._catch_dir(n, 0)
+            proc = BrokerUnderGdb(gdb_argv(["sh", "-c", "kill -ABRT $$"]), user="tss", group="tss", extra_groups=[], cwd=directory,
+                                  env=dict(os.environ, SHELL="/bin/sh"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+            try:
+                status = proc.wait(ABRMD_GDB_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(10)
+                return "gdb, tried on a process that aborts, did not end within %d s" % ABRMD_GDB_S
+            if status != -signal.SIGABRT or stack_text(self._read(directory / STACK_FILE)) is None:
+                return "gdb, tried on a process that aborts, gave no stack of it (status %s)" % status
+            return None
+        except (OSError, LookupError, subprocess.SubprocessError) as failure:
+            return "gdb could not be tried: %r" % failure
+        finally:
+            if directory is not None:
+                shutil.rmtree(directory, ignore_errors=True)
+
+    @staticmethod
+    def _read(path):
+        try:
+            return path.read_text(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    @staticmethod
+    def _catch_dir(n, number):
+        """A started broker's own directory, tss's alone, with the script gdb runs it by. All or nothing."""
+        directory = n.dir / ("%s-%d" % (CATCH_DIR, number))
+        directory.mkdir(mode=0o700)
+        try:
+            (directory / GDB_SCRIPT_NAME).write_text(GDB_SCRIPT)
+            os.chmod(directory / GDB_SCRIPT_NAME, 0o644)
+            shutil.chown(directory, "tss", "tss")
+        except BaseException:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        return directory
+
+    def _abrmd_catch(self, n):
+        """How the broker about to start is caught (Catch). Never a reason not to start it: what cannot be set up is its
+        `why`, said if it dies."""
+        try:
+            route, why = self._abrmd_catch_route(n)
+            return Catch(route, why, None if route is None else self._catch_dir(n, len(self.__dict__.get("_abrmd_catches", [])) + 1))
+        except (OSError, LookupError) as failure:
+            return Catch(None, "its own directory could not be made: %r" % failure, None)
+
+    def _stack_of(self, proc, catch):
+        """(the stack of the dead broker `proc`, None), or (None, why there is none)."""
+        if catch is None:
+            return None, "nothing was set up to keep one for this process"
+        if proc.returncode is None or proc.returncode >= 0:
+            return None, "it exited (%s): no signal ended it" % proc.returncode
+        if catch.route is None:
+            return None, catch.why
+        if catch.route == "gdb":
+            out = self._read(catch.dir / STACK_FILE)
+            return stack_text(out), "gdb wrote no stack; its last words: %r" % out[-300:]
+        cores = [path for path in sorted(catch.dir.iterdir()) if path.name != GDB_SCRIPT_NAME and path.is_file() and path.stat().st_size]
+        if not cores:
+            return None, "no core was left in its directory"
+        try:
+            done = sh(*GDB, "-ex", "set width 0", "-ex", "set print frame-arguments none", "-ex", "thread apply all -c backtrace 64",
+                      "-ex", "info proc mappings", shutil.which("tpm2-abrmd") or "tpm2-abrmd", str(cores[0]), check=False,
+                      timeout=ABRMD_CORE_S, errors="replace", user="tss", group="tss", extra_groups=[], cwd=catch.dir, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return None, "gdb did not read the core within %d s" % ABRMD_CORE_S
+        return stack_text(done.stdout), "gdb found no stack in the core: %r" % (done.stdout + done.stderr)[-300:]
+
+    def _abrmd_stack(self, n, proc, what):
+        """The dead broker's stack into the job's log, and nowhere else, under a marker; or a line that says why there is none.
+        Its directory, with any core, is removed whatever came of it. Evidence only: it never raises. Returns, for the death's
+        evidence, where the stack is or why there is none."""
+        catch = next((c for p, c in self.__dict__.get("_abrmd_catches", []) if p is proc), None)
+        try:
+            stack, why = self._stack_of(proc, catch)
+        except Exception as failure:                  # noqa: BLE001 - said below, and the death is handled as without a stack
+            stack, why = None, "reading it failed: %r" % failure
+        if catch is not None and catch.dir is not None:
+            shutil.rmtree(catch.dir, ignore_errors=True)
+            if catch.dir.exists():
+                print("e2e3: %s could not be removed: it may hold a core" % catch.dir, flush=True)
+        if stack is None:
+            print("e2e3: no stack of %s's tpm2-abrmd, %s: %s" % (n.name, what, why), flush=True)
+            return "none: %s" % why
+        lines = stack.splitlines()
+        if len(lines) > 400:
+            lines = lines[:400] + ["(%d more lines)" % (len(lines) - 400)]
+        try:
+            how = signal.Signals(-proc.returncode).name
+        except ValueError:
+            how = "signal %d" % -proc.returncode
+        print("\n".join(["e2e3: ===== stack of %s's tpm2-abrmd, %s (killed by %s) =====" % (n.name, what, how)]
+                        + ["e2e3: | " + line for line in lines]       # prefixed: no line of it can be a workflow command
+                        + ["e2e3: ===== end of the stack of %s's tpm2-abrmd =====" % n.name]), flush=True)
+        return "in the job's log"
 
     def _abrmd_probe(self, n):
         """Whether node `n`'s tpm2-abrmd answers TPM2_GetRandom within 5 s, asked with the node's bus given to the client
@@ -1335,8 +1595,8 @@ class Cluster:
     def _abrmd_record(self, n, proc, dead, found_by):
         """One death, kept BEFORE anything else is done about it: said by name (as before), its evidence (signal, pid, when
         it was seen, the swtpm log's and its own log's length then, so a reader finds the TPM commands it had sent; its
-        bus), a marker line in its abrmd.log, and a line in the job's summary. Returns the evidence (a dict). A process
-        already recorded is not recorded twice."""
+        bus), a marker line in its abrmd.log, a line in the job's summary, and its stack in the job's log (_abrmd_stack).
+        Returns the evidence (a dict). A process already recorded is not recorded twice."""
         recorded = self.__dict__.setdefault("_abrmd_recorded", [])
         for proc_seen, evidence in recorded:
             if proc_seen is proc:
@@ -1352,7 +1612,7 @@ class Cluster:
                     "seen_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "found_by": found_by,
                     "tpm_log_bytes": size(n.dir / "tpm.log"), "abrmd_log_bytes": size(n.dir / "abrmd.log"),
                     "bus": "none" if bus is None else ("running" if bus.poll() is None else "exited %s" % bus.returncode),
-                    "death_on_node": self._abrmd_deaths_of(n.name) + 1, "restart": None, "outcome": None}
+                    "death_on_node": self._abrmd_deaths_of(n.name) + 1, "restart": None, "outcome": None, "stack": None}
         recorded.append((proc, evidence))
         self.__dict__.setdefault("abrmd_evidence", []).append(evidence)
         self.__dict__.setdefault("abrmd_deaths", []).append(dead)
@@ -1368,6 +1628,7 @@ class Cluster:
                 with open(summary, "a") as f:
                     f.write("abrmd-death (regalia-q84): %s, death %d (bound: %d restarts per node) at %s: %s\n"
                             % (n.name, evidence["death_on_node"], ABRMD_RESTARTS, evidence["seen_utc"], dead[:300]))
+        evidence["stack"] = self._abrmd_stack(n, proc, "death %d" % evidence["death_on_node"])
         return evidence
 
     def _abrmd_give_up(self, name, proc, why):
@@ -1763,6 +2024,10 @@ class Cluster:
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+                    # regalia-kms-2xa2: one that crashed as it was stopped is not a death (nothing was to use it any more), but
+                    # its stack is evidence all the same
+                    if attr == "abrmd" and -(getattr(proc, "returncode", None) or 0) in CORE_SIGNALS:
+                        self._abrmd_stack(n, proc, "as it was stopped")
 
     def abrmd_death(self, name, proc=None):
         """How node `name`'s tpm2-abrmd died, or None while it runs (or none was started). regalia-q84: b's tpm2-abrmd once
@@ -3833,6 +4098,9 @@ class Cluster:
                 proc.wait(10)
             except subprocess.TimeoutExpired:
                 print("e2e3: a rejected tpm2-abrmd replacement (pid %s) outlived SIGKILL at close" % getattr(proc, "pid", None), flush=True)
+        for _, catch in self.__dict__.get("_abrmd_catches", []):          # regalia-kms-2xa2: no broker's directory outlives it
+            if catch.dir is not None:
+                shutil.rmtree(catch.dir, ignore_errors=True)
         # regalia-zga: the scripts remove the work directory after this; in CI each node's swtpm log is kept first
         try:
             tpmdiag.keep({"%s/%s" % (n.name, log): str(n.dir / log) for n in self.members() for log in KEPT_LOGS},
