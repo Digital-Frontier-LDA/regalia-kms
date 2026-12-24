@@ -107,10 +107,13 @@ fi
 if [ -s /mnt/enrol/regalia-kms-manifest.json ]; then
   install -D -m 0640 -o root -g regalia-kms /mnt/enrol/regalia-kms-manifest.json /var/lib/regalia-etc/regalia-kms/manifest.json
 fi
-# (a TEST value, sealed as seal-hsm-pin.sh seals a PIN: to this TPM and host key, PCR 7, under its credential's name)
+# (a TEST value, sealed as seal-hsm-pin.sh seals a PIN: to this TPM and host key, PCR 7 directly and PCR 11 through the
+# image's SYSTEM-phase signature (systemd-stub's copy of its public key), under its credential's name. So it opens only
+# once systemd-pcrphase.service has extended "ready": a KMS that starts before that fails, regalia-kms-03t4)
 if [ -s /mnt/enrol/kms-e2e.pin ]; then
-  systemd-creds encrypt --with-key=host+tpm2 --tpm2-pcrs=7 --name=e2e.pin /mnt/enrol/kms-e2e.pin \
-    /var/lib/regalia-etc/credstore.encrypted/regalia-kms-e2e.pin
+  systemd-creds encrypt --with-key=host+tpm2-with-public-key --tpm2-pcrs=7 \
+    --tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11 --name=e2e.pin \
+    /mnt/enrol/kms-e2e.pin /var/lib/regalia-etc/credstore.encrypted/regalia-kms-e2e.pin
   chmod 0600 /var/lib/regalia-etc/credstore.encrypted/regalia-kms-e2e.pin
 fi
 sync
