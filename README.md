@@ -78,6 +78,7 @@ YubiKey. What each can serve, and which are qualified, is in [`CONFIGURATIONS.md
   ceremony-controlled workflows ([regalia-ceremony](https://github.com/Digital-Frontier-LDA/regalia-ceremony)).
 
 **Not yet**
+- ⚠️ **Before you install 1.0 on one node**, read what it does not do, and what to do instead, in [`RELEASE-NOTES.md`](RELEASE-NOTES.md).
 - ⚠️ **The full list of current limitations** (not built, not measured, accepted risks) is in [`LIMITATIONS.md`](LIMITATIONS.md).
 - ⚠️ **Not production-qualified** — Nitrokey HSM 2 hardware qualification is open.
 - ⚠️ **No OpenBao plugin yet** — the contract it will meet is [`OPENBAO-COMPATIBILITY.md`](OPENBAO-COMPATIBILITY.md); nothing in it is a support claim until its real-server tests pass.
@@ -101,6 +102,10 @@ paths, which do not know the profile yet. The table is the design; each row's st
 The table is copied from [`docs/single-node-limits.md`](docs/single-node-limits.md), the text the operator
 acknowledges at genesis, and a test keeps the two equal. **supported**: the guarantee holds as on three nodes;
 **degraded**: it works, with the consequence named; **not supported**: it does not exist on one node.
+
+The table names the audit collector only for stateful operations. On one node or three, every operation, the
+stateless ones included, is refused unless a reachable audit collector acknowledges its record
+([AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1).
 
 | Feature or guarantee | 1 node | 3 nodes | Consequence with 1 node |
 |---|---|---|---|

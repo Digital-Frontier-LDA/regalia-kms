@@ -83,13 +83,14 @@ type Coordinator struct {
 	// approval is verified for here (#432 G3).
 	nodeID string
 	// The single-node collector requirement (regalia-kms-dx7.9, SetSingleNodeCollectorRequirement):
-	// under the single-node profile's self-issued lease a stateful operation is refused while no
-	// audit collector is configured. The mode is the LIVE admission, read from the gate's own answer
+	// under the single-node profile's self-issued lease a stateful operation is refused before policy
+	// while no audit collector is configured. The mode is the LIVE admission, read from the gate's own answer
 	// on each request (singleNodeMode: admission.ModeSingle when admitted): a node the lease service
 	// admits single AFTER the daemon started is refused from the first stateful operation, and a node
 	// the lease service stops admitting is no longer refused at all (it is not-admitted, and that
-	// refusal comes first). collectorConfigured is the configured sink; an outage is not a refusal.
-	// statelessOperations names what is served instead (SetStatelessOperations).
+	// refusal comes first). collectorConfigured is the configured sink, reachable or not: an outage is
+	// refused later, at the authorized record (Execute). statelessOperations names what this requirement
+	// lets through to that record (SetStatelessOperations).
 	singleNodeMode      func(context.Context) bool
 	collectorConfigured bool
 	statelessOperations map[string]bool
@@ -171,10 +172,12 @@ func (coordinator *Coordinator) SetNodeID(nodeID string) {
 // the lease service writes the admission file after the daemon opens (main.go: the gate is opened
 // before the file exists), so a single node that starts unadmitted is still refused once it is
 // admitted, and a node that is no longer admitted is refused "not-admitted" instead, by the earlier
-// check, whatever it served as. The collector's presence is the configured sink (auditSinkFor), and
-// a collector that is configured but unreachable is not a refusal (it ships later and the backlog
-// alerts). The operations that reserve state are the stateless-operation set's complement, named by
-// SetStatelessOperations; everything the daemon serves that is not named there is stateful.
+// check, whatever it served as. The collector's presence is the configured sink (auditSinkFor), so
+// this requirement does not see an outage. That does not make an outage serve: every allowed
+// operation needs its authorized record acknowledged by the collector (Execute), and is refused there
+// while the collector is unreachable. The operations that reserve state are the stateless-operation
+// set's complement, named by SetStatelessOperations; everything the daemon serves that is not named
+// there is stateful.
 // The gate must report its mode (ModeAdmission): the production gate does, and so does the test's.
 func (coordinator *Coordinator) SetSingleNodeCollectorRequirement(gate ModeAdmission, collectorConfigured bool) {
 	coordinator.singleNodeMode = func(ctx context.Context) bool {
@@ -183,11 +186,14 @@ func (coordinator *Coordinator) SetSingleNodeCollectorRequirement(gate ModeAdmis
 	coordinator.collectorConfigured = collectorConfigured
 }
 
-// SetStatelessOperations names the operations that reserve no policy or opstate state and are
-// served under a single-node admission with no audit collector (regalia-kms-dx7.9): a sign and a
-// decrypt spend nothing the trail would record as done. Every other operation this daemon serves is
-// stateful — it reserves a spend-once nonce and quota, a Cosmos sequence, or a data key bound to
-// that spend — and is refused instead.
+// SetStatelessOperations names the operations the single-node collector requirement does not refuse
+// (regalia-kms-dx7.9): a sign and a decrypt reserve nothing beyond the nonce and quota that decision
+// accepts. The exception is a sign that carries a Cosmos transaction: it also reserves the account
+// sequence, so the requirement refuses it although its operation is named here (Execute). Not refused
+// by the requirement is not served: with no collector configured they are
+// refused at the authorized record, which nothing can acknowledge (Execute). Every other operation
+// this daemon serves is stateful — it reserves a spend-once nonce and quota, a Cosmos sequence, or a
+// data key bound to that spend — and is refused before policy instead.
 func (coordinator *Coordinator) SetStatelessOperations(operations ...string) {
 	set := make(map[string]bool, len(operations))
 	for _, operation := range operations {
@@ -250,12 +256,15 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// replayed disk would replay the spend, and with no off-host copy nothing could ever say so. The
 	// mode is the gate's LIVE answer, read above (the same answer whose admission this check just
 	// passed, and the same one the runner re-checks while the operation runs): the refusal follows
-	// the admission, not a startup reading of it. A collector that is configured but unreachable is
-	// not a refusal: the trail ships later and the backlog alerts. A stateless operation (named by
-	// SetStatelessOperations) keeps serving; ONE operation that name is not enough for — a sign that
-	// carries a Cosmos transaction also reserves the policy's state (the account sequence the
-	// trail records as spent), so it is refused like the rest, before the reservation. Multi-node
-	// and a single node with a configured collector are unchanged.
+	// the admission, not a startup reading of it. A stateless operation (named by
+	// SetStatelessOperations) is not refused HERE; ONE operation that name is not enough for — a sign
+	// that carries a Cosmos transaction also reserves the policy's state (the account sequence the
+	// trail records as spent), so it is refused like the rest, before the reservation.
+	//
+	// THIS IS THE EARLY REFUSAL, NOT THE ONLY ONE. Whatever passes it, in every admission mode, still
+	// needs the collector to acknowledge its authorized record below before the token is used. With no
+	// collector configured, or one that is unreachable, that record fails and the operation is refused
+	// there, stateless ones included, after policy reserved its nonce and quota.
 	contentType := request.ContentType
 	if contentType == "" {
 		contentType = DataKeyContentType
@@ -263,8 +272,8 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// The requirement is one: single admission, no configured collector. Under it a request is
 	// refused when the POLICY says it will reserve a spend the trail records — a nonce, a quota,
 	// a Cosmos sequence, a data key — and the stateless set is that spend's own acceptance:
-	// what the PA decided a node without the collector may still spend (the D2 set's complement
-	// stays served, and its nonce and quota are the accepted spend). The one shape the name
+	// what the PA decided a node without the collector may still spend (its nonce and quota are the
+	// accepted spend, although the authorized record then refuses the operation). The one shape the name
 	// cannot cover is the sign that carries a Cosmos transaction: it is named stateless, but
 	// its policy also reserves the account sequence, and the sequence is the spend a replayed
 	// disk can make.
@@ -445,6 +454,11 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		}
 		return api.Result{}, failure(code, status, retryable)
 	}
+	// NO ACKNOWLEDGEMENT, NO OPERATION. This record must be acknowledged by the collector before the
+	// token is used, for every operation and in every admission mode. With no collector configured it
+	// fails at once; with one that is unreachable it fails at the first failed attempt or when the
+	// request ends, and the event stays queued and ships once the collector answers. The reservation
+	// policy just made stands either way.
 	if err := coordinator.record(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers); err != nil {
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
@@ -568,8 +582,8 @@ func (coordinator *Coordinator) recordOrCount(ctx context.Context, request api.R
 	// NOT EVERY ERROR IS A LOST RECORD. Record advances its sequence only after Write and Sync
 	// both succeed, and three of its failure returns come after that: the high-water-mark write,
 	// the no-shipper case under requireRemote, and a remote acknowledgement that does not arrive.
-	// In all three the event is on disk and ships when the collector recovers -- the operation
-	// still fails closed, but nothing was lost. Counting those would make this metric measure
+	// In all three the event is on disk, and ships when the collector recovers if one is configured --
+	// the operation still fails closed, but nothing was lost. Counting those would make this metric measure
 	// collector latency and call it data loss, and three of the sites below pass requireRemote,
 	// so it is reachable rather than theoretical. Raised in review on #315.
 	if err := coordinator.record(ctx, request, route, decision, outcome, started, requireRemote, approvers); err != nil && !audit.Durable(err) {

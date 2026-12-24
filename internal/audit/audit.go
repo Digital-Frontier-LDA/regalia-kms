@@ -1,5 +1,6 @@
-// Package audit writes ordered, tamper-evident events and synchronously ships
-// them to an off-host sink for high-risk operations.
+// Package audit writes ordered, tamper-evident events and ships them to an
+// off-host sink. A caller can require the sink's acknowledgement before Record
+// returns; the coordinator does so for every operation policy allows.
 package audit
 
 import (
@@ -29,8 +30,8 @@ var (
 	// journal. Record advances its sequence only once Write and Sync have both succeeded,
 	// and three of its failure returns come after that point: the high-water-mark write,
 	// the no-shipper case under requireRemote, and a remote acknowledgement that does not
-	// arrive. In all three the event is on disk and will ship when the collector recovers
-	// -- "the operation failed closed" and "the record was lost" are different facts, and
+	// arrive. In all three the event is on disk, and with a collector configured it ships
+	// once that collector answers -- "the operation failed closed" and "the record was lost" are different facts, and
 	// an error alone cannot tell them apart.
 	//
 	// Callers that count lost records must exclude these or they over-report; see
@@ -43,7 +44,8 @@ var (
 // Durable reports whether err was returned after the event reached the local journal.
 //
 // A true answer means the operation failed -- the caller still refuses -- but the audit
-// record itself is NOT lost: it is written, synced, and queued to ship. A metric counting
+// record itself is NOT lost: it is written and synced, and queued to ship when a collector is
+// configured. A metric counting
 // dropped records that includes these is measuring collector latency and calling it data
 // loss.
 func Durable(err error) bool { return err != nil && errors.Is(err, ErrDurable) }
@@ -413,10 +415,11 @@ func (recorder *Recorder) Record(ctx context.Context, draft Draft, requireRemote
 	if err := writeAuditHighWater(recorder.path, highWaterMark{Sequence: event.Sequence, Hash: event.Hash}); err != nil {
 		return durable(fmt.Errorf("record audit high-water mark: %w", err))
 	}
-	// The event is durable, so shipping it can never be lost — only delayed. A
-	// high-risk operation still fails closed when the collector cannot acknowledge
-	// the event within the call, but the event itself ships as soon as the
-	// collector recovers rather than being dropped by the failed attempt.
+	// The event is durable, so shipping it can never be lost — only delayed. With
+	// requireRemote, which every operation policy allows is recorded with, the call
+	// still fails closed when the collector cannot acknowledge the event within it,
+	// but the event itself ships once the collector recovers rather than being
+	// dropped by the failed attempt.
 	if recorder.shipper == nil {
 		if requireRemote {
 			return durable(ErrSinkUnavailable)
