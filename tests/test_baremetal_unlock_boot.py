@@ -581,7 +581,7 @@ def kms_serving(said):
 
 def kms_start(said):
     """The REGALIA-E2E-KMSSTART line (regalia-kms-36aj) as {"systemd", "show"}, or None: the guest's systemd version, and
-    systemd's own reply for the serving daemon's MainPID and ExecMainStartTimestamp, asked with --timestamp=us+utc as
+    systemd's own reply for regalia-kms.service's MainPID and ExecMainStartTimestamp, asked with --timestamp=us+utc as
     os_probe asks it, {property: value} by name (systemd prints them in its own order). A reply that is an error message
     holds no property. The report prints the line only where the daemon answered its health endpoint."""
     found = re.search(r"REGALIA-E2E-KMSSTART systemd=\[(.*?)\] show=\[(.*?)\]", said)
@@ -1052,7 +1052,7 @@ class VerityReport(unittest.TestCase):
         self.assertIsNone(kms_serving("nothing"))
 
     def test_the_kms_start_line(self):
-        """regalia-kms-36aj: systemd's reply for the serving daemon's start, as e2e-report writes it, and os_probe's own
+        """regalia-kms-36aj: systemd's reply for regalia-kms.service's start, as e2e-report writes it, and os_probe's own
         reading of the time in it: a time to the microsecond is read, one to the second (what systemctl prints without
         --timestamp=us+utc) is not, so started() fails on it."""
         line = "REGALIA-E2E-KMSSTART systemd=[systemd 257 (257.13-1~deb13u1)] show=[%s]\r\n"
@@ -5098,12 +5098,12 @@ class OnQemuVerity(OnQemu):
         self.assertEqual(serving["denied"], "0",
                          "the journal has an AppArmor DENIED line for regalia-kms (its configuration read, refused on the link's target): %r" % serving)
         # regalia-kms-36aj: os_probe judges the daemon's configuration against the start systemd recorded, and refuses a time
-        # it cannot read to the microsecond. This is a real systemd's reply for the serving daemon, read by os_probe's own
+        # it cannot read to the microsecond. This is a real systemd's reply for regalia-kms.service (that its MainPID owns the listener is not yet checked: regalia-kms-0lux), read by os_probe's own
         # reader: a systemd that prints it another way would have the probe refuse every healthy host
         start = kms_start(said)
         self.assertIsNotNone(start, "no REGALIA-E2E-KMSSTART line for a KMS that serves")
         print("boot proof: %s says of regalia-kms.service %s" % (start["systemd"], start["show"]), file=sys.stderr)
-        self.assertRegex(start["show"].get("MainPID", ""), r"^[1-9][0-9]*$", "systemd names no main process for the serving KMS: %r" % start)
+        self.assertRegex(start["show"].get("MainPID", ""), r"^[1-9][0-9]*$", "systemd names no main process for regalia-kms.service: %r" % start)
         self.assertIsNotNone(os_probe._systemd_time_ns(start["show"].get("ExecMainStartTimestamp", "")),
                              "os_probe cannot read the start time this systemd prints: %r" % start)
         self.per_host_started(said)
