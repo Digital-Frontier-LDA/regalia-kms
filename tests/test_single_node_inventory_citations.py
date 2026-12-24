@@ -5,7 +5,8 @@ text (":422", "lines 53-60", "membership.py line 518"), one line for each number
   "path<TAB>phrase", and where the line's own text is not unique in its file, "<TAB>phrase" again for the lines after it.
 A phrase is in one place of its file only (REPEATED names the exceptions), so a citation cannot move to a line that looks alike.
 A text that is gone is cited as "(text gone; was line N at <commit>)", or "line N at <commit>" inside a row: its phrase is "-".
-A CI job's "count N at :L" is held to the count the workflow checks there, and a quoted "job: N passed" to the row's own line.
+A CI job's "count N at :L" is held to the count the workflow checks there, and a quoted "job: N passed" to the row's own line;
+a total that does not name its job is refused.
 To move a citation, change the line in the inventory; the phrase stays. Only rows may cite a line: a dated note or a paragraph
 that does is refused, since nothing would hold it. So is a number in a form the test does not read (":3,9", "lines 3 - 9")."""
 import os
@@ -17,7 +18,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INVENTORY = os.path.join(REPO, "docs", "design", "single-node-inventory.md")
 ANCHORS = os.path.join(REPO, "tests", "vectors", "single-node-inventory-anchors.txt")
 
-ROW = re.compile(r"\| `([^`:]+)(?::([\d, -]+))?`(?: \(text gone; was line ([\d, -]+) at [0-9a-f]{8}\))? \| (?:a|b|c|a\+b) \| (.*) \|")
+SPEC = r"(\d+(?:-\d+)?(?:, \d+(?:-\d+)?)*)"                                 # a "Where" cell's lines: "3", "3-5", "3, 5-9"
+ROW = re.compile(r"\| `([^`:]+)(?::" + SPEC + r")?`(?: \(text gone; was line " + SPEC + r" at [0-9a-f]{8}\))? \| (?:a|b|c|a\+b) \| (.*) \|")
 NAME = r"(?:[\w./-]+\.[a-z]\w*|(?:[\w./-]*/)?(?:crypttab|wg-boot))"        # any extension, and the inventoried names without one
 NUMBER = r"\d+(?:[-–]\d+)?"
 NUMBERS = NUMBER + r"(?:(?:, and |, | and |/)" + NUMBER + r")*"
@@ -28,8 +30,10 @@ CITATION = re.compile(r"(" + NAME + r")(?::|`?(?:'s|,)?(?: at)? \(?[Ll]ines? )("
 # what still looks like a line number once each citation is replaced by "§": a form CITATION does not read
 UNREAD = re.compile(r"\b[Ll]ines?\W+\d|[\w.-]*[G-Zg-z_][\w.-]*:\d|" + NAME + r"`?:\s+\d"
                     r"|§(?:[\s,;:/&+–—-]|\.\.)+(?:(?:to|or|and|through)\s+)?\d")
-COUNT = re.compile(r"\bcount (\d+)\b(?: at :(\d+))?")
-# the job's name with whatever stands between it and the number: only "job: N" is in the workflow, so any other spelling is refused
+# however "count" is spaced from its number, the claim is read; one without " at :L" right after the number is refused
+COUNT = re.compile(r"\b[Cc]ounts?\W*(\d+)\b(?: at :(\d+))?")
+# the job's name with whatever stands between it and the number: only "job: N" is in the workflow, so any other spelling is
+# refused, and so is a number with no job's name before it
 TOTAL = re.compile(r"(\w[\w-]*\W*:\W*)?\b(\d+)\s+passed\b")
 
 # (path, phrase) -> why the file holds it twice; the citation means the first of the two
@@ -121,8 +125,7 @@ class Citations(unittest.TestCase):
                  if not m[2] or ": %s passed, 0 failed$" % m[1] not in "".join(self.lines(path)[int(m[2]) - 1:int(m[2])])]
         totals = [(at, path, cited, m) for at, path, cited, _, claim in self.rows for m in TOTAL.finditer(claim)]
         wrong += ["inventory line %d: %s does not check %r at %s" % (at, path, m[0], cited) for at, path, cited, m in totals
-                  if not any(("^" + m[1] if m[1] else ": ") + m[2] + " passed, 0 failed$" in line
-                             for n in cited for line in self.lines(path)[n - 1:n])]
+                  if not m[1] or not any("^" + m[1] + m[2] + " passed, 0 failed$" in line for n in cited for line in self.lines(path)[n - 1:n])]
         self.assertEqual(wrong, [], "%d of %d wrong" % (len(wrong), len(counts) + len(totals)))
 
     def test_no_citation_goes_unread(self):
