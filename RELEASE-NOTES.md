@@ -62,13 +62,19 @@ The audit collector is a separate service that you provide. 1.0 defines what it 
 service. The KMS waits for the collector to confirm each allowed operation before it uses a key.
 
 - **What it costs you:** If a collector is configured but cannot be reached, the KMS refuses every operation, and it does not start. If no collector is configured, the
-  KMS starts, but then refuses every operation it would otherwise allow. There is no switch to turn this off. If the
-  collector's records are lost for good, there is no recovery procedure yet.
-- **What to do instead:** Set up the collector on another machine before you install. Check it with `regalia-audit-ship conformance`. Run it as carefully as the KMS itself, and back up its records.
+  KMS starts, but then refuses every operation it would otherwise allow. There is no switch to turn this off. After an
+  outage the KMS sends the missing records by itself, but only if the collector still holds every record it had confirmed. If the collector is empty, or lost
+  records it had confirmed, the KMS does not start until the owner signs a statement for that collector, and then the missing records are sent again. If confirmed
+  records were lost, the KMS also raises an alarm at the collector. Part of this owner step runs on the node's console, and the production image has no console
+  login yet (see "You cannot log in to a production node" below).
+- **What to do instead:** Set up the collector on another machine before you install, and configure it before the KMS first starts: a collector added later is
+  empty, so it needs the owner step too. Check it with `regalia-audit-ship conformance`. Run it as carefully as the KMS itself, and back up its records. If the KMS
+  refuses the collector, follow the owner step below. Before the owner signs, ask whoever runs the collector what it lost.
 - **Source:** [LIMITATIONS, "Audit and monitoring"](LIMITATIONS.md#audit-and-monitoring); [POLICY-ANCHOR, "Availability trade-off"](POLICY-ANCHOR.md#availability-trade-off-a-collector-outage-becomes-a-kms-outage-at-startup)
-  and ["Operator recovery"](POLICY-ANCHOR.md#operator-recovery); refused operations, in both cases:
+  and ["Operator recovery"](POLICY-ANCHOR.md#operator-recovery);
+  [the owner step](deploy/baremetal/AUDIT-COLLECTOR.md#43-the-daemon-refuses-to-start-a-collector-that-is-empty-or-lost-events); refused operations, in both cases:
   `Execute` in [`coordinator.go`](internal/operations/coordinator.go) and `Record` in [`audit.go`](internal/audit/audit.go); the start, in both cases: `ReconcileContinuity` in
-  [`reconcile.go`](internal/audit/reconcile.go); no collector configured: `auditSinkFor` in [`main.go`](cmd/regalia-kms/main.go).
+  [`reconcile.go`](internal/audit/reconcile.go); sending the missing records: `RecordCatchUp` in [`collector_recovery.go`](internal/audit/collector_recovery.go); no collector configured: `auditSinkFor` in [`main.go`](cmd/regalia-kms/main.go).
 
 #### 5. The node does not restart without the owner
 
@@ -211,7 +217,8 @@ recording of console sessions are not built either.
 
 - **What it costs you:** You can type the recovery key at the boot prompt, but you cannot open a shell. Everything that must be typed as root at the
   node's console has no login to run from on the production image. That covers enrolment, the import of a revocation, the re-anchor, and recovery of the membership from the
-  owner's copy. Other commands that run on the node need a login too: the image update, the control-plane export and the Cosmos sequence recovery.
+  owner's copy. Other commands that run on the node need a login too: the image update, the control-plane export, the Cosmos sequence recovery and the
+  owner step for an audit collector that lost records.
 - **What to do instead:** Rehearse repairs on the staging image. Do not depend on a production node until the console login is built.
 - **Source:** [Break-glass: what is enforced and what is not built](deploy/baremetal/README.md#2a-break-glass-the-console-on-site-or-through-the-ilo);
   the commands: [`enrol.py`](deploy/baremetal/enrol.py), [`revoke.py`](deploy/baremetal/revoke.py), [`reanchor.py`](deploy/baremetal/reanchor.py), [`recover.py`](deploy/baremetal/recover.py) and [`update.py`](deploy/baremetal/update.py).
