@@ -486,6 +486,13 @@ def unattended(test, said):
     test.assertRegex(said, PROMPT.pattern.decode())
     test.assertIn("regalia-unlock: gave the key of ", said)
     test.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+    header_copy_gone(test, said)
+
+
+def header_copy_gone(test, said):
+    """The running host has no /run/regalia-root-header: the initrd's copy of the LUKS2 header holds the keyslots, and an
+    offline guess at a passphrase starts from those. Its unit must have removed it by switch-root (regalia-kms-8uuc)."""
+    test.assertEqual(root_header(said), "absent", "the checked copy of the LUKS2 header outlived the initrd")
 
 
 def var_owner(said):
@@ -652,6 +659,13 @@ def root_pin(said):
     fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field)
     required = {"device", "realpath", "rdev", "diskseq", "luks_uuid"}
     return fields if required <= fields.keys() else None
+
+
+def root_header(said):
+    """Whether /run/regalia-root-header is there after switch-root, from e2e-report: "absent" or "present"; None if the
+    report does not say, which is not "absent"."""
+    found = re.search(r"REGALIA-E2E-ROOT-HEADER (absent|present)\b", said)
+    return found[1] if found else None
 
 
 def attach_unit(said):
@@ -930,7 +944,8 @@ class VerityReport(unittest.TestCase):
     def test_the_root_pin_and_slaves_lines(self):
         """regalia-kms-dc7: live /run/regalia-root-device pin and /sys/block/dm-*/slaves parsers."""
         line = ("REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
-                "realpath=/dev/vda6 rdev=254:6 diskseq=1 luks_uuid=01234567-89ab-4cde-8f01-23456789abcd\n"
+                "realpath=/dev/vda6 rdev=254:6 diskseq=1 luks_uuid=01234567-89ab-4cde-8f01-23456789abcd "
+                "header_sha256=" + "ab" * 32 + " \r\n"
                 "REGALIA-E2E-ROOT-SLAVES dm=dm-0 slaves=vda6(254:6)\n")
         self.assertEqual(root_pin(line), {
             "device": "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd",
@@ -938,7 +953,10 @@ class VerityReport(unittest.TestCase):
             "rdev": "254:6",
             "diskseq": "1",
             "luks_uuid": "01234567-89ab-4cde-8f01-23456789abcd",
+            "header_sha256": "ab" * 32,
         })
+        # a pin that does not hold the checked header's hash is not this client's
+        self.assertIsNone(root_pin(line.replace("header_sha256=" + "ab" * 32, "")))
         self.assertIsNone(root_pin(
             "REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
             "realpath=/dev/vda6 rdev=254:6\n"))
@@ -950,6 +968,22 @@ class VerityReport(unittest.TestCase):
         self.assertIsNone(in_initrd_root_mapping(
             "[the test's time limit of 90 s was reached: the guest was killed]\n"
             "regalia-unlock: root mapping /dev/mapper/root=absent\n"))
+
+    def test_the_report_says_whether_the_header_copy_is_left(self):
+        """e2e-report's own lines, run on a directory of the test's: they tell a copy that is left from one that is gone."""
+        with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / "e2e-report")) as f:
+            block = re.search(r'^root_header=absent\n.*?^echo "REGALIA-E2E-ROOT-HEADER [^\n]*$', f.read(), re.M | re.S)
+        self.assertIsNotNone(block, "e2e-report does not say whether /run/regalia-root-header is left")
+        self.assertIn("/run/regalia-root-header", block[0])
+        with tempfile.TemporaryDirectory() as d:
+            kept = os.path.join(d, "kept")
+            script = block[0].replace("/run/regalia-root-header", kept).replace(" > /dev/console", "")
+            def said():
+                return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(root_header(said()), "absent")
+            os.mkdir(kept)
+            self.assertEqual(root_header(said()), "present")
+        self.assertIsNone(root_header("REGALIA-E2E-ROOT-PIN absent\r\n"))
 
     def test_the_root_uuid_holders_line(self):
         self.assertEqual(root_uuid_holders("REGALIA-E2E-ROOT-UUID-HOLDERS vda6(253:6),vdb(253:16)\r\n"), [("vda6", "253:6"), ("vdb", "253:16")])
@@ -4049,6 +4083,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertLess(self.prompted_after, 120)
         self.assertIn("REGALIA-E2E-ENROLLED", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        header_copy_gone(self, said)                 # opened with the recovery key, by the label
         self.esp_proof(said)
         self.assertEqual(run(["mount", "-o", "loop,ro", image, mnt], capture_output=True).returncode, 0)
         def text(name):
@@ -4143,6 +4178,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        header_copy_gone(self, said)                 # opened with the recovery key, by the enrolled UUID
         journal = initrd_unit(self, said, "unlock")
         self.assertIn("Failed with result 'exit-code'", journal)
         self.assertRegex(journal, r"243/CREDENTIALS|Failed to set up credentials")
@@ -4164,6 +4200,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertEqual(real_pin["device"], device)
         self.assertTrue(real_pin["diskseq"].isdigit() and int(real_pin["diskseq"]) > 0, real_pin)
         self.assertEqual(real_pin["luks_uuid"], luks_uuid)
+        self.assertRegex(real_pin["header_sha256"], r"\A[0-9a-f]{64}\Z")
         real_slaves = root_slaves(said)
         self.assertIsNotNone(real_slaves, "boot 2: missing live REGALIA-E2E-ROOT-SLAVES")
         self.assertEqual(len(real_slaves["slaves"]), 1)

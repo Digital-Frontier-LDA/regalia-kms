@@ -263,6 +263,25 @@ func TestAttachAndTheClientRequireTheUnitThatChecksTheHeader(t *testing.T) {
 	}
 }
 
+// An isolate stops every unit that it neither pulls in nor finds marked, and systemd carries a stop along Requires=. The
+// attach and the verification are marked; without the mark on the pin unit, which they require, theirs would be worth
+// nothing.
+func TestAnIsolateStopsNeitherTheAttachNorThePinItRequires(t *testing.T) {
+	for _, device := range []string{testRootDevice, testLabelDevice} {
+		t.Run(device, func(t *testing.T) {
+			earlyDir := t.TempDir()
+			if err := writeAttachUnit(earlyDir, newTestGeneratorEnv(t, t.TempDir(), ioDiscardWriter{}), device, device == testLabelDevice); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{pinRootDeviceUnitName, cryptsetupRootUnitName, verifyRootUnitName} {
+				if got := unitValues(t, earlyDir, name, "IgnoreOnIsolate"); !slices.Equal(got, []string{"true"}) {
+					t.Errorf("%s: IgnoreOnIsolate=%v, want true", name, got)
+				}
+			}
+		})
+	}
+}
+
 // The header copy holds the keyslots, so it must be gone before the root filesystem takes over. Its unit is stopped for
 // that. systemd carries a stop along Requires=, and the mount of /var requires the verification, which requires the
 // attach, which requires the pin: so nothing there may require the copy's unit, or be stopped with it, or switch-root

@@ -686,3 +686,42 @@ func TestARefusedHeaderNamesItsDiskAndLeavesNothing(t *testing.T) {
 		t.Errorf("the refusal does not say the mapping's state: %q", diag.String())
 	}
 }
+
+// The pin unit can run twice in a boot: its device goes, comes back, and the unit starts again. When the second run
+// refuses, what the first one pinned and kept must be gone too.
+func TestARefusedSecondRunLeavesNothingOfTheFirst(t *testing.T) {
+	null := rootMetadata(t)
+	at(null, "segments", "0")["encryption"] = "cipher_null-ecb"
+	for name, fail := range map[string]func(t *testing.T, node string, env *pinEnv){
+		"the link leads nowhere": func(t *testing.T, node string, env *pinEnv) {
+			env.evalSymlinks = func(string) (string, error) { return "", os.ErrNotExist }
+		},
+		"the disk cannot be opened": func(t *testing.T, node string, env *pinEnv) {
+			env.open = func(string) (*os.File, error) { return nil, errors.New("EIO") }
+		},
+		"the disk has another header": func(t *testing.T, node string, env *pinEnv) {
+			writeRootDisk(t, node, rootImage(null))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, node, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
+			if _, err := pinRootDevice(testRootDevice, env); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{env.pinPath, env.headerPath} {
+				if _, err := os.Lstat(path); err != nil {
+					t.Fatalf("the first run did not write %s: %v", filepath.Base(path), err)
+				}
+			}
+			fail(t, node, &env)
+			if _, err := pinRootDevice(testRootDevice, env); err == nil {
+				t.Fatal("the second run did not refuse")
+			}
+			for _, path := range []string{env.pinPath, env.headerPath} {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Errorf("the first run's %s was left (%v)", filepath.Base(path), err)
+				}
+			}
+		})
+	}
+}

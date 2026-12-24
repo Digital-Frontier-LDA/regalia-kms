@@ -402,8 +402,8 @@ func TestAHiddenSecondHeaderIsRefusedAtEveryOffset(t *testing.T) {
 		t.Fatalf("%d offsets were tried, want 8", offsets)
 	}
 
-	// The whole attack: a first copy that this program would accept and cryptsetup would not, a torn second one, and the
-	// null cipher where cryptsetup looks next.
+	// The hidden header again, through the pin and the attach: behind a first copy with sequence number 0, which the
+	// installer never writes (cryptsetup 2.7.5 accepts it), and a torn second one.
 	first := append(luksCopy("LUKS\xba\xbe", 0, 0, good), luksCopy("SKUL\xba\xbe", luksMinHeader, 6, good)...)
 	first[luksMinHeader+luksBinaryHeader+10] ^= 1
 	_, env := mappedRootDisk(t, hidden(first, 32*1024, func([]byte) {}))
@@ -412,12 +412,13 @@ func TestAHiddenSecondHeaderIsRefusedAtEveryOffset(t *testing.T) {
 		return nil
 	}
 	if err := pinThenAttach(testRootDevice, env); err == nil {
-		t.Fatal("a header that only this program accepts hid the one cryptsetup would use")
+		t.Fatal("a header the installer never writes was accepted, with another one hidden behind it")
 	}
 }
 
 // What cryptsetup refuses in a copy must be refused here: a copy only this program accepts says nothing of the one
-// cryptsetup uses.
+// cryptsetup uses. Sequence number 0 is refused for another reason: cryptsetup 2.7.5 accepts it, but the installer never
+// writes it.
 func TestAHeaderThatCryptsetupWouldRefuseIsRefused(t *testing.T) {
 	good, _ := json.Marshal(rootMetadata(t))
 	sequences := func(first, second uint64) []byte {
