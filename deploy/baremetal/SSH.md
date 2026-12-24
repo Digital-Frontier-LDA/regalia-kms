@@ -55,11 +55,11 @@ a production KMS host runs an sshd at all, and if so only inside WireGuard. The 
   udevd). And an executable in a memfd is on no listed mount at all, so `noexec` does not stop it either: a script on
   a `noexec` mount can load a native server that way, and the listener check covers it as it covers a script.
 - **Administration** goes through the console or the iLO, and through the owner-run flows (the ceremonies,
-  `enrol`, `site-advance`, the recovery runbooks). Some text written before the ruling still reaches a host over SSH:
-  `drill.py`'s partition drill (`ssh_runner`) and the chain copy in `MEMBERSHIP-RECOVERY.md`. Both are now marked:
-  `drill.py partition`, `unpartition` and `restore` are STAGING ONLY and refuse (exit 2) without `--staging`; the
-  chain copy says that on production each peer's chain leaves at its own local console on a per-peer transfer USB
-  stick. The full console procedures for production are follow-up work (regalia-kms-bpb), not part of this ruling.
+  `enrol`, `site-advance`, the recovery runbooks). The one tool that still reaches a host over SSH is
+  `drill.py` (`ssh_runner`): its `partition`, `unpartition` and `restore` are STAGING ONLY and refuse (exit 2) without
+  `--staging`. Console drills for production are follow-up work (regalia-kms-bpb and regalia-kms-fvg (c)), not part of this ruling.
+  `MEMBERSHIP-RECOVERY.md` ("Bundles") uses no remote login: root exports a node's chain at its own console, its TPM and the owner's
+  bundle key sign it, and root applies it at the repaired node's console. No account can log in at a console yet: `README.md`, 2a.
 - **The STAGING image variant keeps its operator sshd, unchanged.** It is `image/staging/regalia-staging-sshd.service`:
   key-only, for root, refused unless the signed kernel command line says `regalia.staging=1` and the staging
   install has written `/var/lib/regalia-staging/authorized_keys`. Only the staging build (`build-rootfs.sh

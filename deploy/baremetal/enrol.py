@@ -1303,7 +1303,7 @@ def is_genesis_member(envelopes, root_key, node_id):
     """Whether `node_id` is exactly a GENESIS member: first named at epoch 1 of the verified chain. `--bootstrap`
     is refused UNLESS this holds (a commit under --bootstrap whose verified chain proves otherwise is not the
     network's first bring-up). first_epoch > 1 is a node that joined after heartbeats ran. None is a node no
-    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:922,
+    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:951,
     `require(node_id in nodes, ...)`); this None arm is kept as defence in depth and fails closed, because a
     signing KMS never treats "unknown" as genesis."""
     epoch = first_epoch(envelopes, root_key, node_id)
