@@ -168,7 +168,9 @@ class Controls(unittest.TestCase):
         self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :536", "count 24 at :536")
 
     def test_a_changed_quoted_total_is_refused(self):
-        for new in ("three-node-netns: 45 passed", "three-node-wan: 44 passed", "45 passed"):
+        for new in ("three-node-netns: 45 passed", "three-node-wan: 44 passed", "45 passed", "three-node-wan:  44 passed",
+                    "three-node-wan:44 passed", "three-node-wan : 44 passed", "`three-node-wan`: 44 passed",
+                    "three-node-netns:  44 passed", "three-node-netns: 45  passed"):
             with self.subTest(new):
                 self.refused("test_each_count_is_the_one_the_workflow_checks", "three-node-netns: 44 passed", new)
 
@@ -177,7 +179,8 @@ class Controls(unittest.TestCase):
 
     def test_a_number_in_a_form_not_read_is_refused(self):
         for new in (":1056,999999", ":1056 - 999999", "lines 1056 - 999999", ":1056; 999999", ":1056..999999",
-                    ":1056 (node.py: 999999)", ":1056 (`node.py`: 999999)", ":1056 (LIMITATIONS:999999)"):
+                    ":1056 (node.py: 999999)", ":1056 (`node.py`: 999999)", ":1056 (LIMITATIONS:999999)",
+                    ":1056      999999", ":1056 ----- 999999", ":1056 to  999999", "lines     999999"):
             with self.subTest(new):
                 self.refused("test_no_citation_goes_unread", "which feeds :1056", "which feeds " + new)
 
