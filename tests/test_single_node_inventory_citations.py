@@ -26,10 +26,11 @@ CITATION = re.compile(r"(" + NAME + r")(?::|`?(?:'s|,)?(?: at)? \(?[Ll]ines? )("
                       r'|(?<![\w":\]]):(' + NUMBERS + r')(?![\w"])'
                       r"|\b[Ll]ines? (" + NUMBERS + r")" + GONE)
 # what still looks like a line number once each citation is replaced by "§": a form CITATION does not read
-UNREAD = re.compile(r"\b[Ll]ines?\W{1,3}\d|[\w.-]*[G-Zg-z_][\w.-]*:\d|" + NAME + r"`?:\s+\d"
-                    r"|§(?:[\s,;:/&+–—-]|\.\.){1,4}(?:(?:to|or|and|through)\s)?\d")
+UNREAD = re.compile(r"\b[Ll]ines?\W+\d|[\w.-]*[G-Zg-z_][\w.-]*:\d|" + NAME + r"`?:\s+\d"
+                    r"|§(?:[\s,;:/&+–—-]|\.\.)+(?:(?:to|or|and|through)\s+)?\d")
 COUNT = re.compile(r"\bcount (\d+)\b(?: at :(\d+))?")
-TOTAL = re.compile(r"([\w-]+: )?\b(\d+) passed\b")
+# the job's name with whatever stands between it and the number: only "job: N" is in the workflow, so any other spelling is refused
+TOTAL = re.compile(r"(\w[\w-]*\W*:\W*)?\b(\d+)\s+passed\b")
 
 # (path, phrase) -> why the file holds it twice; the citation means the first of the two
 FILTERS = "the workflow's push filter repeats its pull_request filter's paths, line for line"
