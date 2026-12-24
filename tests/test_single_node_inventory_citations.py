@@ -5,8 +5,9 @@ text (":422", "lines 53-60", "membership.py line 518"), one line for each number
   "path<TAB>phrase", and where the line's own text is not unique in its file, "<TAB>phrase" again for the lines after it.
 A phrase is in one place of its file only (REPEATED names the exceptions), so a citation cannot move to a line that looks alike.
 A text that is gone is cited as "(text gone; was line N at <commit>)", or "line N at <commit>" inside a row: its phrase is "-".
-A CI job's "count N at :L" is held to the count the workflow checks. To move a citation, change the line in the inventory; the
-phrase stays. Only rows may cite a line: a dated note or a paragraph that does is refused, since nothing would hold it."""
+A CI job's "count N at :L" is held to the count the workflow checks there, and a quoted "job: N passed" to the row's own line.
+To move a citation, change the line in the inventory; the phrase stays. Only rows may cite a line: a dated note or a paragraph
+that does is refused, since nothing would hold it. So is a number in a form the test does not read (":3,9", "lines 3 - 9")."""
 import os
 import re
 import unittest
@@ -25,8 +26,10 @@ CITATION = re.compile(r"(" + NAME + r")(?::|`?(?:'s|,)?(?: at)? \(?[Ll]ines? )("
                       r'|(?<![\w":\]]):(' + NUMBERS + r')(?![\w"])'
                       r"|\b[Ll]ines? (" + NUMBERS + r")" + GONE)
 # what still looks like a line number once each citation is replaced by "§": a form CITATION does not read
-UNREAD = re.compile(r"\b[Ll]ines?\W{1,3}\d|[\w.-]*[g-z_][\w.-]*:\d|§(?:[-–—/&+]| to | or |, or | through )\s?\d")
+UNREAD = re.compile(r"\b[Ll]ines?\W{1,3}\d|[\w.-]*[G-Zg-z_][\w.-]*:\d|" + NAME + r"`?:\s+\d"
+                    r"|§(?:[\s,;:/&+–—-]|\.\.){1,4}(?:(?:to|or|and|through)\s)?\d")
 COUNT = re.compile(r"\bcount (\d+)\b(?: at :(\d+))?")
+TOTAL = re.compile(r"([\w-]+: )?\b(\d+) passed\b")
 
 # (path, phrase) -> why the file holds it twice; the citation means the first of the two
 FILTERS = "the workflow's push filter repeats its pull_request filter's paths, line for line"
@@ -115,7 +118,11 @@ class Citations(unittest.TestCase):
         self.assertTrue(counts, "no row gives a count")
         wrong = ["inventory line %d: %s does not check %r" % (at, path, m[0]) for at, path, m in counts
                  if not m[2] or ": %s passed, 0 failed$" % m[1] not in "".join(self.lines(path)[int(m[2]) - 1:int(m[2])])]
-        self.assertEqual(wrong, [], "%d of %d wrong" % (len(wrong), len(counts)))
+        totals = [(at, path, cited, m) for at, path, cited, _, claim in self.rows for m in TOTAL.finditer(claim)]
+        wrong += ["inventory line %d: %s does not check %r at %s" % (at, path, m[0], cited) for at, path, cited, m in totals
+                  if not any(("^" + m[1] if m[1] else ": ") + m[2] + " passed, 0 failed$" in line
+                             for n in cited for line in self.lines(path)[n - 1:n])]
+        self.assertEqual(wrong, [], "%d of %d wrong" % (len(wrong), len(counts) + len(totals)))
 
     def test_no_citation_goes_unread(self):
         held = {at: claim for at, _, _, _, claim in self.rows}
