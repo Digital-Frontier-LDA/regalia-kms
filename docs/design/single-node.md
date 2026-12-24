@@ -1,6 +1,6 @@
 # Single-node KMS: analysis and design (regalia-kms-dx7)
 
-> **Status: design, decided, not built.** The owner questions were decided on 2026-11-18 (section 7). Nothing in this document is implemented yet. It records the owner's requirement, the inventory of what assumes three nodes today, the proposed one-node design, what one node loses, and the slices that build it.
+> **Status: decided and built, but not run on production hardware yet.** The owner questions were decided on 2026-11-18 (section 7). Slices dx7.1 to dx7.11 are merged; the hardware acceptance (dx7.13) is open. What is still missing is in [LIMITATIONS](../../LIMITATIONS.md#single-node-deployments). Text marked "Proposal" is kept as it was proposed. This document records the owner's requirement, the inventory of what assumed three nodes before this work, the one-node design, what one node loses, and the slices that build it.
 > The full inventory, with file:line for each entry, is in [single-node-inventory.md](single-node-inventory.md).
 
 ## 1. The requirement
@@ -14,7 +14,9 @@
   - It is never inferred at runtime, for example from how many peers answer, how many nodes are ACTIVE, or how many tombstones there are.
   - A node that finds itself alone in a three-node manifest is a three-node cluster in an outage. It is not a one-node cluster.
 
-## 2. What assumes three nodes today: summary
+## 2. What assumed three nodes before this work: summary
+
+This section describes the code before the slices of section 8 were merged. It is kept as the record of why they were needed.
 
 The inventory found 499 places:
 - 145 constants or literals to parameterize (a);
@@ -24,9 +26,9 @@ The inventory found 499 places:
 
 The ones that decide the design:
 
-| # | Where | What it does today | With one node |
+| # | Where | What it did then | With one node, then |
 |---|---|---|---|
-| 1 | `deploy/baremetal/membership.py:140`, `:517-518`; Go twin `cmd/regalia-unlock/membership/v4.go:25-26`, `:145-153` | `HEARTBEAT_FLOOR = NODE_RULE_FLOOR = 2`, "no single party keeps a cluster alive or revokes alone" | A 1-node rule `{threshold 2, parties [n1]}` is invalid, so a 1-node **genesis cannot even be proposed today** |
+| 1 | `deploy/baremetal/membership.py:140`, `:517-518`; Go twin `cmd/regalia-unlock/membership/v4.go:25-26`, `:145-153` | `HEARTBEAT_FLOOR = NODE_RULE_FLOOR = 2`, "no single party keeps a cluster alive or revokes alone" | A 1-node rule `{threshold 2, parties [n1]}` is invalid, so a 1-node **genesis could not even be proposed** |
 | 2 | `deploy/baremetal/manifest.py:333-335` | Genesis writes heartbeat `{2, nodes+owner}`, activation `{2, nodes+owner}`, revocation `[{2, nodes}, {1, owner}]` | The node revocation rule fails validation. Heartbeat and activation would need the owner every time |
 | 3 | `deploy/baremetal/unlock.py:2`, `:605-622`, `:1031`; `cmd/regalia-unlock/config.go:85`, `bootcfg/bootcfg.go:213,329`; `enrol.py:1475` | The root disk opens with **the TPM and one peer, never the TPM alone** (S1, #67, #135) | There is no peer. Enrolment refuses ("no path can be made"), and only the LUKS recovery key opens the disk |
 | 4 | `deploy/baremetal/lease.py:2`, `:439`; `node.py:967` | A running node serves only while **another** node issues its 30 s runtime lease ("a node does not vouch for itself") | The node never gets a lease and never serves |
@@ -36,7 +38,7 @@ The ones that decide the design:
 | 8 | `deploy/baremetal/rollout.py:212-235`, `:286-329`; `update.py:298-301` | A reboot is allowed only when every other authorizer has vouched. Retiring a set needs peers to have seen the node | `may_reboot` is always refused, and retiring always needs `--emergency` |
 | 9 | `deploy/baremetal/sitecfg.py:224,255`, `firewall.py:64-85`, `etcdconf.py:230`, `bootnet.py:91,136`, `initrd/wg-boot:99` | The boot mesh needs 1 to 8 peers, the service mesh needs a boot mesh, and etcd peer URLs must be on the mesh | No service mesh exists, so etcd cannot bind its peer URL |
 | 10 | `deploy/monitoring/regalia-node.rules.yml:122,133,159` | The "BehindFleet" alerts compare a node with the others. `RegaliaNextBootNeedsRecoveryKey` fires when no peer can unlock | The fleet comparison is blind, and the recovery-key alert fires for ever |
-| 11 | `e2e/lib/threenode.py:1017-1019`, `:1744`, `:1889`; ten `e2e/three-node-*.py`; `.github/workflows/node-units.yml:24-64,165-540` | The fixture already takes `names` (`Cluster(work, names=("a",))` builds), but its genesis thresholds are 2, `unlock()` indexes peer path 0, and every scenario hard-codes a/b/c and its pass count | No one-node scenario exists, and none can run until 1 to 9 land |
+| 11 | `e2e/lib/threenode.py:1017-1019`, `:1744`, `:1889`; ten `e2e/three-node-*.py`; `.github/workflows/node-units.yml:24-64,165-540` | The fixture already takes `names` (`Cluster(work, names=("a",))` builds), but its genesis thresholds are 2, `unlock()` indexes peer path 0, and every scenario hard-codes a/b/c and its pass count | No one-node scenario existed, and none could run until 1 to 9 landed |
 
 **Already one-node aware** (keep as is):
 - `survivor.py:225-227` refuses a survivor authorization when the node "counts alone": "a one-node membership, commissioned by a new manifest, not an outage" (LIMITATIONS, regalia-4rt).
@@ -196,7 +198,7 @@ The ones that decide the design:
 ### 4.8 etcd and operational state
 
 - **Proposal:** keep etcd, as a **single-member cluster on a loopback peer URL**, so that `opstate`, Reserve, the watch cache and the state epoch keep one code path.
-  - `etcdconf.check` accepts a loopback peer URL under `single-node` only. Today it requires the mesh prefix.
+  - `etcdconf.check` accepts a loopback peer URL under `single-node` only. Every other profile still requires the mesh prefix.
   - `timings()` uses etcd's defaults: there is no round trip to measure.
   - `MAX_LEARNERS` is irrelevant at N=1.
 - **What it loses:**
@@ -209,7 +211,7 @@ The ones that decide the design:
     - `enrol commit` writes the marker under `single-node` for a replacement past epoch 1. `restore.py run` writes it with no live store, and `restore.py mark-pending` writes it by hand.
     - Epoch-1 single-node lost-disk re-enrolment is refused. Revocation and replacement (#76) is the intended path. On a surviving TPM it requires a retire/re-anchor step that is not yet proven (regalia-kms-s6fu).
     - The restore's `/run` drop-in lifts it for etcd on staging. Only the restore's exchange removes it (`deploy/baremetal/ETCD.md`).
-    - Recovery (dx7.7) never removes it. Monitoring (dx7.9) should alert while it exists.
+    - Recovery (dx7.7) never removes it. Monitoring alerts while it exists (`RegaliaRestorePending`, dx7.9).
 
 ### 4.9 Network
 
@@ -298,8 +300,8 @@ This table was the source for the user-facing table in README and LIMITATIONS (s
    - The root signature covers the acknowledgement.
    - A manifest with one node and `multi-node`, or `single-node` without the digest, is invalid (4.1).
 2. **On the node:**
-   - `regalia_topology_nodes` and `profile` are exported (metrics, `/readyz` detail).
-   - The daemon logs the profile once at start.
+   - `regalia_topology_nodes` is exported in the node's metrics.
+   - Not built: the profile in the `/readyz` detail, and in the daemon's log at start.
    - Every refusal of a three-node-only operation (survivor, fence, peer unlock, owner beat) names the profile.
 3. **In the docs** (slice dx7.11):
    - README gets "1 node or 3 nodes?" with the table.
@@ -324,7 +326,7 @@ The owner delegated these on 2026-11-18 ("you assess and you do your recommendat
 
 ## 8. Slices (beads under regalia-kms-dx7)
 
-Each slice is a bead with its own acceptance criteria: slice dx7.N is bead `regalia-kms-dx7.N`. Dependencies use `bd dep add <blocked> <blocker>`.
+Each slice is a bead with its own acceptance criteria: slice dx7.N is bead `regalia-kms-dx7.N`. Dependencies use `bd dep add <blocked> <blocker>`. All are merged except dx7.13.
 
 | Slice | What | Depends on |
 |---|---|---|
