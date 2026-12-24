@@ -192,10 +192,6 @@ class EspFiles(unittest.TestCase):
             bootcreds.esp_files(self.cfg, current, self.root, DEVICE, self.anchor)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FirstEspFiles(unittest.TestCase):
     """regalia-kms-u3zp: the one way to the ESP for a chain no TPM anchor vouches for, open only while there is none."""
     setUp, anchor_to = EspFiles.setUp, EspFiles.anchor_to
@@ -273,3 +269,7 @@ class SiteDocument(unittest.TestCase):
                     bootcreds.read_site(raw)
         with self.assertRaisesRegex(m.Refused, "single-site host"):
             bootcreds.site_document(sitecfg.validate(dict(bn.site(), boot_mesh=None)), DEVICE)
+
+
+if __name__ == "__main__":
+    unittest.main()

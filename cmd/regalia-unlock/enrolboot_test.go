@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,10 +21,11 @@ func TestNextBootOfAnEnrolmentCutShort(t *testing.T) {
 	}
 	var vectors struct {
 		Cases []struct {
-			Name string   `json:"name"`
-			ESP  []string `json:"esp"`
-			NV   []string `json:"nv"`
-			Boot string   `json:"boot"`
+			Name  string   `json:"name"`
+			ESP   []string `json:"esp"`
+			Empty []string `json:"empty"`
+			NV    []string `json:"nv"`
+			Boot  string   `json:"boot"`
 		} `json:"cases"`
 	}
 	if err := json.Unmarshal(raw, &vectors); err != nil {
@@ -56,6 +58,9 @@ func TestNextBootOfAnEnrolmentCutShort(t *testing.T) {
 				content := []byte("x")
 				if name == espCredentials+"/regalia.site.cred" {
 					content = testGeneratorSite(testRootDevice)
+				}
+				if slices.Contains(c.Empty, name) {
+					content = nil
 				}
 				put(t, path, content)
 				// systemd-stub hands the initrd the *.cred files of this one directory, never a dot file
