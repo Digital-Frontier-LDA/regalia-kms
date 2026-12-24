@@ -280,6 +280,58 @@ func TestTheTPMRetriesEndInsideTheUnitsTimeout(t *testing.T) {
 	}
 }
 
+// A sleep can end later than asked. No request is made again after the window, even when the pause that came before
+// it was allowed: the time is looked at again once the pause has ended. What may follow the window is the one
+// inventory that chooses the refusal's words (an open of the device, then Defined), as before there were retries.
+func TestNoRequestStartsAfterTheWindowWhenAPauseOverruns(t *testing.T) {
+	f := newFixture(t)
+	var late []string
+	_, env := flaky(f, func(_ int, call string) error {
+		if at := f.slept + f.spent; at > tpmRetryWindow {
+			late = append(late, call)
+		}
+		if call == "open" {
+			return nil
+		}
+		return tpm2.TPMRCTesting
+	})
+	env.sleep = func(d time.Duration) { f.slept += d + 3*time.Second }
+	if _, err := render("/run/regalia-boot", env); err == nil {
+		t.Fatal("rendered from a TPM that never answered")
+	}
+	if strings.Join(late, " ") != "open Defined" && len(late) != 0 {
+		t.Errorf("requests made after the %s window: %v; only the inventory behind the refusal may be", tpmRetryWindow, late)
+	}
+	if f.slept == 0 {
+		t.Error("refused at the first fault: the TPM was not asked again")
+	}
+}
+
+// The NV inventory is asked for only to choose the words of a refusal, once a public area was refused for good. It is
+// asked once, with no pause: whatever it answers, the render refuses.
+func TestTheInventoryBehindARefusalIsAskedOnce(t *testing.T) {
+	f := newFixture(t)
+	inventories := 0
+	_, env := flaky(f, func(_ int, call string) error {
+		switch call {
+		case "Public":
+			return tpm2.TPMRC(0x18b) // TPM_RC_HANDLE, the first handle: not transient
+		case "Defined":
+			inventories++
+			return tpm2.TPMRCTesting
+		}
+		return nil
+	})
+	_, err := render("/run/regalia-boot", env)
+	want := "the TPM does not answer (tpm2_getcap handles-nv-index failed): the high-water anchor is unavailable (fail closed)"
+	if err == nil || err.Error() != want {
+		t.Errorf("%v, not the refusal %q", err, want)
+	}
+	if inventories != 1 || f.slept != 0 || len(f.writes) != 0 {
+		t.Errorf("the inventory asked %d times, waited %s, %d files written", inventories, f.slept, len(f.writes))
+	}
+}
+
 // rawTPM answers every command with the same bytes, or the same error.
 type rawTPM struct {
 	response []byte
