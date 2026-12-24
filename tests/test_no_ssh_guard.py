@@ -23,10 +23,13 @@ USES = ("ssh root@node-a systemctl reboot", 'subprocess.run(["ssh", host])', "sc
         "ssh://root@node-a", "rsync -e ssh out/ node-a:/var/", "rsync out/ node-a:/var/", "import paramiko", "ansible_connection=ssh",
         "/usr/bin/ssh node-a", "def ssh_runner(host):", "restart it over SSH", "Log in with SSH.", "systemctl start sshd", "apt install openssh-server",
         "pip install fabric", "import ssh2", "#include <libssh/libssh.h>", "import jsch",
-        "sshj.ClientSession.open", "plink -l root node-a", "pscp node-a:/var/ /run/", "mosh root@node-a")
+        "sshj.ClientSession.open", "plink -l root node-a", "pscp node-a:/var/ /run/", "mosh root@node-a",
+        # the other SSH servers a production image refuses (imagevariant.py), and dropbear's client
+        "apt install dropbear", "dropbearmulti dropbear -F", "dbclient root@node-a", "tinysshd -v /etc/tinyssh/keys", "apt install tinyssh",
+        "systemctl start lshd", "apt install lsh-server")
 # what is not a way in: the format of a public key, a host's identity in the manifest, the site file's port field
 IDENTITY = ("ssh-ed25519 AAAA", "sk-ssh-ed25519@example", '"ssh_host_pub": "00"', "/etc/ssh/ssh_host_ed25519_key.pub", "ssh-keygen -t ed25519",
-            '"ssh_port": 22', "the SSH host key the manifest names", "ApprovalsSHA256", "libssh2.so.1", "crosshatch")
+            '"ssh_port": 22', "the SSH host key the manifest names", "ApprovalsSHA256", "libssh2.so.1", "crosshatch", "new(big.Int).Lsh(one, 256)")
 
 
 class Tree(unittest.TestCase):
@@ -62,12 +65,13 @@ class TheRule(Tree):
     def test_what_is_not_production_is_not_read(self):
         for name in ("tests/test_x.py", "tests/fixtures/x.md", "e2e/three-node.sh", "lab/recovery/run.sh", ".github/workflows/ci.yml",
                      "docs/design/old.md", "docs/reviews/2026-01-01-x.md", "deploy/baremetal/image/staging/sshd_config",
-                     "deploy/baremetal/testgenesis.py", "TESTING.md", "internal/audit/x_test.go", "internal/policy/testdata/x.txt"):
+                     "deploy/baremetal/testgenesis.py", "deploy/baremetal/STAGING-RUN.md", "TESTING.md", "internal/audit/x_test.go", "internal/policy/testdata/x.txt"):
             with self.subTest(name=name):
                 self.assertEqual(self.problems({name: "ssh root@node-a\n", TOOL: "clean\n"}), [])
 
     def test_a_name_that_only_resembles_an_excluded_one_is_production(self):
-        for name in ("testsuite/x.md", "deploy/tests/x.md", "docs/designs.md", "deploy/baremetal/image/staging.md", "deploy/TESTING.md"):
+        for name in ("testsuite/x.md", "deploy/tests/x.md", "docs/designs.md", "deploy/baremetal/image/staging.md", "deploy/TESTING.md",
+                     "deploy/STAGING-RUN.md", "deploy/baremetal/STAGING-RUN-2.md", "deploy/baremetal/PRODUCTION-RUN.md"):
             with self.subTest(name=name):
                 found = self.problems({name: "ssh root@node-a\n"})
                 self.assertEqual(len(found), 1, found)
@@ -147,10 +151,22 @@ class ThisCheckout(unittest.TestCase):
                 with mock.patch.object(guard, "uses", lambda root, n: real(root, n) + ([(9999, "ssh node-a")] if n == name else [])):
                     self.assertTrue(guard.problems(ROOT, names, guard.ALLOWED))
 
+    def test_the_staging_run_sheet_is_left_out_because_it_says_it_is_never_for_production(self):
+        """It is a runbook that logs in to a host over SSH: the staging host, whose image is the one variant with an sshd.
+        The day it stops saying so, or no longer names SSH, it is read like any other runbook."""
+        name = "deploy/baremetal/STAGING-RUN.md"
+        opening = (ROOT / name).read_text(encoding="utf-8").split("\n## ", 1)[0]
+        self.assertTrue(opening.startswith("# Staging run: "), opening[:80])
+        self.assertIn("**TEST keys and bench tokens only, never production.**", " ".join(opening.split()))
+        self.assertIn(name, guard.NOT_PRODUCTION)
+        read = tuple(p for p in guard.NOT_PRODUCTION if p != name)
+        with mock.patch.object(guard, "NOT_PRODUCTION", read):
+            self.assertTrue(guard.problems(ROOT, [name], {}), "it names no SSH: it needs no exemption")
+
     def test_every_entry_gives_a_count_and_a_reason_that_names_its_bead_or_says_it_is_no_way_in(self):
-        self.assertEqual(set(guard.DRILLS) & set(guard.NOT_REMOVED_YET) | set(guard.DRILLS) & set(guard.NOT_ACCESS)
-                         | set(guard.NOT_REMOVED_YET) & set(guard.NOT_ACCESS), set(), "a file in two lists")
-        for entries, says in ((guard.DRILLS, r"regalia-kms-fvg \(c\)"), (guard.NOT_REMOVED_YET, r"regalia-kms-r1s\.12"), (guard.NOT_ACCESS, r"\S")):
+        self.assertEqual(set(guard.DRILLS) & set(guard.KEPT_DESIGN) | set(guard.DRILLS) & set(guard.NOT_ACCESS)
+                         | set(guard.KEPT_DESIGN) & set(guard.NOT_ACCESS), set(), "a file in two lists")
+        for entries, says in ((guard.DRILLS, r"regalia-kms-fvg \(c\)"), (guard.KEPT_DESIGN, r"deployed on no production host"), (guard.NOT_ACCESS, r"\S")):
             for name, (count, reason) in entries.items():
                 with self.subTest(name=name):
                     self.assertGreater(count, 0)
