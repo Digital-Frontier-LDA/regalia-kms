@@ -4,7 +4,7 @@ Companion to [single-node.md](single-node.md). Every place where the code, units
 
 The inventory was swept by area with `rg` and then read file by file. Each line number was checked against the file. Line numbers move with later commits, so treat each entry as a pointer to re-check before editing.
 
-*2026-12-24: every line number below was checked again and re-pointed to `main` at 0951c24a. The claims are kept as written at the sweep, except the CI check counts, which are today's. Where the cited text is gone, the row says so and keeps its old line at ccb32377. Where a claim was found to hold no longer, a dated note under it names the commit that changed it; most come from the single-node slices (dx7.1 to dx7.10), built since. The notes are not exhaustive: a row without one was not proved current. `tests/test_single_node_inventory_citations.py` holds every cited line number, both ends of a range and each item of a list, to a phrase of its text, and each CI check count to the workflow.*
+*2026-12-24: every line number below was checked again and re-pointed to `main` at 0951c24a. The claims are kept as written at the sweep, except the CI check counts and the quorum's exceptions named in the row on `recover.py`'s crash window, which are today's. Where the cited text is gone, the row says so and keeps its old line at ccb32377. Where a claim was found to hold no longer, a dated note under it names the commit that changed it; most come from the single-node slices (dx7.1 to dx7.10), built since. The notes are not exhaustive: a row without one was not proved current. `tests/test_single_node_inventory_citations.py` holds every cited line number, both ends of a range and each item of a list, to a phrase of its text, and each CI check count to the workflow.*
 
 **Category:**
 - **a**: a constant or literal to parameterize.
@@ -575,8 +575,8 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/recount.py:205` | b | require(held, ...)` "Give the node's freshness state, or another node's" (lines 205-206). Same issue. |
 | | | *2026-12-24 (efabf58e): the refusal now applies only when no owner's statement is given.* |
 | `deploy/baremetal/recover.py:3` | b | "2 of {a, b, c, owner}" names three nodes plus the owner. For N=1 recovery comes from the owner's chain plus the collector (decision Q5, design 4.7). For odd N it needs a general rule over a majority of the nodes. |
-| `deploy/baremetal/recover.py` (text gone; was line 15 at ccb32377) | b | In the crash window, two different nodes must agree. Impossible with N=1. |
-| | | *2026-12-24 (b7f7ff1b): the sentence is gone. A recovery now takes a majority of the designed nodes, in signed bundles, not only in the crash window.* |
+| `deploy/baremetal/recover.py` (text gone; was line 15 at ccb32377) | b | In the crash window, two different nodes must agree. Impossible with N=1. Today's exceptions to the quorum: `--owner-chain` takes no bundle (:427) and only a single-node manifest (:433); `--one-source` takes exactly one bundle (`deploy/baremetal/chainbundle.py:421`) and checks the owner's statement (`recover.py:445`). |
+| | | *2026-12-24 (b7f7ff1b): the sentence is gone. A recovery now normally takes a majority of the designed nodes, in signed bundles, not only in the crash window. The row above names the two exceptions: at N=1, the owner's chain and statement with no bundle; with one other node left, that node's bundle and the owner's statement.* |
 | `deploy/baremetal/recover.py:23` | b | --one-source` only "when one other node is left". N=1 never has another node. |
 | `deploy/baremetal/recover.py:325` | b | second_node_answers` enumerates authorizing nodes other than this node and the peer. For N=1 the list is empty, so the check passes vacuously. Fine, but the security meaning changes. |
 | `deploy/baremetal/recover.py:363` | a | Error text says "from two nodes, not with the owner". Make it count-generic. |
@@ -681,7 +681,7 @@ Not counted (false positives checked and left out):
 | `deploy/monitoring/regalia-node.rules.yml:169` | b | RegaliaNextBootNeedsRecoveryKey`: "no peer ... next boot asks for the recovery key" (line 174). `bootnet.py:114, 173` refuses with "no peer that may authorize", so today with N=1 this alert would fire permanently. Decision Q1: attended boot with the owner's card (design 4.5); the alert follows (dx7.9). |
 | | | *2026-12-24 (a6078b26, 1edeaa47): no longer fires at N=1: the rule excludes `single-node` targets, which have `RegaliaNextBootNeedsOwner`.* |
 | `LIMITATIONS.md:359` | b | "It is caught ACROSS the nodes: RegaliaMembershipBehindFleet … RegaliaAnchorBehindFleet". This detection needs at least 2 nodes. At N=1 a compromised regalia-sync that stops publishing is undetected. |
-| | | *2026-12-24 (1edeaa47): now detected at N=1 too: `regalia-single-node.rules.yml` compares the node with the audit collector.* |
+| | | *2026-12-24 (1edeaa47): now detected at N=1 in part: `regalia-single-node.rules.yml` detects a node behind an epoch the audit collector has already witnessed. It does not detect a sync that withholds a later epoch the collector never saw.* |
 | `LIMITATIONS.md:363` | b | "needs … at least one honest peer ahead". Void at N=1. |
 | | | *2026-12-24 (1edeaa47): at N=1 the audit collector is now the reference, in place of a peer.* |
 

@@ -537,6 +537,10 @@ deploy/baremetal/recount.py	no heartbeat given verifies
 deploy/baremetal/recount.py	"freshness state, or another
 deploy/baremetal/recover.py	source when only one other node is left
 deploy/baremetal/recover.py	-
+deploy/baremetal/recover.py	require(not bundles, "--owner-chain does not
+deploy/baremetal/recover.py	require(is_single,
+deploy/baremetal/chainbundle.py	require(not one_source or len(raws) == 1
+deploy/baremetal/recover.py	approved = owner_check(node, one_source, "recover", agreed.exporters[0]
 deploy/baremetal/recover.py	ONE SOURCE (--one-source) only when one other
 deploy/baremetal/recover.py	others = [n["node_id"] for n in tip["nodes"]
 deploy/baremetal/recover.py	require(not answered, "%s answers over the
