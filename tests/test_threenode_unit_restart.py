@@ -7,8 +7,9 @@ lease from the peers and the fixture counted the node as recovered.
 Three things are held here:
 - Restarted: a sync restarted as the fixture's unit says answers its peers again;
 - EveryUnit: every long-running unit the fixture starts restarts as the installed unit it stands for does;
-- Gate: a node's recovery from a broker restart does not count until its own sync serves again; a sync that nothing will
-  start again is named at once, whatever the node's admission says, and one that does not serve within a bound is named then;
+- Gate: a node's recovery from a broker restart does not count until its own sync serves again, by a round of the process that
+  runs now; a sync that nothing will start again is named at once, whatever the node's admission says, and one that does not
+  serve within a bound is named then. An unlock waits for the peers its boot configuration names, and is refused by a lost one;
 - Restarts: a sync or admission that systemd restarted on a node whose broker did not die fails the run.
 
 No systemd, root, swtpm or tpm2-abrmd is needed: the REAL node.main, Sync.run, pull round, store and unlock listener run in a
@@ -38,6 +39,8 @@ import threenode  # noqa: E402
 
 from deploy.baremetal import membership as m  # noqa: E402
 from deploy.baremetal import node  # noqa: E402
+import tests.test_baremetal_bootnet as tbb  # noqa: E402
+import tests.test_baremetal_heartbeat as hbt  # noqa: E402
 import tests.test_baremetal_node as tbn  # noqa: E402
 import tests.test_threenode_abrmd as abrmd  # noqa: E402
 
@@ -453,6 +456,7 @@ class Gate(unittest.TestCase):
             path.write_text(json.dumps({"epoch": 1, "serve_until_boottime_ms": 10 ** 15}))
             os.utime(path, (self.since + 10,) * 2)
         self.state, self.listening = "active", self.LISTENING
+        self.began(1)                                               # its unit started it again 1 s after the broker's restart
         self.round(self.since + 12)
 
         def sh(*argv, **kw):
@@ -460,6 +464,11 @@ class Gate(unittest.TestCase):
                 said = self.state
             elif argv == ("systemctl", "show", "e2e3-a-sync", "-p", "NRestarts"):
                 said = "NRestarts=0\n"
+            elif argv == ("systemctl", "show", "e2e3-a-sync", "-p", "ExecMainStartTimestampMonotonic"):
+                said = "ExecMainStartTimestampMonotonic=%s\n" % self.started
+            elif argv[:4] == ("ip", "netns", "exec", "e2e3-b"):     # unlock()'s first step in b's own initrd
+                self.found.append(self.state)
+                raise Asked("unlock() went on to ask its peers while a's sync was %s" % self.state)
             elif argv[:4] == ("ip", "netns", "exec", "e2e3-a"):
                 said = "".join("LISTEN 0 100 %s 0.0.0.0:*\n" % address for address in self.listening)
             else:
@@ -480,6 +489,10 @@ class Gate(unittest.TestCase):
         path.write_text("{}")
         os.utime(path, (at, at))
 
+    def began(self, after):
+        """a's running sync was started `after` seconds past the broker's restart, as systemd says it: CLOCK_MONOTONIC, in us."""
+        self.started = int((self.mono + after) * 1e6)
+
     def said(self, fn, *args):
         with contextlib.redirect_stdout(self.out):
             return fn(*args)
@@ -497,15 +510,18 @@ class Gate(unittest.TestCase):
         for path in (self.n.run / "admission" / "admission.json", self.n.admission / "lease.json"):
             os.utime(path, (at, at))
 
-    def unlock_b(self):
-        """unlock() of b up to where it would ask its peers: Asked, with what a's sync was then in `self.found`."""
-        self.found = []
-
-        def ask(name, what):
-            self.found.append(self.state)
-            raise Asked("unlock() went on to ask its peers while a's sync was %s" % self.state)
-        self.c.loops, self.c._initrd_only = {"b": "/dev/none"}, ask
-        self.said(self.c.unlock, "b")
+    def unlock_b(self, held=None):
+        """unlock() of b, which holds the manifest `held` (every node ACTIVE unless given), up to where it would ask its peers:
+        Asked, with what a's sync was then in `self.found`."""
+        self.found, held, c = [], held or hbt.manifest(), self.c
+        c.loops, c.devices, c.site_pcr = {"b": "/dev/none"}, {"b": "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"}, False
+        c._initrd_only = lambda name, what: None
+        c.node = lambda name: types.SimpleNamespace(store=lambda: types.SimpleNamespace(load=lambda: held))
+        etc = c.nodes["b"].dir / "etc"
+        etc.mkdir(parents=True, exist_ok=True)
+        (etc / "site.json").write_text(json.dumps(tbb.site("b")))
+        with unittest.mock.patch.dict(os.environ):                  # tpm_of's
+            self.said(c.unlock, "b")
 
     def test_it_counts_once_sync_serves(self):
         self.assertIs(self.said(self.c.recovery_pending, "a"), False)
@@ -524,7 +540,7 @@ class Gate(unittest.TestCase):
                 with self.assertRaisesRegex(threenode.RecoveryPending, self.GONE):
                     self.said(self.c.lease, "a")
                 with self.assertRaisesRegex(threenode.RecoveryPending, self.GONE):      # not four failed unlocks later
-                    self.said(self.c.unlock, "b")
+                    self.unlock_b()
                 self.c._abrmd_pending.clear()                                          # a power cycle later: the run still fails
                 with self.assertRaisesRegex(RuntimeError, self.GONE):
                     self.said(self.c.abrmd_report)
@@ -569,6 +585,38 @@ class Gate(unittest.TestCase):
         (self.n.state / "heartbeat-watch.json").unlink()
         self.assertIs(self.said(self.c.recovery_pending, "a"), True)
 
+    # ---- the round, by the process that serves now ----
+
+    def test_a_round_of_the_process_before_this_one_does_not_count(self):
+        """A sync finishes a round after the broker's restart and ends. Its unit starts another, which binds both its ports and
+        then has a whole round to go: the file is the first one's, and says nothing of the TPM route of the second."""
+        self.began(20)
+        self.assertIs(self.said(self.c.recovery_pending, "a"), True, "the round before its start was taken for its own")
+        with self.assertRaisesRegex(threenode.RecoveryPending, "a's sync has finished no round since it was started again"):
+            self.said(self.c.lease, "a")
+        self.round(self.since + 25)
+        self.assertIs(self.said(self.c.recovery_pending, "a"), False)
+        self.said(self.c.abrmd_report)
+
+    def test_nor_does_it_hide_a_sync_that_crash_loops(self):
+        """Each look finds the unit active and listening, and the one round that was ever finished newer than the broker's restart."""
+        for after in range(16, self.BOUND + 1):
+            self.began(after - after % 8)                           # never before the round of 12 s
+            self.assertIs(self.look(after), True, "%d s after the restart" % after)
+        self.assertNotIn("FAIL", self.out.getvalue())
+        self.assertIs(self.look(self.BOUND + 1), True)
+        self.assertRegex(self.out.getvalue(), "e2e3: FAIL a's sync has finished no round since it was started again")
+
+    def test_a_start_that_cannot_be_read_is_waited_for(self):
+        """0 is systemd's "never": taken as a time, it would be the machine's boot, and every round would be later."""
+        for started in ("", "0", "n/a"):
+            with self.subTest(started):
+                self.setUp()
+                self.started = started
+                self.assertIs(self.said(self.c.recovery_pending, "a"), True)
+                with self.assertRaisesRegex(threenode.RecoveryPending, "when a's sync was started cannot be read"):
+                    self.said(self.c.lease, "a")
+
     def stopped(self, power, meanwhile=lambda: None):
         """The fixture's own stop() of a, its sync `self.state` until its unit is stopped; `meanwhile` once it is."""
         c, asked = self.c, threenode.sh
@@ -576,7 +624,7 @@ class Gate(unittest.TestCase):
         c.power_cycle = lambda name, orderly: c._abrmd_power_off(c.nodes[name])
 
         def sh(*argv, **kw):
-            if argv[:2] == ("systemctl", "is-active") or argv[-2:] == ("ss", "-Hltn"):
+            if argv[:2] == ("systemctl", "is-active") or argv[-2:] == ("ss", "-Hltn") or argv[-1] == "ExecMainStartTimestampMonotonic":
                 return asked(*argv, **kw)
             if argv[:3] == ("systemctl", "stop", "e2e3-a-sync"):
                 self.state = "inactive"
@@ -756,6 +804,74 @@ class Gate(unittest.TestCase):
         self.admitted(self.since - 60)
         with self.at(30), unittest.mock.patch.object(threenode.time, "sleep", side_effect=AssertionError("it waited")), \
                 self.assertRaises(Asked):
+            self.unlock_b()
+
+    def test_it_does_not_wait_for_a_node_its_boot_configuration_does_not_name(self):
+        """b's client asks the peers that the manifest b HOLDS lets authorize, and no other."""
+        self.state = "inactive"
+        for state in ("MAINTENANCE", "DRAINING", "QUARANTINED", "RETIRED", "REVOKED_STOLEN"):
+            with self.subTest(state), self.assertRaises(Asked):
+                self.unlock_b(hbt.manifest(a=state))
+        self.c.manifest = hbt.manifest(a="QUARANTINED")             # an epoch b was off for: its client still asks a
+        with self.assertRaisesRegex(threenode.RecoveryPending, self.GONE):
+            self.unlock_b()
+
+    def test_a_loss_refuses_it_after_the_peer_s_power_cycle_too(self):
+        """The power cycle ends the pending recovery, not the loss: the run fails whatever this unlock does."""
+        self.state = "inactive"
+        self.stopped("cycle")
+        self.assertEqual(self.c._abrmd_pending, {})
+        self.c.services["a"], self.state = ("sync", "wg-apply", "admission"), "active"
+        with self.assertRaisesRegex(threenode.RecoveryPending, "unlock.. for b: " + self.GONE):
+            self.unlock_b()
+
+    def test_and_after_a_later_broker_restart_its_sync_came_back_from(self):
+        self.c.abrmd_sync_lost = {("a", self.since - 600): self.GONE}
+        with self.assertRaisesRegex(threenode.RecoveryPending, "unlock.. for b: " + self.GONE):
+            self.unlock_b()
+
+    def test_a_loss_of_the_node_s_own_does_not(self):
+        """b's sync was lost before its power cycle: b asks its peers now, and is asked nothing."""
+        self.c.abrmd_sync_lost = {("b", self.since - 600): "b's sync is not running"}
+        with self.assertRaises(Asked):
+            self.unlock_b()
+
+    def test_an_unlock_waits_for_a_peer_s_dead_broker_to_be_replaced(self):
+        """Between a broker's death and its replacement nothing is pending yet, and the sync before it may still listen."""
+        self.c._abrmd_pending.clear()
+        self.n.abrmd, alive = abrmd.aborted(), object()
+
+        def sleep(seconds):
+            self.after += seconds
+            if self.after >= 40 and self.n.abrmd is not alive:
+                self.c._abrmd_pending["a"] = self.since + 40        # before the replacement is in place, as supervise_abrmd does
+                self.n.abrmd = alive
+                self.round(self.since + 41)
+        with self.at(30), unittest.mock.patch.object(threenode.time, "sleep", sleep), self.assertRaises(Asked):
+            self.unlock_b()
+        self.assertIs(self.n.abrmd, alive, "its peers were asked with a's broker dead")
+
+    def test_and_is_refused_when_it_is_not(self):
+        for what, given_up in (("nothing replaces it", False), ("given up", True)):
+            with self.subTest(what):
+                self.setUp()
+                self.c._abrmd_pending.clear()
+                self.n.abrmd = abrmd.aborted()
+                self.c.abrmd_given_up = [("a", self.n.abrmd, "past the bound")] if given_up else []
+
+                def sleep(seconds):
+                    self.after += seconds
+                    self.assertFalse(given_up, "it waited for a broker that is not restarted")
+                    self.assertLess(self.after, 2 * self.BOUND, "it waits without a bound")
+                with self.at(30), unittest.mock.patch.object(threenode.time, "sleep", sleep), \
+                        self.assertRaisesRegex(threenode.RecoveryPending, "unlock.. for b: a's tpm2-abrmd died"):
+                    self.unlock_b()
+
+    def test_a_dead_broker_of_a_node_that_runs_no_sync_is_not_waited_for(self):
+        """A peer that is off answers nobody, whatever its broker does: the scenario knows it is down."""
+        self.c._abrmd_pending.clear()
+        self.c.services["a"], self.n.abrmd = (), abrmd.aborted()
+        with unittest.mock.patch.object(threenode.time, "sleep", side_effect=AssertionError("it waited")), self.assertRaises(Asked):
             self.unlock_b()
 
     def test_a_sync_not_started_yet_is_not_a_loss(self):
