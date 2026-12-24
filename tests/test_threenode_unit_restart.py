@@ -617,6 +617,96 @@ class Gate(unittest.TestCase):
                 with self.assertRaisesRegex(threenode.RecoveryPending, "when a's sync was started cannot be read"):
                     self.said(self.c.lease, "a")
 
+    # ---- a look that stalls ----
+
+    QUESTIONS = {"its unit": "is-active", "its listeners": "-Hltn", "its start": "ExecMainStartTimestampMonotonic"}
+
+    def stalls(self, word):
+        """The command with `word` in it never answers: it ends at the timeout it was given, or not at all."""
+        asked = threenode.sh
+
+        def sh(*argv, **kw):
+            if word not in argv:
+                return asked(*argv, **kw)
+            self.assertIsNotNone(kw.get("timeout"), "%s is waited for without a bound" % " ".join(argv))
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        return unittest.mock.patch.object(threenode, "sh", sh)
+
+    def test_a_question_that_stalls_is_a_sync_not_serving_yet(self):
+        """Not a loss at once, nor an answer: waited for within the bound as any sync that does not serve, and lost past it."""
+        for what, word in self.QUESTIONS.items():
+            with self.subTest(what):
+                self.setUp()
+                with self.stalls(word):
+                    self.assertIs(self.look(30), True)
+                    self.assertNotIn("FAIL", self.out.getvalue())
+                    with self.at(31), self.assertRaisesRegex(threenode.RecoveryPending, "a's sync serves .*%s.* gave no answer in" % word):
+                        self.said(self.c.lease, "a")
+                    self.assertIs(self.look(self.BOUND + 1), True)
+                self.assertRegex(self.out.getvalue(), "e2e3: FAIL .*a's sync serves .* gave no answer in")
+
+    def test_and_each_is_given_far_less_than_the_bound(self):
+        asked, given = threenode.sh, []
+
+        def sh(*argv, **kw):
+            given.append(kw.get("timeout"))
+            return asked(*argv, **kw)
+        with unittest.mock.patch.object(threenode, "sh", sh):
+            self.assertIs(self.said(self.c.recovery_pending, "a"), False)
+        self.assertEqual(len(given), len(self.QUESTIONS))
+        self.assertNotIn(None, given, "a question of the look has no timeout")
+        self.assertLessEqual(sum(given), self.BOUND / 4)
+
+    def test_a_stall_on_one_node_leaves_the_supervisor_to_the_others(self):
+        for what, word in self.QUESTIONS.items():
+            with self.subTest(what):
+                self.setUp()
+                looked = []
+                self.c.stop_threads, self.c.supervise_abrmd = False, looked.append
+
+                def sleep(seconds):
+                    self.c.stop_threads = True
+                with self.stalls(word), unittest.mock.patch.object(threenode.time, "sleep", sleep):
+                    self.said(self.c._abrmd_watch)
+                self.assertEqual(looked, ["a", "b"])
+                self.assertEqual(self.c.__dict__.get("abrmd_given_up", []), [])
+
+    # ---- the services stopped, and not the node, with the recovery pending ----
+
+    def test_a_stop_of_the_services_alone_does_not_count_the_recovery(self):
+        """The node then runs no sync to wait for, and the admission it wrote before the stop is still fresh and live."""
+        self.state = "activating"
+        self.stopped(None)
+        self.assertEqual(self.c.services["a"], ())
+        self.assertIs(self.said(self.c.recovery_pending, "a"), True, "counted, and its sync never served")
+        with self.assertRaisesRegex(threenode.RecoveryPending, "its services are stopped"):
+            self.said(self.c.lease, "a")
+        self.assertNotIn("FAIL", self.out.getvalue())
+
+    def test_and_the_sync_started_after_it_is_judged(self):
+        for what, serves in (("it serves", True), ("it never does", False)):
+            with self.subTest(what):
+                self.setUp()
+                self.state = "activating"
+                self.stopped(None)
+                self.look(35)                                       # the supervisor's, while nothing runs there
+                self.c.services["a"] = ("sync", "wg-apply", "admission")
+                self.c._sync_expected["a"], self.state = self.mono + 40, "active" if serves else "activating"
+                self.began(40)
+                if serves:
+                    self.round(self.since + 50)
+                self.assertIs(self.look(60), not serves)
+                self.assertNotIn("FAIL", self.out.getvalue())
+                self.look(40 + self.BOUND + 1)
+                self.assertEqual("e2e3: FAIL " + self.GONE in self.out.getvalue(), not serves)
+
+    def test_a_start_during_the_look_does_not_count_it_either(self):
+        """The services are read once for the whole look: none for its sync, then admission's, would skip the first question."""
+        runs = [(), ("sync", "wg-apply", "admission")]
+        self.c._runs = lambda name: runs.pop(0) if len(runs) > 1 else runs[0]
+        self.state = "activating"
+        self.assertIs(self.said(self.c.recovery_pending, "a"), True, "counted, and its sync was never looked at")
+
     def stopped(self, power, meanwhile=lambda: None):
         """The fixture's own stop() of a, its sync `self.state` until its unit is stopped; `meanwhile` once it is."""
         c, asked = self.c, threenode.sh
