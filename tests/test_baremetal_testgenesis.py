@@ -843,7 +843,8 @@ class EnrolledMeasurements(Case):
         (self.credential_dir / "regalia.wg-boot-key.cred").write_bytes(b"TEST sealed boot key")
         anchor = mock.Mock(MAX_JUMP=1)
         anchor.value.return_value = anchor.verify.return_value = 1
-        esp_record = enrol.render_credentials(mock.Mock(), self.esp, sitecfg.validate(site()), self.chain, self.root, anchor, device=DEVICE)
+        enrol.render_credentials(mock.Mock(), self.esp, sitecfg.validate(site()), self.chain, self.root, anchor, device=DEVICE)
+        esp_record = enrol.record_credentials(mock.Mock(), self.esp)
         self.credentials = uki.credential_files(self.esp)
         self.assertEqual(self.credentials["regalia.site.cred"], self.site_cred)
         self.entry = dict(

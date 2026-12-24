@@ -46,6 +46,8 @@ class Paths(unittest.TestCase):
         with open(self.esp + "/loader/credentials/regalia.unlock-local.cred", "wb") as f:
             f.write(sealed)
         self.journal.done("seal", files={"regalia.unlock-local.cred": {"sha256": hashlib.sha256(sealed).hexdigest(), "size": len(sealed)}})
+        self.journal.done("espcreds", pcr12="12" * 32, credentials=[])
+        self.journal.done("heartbeat_first", sequence=0)
         self.asked, self.keys, self.given = [], 0, []
         self.refuse = set()
         self.header = {"keyslots": {"0": {}}, "tokens": {}}         # keyslot 0: the recovery key
@@ -169,11 +171,16 @@ class Paths(unittest.TestCase):
             self.paths()
         self.assertEqual(self.asked, [])
 
-    def test_nothing_before_the_seal(self):
-        self.journal.doc["steps"].pop("seal")
-        enrol._atomic_json(self.journal.path, self.journal.doc)
-        with self.assertRaisesRegex(enrol.Refused, "not sealed yet"):
-            self.paths()
+    def test_nothing_before_commit_has_finished(self):
+        """The boot files are written before the anchor and the heartbeat counter (regalia-kms-u3zp): sealed is not finished."""
+        steps = dict(self.journal.doc["steps"])
+        for missing in ("seal", "espcreds", "heartbeat_first"):
+            with self.subTest(missing):
+                self.journal.doc["steps"] = {step: facts for step, facts in steps.items() if step != missing}
+                enrol._atomic_json(self.journal.path, self.journal.doc)
+                with self.assertRaisesRegex(enrol.Refused, "`enrol commit` has not finished"):
+                    self.paths()
+        self.assertEqual(self.asked, [])
 
     def test_local_bin_is_never_removed_before_every_path_and_the_record_are_journalled(self):
         with self.assertRaisesRegex(enrol.Refused, "only once every peer's path is journalled"):

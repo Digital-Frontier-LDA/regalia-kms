@@ -808,10 +808,14 @@ the client are on the console with no kernel argument. It is not secret. When a 
   line. `regalia-cryptsetup-generator` (the client under another name) writes the unit that opens the root volume,
   by the LUKS2 UUID in the measured `regalia.site.cred`. Only a host shown to be before its genesis is opened by its
   LUKS2 label, `regalia-root`; anything else refuses the boot. Either way the disk is pinned once by its device
-  number, and its LUKS2 header is read once and must have the one shape `install-host.sh` writes (cipher, key size,
-  sector size, data offset, one segment, one digest, known tokens: `cmd/regalia-unlock/rootheader.go`). Anything else
-  refuses the boot before the attach and before any prompt, and names the field on the console. systemd-cryptsetup is
-  given the checked copy of the header, not the disk's. By the label, the boot is refused too if another disk present at
+  number, kernel `diskseq` (the whole disk's, or the parent gendisk's for a partition; refused if absent), and
+  LUKS2 header UUID, and its LUKS2 header is read once and must have the one shape `install-host.sh` writes (cipher,
+  key size, sector size, data offset, one segment, one digest, known tokens: `cmd/regalia-unlock/rootheader.go`).
+  Anything else refuses the boot before the attach and before any prompt, and names the field on the console.
+  systemd-cryptsetup is given the checked copy of the header, not the disk's. After attach and in
+  `regalia-root-verify.service`, the dm mapping's backing slave must match both the pinned `major:minor` and the
+  pinned `diskseq` (any mismatch or missing `diskseq` closes the mapping and refuses the boot). Legacy pins without
+  `diskseq` and `luks_uuid` are refused. By the label, the boot is refused too if another disk present at
   that moment carries the same LUKS2 label (a disk that cannot be read is named on the console, not counted), so remove an
   old host's disk before the first boot. **What this does not stop:** it checks the header's shape, not whose volume
   it is. A planted disk with the UUID (before genesis, the label) and exactly the installer's shape is still attached
@@ -907,11 +911,11 @@ the client are on the console with no kernel argument. It is not secret. When a 
     `--esp-trail` names another file (the three-node fixture gives each node its own).
   - The anchor's run-time writer lock is its own (`/run/regalia-esp-advance/highwater.lock`). Enrolment and
     `reanchor.py`, run by hand, take a different lock, so do not run them while the node's units run.
-  - Enrolment still anchors epoch 1 before it writes the ESP: its render verifies the chain against the anchor,
-    so the order is not cheap to swap. A crash in between leaves no chain on the ESP, and the next boot asks for
-    the recovery key, as every boot does until `enrol paths` is done. The ways out: rerun `enrol commit`, which
-    resumes from its journal (the anchor step is a no-op on a chain already held; the rendered files are
-    replaced), or let `regalia-esp-advance` run at boot, which writes the published chain to the ESP.
+  - A first enrolment writes the ESP before it defines the anchor, the site document first and synced (regalia-kms-u3zp).
+    After a crash or a refusal the next boot is the pre-genesis boot (no site document yet) or asks for the recovery
+    key, as every boot does until `enrol paths` is done; one short window is left (LIMITATIONS.md). Run the same `enrol
+    commit` again: it resumes from its journal, but refuses an anchor or a counter that a crash left half defined; the
+    host still boots with the recovery key. On a TPM that already holds an anchor, the ESP is written after that step.
   - Proven by unit tests (`tests/test_baremetal_esp_advance.py`, `test_baremetal_store_anchors.py`), under a
     real systemd (`e2e/node-units-systemd.py` step 7, on a plain `/efi` directory and not a FAT partition), and
     by QEMU boots of the three ESP/anchor orders (boots 10-12). Those boots write the ESP with the test's own
@@ -1267,14 +1271,14 @@ removing only what it can prove it made.
   its PCR 11 must be accepted for this node. Then it writes, in order:
   - `node.json` and the site configuration under `/etc/regalia`, and the measurements document into the
     node's store by digest (`<state_dir>/measurements/`, `regalia-sync`'s, #332);
-  - the TPM anchor, the store and the heartbeat counter, as `regalia-sync`;
-  - `regalia.unlock-local` and `regalia.wg-boot-key`, sealed to this TPM (PCR 7, and PCR 11 through the
-    initrd key) into the ESP's `loader/credentials`. Their SHA-256 and size are journalled for PCR 12.
-  - the files `bootcreds.esp_files` renders from the anchored chain and the site (#271), confined to
-    `loader/credentials/` and `EFI/regalia/`. These are public and re-derivable, so they are replaced
-    atomically; a file it names as None is removed. Then the `espcreds` record of every credential on the
-    ESP: the PCR 12 the peers must expect.
-  No directory on the way is followed through a link or is writable by others, and no file is replaced.
+  - on the ESP, the public files of `bootcreds.first_esp_files` (#271), the site document first, then the chain: only in
+    `loader/credentials/` and `EFI/regalia/`, replaced when there already; a file it names as None is removed;
+  - `regalia.unlock-local` and `regalia.wg-boot-key`, sealed to this TPM (PCR 7, and PCR 11 through the initrd key), in
+    `loader/credentials`; then the `espcreds` record of every credential there: the PCR 12 the peers must expect;
+  - the TPM anchor, the store and the signing counter, then the heartbeat counter (who defines them: #419, above).
+  Each ESP file is synced before the next write or definition. On a TPM that already holds an anchor index the ESP comes
+  last instead, from the anchored chain (`bootcreds.esp_files`).
+  No directory on the way is followed through a link or is writable by others, and no sealed file is replaced.
   The initrd key is taken only from the root's chain: the approved set must name the image's signing
   keys (`"signing"`, #267), so a re-signed copy of an approved image is refused.
 - `commit --replace OLD_ID` (#76): a host that replaces a node is enrolled only as the replacement typed.
@@ -1672,7 +1676,7 @@ Therefore the UKI and `regalia.site.cred` MUST change together on an existing ho
 3. Publish a signed measurements document / manifest epoch that approves the new measurement set pairing the new UKI's PCR 11 with the new PCR 12 (keeping the legacy UKI + legacy PCR 12 set accepted until every host has cut over).
 4. On the host, install the new UKI and replace `loader/credentials/regalia.site.cred` on the ESP together before rebooting — never reboot onto the new UKI with the legacy `PARTLABEL` credential, and never replace `regalia.site.cred` while still booting the old UKI. If a host boots with a mismatched pair, unattended unlock refuses (and the new UKI refuses a legacy `PARTLABEL` credential even before cryptsetup), requiring restoring the matching UKI + `regalia.site.cred` pair on the ESP or console recovery.
 
-**Root-device pin threat model**: physical access during the initrd boot window — such as a same-UUID disk hot-swap or kernel `major:minor` device-number reuse after hot removal — is a DoS-only residual (or a burned boot session), never key release or a booted attacker `/var`. The derived LUKS2 passphrase opens only the real volume's enrolled keyslot, and obtaining the remote half still requires a peer-verified TPM quote over PCRs 7, 11, and 12 or the owner's card. Pinning the resolved block device (`/dev/block/<maj>:<min>`) and verifying the dm mapping's backing slave after attach are defence in depth.
+**Root-device pin threat model**: physical access during the initrd boot window — such as a same-UUID disk hot-swap or kernel `major:minor` device-number reuse after hot removal — is a DoS-only residual (or a burned boot session), never key release or a booted attacker `/var`. The derived LUKS2 passphrase opens only the real volume's enrolled keyslot, and obtaining the remote half still requires a peer-verified TPM quote over PCRs 7, 11, and 12 or the owner's card. Pinning the resolved block device (`/dev/block/<maj>:<min>`) together with its non-reused kernel `diskseq` (whole disk or parent gendisk for a partition; failing closed when unavailable) and LUKS2 header UUID, rejecting legacy pins without those fields, and verifying both the dm mapping's backing slave `major:minor` and `diskseq` after attach (closing the mapping and refusing on any mismatch) are defence in depth.
 The post-attach answer gate is tracked as Part 1b.
 
 **ESP addon initrd threat model (PENDING (owner))**: `systemd-stub` unpacks ESP addon initrds after the UKI's initrd, so no in-initrd check can refuse them. They are measured into PCR 12, and the peers' PCR 7/11/12 quote then refuses automatic unlock: DoS-only. The residual is the human paths — owner unlock and console recovery — where a tampered initrd could capture what a person types. Before the first ceremony the owner chooses ONE mitigation (**PENDING (owner)**): (i) owner-unlock and console-recovery require a fresh PCR 7/11/12 quote, verified off the host by the owner's tooling, before the owner's contribution or a recovery passphrase is released; or (ii) an only-our-keys Secure Boot `db`, enrolled and verified by the enrolment probe.
