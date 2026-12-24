@@ -155,7 +155,7 @@ class Citations(unittest.TestCase):
 class Controls(unittest.TestCase):
     """The real inventory with one text changed must fail the named test at the changed line."""
 
-    def refused(self, test, old, new):
+    def refused(self, test, old, new, said="inventory line %d:"):
         doc = read(INVENTORY)
         self.assertEqual(doc.count(old), 1, "the control's own text is not in one place")
         changed, at, real = doc.replace(old, new), doc[:doc.index(old)].count("\n") + 1, read
@@ -163,7 +163,7 @@ class Controls(unittest.TestCase):
         with mock.patch.dict(globals(), read=lambda path: changed if path == INVENTORY else real(path)):
             Citations(test).run(result)
         self.assertEqual(result.errors, [])
-        self.assertIn("inventory line %d:" % at, "".join(text for _, text in result.failures), "%s passes with %r" % (test, new))
+        self.assertIn(said % at, "".join(text for _, text in result.failures), "%s passes with %r" % (test, new))
 
     def test_a_changed_count_is_refused(self):
         self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :536", "count 24 at :536")
@@ -174,6 +174,24 @@ class Controls(unittest.TestCase):
                     "three-node-netns:  44 passed", "three-node-netns: 45  passed"):
             with self.subTest(new):
                 self.refused("test_each_count_is_the_one_the_workflow_checks", "three-node-netns: 44 passed", new)
+
+    def test_a_changed_count_is_refused_however_it_is_spaced(self):
+        for new in ("count  24 at :536", "count\t24 at :536", "count: 24 at :536", "Count 24 at :536"):
+            with self.subTest(new):
+                self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :536", new)
+
+    def test_a_total_that_does_not_name_its_job_is_refused(self):
+        for new in ("three-node-wan: foo 44 passed", "three-node-netns: foo 44 passed", "44 passed"):
+            with self.subTest(new):
+                self.refused("test_each_count_is_the_one_the_workflow_checks", "three-node-netns: 44 passed", new)
+
+    def test_a_malformed_line_spec_is_refused(self):
+        # rows() asserts in setUp, and unittest reports an AssertionError raised there as a failure of the test, not an error
+        workflow, gone = "`.github/workflows/node-units.yml%s`", "v4.go` (text gone; was line %s at ccb32377)"
+        for old, new in ([(workflow % ":171", workflow % spec) for spec in (":-", ":,", ":-171", ":171-", ":171,")] +
+                         [(gone % "25", gone % spec) for spec in ("-25", "25-")]):
+            with self.subTest(new):
+                self.refused("test_each_cited_line_holds_its_phrase", old, new, "line %d of the inventory is not a row this test reads:")
 
     def test_a_range_spelled_with_to_is_refused(self):
         self.refused("test_no_citation_goes_unread", "which feeds :1056", "which feeds :1056 to 999999")
