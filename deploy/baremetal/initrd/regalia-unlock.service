@@ -29,8 +29,9 @@ After=regalia-wg-boot.service
 # its boot configuration, rendered from the verified membership chain (#66 B3)
 # Ordering on the validated root LUKS2 UUID .device unit and regalia-root-device.service is added by
 # regalia-cryptsetup-generator via generator.early/regalia-unlock.service.d/50-root-device.conf so the
-# agent never starts before udev publishes the root UUID link and always opens the same resolved disk
-# as systemd-cryptsetup (regalia-kms-dc7).
+# agent never starts before udev publishes the root UUID link and always answers for the same resolved disk
+# as systemd-cryptsetup (regalia-kms-dc7). That unit is required there: it reads the disk's LUKS2 header once,
+# checks it, and keeps the copy that this program and systemd-cryptsetup both use.
 Requires=regalia-boot-render.service
 After=regalia-boot-render.service
 # it holds the local half and the boot session's private key: it does not outlive the initrd
@@ -67,8 +68,8 @@ RuntimeDirectoryPreserve=yes
 # it holds secrets for the whole initrd phase: no core file, whatever the image's defaults
 LimitCORE=0
 # The program is root with nothing root can do: no capability, no new privilege, no write anywhere but
-# that directory, no device but the TPM and the disks it reads the LUKS2 header of, no socket family but
-# the three it uses.
+# that directory, no device but the TPM (not the disks: it reads the checked copy of the LUKS2 header, and
+# without one it fails and leaves the console's prompt), no socket family but the three it uses.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -91,7 +92,6 @@ SystemCallFilter=~@privileged @resources
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 DevicePolicy=closed
 DeviceAllow=/dev/tpmrm0 rw
-DeviceAllow=block-* r
 UMask=0077
 
 [Install]

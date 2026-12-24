@@ -241,8 +241,8 @@ AGENT_ASKED = re.compile(r"regalia-unlock: (?:attempt \d+: |\S+ gave its half |g
 
 
 def refused_before_any_attempt(test, said, refusal):
-    """The console shows `refusal`, and no line of the client about an attempt at the peers comes before it. The client runs
-    beside the attach and nothing orders one after the other, so this is read from the console, never assumed."""
+    """The console shows `refusal`, and no line of the client about an attempt at the peers comes before it. The client's
+    unit requires the unit that checks the header, and this reads the order from the console, never assuming it."""
     test.assertIn(refusal, said, "the refusal is not on the console")
     asked = AGENT_ASKED.search(said)
     if asked:
@@ -3872,8 +3872,8 @@ class OnQemu(tub.OnSwtpm):
         # regalia-root: an attacker may set any label, and it is what the recovery prompt names the disk by.) The KDF is
         # pbkdf2 at 1000 iterations, not argon2id, because this passphrase is TYPED in the guest, where argon2id would take
         # minutes and most of its memory: e2e/unlock-boot-qemu.sh converts the real volume's keyslot for the same reason.
-        # The KDF is not part of the shape the guard checks: cmd/regalia-unlock/rootheader.go:148-162 checks each keyslot's
-        # type, key size and area, and only allows a field named "kdf" (line 158), never reading it. So the guard accepts
+        # Which KDF is not part of the shape the guard checks: cmd/regalia-unlock/rootheader.go:35-41 lists the fields LUKS2
+        # requires of each, and lines 202-210 hold a keyslot to its own KDF's list, no more. So the guard accepts
         # this plant as it accepts the installer's volume, and only 8uuc's identity check could refuse it.
         run(["cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
              "--sector-size", "512", "--offset", "32768", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
@@ -3909,9 +3909,9 @@ class OnQemu(tub.OnSwtpm):
           outcome is observed (the identity check lands) and the expectation is flipped. It records an "expected
           failure: regalia-kms-8uuc: 7c-..." line (repeated in the run summary).
         - "refused" (7d, the (b) plant): a PLAIN PASS. The plant is the real header with the data segment's cipher
-          edited to the pass-through; the shape guard refuses it before attach (naming the cipher field). The client
-          runs beside the attach, and the plant carries the real peer tokens, so nothing but time keeps it from asking
-          a peer. The guest is therefore STOPPED at the refusal (stop_when, as boot 7b-plant does), and what is claimed is
+          edited to the pass-through; the shape guard refuses it before attach (naming the cipher field). The plant
+          carries the real peer tokens; what keeps the client from asking a peer is that its unit requires the pin
+          unit, which refuses. The guest is STOPPED at the refusal (stop_when, as boot 7b-plant does), and what is claimed is
           what was seen up to there: the refusal, the mapping absent, no key, no attach, no attempt at the
           peers ended before the refusal, and no ALLOW recorded by a peer. A client that was faster fails the boot.
         - "noise"   (7e, the (c) plant): a PLAIN PASS of the accepted denial-of-service residual. The plant is the

@@ -23,8 +23,8 @@ ours regalia-kms f 0644 0:0 usr/lib/modules-load.d/regalia-firewall.conf c4cbe59
 ours regalia-kms f 0644 0:0 usr/lib/regalia/root-key.json =root-key
 ours regalia-kms f 0755 0:0 usr/lib/regalia/wg-boot 46bba2722bf515a57754d72efdb89c5fe7b354e80a2414c69de277525899e275
 ours regalia-kms l 0777 0:0 usr/lib/systemd/system-generators/regalia-cryptsetup-generator /usr/bin/regalia-unlock
-ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-boot-render.service ee3f80862b52c8de60d912050166f6ecfe58919487b1e6b64388a9acebc4acd2
-ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-unlock.service 12fe29705ad3215b881a175129514f4a44004eec26fd130b0595f396bbfed41d
+ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-boot-render.service be23e1312902e9e853ad8d891597e518aa6dbfcbb36ced1022b168a18f5d1078
+ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-unlock.service 954dea75c8127392dc990e8469f17f9ce7fded77bc195f6a2b5a4994de35460c
 ours regalia-kms f 0644 0:0 usr/lib/systemd/system/regalia-wg-boot.service e694637964649652c37b0ba5863bc5645ee91cc2e9ebccc92378c47fdcc1d896
 ours regalia-kms f 0644 0:0 usr/lib/systemd/system/systemd-cryptsetup@.service.d/99-regalia-no-credentials.conf dd201bf4c2811719633fd27a1134f32d17a74430f4f7dbcb2360fb90a1f72900
 ours regalia-kms f 0644 0:0 usr/lib/systemd/system/systemd-journald.service.d/99-regalia-no-credentials.conf dd201bf4c2811719633fd27a1134f32d17a74430f4f7dbcb2360fb90a1f72900

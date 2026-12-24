@@ -19,12 +19,14 @@ import (
 // when /dev/disk/by-uuid/<uuid> appears (before genesis, the label's link), so both systemd-cryptsetup
 // and regalia-unlock operate on the exact same backing block device (realpath + major:minor + kernel
 // diskseq + LUKS2 header UUID) and never diverge across a udev symlink race or device-number reuse.
+// HeaderSHA256 ties the pin to the one read of the disk's header: both use the kept copy of those bytes.
 type rootDevicePin struct {
-	Device   string
-	Realpath string
-	Rdev     string
-	Diskseq  string
-	LUKSUUID string
+	Device       string
+	Realpath     string
+	Rdev         string
+	Diskseq      string
+	LUKSUUID     string
+	HeaderSHA256 string
 }
 
 var (
@@ -32,6 +34,7 @@ var (
 	errRootDiskseqMismatch  = errors.New("root device diskseq mismatch")
 	errRootLUKSUUIDMismatch = errors.New("root device LUKS2 UUID mismatch")
 	errInvalidRootDevicePin = errors.New("invalid root device pin")
+	errRootHeaderCopy       = errors.New("the kept LUKS2 header is not the one that was checked")
 )
 
 type pinEnv struct {
@@ -59,7 +62,7 @@ type pinEnv struct {
 func realPinEnv(pinPath string, stdout, stderr io.Writer) pinEnv {
 	return pinEnv{
 		pinPath:      pinPath,
-		headerPath:   filepath.Join(filepath.Dir(pinPath), rootHeaderName),
+		headerPath:   filepath.Join(filepath.Dir(pinPath), rootHeaderDirName, "header"),
 		devBlockDir:  "/dev/block",
 		mapperPath:   "/dev/mapper/root",
 		sysfsRoot:    "/sys",
@@ -180,6 +183,10 @@ func validLUKS2UUID(uuid string) bool {
 	return bootcfg.ValidRootDevice("/dev/disk/by-uuid/" + uuid)
 }
 
+func validSHA256(sum string) bool {
+	return len(sum) == 64 && strings.Trim(sum, "0123456789abcdef") == ""
+}
+
 func readBlockDiskseq(devDir string, env pinEnv) (string, error) {
 	raw, err := env.readFile(filepath.Join(devDir, "diskseq"))
 	if err != nil {
@@ -243,35 +250,42 @@ func readLUKS2HeaderUUID(device io.ReaderAt) (string, error) {
 	return uuid, nil
 }
 
-func readPinnedDeviceUUID(pinnedPath, expectedRdev, expectedDiskseq string, env pinEnv) (string, error) {
+// readPinnedRootHeader is the one read of the root disk's LUKS2 header in a boot. It opens the pinned device, requires
+// the recorded major:minor of the open descriptor, reads the whole header area through it once and checks those bytes
+// (rootheader.go), and re-checks diskseq before returning them with the UUID they state.
+func readPinnedRootHeader(pinnedPath, expectedRdev, expectedDiskseq string, env pinEnv) ([]byte, string, error) {
 	f, err := env.open(pinnedPath)
 	if err != nil {
-		return "", fmt.Errorf("cannot open pinned root device %s: %w", pinnedPath, err)
+		return nil, "", fmt.Errorf("cannot open pinned root device %s: %w", pinnedPath, err)
 	}
 	defer f.Close()
 	info, err := env.statFD(f)
 	if err != nil {
-		return "", fmt.Errorf("cannot stat pinned root device %s: %w", pinnedPath, err)
+		return nil, "", fmt.Errorf("cannot stat pinned root device %s: %w", pinnedPath, err)
 	}
 	rdev, err := devMajorMinor(info, env.requireBlock)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", pinnedPath, err)
+		return nil, "", fmt.Errorf("%s: %w", pinnedPath, err)
 	}
 	if rdev != expectedRdev {
-		return "", fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pinnedPath, rdev, expectedRdev)
+		return nil, "", fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pinnedPath, rdev, expectedRdev)
 	}
-	uuid, err := readLUKS2HeaderUUID(f)
+	header, err := readRootHeader(f)
 	if err != nil {
-		return "", err
+		return nil, "", err
+	}
+	uuid, err := readLUKS2HeaderUUID(bytes.NewReader(header))
+	if err != nil {
+		return nil, "", err
 	}
 	afterDiskseq, err := readRdevDiskseq(expectedRdev, env)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if afterDiskseq != expectedDiskseq {
-		return "", fmt.Errorf("%w: %s changed from diskseq %s to %s while reading LUKS2 UUID", errRootDiskseqMismatch, pinnedPath, expectedDiskseq, afterDiskseq)
+		return nil, "", fmt.Errorf("%w: %s changed from diskseq %s to %s while reading header", errRootDiskseqMismatch, pinnedPath, expectedDiskseq, afterDiskseq)
 	}
-	return uuid, nil
+	return header, uuid, nil
 }
 
 // refuseSharedRootLabel refuses when a disk other than the pinned one also claims the root volume's label: udev keeps one
@@ -321,7 +335,9 @@ func claimsRootLabel(path string, env pinEnv) (bool, error) {
 }
 
 // pinRootDevice resolves the root device's link (checkRootDeviceName) once to its realpath, major:minor,
-// kernel diskseq, and LUKS2 header UUID identity and records that pin atomically in env.pinPath.
+// kernel diskseq, and LUKS2 header UUID identity, reads and checks its LUKS2 header once, keeps those bytes in
+// env.headerPath for the attach and the unlock client, and records the pin atomically in env.pinPath. A refusal
+// leaves neither, and both of them require this unit.
 func pinRootDevice(device string, env pinEnv) (*rootDevicePin, error) {
 	if err := checkRootDeviceName(device); err != nil {
 		return nil, err
@@ -349,7 +365,9 @@ func pinRootDevice(device string, env pinEnv) (*rootDevicePin, error) {
 	if err != nil {
 		return nil, err
 	}
-	luksUUID, err := readPinnedDeviceUUID(pinnedPath, rdev, diskseq, env)
+	// before the header is judged: a refusal below is of the disk named here
+	fmt.Fprintf(env.stdout, "regalia-unlock: pinned root device %s -> %s (%s) diskseq=%s\n", device, resolved, rdev, diskseq)
+	header, luksUUID, err := readPinnedRootHeader(pinnedPath, rdev, diskseq, env)
 	if err != nil {
 		return nil, err
 	}
@@ -364,12 +382,18 @@ func pinRootDevice(device string, env pinEnv) (*rootDevicePin, error) {
 			return nil, err
 		}
 	}
-	content := fmt.Sprintf("device=%s\nrealpath=%s\nrdev=%s\ndiskseq=%s\nluks_uuid=%s\n", device, resolved, rdev, diskseq, luksUUID)
-	if err := env.writeAtomic(filepath.Dir(env.pinPath), filepath.Base(env.pinPath), content); err != nil {
+	if err := keepRootHeader(header, env); err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(env.stdout, "regalia-unlock: pinned root device %s -> %s (%s) diskseq=%s luks_uuid=%s\n", device, resolved, rdev, diskseq, luksUUID)
-	return &rootDevicePin{Device: device, Realpath: resolved, Rdev: rdev, Diskseq: diskseq, LUKSUUID: luksUUID}, nil
+	pin := &rootDevicePin{Device: device, Realpath: resolved, Rdev: rdev, Diskseq: diskseq, LUKSUUID: luksUUID, HeaderSHA256: headerSHA256(header)}
+	content := fmt.Sprintf("device=%s\nrealpath=%s\nrdev=%s\ndiskseq=%s\nluks_uuid=%s\nheader_sha256=%s\n",
+		pin.Device, pin.Realpath, pin.Rdev, pin.Diskseq, pin.LUKSUUID, pin.HeaderSHA256)
+	if err := env.writeAtomic(filepath.Dir(env.pinPath), filepath.Base(env.pinPath), content); err != nil {
+		os.Remove(env.headerPath)
+		return nil, err
+	}
+	fmt.Fprintf(env.stdout, "regalia-unlock: checked the root device's LUKS2 header: luks_uuid=%s\n", luksUUID)
+	return pin, nil
 }
 
 func readRootDevicePin(expectedDevice string, env pinEnv) (*rootDevicePin, error) {
@@ -410,11 +434,13 @@ func readRootDevicePin(expectedDevice string, env pinEnv) (*rootDevicePin, error
 			pin.Diskseq = v
 		case "luks_uuid":
 			pin.LUKSUUID = v
+		case "header_sha256":
+			pin.HeaderSHA256 = v
 		default:
 			return nil, fmt.Errorf("%w: unexpected field %q in %s", errInvalidRootDevicePin, k, env.pinPath)
 		}
 	}
-	if len(seen) != 5 || pin.Device != expectedDevice || !validPinnedRealpath(pin.Realpath, env.requireBlock) || pin.Rdev == "" {
+	if len(seen) != 6 || pin.Device != expectedDevice || !validPinnedRealpath(pin.Realpath, env.requireBlock) || pin.Rdev == "" {
 		return nil, fmt.Errorf("%w: %s does not match %s", errInvalidRootDevicePin, env.pinPath, expectedDevice)
 	}
 	if env.requireBlock && !validMajorMinor(pin.Rdev) {
@@ -425,6 +451,9 @@ func readRootDevicePin(expectedDevice string, env pinEnv) (*rootDevicePin, error
 	}
 	if !validLUKS2UUID(pin.LUKSUUID) {
 		return nil, fmt.Errorf("%w: %s has invalid luks_uuid %q", errInvalidRootDevicePin, env.pinPath, pin.LUKSUUID)
+	}
+	if !validSHA256(pin.HeaderSHA256) {
+		return nil, fmt.Errorf("%w: %s has invalid header_sha256 %q", errInvalidRootDevicePin, env.pinPath, pin.HeaderSHA256)
 	}
 	if expectedDevice != preGenesisLabelDevice {
 		expectedUUID := strings.TrimPrefix(expectedDevice, "/dev/disk/by-uuid/")
@@ -516,59 +545,35 @@ func verifyMappingSlave(pin *rootDevicePin, env pinEnv) error {
 	return nil
 }
 
-// readPinnedRootHeader checks the pinned device's diskseq, opens the pinned device, requires the recorded
-// major:minor of the open descriptor, reads and checks the LUKS2 header shape and UUID through that same
-// descriptor, and re-checks diskseq before returning. It is closed again before the prompt, which may wait for hours.
-func readPinnedRootHeader(pinnedPath string, pin *rootDevicePin, env pinEnv) ([]byte, error) {
-	curDiskseq, err := readRdevDiskseq(pin.Rdev, env)
+// checkPinnedDevice requires that the pinned device node still has the recorded major:minor and kernel diskseq. It opens
+// no disk.
+func checkPinnedDevice(pinnedPath string, pin *rootDevicePin, env pinEnv) error {
+	info, err := env.stat(pinnedPath)
 	if err != nil {
-		return nil, err
-	}
-	if curDiskseq != pin.Diskseq {
-		return nil, fmt.Errorf("%w: %s has diskseq %s, want %s", errRootDiskseqMismatch, pinnedPath, curDiskseq, pin.Diskseq)
-	}
-	f, err := env.open(pinnedPath)
-	if err != nil {
-		return nil, fmt.Errorf("cannot open pinned root device %s: %w", pinnedPath, err)
-	}
-	defer f.Close()
-	info, err := env.statFD(f)
-	if err != nil {
-		return nil, fmt.Errorf("cannot stat pinned root device %s: %w", pinnedPath, err)
+		return fmt.Errorf("cannot stat pinned root device %s: %w", pinnedPath, err)
 	}
 	rdev, err := devMajorMinor(info, env.requireBlock)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", pinnedPath, err)
+		return fmt.Errorf("%s: %w", pinnedPath, err)
 	}
 	if rdev != pin.Rdev {
-		return nil, fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pinnedPath, rdev, pin.Rdev)
+		return fmt.Errorf("pinned root device %s identity changed: got %s, want %s", pinnedPath, rdev, pin.Rdev)
 	}
-	header, err := readRootHeader(f)
+	diskseq, err := readRdevDiskseq(pin.Rdev, env)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	hdrUUID, err := readLUKS2HeaderUUID(bytes.NewReader(header))
-	if err != nil {
-		return nil, err
+	if diskseq != pin.Diskseq {
+		return fmt.Errorf("%w: %s has diskseq %s, want %s", errRootDiskseqMismatch, pinnedPath, diskseq, pin.Diskseq)
 	}
-	if hdrUUID != pin.LUKSUUID {
-		return nil, fmt.Errorf("%w: %s header UUID is %s, want %s", errRootLUKSUUIDMismatch, pinnedPath, hdrUUID, pin.LUKSUUID)
-	}
-	afterDiskseq, err := readRdevDiskseq(pin.Rdev, env)
-	if err != nil {
-		return nil, err
-	}
-	if afterDiskseq != pin.Diskseq {
-		return nil, fmt.Errorf("%w: %s changed from diskseq %s to %s while reading header", errRootDiskseqMismatch, pinnedPath, pin.Diskseq, afterDiskseq)
-	}
-	return header, nil
+	return nil
 }
 
-// attachPinnedRootDevice verifies the pinned backing block device still has the recorded major:minor,
-// kernel diskseq, and LUKS2 header UUID, and that its LUKS2 header has the one shape the image creates
-// (rootheader.go), before anything prompts, hands systemd-cryptsetup the non-repointable /dev/block/<maj>:<min>
-// path (never the by-uuid or by-label symlink) with the checked copy of the header, so that it reads no header
-// from the disk, and verifies after attach that the resulting dm mapping's slave equals the pinned major:minor
+// attachPinnedRootDevice verifies the pinned backing block device still has the recorded major:minor and
+// kernel diskseq, and that the kept copy of its LUKS2 header is the one the pin unit read and checked, with
+// the pinned UUID, before anything prompts, hands systemd-cryptsetup the non-repointable /dev/block/<maj>:<min>
+// path (never the by-uuid or by-label symlink) with that copy, so that no header is read from the disk
+// again, and verifies after attach that the resulting dm mapping's slave equals the pinned major:minor
 // and kernel diskseq (closing the mapping and refusing on any mismatch).
 func attachPinnedRootDevice(device string, env pinEnv) error {
 	pin, err := readRootDevicePin(device, env)
@@ -579,7 +584,10 @@ func attachPinnedRootDevice(device string, env pinEnv) error {
 	if err != nil {
 		return err
 	}
-	header, err := readPinnedRootHeader(pinnedPath, pin, env)
+	if err := checkPinnedDevice(pinnedPath, pin, env); err != nil {
+		return err
+	}
+	header, err := readKeptRootHeader(pin, env)
 	if err != nil {
 		return err
 	}
@@ -615,12 +623,15 @@ func attachPinnedRootDevice(device string, env pinEnv) error {
 			return err
 		}
 	}
-	if err := writeRootHeader(env.headerPath, header); err != nil {
+	// The same bytes in a file of cryptsetup's own: it may write to the header it is given, to repair a torn copy, and
+	// the unlock client would refuse a kept copy that changed.
+	given := env.headerPath + "-attach"
+	if err := writeRootHeader(given, header); err != nil {
 		return err
 	}
-	defer os.Remove(env.headerPath) // the mapping does not need it once it exists
+	defer os.Remove(given) // the mapping does not need it once it exists
 	fmt.Fprintf(env.stderr, "regalia-unlock: attaching root from %s (%s)\n", pinnedPath, pin.Rdev)
-	if err := env.runCmd("attach", "root", pinnedPath, "none", cryptsetupOptions+",header="+env.headerPath); err != nil {
+	if err := env.runCmd("attach", "root", pinnedPath, "none", cryptsetupOptions+",header="+given); err != nil {
 		return err
 	}
 	if err := verifyMappingSlave(pin, env); err != nil {
@@ -649,11 +660,23 @@ func verifyPinnedRootDevice(device string, env pinEnv) error {
 	return nil
 }
 
-// openRootDeviceForAgent opens the root volume for LUKS2 header inspection. When pinPath is set
-// (the initrd service path via REGALIA_ROOT_DEVICE_PIN), it opens the exact /dev/block/<maj>:<min>
-// device pinned for cryptsetup and verifies its major:minor, kernel diskseq, and LUKS2 header UUID
-// match the pin, refusing any mismatch.
-func openRootDeviceForAgent(expectedDevice, pinPath string, env pinEnv) (*os.File, string, error) {
+// headerSource is what the unlock client reads the LUKS2 header from.
+type headerSource interface {
+	io.ReaderAt
+	io.Closer
+}
+
+// keptHeader is the kept copy of the header, in memory.
+type keptHeader struct{ *bytes.Reader }
+
+func (keptHeader) Close() error { return nil }
+
+// openRootDeviceForAgent gives the unlock client the root volume's LUKS2 header. When pinPath is set
+// (the initrd service path via REGALIA_ROOT_DEVICE_PIN), that is the kept copy cryptsetup attaches with, never
+// the disk, once the pinned device's major:minor and kernel diskseq and the copy's SHA-256 and UUID match the
+// pin; any mismatch refuses. Without a pin (tests) it is the device itself. The second result is the device's
+// path as cryptsetup was given it.
+func openRootDeviceForAgent(expectedDevice, pinPath string, env pinEnv) (headerSource, string, error) {
 	if pinPath == "" {
 		f, err := env.open(expectedDevice)
 		if err != nil {
@@ -670,50 +693,14 @@ func openRootDeviceForAgent(expectedDevice, pinPath string, env pinEnv) (*os.Fil
 	if err != nil {
 		return nil, "", err
 	}
-	curDiskseq, err := readRdevDiskseq(pin.Rdev, env)
+	if err := checkPinnedDevice(pinnedPath, pin, env); err != nil {
+		return nil, "", err
+	}
+	header, err := readKeptRootHeader(pin, env)
 	if err != nil {
 		return nil, "", err
 	}
-	if curDiskseq != pin.Diskseq {
-		return nil, "", fmt.Errorf("%w: %s has diskseq %s, want %s", errRootDiskseqMismatch, pinnedPath, curDiskseq, pin.Diskseq)
-	}
-	f, err := env.open(pinnedPath)
-	if err != nil {
-		return nil, "", errors.New("cannot open " + pinnedPath)
-	}
-	info, err := env.statFD(f)
-	if err != nil {
-		f.Close()
-		return nil, "", fmt.Errorf("cannot stat opened %s: %w", pinnedPath, err)
-	}
-	rdev, err := devMajorMinor(info, env.requireBlock)
-	if err != nil {
-		f.Close()
-		return nil, "", fmt.Errorf("%s: %w", pinnedPath, err)
-	}
-	if rdev != pin.Rdev {
-		f.Close()
-		return nil, "", fmt.Errorf("opened root device %s identity mismatch: got %s, want %s", pinnedPath, rdev, pin.Rdev)
-	}
-	afterDiskseq, err := readRdevDiskseq(pin.Rdev, env)
-	if err != nil {
-		f.Close()
-		return nil, "", err
-	}
-	if afterDiskseq != pin.Diskseq {
-		f.Close()
-		return nil, "", fmt.Errorf("%w: %s changed from diskseq %s to %s while opening", errRootDiskseqMismatch, pinnedPath, pin.Diskseq, afterDiskseq)
-	}
-	hdrUUID, err := readLUKS2HeaderUUID(f)
-	if err != nil {
-		f.Close()
-		return nil, "", err
-	}
-	if hdrUUID != pin.LUKSUUID {
-		f.Close()
-		return nil, "", fmt.Errorf("%w: %s header UUID is %s, want %s", errRootLUKSUUIDMismatch, pinnedPath, hdrUUID, pin.LUKSUUID)
-	}
-	return f, pinnedPath, nil
+	return keptHeader{bytes.NewReader(header)}, pinnedPath, nil
 }
 
 func runPinRootDevice(arguments []string, out, diagnostics io.Writer) int {
@@ -723,6 +710,7 @@ func runPinRootDevice(arguments []string, out, diagnostics io.Writer) int {
 	}
 	if _, err := pinRootDevice(arguments[1], realPinEnv(rootDevicePinPath, out, diagnostics)); err != nil {
 		fmt.Fprintf(diagnostics, "regalia-unlock: %v\n", err)
+		logRootMappingStatus("/dev/mapper/root", diagnostics)
 		return 1
 	}
 	return 0
