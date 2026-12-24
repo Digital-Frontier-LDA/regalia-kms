@@ -323,6 +323,18 @@ def show_state(unit):
     return props.get("LoadState"), props.get("ActiveState"), props.get("Result"), props.get("InvocationID")
 
 
+def process_began(unit):
+    """When `unit`'s main process was started, on the clock of a file's mtime; None when systemd does not say (0: never).
+    ExecMainStartTimestampMonotonic, in us, taken anew for each process, an automatic restart's included. CLOCK_MONOTONIC is
+    this process's time.monotonic() too: no node's power cycle here restarts the machine or its systemd. An InvocationID also
+    changes at each start, but says nothing of when."""
+    said = sh("systemctl", "show", unit, "-p", "ExecMainStartTimestampMonotonic", check=False).stdout.strip()
+    found = re.fullmatch(r"ExecMainStartTimestampMonotonic=([0-9]+)", said)
+    if found is None or int(found.group(1)) == 0:
+        return None
+    return time.time() - (time.monotonic() - int(found.group(1)) / 1e6)
+
+
 # The failure diagnostic (regalia-kms-mxx9): what a node's regalia-sync looked like when the run failed. It prints
 # only the unit state (a closed property list) and a bounded journal tail, and every journal line is rendered as a
 # fixed-vocabulary line below before it is shown (a known template re-rendered from itself, or withheld and counted).
@@ -1549,9 +1561,11 @@ class Cluster:
     def _sync_unserving(self, name, since):
         """None once node `name`'s sync serves its peers after a tpm2-abrmd restart at `since`; until then (why not, whether
         its unit has ended and will not start it again). It serves when its unit is active, it listens on both its tunnel
-        ports, and it has finished a round since the restart. The round, because a sync whose TPM call is about to fail is
-        still active and listening: its heartbeat watch writes its file at the end of each. The ports are read, not
-        connected to: a connection would be a refused caller in the node's trail. A single-node host listens on no tunnel."""
+        ports, and the process that runs now has finished a round since the restart. The round, because a sync whose TPM call
+        is about to fail is still active and listening: its heartbeat watch writes its file at the end of each. Its own round,
+        because that file outlives the process: one that ended after a round leaves it to the next, which has done none. The
+        ports are read, not connected to: a connection would be a refused caller in the node's trail. A single-node host
+        listens on no tunnel."""
         n = self.nodes[name]
         state = sh("systemctl", "is-active", self.unit(name, "sync"), check=False).stdout.strip()
         if state != "active":                         # "activating": its unit waits out RestartSec= and starts it again
@@ -1569,6 +1583,13 @@ class Cluster:
             finished = 0
         if finished <= since:
             return "%s's sync has finished no round since its broker restart" % name, False
+        # asked last: a process started before that round is the one that listened above and finished it, as only one runs at a
+        # time. The next starts RestartSec= (5 s) after the last ended, far more than the two clocks' reads differ by
+        began = process_began(self.unit(name, "sync"))
+        if began is None:
+            return "when %s's sync was started cannot be read, so its last round may be another process's" % name, False
+        if finished <= began:
+            return "%s's sync has finished no round since it was started again, after its broker restart" % name, False
         return None
 
     def _sync_lost(self, name, since, started, why):
@@ -1585,20 +1606,32 @@ class Cluster:
             lost[(name, since)] = why
         print("e2e3: FAIL %s: its sync was lost to the restart, and answers no peer" % why, flush=True)
 
-    def _await_peer_syncs(self, name, what):
-        """regalia-kms-b4l: `what` on node `name` needs its peers. A peer whose sync is still coming back from a broker restart
-        is waited for, up to sync_recovery_s(); one whose sync is lost, or that does not serve by then, refuses `what` with
-        that reason, instead of leaving it to fail for want of a peer the scenario believes is up. A peer's admission is not
-        waited for: a lone survivor's lease waits for the very nodes it unlocks."""
-        for peer in [other for other in self.nodes if other != name]:
-            deadline = time.monotonic() + self.sync_recovery_s()
+    def _sync_loss_kept(self, name):
+        """Why node `name`'s sync was lost to a broker restart, whichever one and whatever came after it (a power cycle, another
+        restart, a sync that serves again); None when none was. The run fails for it at close."""
+        with self._abrmd_guard():
+            return next((why for (node_id, _), why in self.__dict__.get("abrmd_sync_lost", {}).items() if node_id == name), None)
+
+    def _await_peer_syncs(self, name, peers, what):
+        """regalia-kms-b4l: `what` on node `name` asks `peers`, and no other node: one it never asks can neither delay nor refuse
+        it. A peer whose broker died and is not replaced yet, or whose sync is still coming back, is waited for, up to
+        ABRMD_AWAIT_S and sync_recovery_s(). One whose broker was given up, that does not serve by then, or whose sync was
+        ever lost (_sync_loss_kept) refuses `what` with that reason, instead of leaving it to fail for want of a peer the
+        scenario believes is up. A peer's admission is not waited for: a lone survivor's lease waits for the very nodes it
+        unlocks."""
+        for peer in peers:
+            deadline = time.monotonic() + ABRMD_AWAIT_S + self.sync_recovery_s()
             while True:
-                since = self.__dict__.get("_abrmd_pending", {}).get(peer)
-                why = self._sync_recovering(peer)
-                if why is None:
+                # the broker first: its replacement is in place only once the recovery is pending (supervise_abrmd), so a death
+                # not seen here is one that _sync_recovering sees
+                dead = self.abrmd_death(peer) if "sync" in self._runs(peer) else None
+                why = dead or self._sync_recovering(peer)
+                lost = self._sync_loss_kept(peer)
+                if why is None and lost is None:
                     break
-                if (peer, since) in self.__dict__.get("abrmd_sync_lost", {}) or time.monotonic() >= deadline:
-                    raise RecoveryPending("%s for %s: %s" % (what, name, why))
+                given_up = dead and any(proc is self.nodes[peer].abrmd for _, proc, _ in self.__dict__.get("abrmd_given_up", []))
+                if lost or given_up or time.monotonic() >= deadline:
+                    raise RecoveryPending("%s for %s: %s" % (what, name, lost or why))
                 time.sleep(ABRMD_WATCH_S)
 
     @contextlib.contextmanager
@@ -2940,19 +2973,20 @@ class Cluster:
         opened it, `marker` whether the filesystem reads back; rc "timeout" when it was still asking. rc 0 with
         no peer is NOT an unlock: an earlier session of this boot was on record, and the client asked nobody.
         `probe_owner_off` samples the client's tunnel traffic before the independent TCP probe on the same boot."""
-        self._await_peer_syncs(name, "unlock()")
         n, loop, mapped = self.nodes[name], self.loops[name], "e2e3-" + name
         self._initrd_only(name, "unlock")
         with self.tpm_of(name):
             manifest = self.node(name).store().load()      # the chain the node holds: its initrd's credentials say the same
         site = sitecfg.load(str(n.dir / "etc" / "site.json"))
+        boot = unlock.boot_config(manifest, name, self.devices[name], self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
+        # the peers its client will ask, by the manifest it HOLDS, not the cluster's newest (a single-node host's owner is no node)
+        self._await_peer_syncs(name, [pin["node_id"] for pin in boot["peers"] if pin["node_id"] in self.nodes], "unlock()")
         n.in_ns("ip", "link", "add", "wg-boot", "type", "wireguard")
         n.in_ns("wg", "setconf", "wg-boot", "/dev/stdin", input=bootnet.with_key(bootnet.boot_wg_conf(site, manifest), self.keys[name]["boot"][0]))
         n.in_ns("wg", "set", "wg-boot", "listen-port", str(site["boot_mesh"]["listen_port"]))
         n.in_ns("ip", "address", "add", "%s/%d" % (n.boot_address, site["boot_mesh"]["prefix"]), "dev", "wg-boot")
         n.in_ns("ip", "link", "set", "wg-boot", "up")
         config = n.dir / "unlock.json"
-        boot = unlock.boot_config(manifest, name, self.devices[name], self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
         config.write_text(json.dumps(boot))
         creds = n.dir / "creds"
         shutil.rmtree(creds, True)
