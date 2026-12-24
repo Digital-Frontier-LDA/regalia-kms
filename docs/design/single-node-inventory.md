@@ -52,7 +52,7 @@ Not counted (false positives checked and left out):
 | `e2e/three-node-outage.py:236` | c | Cluster default three names |
 | `e2e/three-node-reanchor.py:144` | c | a, b, c = names: unpacking requires exactly 3 |
 | `e2e/three-node-replace.py:78` | c | names = ["a","b","c"] |
-| `e2e/three-node-replace.py:110` | b | replace("c","c2"): a and b carry the new epoch and lease c2; no N=1 equivalent (see threenode.py:2622) |
+| `e2e/three-node-replace.py:110` | b | replace("c","c2"): a and b carry the new epoch and lease c2; no N=1 equivalent (see threenode.py:2887) |
 | `e2e/three-node-site-advance.py:150` | c | a, b, c = names: exactly 3 |
 | `e2e/three-node-theft.py:81` | c | names = ["a","b","c"] |
 | `e2e/three-node-wan.py:149` | c | names = ["a","b","c"] |
