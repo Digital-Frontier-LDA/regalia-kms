@@ -111,6 +111,9 @@ type Draft struct {
 	// an event without a position marshals to the bytes it always did, so existing journals verify.
 	PolicySequence uint64
 	PolicyHash     string
+	// Detail is a record's own JSON object, for one that has more to say than the fields above
+	// (collector_recovery.go). validateDetail bounds it; omitted when absent, as on every request's records.
+	Detail json.RawMessage
 }
 
 type Event struct {
@@ -171,6 +174,9 @@ const highWaterSuffix = ".high-water"
 type highWaterMark struct {
 	Sequence uint64 `json:"sequence"`
 	Hash     string `json:"hash"`
+	// ClientCertSHA256 is in the .shipped mark only: the client certificate the collector filed the
+	// events under. Absent from marks written before it existed.
+	ClientCertSHA256 string `json:"client_cert_sha256,omitempty"`
 }
 
 func readMark(file string) (highWaterMark, error) {
@@ -259,14 +265,14 @@ func VerifyIntegrity(path string) ([]Event, error) {
 	if len(events) >= 2 && !markFileExists {
 		return nil, fmt.Errorf("audit journal has %d events but no high-water mark recording a prior position — the write order makes that impossible beyond the first event's crash window, so the tail and the mark were deleted together", len(events))
 	}
-	// PRESENT mark sitting at genesis: a state the writer cannot produce. There is exactly
-	// one write site for the mark (Record, after the append is durable) and it always
-	// writes event.Sequence, which is never zero — so a genesis-valued file beside ANY
-	// history, one event included, is a downgrade written after the fact. Refusing it
-	// costs no legitimate crash window: the crash leaves the mark ABSENT or BEHIND, never
-	// reset to zero.
+	// PRESENT mark sitting at genesis: a state the writer cannot produce. Its two
+	// write sites (Record, after the append is durable, and raiseHighWater, for a journal
+	// that was just verified) write an event's sequence, which is never zero — so a
+	// genesis-valued file beside ANY history, one event included, is a downgrade written
+	// after the fact. Refusing it costs no legitimate crash window: the crash leaves the
+	// mark ABSENT or BEHIND, never reset to zero.
 	if len(events) >= 1 && markFileExists && mark.Sequence == 0 {
-		return nil, fmt.Errorf("audit journal has %d events but its high-water mark sits at genesis — the only write site never records zero, so the mark was reset to hide how far the journal reached", len(events))
+		return nil, fmt.Errorf("audit journal has %d events but its high-water mark sits at genesis — no write site records zero, so the mark was reset to hide how far the journal reached", len(events))
 	}
 	var reached uint64
 	var reachedHash = genesisHash
@@ -396,7 +402,7 @@ func (recorder *Recorder) Record(ctx context.Context, draft Draft, requireRemote
 		RegistryDigest: draft.RegistryDigest, PolicyDigest: draft.PolicyDigest, RBACDigest: draft.RBACDigest,
 		VerifiedApprovers: draft.VerifiedApprovers,
 		PolicySequence:    draft.PolicySequence, PolicyHash: draft.PolicyHash,
-		PreviousHash: recorder.lastHash,
+		PreviousHash: recorder.lastHash, Detail: draft.Detail,
 	}
 	event.Hash = eventHash(event)
 	line, err := json.Marshal(event)
@@ -557,7 +563,7 @@ func validateDraft(draft Draft) error {
 			return err
 		}
 	}
-	return nil
+	return validateDetail(draft.Detail)
 }
 
 // SafeField is the check every string field of a record must pass: at most 512 bytes, no control

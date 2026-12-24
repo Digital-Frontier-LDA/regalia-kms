@@ -233,28 +233,37 @@ func runSequenceRecovery(settings config.Config, input sequenceRecoveryInput, ou
 	if settings.RegistryPath == "" || settings.AuditJournalPath == "" {
 		return errors.New("the configuration names no custody manifest or no audit journal: a recovery is audited under both")
 	}
-	keyRegistry, err := registry.LoadFile(settings.RegistryPath, settings.Site, nil)
+	digests, policies, err := configuredDigests(settings)
 	if err != nil {
-		return fmt.Errorf("custody manifest: %w", err)
-	}
-	policies, policyDigest, err := policy.LoadFile(settings.PolicyPath)
-	if err != nil {
-		return fmt.Errorf("purpose policy: %w", err)
+		return err
 	}
 	engine, err := policy.New(policies, discardingState{}, time.Now)
 	if err != nil {
 		return fmt.Errorf("purpose policy: %w", err)
 	}
+	return recoverCosmosSequence(settings.PolicyStatePath, settings.AuditJournalPath, engine, digests, input, time.Now, out)
+}
+
+// configuredDigests loads the documents an offline command's audit records name, from the daemon's own
+// configuration, with the purpose policies it read.
+func configuredDigests(settings config.Config) (recoveryDigests, []policy.Policy, error) {
+	keyRegistry, err := registry.LoadFile(settings.RegistryPath, settings.Site, nil)
+	if err != nil {
+		return recoveryDigests{}, nil, fmt.Errorf("custody manifest: %w", err)
+	}
+	policies, policyDigest, err := policy.LoadFile(settings.PolicyPath)
+	if err != nil {
+		return recoveryDigests{}, nil, fmt.Errorf("purpose policy: %w", err)
+	}
 	rbacDigest := "unconfigured"
 	if settings.RBACPolicyPath != "" {
 		rbacPolicy, err := auth.LoadPolicyFile(settings.RBACPolicyPath)
 		if err != nil {
-			return fmt.Errorf("RBAC policy: %w", err)
+			return recoveryDigests{}, nil, fmt.Errorf("RBAC policy: %w", err)
 		}
 		rbacDigest = rbacPolicy.Digest()
 	}
-	return recoverCosmosSequence(settings.PolicyStatePath, settings.AuditJournalPath, engine,
-		recoveryDigests{registry: keyRegistry.Digest(), policy: policyDigest, rbac: rbacDigest}, input, time.Now, out)
+	return recoveryDigests{registry: keyRegistry.Digest(), policy: policyDigest, rbac: rbacDigest}, policies, nil
 }
 
 // recoverCosmosSequence is the recovery itself: checked against the policy, audited, applied.

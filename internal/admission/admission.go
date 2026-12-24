@@ -268,21 +268,29 @@ func (gate *Gate) chainTip() (uint64, string, string, error) {
 	return gate.tipEpoch, gate.tipDigest, gate.tipProfile, gate.tipErr
 }
 
-// verifyChain returns the verified tip's epoch, digest and topology profile (membership.Profile).
-func verifyChain(raw []byte, root any) (uint64, string, string, error) {
+// verifiedTip is the last manifest of a chain file's bytes, every envelope verified from the pinned root.
+func verifiedTip(raw []byte, root any) (map[string]any, error) {
 	document, err := membership.Load(raw, MaxChainBytes)
 	if err != nil {
-		return 0, "", "", fmt.Errorf("it is not JSON: %w", err)
+		return nil, fmt.Errorf("it is not JSON: %w", err)
 	}
 	envelopes, ok := document.([]any)
 	if !ok {
-		return 0, "", "", errors.New("it is not a list of envelopes")
+		return nil, errors.New("it is not a list of envelopes")
 	}
 	manifests, err := membership.ReadChain(envelopes, root)
 	if err != nil {
+		return nil, err
+	}
+	return manifests[len(manifests)-1], nil
+}
+
+// verifyChain returns the verified tip's epoch, digest and topology profile (membership.Profile).
+func verifyChain(raw []byte, root any) (uint64, string, string, error) {
+	tip, err := verifiedTip(raw, root)
+	if err != nil {
 		return 0, "", "", err
 	}
-	tip := manifests[len(manifests)-1]
 	epoch, err := strconv.ParseUint(fmt.Sprint(tip["epoch"]), 10, 64)
 	if err != nil {
 		return 0, "", "", errors.New("its tip has no epoch")
@@ -292,6 +300,16 @@ func verifyChain(raw []byte, root any) (uint64, string, string, error) {
 		return 0, "", "", fmt.Errorf("its tip's profile: %w", err)
 	}
 	return epoch, membership.Digest(tip), profile, nil
+}
+
+// ReadVerifiedTip is the last manifest of the chain file at path, verified from the pinned root, for a command that
+// runs with the daemon stopped: no gate, no boot session, and the file held to what the gate holds it to.
+func ReadVerifiedTip(path string, ownerUID uint32, root any) (map[string]any, error) {
+	raw, _, err := readTrustedStat(path, ownerUID, MaxChainBytes)
+	if err != nil {
+		return nil, err
+	}
+	return verifiedTip(raw, root)
 }
 
 // Open prepares a gate. It does not need the admission file to exist: until the lease service

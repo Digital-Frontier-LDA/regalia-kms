@@ -83,9 +83,12 @@ collector down.
   an outage: the policy journal on this host is older than, or different from, what the site already
   acknowledged. Find the newer journal (the copy that was replaced) and put it back with its mark, then
   restart. Do not delete the journal to get a fresh start: a wiped journal is refused the same way.
-- **Collector permanently lost.** There is no procedure yet, and none exists today for the audit journal
-  either: `ReconcileContinuity` already refuses a stream the collector no longer holds. This is open for the
-  council (see the `.1.2` bead).
+- **Collector permanently lost, replaced or restored from an older backup.** The daemon refuses to start:
+  `ReconcileContinuity` finds the stream empty, or ending before what this host saw acknowledged. The owner
+  signs a statement for that exact position, and the missing events are sent again
+  ([deploy/baremetal/AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), 4.3). The policy journal is
+  still held to every position the audit journal carries, so a rolled-back policy journal is refused after that
+  step as before it. A host with no membership chain has no owner key to check, so there is no procedure there.
 
 ## Residuals
 
