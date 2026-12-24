@@ -234,7 +234,8 @@ The ones that decide the design:
 
 - **The external audit collector becomes mandatory** (decision Q4).
   - Under `single-node` it is the only witness besides the owner: the cross-node checks are gone.
-  - Admission refuses stateful operations while the shipper has no collector configured. It does not refuse merely because the collector is down, which only alerts.
+  - Stateful operations are refused before policy while no collector is configured. That check does not look at whether a configured collector answers.
+  - Every allowed operation, stateless ones included, also waits for the collector to acknowledge its record. So with no collector, or with one that is down, all of them are refused, and a daemon whose configured collector is down does not start (`deploy/baremetal/AUDIT-COLLECTOR.md`, section 4.1).
 - **Monitoring**, gated on a new metric, `regalia_topology_nodes`, from the manifest:
   - `RegaliaMembershipBehindFleet` and `RegaliaAnchorBehindFleet` are replaced by "behind the collector" rules.
   - `RegaliaSurvivorRecoveryActive` never fires, because `regalia_admission_recovery` stays 0.

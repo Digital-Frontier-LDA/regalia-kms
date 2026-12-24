@@ -42,7 +42,7 @@ installer reads it (what each check reads, below). What the production path itse
   and the host probe fails an unapproved usrhash (`os_probe.py:1437-1439`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
   pins another root than the `--root-key` given (`uki.py:1124-1125`, `1399-1400`). Booted, it accepts only a chain
-  signed by its own root (`cmd/regalia-unlock/render.go:217`, `248`), so a production chain is refused.
+  signed by its own root (`cmd/regalia-unlock/render.go:219`, `250`), so a production chain is refused.
 - **The TEST Secure Boot signature.** The firmware refuses the UKI while the TEST certificate is not in db; that is
   the firmware's check, not this repository's. The probe requires the recorded certificate in db
   (`host_probe.py:514-517`), but does not flag an extra one: never append the TEST certificate on a production host.
@@ -279,7 +279,7 @@ into a file only the owner reads, outside the checkout and outside the set.
 
 **The value's file is never carried to the machine**, whichever way it was made. Leave a `testgenesis.py` one where it
 was made, out of whatever is copied from that directory: the README's own procedure lists `TEST-lockout.value` among
-the inputs copied to the node (README:1890) and feeds it to --set from there (README:1903); this run does not, 2.7a
+the inputs copied to the node (README:1893) and feeds it to --set from there (README:1906); this run does not, 2.7a
 types the value from the escrow. From `~/staging-build`, carry the set and the files of 1.6 by name, never the whole
 directory.
 

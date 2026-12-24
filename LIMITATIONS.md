@@ -416,13 +416,16 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   refusal that the unit's `Restart=` retries). A publication that lands between a run's last read and its exit is the
   remaining window: the next publication, or the unit's next start, catches it up. `RegaliaMembershipAnchorBehind`
   warns if that window ever holds for 15 minutes.
-- **One transient TPM error fails an anchor read.** `HighWater` reads the anchor's NV indices with one
+- **One transient TPM error fails an anchor read, except the boot render's.** In the initrd, `regalia-unlock -render`
+  asks a TPM that is busy or does not answer again, at most five times and for at most 10 s, then refuses
+  (`cmd/regalia-unlock/tpmretry.go`). Its check for a host not yet enrolled (`-render-check`) asks once, and an error
+  there refuses the boot render. On the running host `HighWater` reads the anchor's NV indices with one
   `tpm2_nvread` each and refuses on any failure, with no retry inside the tool. The services' units restart
   (the ESP advance every 15 s; sync and admission on their own schedules) and the next run reads again. CI's
   three-node fixture showed it intermittently on its shared software TPMs (#448). The refusal ends with the last
   line the tool printed, as `(TPM: …)` (#450), and the journal its last 400 characters; if that names a transient TPM code
   (`TPM_RC_RETRY`, `TPM_RC_YIELDED`, `TPM_RC_TESTING`, a busy socket), a small bounded retry on those codes alone is
-  the next step. Nothing is retried, `TPM_RC_SESSION_MEMORY` (0x903) included: until #592, a software TPM's
+  the next step. `HighWater` retries nothing, `TPM_RC_SESSION_MEMORY` (0x903) included: until #592, a software TPM's
   0x903 was flushed and asked once more (#512), because the three-node fixture reached each swtpm through its raw
   socket, where a call that died connected kept its session slot. The fixture now reaches each node's TPM through its
   own tpm2-abrmd (#605, #607), which ends a dead connection's sessions as a host's `/dev/tpmrm0` does, so a 0x903 is a
@@ -663,6 +666,10 @@ Each row marked degraded or not supported has a status entry below the table.
 
 The table is copied from [`docs/single-node-limits.md`](docs/single-node-limits.md), the text the operator
 acknowledges at genesis; `tests/test_single_node_limits.py` holds this copy and the README's equal to it.
+
+The table names the audit collector only for stateful operations. On one node or three, every operation, the
+stateless ones included, is refused unless a reachable audit collector acknowledges its record
+([AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1).
 
 | Feature or guarantee | 1 node | 3 nodes | Consequence with 1 node |
 |---|---|---|---|
