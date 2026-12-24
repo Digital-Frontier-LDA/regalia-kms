@@ -379,6 +379,36 @@ func (site *recoverySite) mark(t *testing.T) shippedMark {
 	return mark
 }
 
+// backup copies the journal and its marks; what it returns puts them back.
+func (site *recoverySite) backup(t *testing.T) func() {
+	t.Helper()
+	copies := map[string][]byte{}
+	for _, suffix := range []string{"", ".high-water", ".shipped"} {
+		raw, err := os.ReadFile(site.settings.AuditJournalPath + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copies[suffix] = raw
+	}
+	return func() {
+		t.Helper()
+		for suffix, raw := range copies {
+			if err := os.WriteFile(site.settings.AuditJournalPath+suffix, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// renewCertificate gives the daemon a new client certificate, with no hand-over, and returns its fingerprint.
+func (site *recoverySite) renewCertificate(t *testing.T) string {
+	t.Helper()
+	renewed := site.ca.issue(t, "sitea-daemon", "spiffe://regalia/node/sitea", false)
+	site.settings.TLSCertificatePath, site.settings.TLSPrivateKeyPath = writePair(t, site.dir, "daemon-renewed", renewed)
+	sum := sha256.Sum256(renewed.Certificate[0])
+	return hex.EncodeToString(sum[:])
+}
+
 // eventIn is the event a request brings; the collector can still read it afterwards.
 func eventIn(request *http.Request) (audit.Event, error) {
 	body, err := io.ReadAll(request.Body)
@@ -439,20 +469,9 @@ func TestACollectorThatLostConfirmedEventsNeedsTheOwner(t *testing.T) {
 func TestAHostAndACollectorRolledBackToDifferentPointsAreRefused(t *testing.T) {
 	site := newRecoverySite(t, "membership-v5.json")
 	site.run(t, 4)
-	backup := map[string][]byte{}
-	for _, suffix := range []string{"", ".high-water", ".shipped"} {
-		raw, err := os.ReadFile(site.settings.AuditJournalPath + suffix)
-		if err != nil {
-			t.Fatal(err)
-		}
-		backup[suffix] = raw
-	}
+	rollBack := site.backup(t)
 	site.run(t, 3)
-	for suffix, raw := range backup {
-		if err := os.WriteFile(site.settings.AuditJournalPath+suffix, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	rollBack()
 	site.restoreCollector(t, site.events(t)[:2])
 	site.startRefused(t, "a mark ahead of the collector")
 }
@@ -779,6 +798,39 @@ func TestAnInterruptedRecoveryGoesOnFromWhereItStopped(t *testing.T) {
 			site.recovered(t, before, signed)
 		})
 	}
+	t.Run("the collector took everything and stopped answering before it was confirmed", func(t *testing.T) {
+		site := newRecoverySite(t, "membership-v5.json")
+		site.local(t, history)
+		before := site.events(t)
+		signed := signedBy(site.owner, site.statement(t))
+		var taken atomic.Bool
+		var gate interceptor = func(_ http.ResponseWriter, request *http.Request) bool {
+			switch request.URL.Path {
+			case "/v1/events":
+				if event, err := eventIn(request); err == nil && event.Sequence == history+1 {
+					taken.Store(true)
+				}
+			case "/v1/stream-position":
+				if taken.Load() {
+					panic(http.ErrAbortHandler)
+				}
+			}
+			return false
+		}
+		site.intercept.Store(&gate)
+		if err := site.recover(t, signed); !errors.Is(err, errCollectorRecoveryUnfinished) {
+			t.Fatalf("got %v, want an unfinished recovery", err)
+		}
+		site.takeAll()
+		if held, events := bytes.Count(site.copyHeld(t), []byte("\n")), site.events(t); held != history+1 || len(events) != history+1 {
+			t.Fatalf("the collector holds %d of %d events, want the authorization on both sides and nothing after it", held, len(events))
+		}
+		site.startRefused(t, "was authorized at event 5 and is not finished")
+		if err := site.recoverAt(t, signed, time.Now().Add(48*time.Hour)); err != nil {
+			t.Fatalf("the same file did not finish the recovery: %v", err)
+		}
+		site.recovered(t, before, signed)
+	})
 	t.Run("expired before it was recorded", func(t *testing.T) {
 		site := newRecoverySite(t, "membership-v5.json")
 		site.local(t, history)
@@ -1011,8 +1063,7 @@ func TestAChangedClientCertificateNeedsTheHandOverNotTheOwner(t *testing.T) {
 	site.collector.Store(collector)
 	site.collectorDir = collectorDir
 
-	renewed := site.ca.issue(t, "sitea-daemon", "spiffe://regalia/node/sitea", false)
-	site.settings.TLSCertificatePath, site.settings.TLSPrivateKeyPath = writePair(t, site.dir, "daemon-renewed", renewed)
+	fingerprint := site.renewCertificate(t)
 	site.startRefused(t, "the client certificate changed")
 	if alarms := site.alarms(t); !strings.Contains(alarms, "the certificate changed without a hand-over") {
 		t.Fatalf("the refusal raised no alarm at the collector: %q", alarms)
@@ -1020,8 +1071,6 @@ func TestAChangedClientCertificateNeedsTheHandOverNotTheOwner(t *testing.T) {
 	site.refused(t, "the client certificate changed", func() error { return site.request(t) })
 	site.recoveryRefused(t, "statement's client_cert_sha256", signed)
 
-	sum := sha256.Sum256(renewed.Certificate[0])
-	fingerprint := hex.EncodeToString(sum[:])
 	if err := collector.RecordOperatorHandover(old, fingerprint, "renewed", false); err != nil {
 		t.Fatalf("the refusals above left the new certificate a stream of its own: %v", err)
 	}
@@ -1032,6 +1081,24 @@ func TestAChangedClientCertificateNeedsTheHandOverNotTheOwner(t *testing.T) {
 	if mark := site.mark(t); mark.ClientCertSHA256 != fingerprint || mark.Sequence != 3 {
 		t.Fatalf("after the hand-over the mark is %+v, want event 3 under %s", mark, fingerprint)
 	}
+}
+
+// A CHANGED CERTIFICATE DOES NOT HIDE A ROLLED-BACK HOST: the old certificate's stream is longer than the journal. Before the
+// hand-over the certificate is named, after it the missing history, and neither is a case for the owner's statement.
+func TestAChangedClientCertificateDoesNotHideARolledBackHost(t *testing.T) {
+	site := newRecoverySite(t, "membership-v5.json")
+	site.run(t, 3)
+	rollBack, old := site.backup(t), site.mark(t).ClientCertSHA256
+	site.run(t, 2)
+	rollBack()
+	fingerprint := site.renewCertificate(t)
+	site.startRefused(t, "the client certificate changed")
+	site.refused(t, "the client certificate changed", func() error { return site.request(t) })
+	if err := site.collector.Load().RecordOperatorHandover(old, fingerprint, "renewed", false); err != nil {
+		t.Fatal(err)
+	}
+	site.startRefused(t, "less history than it already shipped")
+	site.refused(t, "less history than it already shipped", func() error { return site.request(t) })
 }
 
 // ONE RECORD PER LAG. A restart loop against a collector that takes one event each time adds one record in all, also
