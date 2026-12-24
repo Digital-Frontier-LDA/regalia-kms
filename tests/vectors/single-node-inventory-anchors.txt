@@ -129,7 +129,7 @@ LIMITATIONS.md	Activation by the owner plus one node
 LIMITATIONS.md	- Activation by the owner plus one node is a
 LIMITATIONS.md	- The owner alone never
 LIMITATIONS.md	- **Availability cost:** with one node dead
-LIMITATIONS.md	-
+LIMITATIONS.md	- **Production must set the three settings**
 LIMITATIONS.md	and publishes nothing, so the file goes
 LIMITATIONS.md	- three-node-outage's step 5 (a node without
 tests/test_baremetal_admission.py	return self.issue("c",

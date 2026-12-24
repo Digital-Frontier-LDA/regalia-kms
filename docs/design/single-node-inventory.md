@@ -167,7 +167,7 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (36a36c62): the threshold of 2 is no longer today's at N=1: under `single-node` the node activates itself, {1, [n]}.* |
 | `LIMITATIONS.md:267` | b | "The owner alone never activates." This should stay true at N=1, so the node must always sign. |
 | `LIMITATIONS.md:270` | b | "with one node dead … an unplanned reboot of a second node stops lease renewals". This is N=3 arithmetic. |
-| `LIMITATIONS.md` (text gone; was line 487 at 207d468f) | b | "production must set the three settings. Without them … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
+| `LIMITATIONS.md:490` | b | "Production must set the three settings, with `membership_chain_path`. Without them … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
 | `LIMITATIONS.md:494` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
 | `LIMITATIONS.md:773` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
 | `tests/test_baremetal_admission.py:104, 112` | c | issuer "c". |
