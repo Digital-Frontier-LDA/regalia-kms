@@ -701,7 +701,7 @@ systemctl restart regalia-kms
 
 and confirm the mode: `grep '^regalia-kms (' /sys/kernel/security/apparmor/profiles` prints
 `regalia-kms (enforce)` — the profile's NAME, not the file name: it carries a name and no attachment path
-(`deploy/baremetal/apparmor/usr.sbin.regalia-kms:49`; the e2e's own check, `e2e/lib/boot-guest/e2e-report:272`;
+(`deploy/baremetal/apparmor/usr.sbin.regalia-kms:49`; the e2e's own check, `e2e/lib/boot-guest/e2e-report:284`;
 this section's journal pattern already greps the name) (the image holds the `apparmor` package, not
 `apparmor-utils`, so there is no `aa-status`); the measured control is `kms_apparmor_enforced`, enforce mode
 only (README:315, `os_probe.py`).
