@@ -668,6 +668,13 @@ def root_header(said):
     return found[1] if found else None
 
 
+def root_header_unit(said):
+    """What the journal says of regalia-root-header.service at switch-root, from e2e-report: "stopped" (before it),
+    "not-stopped", "no-switch-root" (the journal does not show it) or "journal-unreadable"; None if the report does not say."""
+    found = re.search(r"REGALIA-E2E-ROOT-HEADER-UNIT (\S+)", said)
+    return found[1] if found else None
+
+
 def attach_unit(said):
     """What systemd says of the attach unit on the running host, from e2e-report; None if it did not answer."""
     found = re.search(r"REGALIA-E2E-ATTACH unit:([^\r\n]*)", said)
@@ -984,6 +991,30 @@ class VerityReport(unittest.TestCase):
             os.mkdir(kept)
             self.assertEqual(root_header(said()), "present")
         self.assertIsNone(root_header("REGALIA-E2E-ROOT-PIN absent\r\n"))
+        self.assertIsNone(root_header("REGALIA-E2E-ROOT-HEADER-UNIT stopped\r\n"))
+
+    def test_the_report_says_whether_the_header_copys_unit_was_stopped_before_switch_root(self):
+        """e2e-report's own lines, run on a journal of the test's. Only a stop BEFORE switch-root counts: the real root's
+        systemd can stop a unit the initrd left active, but has no unit file for it and leaves its directory."""
+        with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / "e2e-report")) as f:
+            block = re.search(r'^if initrd_said=.*?^echo "REGALIA-E2E-ROOT-HEADER-UNIT [^\n]*$', f.read(), re.M | re.S)
+        self.assertIsNotNone(block, "e2e-report does not say whether regalia-root-header.service was stopped")
+        script = block[0].replace(" > /dev/console", "")
+        started = "Finished regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.\n"
+        stopped = "Stopped regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.\n"
+        other, switched = "Stopped target initrd-fs.target - Initrd File Systems.\n", "Switching root.\n"
+        for name, journal, status, want in (
+                ("stopped in the initrd", started + other + stopped + switched + other, 0, "stopped"),
+                ("never stopped", started + other + switched, 0, "not-stopped"),
+                ("stopped by the real root only", started + switched + "Stopped regalia-root-header.service.\n", 0, "not-stopped"),
+                ("no switch-root in the journal", started + stopped, 0, "no-switch-root"),
+                ("an empty journal", "", 0, "no-switch-root"),
+                ("a journal that cannot be read", started + stopped + switched, 1, "journal-unreadable")):
+            with self.subTest(name):
+                said = subprocess.run(["/bin/sh", "-c", 'journalctl() { printf "%s" "$JOURNAL"; return "$STATUS"; }\n' + script],
+                                      env=dict(os.environ, JOURNAL=journal, STATUS=str(status)), capture_output=True, text=True, check=True).stdout
+                self.assertEqual(root_header_unit(said), want)
+        self.assertIsNone(root_header_unit("REGALIA-E2E-ROOT-HEADER absent\r\n"))
 
     def test_the_root_uuid_holders_line(self):
         self.assertEqual(root_uuid_holders("REGALIA-E2E-ROOT-UUID-HOLDERS vda6(253:6),vdb(253:16)\r\n"), [("vda6", "253:6"), ("vdb", "253:16")])
@@ -1441,8 +1472,8 @@ class LockoutPolicy(unittest.TestCase):
         self.assertEqual(tuple(host_probe.LOCKOUT_POLICY[name] for name in (
             "TPM2_PT_MAX_AUTH_FAIL", "TPM2_PT_LOCKOUT_INTERVAL", "TPM2_PT_LOCKOUT_RECOVERY")), self.PRODUCTION)
 
-    def booted(self, counter, limit=32, quiet=None):
-        """The real boot() over a guest that ends at once and a TPM that then counts `counter`: what it raised (or None),
+    def booted(self, counter, limit=32, quiet=None, console=b""):
+        """The real boot() over a guest that says `console` and ends, and a TPM that then counts `counter`: what it raised (or None),
         the counters it recorded, and the commands it sent the TPM. `quiet` is what peers_quiet() raises, if anything; the
         boot's TPM log as BOOT keeps it is left in self.kept_log (None: not kept)."""
         module, sent = sys.modules[__name__], []
@@ -1462,6 +1493,7 @@ class LockoutPolicy(unittest.TestCase):
                         Path(argv[argv.index(option) + 1].partition("path=")[2]).touch()
             else:
                 read_end, write_end = os.pipe()
+                os.write(write_end, console)
                 os.close(write_end)                         # the console, already ended
                 process.stdout = os.fdopen(read_end, "rb")
                 self.addCleanup(process.stdout.close)
@@ -1510,6 +1542,20 @@ class LockoutPolicy(unittest.TestCase):
                 raised, recorded, _ = self.booted(counter)
                 self.assertIn("after boot 5-example the guest's TPM counts %d failed tries, and the test stops at 8" % counter, raised or "")
                 self.assertIn("5-example: TPM lockout counter %d of 32" % counter, recorded)
+
+    def test_every_boot_that_reaches_the_host_fails_unless_the_header_copy_is_gone(self):
+        """boot() itself asks it, so no boot of the running host is without the question. One line of the report may be cut
+        by a kernel message, so either of the two says that the host was reached."""
+        up, gone, left = b"REGALIA-E2E-ROOT-UP root=yes\r\n", b"REGALIA-E2E-ROOT-HEADER absent\r\n", b"REGALIA-E2E-ROOT-HEADER present\r\n"
+        for name, console, passes in (("gone", up + gone, True), ("left", up + left, False), ("not said", up, False),
+                                      ("left, the first line cut", b"REGALIA-E2E-ROO\r\n" + left, False),
+                                      ("ended in the initrd", b"REGALIA-E2E-NOSHELL initrd=none\r\n", True)):
+            with self.subTest(name):
+                raised, _, _ = self.booted(0, console=console)
+                if passes:
+                    self.assertIsNone(raised)
+                else:
+                    self.assertIn("the checked copy of the LUKS2 header outlived the initrd", raised or "")
 
     def test_a_boot_fails_when_the_limit_is_no_longer_the_policy_s(self):
         raised, recorded, _ = self.booted(0, limit=3)
