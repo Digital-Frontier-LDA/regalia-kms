@@ -25,16 +25,19 @@ record that stops an old membership from being restored, only under that key. Th
 way yet to accept an old and a new key side by side.
 
 - **What it costs you:** Rotating the key makes the node's anchor unusable until it is re-anchored. This is the same for a planned rotation and
-  after a suspected compromise. With one node, that is an outage of the whole KMS, plus a re-anchor that the owner has to run. The
+  after a suspected compromise. With one node, that is an outage of the whole KMS, and the owner has to run the re-anchor. The
   re-anchor has been rehearsed on software TPMs only, and that end-to-end rehearsal used three nodes. The one-node form has unit tests only.
   No physical TPM has been re-anchored. The key that signs the node's heartbeats is tied to the same PCR key and is made once, at
-  enrolment, so a re-anchor alone does not bring heartbeats back. The
+  enrolment, so a re-anchor alone does not bring heartbeats back. Without a live heartbeat the node cannot renew its permission to serve, so
+  the KMS stays down until the node is enrolled again. Enrolling a server again when its TPM was already enrolled has not been shown to work. The
   production image also has no console login yet to run the re-anchor from (see "You cannot log in to a production node" below).
 - **What to do instead:** Do not plan routine rotations of this key on 1.0. Keep it offline. If you suspect a compromise, plan for an outage with
-  the owner present, and allow for enrolling the node again as a replacement. Rotation is planned as the first item after 1.0.
+  the owner present, and for enrolling a replacement node on other hardware. Rotation is planned as the first item after 1.0.
 - **Source:** [LIMITATIONS, "Rotating the system-phase PCR key: not built" and "The total-outage re-anchor is rehearsed on software TPMs only"](LIMITATIONS.md#membership-heartbeats-and-recovery-deploybaremetal);
   [what the rehearsal does not show](deploy/baremetal/MEMBERSHIP-RECOVERY.md#in-a-total-outage-388); [the one-node re-anchor](deploy/baremetal/MEMBERSHIP-RECOVERY.md#single-node-docsdesignsingle-nodemd-47);
-  the heartbeat key: `policy` and `create` in [`signkey.py`](deploy/baremetal/signkey.py), `node_beat_signer` in [`node.py`](deploy/baremetal/node.py).
+  the heartbeat key: `policy` and `create` in [`signkey.py`](deploy/baremetal/signkey.py), `node_beat_signer` in [`node.py`](deploy/baremetal/node.py);
+  the permission to serve: `_issue` in [`lease.py`](deploy/baremetal/lease.py); enrolling again: `signing_key` in [`enrol.py`](deploy/baremetal/enrol.py) and
+  [the one-node limits of re-enrolment](deploy/baremetal/ETCD.md#one-member-under-the-single-node-profile-regalia-kms-dx76).
 
 #### 2. It has not run on production hardware yet
 
@@ -58,11 +61,14 @@ There is no second node to take over.
 The audit collector is a separate service that you provide. 1.0 defines what it must do, and includes a reference version for tests, but not a production
 service. The KMS waits for the collector to confirm each allowed operation before it uses a key.
 
-- **What it costs you:** While the collector is missing or cannot be reached, the KMS refuses every operation, and it does not start. There is no switch to turn this off. If the
+- **What it costs you:** If a collector is configured but cannot be reached, the KMS refuses every operation, and it does not start. If no collector is configured, the
+  KMS starts, but then refuses every operation it would otherwise allow. There is no switch to turn this off. If the
   collector's records are lost for good, there is no recovery procedure yet.
 - **What to do instead:** Set up the collector on another machine before you install. Check it with `regalia-audit-ship conformance`. Run it as carefully as the KMS itself, and back up its records.
 - **Source:** [LIMITATIONS, "Audit and monitoring"](LIMITATIONS.md#audit-and-monitoring); [POLICY-ANCHOR, "Availability trade-off"](POLICY-ANCHOR.md#availability-trade-off-a-collector-outage-becomes-a-kms-outage-at-startup)
-  and ["Operator recovery"](POLICY-ANCHOR.md#operator-recovery); `Execute` in [`coordinator.go`](internal/operations/coordinator.go) and `Record` in [`audit.go`](internal/audit/audit.go).
+  and ["Operator recovery"](POLICY-ANCHOR.md#operator-recovery); refused operations, in both cases:
+  `Execute` in [`coordinator.go`](internal/operations/coordinator.go) and `Record` in [`audit.go`](internal/audit/audit.go); the start, in both cases: `ReconcileContinuity` in
+  [`reconcile.go`](internal/audit/reconcile.go); no collector configured: `auditSinkFor` in [`main.go`](cmd/regalia-kms/main.go).
 
 #### 5. The node does not restart without the owner
 
@@ -98,19 +104,24 @@ No other node can serve while this one reboots. This also applies to a change of
 The node records which approvals and Cosmos sequence numbers were used. There is no second copy on another node.
 
 - **What it costs you:** If the disk is lost, the latest records are lost with it. The KMS refuses to start on a restored copy that is older than what the audit
-  collector has acknowledged, and it stays stopped until you put the newer copy back. The separate check that looks for an approval used twice is a
+  collector has acknowledged, and it stays stopped until you put the newer copy back. If the newer copy was lost with the disk, the KMS stays
+  stopped: an empty record is refused in the same way, and there is no documented procedure for this case yet. The separate check that looks for an approval used twice is a
   library only. No running service uses it yet.
-- **What to do instead:** Take the control-plane export often, and keep the newest copy away from the node.
+- **What to do instead:** Take the control-plane export often, and always before planned work. Keep the newest copy away from the node. An export
+  is enough to start again only if the collector has recorded nothing since it was taken. Carrying an export out of a real site and restoring it on a rebuilt node has not been done yet.
 - **Source:** [LIMITATIONS, "Single-node deployments"](LIMITATIONS.md#single-node-deployments): "Stateful operations"; [LIMITATIONS, "The collector's D25 check is a library, not yet a running collector"](LIMITATIONS.md#membership-heartbeats-and-recovery-deploybaremetal);
-  [POLICY-ANCHOR, "Operator recovery"](POLICY-ANCHOR.md#operator-recovery); [the control-plane export](deploy/baremetal/README.md#6-backups-the-control-plane-export-never-an-image).
+  [POLICY-ANCHOR, "Operator recovery"](POLICY-ANCHOR.md#operator-recovery); [the control-plane export](deploy/baremetal/README.md#6-backups-the-control-plane-export-never-an-image);
+  `reconcilePositions` in [`reconcile.go`](internal/audit/reconcile.go).
 
 #### 9. The first Cosmos sequence number is not checked
 
-After the first one, the KMS accepts only the next number. It accepts any number the first time a key is used, and again after a reset or a migration.
+After the first one, the KMS accepts only the next number. It accepts any number the first time it signs for an account on a chain, and again after a reset or a migration.
 
 - **What it costs you:** A wrong first number is accepted. The KMS then expects the number after it, not the one your chain expects.
-- **What to do instead:** Read the account's sequence from the chain before the first signature with a key, and after every reset or migration.
-- **Source:** [LIMITATIONS, "Every rule takes only the next Cosmos sequence, but the first value is unconstrained"](LIMITATIONS.md#membership-heartbeats-and-recovery-deploybaremetal).
+- **What to do instead:** Read the account's sequence from the chain before the first signature for each chain and account, and after every reset or migration. If the first number
+  was too high, `regalia-kms -recover-cosmos-sequence` is the way back. Follow its procedure closely: a wrong value typed there can block the account.
+- **Source:** [LIMITATIONS, "Every rule takes only the next Cosmos sequence, but the first value is unconstrained"](LIMITATIONS.md#membership-heartbeats-and-recovery-deploybaremetal);
+  [COSMOS-SUPPORT, the recovery procedure](COSMOS-SUPPORT.md#procedure-cosmos-sequence-recovery); per chain and account: `sequenceKey` in [`policy.go`](internal/policy/policy.go).
 
 #### 10. A node stolen while running keeps serving
 
@@ -154,8 +165,11 @@ With three nodes, two other nodes confirm the correct state. With one node, the 
 There is no other node to copy from. You enrol a replacement node and restore the keys and the owner cards from backup.
 
 - **What it costs you:** The KMS is down until the restore is finished. We do not have a measured recovery time to give you.
-- **What to do instead:** Keep the key backup and its shares away from the node. Rehearse a full restore on spare hardware, and time it, before you depend on the KMS.
-- **Source:** [LIMITATIONS, "Single-node deployments"](LIMITATIONS.md#single-node-deployments): "Key backup and restore" and "Recovery after a total outage"; [the one-node limits](docs/single-node-limits.md#the-owners-decisions-2026-11-18).
+  You may not be able to reuse the same server: enrolment refuses a TPM that was already enrolled, and the step that would clear it has not been shown to work.
+- **What to do instead:** Keep the key backup and its shares away from the node. Plan for other hardware, with a TPM that was never enrolled. Rehearse
+  a full restore on it, and time it, before you depend on the KMS.
+- **Source:** [LIMITATIONS, "Single-node deployments"](LIMITATIONS.md#single-node-deployments): "Key backup and restore" and "Recovery after a total outage"; [the one-node limits](docs/single-node-limits.md#the-owners-decisions-2026-11-18);
+  a TPM that was already enrolled: `signing_key` in [`enrol.py`](deploy/baremetal/enrol.py) and [the one-node limits of re-enrolment](deploy/baremetal/ETCD.md#one-member-under-the-single-node-profile-regalia-kms-dx76).
 
 #### 15. One node cannot grow into three
 
@@ -195,10 +209,12 @@ The production image keeps the system journal in memory. Only the audit records 
 A production node has no remote shell, on purpose. The emergency login at its console is not built yet: every account is locked. The serial console and the
 recording of console sessions are not built either.
 
-- **What it costs you:** You can type the recovery key at the boot prompt, but you cannot open a shell. Repairs that must be typed as root at the
-  node's console, such as a re-anchor, have no login to run from on the production image.
+- **What it costs you:** You can type the recovery key at the boot prompt, but you cannot open a shell. Everything that must be typed as root at the
+  node's console has no login to run from on the production image. That covers enrolment, the import of a revocation, the re-anchor, and recovery of the membership from the
+  owner's copy. Other commands that run on the node need a login too: the image update, the control-plane export and the Cosmos sequence recovery.
 - **What to do instead:** Rehearse repairs on the staging image. Do not depend on a production node until the console login is built.
-- **Source:** [Break-glass: what is enforced and what is not built](deploy/baremetal/README.md#2a-break-glass-the-console-on-site-or-through-the-ilo).
+- **Source:** [Break-glass: what is enforced and what is not built](deploy/baremetal/README.md#2a-break-glass-the-console-on-site-or-through-the-ilo);
+  the commands: [`enrol.py`](deploy/baremetal/enrol.py), [`revoke.py`](deploy/baremetal/revoke.py), [`reanchor.py`](deploy/baremetal/reanchor.py), [`recover.py`](deploy/baremetal/recover.py) and [`update.py`](deploy/baremetal/update.py).
 
 #### 20. A failed boot-partition update needs an operator
 
