@@ -26,6 +26,7 @@ from tests import test_baremetal_uki as uki_fixture
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLER = os.path.join(REPO, "deploy", "baremetal", "image", "install-host.sh")
 BUILDER = os.path.join(REPO, "deploy", "baremetal", "image", "build-staging-artifacts.sh")
+BOOT_JOB = os.path.join(REPO, "e2e", "unlock-boot-qemu.sh")
 MARKER_BEGIN, MARKER_END = "# SET-MARKER-BEGIN", "# SET-MARKER-END"
 BIND_BEGIN, BIND_END = "# SET-BIND-BEGIN", "# SET-BIND-END"
 SNAPSHOT_BEGIN, SNAPSHOT_END = "# INPUT-SNAPSHOT-BEGIN", "# INPUT-SNAPSHOT-END"
@@ -866,6 +867,66 @@ class TheProductionSetFromTheSigner(uki_fixture.ProductionSet):
         proc, _ = run_installer_step1(self.d, uki_fixture.USRHASH, self.marker, "0", inputs)
         self.assertNotEqual(proc.returncode, 0, "the installer took a rootfs record the marker does not describe")
         self.assertIn("different sha256 for the rootfs record", proc.stdout + proc.stderr)
+
+
+class TheBootJobsMarker(unittest.TestCase):
+    """e2e/unlock-boot-qemu.sh installs its guest's disk with the marker `uki.py sign` wrote (regalia-kms-3nct), and
+    writes none itself. The job needs root and QEMU: here its text is read, its comments left out and each continued
+    command joined into one line."""
+
+    @classmethod
+    def setUpClass(cls):
+        code = "\n".join(line for line in text(BOOT_JOB).splitlines() if not line.lstrip().startswith("#"))
+        cls.lines = code.replace("\\\n", " ").splitlines()
+
+    def one(self, pattern):
+        """The one command line that matches: (its index, its words)."""
+        found = [(i, line) for i, line in enumerate(self.lines) if re.search(pattern, line)]
+        self.assertEqual(len(found), 1, "%d command lines match %r" % (len(found), pattern))
+        return found[0][0], shlex.split(found[0][1])
+
+    def install(self):
+        """The installer's words: from its --disk to the redirection of its output."""
+        at, words = self.one(r"image/install-host\.sh --disk")
+        return at, words[words.index("--disk"):words.index(">")]
+
+    @staticmethod
+    def option(words, name):
+        return words[words.index(name) + 1]
+
+    def test_the_signer_is_given_the_set_the_disk_is_installed_from(self):
+        _, call = self.one(r"^uki_image e2e ")
+        self.assertEqual(len(call), 6, "the signing of the installed image is given no /usr images: %r" % (call,))
+        given = call[5].split()
+        self.assertEqual(given[::2], ["--usr", "--usr-verity"])
+        sign = [line for line in self.lines if "deploy.baremetal.uki sign" in line]
+        self.assertEqual(len(sign), 1)
+        self.assertIn("$KEYS ${5:-}", sign[0], "uki_image does not hand its fifth argument to the signer")
+        # the marker lists the files by name: the installer must be given each under the name the signer saw
+        _, words = self.install()
+        for signed, option in ((given[1], "--usr"), (given[3], "--usr-verity"), (call[4], "--rootfs-record"),
+                               ("e2e.efi", "--uki"), ("e2e.signed.json", "--uki-record")):
+            with self.subTest(option=option):
+                self.assertEqual(os.path.basename(self.option(words, option)), os.path.basename(signed))
+
+    def test_the_installer_is_given_the_signers_marker_and_no_staging_word(self):
+        _, words = self.install()
+        self.assertEqual(self.option(words, "--manifest"), "$W/e2e.manifest.json", "the installer is not given the signer's marker")
+        self.assertNotIn("--staging", words, "a production set is installed without the staging run's word")
+
+    def test_the_signers_marker_is_carried_out_before_the_build_is_removed(self):
+        signed, _ = self.one(r"^uki_image e2e ")
+        carried, words = self.one(r"^cp .*out/e2e\.manifest\.json")
+        self.assertEqual(words, ["cp", "$ROOT/tmp/uki/out/e2e.signed.json", "$ROOT/tmp/uki/out/e2e.manifest.json", "$W/"])
+        removed, _ = self.one(r'^rm -rf "\$ROOT/tmp/uki"')
+        installed, _ = self.install()
+        self.assertEqual(sorted((signed, carried, removed, installed)), [signed, carried, removed, installed], "out of order")
+
+    def test_the_job_writes_no_marker_of_its_own(self):
+        self.assertEqual([line for line in self.lines if "test_only" in line], [], "the job writes a marker by hand")
+        # a marker is named twice: carried out of the build, and given to the installer
+        named = [line for line in self.lines if "manifest.json" in line]
+        self.assertEqual(len(named), 2, "a marker is made or used elsewhere: %r" % (named,))
 
 
 if __name__ == "__main__":
