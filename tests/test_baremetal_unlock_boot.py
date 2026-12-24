@@ -605,6 +605,15 @@ def kms_start(said):
     return {"systemd": found.group(1), "show": dict(p.split("=", 1) for p in found.group(2).split("|") if "=" in p)}
 
 
+def kms_order(said):
+    """The REGALIA-E2E-KMSORDER line (regalia-kms-03t4) as {"ordered", "pcrphase", "kms"}, or None: whether systemd holds
+    regalia-kms.service After= systemd-pcrphase.service, when that unit became active ("ready" is in PCR 11) and when
+    regalia-kms.service last left inactive (before its credentials are opened), in microseconds of the monotonic clock; 0 for
+    never."""
+    found = re.search(r"REGALIA-E2E-KMSORDER ordered=(yes|no) pcrphase=(\d+) kms=(\d+)(?!\S)", said)
+    return {"ordered": found.group(1), "pcrphase": int(found.group(2)), "kms": int(found.group(3))} if found else None
+
+
 def machine(said):
     """The REGALIA-E2E-MACHINE line as {"id", "kept", "first-boot", "etc-links"}, or None."""
     found = re.search(r"REGALIA-E2E-MACHINE id=(\S+) kept=(\S+) first-boot=(\S+) etc-links=(\d+)", said)
@@ -1258,6 +1267,40 @@ class KmsConfigStaging(unittest.TestCase):
                 self.assertEqual(kms_start(done.stdout),
                                  {"systemd": "systemd 257 (257.13-1~deb13u1)",
                                   "show": {"MainPID": "412", "ExecMainStartTimestamp": "Fri 2026-10-23 21:07:12.123456 UTC"}})
+
+    def test_enrol_seals_the_test_pin_to_the_system_phase(self):
+        """regalia-kms-03t4: sealed to PCR 7 alone, the test's PIN opens at any point of the boot, and a KMS that starts too
+        early still passes. Sealed as seal-hsm-pin.sh seals a production PIN, it opens only once PCR 11 holds "ready"."""
+        commands = [" ".join(line.split()) for line in self._guest_script("e2e-enrol").replace("\\\n", " ").splitlines()]
+        sealing = [c for c in commands if c.startswith("systemd-creds encrypt ") and " --name=e2e.pin " in c]
+        self.assertEqual(sealing, ["systemd-creds encrypt --with-key=host+tpm2-with-public-key --tpm2-pcrs=7 "
+                                   "--tpm2-public-key=/run/systemd/tpm2-pcr-public-key.pem --tpm2-public-key-pcrs=11 --name=e2e.pin "
+                                   "/mnt/enrol/kms-e2e.pin /var/lib/regalia-etc/credstore.encrypted/regalia-kms-e2e.pin"])
+
+    def test_the_report_says_whether_the_kms_waited_for_the_system_phase(self):
+        """regalia-kms-03t4: e2e-report's own lines, run with a systemctl that answers only the three questions they must ask."""
+        report = self._guest_script("e2e-report")
+        self.assertIn("REGALIA-E2E-KMSORDER ", report, "e2e-report does not print when the KMS started against systemd-pcrphase")
+        start = report.index('pcr_ready="$(')
+        block = report[start:report.index("\n", report.index('echo "REGALIA-E2E-KMSORDER ', start)) + 1]
+        self.assertEqual(block.count(" > /dev/console"), 1, block)
+        systemctl = ("systemctl() { case \"$*\" in\n"
+                     "  'show -P ActiveEnterTimestampMonotonic systemd-pcrphase.service') echo \"$FAKE_READY\" ;;\n"
+                     "  'show -P InactiveExitTimestampMonotonic regalia-kms.service') echo \"$FAKE_LEFT\" ;;\n"
+                     "  'show -P After regalia-kms.service') echo \"$FAKE_AFTER\" ;;\n"
+                     "  *) echo \"not asked for: $*\" >&2; return 1 ;;\n"
+                     "esac; }\n")
+        for after, ready, left, expected in (
+                ("basic.target systemd-pcrphase.service nftables.service", "9000", "9500", {"ordered": "yes", "pcrphase": 9000, "kms": 9500}),
+                ("basic.target systemd-pcrphase-sysinit.service", "9000", "8000", {"ordered": "no", "pcrphase": 9000, "kms": 8000}),
+                ("", "", "", {"ordered": "no", "pcrphase": 0, "kms": 0})):
+            with self.subTest(after):
+                done = subprocess.run(["/bin/sh", "-c", systemctl + block.replace(" > /dev/console", "")], capture_output=True, text=True,
+                                      check=True, env={**os.environ, "FAKE_AFTER": after, "FAKE_READY": ready, "FAKE_LEFT": left})
+                self.assertEqual(done.stderr, "")
+                self.assertEqual(kms_order(done.stdout), expected)
+        self.assertIsNone(kms_order("REGALIA-E2E-KMSORDER ordered=yes pcrphase=9000 kms=\n"))
+        self.assertIsNone(kms_order("nothing"))
 
     def test_the_exporter_listener_excludes_only_the_kms_process(self):
         """regalia-kms-srke.1: e2e-report's exporter listener measurement keeps every listening socket except
@@ -5347,6 +5390,17 @@ class OnQemuVerity(OnQemu):
         self.assertRegex(start["show"].get("MainPID", ""), r"^[1-9][0-9]*$", "systemd names no main process for regalia-kms.service: %r" % start)
         self.assertIsNotNone(os_probe._systemd_time_ns(start["show"].get("ExecMainStartTimestamp", "")),
                              "os_probe cannot read the start time this systemd prints: %r" % start)
+        # regalia-kms-03t4: its PIN is sealed to PCR 11 as signed for the system phase, as in production, so it opens only once
+        # systemd-pcrphase.service has extended "ready". The daemon serves with no restart (above), so the PIN opened at the
+        # first start; and that start came after the phase by the unit's own ordering, not by luck
+        order = kms_order(said)
+        self.assertIsNotNone(order, "no REGALIA-E2E-KMSORDER line: the report did not run")
+        print("boot proof: PCR 11 held the system phase at %(pcrphase)d us, regalia-kms.service began to start at %(kms)d us, ordered=%(ordered)s"
+              % order, file=sys.stderr)
+        self.assertEqual(order["ordered"], "yes", "systemd does not order regalia-kms.service after systemd-pcrphase.service: %r" % order)
+        self.assertGreater(order["pcrphase"], 0, "systemd-pcrphase.service never became active: %r" % order)
+        self.assertGreaterEqual(order["kms"], order["pcrphase"],
+                                "regalia-kms.service began to start before PCR 11 held the system phase: %r" % order)
         self.per_host_started(said)
         self.assertRegex(said, r"REGALIA-E2E-APPARMOR enabled=Y regalia-kms=regalia-kms \(enforce\) etc-passwd=present")
         # chronyd confined by its profile in enforce mode while it reads /etc/chrony/regalia.conf through the link to /var
