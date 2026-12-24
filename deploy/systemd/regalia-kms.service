@@ -3,6 +3,10 @@ Description=Regalia centralized KMS
 Documentation=https://github.com/Digital-Frontier-LDA/regalia
 After=network-online.target
 Wants=network-online.target
+# The PINs are sealed to PCR 11 as signed for the system phase, which systemd-pcrphase.service extends last ("ready").
+# Before it, the start fails on the credential (243/CREDENTIALS), regalia-kms-03t4. Ordering only: systemd's
+# sysinit.target already wants that unit at every boot, and a host that boots no UKI skips it or has none
+After=systemd-pcrphase.service
 
 [Service]
 Type=simple

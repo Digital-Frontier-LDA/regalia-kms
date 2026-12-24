@@ -24,8 +24,8 @@ import (
 // that commits what it acknowledges, then reopen the journal the ways a restore can leave it.
 
 // committingCollector acknowledges each event and reports the last one as its committed head, as
-// the collector's /v1/stream-position does. unreachable makes CommittedHead fail, as a collector
-// that does not answer.
+// the collector's /v1/stream-position does. unreachable makes every call fail, as a collector that
+// does not answer: nothing is committed, and no position is reported.
 type committingCollector struct {
 	mu          sync.Mutex
 	events      []audit.Event
@@ -35,10 +35,22 @@ type committingCollector struct {
 func (c *committingCollector) Send(_ context.Context, event audit.Event) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.unreachable {
+		return audit.ErrSinkUnavailable
+	}
 	c.events = append(c.events, event)
 	return nil
 }
-func (*committingCollector) Ready(context.Context) bool { return true }
+func (c *committingCollector) Ready(context.Context) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.unreachable
+}
+func (c *committingCollector) setUnreachable(unreachable bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unreachable = unreachable
+}
 func (c *committingCollector) CommittedHead(context.Context, string) (uint64, string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -246,9 +258,7 @@ func TestAPolicyJournalIsCheckedAgainstTheAuditCollectorAtStartup(t *testing.T) 
 		site.serve(t, 2)
 		site.closeState(t)
 		site.openState(t)
-		site.collector.mu.Lock()
-		site.collector.unreachable = true
-		site.collector.mu.Unlock()
+		site.collector.setUnreachable(true)
 		err := site.reconcile()
 		if !errors.Is(err, audit.ErrCollectorUnreachable) {
 			t.Fatalf("DEFECT: startup with the collector unreachable did not fail closed as audit.ErrCollectorUnreachable: %v", err)
