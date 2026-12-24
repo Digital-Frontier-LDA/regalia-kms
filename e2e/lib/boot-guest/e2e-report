@@ -21,24 +21,31 @@ echo "REGALIA-E2E-VERITY usr=$(src /usr):$(fstype /usr) root=$(src /):$(fstype /
 esp=failed
 target=""; source=""; partuuid=""; mtype=""; mopts=""; msuper=""; probe=none; bootcompeting=absent
 if [ -d /efi/EFI ]; then
-    line="$(awk '$5 == "/efi" {
-        for (i = 7; i <= NF; i++)
-            if ($i == "-" && $(i+1) == "vfat") {
-                print $3, $5, $6, $(i+1), $(i+2), $(i+3)
-                exit
-            }
-    }' /proc/self/mountinfo)"
-    if [ -n "$line" ]; then
-        read -r device target mopts mtype source msuper <<EOF
-$line
+    # The shell reads the table itself (with cat), on every boot: see REGALIA-E2E-ROOT-HEADER-UNIT below for why
+    mountinfo="$(cat /proc/self/mountinfo 2>/dev/null)" || mountinfo=""
+    if [ -z "$mountinfo" ]; then esp=mountinfo-unreadable; bootcompeting=mountinfo-unreadable; fi
+    # mount ID, parent ID, device, root, mount point, options, then any optional fields up to "-", type, source, super options
+    while read -r mountid parent device fsroot target mopts rest; do
+        case "$target $rest" in "/efi - vfat "*|"/efi "*" - vfat "*) ;; *) continue ;; esac
+        mtype=vfat; rest=" $rest"; rest="${rest#* - vfat }"
+        source="${rest%% *}"; msuper="${rest#* }"
+        break
+    done <<EOF
+$mountinfo
 EOF
+    if [ -z "$mtype" ]; then
+        target=""; mopts=""
+    else
         partuuid="$(lsblk --nodeps --raw --noheadings --output PARTUUID -- "$source")"
         # Exercise the old automount path as well so a competing mount is visible.
         test -d /boot/EFI || :
-        if awk -v device="$device" '$3 == device && $5 == "/boot" { found = 1 }
-            END { exit !found }' /proc/self/mountinfo; then
-            bootcompeting=present
-        fi
+        mountinfo="$(cat /proc/self/mountinfo 2>/dev/null)" || mountinfo=""
+        if [ -z "$mountinfo" ]; then bootcompeting=mountinfo-unreadable; fi
+        while read -r mountid parent dev fsroot point rest; do
+            if [ "$dev" = "$device" ] && [ "$point" = /boot ]; then bootcompeting=present; break; fi
+        done <<EOF
+$mountinfo
+EOF
         if [ -n "$partuuid" ]; then
             probe=failed
             if marker="$(mktemp /efi/EFI/.e2e-mount-proof.XXXXXX)"; then
@@ -98,9 +105,14 @@ echo "REGALIA-E2E-EXPORTER journal=${journal:-none}" > /dev/console
 # the unit skipped (a package-default start would show the wildcard address, not 127.0.0.1, and any other
 # unexpected listener still appears). Also: the dangling /etc link (its target absent) and the unconfigured
 # host's health (the settled is-system-running comes from the probe's line, after the report)
-listen="$(ss -ltnp 2>/dev/null | awk 'NR>1 && !(NF==6 && $6 ~ /^users:\(\("regalia-kms",pid=[0-9]+,fd=[0-9]+\)(,\("regalia-kms",pid=[0-9]+,fd=[0-9]+\))*\)$/) {print $4}' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
-listen="$(printf '%s' "$listen" | tr '\n' ' ' | sed 's/ $//')"
-[ -z "$listen" ] && listen=none
+listen="$(ss -ltnp 2>/dev/null)" || listen=""
+if [ -n "$listen" ]; then     # ss always prints its header: nothing at all is a read that failed, not a host with no listener
+  listen="$(printf '%s\n' "$listen" | LC_ALL=C sed -nE '1d; /^[[:space:]]*([^[:space:]]+[[:space:]]+){5}users:\(\("regalia-kms",pid=[0-9]+,fd=[0-9]+\)(,\("regalia-kms",pid=[0-9]+,fd=[0-9]+\))*\)[[:space:]]*$/d; s/^[[:space:]]*([^[:space:]]+[[:space:]]+){3}([^[:space:]]+).*$/\2/p' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
+  listen="$(printf '%s' "$listen" | tr '\n' ' ' | sed 's/ $//')"
+  [ -z "$listen" ] && listen=none
+else
+  listen=sockets-unreadable
+fi
 etclink="$(readlink /etc/default/prometheus-node-exporter 2>/dev/null || echo none)"
 etctarget=absent; [ -e /etc/default/prometheus-node-exporter ] && etctarget=present
 # the system's health, without deadlocking: the report is a oneshot in multi-user.target, so its OWN
@@ -289,22 +301,27 @@ echo "REGALIA-E2E-APPARMOR enabled=$(cat /sys/module/apparmor/parameters/enabled
 # refused. The unit's start job completes when the main process is exec'd, not when it has bound, so the listener
 # is polled a few times (bounded: a daemon that will not bind is not waited out)
 kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
-kms_listen="$(ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]*:8443$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+kms_listener() {  # the addresses listening on 8443, nothing if there is none, or that ss could not say
+  sockets="$(ss -ltn 2>/dev/null)" || sockets=""
+  if [ -z "$sockets" ]; then echo sockets-unreadable; return; fi
+  printf '%s\n' "$sockets" | sed -nE '1d; s/^[[:space:]]*([^[:space:]]+[[:space:]]+){3}([^[:space:]]+).*$/\2/p' | grep -oE '[^ ]*:8443$' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+kms_listen="$(kms_listener)"
 i=0
 while [ "$i" -lt 5 ]; do
   case "$kms_state" in active/*) ;; *) break ;; esac
-  [ -n "$kms_listen" ] && break
+  case "$kms_listen" in *:8443) break ;; esac
   sleep 1
   kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
-  kms_listen="$(ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]*:8443$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  kms_listen="$(kms_listener)"
   i=$((i+1))
 done
 [ -z "$kms_listen" ] && kms_listen=none
 kms_live="$(python3 -I - "${kms_listen%% *}" <<'PYEOF' 2>&1 | tr '\n' ' ' | cut -c1-200
 import socket, sys
 listen = sys.argv[1]
-if listen == "none":
-    print("refused no-listener"); raise SystemExit
+if ":" not in listen:   # none, or that the sockets could not be read
+    print("refused " + ("no-listener" if listen == "none" else listen)); raise SystemExit
 host, _, port = listen.rpartition(":")
 try:
     sock = socket.create_connection((host, int(port)), timeout=3)
@@ -358,8 +375,8 @@ echo "REGALIA-E2E-ROOT-HEADER $root_header" > /dev/console
 #   Stopped regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.
 # before PID 1's line "Switching root.". A stop after that line does not count: it is the real root's, which has no unit file
 # for it. Says "stopped" or "not-stopped"; "no-switch-root" if the journal has no "Switching root.", "journal-unreadable"
-# if journalctl fails: only "stopped" is a pass, and the value is never empty. The shell reads the lines itself: awk is a link
-# through /etc/alternatives on Debian, so the boot with no factory /etc has none
+# if journalctl fails: only "stopped" is a pass, and the value is never empty. The shell reads the lines itself, and
+# no line of this report uses a tool that Debian links through /etc/alternatives: the boot with no factory /etc has none
 if initrd_said="$(journalctl -b -o cat --no-pager 2>/dev/null)"; then
     header_unit=no-switch-root; before_switch=not-stopped
     while IFS= read -r said; do
