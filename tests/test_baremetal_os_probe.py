@@ -726,7 +726,7 @@ class OSProbeTests(unittest.TestCase):
              lambda g: g.commands.__setitem__(ETCD_SHOW, show(ActiveState="activating", LoadState="loaded"))),
             ("no etcd unit", "regalia-etcd.service is not loaded",
              lambda g: g.commands.__setitem__(ETCD_SHOW, show(ActiveState="inactive", LoadState="not-found"))),
-            ("no client group", "no group regalia-etcd-client on this host", lambda g: g.commands.pop(ETCD_GROUP)),
+            ("no client group", "there is no group regalia-etcd-client on this host", lambda g: g.commands.pop(ETCD_GROUP)),
             ("a daemon outside the client group", "the running daemon (pid 20) is not in regalia-etcd-client (gid 994)",
              lambda g: g.files.__setitem__("/proc/20/status", proc_status().replace("Groups:\t994 \n", "Groups:\t\n"))),
             ("a daemon in another group", "the running daemon (pid 20) is not in regalia-etcd-client (gid 994)",
