@@ -41,7 +41,7 @@ installer reads it (what each check reads, below). What the production path itse
   approved sets (`attest.py:614-626`); an update stops on a host running an unapproved image (`update.py:89-92`);
   and the host probe fails an unapproved usrhash (`os_probe.py:1292-1294`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
-  pins another root than the `--root-key` given (`uki.py:1115-1116`, `1390-1391`). Booted, it accepts only a chain
+  pins another root than the `--root-key` given (`uki.py:1123-1124`, `1398-1399`). Booted, it accepts only a chain
   signed by its own root (`cmd/regalia-unlock/render.go:217`, `248`), so a production chain is refused.
 - **The TEST Secure Boot signature.** The firmware refuses the UKI while the TEST certificate is not in db; that is
   the firmware's check, not this repository's. The probe requires the recorded certificate in db
@@ -61,11 +61,14 @@ five, or a different digest for one of them, and installs nothing (`install-host
 UKI's signed command line carries `regalia.staging=1` (`install-host.sh:400-401`). Nor does `uki.py sign` sign a
 TEST key onto a non-staging build: a certificate with any CN that says TEST signs only the staging variant —
 `regalia.staging=1` on the measured command line, once, and `"variant": "staging"` in the /usr record — and the
-signing refuses it before anything is written (`uki.py:1791-1813`, run at `uki.py:1890`, before the output
-directory is made at `uki.py:1892`); on any build it still checks that the three keys differ and that the system
-key is the image's (`uki.py:1873-1875`). What stays the operator's is the release check: the records are
-signed by nothing, and the marker is signed by nothing (`install-host.sh:80-89`), so the operator compares the
-printed root hash and UKI digest with the ceremony's (`install-host.sh:424`).
+signing refuses it before anything is written (`uki.py:1803-1825`, run at `uki.py:1942`, before the output
+directory is made at `uki.py:1946`); on any build it still checks that the three keys differ and that the system
+key is the image's (`uki.py:1925-1927`). A production set's marker comes from that same `uki.py sign`, given the two
+/usr images (README section 10): it is written last (`uki.py:2019`), and never for a TEST key or the staging
+variant (`uki.py:1838-1862`), so `TEST-manifest.json` is the only marker this set has. What stays the
+operator's is the release check: the records are signed by nothing, and the marker is signed by nothing
+(`install-host.sh:80-89`), so the operator compares the printed root hash and UKI digest with the ceremony's
+(`install-host.sh:424`).
 
 Plus the clean checkout at the recorded commit (1.1): the installer makes the firmware entry through the
 checkout's own `bootnext.py` (`install-host.sh:102`, `540`), so section 2.4 runs from the checkout's root, and
@@ -97,7 +100,7 @@ What the builders require: `mmdebstrap git python3 gpgv curl tar` (`build-rootfs
 python3 gpgv curl dpkg-deb` plus `python3-cryptography` (`build-initrd.sh:119-120`), a `go` that launches the
 toolchain `go.mod` pins (`build-rootfs.sh:120`; the builders take it from your PATH before they reset their own,
 or from `--go`), and for the UKI itself `ukify`, `systemd-measure`, `sbsign`, `sbverify`, `openssl`, `python3`
-and `python3-cryptography` (the tool set of `deploy/baremetal/uki.py`, `uki.py:211`; the e2e loop,
+and `python3-cryptography` (the tool set of `deploy/baremetal/uki.py`, `uki.py:219`; the e2e loop,
 `e2e/uki-build.sh:44-46`).
 *Duration:* 15 min to provision. *STOP:* a required tool is missing.
 

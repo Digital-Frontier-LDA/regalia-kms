@@ -9,6 +9,8 @@ record of what it will measure, and signed in a separate step by keys that are o
                                             (a TEST key — a certificate whose CN says TEST — signs only the staging
                                              variant: regalia.staging=1 on the measured command line and "variant": "staging" in the /usr
                                              record; a production build is refused at signing, before anything is written)
+                                            [--usr usr.erofs --usr-verity usr.verity]
+                                            (a production build: also writes NAME.manifest.json, the set's production marker)
     python3 -Es -m deploy.baremetal.uki verify  --image IMAGE --record RECORD --initrd-pub P --system-pub P --secure-boot-cert C
     python3 -Es -m deploy.baremetal.uki set     --record RECORD --label LABEL --tpm-firmware-version HEX --pcrs FILE
                                             --esp ROOT [--credentials-record OUT]
@@ -68,6 +70,12 @@ sign    refuses a record whose initrd review did not pass (#198). It
         login, and this tool cannot list them itself (it does not know the module). serial= in the URI is
         what selects the card, but a session with other cards attached exposes them to every load: the
         signing session attaches the signing HSM alone (a ceremony step, regalia#554).
+        THE PRODUCTION MARKER (regalia-kms-3nct): with --usr and --usr-verity, the two /usr image files that
+        --usr-record names, it also writes NAME.manifest.json, the marker install-host.sh requires (--manifest):
+        "test_only": false, "variant": "production", and the sha256 of the five files that script installs, by
+        their own names (so they keep them): the two images, the /usr record, NAME.efi and NAME.signed.json.
+        Refused before any key is used: a TEST certificate, a set that is not the production variant, or an image
+        that is not the record's. Nothing signs the marker: it says which files belong together, not who made them.
 verify  what a host's operator runs before installing an image: its measured sections AND the stub's
         sections are the record's, its two PCR signatures verify under the keys the record names, for the
         PCR 11 the record predicts, and its Secure Boot signature verifies under the certificate the
@@ -1576,11 +1584,15 @@ def _build(inputs, uname, name, out_dir, run, tools, inventory, unlock_client, p
     return record
 
 
+def _record_bytes(record):
+    return json.dumps(record, indent=2, sort_keys=True).encode("ascii") + b"\n"
+
+
 def _write(path, record):
     # never through a link, never over an existing file
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "wb") as f:
-        f.write(json.dumps(record, indent=2, sort_keys=True).encode("ascii") + b"\n")
+        f.write(_record_bytes(record))
 
 
 def _place(source, destination):
@@ -1813,13 +1825,51 @@ def check_signing_keys(subjects, cmdline, usr_record_raw):
             "a TEST key signs only the staging variant: the /usr record says %r, not staging: nothing is signed" % (variant,))
 
 
+def _file_digest(path):
+    """A file's SHA-256 and size, read in pieces: a /usr image may be larger than `read` takes."""
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def production_files(subjects, cmdline, usr_record_raw, name, usr_record, usr, usr_verity):
+    """What the production marker says of the three install inputs that exist before the signing (regalia-kms-3nct):
+    {file name: sha256} of the /usr record (`usr_record_raw`, the bytes the build record names, from the path
+    `usr_record`) and of the two images at `usr` and `usr_verity`, which must be the ones that record names. Refused if a
+    certificate says TEST (`subjects`, as check_signing_keys takes them), if the command line or the record says the set
+    is not the production variant, or if the set's five files, the image `name`'s two included, do not have five names
+    (install-host.sh finds each digest by the file's name)."""
+    values = subjects.values() if isinstance(subjects, dict) else subjects
+    require(not any(says_test(subject) for subject in values),
+            "a TEST key signs no production set: no production marker is written, and nothing is signed")
+    require(not any(_cmdline_key(word) == "regalia.staging" for word in cmdline.split()),
+            "the command line carries regalia.staging: no production marker is written for the staging variant, and nothing is signed")
+    usr_roothash(usr_record_raw)                      # the record's shape, before a field of it is read
+    record = membership.load(usr_record_raw, limit=1024 * 1024)
+    require(record.get("variant") == "production",
+            "the /usr record says %r, not production: no production marker is written, and nothing is signed" % (record.get("variant"),))
+    files = {os.path.basename(usr_record): sha256(usr_record_raw)}
+    for option, path, what, field in (("--usr", usr, "usr.erofs", "erofs"), ("--usr-verity", usr_verity, "usr.verity", "verity")):
+        digest, size = _file_digest(path)
+        require((digest, size) == (record["usr"].get(field + "_sha256"), record["usr"].get(field + "_size")),
+                "%s is not the %s the /usr record names (sha256 %s, %d bytes): nothing is signed" % (option, what, digest, size))
+        files[os.path.basename(path)] = digest
+    require(len(set(files) | {name + ".efi", name + ".signed.json"}) == 5,
+            "the set's five files must have five different names, the marker lists them by name: nothing is signed")
+    return files
+
+
 def sign(inputs, record, keys, source, out_dir, run=subprocess.run, tools=TOOLS, second_record=None, report=None, inventory=None,
-         key_provenance=None, key_fds=None):
+         key_provenance=None, key_fds=None, usr_images=None):
     """_signed, with every key descriptor of `key_fds` closed when it returns: those it read (keyfd.read closes each) and
     those it never reached because a check refused first."""
     unread = dict(key_fds or {})
     try:
-        return _signed(inputs, record, keys, source, out_dir, run, tools, second_record, report, inventory, key_provenance, key_fds, unread)
+        return _signed(inputs, record, keys, source, out_dir, run, tools, second_record, report, inventory, key_provenance, key_fds, unread,
+                       usr_images)
     finally:
         for fd in unread.values():
             try:
@@ -1828,14 +1878,16 @@ def sign(inputs, record, keys, source, out_dir, run=subprocess.run, tools=TOOLS,
                 pass
 
 
-def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, report, inventory, key_provenance, key_fds, unread):
+def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, report, inventory, key_provenance, key_fds, unread,
+            usr_images):
     """Signs the image `record` describes, rebuilt from `inputs`. `second_record` is the same image's record
     from another builder, and must be identical. `keys`: {"initrd" | "system" | "secure_boot": (key file
     or PKCS#11 URI, certificate file)}; with source "fd" the key is None and `key_fds` names each role's descriptor
     (the offline keys, keyfd.py). A descriptor is read only after EVERY check below has passed, right before the first
     signature, and each key's public half must be its certificate's before any tool signs with it (regalia-kms-d9 on
     #353). `key_provenance` ("offline-keys session <ID>", required with source "fd" and only then) goes into the signed
-    record. Writes NAME.efi and NAME.signed.json."""
+    record. Writes NAME.efi and NAME.signed.json; with `usr_images` (the paths of usr.erofs and usr.verity), then
+    NAME.manifest.json, the production marker (production_files)."""
     require(source in KEY_SOURCES, "--key-source is one of %s" % ", ".join(KEY_SOURCES))
     require((source == "fd") == (key_provenance is not None), "offline keys (fd) and only they carry the offline-keys session")
     if key_provenance is not None:
@@ -1889,8 +1941,10 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
                     for role in keys}
         check_signing_keys(subjects, record["cmdline"], checked["usr_record"])
         name, uname = record["name"], record["uname"]
+        files = None if usr_images is None else production_files(subjects, record["cmdline"], checked["usr_record"], name,
+                                                                 inputs["usr_record"], *usr_images)
         os.makedirs(out_dir, exist_ok=True)
-        for path in (os.path.join(out_dir, name + ".efi"), os.path.join(out_dir, name + ".signed.json")):
+        for path in [os.path.join(out_dir, name + suffix) for suffix in (".efi", ".signed.json") + ((".manifest.json",) if files else ())]:
             require(not os.path.lexists(path), "%s already exists: nothing is overwritten" % path)
         # what is about to be signed, shown before any key is touched
         (report or (lambda line: print(line, file=sys.stderr)))(
@@ -1959,6 +2013,10 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
     result = dict(record, signed=dict({"image_sha256": sha256(signed), "pcr_signatures": signatures, "secure_boot_cert_sha256": sha256(certificate)},
                                       **({"key_provenance": key_provenance} if key_provenance else {})))
     _write(os.path.join(out_dir, name + ".signed.json"), result)
+    if files:
+        # last, so a signing that stops part way leaves no marker
+        files.update({name + ".efi": result["signed"]["image_sha256"], name + ".signed.json": sha256(_record_bytes(result))})
+        _write(os.path.join(out_dir, name + ".manifest.json"), {"test_only": False, "variant": "production", "files": files})
     return result
 
 
@@ -2147,6 +2205,9 @@ def main(argv=None):
         c.add_argument("--%s-cert" % role, required=True, help="the key's X.509 certificate (PEM file)")
     c.add_argument("--key-source", default="file", choices=("file", "engine:pkcs11"))
     c.add_argument("--offline-session", metavar="ID", help="with the --*-key-fd options: the offline-keys session ID (32 hex), recorded")
+    c.add_argument("--usr", metavar="FILE", help="a production build's usr.erofs, the one --usr-record names: with --usr-verity, also write "
+                   "NAME.manifest.json, the production marker install-host.sh requires")
+    c.add_argument("--usr-verity", metavar="FILE", help="its hash tree, usr.verity")
     c.add_argument("--initrd-inventory", default=None, help="the reviewed inventory the initrd must match (#198)")
     c = sub.add_parser("verify", help="check a signed image against its record")
     c.add_argument("--image", required=True)
@@ -2204,6 +2265,11 @@ def main(argv=None):
             certs = {role: getattr(args, attr + "_cert") for role, attr in roles}
             unsigned = load_record(read(args.record, 1024 * 1024), signed=False)
             second = load_record(read(args.second_record, 1024 * 1024), signed=False)
+            require((args.usr is None) == (args.usr_verity is None), "give --usr and --usr-verity together: the production marker names both")
+            usr_images = None if args.usr is None else (args.usr, args.usr_verity)
+            if usr_images is None and STAGING_VARIANT_WORD not in unsigned["cmdline"].split():
+                print("NOTE: no production marker will be written (--usr and --usr-verity are not given): install-host.sh installs no "
+                      "production set without one", file=sys.stderr)
             if any(fd is not None for fd in fds.values()):
                 # the offline keys (ADR-0002 D28): all three by descriptor, nothing of a file or a token beside them
                 require(all(fd is not None for fd in fds.values()) and not any(given.values()) and args.key_source == "file",
@@ -2212,13 +2278,16 @@ def main(argv=None):
                 provenance = keyfd.session(args.offline_session)
                 # read by sign() only after every check; each descriptor is closed by it, read or not
                 record = sign(_inputs(args), unsigned, {role: (None, certs[role]) for role in fds}, "fd", args.out, second_record=second,
-                              inventory=args.initrd_inventory, key_provenance=provenance, key_fds=fds)
+                              inventory=args.initrd_inventory, key_provenance=provenance, key_fds=fds, usr_images=usr_images)
             else:
                 require(all(given.values()) and args.offline_session is None, "give --initrd-key, --system-key and --secure-boot-key "
                         "(files or PKCS#11 URIs), or the three --*-key-fd with --offline-session")
                 keys = {role: (given[role], certs[role]) for role in given}
-                record = sign(_inputs(args), unsigned, keys, args.key_source, args.out, second_record=second, inventory=args.initrd_inventory)
+                record = sign(_inputs(args), unsigned, keys, args.key_source, args.out, second_record=second, inventory=args.initrd_inventory,
+                              usr_images=usr_images)
             print("signed %s: image %s" % (record["name"], record["signed"]["image_sha256"]))
+            if usr_images is not None:
+                print("the set's production marker: %s" % os.path.join(args.out, record["name"] + ".manifest.json"))
         elif args.command == "verify":
             require(not (args.print_record_sha256 and args.initrd_inventory is not None),
                     "--print-record-sha256 requires the default initrd inventory used by enrol commit")
