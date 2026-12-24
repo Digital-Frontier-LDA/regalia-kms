@@ -379,13 +379,20 @@ func (site *recoverySite) mark(t *testing.T) shippedMark {
 	return mark
 }
 
-// takeEvents lets the collector take this many more events and then drops every connection that brings one.
-func (site *recoverySite) takeEvents(count int) {
-	var taken atomic.Int64
+// takeThrough lets the collector take the events up to this sequence and drops every connection that brings a later one.
+// It goes by the event and not by a count of requests: a request that a daemon had under way when it stopped can arrive
+// after the next daemon started, and under a count it would use up what the next one may send.
+func (site *recoverySite) takeThrough(last uint64) {
 	var gate interceptor = func(_ http.ResponseWriter, request *http.Request) bool {
-		if request.URL.Path == "/v1/events" && taken.Add(1) > int64(count) {
+		if request.URL.Path != "/v1/events" {
+			return false
+		}
+		body, err := io.ReadAll(request.Body)
+		var event audit.Event
+		if err != nil || json.Unmarshal(body, &event) != nil || event.Sequence > last {
 			panic(http.ErrAbortHandler)
 		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
 		return false
 	}
 	site.intercept.Store(&gate)
@@ -749,7 +756,7 @@ func TestAnInterruptedRecoveryGoesOnFromWhereItStopped(t *testing.T) {
 			site.local(t, history)
 			before := site.events(t)
 			signed := signedBy(site.owner, site.statement(t))
-			site.takeEvents(taken)
+			site.takeThrough(uint64(taken))
 			if err := site.recover(t, signed); !errors.Is(err, errCollectorRecoveryUnfinished) {
 				t.Fatalf("an interrupted recovery = %v, want errCollectorRecoveryUnfinished", err)
 			}
@@ -773,7 +780,7 @@ func TestAnInterruptedRecoveryGoesOnFromWhereItStopped(t *testing.T) {
 		site := newRecoverySite(t, "membership-v5.json")
 		site.local(t, history)
 		statement := site.statement(t)
-		site.takeEvents(1)
+		site.takeThrough(1)
 		if err := site.recover(t, signedBy(site.owner, statement)); !errors.Is(err, errCollectorRecoveryUnfinished) {
 			t.Fatal(err)
 		}
@@ -792,7 +799,7 @@ func TestAnInterruptedRecoveryGoesOnFromWhereItStopped(t *testing.T) {
 		site := newRecoverySite(t, "membership-v5.json")
 		site.local(t, history)
 		signed := signedBy(site.owner, site.statement(t))
-		site.takeEvents(history + 1)
+		site.takeThrough(history + 1)
 		if err := site.recover(t, signed); !errors.Is(err, errCollectorRecoveryUnfinished) {
 			t.Fatal(err)
 		}
@@ -874,15 +881,27 @@ func TestAChangedClientCertificateNeedsTheHandOverNotTheOwner(t *testing.T) {
 	}
 }
 
-// ONE RECORD PER LAG. A restart loop against a collector that takes one event each time adds one record in all.
+// ONE RECORD PER LAG. A restart loop against a collector that takes one event each time adds one record in all, also
+// where the event the last daemon was sending when it stopped arrives only after that, so that the collector is one event
+// further than our mark.
 func TestARestartLoopRecordsTheLagOnce(t *testing.T) {
 	site := newRecoverySite(t, "membership-v5.json")
 	site.run(t, 2)
 	site.local(t, 12)
+	sink, err := auditSinkFor(site.settings)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for attempt := 1; attempt <= 10; attempt++ {
-		site.takeEvents(1)
+		next := uint64(2 + attempt)
+		site.takeThrough(next)
+		if attempt%2 == 0 {
+			if err := sink.Send(t.Context(), site.events(t)[next-1]); err != nil {
+				t.Fatalf("event %d, late from the last daemon: %v", next, err)
+			}
+		}
 		recorder := site.mustStart(t)
-		waitUntilShipped(t, recorder, uint64(2+attempt))
+		waitUntilShipped(t, recorder, next)
 		if err := recorder.Close(); err != nil {
 			t.Fatal(err)
 		}
