@@ -334,7 +334,7 @@ func TestALongLagIsNotReadyUntilItHasShipped(t *testing.T) {
 func TestAnUnfinishedRecoveryIsNotOrdinaryLag(t *testing.T) {
 	digests := RecordDigests{Registry: "r", Policy: "p", RBAC: "b"}
 	path, _ := reconcileJournal(t, 3)
-	if err := AuthorizeCollectorRecovery(path, digests, json.RawMessage(`{"recovery":{}}`)); err != nil {
+	if err := AuthorizeCollectorRecovery(path, digests, json.RawMessage(`{"recovery":{"collector_sequence":0}}`)); err != nil {
 		t.Fatal(err)
 	}
 	events, err := Verify(path)
@@ -361,6 +361,103 @@ func TestAnUnfinishedRecoveryIsNotOrdinaryLag(t *testing.T) {
 	}
 	if err := FinishCollectorRecovery(t.Context(), path, collector, "sitea", digests); err != nil || len(collector.held) != 5 {
 		t.Fatalf("finishing it again: %v, and the collector holds %d", err, len(collector.held))
+	}
+}
+
+// WHATEVER FOLLOWS THE AUTHORIZATION, the recovery is unfinished until collector-recovered does: a record another offline
+// command adds does not turn it into ordinary lag, and does not stop it from being finished.
+func TestLaterRecordsDoNotLiftAnUnfinishedRecovery(t *testing.T) {
+	digests := RecordDigests{Registry: "r", Policy: "p", RBAC: "b"}
+	path, _ := reconcileJournal(t, 3)
+	if err := AuthorizeCollectorRecovery(path, digests, json.RawMessage(`{"recovery":{"collector_sequence":0}}`)); err != nil {
+		t.Fatal(err)
+	}
+	another := func() {
+		t.Helper()
+		if err := appendRecoveryRecord(path, "op", "ok", digests, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	another()
+	another()
+	events, err := Verify(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := &scriptedCollector{}
+	for held := 0; held <= 6; held++ {
+		collector.held = events[:held:held]
+		if err := ReconcileContinuity(t.Context(), path, collector, "sitea"); err == nil || !strings.Contains(err.Error(), "authorized at event 4 and is not finished") {
+			t.Errorf("the collector holds %d of 6: %v", held, err)
+		}
+		if found, err := RecordCatchUp(t.Context(), path, collector, "sitea", digests); err == nil {
+			t.Fatalf("the collector holds %d of 6, and the daemon's step took it for ordinary lag: %+v", held, found)
+		}
+	}
+	collector.held = events[:1:1]
+	if err := FinishCollectorRecovery(t.Context(), path, collector, "sitea", digests); err != nil {
+		t.Fatal(err)
+	}
+	if last := collector.held[len(collector.held)-1]; len(collector.held) != 7 || last.Operation != CollectorRecoveredOperation {
+		t.Fatalf("the collector holds %d events, the last one %q", len(collector.held), last.Operation)
+	}
+	another()
+	if err := ReconcileContinuity(t.Context(), path, collector, "sitea"); err != nil {
+		t.Fatalf("a finished recovery is refused after a later record: %v", err)
+	}
+	if err := FinishCollectorRecovery(t.Context(), path, collector, "sitea", digests); err == nil || len(collector.held) != 7 {
+		t.Fatalf("a finished recovery sent what came after it: %v, and the collector holds %d", err, len(collector.held))
+	}
+}
+
+// THE FLOOR OF A RECOVERY. Nothing is sent to a collector that ends before the position the owner signed or, once it
+// confirmed the authorization, before anything it confirmed.
+func TestARecoverySendsNothingBelowItsFloor(t *testing.T) {
+	digests := RecordDigests{Registry: "r", Policy: "p", RBAC: "b"}
+	const signed = 2 // of a journal of 3; the authorization is event 4 and collector-recovered event 5
+	for _, row := range []struct {
+		name         string
+		marked, held int
+		ended        bool
+		refused      bool
+	}{
+		{"at the signed position", 3, 2, false, false},
+		{"below the signed position", 3, 1, false, true},
+		{"it confirmed the authorization and lost it", 4, 3, false, true},
+		{"the closing record never arrived", 4, 4, true, false},
+		{"it confirmed the closing record and lost it", 5, 4, true, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			path, _ := reconcileJournal(t, 3)
+			statement := json.RawMessage(fmt.Sprintf(`{"recovery":{"collector_sequence":%d}}`, signed))
+			if err := AuthorizeCollectorRecovery(path, digests, statement); err != nil {
+				t.Fatal(err)
+			}
+			if row.ended {
+				if err := appendRecoveryRecord(path, CollectorRecoveredOperation, "complete", digests, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			events, err := Verify(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			markShipped(t, path, events, row.marked, "")
+			collector := &scriptedCollector{held: events[:row.held:row.held]}
+			err = FinishCollectorRecovery(t.Context(), path, collector, "sitea", digests)
+			if !row.refused {
+				if err != nil || len(collector.held) != 5 {
+					t.Fatalf("got %v, and the collector holds %d, want 5", err, len(collector.held))
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "it lost events again") || len(collector.held) != row.held {
+				t.Fatalf("got %v, and the collector holds %d, want a refusal and %d", err, len(collector.held), row.held)
+			}
+			if after, err := Verify(path); err != nil || len(after) != len(events) {
+				t.Fatalf("the refusal wrote to the journal: %d events, %v", len(after), err)
+			}
+		})
 	}
 }
 

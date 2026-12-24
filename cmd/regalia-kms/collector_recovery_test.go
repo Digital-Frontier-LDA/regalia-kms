@@ -379,6 +379,18 @@ func (site *recoverySite) mark(t *testing.T) shippedMark {
 	return mark
 }
 
+// eventIn is the event a request brings; the collector can still read it afterwards.
+func eventIn(request *http.Request) (audit.Event, error) {
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		return audit.Event{}, err
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	var event audit.Event
+	err = json.Unmarshal(body, &event)
+	return event, err
+}
+
 // takeThrough lets the collector take the events up to this sequence and drops every connection that brings a later one.
 // It goes by the event and not by a count of requests: a request that a daemon had under way when it stopped can arrive
 // after the next daemon started, and under a count it would use up what the next one may send.
@@ -387,12 +399,9 @@ func (site *recoverySite) takeThrough(last uint64) {
 		if request.URL.Path != "/v1/events" {
 			return false
 		}
-		body, err := io.ReadAll(request.Body)
-		var event audit.Event
-		if err != nil || json.Unmarshal(body, &event) != nil || event.Sequence > last {
+		if event, err := eventIn(request); err != nil || event.Sequence > last {
 			panic(http.ErrAbortHandler)
 		}
-		request.Body = io.NopCloser(bytes.NewReader(body))
 		return false
 	}
 	site.intercept.Store(&gate)
@@ -807,6 +816,150 @@ func TestAnInterruptedRecoveryGoesOnFromWhereItStopped(t *testing.T) {
 		site.restoreCollector(t, nil)
 		site.recoveryRefused(t, "it lost events again", signed)
 	})
+}
+
+// A FINISHED STATEMENT IS SPENT. What the collector loses after the recovery is another loss, also when it is only the
+// recovery's own last record: the old file does not lift it, within its hour or after it, and a new statement does.
+func TestAFinishedStatementDoesNotLiftALaterLoss(t *testing.T) {
+	const history = 3
+	for _, held := range []int{1, history, history + 1} {
+		t.Run(fmt.Sprintf("the collector holds %d of %d", held, history+2), func(t *testing.T) {
+			site := newRecoverySite(t, "membership-v5.json")
+			site.local(t, history)
+			signed := signedBy(site.owner, site.statement(t))
+			if err := site.recover(t, signed); err != nil {
+				t.Fatal(err)
+			}
+			finished := site.events(t)
+			site.restoreCollector(t, finished[:held])
+			site.startRefused(t, "a mark ahead of the collector")
+			for _, now := range []time.Time{time.Now(), time.Now().Add(48 * time.Hour)} {
+				site.refused(t, "it lost events again", func() error { return site.recoverAt(t, signed, now) })
+			}
+			again := signedBy(site.owner, site.statement(t))
+			if err := site.recover(t, again); err != nil {
+				t.Fatalf("a new statement for the later loss was refused: %v", err)
+			}
+			site.recovered(t, finished, again)
+		})
+	}
+}
+
+// A COLLECTOR THAT LOSES EVENTS DURING THE RECOVERY, after it confirmed the authorization, is not filled again under the same
+// statement: neither by the command that is running nor by the next one.
+func TestACollectorThatLosesEventsDuringTheRecoveryIsNotFilledAgain(t *testing.T) {
+	const history = 4
+	for _, held := range []int{0, history} {
+		t.Run(fmt.Sprintf("down to %d", held), func(t *testing.T) {
+			site := newRecoverySite(t, "membership-v5.json")
+			site.local(t, history)
+			signed := signedBy(site.owner, site.statement(t))
+			honest, honestDir := site.collector.Load(), site.collectorDir
+			site.restoreCollector(t, site.events(t)[:held])
+			lost, lostDir := site.collector.Load(), site.collectorDir
+			site.collector.Store(honest)
+			site.collectorDir = honestDir
+
+			// Once the collector holds the authorization, the command asks for its position to confirm that, and again
+			// before it sends the closing record. The loss falls between the two.
+			var authorized atomic.Bool
+			var asked atomic.Int64
+			var gate interceptor = func(_ http.ResponseWriter, request *http.Request) bool {
+				switch request.URL.Path {
+				case "/v1/events":
+					if event, err := eventIn(request); err == nil && event.Sequence == history+1 {
+						authorized.Store(true)
+					}
+				case "/v1/stream-position":
+					if authorized.Load() && asked.Add(1) == 2 {
+						site.collector.Store(lost)
+					}
+				}
+				return false
+			}
+			site.intercept.Store(&gate)
+			err := site.recover(t, signed)
+			site.takeAll()
+			site.collectorDir = lostDir
+			if !errors.Is(err, errCollectorRecoveryUnfinished) || !strings.Contains(err.Error(), "it lost events again") {
+				t.Fatalf("got %v, want an unfinished recovery that says the collector lost events again", err)
+			}
+			if now := bytes.Count(site.copyHeld(t), []byte("\n")); now != held {
+				t.Fatalf("the collector that lost its events holds %d, want the %d it was left with", now, held)
+			}
+			site.recoveryRefused(t, "it lost events again", signed)
+			before := site.events(t)
+			again := signedBy(site.owner, site.statement(t))
+			if err := site.recover(t, again); err != nil {
+				t.Fatalf("a new statement for the later loss was refused: %v", err)
+			}
+			site.recovered(t, before, again)
+		})
+	}
+}
+
+// ANOTHER OFFLINE COMMAND DOES NOT LIFT AN UNFINISHED RECOVERY. The Cosmos sequence recovery also runs with the daemon
+// stopped and adds its own record, refused or not, so the journal no longer ends with the authorization. The daemon stays
+// out all the same, and the same file still finishes the recovery.
+func TestACosmosRecoveryDoesNotLiftAnUnfinishedCollectorRecovery(t *testing.T) {
+	const history = 4
+	site := newRecoverySite(t, "membership-v5.json")
+	site.local(t, history)
+	signed := signedBy(site.owner, site.statement(t))
+	site.takeThrough(2)
+	if err := site.recover(t, signed); !errors.Is(err, errCollectorRecoveryUnfinished) {
+		t.Fatalf("got %v, want an unfinished recovery", err)
+	}
+	site.takeAll()
+
+	drill := newSequenceDrill(t)
+	drill.statePath, drill.auditPath, drill.now = site.statePath, site.settings.AuditJournalPath, time.Now()
+	cosmosRecovery := func(sequence int) {
+		t.Helper()
+		_, err := drill.recover(sequenceRecoveryInput{
+			ObjectID: "wallet", ChainID: drill.tx.ChainID, AccountNumber: drill.tx.AccountNumber,
+			ObservedNext: 7, ObservedHeight: 1000, Source: policy.SequenceObservationAccountQuery,
+			Operator: "drill-operator", FailedRequestID: drill.requestID(),
+		})
+		if !errors.Is(err, policy.ErrSequenceRecovery) {
+			t.Fatalf("the Cosmos recovery with nothing to recover = %v, want policy.ErrSequenceRecovery", err)
+		}
+		if events := site.events(t); len(events) != sequence || events[sequence-1].Operation != sequenceRecoveryOperation {
+			t.Fatalf("the journal holds %d events, want the Cosmos recovery's record at %d", len(events), sequence)
+		}
+	}
+	cosmosRecovery(history + 2)
+	before := site.events(t)
+	site.startRefused(t, "was authorized at event 5 and is not finished")
+
+	if err := site.recoverAt(t, signed, time.Now().Add(48*time.Hour)); err != nil {
+		t.Fatalf("the same file did not finish the recovery: %v", err)
+	}
+	events := site.events(t)
+	if len(events) != history+3 || events[history+1].Hash != before[history+1].Hash || events[history+2].Operation != "collector-recovered" {
+		t.Fatalf("the journal holds %d events, want the %d before and collector-recovered", len(events), len(before))
+	}
+	var ended struct {
+		AuthorizationSequence uint64 `json:"authorization_sequence"`
+	}
+	if err := json.Unmarshal(events[history+2].Detail, &ended); err != nil || ended.AuthorizationSequence != history+1 {
+		t.Fatalf("collector-recovered closes event %d (%v), want the authorization at %d", ended.AuthorizationSequence, err, history+1)
+	}
+	if mark := site.mark(t); mark.Sequence != history+3 {
+		t.Fatalf("the .shipped mark is at %d, want %d", mark.Sequence, history+3)
+	}
+
+	// Finished: the next Cosmos record is ordinary lag, and the file is good for nothing.
+	cosmosRecovery(history + 4)
+	site.recoveryRefused(t, "no statement is needed", signed)
+	waitUntilShipped(t, site.mustStart(t), history+5)
+	journal, err := os.ReadFile(site.settings.AuditJournalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(site.copyHeld(t), journal) {
+		t.Fatal("the collector's copy is not the journal")
+	}
 }
 
 // THE COLLECTOR'S CERTIFICATE IS PINNED for the whole step: another one in the middle of the sending gets nothing more, and
