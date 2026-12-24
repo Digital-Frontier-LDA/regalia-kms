@@ -191,6 +191,45 @@ class TheMarker(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, "a marker that says production beside a TEST certificate passed: %r" % (subject,))
                 self.assertIn("contradicts itself", proc.stdout + proc.stderr)
 
+    # test_certificates in a shape that is not a map of strings: the subjects in it cannot be judged. The first four
+    # hold the TEST certificates' own subjects, so a check that skips the shape misses a TEST set
+    NOT_A_MAP_OF_STRINGS = (
+        list(TEST_SUBJECTS.values()),
+        TEST_SUBJECTS["keys/TEST-secure-boot.crt"],
+        {name: {"subject": subject} for name, subject in TEST_SUBJECTS.items()},
+        {"keys/TEST-initrd.crt": "CN=regalia-kms initrd key", "keys/TEST-system.crt": [TEST_SUBJECTS["keys/TEST-system.crt"]]},
+        {"keys/TEST-secure-boot.crt": None},
+        {"keys/TEST-secure-boot.crt": 5},
+        [], "", 0, False, True,
+    )
+
+    def test_a_production_marker_whose_test_certificates_is_not_a_map_of_strings_is_malformed(self):
+        # present and not null, but a list, a string, a nested map, ...: never skipped, never read as production
+        for subjects in self.NOT_A_MAP_OF_STRINGS:
+            with self.subTest(subjects=subjects):
+                proc = self.check(json.dumps({"test_only": False, "test_certificates": subjects}))
+                shown = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, "a malformed test_certificates was read as production: %r" % (subjects,))
+                self.assertIn("malformed", shown)
+                self.assertIn("nothing was written", shown)
+
+    def test_a_test_marker_whose_test_certificates_is_not_a_map_of_strings_is_malformed(self):
+        # the same rule on the TEST set's side, with the staging flag given
+        for subjects in self.NOT_A_MAP_OF_STRINGS:
+            with self.subTest(subjects=subjects):
+                proc = self.check(json.dumps({"test_only": True, "test_certificates": subjects}), staging=1)
+                shown = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, "a TEST set with a malformed test_certificates passed: %r" % (subjects,))
+                self.assertIn("malformed", shown)
+                self.assertIn("nothing was written", shown)
+
+    def test_a_production_marker_with_no_test_certificates_or_null_passes(self):
+        # a production set has no TEST certificate to name: the key missing, or null, is not a malformed marker
+        for doc in ({"test_only": False}, {"test_only": False, "test_certificates": None}):
+            with self.subTest(doc=doc):
+                proc = self.check(json.dumps(doc))
+                self.assertEqual(proc.returncode, 0, "a production set was refused: %s" % (proc.stdout + proc.stderr))
+
     def test_escaped_backslashes_and_escaped_commas_in_subjects(self):
         # an even number of backslashes leaves the comma as an attribute separator (e.g. O=staging\\,CN=TEST ...);
         # an odd number escapes the comma so it stays inside the attribute value

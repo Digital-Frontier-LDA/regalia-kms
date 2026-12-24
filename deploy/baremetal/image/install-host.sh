@@ -191,7 +191,7 @@ MANIFEST="$SNAP/manifest.json"
 # whatever its case, the same judgement uki.py's says_test makes); such a set installs only with
 # --staging, the staging run's explicit word. A production set's marker says "test_only": false, and a marker that
 # says production beside a TEST certificate, or beside a variant that is not production, contradicts itself and is
-# refused. A marker that is missing, unreadable or malformed is never read
+# refused. A marker that is missing, unreadable or malformed (a test_certificates not a map of strings) is never read
 # as production: the TEST set is the one thing a production install must not take. The files' names say nothing —
 # the marker's content decides ($1 the manifest, $2 the --staging flag as 0 or 1); the files themselves are held
 # to the marker's digests by set_bind, below
@@ -242,13 +242,13 @@ if test_only and sys.argv[2] != "1":
     sys.exit("the set's marker says test_only (the TEST set, the staging build's): it installs only with --staging, the staging run's explicit word; this install has none, and nothing was written")
 if not test_only and sys.argv[2] == "1":
     sys.exit("the set's marker says production (test_only is false), but this install says staging (--staging): they must agree, and nothing was written")
-if test_only:
-    named = manifest.get("test_certificates")
-    if not (isinstance(named, dict) and named and all(isinstance(s, str) and says_test(s) for s in named.values())):
-        sys.exit("the set's marker says test_only but does not name its TEST certificates (test_certificates must be a non-empty map whose subjects all say TEST in their CN): the marker is malformed, and nothing was written")
+named = manifest.get("test_certificates")
+if named is not None and not (isinstance(named, dict) and all(isinstance(s, str) for s in named.values())):
+    sys.exit("the set's marker is malformed: its test_certificates is not a map whose values are all strings, so whether it names TEST certificates cannot be judged; a malformed marker is never read as production, and nothing was written")
+if test_only and not (named and all(says_test(s) for s in named.values())):
+    sys.exit("the set's marker says test_only but does not name its TEST certificates (test_certificates must be a non-empty map whose subjects all say TEST in their CN): the marker is malformed, and nothing was written")
 if not test_only:
-    named = manifest.get("test_certificates")
-    if isinstance(named, dict) and any(says_test(s) for s in named.values()):
+    if named and any(says_test(s) for s in named.values()):
         sys.exit("the set's marker says production (test_only is false) but names a TEST certificate (its CN says TEST): it contradicts itself, and nothing was written")
     variant = manifest.get("variant")
     if variant is not None and variant != "production":
