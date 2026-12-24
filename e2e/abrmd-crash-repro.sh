@@ -2,6 +2,11 @@
 # abrmd-crash-repro.sh: provoke tpm2-abrmd's abort (GLib ghash.c, g_hash_table_remove_node, nnodes > 0) on software TPMs,
 # and keep a core and a backtrace of it (regalia-kms-2xa2). A tool to run by hand on a Linux host; no CI job runs it.
 #
+# IT NEEDS UBUNTU'S BROKER TO MEAN ANYTHING: the abort was seen with ubuntu-26.04's tpm2-abrmd package and the GLib it runs with.
+# Another distribution's or a self-built broker is another binary with another GLib: a run without a crash there says nothing
+# about the runner's, and a crash there may be another one. The run prints the versions it had (versions.txt). In CI, the
+# three-node fixture itself prints the stack of a broker that dies (e2e/lib/threenode.py, _abrmd_stack), with no core kept.
+#
 # WHAT IT DOES: ${BROKERS} independent sets, each one swtpm, one private dbus-daemon and one tpm2-abrmd in front of the swtpm,
 # as the three-node fixture gives each of its nodes (e2e/lib/threenode.py). Each broker is then hammered for DURATION
 # seconds with BURSTS of short-lived tpm2_* clients. Each client opens a connection, runs one command and closes it.
