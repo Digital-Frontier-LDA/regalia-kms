@@ -43,12 +43,15 @@ func TestProfileIsTheSignedTopologys(t *testing.T) {
 		{map[string]any{"schema": membership.SchemaV4}, membership.ProfileMultiNode},
 		{map[string]any{"schema": membership.SchemaV5, "topology": map[string]any{"profile": "multi-node"}}, membership.ProfileMultiNode},
 		{map[string]any{"schema": membership.SchemaV5, "topology": map[string]any{"profile": "single-node"}}, membership.ProfileSingleNode},
+		{map[string]any{"schema": "regalia.membership/v6", "topology": map[string]any{"profile": "multi-node"}}, membership.ProfileMultiNode},
+		{map[string]any{"schema": "regalia.membership/v6", "topology": map[string]any{"profile": "single-node"}}, membership.ProfileSingleNode},
 	} {
 		if got, err := membership.Profile(c.manifest); err != nil || got != c.want {
 			t.Fatalf("Profile(%v) = %q, %v", c.manifest, got, err)
 		}
 	}
-	for _, bad := range []map[string]any{nil, {"schema": membership.SchemaV5}, {"schema": membership.SchemaV5, "topology": "single-node"}} {
+	for _, bad := range []map[string]any{nil, {"schema": membership.SchemaV5}, {"schema": membership.SchemaV5, "topology": "single-node"},
+		{"schema": "regalia.membership/v6"}} {
 		if _, err := membership.Profile(bad); err == nil {
 			t.Fatalf("Profile(%v) read a profile", bad)
 		}

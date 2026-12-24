@@ -902,6 +902,15 @@ class EnrolledMeasurements(Case):
         self.assertEqual(measurements.transition(self.bootstrap, updated, emergency=True), "replace-without-overlap")
         self.assertEqual(self.load("TEST-measurements.json"), self.bootstrap)
 
+    def test_a_v6_tip_is_finalized_as_a_v5_one(self):
+        from tests.test_baremetal_membership_v6 import SCHEMA_V6, volume
+
+        under_v5 = self.finalize(self.signed_record())
+        self.tip = dict(self.tip, schema=SCHEMA_V6, nodes=[dict(self.node, root_volume=volume(0))])
+        self.chain = [self.sign_manifest(self.tip)]
+        record = self.signed_record(dict(self.entry, manifest_digest=membership.digest(self.tip)))
+        self.assertEqual(self.finalize(record), under_v5)
+
     def verify_boot_quote(self, verifier, epoch, entry):
         nonce = verifier.nonce(NODE)
         expected = attest.values(entry, "initrd")
