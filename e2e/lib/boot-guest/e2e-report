@@ -93,11 +93,12 @@ restarts="$(systemctl show -P NRestarts prometheus-node-exporter.service 2>/dev/
 journal="$(journalctl -b -u prometheus-node-exporter.service -o cat --no-pager 2>/dev/null | tail -8 | tr '\n' '|' | cut -c1-800)"
 echo "REGALIA-E2E-EXPORTER unit=$(systemctl show -P ActiveState prometheus-node-exporter.service 2>/dev/null)/$(systemctl show -P SubState prometheus-node-exporter.service 2>/dev/null)/$(systemctl show -P ConditionResult prometheus-node-exporter.service 2>/dev/null || echo none) result=$(systemctl show -P Result prometheus-node-exporter.service 2>/dev/null || echo none) restarts=${restarts:-none}" > /dev/console
 echo "REGALIA-E2E-EXPORTER journal=${journal:-none}" > /dev/console
-# its listener, MEASURED (ss -ltnp, every address, not derived from the file's presence): 9100 on the address the
-# per-host ARGS configure (only) when configured; nothing at all when the unit skipped (a package-default start
-# would show the wildcard address, not 127.0.0.1). Also: the dangling /etc link (its target absent) and the
-# unconfigured host's health (the settled is-system-running comes from the probe's line, after the report)
-listen="$(ss -ltnp 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
+# its listener, MEASURED (ss -ltnp, every address except regalia-kms's own socket identified by its process field,
+# not by port alone): 9100 on the address the per-host ARGS configure (only) when configured; nothing at all when
+# the unit skipped (a package-default start would show the wildcard address, not 127.0.0.1, and any other
+# unexpected listener still appears). Also: the dangling /etc link (its target absent) and the unconfigured
+# host's health (the settled is-system-running comes from the probe's line, after the report)
+listen="$(ss -ltnp 2>/dev/null | awk 'NR>1 && !(NF==6 && $6 ~ /^users:\(\("regalia-kms",pid=[0-9]+,fd=[0-9]+\)(,\("regalia-kms",pid=[0-9]+,fd=[0-9]+\))*\)$/) {print $4}' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
 listen="$(printf '%s' "$listen" | tr '\n' ' ' | sed 's/ $//')"
 [ -z "$listen" ] && listen=none
 etclink="$(readlink /etc/default/prometheus-node-exporter 2>/dev/null || echo none)"
@@ -248,6 +249,12 @@ echo "REGALIA-E2E-KMSUNIT dropins=$(systemctl show -P DropInPaths regalia-kms.se
 # /sysroot/var, kept across switch-root, and the boot's first line naming the real root's var.mount, if any
 initrdvar="$(journalctl -b -o cat --no-pager 2>/dev/null | grep -m1 -o 'Mounted sysroot-var.mount.*' | tr -s ' ' | cut -c1-120)"
 echo "REGALIA-E2E-VARMOUNT initrd=${initrdvar:-none}" > /dev/console
+# whose /var data is mounted (regalia-kms-8uuc): a marker file the test writes inside each plant's LUKS data segment
+# (lib/regalia-e2e-owner, "attacker-plant"); the real /var never carries it, so a real-rooted boot reports "none"
+# (as does a mount that never got a filesystem, the header copied and the data noise).
+owner="$(cat /var/lib/regalia-e2e-owner 2>/dev/null | tr -d '\n')"
+[ -n "$owner" ] || owner=none
+echo "REGALIA-E2E-VAROWNER $owner" > /dev/console
 # These are the three Regalia services installed in the initrd. Read their
 # retained current-boot journal because their unit objects are gone after switch-root.
 for u in regalia-boot-render regalia-wg-boot regalia-unlock; do
@@ -274,13 +281,93 @@ for comm in /proc/[0-9]*/comm; do
 done
 echo "REGALIA-E2E-CHRONYD confined=${chronyd:-none}" > /dev/console
 echo "REGALIA-E2E-APPARMOR enabled=$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo absent) regalia-kms=${profile:-none} etc-passwd=$(test -s /etc/passwd && echo present || echo absent)" > /dev/console
+# THE KMS IS SERVING (regalia-kms-srke.1): the daemon read its configuration (and the custody manifest it names)
+# through /etc's link to /var, and is still running AFTER it bound. Measured, not assumed: its unit's state (a
+# refused configuration read leaves it in a restart loop, never "running"), the listener it holds (ss), a live
+# GET /v1/health/live on that listener (the daemon's own word: a loopback answer needs no TLS), and the boot
+# journal's AppArmor lines for the profile, grepped as the profile's own header greps them: nothing the profile
+# refused. The unit's start job completes when the main process is exec'd, not when it has bound, so the listener
+# is polled a few times (bounded: a daemon that will not bind is not waited out)
+kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
+kms_listen="$(ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]*:8443$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+i=0
+while [ "$i" -lt 5 ]; do
+  case "$kms_state" in active/*) ;; *) break ;; esac
+  [ -n "$kms_listen" ] && break
+  sleep 1
+  kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
+  kms_listen="$(ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -oE '[^ ]*:8443$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  i=$((i+1))
+done
+[ -z "$kms_listen" ] && kms_listen=none
+kms_live="$(python3 -I - "${kms_listen%% *}" <<'PYEOF' 2>&1 | tr '\n' ' ' | cut -c1-200
+import socket, sys
+listen = sys.argv[1]
+if listen == "none":
+    print("refused no-listener"); raise SystemExit
+host, _, port = listen.rpartition(":")
+try:
+    sock = socket.create_connection((host, int(port)), timeout=3)
+except OSError as e:
+    print("refused %s: %s" % (type(e).__name__, e)); raise SystemExit
+try:
+    sock.sendall(b"GET /v1/health/live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+finally:
+    sock.close()
+head, _, body = data.partition(b"\r\n\r\n")
+code = head.split(b" ", 2)[1].decode() if head.startswith(b"HTTP") else "?"
+print("ok %s %s" % (code, body.strip().decode(errors="replace")))
+PYEOF
+)"
+kms_state="$(systemctl show -P ActiveState regalia-kms.service 2>/dev/null)/$(systemctl show -P SubState regalia-kms.service 2>/dev/null)"
+kms_restarts="$(systemctl show -P NRestarts regalia-kms.service 2>/dev/null || echo none)"
+kms_denied="$(journalctl -b -o cat --no-pager 2>/dev/null | grep 'apparmor="DENIED"' | grep 'profile="regalia-kms"' | wc -l | tr -d ' ')"
+echo "REGALIA-E2E-KMS state=$kms_state restarts=${kms_restarts:-none} listen=$kms_listen probe=$kms_live" > /dev/console
+echo "REGALIA-E2E-KMS denied=${kms_denied:-0}" > /dev/console
 # What is left, on the running host, of what opened the root volume. MEASURED: nothing that names the
 # key file. The unit the initrd generated is not loaded after switch-root (LoadState=not-found) and
 # /run/systemd/generator holds the real root's units only. A probe on the running host cannot read
 # the initrd's crypttab entry from systemd; it has to read the initrd image.
-echo "REGALIA-E2E-ATTACH unit: $(systemctl show 'systemd-cryptsetup@root.service' -p LoadState,ActiveState,FragmentPath,ExecStart 2>&1 | tr -s ' \n' ' ' | cut -c1-400)" > /dev/console
+echo "REGALIA-E2E-ATTACH unit: $(systemctl show 'systemd-cryptsetup@root.service' -p LoadState,ActiveState,FragmentPath,SourcePath,ExecStart 2>&1 | tr -s ' \n' ' ' | cut -c1-400)" > /dev/console
 echo "REGALIA-E2E-ATTACH generator: $(ls /run/systemd/generator /run/systemd/generator.late 2>&1 | tr -s ' \n' ' ' | cut -c1-300)" > /dev/console
 echo "REGALIA-E2E-ATTACH dm: $(dmsetup table root 2>&1 | cut -d' ' -f1-4) crypttab-in-root: $(test -e /etc/crypttab && echo present || echo absent)" > /dev/console
+if [ -f /run/regalia-root-device ]; then
+    echo "REGALIA-E2E-ROOT-PIN $(tr '\n' ' ' < /run/regalia-root-device)" > /dev/console
+else
+    echo "REGALIA-E2E-ROOT-PIN absent" > /dev/console
+fi
+verify_journal="$(journalctl -b -u regalia-root-verify.service -o cat --no-pager 2>/dev/null | grep -m1 'verified root mapping' || true)"
+if [ -n "$verify_journal" ]; then
+    echo "REGALIA-E2E-ROOT-VERIFY $verify_journal" > /dev/console
+else
+    echo "REGALIA-E2E-ROOT-VERIFY absent" > /dev/console
+fi
+dm=none; slaves=""
+if [ -e /dev/mapper/root ]; then
+    dm="$(basename "$(readlink -f /dev/mapper/root)")"
+    for s in "/sys/block/$dm/slaves/"*; do
+        [ -e "$s" ] || continue
+        sname="$(basename "$s")"
+        srdev="$(cat "$s/dev" 2>/dev/null || echo unknown)"
+        slaves="${slaves:+$slaves,}$sname($srdev)"
+    done
+fi
+echo "REGALIA-E2E-ROOT-SLAVES dm=$dm slaves=${slaves:-none}" > /dev/console
+# every block device that carries the pinned UUID, each read from its own superblock (blkid -p): /dev/disk/by-uuid has one
+# link however many disks share the UUID (boot 7b)
+root_uuid="$(sed -n 's|^device=/dev/disk/by-uuid/||p' /run/regalia-root-device 2>/dev/null)"
+holders=""
+for b in /sys/class/block/*; do
+    [ -n "$root_uuid" ] && [ "$(blkid -p -s UUID -o value "/dev/${b##*/}" 2>/dev/null)" = "$root_uuid" ] || continue
+    holders="${holders:+$holders,}${b##*/}($(cat "$b/dev" 2>/dev/null || echo unknown))"
+done
+echo "REGALIA-E2E-ROOT-UUID-HOLDERS ${holders:-none}" > /dev/console
 echo "REGALIA-E2E-CMDLINE $(cat /proc/cmdline)" > /dev/console
 # the PCRs once booted: PCR 11 is the image's booted-phase value; PCR 12 should be what the stub left. Read only
 # once systemd-pcrphase.service has measured `ready` (#310: a read before it is the sysinit value, one phase

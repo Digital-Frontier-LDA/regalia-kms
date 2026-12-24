@@ -822,11 +822,16 @@ def fingerprint(root_key):
 
 
 def sole_node_replacement(envelopes, root_key, node_id):
-    """regalia-kms-dx7.19: the node `node_id` replaces when the chain's LAST manifest is the first to name it and is a
-    single-node chain's replacement after the owner's revocation (replacement.check_sole_node_replacement): the
-    manifest before it revoked the only live node of the one before that as REVOKED_STOLEN, and this one, root-signed,
-    enrols `node_id` in its place. None for any other chain: a gap epoch between, or a later tip, which may already
-    carry heartbeats, stays on the usual rules. A chain that looks like one and breaks the rules is refused."""
+    """regalia-kms-dx7.19, regalia-kms-0ws: the node `node_id` replaces when the chain's LAST manifest is the first to
+    name it and is a single-node chain's replacement: either
+      * one-step root-signed replacement (docs/design/single-node.md 4.1, replacement._check_replacement): the manifest
+        before it has one live node, and this one, root-signed, moves it to a terminal state and enrols `node_id` in its
+        place; or
+      * two-step replacement after the owner's revocation (replacement.check_sole_node_replacement): the manifest before
+        it revoked the only live node of the one before that as REVOKED_STOLEN, and this one, root-signed, enrols
+        `node_id` in its place.
+    None for any other chain: a gap epoch between, or a later tip, which may already carry heartbeats, stays on the usual
+    rules. A chain that looks like one and breaks the rules is refused."""
     from deploy.baremetal import replacement
     manifests, current = [], None
     for envelope in envelopes:
@@ -834,13 +839,28 @@ def sole_node_replacement(envelopes, root_key, node_id):
         manifests.append(current)
         if node_id in membership.validate(current):
             break
-    if len(manifests) != len(envelopes) or len(manifests) < 3 or node_id not in membership.validate(manifests[-1]):
+    if len(manifests) != len(envelopes) or len(manifests) < 2 or node_id not in membership.validate(manifests[-1]):
         return None
-    before, revoked, candidate = manifests[-3:]
-    if any(m.get("topology", {}).get("profile") != membership.SINGLE_NODE for m in (before, revoked, candidate)):
+    previous, candidate = manifests[-2], manifests[-1]
+    if any(m.get("topology", {}).get("profile") != membership.SINGLE_NODE for m in (previous, candidate)):
+        return None
+    prev_nodes = membership.validate(previous)
+    live = [n for n, entry in prev_nodes.items() if entry["state"] not in replacement.TERMINAL]
+    if len(live) == 1:
+        if membership.validate(candidate).get(live[0], {}).get("state") not in replacement.TERMINAL:
+            return None
+        try:
+            replacement._check_replacement(previous, candidate, live[0], node_id, policy_version_may_change=True)
+        except membership.Refused as refusal:
+            raise Refused("the replacement of %s by %s is refused: %s" % (live[0], node_id, refusal))
+        return live[0]
+    if len(manifests) < 3:
+        return None
+    before, revoked = manifests[-3], previous
+    if before.get("topology", {}).get("profile") != membership.SINGLE_NODE:
         return None
     live = [n for n, entry in membership.validate(before).items() if entry["state"] not in replacement.TERMINAL]
-    if len(live) != 1 or membership.validate(revoked).get(live[0], {}).get("state") != "REVOKED_STOLEN":
+    if len(live) != 1 or prev_nodes.get(live[0], {}).get("state") != "REVOKED_STOLEN":
         return None
     try:
         replacement.check_sole_node_replacement(before, revoked, candidate, live[0], node_id)
@@ -851,15 +871,22 @@ def sole_node_replacement(envelopes, root_key, node_id):
 
 def _check_replacement_step(envelopes, root_key, node_id, replace):
     """The step of the chain that first names `node_id`: a replacement only with `replace`, and `replace` only for one.
-    Returns the ID of the node it replaces after the owner's revocation (sole_node_replacement), else None."""
+    Returns the ID of the node it replaces in a single-node replacement (sole_node_replacement), else None."""
     from deploy.baremetal import replacement
     sole = sole_node_replacement(envelopes, root_key, node_id)
     if sole is not None:
         epoch = envelopes[-1]["manifest"]["epoch"]
-        require(replace is not None, "the manifest that first names %s (epoch %d) is the replacement of %s after the owner's "
-                "revocation: enrolled only with `commit --replace %s`" % (node_id, epoch, sole, sole))
-        require(replace == sole, "the manifest that first names %s (epoch %d) does not replace %s (it replaces %s after its "
-                "revocation): not the replacement typed" % (node_id, epoch, replace, sole))
+        after_revocation = len(envelopes) >= 3 and membership.validate(envelopes[-2]["manifest"]).get(sole, {}).get("state") == "REVOKED_STOLEN"
+        if after_revocation:
+            require(replace is not None, "the manifest that first names %s (epoch %d) is the replacement of %s after the owner's "
+                    "revocation: enrolled only with `commit --replace %s`" % (node_id, epoch, sole, sole))
+            require(replace == sole, "the manifest that first names %s (epoch %d) does not replace %s (it replaces %s after its "
+                    "revocation): not the replacement typed" % (node_id, epoch, replace, sole))
+        else:
+            require(replace is not None, "the manifest that first names %s (epoch %d) retires %s: it is a replacement, enrolled only "
+                    "with `commit --replace %s`" % (node_id, epoch, sole, sole))
+            require(replace == sole, "the manifest that first names %s (epoch %d) does not replace %s (it retires %s): not the "
+                    "replacement typed" % (node_id, epoch, replace, sole))
         return sole
     previous = None
     for envelope in envelopes:
@@ -925,10 +952,12 @@ def check_manifest(directory, chain, root_key, typed, document, replace=None):
     node = nodes[node_id]
     require(membership.CAPABILITIES[node["state"]] & {"request", "serve"},
             "the manifest names %s %s: a node in that state is not enrolled" % (node_id, node["state"]))
-    # a single-node node enrols at its genesis, or as the replacement the root enrols right after the owner revoked the
-    # only node (regalia-kms-dx7.19): it is then the only signer of its epoch's heartbeat, and its counter starts at 0
-    # (define_first_counter). Any other later one would have no source for its first heartbeat, and commit would stop
-    # after installing (CodeRabbit on #734): refused here, before anything is written.
+    # a single-node node enrols at its genesis (epoch 1), or as a sole-node replacement in one of two forms: the root's
+    # enrolment of a replacement right after the owner's REVOKED_STOLEN of the only node (regalia-kms-dx7.19), or the
+    # root's one-step replacement moving the old node to RETIRED (or another terminal state) and enrolling the new node
+    # ACTIVE in the same epoch (regalia-kms-0ws). In both forms it is the only signer of its epoch's heartbeat, and its
+    # counter starts at 0 (define_first_counter). Everything else after epoch 1 would have no source for its first
+    # heartbeat, and commit would stop after installing (CodeRabbit on #734): refused here, before anything is written.
     require(manifest.get("topology", {}).get("profile") != membership.SINGLE_NODE or manifest["epoch"] == 1 or sole is not None,
             "a single-node manifest enrols its node at epoch 1, or as the replacement that follows the owner's revocation of "
             "its only node, not at epoch %d: its first heartbeat would have no source (regalia-kms-dx7.19). Nothing was written"
@@ -1270,7 +1299,7 @@ def is_genesis_member(envelopes, root_key, node_id):
     """Whether `node_id` is exactly a GENESIS member: first named at epoch 1 of the verified chain. `--bootstrap`
     is refused UNLESS this holds (a commit under --bootstrap whose verified chain proves otherwise is not the
     network's first bring-up). first_epoch > 1 is a node that joined after heartbeats ran. None is a node no
-    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:922,
+    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:951,
     `require(node_id in nodes, ...)`); this None arm is kept as defence in depth and fails closed, because a
     signing KMS never treats "unknown" as genesis."""
     epoch = first_epoch(envelopes, root_key, node_id)
@@ -1524,8 +1553,9 @@ def define_first_counter(config_path, manifest, probed, directory, owner_auth, b
     by at most one heartbeat lifetime, within the jump bound by construction; one that returns nothing live makes it
     refuse (regalia-kms-d9). Already defined: adopted only as defined here. Returns the value it was defined at, or None
     when it was there already.
-    `sole_replacement`: the manifest is a single-node chain's replacement after the owner's revocation (check_manifest,
-    sole_node_replacement; regalia-kms-dx7.19). This node is its epoch's only heartbeat signer, so no source can hold a
+    `sole_replacement`: the manifest is a single-node chain's replacement, either one-step root-signed or after the
+    owner's revocation (check_manifest, sole_node_replacement; regalia-kms-dx7.19, regalia-kms-0ws). This node is its
+    epoch's only heartbeat signer, so no source can hold a
     heartbeat under it, and with nothing verified the counter starts at 0 without --bootstrap: a heartbeat binds its
     epoch and manifest digest, nothing signed before this epoch verifies under it, and the node's own first heartbeat,
     sequence 1, is the next one. Adoption on a resume and the half-defined refusal are as for every enrolment."""
@@ -1658,7 +1688,31 @@ def store_documents(state, document, chown=True):
 
 # ---- design steps 6 and 7: the peers' AKs, and this node's LUKS path from each peer (#190) ----
 
-ROOT_DEVICE = "/dev/disk/by-partlabel/regalia-root"      # the root volume, as the image's crypttab names it
+def detect_root_device(run=subprocess.run):
+    """Discover this host's /var LUKS2 volume as /dev/disk/by-uuid/<canonical lowercase uuid> from the live
+    /dev/mapper/root mapping (cryptsetup status root -> cryptsetup luksUUID). Never guesses a partlabel (C1)."""
+    from deploy.baremetal import unlock
+    status = run(["cryptsetup", "status", "root"], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    require(status.returncode == 0, "cannot inspect /dev/mapper/root with cryptsetup status: pass --device /dev/disk/by-uuid/<luks_uuid>")
+    match = re.search(r"^\s*device:\s*(\S+)\s*$", status.stdout, re.M)
+    require(match is not None, "cryptsetup status root reported no backing device: pass --device /dev/disk/by-uuid/<luks_uuid>")
+    backing = match.group(1)
+    done = run(["cryptsetup", "luksUUID", backing], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    require(done.returncode == 0, "cryptsetup luksUUID %s failed: pass --device /dev/disk/by-uuid/<luks_uuid>" % backing)
+    device = "/dev/disk/by-uuid/" + done.stdout.strip().lower()
+    require(unlock.ROOT_DEVICE_RE.fullmatch(device) is not None,
+            "unexpected LUKS2 UUID from %s: %r" % (backing, done.stdout.strip()))
+    return device
+
+
+def _site_device_from_esp(esp):
+    """Read the host's validated LUKS2 UUID device from ESP/loader/credentials/regalia.site.cred."""
+    from deploy.baremetal import bootcreds
+    path = os.path.join(esp, bootcreds.CREDENTIALS_DIR, "regalia.site.cred")
+    with open(path, "rb") as f:
+        raw = f.read(bootcreds.SITE_MAX_BYTES + 1)
+    _, device = bootcreds.read_site(raw)
+    return device
 
 
 def _ask_for(node, manifest, peer):
@@ -1737,7 +1791,7 @@ def owner_exchange(directory, out=sys.stdout, typed=None):
     return exchange
 
 
-def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run, aks=None, out=sys.stdout, config_path=None, owner=None):
+def enrol_paths(directory, esp, recovery, device=None, run=subprocess.run, aks=None, out=sys.stdout, config_path=None, owner=None):
     """Design steps 6 and 7 of #190, after `commit` (resumable, run again until it finishes):
       1. the AKs both ways, as regalia-sync (`aks`, default run_aks_as_sync);
       2. as root, this node's LUKS path from every peer that may authorize (enrolpeer.request_path), each
@@ -1751,6 +1805,9 @@ def enrol_paths(directory, esp, recovery, device=ROOT_DEVICE, run=subprocess.run
     the owner's machine through `owner` (owner_exchange by default; enrolpeer.request_owner_path).
     Returns the peers still without a path."""
     from deploy.baremetal import enrolpeer, node as node_module, unlock
+    device = device if device is not None else _site_device_from_esp(esp)
+    require(isinstance(device, str) and unlock.ROOT_DEVICE_RE.fullmatch(device) is not None,
+            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
     node_id = _bundle(directory)["node_id"]
     journal = Journal(directory, node_id)
     require(journal.state("seal") == "done", "the boot credentials are not sealed yet: run `enrol commit` first")
@@ -2388,7 +2445,16 @@ class EspChain:
         return self.rewritten
 
 
-def render_credentials(journal, esp, site, chain, root_key, anchor, device=None):
+def resolve_root_device(device=None, run=subprocess.run):
+    """Resolve and strictly validate the root LUKS2 device path (/dev/disk/by-uuid/<canonical lowercase uuid>)."""
+    from deploy.baremetal import unlock
+    resolved = device if device is not None else detect_root_device(run)
+    require(isinstance(resolved, str) and unlock.ROOT_DEVICE_RE.fullmatch(resolved) is not None,
+            "device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
+    return resolved
+
+
+def render_credentials(journal, esp, site, chain, root_key, anchor, device=None, run=subprocess.run):
     """The ESP files rendered from the anchored chain and the site (bootcreds.esp_files, #271: the ONE call enrol and
     the update path make; what it returns depends on #66's B3 stage, so its paths are taken as they come, confined
     to RENDERED_DIRS). {path: bytes} is written, replacing what is there (public, re-derivable: a resumed enrolment
@@ -2398,7 +2464,8 @@ def render_credentials(journal, esp, site, chain, root_key, anchor, device=None)
     "espcreds". A chain the TPM did not anchor is refused by esp_files before anything is written."""
     from deploy.baremetal import bootcreds, uki
     envelopes = chain if isinstance(chain, list) else [chain]
-    files = bootcreds.esp_files(site, envelopes, root_key, device or ROOT_DEVICE, anchor)
+    resolved = resolve_root_device(device, run=run)
+    files = bootcreds.esp_files(site, envelopes, root_key, resolved, anchor)
     planned = sorted((_rendered_path(path), data) for path, data in files.items())
     require(all(data is None or isinstance(data, bytes) for _, data in planned), "bootcreds gave something that is neither bytes nor None")
     journal.started("render")
@@ -2464,7 +2531,8 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     journal = Journal(directory, _bundle(directory)["node_id"], create=False)
     require(journal.state("identity") == "done", "this host has no identity yet: run `enrol init` first")
     manifest = check_manifest(directory, chain, root_key, typed, document, replace)
-    # regalia-kms-dx7.19: a single-node replacement after the owner's revocation starts its own heartbeat counter
+    # regalia-kms-dx7.19, regalia-kms-0ws: a single-node replacement (one-step root or post-revocation) starts its own
+    # heartbeat counter
     sole = replace is not None and sole_node_replacement(chain if isinstance(chain, list) else [chain], root_key,
                                                          journal.doc["node_id"]) == replace
     # --bootstrap is the network's GENESIS (epoch 1, no replacement): the owner's own first bring-up, where no etcd
@@ -2501,10 +2569,11 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     note = signing_note(directory, manifest)
     if note:
         print(note, file=out)
-    initrd_pub = None
+    initrd_pub, boot_device = None, None
     if boot is not None:                                            # checked before anything is written
         initrd_pub = approved_image(boot["image"], boot["record"], boot["initrd_pub"], boot["system_pub"],
                                     boot["secure_boot_cert"], document, journal.doc["node_id"], run)
+        boot_device = resolve_root_device(boot.get("device"), run=run)
     # regalia-kms-r1s.14: a site whose NTS names cannot be resolved is refused here, before the first write below
     enrollable_site(site)
     # regalia-kms-dx7.26: a single-node replacement's first persistent write, before node.json
@@ -2557,7 +2626,7 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
             "%s (sha256 %s, %d bytes)" % (f, v["sha256"][:16], v["size"]) for f, v in sorted(files.items())), file=out)
         from deploy.baremetal import node as node_module
         anchor = node_module.Node(node_module.load(prefix + stored(NODE_JSON)), run).anchor()
-        record = render_credentials(journal, boot["esp"], site, chain, root_key, anchor)
+        record = render_credentials(journal, boot["esp"], site, chain, root_key, anchor, device=boot_device, run=run)
         print("RENDERED the boot credentials onto the ESP; PCR 12 the peers must expect: %s (from %s)" % (
             record["pcr12"], ", ".join(c["file"] for c in record["credentials"])), file=out)
         print("NOT FINISHED: the local contribution stays in %s until the peers' LUKS paths are enrolled: run "
@@ -2749,6 +2818,7 @@ def main(argv=None):
     k.add_argument("--system-pub", required=True, help="the system-phase PCR key's public half")
     k.add_argument("--secure-boot-cert", required=True, help="the Secure Boot certificate the record names")
     k.add_argument("--esp", required=True, help="the ESP's mount point: the sealed credentials go to ESP/loader/credentials")
+    k.add_argument("--device", default=None, help="root LUKS2 device (/dev/disk/by-uuid/<luks_uuid>; default: detected from /dev/mapper/root)")
     k.add_argument("--enrol-dir", default=ENROL_DIR)
     k.add_argument("--replace", metavar="OLD_NODE_ID", help="this host replaces that node (#76): the manifest must say so")
     ownerauth.add_arguments(k)
@@ -2761,7 +2831,7 @@ def main(argv=None):
     h.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)  # #419: fetch only; commit verifies and defines
     q = sub.add_parser("paths", help="the peers' AKs and this node's LUKS path from each peer; then local.bin goes")
     q.add_argument("--esp", required=True, help="the ESP's mount point (the sealed unlock-local credential is read from it)")
-    q.add_argument("--device", default=ROOT_DEVICE)
+    q.add_argument("--device", default=None, help="root LUKS2 device (/dev/disk/by-uuid/<luks_uuid>; default: read from ESP regalia.site.cred)")
     q.add_argument("--enrol-dir", default=ENROL_DIR)
     v = sub.add_parser("verify-record", help="check an enrolment record against the root-signed chain (no TPM needed)")
     v.add_argument("--record", required=True)
@@ -2892,7 +2962,7 @@ def main(argv=None):
                 require(sys.stdin.isatty(), "the root key's fingerprint is typed at the console; standard input is not a terminal")
                 typed = input(prompt)
             boot = {"image": args.image, "record": args.image_record, "initrd_pub": args.initrd_pub, "system_pub": args.system_pub,
-                    "secure_boot_cert": args.secure_boot_cert, "esp": args.esp}
+                    "secure_boot_cert": args.secure_boot_cert, "esp": args.esp, "device": args.device}
             commit(args.enrol_dir, chain, args.root_key, typed, loaded["measurements"], loaded["site"], loaded["example"], boot,
                    replace=args.replace, bootstrap=args.bootstrap, ownerauth_given=given)
         except (Refused, membership.Refused, attest.Refused, OSError, ValueError, EOFError, KeyError, TypeError) as error:

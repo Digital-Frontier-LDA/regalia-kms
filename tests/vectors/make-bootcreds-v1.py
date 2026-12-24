@@ -21,7 +21,7 @@ from tests.test_baremetal_membership_v5 import single5, manifest5, nodes4, one  
 from tests.test_baremetal_membership_v4 import ed25519, p256, typed, pub  # noqa: E402
 from tests.test_baremetal_membership import sign  # noqa: E402
 
-DEVICE = "/dev/disk/by-partlabel/regalia-root"
+DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"
 WHERE = {"a": ("192.0.2.10", "10.89.0.1"), "b": ("198.51.100.7", "10.89.0.2"), "c": ("198.51.100.9", "10.89.0.3"),
          "d": ("203.0.113.20", "10.89.0.4")}
 
@@ -93,7 +93,7 @@ MANIFESTS = {
 # it refuses, and the test compares them, so a refusal for the wrong reason fails (48's read of #275).
 CLASSES = [("not-json", r"duplicate field|floats are not allowed|not valid JSON|not UTF-8"), ("size", r"is at most \d+ bytes"),
            ("not-canonical", r"not in canonical form"), ("fields", r"fields mismatch|needs exactly|must be null or hold exactly"),
-           ("schema", r"schema must be"), ("device", r"device must be a plain path"), ("no-mesh", r"boot_mesh must not be null"),
+           ("schema", r"schema must be"), ("device", r"device must be /dev/disk/by-uuid/"), ("no-mesh", r"boot_mesh must not be null"),
            ("mac", r"nic_mac must be"), ("prefix", r"prefix must be"), ("gateway", r"gateway must"), ("peer-count", r"peers must list|lists no peers"),
            ("peer-id", r"must be another node's ID"), ("shared-address", r"no two (nodes|ends) share an address"),
            ("tunnel-is-host", r"is the tunnel's address, not host_ipv4"), ("interface", r"interface must be"),

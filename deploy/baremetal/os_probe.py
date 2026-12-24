@@ -33,15 +33,19 @@ and the KMS unit's sandbox (#61):
 
 and that the daemon needs a runtime lease to serve (#74):
 
-  kms_runtime_admission_required  the configuration the unit starts the daemon with (the file after
-                              -config in ExecStart) judges admissions against regalia-sync's chain
+  kms_runtime_admission_required  the configuration file named after -config in the running daemon's
+                              /proc/<MainPID>/cmdline (so the check needs regalia-kms running; the unit's
+                              ExecStart -config must name the same file) judges admissions against regalia-sync's chain
                               (membership_chain_path, #432) and states "runtime_admission": "required" with its
                               admission file, the lease service's user, this node's ID and the boot
                               session file. "disabled-for-lab" is a lab setting: a host carrying it is not
                               commissioned. And the lease service is not root (#191): regalia-admission.service
                               runs as that user (User=, NoNewPrivileges=yes, an empty capability bounding
                               set), and the kernel reports its running main process's real, effective,
-                              saved and filesystem uids as that user's, none of them 0
+                              saved and filesystem uids as that user's, none of them 0. What it cannot see
+                              (regalia-kms-36aj): the file is read now, not as the daemon loaded it; the
+                              daemon's own flag parsing decides which -config it takes; and the unit's -config
+                              is compared as its printed command splits it, up to a space inside the value
 
 and that the daemon's two token backends do not lock each other out (regalia#541):
 
@@ -81,14 +85,39 @@ and that the daemon, and only the daemon, may talk to pcscd (regalia#541):
                               and pkcheck must say polkit admits the running daemon. That a user WITH a
                               console session is refused is not measured: it follows from the rule
 
-Standard library only.
+and that a production KMS host runs no SSH server (q-20: ABSENT, ruled under owner delegation 2026-11-25;
+regalia-kms-r1s.12). Administration goes through the console or the iLO and the owner-run flows:
+
+  sshd_absent                 no remote-shell server on a production KMS host (regalia-kms-r1s.12):
+                              (C1) no remote-shell server package (openssh-server, dropbear, tinyssh,
+                              lsh-server, ...) in the host's dpkg database (/usr/lib/sysimage/dpkg/status) and no
+                              remote-shell binary on the host; (C2) /usr is the verity-protected image (usrhash= on
+                              /proc/cmdline matches veritysetup status usr, verified; the one mount at /usr, ro, of the
+                              whole filesystem, on the device number device-mapper's own "usr" carries — the dev file
+                              of the one /sys/class/block/dm-*/ whose dm/name is "usr" and whose dm/uuid starts with
+                              CRYPT-VERITY-, refused when there is none, several, an unreadable file, another mount at
+                              /sys, or any mount below it but under /sys/kernel/, /sys/fs/ and /sys/firmware/ —
+                              not udev's /dev/mapper/usr, which root can repoint), nothing is
+                              mounted under it, every other mount that is not a kernel pseudo-filesystem is noexec,
+                              read-only or not (hugetlbfs is among the mounts held to it), and the probe sees PID 1's
+                              mount namespace; (C3) ss -Hltnu (TCP and UDP, IPv4 and IPv6) and /proc/net/{tcp,udp}{,6}
+                              show only the site.json allowlisted listeners, and the host has a single network
+                              namespace (or every extra netns, read beside its ss through the kernel's own tables of
+                              that namespace, has no listeners). Any read that does not answer fails closed. The
+                              STAGING image variant carries a key-only operator sshd (image/staging/): it fails this
+                              control by design and names the variant in its reason
+
+Standard library only, but for the membership chain's verification (Host.approved_usrhashes), which needs cryptography.
 """
+import collections
+import errno
 import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -96,7 +125,8 @@ SERVICE = "regalia-kms.service"
 PROFILE = "regalia-kms"            # deploy/baremetal/apparmor/usr.sbin.regalia-kms, the unit's AppArmorProfile=
 MEASURED = ("core_dumps_disabled", "hibernation_disabled", "swap_disabled_or_encrypted", "kms_service_unprivileged",
             "kms_service_sandboxed", "kms_capabilities_minimal", "kms_apparmor_enforced", "kms_runtime_admission_required",
-            "kms_opensc_leaves_piv_cards", "kms_pcscd_access_rule", "kernel_sysctl_baseline", "bootstrap_and_kms_users_separate")
+            "kms_opensc_leaves_piv_cards", "kms_pcscd_access_rule", "kernel_sysctl_baseline", "bootstrap_and_kms_users_separate",
+            "sshd_absent")
 # The kernel settings the image ships as /usr/lib/sysctl.d/90-regalia-kms.conf (deploy/baremetal/regalia-kms.sysctl.conf,
 # with each value's reason there). Measured from /proc/sys on the running host, never from the file. A test holds this
 # table and the shipped file together.
@@ -195,6 +225,50 @@ class Host:
             return os.readlink(path)
         except OSError:
             return None
+
+    def lookup(self, path):
+        """("missing", None) only when the path is not there (ENOENT); ("present", kind) when lstat answers (a link that
+        points nowhere is present); ("error", errno name) for anything else (EACCES, EIO, ENOTDIR, ...): that is not
+        absence, and a check that passes on absence must not pass on it (host_probe.Host.missing, kms#644)."""
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return "missing", None
+        except OSError as error:
+            return "error", errno.errorcode.get(error.errno, str(error.errno))
+        return "present", ("symbolic link" if stat.S_ISLNK(st.st_mode) else "regular file" if stat.S_ISREG(st.st_mode)
+                           else "directory" if stat.S_ISDIR(st.st_mode) else "other")
+
+    def entries(self, path):
+        """A directory's names: [] when the directory is not there, None when it cannot be listed (fail closed)."""
+        try:
+            return sorted(os.listdir(path))
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+
+    def namespace(self, path):
+        """The identity of the namespace a /proc/<pid>/ns/ link leads to, (device, inode), or None when it cannot be read."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return st.st_dev, st.st_ino
+
+    def approved_usrhashes(self, config):
+        """(policy_version, {usr_roothash, ...}) approved for the node of `config` (node.json). The chain file proves
+        nothing by itself: root on the host can replace it, and the measurements with it. So its tip counts only as
+        rollout.anchored_manifest accepts it: signed from the pinned root, and the manifest this host's TPM records. Raises."""
+        from deploy.baremetal import attest, measurements, node, rollout    # here: no other control needs a third-party module
+        cfg = node.load(config)
+        # the anchor the host boots by, in the host's own TPM: node.json may not send this check to another index or a simulator
+        if int(cfg["nv_epoch"], 16) != ANCHOR_INDEX or not cfg["tcti"].startswith("device:"):
+            raise ValueError("%s names the anchor %s on %s, not index 0x%x of the host's TPM" % (config, cfg["nv_epoch"], cfg["tcti"], ANCHOR_INDEX))
+        manifest = rollout.anchored_manifest(os.path.join(cfg["state_dir"], node.PUBLISHED), cfg["root_key"], cfg["nv_epoch"], cfg["tcti"], config)
+        document = measurements.held(os.path.join(cfg["state_dir"], measurements.STORE_DIR), manifest)
+        accepted = measurements.validate(document).get(cfg["node_id"], [])
+        return manifest["policy_version"], {entry[attest.USR_KEY] for entry in accepted if attest.USR_KEY in entry}
 
 
 def unit_properties(host, *names, service=SERVICE):
@@ -368,29 +442,128 @@ def apparmor(host):
     return True, f"pid {pid} is confined by {profile!r} in enforce mode"
 
 
+# `systemctl show -p ExecStart` prints one record per command, in the order systemd runs them:
+# `{ path=... ; argv[]=... ; ignore_errors=... ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ;
+# status=0/0 }` — argv[] is the command's words unquoted and space-joined, so a word that carried a space
+# or a ` ; ` no longer shows as one word. The labels, in this order, are the shape this read must match;
+# ignore_errors= and flags= are the one field whose spelling varies by systemd.
+EXEC_START_FIELD_LABELS = (("path=",), ("argv[]=",), ("ignore_errors=", "flags="), ("start_time=[",),
+                           ("stop_time=[",), ("pid=",), ("code=",), ("status=",))
+
+
+def _exec_start_record(value):
+    """The one command an `ExecStart=` value reports, as its words: (words, "") or (None, why). Exactly
+    one record, closed by systemd (` }`), with its fields in order, and its words must round-trip the
+    print: a word that carried whitespace the print shows as several would come back split, the split is
+    then ambiguous, and this read refuses rather than judge a word the daemon does not have."""
+    opening = value.find("{ path=")
+    if opening < 0:
+        return None, "has no ExecStart record, so what it starts cannot be read"
+    closing = value.find(" }", opening)
+    if closing < 0:
+        # the record never closed: a command systemd printed after it would belong to a record that is not
+        # there, so what runs cannot be read
+        return None, "ExecStart record is not closed, so what it starts cannot be read"
+    # the body runs from after `{ ` to before the closing ` }`: field 0 keeps its `path=` label
+    fields = value[opening + 2:closing].split(" ; ")
+    if len(fields) != len(EXEC_START_FIELD_LABELS) or any(
+            not any(field.startswith(label) for label in labels)
+            for field, labels in zip(fields, EXEC_START_FIELD_LABELS)):
+        # a field is missing, out of order, or not one systemd prints (an argument swallowed a ` ; ` and
+        # shifted the labels): the record is not the one systemd closed, so it does not say what runs
+        return None, "ExecStart record is not in the shape systemd prints, so this read does not say what runs"
+    argv_field = fields[1][len("argv[]="):]
+    words = argv_field.split()
+    if " ".join(words) != argv_field:
+        # the print is space-joined: a field that differs from its re-join carried a run of whitespace the
+        # join could not have made (a doubled space, or one at the ends), so the words are ambiguous
+        return None, "an ExecStart word carried whitespace the print shows as several, so this read does not say what runs"
+    if value[closing + 2:].strip():
+        # a closed record is the whole value: a second command after it, even one this read could not
+        # parse, means what runs is not one command
+        return None, "has more than one ExecStart command, so what it starts cannot be read"
+    return words, ""
+
+
+def _config_paths(argv):
+    """The -config values in a command's words, the four spellings the daemon takes: "-config X",
+    "--config X", "-config=X", "--config=X"."""
+    paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
+    paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
+    return paths
+
+
+def _running_command(host):
+    """The running daemon and its own command line: (pid, words, "") or (None, None, why). MainPID, then
+    /proc/<pid>/cmdline — the argv the kernel kept for the process, NUL-separated, so a word the daemon
+    was given is one word, space or no — then /proc/<pid>/exe, which must be the daemon's binary (a
+    process name is whatever a process set it to, and an unreadable binary identifies nothing), then
+    MainPID again: the two reads must agree, or a daemon restarted between them would let one process's
+    command line be judged under another process's identity. A service that is not running fails
+    closed: what its unit would start is not what runs, and this check needs regalia-kms running."""
+    pid = main_pid(host)
+    if pid is None:
+        return None, None, f"{SERVICE} is not running, so the -config its daemon runs with cannot be read (this check needs regalia-kms running)"
+    # As bytes, decoded with surrogateescape: a text read would replace an undecodable byte with U+FFFD (two
+    # different words could read alike) and translate a \r; this keeps each word exactly as the kernel holds it.
+    raw = host.read_bytes(f"/proc/{pid}/cmdline")
+    if raw is None:
+        return None, None, f"the running daemon's command line (/proc/{pid}/cmdline) cannot be read, so its -config cannot be read"
+    cmdline = raw.decode("utf-8", "surrogateescape")
+    words = cmdline.split("\x00")
+    if words and words[-1] == "":
+        words = words[:-1]    # the final NUL ends the last word; it is not itself a word
+    exe = host.readlink(f"/proc/{pid}/exe")
+    if exe not in ALLOWED_TOKEN_CLIENT_EXES:
+        return None, None, f"the running process (pid {pid}) runs {exe or 'an unreadable binary'}, not {ALLOWED_TOKEN_CLIENT_EXES[0]}: the daemon cannot be identified"
+    again = main_pid(host)
+    if again != pid:
+        return None, None, (f"MainPID moved from {pid} to {again} between the two reads: the command line could be one daemon's and the "
+                            "identity another's, so the configuration that runs cannot be said")
+    return pid, words, ""
+
+
 def daemon_config(host):
-    """The configuration the unit starts the daemon with: (config, path, "") or (None, None, why). Read
-    from the unit's own ExecStart, not from a path assumed here: what matters is the file the running
-    service was given."""
+    """The configuration the daemon runs with: (config, path, "") or (None, None, why). The path is the
+    running process's own -config, word for word from /proc/<MainPID>/cmdline: the kernel keeps each word
+    the daemon was given, so a path with a space is one word, and systemd's space-joined print cannot
+    split it. The unit's ExecStart is still read by its shape — one closed record whose words round-trip
+    the print, exactly one absolute -config — and when the print is unambiguous its -config must be the
+    same file: a daemon running a file its unit would not start at the next boot is drifted, and a drift
+    fails; it does not pass."""
     rc, props = unit_properties(host, "ExecStart", "LoadState")
     if props.get("LoadState") != "loaded":
         return None, None, f"{SERVICE} is not loaded"
-    found = re.search(r"argv\[\]=(.*?) ;", props.get("ExecStart", ""))
-    argv = found.group(1).split() if found else []
-    paths = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-config", "--config")]
-    paths += [a.split("=", 1)[1] for a in argv if a.startswith(("-config=", "--config="))]
-    if len(paths) != 1 or not paths[0].startswith("/"):
+    # `systemctl show` reports every ExecStart command as its own record, in the order systemd runs them:
+    # a drop-in can add one, and more than one command can each run the daemon. Exactly one closed record
+    # whose words round-trip the print says what the unit starts; anything else is refused, not guessed.
+    argv, why = _exec_start_record(props.get("ExecStart", ""))
+    if argv is None:
+        return None, None, f"{SERVICE} {why} (ExecStart: {props.get('ExecStart', '')!r})"
+    unit_paths = _config_paths(argv)
+    if len(unit_paths) != 1 or not unit_paths[0].startswith("/"):
         return None, None, f"{SERVICE} is not started with exactly one absolute -config file (ExecStart: {' '.join(argv) or 'unreadable'})"
-    text = host.read(paths[0])
+    pid, words, why = _running_command(host)
+    if pid is None:
+        return None, None, why
+    run_paths = _config_paths(words)
+    if len(run_paths) != 1 or not run_paths[0].startswith("/"):
+        return None, None, (f"the running daemon (pid {pid}) is not started with exactly one absolute -config file (cmdline: "
+                            f"{' '.join(words) or 'unreadable'})")
+    if run_paths[0] != unit_paths[0]:
+        return None, None, (f"the running daemon (pid {pid}) runs -config {run_paths[0]}, but {SERVICE} would start -config "
+                            f"{unit_paths[0]} at the next boot: the running daemon differs from what its unit starts (drift), so it does not pass")
+    path = run_paths[0]
+    text = host.read(path)
     if text is None:
-        return None, None, f"cannot read the daemon's configuration {paths[0]}"
+        return None, None, f"cannot read the daemon's configuration {path}"
     try:
         config = json.loads(text)
     except ValueError:
-        return None, None, f"{paths[0]} is not valid JSON"
+        return None, None, f"{path} is not valid JSON"
     if not isinstance(config, dict):
-        return None, None, f"{paths[0]} is not a JSON object"
-    return config, paths[0], ""
+        return None, None, f"{path} is not a JSON object"
+    return config, path, ""
 
 
 MEMBERSHIP_CHAIN = "/var/lib/regalia-sync/chain.json"     # node.PUBLISHED in regalia-sync's state directory
@@ -846,9 +1019,501 @@ def separate_users(host):
                   f"(uid {b_uid}, gid {b_gid}); neither process holds the other's group")
 
 
+# q-20: ABSENT, ruled under owner delegation 2026-11-25 (regalia-kms-r1s.12): no remote-shell server on a production KMS host.
+SSHD_BINARIES = (
+    "/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd", "/usr/local/bin/sshd",
+    "/usr/lib/openssh/sshd-session", "/usr/lib/openssh/sshd-auth", "/usr/libexec/openssh/sshd-session",
+    "/usr/sbin/dropbear", "/usr/bin/dropbear",
+    "/usr/sbin/tinysshd", "/usr/bin/tinysshd",
+    "/usr/sbin/lshd",
+    "/usr/bin/shellinaboxd",
+    "/usr/sbin/in.telnetd", "/usr/sbin/telnetd",
+    "/usr/sbin/in.rshd", "/usr/sbin/in.rlogind", "/usr/sbin/in.rexecd",
+)
+SSH_SERVER_NAMES = (
+    "sshd", "sshd-session", "sshd-auth", "dropbear", "dropbearmulti", "tinysshd", "tinyssh", "lshd",
+    "shellinaboxd", "telnetd", "in.telnetd", "rshd", "in.rshd", "rlogind", "in.rlogind", "rexecd", "in.rexecd",
+)
+REMOTE_SHELL_PACKAGES = (
+    "openssh-server", "dropbear", "dropbear-bin", "dropbear-run", "dropbear-initramfs",
+    "tinysshd", "tinyssh", "lsh-server", "shellinabox",
+    "telnetd", "telnetd-ssl", "inetutils-telnetd", "krb5-telnetd",
+    "rsh-server", "rsh-redone-server", "krb5-rsh-server",
+)
+DPKG_STATUS = "/usr/lib/sysimage/dpkg/status"        # build-rootfs.sh moves dpkg's db into verity /usr (q-18 = A)
+VAR_DPKG_STATUS = "/var/lib/dpkg/status"              # unused on a verity host; checked if present
+SITE_CONFIG = "/etc/regalia/site.json"
+NODE_CONFIG = "/etc/regalia/node.json"
+ANCHOR_INDEX = 0x1500016            # the membership anchor's NV index, the one the initrd reads (cmd/regalia-unlock HighWaterIndex)
+# The inode of the first PID namespace, fixed by the kernel (PROC_PID_INIT_INO, include/linux/proc_ns.h). Any other PID
+# namespace gets one from another range, so a process can tell by it that it is in the host's, whatever /proc shows.
+INIT_PID_NS_INODE = 0xEFFFFFFC
+MOUNTINFO = "/proc/self/mountinfo"
+SSH_PORT = 22
+NODE_EXPORTER_PORT = 9100
+ETCD_PORTS = (2380,)                # etcd's peer port (etcdconf.PEER_PORT); its clients use a unix socket, so 2379 is nobody's
+# Kernel pseudo-filesystems that cannot store user-written regular files (devtmpfs CAN hold regular files,
+# so it is NOT skipped here and must be mounted noexec by the image). hugetlbfs is not in this set: it DOES
+# hold regular files, written through mmap, so a hugetlbfs mount is held to noexec like any other. systemd's
+# dev-hugepages.mount would mount one without noexec at every boot: the image masks that unit
+# (image/units-enabled.txt, [masked]; nothing here uses huge pages), so a clean host has none.
+PSEUDO_FS_TYPES = frozenset({
+    "proc", "sysfs", "cgroup", "cgroup2", "devpts", "securityfs", "pstore", "efivarfs",
+    "configfs", "debugfs", "tracefs", "bpf", "mqueue", "autofs", "fusectl", "binfmt_misc",
+    "rpc_pipefs", "nsfs", "sockfs", "pipefs", "anon_inodefs", "selinuxfs",
+})
+# Where the kernel's own filesystems are mounted below /sys: securityfs, debugfs, tracefs and configfs under /sys/kernel,
+# cgroup2, pstore, bpf, fusectl and selinuxfs under /sys/fs, efivarfs under /sys/firmware/efi. No other mount belongs there.
+SYSFS_MOUNT_PLACES = ("/sys/kernel/", "/sys/fs/", "/sys/firmware/")
+# the listeners as the kernel holds them, beside ss's answer: table -> protocol
+PROC_NET_TABLES = {"/proc/net/tcp": "tcp", "/proc/net/tcp6": "tcp", "/proc/net/udp": "udp", "/proc/net/udp6": "udp"}
+# each table's header: the kernel spells the remote column rem_address for IPv4 and remote_address for IPv6 (#791)
+PROC_NET_HEADER = {"/proc/net/tcp": ("sl", "local_address", "rem_address", "st"),
+                   "/proc/net/tcp6": ("sl", "local_address", "remote_address", "st"),
+                   "/proc/net/udp": ("sl", "local_address", "rem_address", "st"),
+                   "/proc/net/udp6": ("sl", "local_address", "remote_address", "st")}
+# ss's netid -> protocol: an IPv6 socket's may be printed with or without the 6
+SS_NETIDS = {"tcp": "tcp", "tcp6": "tcp", "udp": "udp", "udp6": "udp"}
+# one row of an IPv4 table (8 hex digits of address) or an IPv6 one (32): "sl: local:port remote:port st ..."
+PROC_NET_ROW = re.compile(r"\s*\d+: ([0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):([0-9A-Fa-f]{4}) "
+                          r"(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}):[0-9A-Fa-f]{4} ([0-9A-Fa-f]{2}) ")
+STAGING_VARIANT = "/usr/lib/regalia-staging/VARIANT"   # build-rootfs.sh --variant staging writes it; imagevariant.py
+                                                       # refuses a production image that holds it
+
+
+def _is_remote_shell_package(name):
+    return (name in REMOTE_SHELL_PACKAGES or name.startswith(("openssh-server", "dropbear", "tinyssh")))
+
+
+def _parse_dpkg_status(text):
+    """Installed (or partially installed) package names from a Debian dpkg status file, or None if empty/malformed."""
+    packages, seen_any = [], False
+    for stanza in re.split(r"\n\s*\n", (text or "").strip()):
+        if not stanza.strip():
+            continue
+        pkg, status = None, None
+        for line in stanza.splitlines():
+            if line.startswith("Package:"):
+                pkg = line.split(":", 1)[1].strip()
+            elif line.startswith("Status:"):
+                status = line.split(":", 1)[1].strip()
+        if not pkg or not status:
+            return None
+        seen_any = True
+        state = status.split()[-1] if status.split() else ""
+        if state not in ("not-installed", "config-files"):
+            packages.append(pkg)
+    return packages if seen_any else None
+
+
+def _dpkg_remote_shells(host):
+    """C1: no remote-shell server package in the host's dpkg database (fail closed if missing/malformed)."""
+    found = []
+    text = host.read(DPKG_STATUS)
+    if text is None:
+        found.append(f"{DPKG_STATUS} cannot be read")
+    else:
+        pkgs = _parse_dpkg_status(text)
+        if pkgs is None:
+            found.append(f"{DPKG_STATUS} is empty or malformed")
+        else:
+            for pkg in sorted(set(pkgs)):
+                if _is_remote_shell_package(pkg):
+                    found.append(f"dpkg ({DPKG_STATUS}) has remote-shell package {pkg}")
+    state, detail = host.lookup(VAR_DPKG_STATUS)
+    if state == "error":
+        found.append(f"{VAR_DPKG_STATUS} cannot be checked ({detail})")
+    elif state == "present":
+        var_text = host.read(VAR_DPKG_STATUS)
+        if var_text is None:
+            found.append(f"{VAR_DPKG_STATUS} cannot be read")
+        else:
+            var_pkgs = _parse_dpkg_status(var_text)
+            if var_pkgs is None:
+                found.append(f"{VAR_DPKG_STATUS} is empty or malformed")
+            else:
+                for pkg in sorted(set(var_pkgs)):
+                    if _is_remote_shell_package(pkg):
+                        found.append(f"dpkg ({VAR_DPKG_STATUS}) has remote-shell package {pkg}")
+    return found
+
+
+def _unescape_mount(path):
+    return path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+
+
+Mount = collections.namedtuple("Mount", "mountpoint vfs_opts fstype source sb_opts device root")
+
+
+def _parse_mountinfo(text):
+    """List of Mount from /proc/self/mountinfo, or None if empty/malformed. device is "major:minor" and root the part of
+    the filesystem that is mounted, both the kernel's; source is free text for a filesystem with no device behind it."""
+    mounts = []
+    for raw in (text or "").splitlines():
+        if not raw.strip():
+            continue
+        left, sep, right = raw.partition(" - ")
+        if not sep:
+            return None
+        lfields, rfields = left.split(), right.split()
+        if len(lfields) < 6 or len(rfields) < 3 or not re.fullmatch(r"[0-9]+:[0-9]+", lfields[2]):
+            return None
+        mounts.append(Mount(
+            mountpoint=_unescape_mount(lfields[4]),
+            vfs_opts=set(lfields[5].split(",")),
+            fstype=rfields[0],
+            source=rfields[1],
+            sb_opts=set(rfields[2].split(",")),
+            device=lfields[2],
+            root=_unescape_mount(lfields[3]),
+        ))
+    return mounts if mounts else None
+
+
+def _approved_usrhashes(host):
+    """(approved_set, policy_version, problems): the usr_roothash values the ceremony approved for this node, from the
+    measurements document that the TPM-anchored tip of its membership chain commits to. Fails closed."""
+    try:
+        policy_version, hashes = host.approved_usrhashes(NODE_CONFIG)
+    except Exception as error:      # a refusal, a file or a TPM that does not answer: whatever it is, nothing is approved
+        return None, None, [f"the ceremony-approved usrhash cannot be established from {NODE_CONFIG}, the chain and the TPM: {error}"]
+    if not hashes:
+        return None, policy_version, [f"measurements {policy_version} approve no usr_roothash for this node"]
+    return hashes, policy_version, []
+
+
+def _not_the_hosts_mounts(host):
+    """Why the mount table and the files this probe reads are not shown to be the host's, or []: in a mount namespace of
+    its own, one private remount hides an executable mount the host has."""
+    found = []
+    self_ns, root_ns = host.namespace("/proc/self/ns/mnt"), host.namespace("/proc/1/ns/mnt")
+    if self_ns is None:
+        found.append("/proc/self/ns/mnt cannot be read (probe mount namespace unknown)")
+    if root_ns is None:
+        found.append("/proc/1/ns/mnt cannot be read (mount namespace unknown)")
+    if self_ns is not None and root_ns is not None and self_ns != root_ns:
+        found.append(f"probe is not in PID 1's mount namespace (/proc/self/ns/mnt is {self_ns}, /proc/1/ns/mnt is {root_ns})")
+    return found
+
+
+def _mounts_hiding_sysfs(mounts):
+    """Why device-mapper's files in sysfs are not shown to be the host's, or []. They live in the one sysfs mount at /sys:
+    any other mount at /sys, or one below it outside SYSFS_MOUNT_PLACES, may hide them — root, with a writable mount
+    table, can plant the reference the probe would otherwise read. No mountpoint is compared with the paths the probe
+    reads: /sys/class/block/dm-N is a symlink, and mountinfo names what it leads to, under /sys/devices."""
+    on_sys = [m for m in mounts if m.mountpoint == "/sys"]
+    if len(on_sys) != 1 or on_sys[0].fstype != "sysfs":
+        return ["/sys is not one sysfs mount (there: %s), so device-mapper's own files in it cannot be trusted"
+                % (", ".join(m.fstype for m in on_sys) or "nothing")]
+    hiding = sorted({m.mountpoint for m in mounts
+                     if m.mountpoint.startswith("/sys/") and not m.mountpoint.startswith(SYSFS_MOUNT_PLACES)})
+    if hiding:
+        return ["a mount below /sys that is not under /sys/kernel/, /sys/fs/ or /sys/firmware/: " + ", ".join(hiding)]
+    return []
+
+
+def _usr_verity_reference(host, mounts):
+    """(device, problems): the number device-mapper itself reports for the name "usr" — the dev file of the one
+    /sys/class/block/dm-*/ whose dm/name is "usr" and whose dm/uuid starts with CRYPT-VERITY- — or (None, why the
+    reference cannot be established). The number is never taken from /dev/mapper/usr: that is a udev symlink in the
+    writable devtmpfs, repointable by root, and whoever replaced /usr supplies it too.
+    It fails closed on none, several, an unreadable file, or a mount that may hide them (_mounts_hiding_sysfs)."""
+    if mounts is None:
+        return None, [f"{MOUNTINFO} cannot be parsed, so whether a mount hides device-mapper's own files cannot be checked"]
+    problems = _mounts_hiding_sysfs(mounts)
+    if problems:
+        return None, problems
+    listing = host.entries("/sys/class/block")
+    if listing is None:
+        return None, ["/sys/class/block cannot be listed: device-mapper's devices are unknown"]
+    dm_devices = [entry for entry in listing if re.fullmatch(r"dm-[0-9]+", entry)]
+    candidates = []
+    for name in dm_devices:
+        base = f"/sys/class/block/{name}"
+        dm_name = host.read(f"{base}/dm/name")
+        if dm_name is None:
+            return None, [f"{base}/dm/name cannot be read"]
+        if dm_name.strip() != "usr":
+            continue
+        uuid = host.read(f"{base}/dm/uuid")
+        if uuid is None:
+            return None, [f"{base}/dm/uuid cannot be read"]
+        if not uuid.strip().startswith("CRYPT-VERITY-"):
+            continue
+        dev = host.read(f"{base}/dev")
+        if dev is None:
+            return None, [f"{base}/dev cannot be read"]
+        candidates.append((name, dev.strip()))
+    if len(candidates) > 1:
+        return None, ["two device-mapper devices claim to be usr: " + ", ".join(n for n, _ in candidates)]
+    if not candidates:
+        return None, ["no device-mapper device claims to be usr (dm/name and a CRYPT-VERITY- uuid)"]
+    return candidates[0][1], []
+
+
+def _usr_mount(host, usr_mounts, mounts):
+    """Why the mounts at /usr are not the verity device and nothing else, or []. The device number decides: the source is
+    a string whoever mounts a tmpfs chooses, and the reference is device-mapper's own report on the name "usr", not
+    udev's name for it."""
+    if not usr_mounts:
+        return ["/usr is not mounted as its own verity filesystem"]
+    if len(usr_mounts) > 1:
+        return [f"{len(usr_mounts)} mounts at /usr ({', '.join(m.fstype for m in usr_mounts)}), not the verity device alone"]
+    found, usr = [], usr_mounts[0]
+    what = f"/usr mount ({usr.fstype} from {usr.source})"
+    device, problems = _usr_verity_reference(host, mounts)
+    found += problems
+    if device is not None and usr.device != device:
+        found.append(f"{what} is on device {usr.device}, not device-mapper's usr's {device}")
+    if usr.root != "/":
+        found.append(f"{what} shows {usr.root} of its filesystem, not the whole of it")
+    if "ro" not in usr.vfs_opts or "ro" not in usr.sb_opts:
+        found.append(f"{what} is not read-only")
+    return found
+
+
+def _usr_verity_and_mounts(host):
+    """C2: /usr is the verity-protected image (usrhash= verified against veritysetup and the ceremony-approved
+    measurements document) and every other mount, read-only or not, is noexec."""
+    found = []
+    cmdline = host.read("/proc/cmdline")
+    expected_hash = None
+    if cmdline is None:
+        found.append("/proc/cmdline cannot be read (usrhash unknown)")
+    else:
+        words = [w for w in cmdline.split()
+                 if w.split("=", 1)[0].casefold().replace("-", "_").removeprefix("rd.") == "usrhash"]
+        if len(words) != 1 or not re.fullmatch(r"usrhash=[0-9a-f]{64}", words[0]):
+            found.append("/proc/cmdline does not carry a single valid usrhash=<64 lowercase hex>")
+        else:
+            expected_hash = words[0].split("=", 1)[1]
+    approved_hashes, policy_version, approved_problems = _approved_usrhashes(host)
+    found += approved_problems
+    if expected_hash and approved_hashes is not None and expected_hash not in approved_hashes:
+        found.append(f"running /usr usrhash {expected_hash} does not match ceremony-approved measurements "
+                     f"({policy_version}: {', '.join(sorted(approved_hashes))})")
+    rc, out = host.run(["veritysetup", "status", "usr"])
+    if rc != 0:
+        found.append("veritysetup status usr failed: /usr is not an active dm-verity device")
+    else:
+        vstatus = re.search(r"^\s*status:\s*(\S+)", out, re.M)
+        vhash = re.search(r"^\s*root hash:\s*([0-9a-fA-F]+)", out, re.M)
+        if not vstatus or vstatus.group(1).lower() != "verified":
+            found.append(f"/usr dm-verity status is {vstatus.group(1) if vstatus else 'unknown'!r}, not 'verified'")
+        if not vhash:
+            found.append("/usr dm-verity root hash cannot be read from veritysetup status usr")
+        elif expected_hash and vhash.group(1).lower() != expected_hash:
+            found.append(f"/usr dm-verity root hash {vhash.group(1).lower()} does not match cmdline usrhash {expected_hash}")
+    text = host.read(MOUNTINFO)
+    if text is None:
+        found.append(f"{MOUNTINFO} cannot be read")
+        return found
+    mounts = _parse_mountinfo(text)
+    if mounts is None:
+        found.append(f"{MOUNTINFO} is empty or malformed")
+        return found
+    found += _usr_mount(host, [m for m in mounts if m.mountpoint == "/usr"], mounts)
+    for mount in mounts:
+        if mount.mountpoint == "/usr":
+            continue                    # judged by _usr_mount: the one verified mount, or a finding
+        if mount.mountpoint.startswith("/usr/"):
+            found.append(f"mount {mount.mountpoint} ({mount.fstype}) sits under /usr")
+        if mount.fstype not in PSEUDO_FS_TYPES and "noexec" not in mount.vfs_opts:
+            # read-only is no excuse: it may be an alias of a writable filesystem, or hold what its maker put there
+            access = "read-only" if "ro" in mount.vfs_opts or "ro" in mount.sb_opts else "writable"
+            found.append(f"{access} mount {mount.mountpoint} ({mount.fstype}) lacks noexec")
+    return found
+
+
+def _valid_port(value, proto="tcp"):
+    return (isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+            and (proto != "tcp" or value != SSH_PORT))
+
+
+def _allowlisted_listeners(host):
+    """(allowed_set, problems): allowed (proto, port) listeners derived from /etc/regalia/site.json."""
+    text = host.read(SITE_CONFIG)
+    if text is None:
+        return None, [f"{SITE_CONFIG} cannot be read (allowlisted listeners unknown)"]
+    try:
+        cfg = json.loads(text)
+    except ValueError:
+        return None, [f"{SITE_CONFIG} is not valid JSON"]
+    if not isinstance(cfg, dict) or not _valid_port(cfg.get("kms_port"), "tcp"):
+        return None, [f"{SITE_CONFIG} has no valid kms_port"]
+    allowed = {("tcp", cfg["kms_port"]), ("tcp", NODE_EXPORTER_PORT)} | {("tcp", p) for p in ETCD_PORTS}
+    boot = cfg.get("boot_mesh")
+    if isinstance(boot, dict) and boot.get("peers"):
+        if not (_valid_port(boot.get("unlock_port"), "tcp") and _valid_port(boot.get("listen_port"), "udp")):
+            return None, [f"{SITE_CONFIG} boot_mesh has invalid ports"]
+        allowed.add(("tcp", boot["unlock_port"]))
+        allowed.add(("udp", boot["listen_port"]))
+    service = cfg.get("service_mesh")
+    if isinstance(service, dict):
+        if not (_valid_port(service.get("sync_port"), "tcp") and _valid_port(service.get("listen_port"), "udp")):
+            return None, [f"{SITE_CONFIG} service_mesh has invalid ports"]
+        allowed.add(("tcp", service["sync_port"]))
+        allowed.add(("udp", service["listen_port"]))
+    return allowed, []
+
+
+def _kernel_listeners(host, table, proto, allowed):
+    """The rows of one kernel TCP or UDP table that listen on an unallowlisted port, or why the table is not a table. A TCP
+    socket listens in state 0A; UDP has no such state, so any bound socket listens unless it is connected to a peer (01).
+    A header with no rows is a valid empty address family; a blank or malformed table is not one."""
+    text = host.read(table)
+    if text is None:
+        return ["%s cannot be read" % table]
+    # the header is fixed by the table's kind (tcp/tcp6/udp/udp6), not by which namespace it lives in
+    lines = text.splitlines()
+    if not lines or tuple(lines[0].split()[:4]) != PROC_NET_HEADER["/proc/net/" + os.path.basename(table)]:
+        return ["%s is not a kernel %s table (its header is %r)" % (table, proto.upper(), lines[0][:60] if lines else "")]
+    found = []
+    for number, line in enumerate(lines[1:], 2):
+        if not line.strip():
+            continue
+        row = PROC_NET_ROW.match(line)
+        if not row:
+            found.append("%s line %d is not a kernel %s row (%r)" % (table, number, proto.upper(), line.strip()[:60]))
+        elif (row.group(3).upper() == "0A") if proto == "tcp" else (row.group(3) != "01"):
+            port = int(row.group(2), 16)
+            if allowed is None or (proto, port) not in allowed:
+                found.append("%s shows an unallowlisted listener on :%d (%s:%s)" % (table, port, row.group(1), row.group(2)))
+    return found
+
+
+def _check_listeners_and_netns(host):
+    """C3: ss -Hltnu and the kernel's own tables (TCP and UDP, v4+v6) show only allowlisted listeners, and single netns (or
+    every netns checked)."""
+    allowed, found = _allowlisted_listeners(host)
+    rc, out = host.run(["ss", "-Hltnu"])
+    if rc != 0:
+        found.append("the TCP/UDP listeners cannot be listed (ss -Hltnu failed)")
+    else:
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) < 5 or fields[0].lower() not in SS_NETIDS:
+                found.append(f"cannot parse ss -Hltnu row ({line.strip()[:60]!r})")
+                continue
+            proto, local = SS_NETIDS[fields[0].lower()], fields[4]
+            port_s = local.rpartition(":")[2]
+            if not port_s.isdigit():
+                found.append(f"cannot parse ss -Hltnu local address ({local!r})")
+                continue
+            port = int(port_s)
+            if allowed is None or (proto, port) not in allowed:
+                found.append(f"unallowlisted {proto.upper()} listener {local}")
+    for table, proto in PROC_NET_TABLES.items():
+        found += _kernel_listeners(host, table, proto, allowed)
+    # Single network namespace assertion: no named netns, and any process in a non-root netns (e.g. PrivateNetwork=yes)
+    # is inspected via nsenter and must have zero listeners.
+    rc, out = host.run(["ip", "netns", "list"])
+    if rc != 0:
+        found.append("network namespaces cannot be listed (ip netns list failed)")
+    else:
+        named = [line.split()[0] for line in out.splitlines() if line.strip()]
+        if named:
+            found.append("extra named network namespace(s) exist: " + ", ".join(named))
+    found += _not_the_hosts_procfs(host)
+    root_ns, self_ns = host.namespace("/proc/1/ns/net"), host.namespace("/proc/self/ns/net")
+    if self_ns is None:
+        found.append("/proc/self/ns/net cannot be read (probe network namespace unknown)")
+    elif root_ns is not None and self_ns != root_ns:
+        found.append(f"probe is not in PID 1's network namespace (/proc/self/ns/net is {self_ns}, /proc/1/ns/net is {root_ns})")
+    if root_ns is None:
+        found.append("/proc/1/ns/net cannot be read (network namespace unknown)")
+        return found
+    procs = host.entries("/proc")
+    if procs is None:
+        found.append("/proc cannot be listed (network namespaces unknown)")
+        return found
+    extra_ns = {}
+    for entry in procs:
+        if not entry.isdigit():
+            continue
+        ns = host.namespace(f"/proc/{entry}/ns/net")
+        if ns is None:
+            state, _ = host.lookup(f"/proc/{entry}")
+            if state != "missing":
+                found.append(f"/proc/{entry}/ns/net cannot be read")
+        elif ns != root_ns:
+            extra_ns.setdefault(ns, entry)
+    for ns, pid in sorted(extra_ns.items()):
+        rc, out = host.run(["nsenter", f"--net=/proc/{pid}/ns/net", "ss", "-Hltnu"])
+        if rc != 0:
+            found.append(f"non-root network namespace {ns} (pid {pid}) cannot be inspected (nsenter failed)")
+        else:
+            found += [f"listener in non-root network namespace {ns} (pid {pid}): {line.strip()}" for line in out.splitlines() if line.strip()]
+        # An ss there is one process's view of the namespace. The kernel's own tables of that namespace,
+        # read through /proc/<pid>/net, are read beside it, as the host's are: an ss that exits 0 and prints
+        # nothing is not silence. The site's allowlist is for the host's namespace, so here nothing is allowlisted.
+        for table, proto in PROC_NET_TABLES.items():
+            found += _kernel_listeners(host, f"/proc/{pid}/net/{os.path.basename(table)}", proto, set())
+    return found
+
+
+def _not_the_hosts_procfs(host):
+    """Why /proc is not shown to be the host's, or []. Comparing /proc/self with /proc/1 is not enough: in a PID namespace of
+    its own, with a procfs mounted there, a probe finds that namespace's PID 1, and the two agree. The kernel's fixed inode
+    settles it: a probe in the first PID namespace reads /proc/self only through that namespace's own procfs (through
+    another's, /proc/self leads nowhere), so /proc/1 is then the host's PID 1."""
+    found = []
+    self_pid_ns, root_pid_ns = host.namespace("/proc/self/ns/pid"), host.namespace("/proc/1/ns/pid")
+    if self_pid_ns is None:
+        found.append("/proc/self/ns/pid cannot be read (probe PID namespace unknown)")
+    elif self_pid_ns[1] != INIT_PID_NS_INODE:
+        found.append(f"probe is not in the host's PID namespace (/proc/self/ns/pid is inode {self_pid_ns[1]}, the host's is always {INIT_PID_NS_INODE})")
+    if root_pid_ns is None:
+        found.append("/proc/1/ns/pid cannot be read (PID namespace unknown)")
+    elif self_pid_ns is not None and self_pid_ns != root_pid_ns:
+        found.append(f"probe is not in PID 1's PID namespace (/proc/self/ns/pid is {self_pid_ns}, /proc/1/ns/pid is {root_pid_ns})")
+    mounts = _parse_mountinfo(host.read(MOUNTINFO)) or []
+    on_proc = [m.fstype for m in mounts if m.mountpoint == "/proc"]
+    if on_proc != ["proc"]:
+        found.append(f"/proc is not one procfs mount, so its namespaces are not shown to be the host's (mounted there: {', '.join(on_proc) or 'nothing'})")
+    over = sorted(m.mountpoint for m in mounts if re.match(r"/proc/(self|thread-self|[0-9]+)(/|$)", m.mountpoint))
+    if over:
+        found.append("something is mounted over a process's entry in /proc: " + ", ".join(over))
+    return found
+
+
+def sshd_absent(host):
+    """No remote-shell server on the host (rescoped q-20: C1 SBOM/dpkg + binaries, C2 verity /usr + every other
+    mount noexec, C3 ss -ltnu and kernel tables allowlist + single/checked netns). Every problem is named, not the first only."""
+    found = []
+    # C1: no remote-shell binary on the host, and no remote-shell server package in dpkg
+    for path in SSHD_BINARIES:
+        state, detail = host.lookup(path)
+        if state == "present":
+            found.append(f"{path} is present ({detail})")
+        elif state == "error":
+            found.append(f"{path} cannot be checked ({detail})")
+    for name in SSH_SERVER_NAMES:
+        on_path = host.which(name)
+        if on_path and on_path not in SSHD_BINARIES:
+            found.append(f"{name} is on PATH as {on_path}")
+    found += _dpkg_remote_shells(host)
+    # C2: /usr is verity-protected (usrhash verified) and every other mount is noexec, in the host's own mount namespace
+    found += _not_the_hosts_mounts(host)
+    found += _usr_verity_and_mounts(host)
+    # C3: ss -Hltnu and /proc/net/{tcp,udp}{,6} (TCP & UDP, v4+v6) show only allowlisted listeners, and single/checked netns
+    found += _check_listeners_and_netns(host)
+    if found:
+        why = "this host is not shown to be free of a remote-shell server (a production KMS host has none, q-20): " + "; ".join(found)
+        if host.read(STAGING_VARIANT) is not None:
+            why += (f". This is the STAGING image variant ({STAGING_VARIANT}): its operator sshd is staging-only, and "
+                    "a staging host is never a production host")
+        return False, why
+    return True, ("no remote-shell server package or binary, /usr is verity-verified and every other mount noexec, "
+                  "only allowlisted TCP/UDP listeners in a single verified network namespace (q-20: absent)")
+
+
 PROBES = {"core_dumps_disabled": core_dumps, "hibernation_disabled": hibernation,
           "swap_disabled_or_encrypted": swap, "kms_service_unprivileged": unprivileged,
           "kms_service_sandboxed": sandboxed, "kms_capabilities_minimal": capabilities,
           "kms_apparmor_enforced": apparmor, "kms_runtime_admission_required": runtime_admission,
           "kms_opensc_leaves_piv_cards": opensc_leaves_piv_cards, "kms_pcscd_access_rule": pcscd_access_rule,
-          "kernel_sysctl_baseline": sysctl_baseline, "bootstrap_and_kms_users_separate": separate_users}
+          "kernel_sysctl_baseline": sysctl_baseline, "bootstrap_and_kms_users_separate": separate_users,
+          "sshd_absent": sshd_absent}

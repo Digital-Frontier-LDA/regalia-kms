@@ -9,6 +9,7 @@ import sys
 import hashlib
 import io
 import json
+import pathlib
 import os
 import re
 import struct
@@ -131,12 +132,70 @@ TPM2_PT_NV_WRITE_RECOVERY: 0x0
 """
 GETCAP_CMD = ("tpm2_getcap", "properties-variable")
 USB = "/sys/bus/usb/devices"
-# nft -j list table inet regalia_kms, trimmed (captured from the rendered table in a network namespace)
-NFT_JSON = json.dumps({"nftables": [
-    {"table": {"family": "inet", "name": "regalia_kms"}},
-    {"chain": {"family": "inet", "table": "regalia_kms", "name": "input", "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
-    {"chain": {"family": "inet", "table": "regalia_kms", "name": "forward", "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}},
-    {"chain": {"family": "inet", "table": "regalia_kms", "name": "output", "type": "filter", "hook": "output", "prio": 0, "policy": "drop"}}]})
+NFT_LIST = ("nft", "-j", "list", "table", "inet", "regalia_kms")
+
+
+def on(protocol, field, right, op="=="):
+    """One match of nft -j's, on a header field."""
+    return {"match": {"op": op, "left": {"payload": {"protocol": protocol, "field": field}}, "right": right}}
+
+
+def meta(key, right):
+    return {"match": {"op": "==", "left": {"meta": {"key": key}}, "right": right}}
+
+
+def ct(right, op="=="):
+    return {"match": {"op": op, "left": {"ct": {"key": "state"}}, "right": right}}
+
+
+def net(addr, bits):
+    return {"prefix": {"addr": addr, "len": bits}}
+
+
+ACCEPT, DROP = {"accept": None}, {"drop": None}
+SYN = {"match": {"op": "==", "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, {"|": ["fin", "syn", "rst", "ack"]}]}, "right": "syn"}}
+PMTU = [on("icmp", "type", {"set": ["destination-unreachable", "time-exceeded"]}), ACCEPT]
+
+
+def nft_rules(mesh="wg-svc"):
+    """{chain: [rule expressions]}: what firewall.py renders for a host with a service mesh, as nft -j lists it."""
+    inside = [on("ip6", "saddr", net("fd00:80::", 48)), on("ip6", "daddr", net("fd00:80::", 48))]
+    settled = [[meta("nfproto", "ipv6"), DROP], [ct("invalid", "in"), DROP], [ct(["established", "related"], "in"), ACCEPT]]
+
+    def tunnel(key):
+        name = meta(key, mesh)
+        return [[name, *inside, on("tcp", "dport", 7444), SYN, ct("new", "in"), ACCEPT],
+                [name, *inside, on("tcp", "dport", 7444), ct("established", "in"), ACCEPT],
+                [name, *inside, on("tcp", "sport", 7444), ct("established", "in"), ACCEPT],
+                [name, DROP]]
+    return {
+        "input": [[meta("iif", "lo"), ACCEPT], *tunnel("iifname"), *settled,
+                  [on("ip", "daddr", "192.0.2.10"), on("tcp", "dport", 8443),
+                   on("ip", "saddr", {"set": [net("198.51.100.0", 24), "203.0.113.128"]}), ACCEPT],
+                  [on("ip", "saddr", {"set": [net("203.0.113.0", 28)]}), on("icmp", "type", "echo-request"), ACCEPT], PMTU],
+        "forward": [],
+        "output": [[meta("oif", "lo"), ACCEPT], *tunnel("oifname"), *settled,
+                   [on("ip", "daddr", "203.0.113.192"), on("tcp", "dport", 6514), ACCEPT],
+                   [on("ip", "daddr", "203.0.113.194"), on("udp", "dport", 53), ACCEPT], PMTU]}
+
+
+def nft_listing(rules=None, handle=1, comment="rendered", policy="drop", extra=()):
+    """What nft -j list table inet regalia_kms prints for those rules; the handles are the kernel's, from "handle" on."""
+    rules = nft_rules() if rules is None else rules
+    items = [{"metainfo": {"version": "1.1.3", "json_schema_version": 1}}, {"table": {"family": "inet", "name": "regalia_kms", "handle": handle}}]
+    for name in rules:
+        handle += 1
+        items.append({"chain": {"family": "inet", "table": "regalia_kms", "name": name, "handle": handle, "type": "filter", "hook": name,
+                                "prio": 0, "policy": policy}})
+    for name, held in rules.items():
+        for expr in held:
+            handle += 1
+            items.append({"rule": {"family": "inet", "table": "regalia_kms", "chain": name, "handle": handle, "comment": comment, "expr": expr}})
+    return json.dumps({"nftables": items + list(extra)})
+
+
+NFT_JSON = nft_listing()
+SITE_JSON = (pathlib.Path(__file__).resolve().parents[1] / "deploy" / "baremetal" / "site.example.json").read_text(encoding="utf-8")
 # cryptsetup luksDump --dump-json-metadata, trimmed: the TPM2 slot 1 with the token
 # systemd-cryptenroll --tpm2-device --tpm2-pcrlock writes (NV-backed: the one shape today under which
 # a retired boot image stops unlocking the disk, #135; captured from e2e/pcrlock-luks-swtpm.sh), and the
@@ -214,6 +273,7 @@ class FakeHost:
             # sealed to the host key and the TPM under PCR 7 and the signed PCR 11 policy (#198 requires it)
             PIN_FILE: cred("host-pk-7-11.cred"),
             host_probe.PCRLOCK_POLICY: json.dumps(PCRLOCK),
+            host_probe.SITE_CONFIG: SITE_JSON,
         }
         self.bytes = {host_probe.SECURE_BOOT_VAR: SB_ON, host_probe.DB_VAR: DB, host_probe.KMS_BINARY: KMS_BYTES}
         self.dirs = {"/sys/class/tpm/tpm0/pcr-sha256": [str(i) for i in range(24)], USB: ["1-1", "1-1.4", "usb1"],
@@ -225,6 +285,8 @@ class FakeHost:
         self.boot_where = {}
         self.tools = {"tpm2_readpublic", "tpm2_getcap", "opensc-tool", "pkcs11-tool"}
         self.stats = {"/usr/bin/opensc-tool": (0, 0, 0o100700), "/usr/bin/pkcs11-tool": (0, 0, 0o100700)}
+        # what nft lists in a network namespace of its own, once it has loaded the rendered ruleset, and the persisted file
+        self.rendered, self.persisted, self.rendered_text = (0, nft_listing(handle=40)), (0, nft_listing(handle=70)), None
         self.runs = {
             # LVM on LUKS: the root is a logical volume whose ancestor is the crypt device
             ("findmnt", "-n", "-o", "SOURCE", "/"): (0, "/dev/mapper/vg-root\n"),
@@ -234,7 +296,7 @@ class FakeHost:
             ("cryptsetup", "luksDump", "--dump-json-metadata", "/dev/sda3"): (0, LUKS_JSON),
             ("tpm2_readpublic", "-Q", "-c", host_probe.IMPORT_HANDLE, "-f", "pem", "-o", "/dev/stdout"): (0, PEM),
             ("ss", "-xpn"): (0, ""),
-            ("nft", "-j", "list", "table", "inet", "regalia_kms"): (0, NFT_JSON),
+            NFT_LIST: (0, NFT_JSON),
             GETCAP_CMD: (0, GETCAP),
             OPEN_PIN: (0, ""),
             # "/", the host key and the credstore are all on the one LUKS volume under the root filesystem
@@ -253,7 +315,14 @@ class FakeHost:
     def readlink(self, path): return None
     def stat(self, path): return self.stats.get(path)
     def which_all(self, tool): return [p for p in self.stats if p.rsplit("/", 1)[1] == tool]
-    def run(self, argv): return self.runs.get(tuple(argv), (1, ""))
+
+    def run(self, argv):
+        if argv[:5] == ["unshare", "--net", "/bin/sh", "-c", host_probe.NFT_TEXT]:
+            self.rendered_text = argv[6]
+            return self.rendered
+        if argv == ["unshare", "--net", "/bin/sh", "-c", host_probe.NFT_FILE, "sh", host_probe.PERSISTED_FIREWALL]:
+            return self.persisted
+        return self.runs.get(tuple(argv), (1, ""))
 
 
 def probe(host, name):
@@ -290,7 +359,7 @@ class HostProbe(unittest.TestCase):
             "pin_credentials_sealed_as_recorded": (lambda h: h.files.__setitem__(PIN_FILE, cred("host.cred")), "the host key alone (bench only)"),
             "hsm_token_attached": (lambda h: h.files.__setitem__(USB + "/1-1.4/idProduct", "4108\n"), "no Nitrokey HSM"),
             "token_clients_root_only": (lambda h: h.stats.__setitem__("/usr/bin/opensc-tool", (0, 0, 0o100755)), "others can run or change"),
-            "firewall_default_deny": (lambda h: h.runs.pop(("nft", "-j", "list", "table", "inet", "regalia_kms")), "not loaded"),
+            "firewall_default_deny": (lambda h: h.runs.pop(NFT_LIST), "not loaded"),
             "tpm_lockout_policy": (lambda h: h.runs.__setitem__(GETCAP_CMD, (0, GETCAP.replace("MAX_AUTH_FAIL: 0x20", "MAX_AUTH_FAIL: 0x3"))), "not the commissioned ones"),
         }
         for name, (breakit, reason) in cases.items():
@@ -496,11 +565,11 @@ class HostProbe(unittest.TestCase):
         self.assertEqual(host_probe.PEER_CRYPTTAB_OPTIONS, {"luks", "x-initrd.attach", "discard", "tries", "timeout", "token-timeout",
                                                              "x-systemd.device-timeout", "no-read-workqueue", "no-write-workqueue",
                                                              "same-cpu-crypt", "submit-from-crypt-cpus", "tpm2-measure-pcr", "tpm2-measure-bank"})
-        # the initrd's own line passes as the host's
+        # the initrd's own crypttab names no volume: its generator owns the root unit, so stock
+        # systemd-cryptsetup-generator can never attach root by another name
         with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "baremetal", "initrd", "dracut",
                                "90regalia-unlock", "crypttab")) as f:
-            line = [l for l in f if l.strip() and not l.startswith("#")][0].replace("root PARTLABEL=regalia-root", "root_crypt UUID=abcd")
-        self.assertTrue(host_probe.root_unlock(self.peer_host(crypttab=line), self.RECORD)[0], line)
+            self.assertEqual([l for l in f if l.strip() and not l.startswith("#")], [])
         # ONLY options known to leave the unlock alone: each of these changes what opens the volume or where its key goes
         for option in ("header=/boot/root.hdr", "link-volume-key=@u::%logon:rootkey", "plain", "tcrypt", "bitlk", "swap", "tmp",
                        "try-empty-password", "noauto", "headless", "headless=true", "key-slot=1", "keyfile-size=16", "nofail",
@@ -1023,8 +1092,8 @@ class HostProbe(unittest.TestCase):
     def test_a_dormant_table_fails_the_firewall(self):
         h = FakeHost()
         d = json.loads(NFT_JSON)
-        d["nftables"][0]["table"]["flags"] = "dormant"     # the shape nft -j prints (captured)
-        h.runs[("nft", "-j", "list", "table", "inet", "regalia_kms")] = (0, json.dumps(d))
+        d["nftables"][1]["table"]["flags"] = "dormant"     # the shape nft -j prints (captured)
+        h.runs[NFT_LIST] = (0, json.dumps(d))
         value, why = host_probe.firewall(h)
         self.assertFalse(value)
         self.assertIn("DORMANT", why)
@@ -1037,7 +1106,7 @@ class HostProbe(unittest.TestCase):
                 for c in d["nftables"]:
                     if c.get("chain", {}).get("hook") == hook:
                         c["chain"]["policy"] = "accept"
-                h.runs[("nft", "-j", "list", "table", "inet", "regalia_kms")] = (0, json.dumps(d))
+                h.runs[NFT_LIST] = (0, json.dumps(d))
                 value, why = host_probe.firewall(h)
                 self.assertFalse(value)
                 self.assertIn(hook, why)
@@ -2360,6 +2429,172 @@ class SignedEvidence(unittest.TestCase):
         rc, report = self.run_probe(*self.write(self.doc()), key_sha="0" * 64)
         self.assertEqual(rc, 1)
         self.assertIn("recorded fingerprint", " ".join(report["evidence_problems"]))
+
+
+class FirewallIsTheRenderedOne(unittest.TestCase):
+    """firewall_default_deny (q-20, regalia-kms-r1s.12): the loaded table, and the fragment on /var that every boot reloads,
+    are what firewall.py renders from this host's site.json. nft lists all three as JSON and the listings are compared, so
+    no rule is ever read out of nft's text. The listings here are fixtures; e2e/baremetal-firewall-netns.sh, section 7,
+    runs the same probe with the real nft and the kernel."""
+
+    # a host enrolled before q-20 keeps this rule, loaded and persisted, until its fragment is rendered again
+    OLD_SSH = [on("ip", "daddr", "192.0.2.10"), on("tcp", "dport", 22), on("ip", "saddr", {"set": [net("203.0.113.0", 28)]}), ACCEPT]
+
+    def judge(self, loaded=None, persisted=None, rendered=None):
+        """The verdict on a host whose loaded and persisted rules are these; a rule set left out is the rendered one."""
+        h = FakeHost()
+        if rendered is not None:
+            h.rendered = 0, nft_listing(rendered, handle=40)
+        h.runs[NFT_LIST] = 0, nft_listing(rendered if loaded is None else loaded)
+        h.persisted = 0, nft_listing(rendered if persisted is None else persisted, handle=70)
+        return host_probe.firewall(h)
+
+    def both_refuse(self, rules, *reasons, rendered=None):
+        for where, verdict in (("the loaded inet regalia_kms", self.judge(loaded=rules, rendered=rendered)),
+                               ("the persisted ruleset", self.judge(persisted=rules, rendered=rendered))):
+            with self.subTest(where=where):
+                self.assertFalse(verdict[0], verdict[1])
+                for reason in (where,) + reasons:
+                    self.assertIn(reason, verdict[1])
+
+    def test_the_rendered_ruleset_passes_whatever_its_handles_and_comments(self):
+        h = FakeHost()
+        h.persisted = 0, nft_listing(handle=500, comment="worded otherwise")
+        value, why = host_probe.firewall(h)
+        self.assertTrue(value, why)
+        self.assertIn("no TCP :22", why)
+
+    def test_nft_is_given_this_hosts_own_ruleset(self):
+        """What the two tables are held against is firewall.py's render of the site.json on this host, for every role."""
+        from deploy.baremetal import firewall, sitecfg
+        from tests.test_baremetal_bootnet import site
+        from tests.test_baremetal_single_node_network import single_site
+        roles = {"the plain example": json.loads(SITE_JSON), "single-node": single_site()}
+        for name in "abc":
+            roles["%s, boot mesh" % name] = site(name)
+            roles["%s, boot and service mesh" % name] = dict(site(name), service_mesh={"interface": "wg-svc", "listen_port": 51821, "sync_port": 7444})
+        for role, doc in roles.items():
+            with self.subTest(role):
+                h = FakeHost()
+                h.files[host_probe.SITE_CONFIG] = json.dumps(doc)
+                value, why = host_probe.firewall(h)
+                self.assertTrue(value, why)
+                self.assertEqual(h.rendered_text, firewall.render(sitecfg.validate(doc)))
+
+    def test_a_rule_that_is_not_rendered_fails_it(self):
+        """The rule of before q-20, TCP :22 in any other form, a way out to an undeclared destination, a jump, a verdict map."""
+        for label, chain, expr in (
+            ("the old SSH rule", "input", self.OLD_SSH),
+            ("22 in a range", "input", [on("tcp", "dport", {"range": [20, 30]}), ACCEPT]),
+            ("everything but 443", "input", [on("tcp", "dport", 443, "!="), ACCEPT]),
+            ("a jump", "input", [on("tcp", "dport", 22), {"jump": {"target": "admin"}}]),
+            ("a verdict map", "input", [{"vmap": {"key": {"payload": {"protocol": "tcp", "field": "dport"}}, "data": {"set": [[22, ACCEPT]]}}}]),
+            ("an undeclared destination", "output", [on("ip", "daddr", "198.51.100.99"), on("tcp", "dport", 443), ACCEPT]),
+            ("a declared destination on another port", "output", [on("ip", "daddr", "203.0.113.192"), on("tcp", "dport", 443), ACCEPT]),
+        ):
+            for at in (0, None):                       # first in the chain, or last
+                with self.subTest(label, first=at == 0):
+                    rules = nft_rules()
+                    rules[chain].insert(len(rules[chain]) if at is None else at, expr)
+                    self.both_refuse(rules, "the %s chain holds a rule that is not rendered" % chain)
+
+    def test_a_mesh_rule_that_lost_a_guard_fails_it(self):
+        """The sync port's rule without its SYN match, without its conntrack state or without both would let in a new flow
+        that the rendered one drops; the answers' rule without its state would let one out to any port."""
+        for chain in ("input", "output"):
+            for label, at, lost in (("no SYN", 1, (SYN,)), ("no state", 1, (ct("new", "in"),)), ("neither", 1, (SYN, ct("new", "in"))),
+                                    ("answers with no state", 3, (ct("established", "in"),))):
+                with self.subTest(label, chain=chain):
+                    rules = nft_rules()
+                    kept = [e for e in rules[chain][at] if e not in lost]
+                    self.assertEqual(len(kept), len(rules[chain][at]) - len(lost))
+                    rules[chain][at] = kept
+                    self.both_refuse(rules, "the %s chain lacks the rendered rule" % chain)
+
+    def test_an_interface_named_after_an_nft_keyword_passes(self):
+        """sitecfg takes any wg-…: "counter" in the name is a name, and its drop is still seen, or missed, as a drop."""
+        named = nft_rules("wg-counter")
+        value, why = self.judge(rendered=named)
+        self.assertTrue(value, why)
+        without = nft_rules("wg-counter")
+        self.assertEqual(without["input"].pop(4), [meta("iifname", "wg-counter"), DROP])
+        self.both_refuse(without, "the input chain lacks the rendered rule", rendered=named)
+
+    def test_a_rule_moved_past_a_drop_fails_it(self):
+        for label, chain, source, to in (("established before the tunnel's drop", "input", 7, 1), ("loopback after the IPv6 drop", "output", 0, 5),
+                                         ("path MTU before the invalid drop", "output", -1, 6)):
+            with self.subTest(label):
+                rules = nft_rules()
+                rules[chain].insert(to, rules[chain].pop(source))
+                self.both_refuse(rules, "the %s chain holds the rendered rules in another order" % chain)
+
+    def test_a_rule_missing_or_twice_and_an_emptied_chain_fail_it(self):
+        rules = nft_rules()
+        rules["output"].insert(4, rules["output"][4])
+        self.both_refuse(rules, "or one of them twice")
+        self.both_refuse(dict(nft_rules(), output=[]), "the output chain lacks the rendered rule")
+
+    def test_the_order_of_accepts_and_of_a_sets_elements_does_not_matter(self):
+        """site.json's outbound, time.nts or CIDR entries reordered after the ruleset was loaded: the same packets pass."""
+        rules = nft_rules()
+        rules["output"][8], rules["output"][9] = rules["output"][9], rules["output"][8]
+        rules["input"][8][2] = on("ip", "saddr", {"set": ["203.0.113.128", net("198.51.100.0", 24)]})
+        self.assertNotEqual(rules, nft_rules())
+        value, why = self.judge(loaded=rules, persisted=rules)
+        self.assertTrue(value, why)
+
+    def test_a_chain_or_an_object_that_is_not_rendered_fails_it(self):
+        renamed = nft_rules()
+        renamed["egress"] = renamed.pop("output")
+        for label, listing, reason in (
+            ("another base chain", nft_listing(dict(nft_rules(), prerouting=[])), "chain prerouting is"),
+            ("a chain on another priority", NFT_JSON.replace('"prio": 0', '"prio": 10'), "chain input is"),
+            ("a named set", nft_listing(extra=[{"set": {"family": "inet", "table": "regalia_kms", "name": "s", "type": "inet_service", "handle": 90}}]),
+             "neither a chain nor a rule"),
+            ("a counter on a rule", NFT_JSON.replace('{"drop": null}', '{"counter": {"packets": 0, "bytes": 0}}, {"drop": null}', 1), "not rendered"),
+        ):
+            with self.subTest(label):
+                self.assertNotEqual(listing, NFT_JSON)
+                h = FakeHost()
+                h.persisted = 0, listing
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn(reason, why)
+        self.assertFalse(self.judge(persisted=renamed)[0])
+
+    def test_a_persisted_fragment_that_leaves_no_table_fails_it(self):
+        """nft refuses the file (missing, empty of the table, not nft's language), or loads it and finds no table to list: a
+        later "flush ruleset" or "delete table", its name quoted or not. A listing that is none fails the same way."""
+        for answer in ((1, ""), (127, ""), (0, ""), (0, "{}"), (0, '{"nftables": [1]}'), (0, '{"nftables": [{"rule": {}}]}')):
+            with self.subTest(answer=answer):
+                h = FakeHost()
+                h.persisted = answer
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn("the next boot would have no filter", why)
+
+    def test_the_persisted_file_is_checked_loaded_and_listed_by_nft(self):
+        self.assertEqual(host_probe.NFT_FILE.split(" && "), ['nft -c -f "$1"', 'nft -f "$1"', "exec " + " ".join(NFT_LIST)])
+        self.assertEqual(host_probe.NFT_TEXT.split(" && "), ['printf %s "$1" | nft -f -', "exec " + " ".join(NFT_LIST)])
+
+    def test_without_a_rendered_ruleset_to_compare_with_it_fails(self):
+        site = json.loads(SITE_JSON)
+        for label, text in (("no site.json", None), ("not JSON", "{"), ("refused by sitecfg", json.dumps(dict(site, kms_port=22))),
+                            ("a field given twice", SITE_JSON.replace('"kms_port": 8443,', '"kms_port": 8443, "kms_port": 8444,'))):
+            with self.subTest(label):
+                h = FakeHost()
+                h.files[host_probe.SITE_CONFIG] = text
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn(host_probe.SITE_CONFIG, why)
+                self.assertIsNone(h.rendered_text)
+        for answer in ((1, ""), (0, "nonsense")):
+            with self.subTest(answer=answer):
+                h = FakeHost()
+                h.rendered = answer
+                value, why = host_probe.firewall(h)
+                self.assertFalse(value, why)
+                self.assertIn("does not load and list", why)
 
 
 if __name__ == "__main__":

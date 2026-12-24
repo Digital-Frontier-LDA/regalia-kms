@@ -701,7 +701,7 @@ func TestOnlyARestrictedP256AttestationKeyIsAccepted(t *testing.T) {
 }
 
 func validConfig(peers ...*fakePeer) *bootConfig {
-	config := &bootConfig{Schema: bootSchema, NodeID: "alder", Device: "/dev/disk/by-partlabel/root", PCRs: []int{7, 11}}
+	config := &bootConfig{Schema: bootSchema, NodeID: "alder", Device: testRootDevice, PCRs: []int{7, 11}}
 	for _, peer := range peers {
 		config.Peers = append(config.Peers, peer.pin())
 	}
@@ -716,7 +716,7 @@ func TestTheBootConfigurationIsRefusedUnlessExact(t *testing.T) {
 	for reason, change := range map[string]func(*bootConfig){
 		"schema must be":                         func(c *bootConfig) { c.Schema = "v0" },
 		"node_id is not a node ID":               func(c *bootConfig) { c.NodeID = "Alder" },
-		"device must be a plain path":            func(c *bootConfig) { c.Device = "/dev/sda3; reboot" },
+		"device must be /dev/disk/by-uuid/":      func(c *bootConfig) { c.Device = "/dev/sda3; reboot" },
 		"pcrs must be an ascending list":         func(c *bootConfig) { c.PCRs = []int{11, 7} },
 		"pcrs must be an ascending list of PCR":  func(c *bootConfig) { c.PCRs = []int{7, 7} },
 		"pcrs must be an ascending list of PCR ": func(c *bootConfig) { c.PCRs = []int{24} },
@@ -765,9 +765,9 @@ func token(peer, slot string, epoch uint64) map[string]any {
 	return map[string]any{"type": tokenType, "keyslots": []string{slot}, "version": 1, "target": "alder", "peer": peer, "path_epoch": epoch, "local": sealedLocal()}
 }
 
-// luksCopy is one copy of a LUKS2 header as cryptsetup writes it: the 4096-byte binary header with its
-// SHA-256 checksum, then the JSON area.
-func luksCopy(magic string, offset, sequence uint64, metadata []byte) []byte {
+// luksCopyWithUUID is one copy of a LUKS2 header as cryptsetup writes it: the 4096-byte binary header with its
+// SHA-256 checksum and optional UUID at offset 168, then the JSON area.
+func luksCopyWithUUID(magic string, offset, sequence uint64, uuid string, metadata []byte) []byte {
 	const size = luksMinHeader
 	out := make([]byte, size)
 	copy(out, magic)
@@ -775,11 +775,20 @@ func luksCopy(magic string, offset, sequence uint64, metadata []byte) []byte {
 	binary.BigEndian.PutUint64(out[8:], size)
 	binary.BigEndian.PutUint64(out[16:], sequence)
 	copy(out[72:], "sha256")
+	if len(uuid) > 0 {
+		copy(out[168:208], uuid)
+	}
 	binary.BigEndian.PutUint64(out[256:], offset)
 	copy(out[luksBinaryHeader:], metadata)
 	sum := sha256.Sum256(out)
 	copy(out[448:], sum[:])
 	return out
+}
+
+// luksCopy is one copy of a LUKS2 header as cryptsetup writes it: the 4096-byte binary header with its
+// SHA-256 checksum, then the JSON area.
+func luksCopy(magic string, offset, sequence uint64, metadata []byte) []byte {
+	return luksCopyWithUUID(magic, offset, sequence, testRootUUID, metadata)
 }
 
 func luksImage(tokens map[string]any) []byte {
@@ -864,6 +873,128 @@ func TestTheLUKS2HeaderIsReadFromTheDiskAndItsNewerValidCopyIsUsed(t *testing.T)
 	wantError(t, err, "the LUKS2 metadata is not readable JSON")
 }
 
+// editCipher is what e2e/lib/luks2edit.py does to build the (b) plant: change the data segment's cipher - its
+// "encryption" field, the one a real LUKS2 segment carries - in BOTH header copies and recompute both unkeyed
+// checksums. It is a second implementation of that edit, not the Python one: the bytes of the two are not compared.
+// The edited two-copy header is read back by the production parser (readLUKSHeader, as luksMetadata chooses the
+// copy) and must still be accepted, with only the cipher field - and the checksums it forces - changed.
+func editCipher(t *testing.T, image []byte, newCipher string) ([]byte, string) {
+	t.Helper()
+	old := ""
+	for _, offset := range []int64{0, luksMinHeader} {
+		binaryHeader := make([]byte, luksBinaryHeader)
+		copy(binaryHeader, image[offset:offset+luksBinaryHeader])
+		area := make([]byte, luksMinHeader-luksBinaryHeader)
+		copy(area, image[offset+luksBinaryHeader:offset+luksMinHeader])
+		// disk.go trims the area at its first NUL before unmarshaling: the NULs are padding, not JSON.
+		end := bytes.IndexByte(area, 0)
+		if end < 0 {
+			end = len(area)
+		}
+		meta := map[string]any{}
+		if err := json.Unmarshal(area[:end], &meta); err != nil {
+			t.Fatal(err)
+		}
+		segments, ok := meta["segments"].(map[string]any)
+		if !ok {
+			t.Fatal("the metadata has no segments object")
+		}
+		segment, ok := segments["0"].(map[string]any)
+		if !ok {
+			t.Fatal("the metadata has no segments.0 object")
+		}
+		oldCipher, ok := segment["encryption"].(string)
+		if !ok {
+			t.Fatal("segments.0 has no encryption field (or it is not a string)")
+		}
+		if offset == 0 {
+			old = oldCipher
+		} else if oldCipher != old {
+			t.Fatalf("the two copies disagreed on the cipher: %q vs %q", old, oldCipher)
+		}
+		segment["encryption"] = newCipher
+		edited, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(edited) > len(area) {
+			t.Fatalf("the edited JSON (%d bytes) no longer fits the area (%d bytes)", len(edited), len(area))
+		}
+		newArea := make([]byte, len(area))
+		copy(newArea, edited) // NUL-padded to the area size, as luksCopy leaves it
+		// the checksum does not cover itself: disk.go zeroes [448:512] before hashing. Take the new one from a
+		// zeroed COPY so binaryHeader keeps every other byte - including [480:512], the padding past the 32-byte
+		// checksum field - exactly as the header had it, and write back only those 32 bytes.
+		hashed := append(append([]byte{}, binaryHeader...), newArea...)
+		for i := 448; i < 512; i++ {
+			hashed[i] = 0
+		}
+		sum := sha256.Sum256(hashed)
+		copy(binaryHeader[448:480], sum[:])
+		copy(image[offset:offset+luksBinaryHeader], binaryHeader)
+		copy(image[offset+luksBinaryHeader:offset+luksMinHeader], newArea)
+	}
+	return image, old
+}
+
+// TestTheEditedLUKS2HeaderStillParses builds the (b) plant's header from the ONE shared vector (tests/vectors/
+// rootheader-v1.json, the real installer shape), the way e2e/lib/luks2edit.py does it in the e2e: the cipher - the
+// segment's "encryption" field - edited to the kernel's pass-through in both copies, the unkeyed checksums
+// recomputed. The production parser (readLUKSHeader, as luksMetadata chooses the copy) must still accept it and read
+// the edited cipher, and only the cipher field - and the checksums it forces - may change.
+func TestTheEditedLUKS2HeaderStillParses(t *testing.T) {
+	image := rootGuardImage(t) // the vector's two copies, compact
+	original := append([]byte{}, image...)
+	edited, old := editCipher(t, append([]byte{}, image...), "null")
+	if old != rootCipher {
+		t.Fatalf("the original cipher was %q, not %s", old, rootCipher)
+	}
+	// the production parser still accepts it, and it reads the edited cipher
+	parsed, err := luksMetadata(bytes.NewReader(edited))
+	if err != nil {
+		t.Fatalf("the edited header did not parse: %v", err)
+	}
+	var readBack struct {
+		Segments map[string]struct {
+			Encryption string `json:"encryption"`
+		} `json:"segments"`
+	}
+	if err := json.Unmarshal(parsed, &readBack); err != nil {
+		t.Fatal(err)
+	}
+	if readBack.Segments["0"].Encryption != "null" {
+		t.Fatalf("the parser read cipher %q, not null", readBack.Segments["0"].Encryption)
+	}
+	// only the cipher field changed: each binary header is byte-for-byte the original apart from the 32-byte checksum
+	// field - the padding past it ([480:512]) included, as the editor now preserves it - and the JSON undoes to the
+	// original with the cipher put back
+	for _, offset := range []int64{0, luksMinHeader} {
+		for i := 0; i < luksBinaryHeader; i++ {
+			if (i < 448 || i >= 480) && original[offset+int64(i)] != edited[offset+int64(i)] {
+				t.Fatalf("binary header byte %d changed outside the checksum field", i)
+			}
+		}
+	}
+	var restored map[string]any
+	if err := json.Unmarshal(parsed, &restored); err != nil {
+		t.Fatal(err)
+	}
+	restoredSegments, ok := restored["segments"].(map[string]any)
+	if !ok {
+		t.Fatal("the parsed metadata has no segments object")
+	}
+	restoredSegment, ok := restoredSegments["0"].(map[string]any)
+	if !ok {
+		t.Fatal("the parsed metadata has no segments.0 object")
+	}
+	restoredSegment["encryption"] = rootCipher
+	restoredJSON, _ := json.Marshal(restored)
+	originalJSON, _ := json.Marshal(rootMetadata(t))
+	if !bytes.Equal(restoredJSON, originalJSON) {
+		t.Fatalf("the JSON changed outside the cipher field:\n%s\n%s", restoredJSON, originalJSON)
+	}
+}
+
 func TestTheTransportIsOneBoundedRequestPerConnection(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -903,7 +1034,7 @@ func TestTheTransportIsOneBoundedRequestPerConnection(t *testing.T) {
 func newUnlocker(t *testing.T, directory string, log io.Writer, peers ...*fakePeer) *unlocker {
 	t.Helper()
 	paths, _ := pathsOf(t, tokensFor(peers...))
-	return &unlocker{config: configFor(peers...), o: options{sessionDir: directory, askDir: askpass.Dir, requestID: askpass.RootID, volume: "/dev/mapper/root"}, paths: paths,
+	return &unlocker{config: configFor(peers...), o: options{sessionDir: directory, askDir: askpass.Dir, requestID: askpass.RequestID(testRootDevice), volume: "/dev/mapper/root"}, paths: paths,
 		local: bytes.Repeat([]byte{0x11}, 32), boot: testSession(t), dial: dialer(peers...), quote: noQuote,
 		sleep: func(time.Duration) {}, out: io.Discard, diagnostics: log}
 }

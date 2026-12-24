@@ -77,9 +77,11 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
 | File | Holds |
 |---|---|
 | `/etc/regalia/audit-ship.env` | `COLLECTOR=https://host[:port]`, `SITE=<site>` |
-| `client.crt`, `client.key` | this node's client certificate and key (0640 root:regalia-audit-ship) |
-| `collector-ca.pem` | the CA the collector's server certificate must chain to |
-| `collector-receipt.pub` | the pinned receipt key(s), one 64-hex Ed25519 public key a line, `#` comments |
+| `/etc/regalia/audit-ship` | the directory the other rows live in (0755 root:root) |
+| `client.crt` | this node's client certificate (0644 root:regalia-audit-ship: a certificate is public, and `regalia-audit-prune@` reads it as the trail's owner with no capability) |
+| `client.key` | this node's client key (0640 root:regalia-audit-ship) |
+| `collector-ca.pem` | the CA the collector's server certificate must chain to (0644 root:regalia-audit-ship) |
+| `collector-receipt.pub` | the pinned receipt key(s), one 64-hex Ed25519 public key a line, `#` comments (0644 root:regalia-audit-ship: prune reads it without capabilities) |
 
 - Before every start, each `regalia-audit-ship@<trail>` runs `regalia-audit-ship check`. That validates all of
   it together: the https origin (no path, query, fragment or user), the site, the certificate and key as a pair
@@ -87,6 +89,10 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
   name.
 - **On an update that brings this check, install `collector-receipt.pub` first, then the new unit.** Without the
   pin, every shipper refuses to start, by name, until it is there.
+- **On an update that brings the modes this table names:** on a host where the operator installed the files
+  earlier, set `client.crt`, `collector-ca.pem` and `collector-receipt.pub` to 0644 (and the directory to 0755)
+  before the next prune run: until then `regalia-audit-prune@sync` and `regalia-audit-prune@admission` fail
+  (exit 2), unable to read the certificate their command line is given, and their trails keep growing.
 - **On an update that brings the policy position (epic #40 `.1.2`), upgrade the collector before the KMS.**
   `regalia-audit-collector` decodes events strictly, so one older than this change refuses the KMS's
   `authorized` record with the new fields, and no allowed operation is served. For an external service, confirm

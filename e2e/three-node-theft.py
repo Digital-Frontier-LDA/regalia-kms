@@ -42,6 +42,7 @@ import pathlib
 import sys
 import tempfile
 import time
+import traceback
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
 import threenode                                     # noqa: E402
@@ -88,7 +89,13 @@ def scenario(cluster):
     for name in names:
         cluster.start(name, SERVICES)
     for name in names:
-        ok(bool(until(lambda: cluster.lease(name), 150, 3)), "%s holds a lease" % name, cluster.journal(name, "admission")[-400:])
+        # the check's detail on failure: the admission journal rendered as a fixed-vocabulary tail (threenode.render_journal):
+        # every line a known template re-rendered from itself, or withheld and counted. The admission service's own lines
+        # carry free-form reasons (its refusals, its audit warnings), so they match no template and are counted, never
+        # shown; systemd's lifecycle lines for the unit render. A raw journal slice (the old detail) leaked whatever
+        # refusal or warning the service had printed.
+        ok(bool(until(lambda: cluster.lease(name), 150, 3)), "%s holds a lease" % name,
+           threenode.render_journal(cluster.journal(name, "admission")[-400:]))
     # regalia-2gb: a peer that holds the heartbeat can lease c before c has pulled it into its own Freshness, and section 2
     # measures the one c holds at the cut, so the cut waits until c holds one the nodes signed (cut at once: 0 s of 0 s)
     print("  OBSERVED: at its lease, c held %s" % ("a heartbeat" if cluster.heartbeat_left("c") is not None else "no heartbeat yet"))
@@ -213,6 +220,55 @@ def scenario(cluster):
        cluster.audit_stream("a", "admission")[-3:])
 
 
+def _scenario_failure(failure, cluster):
+    """What the scenario's exception says, in a public log: WHERE it raised (the stack's frames only: file, line,
+    function, from the traceback's own records — never its rendered text) and WHAT (the exception's type name). Never
+    its message, and never any local value: the message is where a step that tripped quotes the journal it was
+    holding (a refusal, a key), and the log is public. Then each node's sync and admission journals, rendered as a
+    fixed-vocabulary tail (threenode.render_journal): a line that is not a known template is counted, never shown.
+    Each journal read and each node's heartbeat events are read and rendered under their own guard, so a failure
+    costs that block only: a node whose journal cannot be read or decoded shows "diagnostics unavailable: <type
+    name>" (as sync_diagnostics does), and a node whose trail cannot be read shows "unavailable: <type name>" under
+    its heartbeat events, so a non-UTF-8 byte in a journal cannot raise out of the handler and reach the public log
+    (an exception while the print itself fails — a closed stdout — would still leave the handler, as on main). The
+    verdict is the failed count (this adds one), unchanged by any of this."""
+    frames = "  ".join("%s:%d in %s" % (frame.filename, frame.lineno, frame.name)
+                       for frame in traceback.extract_tb(failure.__traceback__)[:20])
+    ok(False, "the scenario ran to its end: %s at %s" % (type(failure).__name__, frames or "no frames"))
+    for name in sorted(cluster.nodes):
+        for service in ("sync", "admission"):
+            print("----- %s %s\n%s" % (name, service, _rendered_journal(cluster, name, service)))
+    print("----- heartbeat events")
+    print(_beat_events_bounded(cluster))
+
+
+def _rendered_journal(cluster, name, service):
+    """One node's journal for `service`, rendered as a fixed-vocabulary tail, for the scenario-failure handler. The
+    read and the render are each guarded, so a journal that cannot be read (a journalctl that exits non-zero, or does
+    not answer within 30 s), or holds a byte that is not valid UTF-8 (which makes a text read raise out of the very
+    handler), shows "diagnostics unavailable: <type name>" for that
+    node's service only — never raised, and its byte never shown — as sync_diagnostics shows its own failures."""
+    try:
+        return threenode.render_journal(cluster.journal(name, service, timeout=30, check=True))
+    except Exception as error:                  # noqa: BLE001 - the handler itself must never raise
+        # the type only: an exception's own text can hold journal bytes (a failed decode quotes the byte, a failed
+        # journalctl's error quotes its stdout and stderr)
+        return "diagnostics unavailable: %s" % type(error).__name__
+
+
+def _beat_events_bounded(cluster):
+    """The heartbeat events for the failure handler's print, rendered through the fixed vocabulary
+    (threenode.render_beat_events): per node, each event one of the fixed templates, every "reason" counted and never
+    shown (a refusal there carries a peer's own words). The renderer reads and renders each node under its own guard,
+    so a trail that cannot be read shows "unavailable: <type name>" for that node only; the whole block is guarded
+    too, so a failure reading or rendering it becomes the block's own "unavailable: <type name>" — this function
+    never raises (only the print, if the log itself is closed, could)."""
+    try:
+        return threenode.render_beat_events(cluster)
+    except Exception as error:                  # noqa: BLE001 - the read and the render must never raise
+        return "unavailable: %s" % type(error).__name__
+
+
 def main():
     try:
         machine = pathlib.Path("/etc/machine-id").read_text().strip()
@@ -238,17 +294,61 @@ def main():
     cluster = threenode.Cluster(work, audit=True)
     try:
         scenario(cluster)
-    except Exception:                     # noqa: BLE001 - a step that could not run is a failure, said once
-        import traceback
-        ok(False, "the scenario ran to its end", traceback.format_exc()[-1500:])
-        for name in list(cluster.nodes):
-            print("----- %s sync\n%s\n----- %s admission\n%s" % (name, cluster.journal(name, "sync"), name, cluster.journal(name, "admission")))
-        print("----- heartbeat events\n%s" % cluster.beat_events(list(cluster.nodes), last=8))
+    except Exception as failure:          # noqa: BLE001 - a step that could not run is a failure, said once
+        _scenario_failure(failure, cluster)
+    finally:
+        _teardown(cluster, work)
+    return 1 if failed else 0
+
+
+def _teardown(cluster, work):
+    """The body of main()'s finally: the failure diagnostic, then the teardown. The diagnostic is captured and
+    PRINTED before cluster.close(): close stops and reset-faileds every unit (which would leave them all reading
+    inactive/dead and hide which node's sync failed), and a close that raises must not lose the diagnostic, so it is
+    printed first. Captured only when the run had at least one FAIL. The verdict (the failed count) is computed and
+    returned by main() without any of this. The teardown itself is in a finally: an interrupt (Ctrl-C while a
+    diagnostic subprocess waits) is no Exception, and it must not leave the cluster's namespaces and work directory
+    behind for the next run to refuse; it reaches the caller once they are gone."""
+    try:
+        diag = ""
+        if failed > 0:
+            diag = diagnostics(cluster)
+        if diag:
+            print("\n----- regalia-sync diagnostics (the run failed; unit state and a bounded journal tail per node, "
+                  "every line rendered as a fixed-vocabulary line or withheld)")
+            print(diag)
+            print(threenode.render_state_files(cluster))      # names, owners and modes only (regalia-kms-mx6f)
     finally:
         cluster.close()
         sh("rm", "-rf", "--", str(work), check=False)
         print("\nthree-node-theft: %d passed, %d failed" % (passed, failed))
-    return 1 if failed else 0
+
+
+def diagnostics(cluster):
+    """regalia-kms-mxx9: what a node's regalia-sync looked like when the run failed — its unit state (a fixed property
+    list, read while the units are still up, so a node that never heartbeats shows up by name) and a bounded journal
+    tail, per node, every line rendered as a fixed-vocabulary line or withheld (threenode.render_journal). Returns
+    the text to print. It NEVER changes the verdict: the verdict is the
+    failed count, computed and printed without this, and the hook is isolated so that a misbehaving diagnostics (one
+    that raises, or returns garbage instead of the mapping the fixture hands back) is reported as 'diagnostics
+    unavailable' instead of propagating — the PASS/FAIL of every check and the exit status stand as before. A node
+    whose own state could not be read (one node's subprocess failed) is shown by name with 'unavailable' for its
+    state; the other nodes' output stands (the per-node isolation is in sync_diagnostics)."""
+    try:
+        info = cluster.sync_diagnostics(40)
+    except Exception as error:                     # noqa: BLE001 - the diagnostics never change the verdict
+        # the type only: an exception's own text can hold journal bytes (a failed text decode quotes the byte)
+        return "diagnostics unavailable: %s" % type(error).__name__
+    blocks = []
+    try:
+        for name, node in sorted(info.items()):
+            state = node["state"]
+            state_text = ", ".join("%s=%s" % (prop, state.get(prop, "")) for prop in threenode.SYNC_STATE_PROPS) \
+                if state is not None else "unavailable"
+            blocks.append("----- %s regalia-sync\n  unit: %s\n%s" % (name, state_text, node["journal"]))
+    except Exception as error:                     # noqa: BLE001 - garbage from the hook is reported, not raised
+        return "diagnostics unavailable: %s" % type(error).__name__
+    return "\n".join(blocks)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,8 @@ python3 | /usr/bin/python3 python3 | every Python unit and the deploy tools
 python3-cryptography | py:cryptography | Ed25519, P-256 and AES-GCM in membership, trails, signkey, ownerauth, enrol, unlock
 systemd | systemctl journalctl systemd-analyze systemd-creds /usr/bin/systemd-tmpfiles | the units; authtime reads chronyd's journal; enrol and host_probe seal with systemd-creds; regalia-etc-factory.service makes /etc from the image's factory copy (#61)
 systemd-sysv | /sbin/init | systemd as PID 1
-util-linux | runuser findmnt lsblk | enrol, deliver and revoke run steps as regalia-sync (runuser); host_probe reads the root's block devices
+util-linux | runuser findmnt lsblk nsenter unshare | enrol, deliver and revoke run steps as regalia-sync (runuser); host_probe reads the root's block devices, and has nft list the rendered and the persisted ruleset in a network namespace of their own (unshare); os_probe inspects extra netns
+mount | /usr/bin/mount | regalia-mount-noexec.service remounts /, /run, /dev/shm and /dev noexec (q-20)
 coreutils | stat test | host_probe and os_probe's file checks
 findutils | find | os_probe's world-writable search
 libc-bin | getent | os_probe's account checks
@@ -42,7 +43,7 @@ tzdata-legacy | /usr/share/zoneinfo/right/UTC | chrony's leap seconds: authtime 
 ca-certificates | /etc/ssl/certs/ca-certificates.crt | chronyd validates its NTS-KE servers' TLS certificates against the system store (authtime's config has no ntstrustedcerts)
 tpm2-tools | tpm2_* | attestation, the anchor and counters, the owner authorization, enrolment, heartbeats
 libtss2-tcti-device0t64 | - | tpm2-tools' device TCTI (/dev/tpmrm0)
-cryptsetup-bin | cryptsetup /usr/sbin/cryptsetup | the root volume's keyslots (host_probe, unlock, recovery-reconcile)
+cryptsetup-bin | cryptsetup /usr/sbin/cryptsetup veritysetup | the root volume's keyslots (host_probe, unlock, recovery-reconcile) and /usr dm-verity status (os_probe)
 wireguard-tools | wg | the service and unlock tunnels (wgsvc, node, enrol)
 iproute2 | ip ss | the tunnels' interfaces and addresses (node, wgsvc); os_probe's listening sockets
 nftables | nft /usr/sbin/nft | the host firewall, loaded by nftables.service (enabled under /usr, gated on this host's ruleset); host_probe reads its ruleset, and regalia-kms.service checks its table is loaded (units/regalia-kms.service.d/firewall.conf)
@@ -68,7 +69,8 @@ cmd/regalia-audit-ship | /usr/bin/regalia-audit-ship | ships the audit trails to
 etcd | /usr/bin/etcd /usr/bin/etcdctl /usr/bin/etcdutl | the operational-state store (ADR-0002 D32, regalia-etcd.service); etcdutl restores a snapshot (ETCD.md)
 
 [imported-not-run]
-# Commands found in modules the host imports, which those modules run only on the signing laptop or the builder.
+# Commands found in modules the host imports, which those modules run only on the signing laptop or the builder, or
+# which a probe only looks for to prove the image does NOT ship them.
 git | uki.Checkout: the build's provenance, read at signing on the laptop (uki.py sign)
 /usr/bin/loginctl | uki.py's signing session on the laptop
 /usr/lib/systemd/systemd-measure | uki.py signs the PCR 11 policy on the laptop
@@ -77,6 +79,25 @@ gpgv | debverify: the initrd builder's archive check
 dpkg-deb | bootpins: the builder extracts the kernel and EFI stub from verified packages
 tar | bootpins: the builder extracts the pinned boot payloads
 pkcheck | os_probe only looks for polkit, which the image does not ship (absence is the expected answer)
+/usr/sbin/sshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/sshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/dropbear | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/dropbear | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/tinysshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/tinysshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/lshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/shellinaboxd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/in.telnetd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/telnetd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/in.rshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/in.rlogind | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/sbin/in.rexecd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/local/sbin/sshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/local/bin/sshd | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/lib/openssh/sshd-session | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/lib/openssh/sshd-auth | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/libexec/openssh/sshd-session | os_probe's sshd_absent only stats it to prove no remote-shell server is installed (q-20: ABSENT); never run
+/usr/bin/regalia-unlock | uki.py checks the initrd generator symlink target as data. The host does not execute this initrd binary.
 
 [not-on-host]
 # Deploy modules the host neither runs nor imports.
@@ -90,7 +111,6 @@ drill | the fault-injection drill runner (#495): the operator runs it from the l
 redfish | the servers' iLOs over Redfish (power off/on, readback), from the operator workstation: drills (#495), D32's G1 fence
 fence | the owner's iLO fence (#432, G1): run by owner.py from the management network, never on a node
 etcdconf | the etcd configuration renderer (#432, D32): nothing renders it on a host yet; enrolment does, next
-firewall | renders a host's nftables ruleset from its site config, from the operator's checkout
 initrd_drift | the scheduled initrd drift report (CI)
 manifest | regalia-manifest: propose, sign and verify membership manifests, on the laptop
 testgenesis | the staging TEST genesis material from a named TEST root (regalia-kms-223): run from the operator's checkout for a staging box, never on a node

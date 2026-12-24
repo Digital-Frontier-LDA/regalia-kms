@@ -1,9 +1,12 @@
 """deploy/baremetal/recount.py: a new definition for an unusable heartbeat sequence counter (#244)."""
+import contextlib
+import io
 import json
 import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -664,6 +667,174 @@ class CommandLine(TheHostsTpmAndChain):
                 "--owner-statement", self.d + "/statement.json"]
         self.assertEqual(recount.main(argv, ask=ask, run=run), 1)
         self.assertFalse(os.path.exists(self.d + "/audit.jsonl"))
+
+
+class TheLockGoesBack(Case):
+    """Root runs recount, and the counter's lock may not exist yet: one that root made (0600) must be the state directory's
+    owner's again at every exit, or regalia-sync is refused on it. No root here: hand_back is the real one, told it runs as
+    root, with a directory owner of the test's choosing and a chown that is only recorded."""
+    node_setup = CommandLine.node_setup
+    PHRASE = "recount 0x01500018 at 41"
+
+    def host(self):
+        """A node (a state directory of its own) whose counter is unusable and whose counter lock does not exist."""
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.lock = os.path.join(self.d, "heartbeat-counter.lock")
+        self.counter, run = self.node_setup()
+        os.unlink(self.lock)
+        # the test's user stands for root and for the directory's owner; the directory's group is another one, so a file
+        # this run made needs the chown (as tests/test_baremetal_reanchor.py does)
+        self.owner = (os.getuid(), 4343)
+        self.back, self.chowned, self.failing = [], [], ()      # each hand-back's result; each chown; which chowns fail
+        return run
+
+    def main(self, run, ask):
+        """recount's main under that hand_back: (exit status, what it printed on standard error)."""
+        real_back, real_stat = m.hand_back, os.stat
+
+        def stat(path, *args, **kw):
+            held = real_stat(path, *args, **kw)
+            return mock.Mock(st_uid=self.owner[0], st_gid=self.owner[1], st_mode=held.st_mode) if path == self.d else held
+
+        def chown(fd, uid, gid):
+            self.chowned.append((os.fstat(fd).st_ino, uid, gid))
+            if len(self.chowned) in self.failing:
+                raise PermissionError("not permitted")
+
+        def back(*args, **kw):
+            with mock.patch.object(m.os, "stat", side_effect=stat):
+                try:
+                    self.back.append(real_back(*args, **dict(kw, euid=lambda: 0, chown=chown)))
+                except (OSError, m.Refused) as failure:
+                    self.back.append(failure)
+                    raise
+        err = io.StringIO()
+        argv = ["--config", self.d + "/node.json", "--audit-log", self.d + "/audit.jsonl"]
+        with mock.patch.object(m, "hand_back", back), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            return recount.main(argv, ask=ask, run=run), err.getvalue()
+
+    def outcome(self):
+        with open(self.d + "/audit.jsonl") as f:
+            return json.loads(f.readlines()[-1]).get("outcome")
+
+    def given_back(self, times):
+        """The lock, and no other file, was given to the directory's owner, once for each time it was taken."""
+        self.assertEqual(self.chowned, [(os.stat(self.lock).st_ino,) + self.owner] * times)
+        self.assertEqual(self.back, [[self.lock]] * times)
+
+    def test_after_a_success(self):
+        run = self.host()
+        self.assertEqual(self.main(run, lambda prompt: self.PHRASE)[0], 0)
+        self.assertEqual(self.outcome(), "ALLOW")
+        self.given_back(2)
+
+    def test_after_a_plan_that_is_denied(self):
+        run = self.host()
+        os.unlink(self.d + "/freshness.json")                   # no heartbeat: refused after the old counter was read
+        status, said = self.main(run, lambda prompt: self.fail("nothing is asked"))
+        self.assertEqual((status, self.outcome()), (1, "DENY"))
+        self.assertIn("no heartbeat given verifies", said)
+        self.given_back(1)
+
+    def test_without_the_confirmation_and_already_while_it_is_asked(self):
+        def closed(prompt):
+            raise EOFError
+        for name, answer in (("wrong", lambda prompt: "yes"), ("empty", lambda prompt: ""), ("end of input", closed)):
+            with self.subTest(name):
+                run, asked = self.host(), []
+
+                def ask(prompt):
+                    asked.append(len(self.chowned))             # a run killed here runs no `finally`
+                    return answer(prompt)
+                self.assertEqual(self.main(run, ask)[0], 1)
+                self.assertEqual((asked, self.outcome()), ([1], "DENY"))
+                self.given_back(1)
+
+    def test_after_an_interrupt_at_the_prompt(self):
+        run = self.host()
+
+        def interrupted(prompt):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.main(run, interrupted)
+        self.assertEqual(self.outcome(), "DENY")
+        self.given_back(1)
+
+    def test_after_an_exception_under_the_first_lock(self):
+        run = self.host()
+
+        def gone(argv, **kw):
+            if os.path.lexists(self.lock):                      # the first call to the TPM once the lock was made
+                raise OSError("the TPM went away")
+            return run(argv, **kw)
+        status, said = self.main(gone, lambda prompt: self.fail("nothing is asked"))
+        self.assertEqual((status, self.outcome()), (1, "DENY"))
+        self.assertIn("the TPM went away", said)
+        self.given_back(1)
+
+    def test_after_an_exception_while_the_counter_is_replaced(self):
+        run = self.host()
+
+        def cut(argv, **kw):
+            if argv[0] == "tpm2_nvdefine":
+                raise OSError("the TPM went away")
+            return run(argv, **kw)
+        self.assertEqual(self.main(cut, lambda prompt: self.PHRASE)[0], 3)
+        self.assertEqual(self.outcome(), "INCOMPLETE")
+        self.given_back(2)
+
+    def test_a_lock_that_is_already_the_owner_s_is_left_as_it_was(self):
+        run = self.host()
+        with open(self.lock, "w"):
+            pass
+        before = os.stat(self.lock)
+        self.owner = (before.st_uid, before.st_gid)
+        self.assertEqual(self.main(run, lambda prompt: self.PHRASE)[0], 0)
+        after = os.stat(self.lock)
+        self.assertEqual((after.st_ino, after.st_uid, after.st_gid, after.st_mode), (before.st_ino, before.st_uid, before.st_gid, before.st_mode))
+        self.assertEqual(self.chowned, [])
+        self.assertEqual(self.back, [[], []])                   # judged each time, nothing to change
+
+    def test_a_link_in_place_of_the_lock_is_refused_and_never_followed(self):
+        for when in ("before the run", "at the prompt"):
+            for exists in (False, True):
+                with self.subTest(when=when, target_exists=exists):
+                    run, target = self.host(), os.path.join(self.d, "elsewhere")
+                    if exists:
+                        with open(target, "w") as f:
+                            f.write("not a lock")
+
+                    def ask(prompt):
+                        os.unlink(self.lock)
+                        os.symlink(target, self.lock)
+                        return self.PHRASE
+                    if when == "before the run":
+                        os.symlink(target, self.lock)
+                    status, said = self.main(run, ask)
+                    self.assertEqual((status, self.outcome()), (1, "DENY"))
+                    self.assertTrue(os.path.islink(self.lock))
+                    self.assertEqual(os.path.lexists(target), exists)       # never made through the link
+                    self.assertNotIn("0x01500018", self.counter.run.nv)       # nothing was defined
+                    self.assertEqual(len(self.chowned), 0 if when == "before the run" else 1)   # the lock it made, no target
+                    self.assertIsInstance(self.back[-1], OSError)           # O_NOFOLLOW
+                    self.assertIn("do NOT chown it", said)
+                    self.assertNotIn("chown -h", said)
+
+    def test_a_lock_that_cannot_be_given_back_is_a_refusal_before_anything_changes(self):
+        run = self.host()
+        self.failing = (1,)
+        status, said = self.main(run, lambda prompt: self.fail("nothing is asked"))
+        self.assertEqual((status, self.outcome()), (1, "DENY"))
+        self.assertIn("nothing was changed", said)
+        self.assertIn("chown -h --reference=%s -- %s" % (self.d, self.lock), said)
+
+    def test_a_lock_that_cannot_be_given_back_after_the_recount_is_said_and_is_not_incomplete(self):
+        run = self.host()
+        self.failing = (2,)
+        status, said = self.main(run, lambda prompt: self.PHRASE)
+        self.assertEqual((status, self.outcome(), self.counter.value()), (4, "ALLOW", 41))
+        self.assertIn("chown -h --reference=%s -- %s" % (self.d, self.lock), said)
 
 
 if __name__ == "__main__":

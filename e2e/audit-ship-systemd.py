@@ -163,6 +163,7 @@ def scenario(work, binaries):
     shutil.copy(binaries / "regalia-audit-ship", BIN)
     os.chmod(BIN, 0o755)
     ETC.mkdir(parents=True)
+    os.chmod(ETC, 0o755)                                       # as a host documents it (AUDIT-COLLECTOR.md section 3)
     for source, target, mode in (("shipper.pem", "client.crt", 0o644), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o644),
                                  ("collector-receipt.pub", "collector-receipt.pub", 0o644)):
         shutil.copy(work / source, ETC / target)

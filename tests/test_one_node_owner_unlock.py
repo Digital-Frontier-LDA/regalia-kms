@@ -139,7 +139,7 @@ class OwnerTcpProbe(unittest.TestCase):
         site = {"boot_mesh": {"node_id": "a", "address": "10.89.0.4",
                              "owner": {"address": "10.89.0.19"}, "peers": [], "unlock_port": 7444}}
         endpoints = threenode.bootnet.unlock_endpoints(site, manifest)
-        return one_node.unlock.boot_config(manifest, "a", "/dev/loop0", [7, 11], endpoints)
+        return one_node.unlock.boot_config(manifest, "a", "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd", [7, 11], endpoints)
 
     def test_socket_uses_exact_node_namespace_interface_source_and_config_endpoint(self):
         boot = self.boot()

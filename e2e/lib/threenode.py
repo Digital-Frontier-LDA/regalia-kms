@@ -54,6 +54,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import sys
@@ -287,6 +288,20 @@ def owner_tcp_probe(ns, source, boot):
 
 
 
+def root_device_for_uuid(uuid):
+    """Return /dev/disk/by-uuid/<uuid> for a LUKS volume UUID.
+
+    Raises ValueError unless uuid is canonical 8-4-4-4-12 lowercase.
+    """
+    if not isinstance(uuid, str):
+        raise ValueError("uuid must be a str, got %r" % (uuid,))
+    groups = uuid.split("-")
+    if [len(g) for g in groups] != [8, 4, 4, 4, 12] or any(
+            not set(g) <= set("0123456789abcdef") for g in groups):
+        raise ValueError("not a canonical 8-4-4-4-12 lowercase uuid: %r" % (uuid,))
+    return "/dev/disk/by-uuid/" + uuid
+
+
 def sh(*argv, check=True, **kw):
     done = subprocess.run(list(argv), capture_output=True, text=True, **kw)
     if check and done.returncode != 0:
@@ -301,6 +316,330 @@ def show_state(unit):
     out = sh("systemctl", "show", unit, "-p", "LoadState,ActiveState,Result,InvocationID", check=False).stdout
     props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     return props.get("LoadState"), props.get("ActiveState"), props.get("Result"), props.get("InvocationID")
+
+
+# The failure diagnostic (regalia-kms-mxx9): what a node's regalia-sync looked like when the run failed. It prints
+# only the unit state (a closed property list) and a bounded journal tail, and every journal line is rendered as a
+# fixed-vocabulary line below before it is shown (a known template re-rendered from itself, or withheld and counted).
+SYNC_STATE_PROPS = ("ActiveState", "SubState", "Result", "NRestarts", "ExecMainStatus", "ExecMainCode",
+                    "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic", "MainPID", "InvocationID")
+
+# A journal line is shown only if it matches one of the fixed templates below, and it is then RE-RENDERED from that
+# template's fixed format string — never copied from the raw line. The only values a template carries are digits
+# (bounded) and members of the fixed enumerations below, so no substring of the raw line reaches the output unless it
+# is checked to be one of those. A deny list over free text cannot be made safe (it blocked twice on the same class:
+# a 22-char unpadded base64 secret and a run of space-separated hex, both of which a threshold could not tell apart
+# from legitimate text), so the free-form refusal tails the old allowlist bounded and secret-gated are gone: a line
+# that carries anything outside the vocabulary matches no template and is withheld, counted as '<N> lines withheld'
+# with no length and no content. Over-withholding loses diagnostic detail; it never exposes a secret.
+_D = r"[0-9]{1,10}"                                            # a bounded run of ASCII digits, no group of its own (\d would also take other scripts' digits)
+_DC = r"([0-9]{1,10})"                                         # a bounded run of ASCII digits, captured: a number the format string prints
+_SYNC_NODE_IDS = NAMES                                        # the fixture's node names (NAMES above)
+_SYNC_STATES = ("RETIRED", "REVOKED_STOLEN")                  # the terminal states sync.py:176 can name in a refusal
+_SYNC_ERROR_CLASSES = ("OSError", "ValueError", "TimeoutError", "ConnectionError", "ConnectionRefusedError",
+                       "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError", "EOFError")
+                       # sync.py:704's `type(failure).__name__` from its `except (OSError, ValueError)` transport
+                       # (the socket classes a transport raises, named instead of measured by length)
+_SYNC_EVENT_KINDS = ("sync-apply", "sync-heartbeat", "pull")   # the event names that reach a DENY (node.py's RoundLog)
+# the unit names this fixed vocabulary renders (as the unit prefix on systemd's lines and as the unit on the job
+# line): every node's sync and admission units — the teardown diagnostic renders the sync units' journals, the
+# scenario-failure handler renders the admission units' too. The admission journals carry the service's own
+# free-form refusal and audit lines, which match no template and are counted; only systemd's lifecycle lines for
+# the unit render.
+_JOURNAL_UNITS = tuple(UNIT_PREFIX + n + suffix for n in NAMES for suffix in ("-sync", "-admission"))
+_SYSTEMD_EXIT_CODES = ("exited", "killed", "dumped")
+_SYSTEMD_STATUS_WORDS = ("SUCCESS", "FAILURE")                # a clean exit's `status=N/WORD`
+_SYSTEMD_SIGNALS = ("KILL", "TERM", "ABRT", "SEGV", "BUS", "FPE", "ILL", "QUIT", "ALRM")   # a killed/dumped `signal=WORD`
+_SYSTEMD_RESULTS = ("exit-code", "signal", "core-dump", "timeout", "oom-kill", "protocol", "watchdog",
+                    "start-limit-hit", "start-timeout", "resources")
+_SYSTEMD_JOB_OUTCOMES = ("failed", "timed out", "was canceled")
+_SITE_SHAPES = ("multi-node", "single-node", "single-site")   # sitecfg's words (sitecfg.require_profile)
+_SITE_PROFILES = ("multi-node", "single-node")
+# the fixed vocabulary of a unit-state value (a systemctl-show property of the sync unit): systemd's own words for
+# the state of the unit, not a free value. An InvocationID (a UUID, not digits) is intentionally absent: it is
+# withheld and the property shows empty (it is not key material, but it is not in the vocabulary, and the rule
+# allows only digits or a fixed word).
+_SYNC_ACTIVE_STATES = ("activating", "active", "deactivating", "inactive", "failed", "unknown")
+_SYNC_SUB_STATES = ("dead", "starting", "running", "exited", "stopping", "activating", "deactivating", "failed",
+                    "reloading", "auto-restarting")
+_SYNC_UNIT_RESULTS = ("success", "exit-code", "signal", "core-dump", "timeout", "oom-kill", "protocol", "watchdog",
+                      "start-limit-hit", "start-timeout")
+_FIXED_STATE_VALUES = set(_SYNC_ACTIVE_STATES) | set(_SYNC_SUB_STATES) | set(_SYNC_UNIT_RESULTS)
+
+
+def _cap(words):
+    """A capturing group: an alternation of the fixed `words` (each escaped). A match is re-checked against the same
+    vocabulary before it is rendered, so a loosened pattern cannot widen what is printed."""
+    return "(" + "|".join(re.escape(w) for w in words) + ")"
+
+
+def _ncap(words):
+    """A non-capturing group: an alternation of the fixed `words`."""
+    return "(?:" + "|".join(re.escape(w) for w in words) + ")"
+
+
+# Every fixed-vocabulary value a template capture may hold: a member of one of the enumerations above, or digits
+# (checked separately in _journal_value_ok). Derived from the same tuples the patterns use, so the two cannot drift.
+_FIXED_JOURNAL_VALUES = (
+    set(_SYNC_NODE_IDS) | set(_SYNC_STATES) | set(_SYNC_ERROR_CLASSES) | set(_SYNC_EVENT_KINDS) | set(_JOURNAL_UNITS)
+    | set(_SYSTEMD_EXIT_CODES) | set(_SYSTEMD_STATUS_WORDS) | set(_SYSTEMD_SIGNALS)
+    | set(_SYSTEMD_RESULTS) | set(_SYSTEMD_JOB_OUTCOMES) | set(_SITE_SHAPES) | set(_SITE_PROFILES) | {"none"})
+
+# the optional unit prefix on systemd's per-unit lines (journalctl -o cat, scoped to the unit already): one of the
+# journal units' names (_JOURNAL_UNITS: the sync and the admission units), an optional '.service', a colon and a
+# space — or nothing
+_UNIT_PREFIX = r"(?:" + _ncap(_JOURNAL_UNITS) + r"(?:\.service)?\:\ )?"
+
+
+def _journal_value_ok(value):
+    """A captured journal value is printable only if it is all digits (bounded) or a fixed-vocabulary member."""
+    return re.fullmatch(r"[0-9]{1,10}", value) is not None or value in _FIXED_JOURNAL_VALUES
+
+
+# One entry per line shape the sync's own journal holds: (a full-line anchored pattern, the fixed format string it is
+# rendered from). Every capture is digits (_DC) or a fixed enumeration (_cap); the format string carries only fixed
+# words and those captures, in the same order, so the rendered line is never the raw line. A line matching none —
+# or a capture outside the vocabulary, re-checked — is withheld.
+_JOURNAL_TEMPLATES = (
+    # regalia-sync's own lines (node.py's RoundLog, the service's top-level REFUSED)
+    (re.compile(r"^sync: applied epoch " + _DC + r" from " + _cap(_SYNC_NODE_IDS) + r" \(held (none|" + _D + r") before\)$"),
+     "sync: applied epoch %s from %s (held %s before)"),
+    (re.compile(r"^sync: nothing newer from " + _cap(_SYNC_NODE_IDS) + r": epoch " + _DC + r" held$"),
+     "sync: nothing newer from %s: epoch %s held"),
+    (re.compile(r"^sync: peer " + _cap(_SYNC_NODE_IDS) + r" did not answer \(" + _cap(_SYNC_ERROR_CLASSES) + r"\)$"),
+     "sync: peer %s did not answer (%s)"),
+    # a DENY whose reason is one of the fixed refusal shapes. The free-form reason is NOT templated: it is where a
+    # refusal quotes configuration or key material, so it is withheld unless it is exactly one of these.
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": " + _cap(_SYNC_NODE_IDS) + r" is " + _cap(_SYNC_STATES) + r" under epoch " + _DC + r"$"),
+     "sync: DENY %s from %s: %s is %s under epoch %s"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": the manifest signature does not verify$"),
+     "sync: DENY %s from %s: the manifest signature does not verify"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": CONFLICT: a different manifest at epoch " + _DC
+                + r": two manifests were signed for one epoch; record an incident$"),
+     "sync: DENY %s from %s: CONFLICT: a different manifest at epoch %s: two manifests were signed for one epoch; record an incident"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": CONFLICT: the peer holds a different manifest at epoch " + _DC
+                + r": two manifests were signed for one epoch; record an incident$"),
+     "sync: DENY %s from %s: CONFLICT: the peer holds a different manifest at epoch %s: two manifests were signed for one epoch; record an incident"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": an envelope must hold a manifest$"),
+     "sync: DENY %s from %s: an envelope must hold a manifest"),
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": the round failed \(" + _cap(_SYNC_ERROR_CLASSES) + r"\)$"),
+     "sync: DENY %s from %s: the round failed (%s)"),
+    # the peer answered but refused: the puller carries the peer's reason (sync.py's `_answer`, "the source refused:
+    # %s"); the fixed shape is the peer's handler failing (sync.py's "this node could not answer (%s)"). A refusal that
+    # names anything else (a path, an address) is withheld, as any free-form reason is.
+    (re.compile(r"^sync: DENY " + _cap(_SYNC_EVENT_KINDS) + r" from " + _cap(_SYNC_NODE_IDS)
+                + r": the source refused: this node could not answer \(" + _cap(_SYNC_ERROR_CLASSES) + r"\)$"),
+     "sync: DENY %s from %s: the source refused: this node could not answer (%s)"),
+    # the service's top-level REFUSED (node.py's main): only the fixed site-profile refusal is rendered; any other
+    # reason (one that quotes a tcti path, a CIDR, a host name) is withheld
+    (re.compile(r"^REFUSED: the site configuration is for a " + _cap(_SITE_SHAPES)
+                + r" host and the manifest is " + _cap(_SITE_PROFILES)
+                + r": the site's boot mesh is accepted only under the profile it is for$"),
+     "REFUSED: the site configuration is for a %s host and the manifest is %s: the site's boot mesh is accepted only under the profile it is for"),
+    # systemd's lines for the unit (journalctl -o cat; the unit prefix, when present, is one of the journal units).
+    # NOT templated: the Starting/Started/Stopping/Stopped lines. Their text after the verb is the unit's
+    # Description — and these transient units set none, so it is the COMMAND LINE (a path, arguments): not a
+    # fixed-vocabulary value, so they are withheld. The old allowlist bounded that text with a sentence cap and
+    # an absolute-path deny gate; the fixed-vocabulary rule withholds it outright instead.
+    # a clean exit reports `code=exited, status=N/WORD`; a killed/dumped one reports `code=X, signal=SIG` (the form
+    # the old allowlist matched against the real journal, ending at the signal name)
+    (re.compile(r"^" + _UNIT_PREFIX + r"Main process exited, code=" + _cap(_SYSTEMD_EXIT_CODES)
+                + r", status=" + _DC + r"/" + _cap(_SYSTEMD_STATUS_WORDS) + r"$"),
+     "Main process exited, code=%s, status=%s/%s"),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Main process exited, code=" + _cap(_SYSTEMD_EXIT_CODES)
+                + r", signal=" + _cap(_SYSTEMD_SIGNALS) + r"$"),
+     "Main process exited, code=%s, signal=%s"),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Scheduled restart job, restart counter is at " + _DC + r"\.$"),
+     "Scheduled restart job, restart counter is at %s."),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Failed with result '" + _cap(_SYSTEMD_RESULTS) + r"'\.$"),
+     "Failed with result '%s'."),
+    (re.compile(r"^" + _UNIT_PREFIX + r"Deactivated successfully\.$"),
+     "Deactivated successfully."),
+    # systemd's job line: `Job for <unit>.service failed.` (the follow-on "See systemctl status ... for details."
+    # names a command and is a separate line: withheld)
+    (re.compile(r"^Job for " + _cap(_JOURNAL_UNITS) + r"\.service " + _cap(_SYSTEMD_JOB_OUTCOMES) + r"\.$"),
+     "Job for %s.service %s."),
+)
+
+
+def render_journal_line(line):
+    """One journal line as a fixed-vocabulary line: the template it matches rendered from that template's fixed
+    format string (the matched value re-checked against the fixed vocabulary before it is used), or None — withheld.
+    No substring of `line` is copied into the output unless it is checked to be a fixed-vocabulary member or bounded
+    digits, so a line that carries anything else (a key, a path, an address, a document version) matches no template
+    and is counted, never shown."""
+    for pattern, fmt in _JOURNAL_TEMPLATES:
+        match = pattern.fullmatch(line)
+        if match is None:
+            continue
+        values = match.groups()
+        if not all(_journal_value_ok(value) for value in values):
+            continue                        # a capture outside the vocabulary: not rendered (the re-check cannot be fooled)
+        return fmt % values
+    return None
+
+
+def render_journal(text):
+    """Every line of a journal tail rendered as a fixed-vocabulary line; a line that is withheld is counted. The
+    rendered lines, then — for any non-empty tail — '<N> lines withheld' (N digits; N = 0 when every line rendered),
+    so the per-node output always ends with the withheld count. An empty tail renders empty."""
+    lines = text.splitlines()
+    shown, withheld = [], 0
+    for line in lines:
+        rendered = render_journal_line(line)
+        if rendered is None:
+            withheld += 1
+        else:
+            shown.append(rendered)
+    parts = list(shown)
+    if lines:
+        parts.append("%d lines withheld" % withheld)
+    return "\n".join(parts)
+
+
+# The heartbeat events of a node's sync trail (beat_events): the same rule as the journal — an event is shown only
+# as a re-rendering from a fixed template, every value checked against the fixed vocabulary before it is used. An
+# event whose event name or outcome is not one of the names the code writes (beat.py's and node.py's trail writes,
+# owner.py's) is withheld as a whole; its "reason" — free text, carrying a peer's refusal verbatim — is never shown,
+# only counted. The event names the nodes write to the sync trail: beat.py:199 and :232 and node.py:1211 trail
+# beat-propose (ALLOW, DENY); owner.py:83 trails owner-beat-propose (ALLOW) and owner.py:99-101 trail owner-beat
+# (DENY, ALLOW). No beat-sign answer trails: sync.py records no trail event for it.
+_BEAT_EVENTS = ("beat-propose", "owner-beat", "owner-beat-propose")
+_BEAT_OUTCOMES = ("ALLOW", "DENY")
+# the last N events per node shown (the failure handler's print, as before)
+_BEAT_LAST = 8
+
+
+def _beat_count_ok(value):
+    """epoch and sequence as a count: a non-negative int, bounded to the journal vocabulary's digit bound (a bool is
+    an int subclass — not a count)."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9999999999
+
+
+def render_beat_event(event):
+    """One heartbeat event as a fixed-vocabulary line, or None — withheld as a whole. Only `event` and `outcome`,
+    each a member of the fixed tuples above; `epoch` and `sequence`, each a non-negative int (not a bool) in bounds;
+    and `subject`, one of the fixture's node names. No other field is read and no other text is shown: `reason`
+    (a refusal carrying a peer's own words) and every unknown field are the free text the vocabulary exists to
+    withhold."""
+    if not isinstance(event, dict):
+        return None
+    name = event.get("event")
+    outcome = event.get("outcome")
+    if not isinstance(name, str) or name not in _BEAT_EVENTS:
+        return None
+    if not isinstance(outcome, str) or outcome not in _BEAT_OUTCOMES:
+        return None
+    parts = [name, outcome]
+    for count in ("epoch", "sequence"):
+        value = event.get(count)
+        if _beat_count_ok(value):
+            parts.append("%s=%d" % (count, value))
+    subject = event.get("subject")
+    if isinstance(subject, str) and subject in NAMES:
+        parts.append("subject=%s" % subject)
+    return " ".join(parts)
+
+
+def render_beat_events(cluster):
+    """Every node's heartbeat events as a fixed-vocabulary block, for the scenario-failure handler's print. Reads
+    and renders PER NODE, each node under its own guard, so a trail that cannot be read shows "unavailable: <type
+    name>" for that node only — the other nodes' events stand (as sync_diagnostics isolates a node's unreadable
+    journal). Each shown event is one of the fixed templates above; an event whose event or outcome is not in the
+    fixed tuples is withheld as a whole and counted ("<N> events withheld"), and every "reason" is counted
+    ("<N> reasons withheld"), never shown — a refusal there carries a peer's free text, the same text the journal
+    vocabulary withholds by design. The last _BEAT_LAST events per node, as the handler showed before."""
+    blocks = []
+    for name in sorted(cluster.nodes):
+        try:
+            events = cluster.beat_events([name], last=_BEAT_LAST).get(name) or []
+        except Exception as error:               # noqa: BLE001 - one node's trail costs only that node
+            blocks.append("----- %s heartbeat events\nunavailable: %s" % (name, type(error).__name__))
+            continue
+        if not isinstance(events, list):
+            events = []
+        lines, withheld, reasons = [], 0, 0
+        for event in events:
+            if isinstance(event, dict) and "reason" in event:
+                reasons += 1
+            rendered = render_beat_event(event)
+            if rendered is None:
+                withheld += 1
+            else:
+                lines.append(rendered)
+        parts = list(lines)
+        if events:
+            parts.append("%d events withheld" % withheld)
+            parts.append("%d reasons withheld" % reasons)
+        blocks.append("----- %s heartbeat events\n%s" % (name, "\n".join(parts)))
+    return "\n\n".join(blocks)
+
+
+_STATE_NAME = re.compile(r"[A-Za-z0-9._/-]{1,160}")
+
+
+def render_state_files(cluster):
+    """regalia-kms-mx6f: who owns what in every node's state directory, for a run that failed: each entry's name, uid, gid,
+    type and mode (lstat), never its contents, with the uid and gid the directory itself has first (a file of another uid is
+    one the node's sync may be refused). A name outside the plain characters is withheld. One node's failure costs that
+    node's part only, and nothing here raises: it runs before the teardown."""
+    def line(path, shown):
+        try:
+            st = os.lstat(path)
+        except OSError as error:                     # renamed away since the listing (a temporary file)
+            return "%s unavailable: %s" % (shown, type(error).__name__)
+        return "%s uid=%d gid=%d %s" % (shown, st.st_uid, st.st_gid, stat.filemode(st.st_mode))
+
+    def refused(error):
+        raise error
+    try:
+        blocks = []
+        for name in sorted(cluster.nodes):
+            try:
+                top = str(cluster.nodes[name].state)
+                lines = [line(top, ".")]
+                for where, directories, files in os.walk(top, onerror=refused):
+                    directories.sort()
+                    for entry in sorted(directories + files):
+                        path = os.path.join(where, entry)
+                        shown = os.path.relpath(path, top)
+                        lines.append(line(path, shown if _STATE_NAME.fullmatch(shown) else "(a name withheld)"))
+            except Exception as error:               # noqa: BLE001 - one node's directory costs only that node
+                lines = ["unavailable: %s" % type(error).__name__]
+            blocks.append("----- %s state files (owner and mode)\n%s" % (name, "\n".join(lines)))
+        return "\n".join(blocks)
+    except Exception as error:                       # noqa: BLE001 - a diagnostic never stops the teardown
+        return "----- state files unavailable: %s" % type(error).__name__
+
+
+def _state_value_ok(value):
+    """A unit-state value is shown only if it is a fixed enumeration member (a systemd state word) or bounded
+    digits. A property whose value is outside it (an InvocationID's UUID, a long hash) is dropped and shown empty."""
+    if not value:
+        return True                         # the property absent (the unit not loaded): shown as empty
+    return re.fullmatch(r"[0-9]{1,10}", value) is not None or value in _FIXED_STATE_VALUES
+
+
+def _sync_unit_state(unit):
+    """The fixed property list of a node's sync unit (systemctl show): what an operator reads when the service never
+    heartbeats. A closed list (no environment, no command line, no arguments: nothing there could carry key
+    material), unlike a free-form `systemctl show`; and every value is checked against the fixed vocabulary before it
+    is kept (a value outside it — a long hash, a path — is dropped, the property shown as empty)."""
+    out = sh("systemctl", "show", unit, "-p", ",".join(SYNC_STATE_PROPS), check=False, timeout=30).stdout
+    state = {}
+    for line in out.splitlines():
+        if "=" not in line:
+            continue
+        prop, value = line.split("=", 1)
+        if prop in SYNC_STATE_PROPS and _state_value_ok(value):
+            state[prop] = value
+    return state
 
 
 def tpm_stop_report(pid, log, shutdown=None, proc="/proc"):
@@ -524,12 +863,31 @@ def _replace(path, text):
     os.replace(tmp, path)
 
 
+# regalia-kms-mx6f: the methods of deploy.baremetal's state objects that take their own lock file (membership._exclusive:
+# O_CREAT, 0600). This process is root, and a node's state directory is regalia-sync's: a lock made from here first is
+# root's, and the node's sync is refused it (EACCES) every round from then on. So Through calls none of them while the lock
+# does not exist. By class name; tests/test_threenode_state_files.py holds the table to deploy.baremetal's source
+_ANCHOR_LOCKS = frozenset({"define", "redefine", "advance", "unusable", "remains", "record", "slots", "pinned", "verify", "anchor"})
+LOCK_TAKING = {"HighWater": _ANCHOR_LOCKS, "Counter": _ANCHOR_LOCKS | {"define_at"},
+               "Store": frozenset({"load", "envelopes", "restore", "reanchor", "commit"}),
+               "Freshness": frozenset({"held", "accept", "accept_first", "check", "live_until", "window"})}
+
+
+class LockNotMade(RuntimeError):
+    """A call from this process would have made a node's lock file as root. Not a membership.Refused: the fixture's callers
+    read that as the node's own refusal."""
+
+
 class Through:
     """A deploy.baremetal object of node `name`'s, seen from this process (Cluster.node): every method call is
     made inside cluster.tpm_of(name), and what it returns, while it is another of deploy.baremetal's objects (its store,
     its anchor, an attester), is seen the same way. So a scenario's `cluster.node(n).store().load()` reaches n's TPM
     through n's tpm2-abrmd, without the scenario naming the route (regalia-afi: three-node-recovery's step 7 read a
-    store outside it, and failed closed, as tpm_of means it to). Attributes that are not methods (cfg, tcti) are as they are."""
+    store outside it, and failed closed, as tpm_of means it to). Attributes that are not methods (cfg, tcti) are as they are.
+
+    It never makes a node's lock file (LOCK_TAKING, regalia-kms-mx6f): while the node's own sync has not made its freshness
+    lock it has taken no heartbeat, so `freshness().held()` is None; any other call that takes a missing lock is
+    LockNotMade. A lock, once made, is never removed, so what is seen here still holds when the call opens it."""
 
     def __init__(self, cluster, name, target):
         self._cluster, self._name, self._target = cluster, name, target
@@ -538,9 +896,16 @@ class Through:
         value = getattr(self._target, attr)
         if not callable(value):
             return value
+        kind = type(self._target).__name__
+        locks = attr in LOCK_TAKING.get(kind, ())
 
         def call(*args, **kwargs):
             with self._cluster.tpm_of(self._name):
+                if locks and not os.path.lexists(self._target.lock_path):
+                    if (kind, attr) == ("Freshness", "held"):
+                        return None
+                    raise LockNotMade("%s's %s does not exist yet: %s.%s from here would make it root's, and the node's sync could "
+                                      "not take it" % (self._name, os.path.basename(self._target.lock_path), kind, attr))
                 return through(self._cluster, self._name, value(*args, **kwargs))
         return call
 
@@ -712,6 +1077,7 @@ class Cluster:
         self.authtimes = {}
         self.authtime_writers = {}                    # node -> (its writer thread, the Event that halts it at power-off)
         self.loops = {}
+        self.devices = {}
         self.services = {n: () for n in names}        # what start() last started on each node, until stop()
         self.client = os.environ.get("REGALIA_UNLOCK_BIN", "")
         self.code = self.work / "src"                 # the package as a host installs it: root's, readable by the services
@@ -738,7 +1104,7 @@ class Cluster:
         sh("systemd-sysusers", str(self.work / "regalia-kms.sysusers.conf"))
         for mount_point in (os.path.dirname(lease.APPLIED_PATH), os.path.dirname(lease.SESSION_KEY_PATH)):
             os.makedirs(mount_point, exist_ok=True)   # where each node's own directory is bound in its units
-        os.chmod(self.work, 0o711)                    # each node's directory is reached through it, read in it only
+        os.chmod(self.work, 0o711)                    # 0711: the nodes' service users and audit shippers pass through to their node's directory, no listing
         # the checkout may sit where the services' users cannot go (a runner's home is 0750): they run a root-owned copy
         shutil.copytree(ROOT / "deploy", self.code / "deploy", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         sh("chown", "-R", "root:root", str(self.code))
@@ -754,7 +1120,7 @@ class Cluster:
         for n in self.members():
             for d in (n.dir / "etc", n.state, n.admission, n.run, n.admission_log):
                 d.mkdir(parents=True)
-            os.chmod(n.dir, 0o711)
+            os.chmod(n.dir, 0o711)                    # 0711: its service users and the tss group pass through to state/, run/, tpm/ and log/, no listing
             if self.site_pcr:                         # on the ESP before the TPM's first start: the stub measures it at every boot
                 self.write_site_document(n.name, self.site_config(n))
             self._tpm(n)
@@ -767,7 +1133,7 @@ class Cluster:
         for n in self.nodes.values():                 # no heartbeat from here: the nodes sign their own (#199)
             # owned as the units' StateDirectory= would make them: the services are not root
             sh("chown", "-R", "regalia-sync:regalia-sync", str(n.state))
-            os.chmod(n.state, 0o755)
+            os.chmod(n.state, 0o755)                  # 0755 as regalia-sync.service's StateDirectoryMode=0755 makes it: the root services read the 0644 chain it publishes
             sh("chown", "-R", "regalia-admission:regalia-admission", str(n.admission))
             os.chmod(n.admission, ADMISSION_DIR_MODE)
             self._admission_log_dir(n)
@@ -883,7 +1249,7 @@ class Cluster:
             if until(lambda: n.bus.exists(), 10, 0.2) is not True:      # until() returns an exception it ended on: truthy
                 raise RuntimeError("%s's dbus-daemon made no socket: %s" % (n.name, self._tail(n.dir / "dbus.log")))
             shutil.chown(n.bus, "root", "tss")
-            os.chmod(n.bus, 0o660)
+            os.chmod(n.bus, 0o660)                    # tss's, as its raw socket: the node's tpm2-abrmd and its non-root TPM clients connect through the tss group
         with self._abrmd_guard():
             n.abrmd = self._abrmd_spawn(n)
             self._abrmd_next_generation(n.name)
@@ -1261,7 +1627,7 @@ class Cluster:
 
         def public(key):
             return key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-        self.pcr_private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.pcr_private = rsa.generate_private_key(public_exponent=65537, key_size=2048)    # RSA-2048: the size signkey.py and the Go reader require of the system-phase PCR key
         self.pcr_pem = public(self.pcr_private)
         # this process reads the nodes' anchors as root on a booted host does (#242 B3: under v4 every index is written by
         # policy, so a read needs the running image's system-phase key, node.image_policy): the cluster's one such key,
@@ -1269,8 +1635,8 @@ class Cluster:
         (self.work / "tpm2-pcr-public-key.pem").write_bytes(self.pcr_pem)
         signkey.PCR_PUBLIC_KEY_PATH = str(self.work / "tpm2-pcr-public-key.pem")
         self.pcr_sigs = {}                            # PCR 11 value -> its signature entry
-        initrd_pem = public(rsa.generate_private_key(public_exponent=65537, key_size=2048))
-        sb = ec.generate_private_key(ec.SECP256R1())
+        initrd_pem = public(rsa.generate_private_key(public_exponent=65537, key_size=2048))    # RSA-2048: the initrd-phase key is a fingerprint only, the same reader requires the size
+        sb = ec.generate_private_key(ec.SECP256R1())    # P-256: the one-day sample Secure Boot certificate the image's measurement set names
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "e2e3 Secure Boot")])
         now = datetime.datetime.now(datetime.timezone.utc)
         cert = x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(sb.public_key()).serial_number(1) \
@@ -1328,7 +1694,7 @@ class Cluster:
             self.pcr_sigs[value] = {"pcrs": [11], "pkfp": signkey.pcr_key_fingerprint(self.pcr_pem), "pol": pol, "sig": base64.b64encode(sig).decode()}
         self.pcr_values.setdefault(name, set()).add(value)
         d = self.nodes[name].dir / "pcr"
-        d.mkdir(mode=0o755, exist_ok=True)
+        d.mkdir(mode=0o755, exist_ok=True)    # as /run/systemd, where a host leaves these: the units read them under it as their own users
         # written IN PLACE, never renamed over: a running unit's BindReadOnlyPaths= holds the inode it was started with,
         # so a replaced file would stay unseen by it (an image approved while the node runs, #75's rolling update)
         for f, text in ((d / "tpm2-pcr-signature.json", json.dumps({"sha256": [self.pcr_sigs[v] for v in sorted(self.pcr_values[name])]})),
@@ -1339,7 +1705,7 @@ class Cluster:
                 out.truncate()
                 out.flush()
                 os.fsync(out.fileno())
-            os.chmod(f, 0o644)
+            os.chmod(f, 0o644)               # world-readable as under /run/systemd: regalia-esp-advance.service's comment holds these modes (tightening stops the advance)
 
     def _owner_token(self):
         """The owner's party (ADR-0002 D30: the owner YubiKey and its backup): two Ed25519 keys on a SoftHSM token, signed
@@ -1505,9 +1871,9 @@ class Cluster:
                          "heartbeat_signers": {"threshold": 2, "parties": names + [membership.OWNER]},
                          "activation_signers": {"threshold": 2, "parties": names},
                          "revocation_signers": [{"threshold": 2, "parties": names}, {"threshold": 1, "parties": [membership.OWNER]}],
-                         # #361/#405: K_A (a fresh public P-256 point: nothing is defined under it until #361 C) and the
-                         # card record's pin (no card ceremony runs here: a placeholder record)
-                         "anchor_policy_key": {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+                         # #361/#405: K_A (a fresh public P-256 point: nothing is defined under it until #361 C; the anchor
+                         # policy key's schema requires P-256) and the card record's pin (no card ceremony runs here)
+                         "anchor_policy_key": {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(    # P-256: the anchor policy key's schema requires it
                              serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint).hex()},
                          "card_record": {"sequence": 1, "digest": "ca" * 32},
                          "nodes": [{"node_id": n.name, "state": "ACTIVE", "ek_name": self.ids[n.name][0], "ak_name": self.ids[n.name][1],
@@ -1539,7 +1905,7 @@ class Cluster:
                     "wg_boot_pub": self.keys[n.name]["boot"][1], "signing_key": self.signing[n.name], "hsm_serials": self._hsm_serials(n.name),
                     "ssh_host_pub": raw(Ed25519PrivateKey.generate())} for n in self.nodes.values()]
         owners = {serial: entry["key"] for serial, entry in zip(OWNER_CARDS, self.owner_keys)}
-        anchor = {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        anchor = {"alg": "ecdsa-p256", "key": ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(    # P-256: the anchor policy key's schema requires it
             serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint).hex()}
         candidate = manifest_tool.propose_genesis(entries, self.document, owners, raw(Ed25519PrivateKey.generate()), hbt.pub(hbt.ROOT),
                                                   "2026-10-01T00:00:00Z", anchor_policy=anchor, card_record={"sequence": 1, "digest": "ca" * 32},
@@ -1573,7 +1939,7 @@ class Cluster:
             tmp = path.with_name(".%s.%d.tmp" % (path.name, threading.get_ident()))
             tmp.write_text(json.dumps(doc))
             os.chown(tmp, user.pw_uid, user.pw_gid)
-            os.chmod(tmp, 0o644)
+            os.chmod(tmp, 0o644)               # 0644 as the KMS daemon writes it: the regalia-sync and regalia-admission units read it as their own users
             os.replace(tmp, path)
 
     def _state_files(self, n):
@@ -1584,7 +1950,7 @@ class Cluster:
         for d in (n.dir / "run-state", n.dir / "run-kms"):
             d.mkdir(exist_ok=True)
             os.chown(d, user.pw_uid, user.pw_gid)
-            os.chmod(d, 0o755)
+            os.chmod(d, 0o755)                 # 0755 as regalia-kms.service's RuntimeDirectoryMode=: the regalia-sync and regalia-admission units read them
         key = n.dir / "run-kms" / os.path.basename(lease.SESSION_KEY_PATH)
         if not key.exists():
             from cryptography.hazmat.primitives import serialization
@@ -1759,7 +2125,7 @@ class Cluster:
         if not admission_run.exists():
             admission_run.mkdir()
             shutil.chown(admission_run, "regalia-admission", "regalia-admission")
-            os.chmod(admission_run, 0o755)
+            os.chmod(admission_run, 0o755)    # 0755 as regalia.tmpfiles.conf makes /run/regalia/admission: the regalia-kms daemon (a third account) reads the admission file
         self._leave_initrd(name)                      # v4: its services run in the system phase
         if not self.time[name]:                       # booted again: its time is checked again (chrony, on a host)
             self.time[name] = True
@@ -1835,11 +2201,11 @@ class Cluster:
         document = bootcreds.site_document(site, node.ESP_RENDER_DEVICE)
         path = self.site_document_path(name)
         for d in (self.esp(name), path.parent.parent, path.parent):
-            d.mkdir(mode=0o755, exist_ok=True)
-            os.chmod(d, 0o755)
+            d.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)                    # root's alone: its only readers and writers are root's (the esp-advance and site-check units run as root; nothing boots from it here)
         tmp = pathlib.Path(str(path) + ".tmp")        # whole: a temporary file beside it, then renamed over it
         tmp.write_bytes(document)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, 0o600)                    # root's alone, as its directory: the site-check unit reads it as root
         os.replace(tmp, path)
         return document
 
@@ -1876,7 +2242,7 @@ class Cluster:
         n = self.nodes[name]
         path = n.dir / "etc" / "site-next.json"
         _replace(path, json.dumps(site))
-        os.chmod(path, 0o644)
+        os.chmod(path, 0o600)                  # root's alone: the esp-advance unit reads it as root
         unit = self.unit(name, "site-advance-%d" % time.monotonic_ns())
         argv = ["systemd-run", "--unit", unit, "--collect", "--wait", "-p", "Type=oneshot", "--pipe"]
         for prop in self.properties(name, "esp-advance"):
@@ -1897,9 +2263,9 @@ class Cluster:
     def _esp_args(self, n):
         esp = self.esp(n.name)
         if not esp.exists():
-            esp.mkdir(mode=0o755)
-            os.chmod(esp, 0o755)
-        if not n.log.exists():                        # as regalia.tmpfiles.conf makes /var/log/regalia-esp-advance on a host
+            esp.mkdir(mode=0o700)
+            os.chmod(esp, 0o700)                     # root's alone: as in write_site_document (its only unit readers are root's: esp-advance, site-check)
+        if not n.log.exists():                        # as regalia.tmpfiles.conf makes /var/log/regalia-esp-advance on a host: the esp-advances shipper's group reads the trail
             n.log.mkdir(mode=0o750)
             shutil.chown(n.log, "root", "regalia-audit-esp-advances")
             os.chmod(n.log, 0o750)
@@ -1969,7 +2335,7 @@ class Cluster:
         self.nodes[name], self.time[name], self.services[name] = n, True, ()
         for d in (n.dir / "etc", n.state, n.admission, n.run, n.admission_log):
             d.mkdir(parents=True)
-        os.chmod(n.dir, 0o711)
+        os.chmod(n.dir, 0o711)                    # 0711: as at build: its service users and the tss group reach its directories through it, and read only in them
         self._wire(n)
         self._tpm(n)
         self._wg_keys(n)
@@ -2035,7 +2401,7 @@ class Cluster:
         self.power_cycle(new)
         self._state_files(n)                            # D32: its daemon's stand-in files, as every node's
         sh("chown", "-R", "regalia-sync:regalia-sync", str(n.state))
-        os.chmod(n.state, 0o755)
+        os.chmod(n.state, 0o755)                        # 0755 as regalia-sync.service's StateDirectoryMode=0755 makes it: the root services read the 0644 chain it publishes
         sh("chown", "-R", "regalia-admission:regalia-admission", str(n.admission))
         os.chmod(n.admission, ADMISSION_DIR_MODE)            # as the shipped unit makes it (#345)
         self._admission_log_dir(n)
@@ -2168,7 +2534,18 @@ class Cluster:
             f.truncate(32 * 1024 * 1024)
         loop = sh("losetup", "--find", "--show", str(image)).stdout.strip()
         self.loops[name] = loop
-        sh("cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", *unlock.PBKDF, "--key-file", "-", loop, input=RECOVERY.decode())
+        sh("cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+           "--batch-mode", *unlock.PBKDF, "--key-file", "-", loop, input=RECOVERY.decode())
+        uuid = sh("cryptsetup", "luksUUID", loop).stdout.strip().lower()
+        device = root_device_for_uuid(uuid)
+        sh("udevadm", "settle", "--timeout=10", check=False)
+        deadline = time.monotonic() + 10
+        while os.path.realpath(device) != os.path.realpath(loop):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "%s: %s never resolved to %s; not falling back to the loop path" % (name, device, loop))
+            time.sleep(0.2)
+        self.devices[name] = device
         sh("cryptsetup", "token", "import", "--json-file", "-", loop, input='{"type":"systemd-recovery","keyslots":["0"]}')
         mapped = "e2e3-" + name
         sh("cryptsetup", "open", "--key-file", "-", loop, mapped, input=RECOVERY.decode())
@@ -2379,7 +2756,7 @@ class Cluster:
         n.in_ns("ip", "address", "add", "%s/%d" % (n.boot_address, site["boot_mesh"]["prefix"]), "dev", "wg-boot")
         n.in_ns("ip", "link", "set", "wg-boot", "up")
         config = n.dir / "unlock.json"
-        boot = unlock.boot_config(manifest, name, loop, self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
+        boot = unlock.boot_config(manifest, name, self.devices[name], self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
         config.write_text(json.dumps(boot))
         creds = n.dir / "creds"
         shutil.rmtree(creds, True)
@@ -2394,7 +2771,7 @@ class Cluster:
         # in /tmp, and short: a UNIX socket path holds 108 bytes (not under the node's directory, whose paths are
         # longer); askpass.Find takes only a socket root owns inside this directory, and the fixture runs as root
         asks = pathlib.Path(tempfile.mkdtemp(prefix="ask-"))
-        request = "cryptsetup:" + loop
+        request = unlock.root_request(self.devices[name])
         reply = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         reply.bind(str(asks / "sck.1"))
         (asks / "ask.1").write_text("[Ask]\nPID=%d\nSocket=%s\nAcceptCached=0\nEcho=0\nNotAfter=0\nSilent=0\nId=%s\n"
@@ -2500,7 +2877,8 @@ class Cluster:
         self.member(name).in_ns("nft", "delete", "table", "inet", "e2e3cut", check=False)
 
     def heartbeat_left(self, name):
-        """Seconds until the heartbeat the node holds expires (its freshness state, read as root), or None."""
+        """Seconds until the heartbeat the node holds expires (its freshness state, read as root), or None: also while
+        its sync has not made the state's lock yet (Through)."""
         import calendar
         with self.tpm_of(name):
             held = self.node(name).freshness().held()
@@ -2717,8 +3095,40 @@ class Cluster:
                   *[a for p in props for a in ("-p", p)], *args, check=False,
                   **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}))
 
-    def journal(self, name, service, lines=40):
-        return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat", check=False).stdout
+    def journal(self, name, service, lines=40, timeout=None, *, check=False):
+        """A bounded tail of a node's unit journal. `timeout` and `check` are for the two failure diagnostics
+        (sync_diagnostics and the theft scenario's failure handler): a journalctl that hangs or exits non-zero there
+        must end as that node's diagnostics unavailable, never hold the teardown or read as an empty journal. With
+        `check` the RuntimeError sh raises quotes the command's stdout and stderr, so such a caller shows its type
+        only. Every other caller takes what stdout holds, whatever the exit code."""
+        kw = {"timeout": timeout} if timeout is not None else {}
+        return sh("journalctl", "-u", self.unit(name, service), "-n", str(lines), "--no-pager", "-o", "cat",
+                  check=check, **kw).stdout
+
+    def sync_diagnostics(self, lines=40):
+        """regalia-kms-mxx9: what each node's regalia-sync looked like at the run's end, for a run that failed: its
+        unit state (a fixed property list, via systemctl show) and a bounded tail of THAT unit's journal, every line
+        rendered as a fixed-vocabulary line (render_journal). Nothing here can hold key material — the unit list is
+        closed (no environment, command line or arguments) and every journal line is either mapped to a known template
+        and re-rendered from it, or withheld and counted. Each node's part is read on its own (one node's subprocess
+        failing — a hang that ends as a timeout, or a journalctl that exits non-zero — ends as that node's
+        'diagnostics unavailable' and leaves the other nodes' output, so the node that is up is still read). Returns {node: {"state":
+        {property: value} or None, "journal": <rendered tail> or the unavailable note}}."""
+        def unavailable(error):                      # the type only: an exception's text can hold journal bytes
+            return "diagnostics unavailable: %s" % type(error).__name__
+        info = {}
+        for name in self.nodes:                      # one node's failure keeps the others' output, whatever the failure
+            state = None
+            try:                                     # the diagnostics never change the verdict: a read that cannot
+                state = _sync_unit_state(self.unit(name, "sync"))
+            except Exception:                        # noqa: BLE001 - be made leaves that node's state None, and the
+                pass                                 # journal still reads (a hang, a missing unit, a failed decode)
+            try:
+                journal = render_journal(self.journal(name, "sync", lines, timeout=30, check=True))
+            except Exception as error:               # noqa: BLE001 - one node's failure never costs the others'
+                journal = unavailable(error)
+            info[name] = {"state": state, "journal": journal}
+        return info
 
     def _why_not_taken(self, name, seed, since):
         """What a node that did not take an epoch says about it (regalia-kms-24: main's recovery failed with "c did not take
@@ -2752,30 +3162,35 @@ class Cluster:
             if not os.access(self.audit_bin / binary, os.X_OK):
                 raise RuntimeError("audit=True needs REGALIA_AUDIT_BIN naming a directory with %s" % binary)
         d = self.audit_dir = self.work / "audit"
-        d.mkdir(mode=0o711)
+        d.mkdir(mode=0o711)                        # 0711: the regalia-audit-ship user reaches its binary and head files through it, and reads only in them
+        os.chmod(d, 0o711)                         # whatever the umask: a mkdir's mode takes the process's, and a 0027 one would make it 0710
         # the binaries as a host installs them: root's, 0755, where the shipper's user can reach them. Built under a
         # runner's home (0750), regalia-audit-ship could not even execute its own binary (#355's CI: status 203/EXEC)
         bin_dir = d / "bin"
         bin_dir.mkdir(mode=0o755)
+        os.chmod(bin_dir, 0o755)                   # whatever the umask: the shipper executes its binary from here by the other's bits
         for binary in ("regalia-audit-ship", "regalia-audit-collector"):
             shutil.copy(self.audit_bin / binary, bin_dir / binary)
             os.chmod(bin_dir / binary, 0o755)
         self.audit_bin = bin_dir
 
         def issue(name, extensions):
+            # P-256: the fixture's one-day sample collector and shipper certificates, as the CA below
             sh("openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(d / (name + ".key")),
                "-out", str(d / (name + ".csr")), "-subj", "/CN=" + name)
             (d / (name + ".ext")).write_text(extensions)
             sh("openssl", "x509", "-req", "-in", str(d / (name + ".csr")), "-CA", str(d / "ca.pem"), "-CAkey", str(d / "ca.key"),
                "-CAcreateserial", "-days", "1", "-out", str(d / (name + ".pem")), "-extfile", str(d / (name + ".ext")))
+        # P-256: the fixture's one-day sample audit CA
         sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(d / "ca.key"),
            "-out", str(d / "ca.pem"), "-subj", "/CN=e2e3-audit-ca", "-days", "1",
            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
         issue("collector", "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
         issue("shipper", "extendedKeyUsage=clientAuth\n")
-        ship = d / "ship"                             # as /etc/regalia/audit-ship: root's, its key the shipper's group's
-        ship.mkdir(mode=0o750)
-        shutil.chown(ship, "root", "regalia-audit-ship")
+        ship = d / "ship"                             # as AUDIT-COLLECTOR.md lays out /etc/regalia/audit-ship: 0755 root's, so the non-root prune units reach it
+        ship.mkdir(mode=0o755)
+        os.chmod(ship, 0o755)                      # whatever the umask: the non-root prune units pass it by the other's x to read the certificate
+        shutil.chown(ship, "root", "root")
         for source, target, mode in (("shipper.pem", "client.crt", 0o644), ("shipper.key", "client.key", 0o640), ("ca.pem", "collector-ca.pem", 0o644)):
             shutil.copy(d / source, ship / target)
             shutil.chown(ship / target, "root", "regalia-audit-ship")
@@ -2878,6 +3293,35 @@ class Cluster:
             return []
         return [json.loads(line) for line in found[0].read_text().splitlines() if line.strip()]
 
+    def _trail_lines(self, name, trail):
+        """The node's trail as it is now, line for line: audit_complete's read, a method so the receipt's fresh read
+        re-reads it the same way."""
+        path = self._trail_path(name, trail)
+        return path.read_bytes().splitlines(keepends=True) if path.exists() else []
+
+    def _head_text(self, name, trail):
+        """The shipper's head file for the node's trail, as cmd/regalia-audit-ship's writeHead writes it: a method so
+        the receipt's read of it is one read the scenario may record (the order the fix stands on: the head file is
+        read BEFORE the collector's stream is re-read)."""
+        return (self.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).read_text()
+
+    def _event_problem(self, i, line, event, previous):
+        """What is wrong with the collector's event i against the trail's line: its position (i+1), its chain to
+        `previous` (GENESIS for the first), the line it names by its SHA-256, and a DENY held as anything else. None
+        when it is the line. One copy for every read of a stream: the check's first read and the receipt's fresh one."""
+        detail = event.get("detail") or {}
+        # the type as well: Python's == folds true into 1 and 1.0 into 1, so an event holding its sequence as true
+        # (or 1.0) would == the integer the position names, although it is another JSON value
+        if type(event.get("sequence")) is not int or event.get("sequence") != i + 1:
+            return "event %d carries sequence %r" % (i, event.get("sequence"))
+        if event.get("previous_hash") != previous:
+            return "event %d does not chain to %s" % (i, "the one before" if i else "genesis")
+        if detail.get("line_sha256") != hashlib.sha256(line).hexdigest():
+            return "line %d: the collector holds another line" % i
+        if json.loads(line).get("outcome") == "DENY" and event.get("decision") != "deny":
+            return "line %d is a DENY the collector holds as %r" % (i, event.get("decision"))
+        return None
+
     GENESIS = "sha256:" + "0" * 64            # internal/audit: the previous hash of a stream's first event
 
     def receipt(self, name, trail, sequence):
@@ -2899,22 +3343,22 @@ class Cluster:
         with urllib.request.urlopen(request, context=context, timeout=10) as answer:
             return json.loads(answer.read())
 
-    def _receipt_problem(self, name, trail, lines, stream):
-        """What is wrong at position len(lines) of the node's stream (the SNAPSHOT's end, audit_complete) as its receipt
-        states it, or None: the signature (Ed25519 over internal/audit.ReceiptPreimage, with the receipt key) and what it
-        names, the collector's event there, the snapshot's last line and the running line chain over the snapshot,
-        recomputed here; and the shipper's head file, naming at least that many lines committed (it goes on shipping)."""
-        import ssl
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.exceptions import InvalidSignature
-        n = len(lines)
-        try:
-            got = self.receipt(name, trail, n)
-        except OSError as failure:
-            return "no receipt for the head (%s)" % failure
+    def _line_chain(self, lines):
+        """The running digest the collector signs into its receipts: over the trail's lines, each by its SHA-256
+        (newline included), the first from all zeros (internal/audit's LineChain over LineChainStart)."""
         chain = "0" * 64
         for line in lines:
             chain = hashlib.sha256(bytes.fromhex(chain) + hashlib.sha256(line).digest()).hexdigest()
+        return chain
+
+    def _receipt_check(self, name, trail, got, position, line, event, chain, signature_problem):
+        """What is wrong with the collector's receipt `got` at `position`, or None: its signature (Ed25519 over
+        internal/audit.ReceiptPreimage, under the receipt key), and what it names: the position, the collector's event
+        there, the trail's line by its SHA-256, and the running line chain up to there. `signature_problem` is the
+        message when the signature fails, so each use keeps its own words."""
+        import ssl
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.exceptions import InvalidSignature
         identity = hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.audit_dir / "shipper.pem").read_text())).hexdigest()
         preimage = "\n".join(["regalia.collector.receipt/v1", identity, "e2e3-%s.%s" % (name, trail), str(got.get("sequence")),
                               got.get("event_hash", ""), got.get("line_sha256", ""), got.get("line_chain", "")]).encode()
@@ -2922,17 +3366,81 @@ class Cluster:
         try:
             key.verify(bytes.fromhex(got.get("signature", "")), preimage)
         except (InvalidSignature, ValueError):
-            return "the head receipt's signature does not verify under the receipt key"
-        want = (n, stream[n - 1].get("hash"), hashlib.sha256(lines[-1]).hexdigest(), chain)
+            return signature_problem
+        want = (position, event.get("hash"), hashlib.sha256(line).hexdigest(), chain)
         if (got.get("sequence"), got.get("event_hash"), got.get("line_sha256"), got.get("line_chain")) != want:
-            return "the receipt at %d names %r, not %r" % (n, got, want)
+            return "the receipt at %d names %r, not %r" % (position, got, want)
+        return None
+
+    def _receipt_problem(self, name, trail, lines, stream):
+        """What is wrong at position len(lines) of the node's stream (the SNAPSHOT's end, audit_complete) as its receipt
+        states it, or None: the signature (Ed25519 over internal/audit.ReceiptPreimage, with the receipt key) and what it
+        names, the collector's event there, the snapshot's last line and the running line chain over the snapshot,
+        recomputed here; and the shipper's head file, naming at least that many lines committed (it goes on shipping).
+        A head ahead of the stream we were given is either a real gap, or the shipper's own commit landing between our
+        two reads (regalia-kms-7co: the shipper ships on its own clock, and its head file follows its commit): it is
+        judged against a FRESH re-read of the collector's stream, taken AFTER the head file — the only reading the head
+        may lawfully outgrow, because the shipper writes its head only after the collector has committed the line
+        (cmd/regalia-audit-ship's writeHead counts the last event the collector accepted). The lines the fresh read
+        holds new are judged like the others, and the head's position must carry the collector's signature, as the
+        snapshot's end does. The fresh read is the first read's continuation: one that no longer begins with it is a
+        collector that rewrote its committed stream between the reads, not one that grew it."""
+        n = len(lines)
         try:
-            head = json.loads((self.audit_dir / "heads" / ("%s-%s.head.json" % (name, trail))).read_text())
+            got = self.receipt(name, trail, n)
+        except OSError as failure:
+            return "no receipt for the head (%s)" % failure
+        problem = self._receipt_check(name, trail, got, n, lines[-1], stream[n - 1], self._line_chain(lines),
+                                      "the head receipt's signature does not verify under the receipt key")
+        if problem:
+            return problem
+        try:
+            head = json.loads(self._head_text(name, trail))
         except (OSError, ValueError) as failure:
             return "the shipper's head file cannot be read (%s)" % failure
-        if not isinstance(head.get("committed"), int) or not n <= head["committed"] <= len(stream):
-            return "the shipper's head file says %r committed: not between the snapshot's %d and the collector's %d" % (
-                head.get("committed"), n, len(stream))
+        # type, not isinstance: isinstance(True, int) is True in Python, so a head file holding "committed": true
+        # would pass the type check and be judged as the integer 1
+        if type(head.get("committed")) is not int or head["committed"] < n:
+            # the head below the snapshot: the shipper claims fewer commits than the collector has signed for; a fresh
+            # re-read would only grow the stream and cannot save it, so it fails as read.
+            return "the shipper's head file says %r committed: below the snapshot's %d" % (head.get("committed"), n)
+        if head["committed"] > len(stream):
+            # the head ahead of the stream we were given: re-read the stream AFTER the head file, and the head must sit
+            # between the snapshot and THAT read. Only here is a re-read needed: with the head at or below the first
+            # read, it already is, and any later, larger read of the same append-only stream only widens the room.
+            first, stream = stream, self.audit_stream(name, trail)   # the fresh read, taken AFTER the head file
+            # the fresh read is the first read's continuation (one collector, one append-only stream): a fresh read that
+            # no longer begins with it is a collector that rewrote its committed stream between the reads, not one that
+            # grew it — and every new event below is judged against the earlier ones, so the prefix must stand as held.
+            # by canonical JSON, not ==: Python's == folds true into 1 and 1.0 into 1, so a prefix holding an integer
+            # field as true (or 1.0) would == the one it rewrote, although it is another line of the stream
+            if [json.dumps(event, sort_keys=True, separators=(",", ":")) for event in stream[:len(first)]] != \
+               [json.dumps(event, sort_keys=True, separators=(",", ":")) for event in first]:
+                return "the collector's fresh read no longer begins with the %d events it held: it was rewritten" % len(first)
+            before = len(first)                       # the first read's length: the new events are at and after it
+            if head["committed"] > len(stream):
+                return "the shipper's head file says %r committed: not between the snapshot's %d and the collector's fresh read of %d" % (
+                    head.get("committed"), n, len(stream))
+            # the lines the fresh stream holds past the first read are judged like the others: position, chain to the one
+            # before, the line it names by its SHA-256, each DENY a deny. Never skipped. Against the TRAIL AS IT IS NOW,
+            # as problems() judges with its own re-read: the snapshot may lawfully sit behind the collector.
+            trail_now = self._trail_lines(name, trail)
+            if len(stream) > len(trail_now):
+                return "the collector holds %d events, the trail only %d lines" % (len(stream), len(trail_now))
+            for i in range(before, len(stream)):
+                problem = self._event_problem(i, trail_now[i], stream[i], stream[i - 1].get("hash") if i else self.GENESIS)
+                if problem:
+                    return problem
+            # the head claims a commit past the first read (it is past it: head > len(first) = before): the collector
+            # must have signed for it, as it signed for the snapshot's end — a head the collector would not sign for is a
+            # gap, not a race.
+            try:
+                got = self.receipt(name, trail, head["committed"])
+            except OSError as failure:
+                return "no receipt for the head (%s)" % failure
+            return self._receipt_check(name, trail, got, head["committed"], trail_now[head["committed"] - 1],
+                                       stream[head["committed"] - 1], self._line_chain(trail_now[:head["committed"]]),
+                                       "the head receipt at %d does not verify under the receipt key" % head["committed"])
         return None
 
     def audit_complete(self, timeout=180, trails=None):
@@ -2962,10 +3470,7 @@ class Cluster:
         for name in self.nodes:
             self._ship_start(name)
 
-        def read(name, trail):
-            path = self._trail_path(name, trail)
-            return path.read_bytes().splitlines(keepends=True) if path.exists() else []
-        snapshot = {(name, trail): read(name, trail) for name in self.nodes for trail in per_node[name]}
+        snapshot = {(name, trail): self._trail_lines(name, trail) for name in self.nodes for trail in per_node[name]}
 
         def problems(receipts=False):
             wrong = {}
@@ -2976,7 +3481,7 @@ class Cluster:
                         wrong[(name, trail)] = "the trail was never written"
                         continue
                     stream = self.audit_stream(name, trail)
-                    now = read(name, trail)
+                    now = self._trail_lines(name, trail)
                     if now[:len(lines)] != lines:
                         wrong[(name, trail)] = "the trail no longer begins with the %d lines it held: it was rewritten" % len(lines)
                         continue
@@ -2987,19 +3492,13 @@ class Cluster:
                     if len(stream) > len(now):
                         wrong[(name, trail)] = "the collector holds %d events, the trail only %d lines" % (len(stream), len(now))
                         continue
+                    problem = None
                     for i, (line, event) in enumerate(zip(now, stream)):
-                        detail = event.get("detail") or {}
-                        if event.get("sequence") != i + 1:
-                            wrong[(name, trail)] = "event %d carries sequence %r" % (i, event.get("sequence"))
-                        elif event.get("previous_hash") != (stream[i - 1].get("hash") if i else self.GENESIS):
-                            wrong[(name, trail)] = "event %d does not chain to %s" % (i, "the one before" if i else "genesis")
-                        elif detail.get("line_sha256") != hashlib.sha256(line).hexdigest():
-                            wrong[(name, trail)] = "line %d: the collector holds another line" % i
-                        elif json.loads(line).get("outcome") == "DENY" and event.get("decision") != "deny":
-                            wrong[(name, trail)] = "line %d is a DENY the collector holds as %r" % (i, event.get("decision"))
-                        else:
-                            continue
-                        break
+                        problem = self._event_problem(i, line, event, stream[i - 1].get("hash") if i else self.GENESIS)
+                        if problem:
+                            break
+                    if problem:
+                        wrong[(name, trail)] = problem
                     else:
                         if receipts:
                             problem = self._receipt_problem(name, trail, lines, stream)

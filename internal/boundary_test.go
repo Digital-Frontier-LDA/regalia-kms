@@ -8,11 +8,13 @@
 package internal_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -106,7 +108,11 @@ func TestOnlyBackendPackagesImportDeviceLibraries(t *testing.T) {
 			return
 		}
 		for _, imported := range file.Imports {
-			path := strings.Trim(imported.Path.Value, `"`)
+			path, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				t.Errorf("%s: invalid import path %s: %v", relative, imported.Path.Value, err)
+				continue
+			}
 			for _, library := range deviceLibraries {
 				if path == library || strings.HasPrefix(path, library+"/") {
 					t.Errorf("%s imports the device library %s; token access must stay behind %v",
@@ -137,7 +143,11 @@ func TestDecisionPackagesDoNotImportBackendImplementations(t *testing.T) {
 			return
 		}
 		for _, imported := range file.Imports {
-			path := strings.Trim(imported.Path.Value, `"`)
+			path, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				t.Errorf("%s: invalid import path %s: %v", relative, imported.Path.Value, err)
+				continue
+			}
 			if strings.Contains(path, "/internal/backend/") {
 				t.Errorf("%s imports the backend implementation %s; decision packages must depend on the interface only",
 					relative, path)
@@ -146,20 +156,762 @@ func TestDecisionPackagesDoNotImportBackendImplementations(t *testing.T) {
 	})
 }
 
+const (
+	// cmd/regalia-unlock is the standalone initrd boot-unlock binary (package main,
+	// unimportable by cmd/regalia-kms). rootpin.go is the sole file exempted from the os/exec ban,
+	// strictly AST-pinned to a single exec.Command(cryptsetupBinary, ...) call.
+	rootpinExecExemptFile      = "cmd/regalia-unlock/rootpin.go"
+	rootpinExecPackageDir      = "cmd/regalia-unlock"
+	rootpinCryptsetupConstName = "cryptsetupBinary"
+	rootpinCryptsetupConstPath = "/usr/lib/systemd/systemd-cryptsetup"
+)
+
+var (
+	forbiddenProcessSpawn = map[string]map[string]bool{
+		"os": {
+			"StartProcess": true,
+		},
+		"syscall": {
+			"Exec":         true,
+			"ForkExec":     true,
+			"StartProcess": true,
+		},
+		"golang.org/x/sys/unix": {
+			"Exec": true,
+		},
+	}
+
+	// Do not empty cmd.Env in rootpin.go (systemd-cryptsetup may need
+	// systemd vars); instead ban environment mutation across all non-test Go files in the module
+	// (outside adapters/). Raw syscalls (e.g. syscall.Syscall/unix.Syscall) and //go:linkname stay
+	// out of scope of this AST guard.
+	forbiddenEnvMutators = map[string]map[string]bool{
+		"os": {
+			"Setenv":   true,
+			"Clearenv": true,
+			"Unsetenv": true,
+		},
+		"syscall": {
+			"Setenv":   true,
+			"Clearenv": true,
+			"Unsetenv": true,
+		},
+		"golang.org/x/sys/unix": {
+			"Setenv":   true,
+			"Clearenv": true,
+			"Unsetenv": true,
+		},
+	}
+)
+
+func defaultImportName(pkgPath string) string {
+	if idx := strings.LastIndex(pkgPath, "/"); idx >= 0 {
+		return pkgPath[idx+1:]
+	}
+	return pkgPath
+}
+
+func checkForbiddenPackageSymbols(fullPath, relSlash string) []string {
+	fileSet := token.NewFileSet()
+	full, err := parser.ParseFile(fileSet, fullPath, nil, 0)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: parse error: %v", relSlash, err)}
+	}
+	var violations []string
+	// alias -> import path
+	aliases := map[string]string{}
+	for _, spec := range full.Imports {
+		pkgPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			violations = append(violations, fmt.Sprintf("%s: invalid import path %s: %v", relSlash, spec.Path.Value, err))
+			continue
+		}
+		if len(forbiddenProcessSpawn[pkgPath]) == 0 && len(forbiddenEnvMutators[pkgPath]) == 0 {
+			continue
+		}
+		alias := defaultImportName(pkgPath)
+		if spec.Name != nil {
+			alias = spec.Name.Name
+		}
+		if alias == "." {
+			violations = append(violations, fmt.Sprintf("%s must not dot-import %s", relSlash, pkgPath))
+			continue
+		}
+		if alias != "_" {
+			aliases[alias] = pkgPath
+		}
+	}
+	if len(aliases) == 0 {
+		return violations
+	}
+	ast.Inspect(full, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		pkgPath, ok := aliases[id.Name]
+		if !ok {
+			return true
+		}
+		if forbiddenProcessSpawn[pkgPath][sel.Sel.Name] {
+			violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s (imported as %s)", relSlash, pkgPath, sel.Sel.Name, id.Name))
+		}
+		if forbiddenEnvMutators[pkgPath][sel.Sel.Name] {
+			violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s (imported as %s)", relSlash, pkgPath, sel.Sel.Name, id.Name))
+		}
+		return true
+	})
+	return violations
+}
+
+func checkNoPackageShellsOut(t *testing.T, root string) []string {
+	t.Helper()
+	var violations []string
+	walkGoFiles(t, root, func(relative string, file *ast.File) {
+		relSlash := filepath.ToSlash(relative)
+		importsExec := false
+		needsFullScan := false
+		for _, imported := range file.Imports {
+			pkgPath, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				violations = append(violations, fmt.Sprintf("%s: invalid import path %s: %v", relative, imported.Path.Value, err))
+				continue
+			}
+			if pkgPath == "os/exec" {
+				importsExec = true
+			}
+			if len(forbiddenProcessSpawn[pkgPath]) > 0 || len(forbiddenEnvMutators[pkgPath]) > 0 {
+				needsFullScan = true
+			}
+		}
+		if needsFullScan {
+			fullPath := filepath.Join(root, filepath.FromSlash(relSlash))
+			violations = append(violations, checkForbiddenPackageSymbols(fullPath, relSlash)...)
+		}
+		if !importsExec {
+			return
+		}
+		if relSlash != rootpinExecExemptFile {
+			violations = append(violations, fmt.Sprintf("%s imports os/exec; the KMS must not invoke external cryptographic tools", relative))
+			return
+		}
+		violations = append(violations, checkRootpinExecUsage(root, relSlash)...)
+	})
+	return violations
+}
+
+func checkRootpinExecUsage(root, relSlash string) []string {
+	var violations []string
+	fileSet := token.NewFileSet()
+	fullPath := filepath.Join(root, filepath.FromSlash(relSlash))
+	full, err := parser.ParseFile(fileSet, fullPath, nil, 0)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: parse error: %v", relSlash, err)}
+	}
+
+	var aliases []string
+	for _, spec := range full.Imports {
+		pkgPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return []string{fmt.Sprintf("%s: invalid import path %s: %v", relSlash, spec.Path.Value, err)}
+		}
+		if pkgPath != "os/exec" {
+			continue
+		}
+		if spec.Name == nil {
+			aliases = append(aliases, "exec")
+		} else {
+			aliases = append(aliases, spec.Name.Name)
+		}
+	}
+	if len(aliases) != 1 {
+		return []string{fmt.Sprintf("%s must import os/exec once, got %d", relSlash, len(aliases))}
+	}
+	execAlias := aliases[0]
+	if execAlias == "." || execAlias == "_" {
+		return []string{fmt.Sprintf("%s must not import os/exec as %q", relSlash, execAlias)}
+	}
+
+	parents := map[ast.Node]ast.Node{}
+	var stack []ast.Node
+	ast.Inspect(full, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		if len(stack) > 0 {
+			parents[n] = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		return true
+	})
+
+	checkFieldList := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, ident := range field.Names {
+				if ident.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s shadows %s in function signature", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		}
+	}
+
+	commandSelectors := 0
+	commandCalls := 0
+	var commandCall *ast.CallExpr
+	ast.Inspect(full, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.ValueSpec:
+			for _, ident := range node.Names {
+				if ident.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s must not redeclare %s", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s must not assign or shadow %s", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		case *ast.RangeStmt:
+			for _, expr := range []ast.Expr{node.Key, node.Value} {
+				if id, ok := expr.(*ast.Ident); ok && id.Name == rootpinCryptsetupConstName {
+					violations = append(violations, fmt.Sprintf("%s must not shadow %s in range", relSlash, rootpinCryptsetupConstName))
+				}
+			}
+		case *ast.FuncType:
+			checkFieldList(node.Params)
+			checkFieldList(node.Results)
+		case *ast.FuncDecl:
+			checkFieldList(node.Recv)
+		case *ast.SelectorExpr:
+			id, ok := node.X.(*ast.Ident)
+			if !ok || id.Name != execAlias {
+				return true
+			}
+			switch node.Sel.Name {
+			case "Command":
+				commandSelectors++
+			case "CommandContext", "LookPath", "Cmd":
+				violations = append(violations, fmt.Sprintf("%s uses forbidden %s.%s", relSlash, execAlias, node.Sel.Name))
+			default:
+				violations = append(violations, fmt.Sprintf("%s uses disallowed os/exec selector %s.%s", relSlash, execAlias, node.Sel.Name))
+			}
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok || id.Name != execAlias || sel.Sel.Name != "Command" {
+				return true
+			}
+			commandCalls++
+			commandCall = node
+			if len(node.Args) == 0 {
+				violations = append(violations, fmt.Sprintf("%s calls %s.Command with no arguments", relSlash, execAlias))
+				return true
+			}
+			arg0, ok := node.Args[0].(*ast.Ident)
+			if !ok || arg0.Name != rootpinCryptsetupConstName {
+				violations = append(violations, fmt.Sprintf("%s must pass %s as first argument to %s.Command", relSlash, rootpinCryptsetupConstName, execAlias))
+			}
+		}
+		return true
+	})
+
+	if commandCalls != 1 {
+		violations = append(violations, fmt.Sprintf("%s must contain exactly 1 %s.Command call, got %d", relSlash, execAlias, commandCalls))
+	}
+	if commandSelectors != 1 {
+		violations = append(violations, fmt.Sprintf("%s must reference %s.Command exactly once (no aliasing), got %d", relSlash, execAlias, commandSelectors))
+	}
+	if commandCalls == 1 && commandCall != nil {
+		violations = append(violations, checkExecCommandResult(relSlash, commandCall, parents)...)
+	}
+
+	violations = append(violations, checkCryptsetupBinaryConst(root)...)
+	return violations
+}
+
+func containsExpr(list []ast.Expr, target ast.Expr) bool {
+	for _, expr := range list {
+		if expr == target {
+			return true
+		}
+	}
+	return false
+}
+
+func checkExecCommandResult(relSlash string, commandCall *ast.CallExpr, parents map[ast.Node]ast.Node) []string {
+	parent := parents[commandCall]
+	if sel, ok := parent.(*ast.SelectorExpr); ok && sel.X == commandCall && sel.Sel.Name == "Run" {
+		if call, ok := parents[sel].(*ast.CallExpr); ok && call.Fun == sel && len(call.Args) == 0 {
+			return nil
+		}
+		return []string{fmt.Sprintf("%s: chained Run on exec.Command must be a zero-arg call", relSlash)}
+	}
+	assign, ok := parent.(*ast.AssignStmt)
+	if !ok || assign.Tok != token.DEFINE || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 || assign.Rhs[0] != commandCall {
+		return []string{fmt.Sprintf("%s: exec.Command result must only be invoked via .Run() or assigned via single := local variable", relSlash)}
+	}
+	lhsIdent, ok := assign.Lhs[0].(*ast.Ident)
+	if !ok || lhsIdent.Name == "_" {
+		return []string{fmt.Sprintf("%s: exec.Command result must be assigned to a named local variable", relSlash)}
+	}
+	var block *ast.BlockStmt
+	for cur := parents[assign]; cur != nil; cur = parents[cur] {
+		if b, ok := cur.(*ast.BlockStmt); ok {
+			block = b
+			break
+		}
+	}
+	if block == nil {
+		return []string{fmt.Sprintf("%s: exec.Command assignment must be inside a block", relSlash)}
+	}
+	var violations []string
+	ast.Inspect(block, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Name != lhsIdent.Name || id == lhsIdent {
+			return true
+		}
+		p := parents[id]
+		if sel, ok := p.(*ast.SelectorExpr); ok && sel.Sel == id {
+			return true
+		}
+		if kv, ok := p.(*ast.KeyValueExpr); ok && kv.Key == id {
+			return true
+		}
+		sel, ok := p.(*ast.SelectorExpr)
+		if !ok || sel.X != id {
+			violations = append(violations, fmt.Sprintf("%s: disallowed use of %s (may only assign Stdin/Stdout/Stderr or call Run)", relSlash, lhsIdent.Name))
+			return true
+		}
+		gp := parents[sel]
+		switch sel.Sel.Name {
+		case "Stdin", "Stdout", "Stderr":
+			as, ok := gp.(*ast.AssignStmt)
+			if !ok || as.Tok != token.ASSIGN || !containsExpr(as.Lhs, sel) {
+				violations = append(violations, fmt.Sprintf("%s: %s.%s may only be assigned directly", relSlash, lhsIdent.Name, sel.Sel.Name))
+			}
+		case "Run":
+			call, ok := gp.(*ast.CallExpr)
+			if !ok || call.Fun != sel || len(call.Args) != 0 {
+				violations = append(violations, fmt.Sprintf("%s: %s.Run must be called directly with no arguments", relSlash, lhsIdent.Name))
+			}
+		default:
+			violations = append(violations, fmt.Sprintf("%s: disallowed field/method %s.%s on exec.Command result", relSlash, lhsIdent.Name, sel.Sel.Name))
+		}
+		return true
+	})
+	return violations
+}
+
+func checkCryptsetupBinaryConst(root string) []string {
+	var violations []string
+	pkgDir := filepath.Join(root, filepath.FromSlash(rootpinExecPackageDir))
+	entries, err := os.ReadDir(pkgDir)
+	if err != nil {
+		return []string{fmt.Sprintf("cannot read %s: %v", rootpinExecPackageDir, err)}
+	}
+	fileSet := token.NewFileSet()
+	found := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(fileSet, filepath.Join(pkgDir, name), nil, 0)
+		if err != nil {
+			return []string{fmt.Sprintf("%s/%s: parse error: %v", rootpinExecPackageDir, name, err)}
+		}
+		for _, decl := range parsed.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || (gen.Tok != token.CONST && gen.Tok != token.VAR) {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, ident := range vs.Names {
+					if ident.Name != rootpinCryptsetupConstName {
+						continue
+					}
+					if gen.Tok != token.CONST {
+						violations = append(violations, fmt.Sprintf("%s/%s declares %s as var; must be const", rootpinExecPackageDir, name, rootpinCryptsetupConstName))
+						continue
+					}
+					found++
+					if i >= len(vs.Values) {
+						violations = append(violations, fmt.Sprintf("%s/%s: %s has no explicit literal value", rootpinExecPackageDir, name, rootpinCryptsetupConstName))
+						continue
+					}
+					lit, ok := vs.Values[i].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						violations = append(violations, fmt.Sprintf("%s/%s: %s must be a string literal", rootpinExecPackageDir, name, rootpinCryptsetupConstName))
+						continue
+					}
+					val, err := strconv.Unquote(lit.Value)
+					if err != nil || val != rootpinCryptsetupConstPath {
+						violations = append(violations, fmt.Sprintf("%s/%s: %s = %q, want %q", rootpinExecPackageDir, name, rootpinCryptsetupConstName, val, rootpinCryptsetupConstPath))
+					}
+				}
+			}
+		}
+	}
+	if found != 1 {
+		violations = append(violations, fmt.Sprintf("%s must define const %s exactly once, got %d", rootpinExecPackageDir, rootpinCryptsetupConstName, found))
+	}
+	return violations
+}
+
 // NO PACKAGE MAY SHELL OUT.
 //
 // A local `gpg`, `sops` or `pkcs11-tool` invocation would be a production crypto path outside the
 // KMS — the exact thing ADR §1 removes, and the exact thing that is easy to add "just for this one
-// case". os/exec has no legitimate use in this service.
+// case". os/exec has no legitimate use in this service, except the single AST-pinned
+// systemd-cryptsetup call in cmd/regalia-unlock/rootpin.go.
 func TestNoPackageShellsOut(t *testing.T) {
-	root := moduleRoot(t)
-	walkGoFiles(t, root, func(relative string, file *ast.File) {
-		for _, imported := range file.Imports {
-			if strings.Trim(imported.Path.Value, `"`) == "os/exec" {
-				t.Errorf("%s imports os/exec; the KMS must not invoke external cryptographic tools", relative)
+	for _, v := range checkNoPackageShellsOut(t, moduleRoot(t)) {
+		t.Error(v)
+	}
+}
+
+func TestNoPackageShellsOutRejectsEachEscape(t *testing.T) {
+	const (
+		validGen     = "package main\nconst cryptsetupBinary = \"/usr/lib/systemd/systemd-cryptsetup\"\n"
+		validRootpin = "package main\nimport \"os/exec\"\nfunc run(args ...string) error { return exec.Command(cryptsetupBinary, args...).Run() }\n"
+	)
+	cases := []struct {
+		name      string
+		files     map[string]string
+		wantError bool
+	}{
+		{
+			name:      "valid single call",
+			files:     map[string]string{"cmd/regalia-unlock/generator.go": validGen, "cmd/regalia-unlock/rootpin.go": validRootpin},
+			wantError: false,
+		},
+		{
+			name: "second exec.Command call",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = exec.Command(cryptsetupBinary, \"attach\"); _ = exec.Command(cryptsetupBinary, \"detach\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "another program",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = exec.Command(\"/usr/bin/gpg\", \"--version\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "changed constant",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": "package main\nconst cryptsetupBinary = \"/tmp/evil\"\n",
+				"cmd/regalia-unlock/rootpin.go":   validRootpin,
+			},
+			wantError: true,
+		},
+		{
+			name: "import in another file of same package",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   validRootpin,
+				"cmd/regalia-unlock/other.go":     "package main\nimport \"os/exec\"\nvar _ = exec.Command\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "CommandContext forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = exec.CommandContext(nil, cryptsetupBinary) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "LookPath forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _, _ = exec.LookPath(\"gpg\"); _ = exec.Command(cryptsetupBinary) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "exec.Cmd literal forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { _ = &exec.Cmd{Path: \"/usr/bin/gpg\"} }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "dot import forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport . \"os/exec\"\nfunc a() { _ = Command(\"/usr/bin/gpg\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "valid bound cmd with stdio",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc run(args ...string) error { cmd := exec.Command(cryptsetupBinary, args...); cmd.Stdin = nil; cmd.Stdout = nil; cmd.Stderr = nil; return cmd.Run() }\n",
+			},
+			wantError: false,
+		},
+		{
+			name: "aliasing exec.Command forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() { f := exec.Command; _ = f(\"/usr/bin/gpg\"); _ = exec.Command(cryptsetupBinary) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via short var",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cryptsetupBinary := \"/tmp/evil\"; return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via var",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { var cryptsetupBinary = \"/tmp/evil\"; return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via const",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { const cryptsetupBinary = \"/tmp/evil\"; return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "shadow cryptsetupBinary via parameter",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a(cryptsetupBinary string) error { return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "mutate cmd.Path",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); cmd.Path = \"/tmp/evil\"; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "mutate cmd.Args",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); cmd.Args = []string{\"/tmp/evil\"}; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "mutate cmd.Env",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); cmd.Env = []string{\"X=1\"}; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "call cmd.Start",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); return cmd.Start() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "escape cmd via alias",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); c2 := cmd; _ = c2; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "read cmd.Stdin",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport \"os/exec\"\nfunc a() error { cmd := exec.Command(cryptsetupBinary); _ = cmd.Stdin; return cmd.Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "raw backtick os/exec import",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport `os/exec`\nfunc a() { _ = exec.Command(\"/bin/sh\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.StartProcess forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport (\"os\"; \"os/exec\")\nfunc a() error { _, _ = os.StartProcess(\"/bin/sh\", nil, nil); return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "aliased os.StartProcess forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport myos \"os\"\nfunc a() { _, _ = myos.StartProcess(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Exec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"syscall\"\nfunc a() { _ = syscall.Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "aliased syscall.Exec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport sc \"syscall\"\nfunc a() { _ = sc.Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "dot import syscall forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport . \"syscall\"\nfunc a() { _ = Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.ForkExec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"syscall\"\nfunc a() { _, _ = syscall.ForkExec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.StartProcess forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"syscall\"\nfunc a() { _, _, _ = syscall.StartProcess(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "unix.Exec forbidden",
+			files: map[string]string{
+				"cmd/regalia-kms/main.go": "package main\nimport \"golang.org/x/sys/unix\"\nfunc a() { _ = unix.Exec(\"/bin/sh\", nil, nil) }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Setenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/generator.go": validGen,
+				"cmd/regalia-unlock/rootpin.go":   "package main\nimport (\"os\"; \"os/exec\")\nfunc a() error { _ = os.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\"); return exec.Command(cryptsetupBinary).Run() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "aliased os.Setenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport myos \"os\"\nfunc a() { _ = myos.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Clearenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"os\"\nfunc a() { os.Clearenv() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Unsetenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"os\"\nfunc a() { _ = os.Unsetenv(\"PATH\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Setenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"syscall\"\nfunc a() { _ = syscall.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Clearenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"syscall\"\nfunc a() { syscall.Clearenv() }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "syscall.Unsetenv forbidden in regalia-unlock",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"syscall\"\nfunc a() { _ = syscall.Unsetenv(\"PATH\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "unix.Setenv forbidden",
+			files: map[string]string{
+				"cmd/regalia-unlock/other.go": "package main\nimport \"golang.org/x/sys/unix\"\nfunc a() { _ = unix.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
+			},
+			wantError: true,
+		},
+		{
+			name: "os.Setenv forbidden in internal package",
+			files: map[string]string{
+				"internal/api/env.go": "package api\nimport \"os\"\nfunc a() { _ = os.Setenv(\"LD_PRELOAD\", \"/tmp/x.so\") }\n",
+			},
+			wantError: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for rel, content := range tc.files {
+				full := filepath.Join(root, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-	})
+			got := checkNoPackageShellsOut(t, root)
+			if tc.wantError && len(got) == 0 {
+				t.Fatalf("expected violation for %s, got none", tc.name)
+			}
+			if !tc.wantError && len(got) > 0 {
+				t.Fatalf("expected no violation for %s, got %v", tc.name, got)
+			}
+		})
+	}
 }
 
 // THE CLIENT CONTRACT MUST NOT NAME THE OPENPGP APPLET.

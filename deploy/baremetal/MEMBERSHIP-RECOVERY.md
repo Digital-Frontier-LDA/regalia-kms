@@ -341,7 +341,10 @@ counter, the prior floor, every held heartbeat, the statement's `collector_seque
 to 2^63 - 1, the counter's own range; out of range is refused before anything is carried or deleted),
 and — under single-node —
 the node's own beat signing counter (the node signs its own heartbeats on the same TPM). With neither a
-verified heartbeat nor the statement, the recount is refused.
+verified heartbeat nor the statement, the recount is refused. Whatever the outcome, the counter's lock
+(`heartbeat-counter.lock`) is given back to the owner of the state directory; exit status 4 means the
+recount is done but the lock could not be given back: do what the command printed before starting
+`regalia-sync`.
 
 **What this path loses, per design 4.7:** the two-node quorum that bounds a re-anchor from below. The
 owner's chain is the sole source; the collector's witness (its `collector_epoch` and, for recount,

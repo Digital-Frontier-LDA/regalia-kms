@@ -72,11 +72,12 @@ python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["root_public"]; o
   tests/vectors/highwater-v1.json "$W/root-key.json"
 if [ -n "${INITRD:-}" ]; then cp "$INITRD" "$W/initrd"; else
   # a stand-in that passes uki.py's initrd review (#198): the module's crypttab, this repository's unlock
-  # units and script, a stand-in client, and the client's enable link. Nothing in it boots.
+  # units and script, a stand-in client, and its generator and enable links. Nothing in it boots.
   I="$W/ird"; U="$I/usr/lib/systemd/system"; E="$I/etc/systemd/system"
-  mkdir -p "$U" "$E/cryptsetup.target.wants" "$I/usr/bin" "$I/usr/lib/regalia" "$I/etc"
+  mkdir -p "$U" "$I/usr/lib/systemd/system-generators" "$E/cryptsetup.target.wants" "$I/usr/bin" "$I/usr/lib/regalia" "$I/etc"
   printf '#!/bin/sh\n' > "$I/init"; printf 'stand-in\n' | tee "$I/usr/bin/regalia-unlock" > "$I/usr/bin/sh"; chmod 0755 "$I/init" "$I/usr/bin/regalia-unlock" "$I/usr/bin/sh"
   ln -s usr/bin "$I/bin"; ln -s usr/lib "$I/lib"
+  ln -s /usr/bin/regalia-unlock "$I/usr/lib/systemd/system-generators/regalia-cryptsetup-generator"
   cp deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab "$I/etc/crypttab"
   cp deploy/baremetal/initrd/regalia-boot-render.service deploy/baremetal/initrd/regalia-unlock.service deploy/baremetal/initrd/regalia-wg-boot.service "$U/"
   install -m 0755 deploy/baremetal/initrd/wg-boot "$I/usr/lib/regalia/wg-boot"
@@ -127,7 +128,7 @@ USRHASH="$(printf 'TEST /usr image' | sha256sum | cut -d' ' -f1)"
 OTHER_USRHASH="${USRHASH:0:63}$( [ "${USRHASH:63}" = 0 ] && echo 1 || echo 0)"
 usr_record "$W/rootfs-build.json" "$USRHASH"; usr_record "$W/rootfs-build-other.json" "$OTHER_USRHASH"
 # ... and /var, mounted by the initrd from the LUKS2 volume (#61 K61V-4: uki.py's VAR_MOUNT, added by it, never by --cmdline)
-VAR_MOUNT="systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid"
+VAR_MOUNT="systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid,noexec"
 FULL="$BASE root=tmpfs usrhash=$USRHASH systemd.verity_usr_options=panic-on-corruption $VAR_MOUNT"
 printf 'ID=debian\nVERSION_ID=13\nPRETTY_NAME="Regalia KMS host (TEST image)"\n' > "$W/os-release"
 for k in initrd system secure-boot other; do
@@ -158,7 +159,8 @@ fi
 i11="$(field "$REC" pcr11.initrd)"; s11="$(field "$REC" pcr11.system)"
 [ "${#i11}" = 64 ] && [ "${#s11}" = 64 ] && [ "$i11" != "$s11" ] && P "one image, two PCR 11 values: initrd ${i11:0:16}…, system ${s11:0:16}…" || F "the record's PCR 11 values: '$i11' '$s11'"
 # the same prediction, asked of ukify itself (its --measure runs systemd-measure over the image it builds, for every phase)
-theirs="$(ukify build --config /dev/null --linux "$LINUX" --initrd "$W/initrd" --cmdline "$FULL" --os-release "@$W/os-release" \
+PYTHONPATH="$HERE" python3 -Ps -c 'import sys; from deploy.baremetal import uki; open(sys.argv[3], "wb").write(uki.cmdline_initrd_prefix(sys.argv[1].encode("ascii")) + open(sys.argv[2], "rb").read())' "$FULL" "$W/initrd" "$W/initrd-with-cmdline"
+theirs="$(ukify build --config /dev/null --linux "$LINUX" --initrd "$W/initrd-with-cmdline" --cmdline "$FULL" --os-release "@$W/os-release" \
   --uname "$UNAME" --stub "$STUB" --pcrpkey "$W/TEST-system.pub" --tools "$(dirname "$MEASURE")" --measure --output "$W/ukify-own.efi" 2>/dev/null | sed -n 's/^11:sha256=//p')"
 grep -qx "$i11" <<< "$theirs" && grep -qx "$s11" <<< "$theirs" && P "ukify --measure predicts both values for the image it builds from the same inputs" \
   || F "ukify --measure says '$(tr '\n' ' ' <<< "$theirs")', the record $i11 and $s11"

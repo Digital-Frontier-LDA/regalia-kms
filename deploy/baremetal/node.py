@@ -277,9 +277,9 @@ def read_published(path):
 # ---- the ESP advance (#66 B3) ----
 
 ESP_LOCK = "/run/regalia-esp-advance/highwater.lock"     # its RuntimeDirectory: the anchor's one run-time writer
-# the render is tried as a check (what the initrd will render); the device is only what the rendered unlock
-# configuration names, and nothing rendered is written
-ESP_RENDER_DEVICE = "/dev/disk/by-partlabel/regalia-root"
+# the render is tried as a dry-run check (what the initrd will render); nothing rendered is written, so a
+# syntactic canonical UUID placeholder satisfies bootcreds.render without hardcoding a host partlabel.
+ESP_RENDER_DEVICE = "/dev/disk/by-uuid/00000000-0000-0000-0000-000000000000"
 
 
 ESP_TRAIL = "esp-advances"                                 # trails.TRAILS: each run before the anchor moves, each refusal
@@ -416,7 +416,6 @@ def site_advance(node, esp, site_path, lock_path=ESP_LOCK, record=None):
     require(new["boot_mesh"] is not None and new["boot_mesh"]["node_id"] == node.node_id,
             "the site configuration %s is not this node's (%s): its boot_mesh names %s" % (
                 site_path, node.node_id, (new["boot_mesh"] or {}).get("node_id")))
-    document = bootcreds.site_document(new, ESP_RENDER_DEVICE)
     with _one_run(lock_path):
         envelopes = read_published(node.path(PUBLISHED))
         require(isinstance(envelopes, list) and envelopes, "the membership chain must be a non-empty list of envelopes")
@@ -433,7 +432,16 @@ def site_advance(node, esp, site_path, lock_path=ESP_LOCK, record=None):
         # rename onto an existing name may keep the old spelling on vfat. So the document is written under the spelling
         # the ESP holds now (credential_files refuses two that FAT would take for one), and predicted with it.
         name = os.path.basename(SITE_ON_ESP)
-        spelled = next((k for k in files if k.casefold() == name.casefold()), name)
+        spelled = next((k for k in files if k.casefold() == name.casefold()), None)
+        require(spelled is not None, "the ESP holds no %s: cannot preserve the root volume LUKS2 UUID" % SITE_ON_ESP)
+        # Coordinated UKI/credential cutover (regalia-kms-dc7): site-advance preserves the existing
+        # regalia.site.cred device and strictly validates it as /dev/disk/by-uuid/<lowercase uuid>.
+        # It does NOT migrate a legacy PARTLABEL credential (bootcreds.read_site refuses it), and the
+        # new UKI (PCR 11) refuses a legacy PARTLABEL credential (PCR 12) with no label fallback.
+        # Moving an existing host requires changing the UKI (PCR 11) and regalia.site.cred (PCR 12)
+        # together under an approved measurement set (see deploy/baremetal/README.md).
+        _, device = bootcreds.read_site(files[spelled])
+        document = bootcreds.site_document(new, device)
         predicted = espcreds.pcr12(dict(files, **{spelled: document}))
         try:
             label = siteadvance.target(sets, booted[0], predicted)
@@ -1128,6 +1136,11 @@ class Sync:
         self.trail = Trail(node.path("sync-audit.jsonl"), "sync")
         self.signer = lease.TpmSigner(node.tcti, node.run)
         self.floor = lease.RevisionFloor()  # D32 (#432): fed every few seconds (observe_state); fails closed for one lease after start
+        # regalia-kms-131: single-node wake gate (immutable for the chain's lifetime, bound to the verified manifest at
+        # Sync.run startup) and the (epoch, digest) key the proposer last stepped on
+        self._sole = sitecfg.profile(node.site) == sitecfg.SINGLE_NODE
+        self._beat_key = None
+        self.beat_unable = None         # the last refusal the proposer could not even start under (the round's and the wake's)
         self._beat_signer = None        # beat.Signer, made at the first heartbeat signed (beat_signer())
         self.published = None
         self.rounds = RoundLog()                # #470: each pull round's outcome, in the journal
@@ -1167,19 +1180,78 @@ class Sync:
 
     FLOOR_SAMPLE_S = 5
 
-    def between_rounds(self, stop, interval, clock=time.monotonic, sleep=time.sleep):
+    def between_rounds(self, stop, interval, clock=time.monotonic, sleep=time.sleep, proposer=None):
         """The wait until the next pull round (`interval` s, or until `stop()`), feeding the RevisionFloor every
         FLOOR_SAMPLE_S meanwhile. The floor issues only once it holds a sample a lease old, so sampling once a pull round
         (60 s on a host) could keep a restarted issuer closed for up to a pull interval past "serving + one lease",
         which the runbook's wait (KERNEL-UPDATE 3.5) and the drills rely on (62's read of c4's #504). Sampled every few
         seconds, its warm-up ends at most FLOOR_SAMPLE_S after one lease from its watch's first fresh applied.json,
-        and the node serves only after that file is fresh (its own lease request carries it)."""
+        and the node serves only after that file is fresh (its own lease request carries it).
+
+        regalia-kms-131: on a single-node host (`self._sole`, set from sitecfg.profile in __init__ and bound to the
+        verified manifest at Sync.run startup), each FLOOR_SAMPLE_S tick also wakes `proposer` when the committed
+        manifest's (epoch, digest) differs from `self._beat_key`. Multi-node hosts never read the manifest store here."""
         deadline, sample = clock() + interval, clock() + self.FLOOR_SAMPLE_S
         while not stop() and clock() < deadline:
             sleep(1)
             if clock() >= sample:
                 self.observe_state()
                 sample = clock() + self.FLOOR_SAMPLE_S
+                if proposer is not None and self._sole:
+                    self.beat_wake(proposer)
+
+    def beat_deny(self, refused):
+        """A refusal before any proposal (an unreadable manifest, no authenticated time, not a UKI boot: no PCR key
+        to sign under): written once per cause, so a node that can never sign is not silent (regalia-kms-1e's read).
+        The pull round and the between-rounds wake share it (regalia-kms-131): the same cause is not written twice,
+        and once cleared it is written again."""
+        if str(refused) != self.beat_unable:
+            self.beat_unable = str(refused)
+            with contextlib.suppress(Exception):
+                self.trail({"event": "beat-propose", "outcome": "DENY", "reason": str(refused)[:240]})
+
+    def beat_step(self, proposer, manifest=None):
+        """One step of the proposer under the manifest held then: the pull round's step and the between-rounds
+        wake's (regalia-kms-131). Reads `self.manifest()` once when `manifest` is None and passes that exact manifest
+        into `proposer.step(manifest=manifest)` so Sync and Proposer never split across two store loads. Records
+        `self._beat_key = (epoch, digest)` only when `step()` returns normally; a pre-proposal Refused/OSError leaves
+        `self._beat_key` unchanged (audit-deduplicated by `beat_deny`), so the sole signer retries every
+        FLOOR_SAMPLE_S. A proposal refusal is handled inside `proposer.step` (trails DENY, sets `not_before` backoff,
+        returns None)."""
+        if manifest is None:
+            try:
+                manifest = self.manifest()
+            except (Refused, OSError) as refused:
+                self.beat_deny(refused)
+                return
+        if manifest["schema"] not in membership.QUORUM_SCHEMAS:
+            self.beat_unable = None
+            return
+        try:
+            proposer.step(manifest=manifest)
+        except (Refused, OSError) as refused:
+            self.beat_deny(refused)
+        else:
+            self.beat_unable = None
+            self._beat_key = (manifest["epoch"], membership.digest(manifest))
+
+    def beat_wake(self, proposer):
+        """One wake of the between-rounds fast step on a single-node host (regalia-kms-131): reads the committed
+        manifest once; if it is a single-node quorum manifest whose (epoch, digest) differs from `self._beat_key`,
+        steps `proposer` with that already-read manifest (zero extra store reads). A Refused/OSError reading the
+        store is reported through `beat_deny` (deduplicated per cause) and skips this tick only without altering
+        `self._beat_key` or `self._sole`."""
+        try:
+            manifest = self.manifest()
+        except (Refused, OSError) as refused:
+            self.beat_deny(refused)
+            return
+        if manifest["schema"] not in membership.QUORUM_SCHEMAS or beat.cosigners_needed(manifest) != 0:
+            return
+        key = (manifest["epoch"], membership.digest(manifest))
+        if key == self._beat_key:
+            return
+        self.beat_step(proposer, manifest=manifest)
 
     def observe_state(self):
         """D32 (#432): this issuer's RevisionFloor fed from its etcd watch's file, each round and every FLOOR_SAMPLE_S. A refusal here (a stale,
@@ -1304,7 +1376,6 @@ class Sync:
         for thread in threads:
             thread.start()
         watch, proposer = self.watch(), self.proposer()
-        unable = None                           # the last refusal the proposer could not even start under
         self.refusals.flush()                   # its zeros from the start, then every round (refusals only count)
         restore_pending_metrics()               # the boot guard's state, from the start (regalia-kms-dx7.9)
         try:
@@ -1313,22 +1384,14 @@ class Sync:
                 self.pull_round()
                 # #199: under v4 the nodes sign the heartbeats; this node proposes when it is its turn (beat.Proposer).
                 # A refusal before any proposal (no authenticated time, not a UKI boot: no PCR key to sign under) is
-                # written once per cause, so a node that can never sign is not silent (regalia-kms-1e's read)
-                try:
-                    if self.manifest()["schema"] in membership.QUORUM_SCHEMAS:
-                        proposer.step()
-                except (Refused, OSError) as refused:
-                    if str(refused) != unable:
-                        unable = str(refused)
-                        with contextlib.suppress(Exception):
-                            self.trail({"event": "beat-propose", "outcome": "DENY", "reason": unable[:240]})
-                else:
-                    unable = None
+                # written once per cause, so a node that can never sign is not silent (regalia-kms-1e's read); the
+                # between-rounds wake steps through the same guards, and the step's manifest is its baseline (regalia-kms-131)
+                self.beat_step(proposer)
                 with contextlib.suppress(Refused, OSError):
                     watch.step()
                 self.refusals.flush()
                 self.membership_metrics()
-                self.between_rounds(stop, self.node.cfg["pull_interval"])
+                self.between_rounds(stop, self.node.cfg["pull_interval"], proposer=proposer)
         finally:
             for listener in listeners:
                 listener.close()

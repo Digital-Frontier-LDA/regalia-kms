@@ -14,8 +14,11 @@
 #   (no per-trail file: the trail's path comes from deploy/baremetal/trails.py's registry, resolved by
 #   `trails.py exec-ship %i`, which execs the shipper with it and refuses an unknown trail or an unresolved path, #580)
 #   (the path is trails.where(%i, the node's configuration))
-#   /etc/regalia/audit-ship/client.crt, client.key (0640 root:regalia-audit-ship), collector-ca.pem,
-#   collector-receipt.pub (the external collector's pinned receipt keys; deploy/baremetal/AUDIT-COLLECTOR.md)
+#   /etc/regalia/audit-ship/client.crt (0644 root:regalia-audit-ship: a certificate is public, and
+#   regalia-audit-prune@ reads it as the trail's owner with no capability) and client.key (0640 root:regalia-audit-ship),
+#   collector-ca.pem (0644),
+#   collector-receipt.pub (0644 root:regalia-audit-ship; the external collector's pinned receipt keys,
+#   which regalia-audit-prune@ reads too; deploy/baremetal/AUDIT-COLLECTOR.md)
 # Before each start, `regalia-audit-ship check` validates all of it together (the https origin, the site, the
 # certificate and key as a pair valid now, the CA, the receipt keys): a broken configuration fails the start by
 # name instead of retrying for ever. It does not reach the collector: an unreachable collector is retried by the

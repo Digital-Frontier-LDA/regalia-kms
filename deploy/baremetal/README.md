@@ -106,10 +106,11 @@ What holds this today, and what does not (what is not built is tracked in regali
 
 - **Enforced:** a production image with an sshd is refused at build (`imagevariant.py`, run by
   `image/build-rootfs.sh` and in CI), and CI refuses a production runbook or tool that names SSH as a way
-  in (`tools/no_ssh_guard.py`; its allow-list holds what is left, the drills first of all).
-- **The older administrator-SSH design is still in the tree, being removed:** [`SSH.md`](SSH.md), `ssh_trust.py`,
-  `sshd-regalia-kms.conf.example`, and the firewall's admin zone to `ssh_port`. No production host runs sshd (the
-  build refuses it).
+  in (`tools/no_ssh_guard.py`; its allow-list holds the exceptions, the staging-only drill runner first of all).
+- **Enforced:** the host firewall admits SSH from no zone (`firewall.py`; `network_probe.py` checks it from each zone).
+- **Measured:** the running host has no remote-shell server (`os_probe.py`, `sshd_absent`; section 3 has its limits).
+- **The older administrator-SSH design is kept as a record only:** [`SSH.md`](SSH.md), `ssh_trust.py` and
+  `sshd-regalia-kms.conf.example`. It is deployed on no production host.
 - **Enforced:** the image starts a login prompt on the physical console (`getty@tty1.service`,
   `image/units-enabled.txt`).
 - **Attested only:** the iLO's isolation, its firmware version and its changed default password. Nothing on
@@ -122,7 +123,6 @@ What holds this today, and what does not (what is not built is tracked in regali
   shown on the hardware, the iLO path gives the firmware's screens and not a shell.
 - **Not built: the session audit.** Neither console sessions nor the iLO's event log reach the audit collector.
 - **Not built: a check that a break-glass change was brought back** into the infrastructure code.
-- **Not measured:** that the running host has no sshd (regalia-kms-r1s.12).
 
 A login at each console, and its session at the audit collector, are part of the hardware acceptance
 (docs/design/single-node.md, slice dx7.13).
@@ -248,9 +248,29 @@ A login at each console, and its session at the audit collector, are part of the
   group. Measured: `bootstrap_and_kms_users_separate`, from the units, from `getent` and from the kernel for each
   running main process. It needs two users, neither root, with different uids and different primary groups. Each
   process's uids must be its own user's, and neither process may hold the other's primary group.
-- **SSH.** A production host runs no sshd: the image has none (`image/packages.txt`), and a build that has one is
-  refused (`imagevariant.py`). Operators work at the console (2a). Not yet measured on the running host
-  (regalia-kms-r1s.12).
+- **No SSH** (q-20: ABSENT, ruled under owner delegation 2026-11-25; regalia-kms-r1s.12). A production KMS
+  host runs no sshd: the image ships none (`image/packages.txt`), a build that has one is refused
+  (`imagevariant.py`), the host firewall admits SSH from no zone, and administration goes through the console or
+  the iLO (2a) and the owner-run flows (`SSH.md`). Measured: `sshd_absent`.
+  It fails on a remote-shell server binary at a known path or on `PATH`, on a remote-shell server package in the
+  package database, on a `/usr` that is not the verity-verified one — the one mount there, of the whole filesystem,
+  read-only, on the device number device-mapper's own `usr` carries (the `dev` file of the one `/sys/class/block/dm-*/`
+  whose `dm/name` is `usr` and whose `dm/uuid` starts with `CRYPT-VERITY-`, failing closed on none, on several, on an
+  unreadable file, on another mount at `/sys`, or on any mount below `/sys` but under `/sys/kernel/`, `/sys/fs/` and
+  `/sys/firmware/`, the kernel filesystems' places; not `/dev/mapper/usr`'s number, which root can repoint) — on anything
+  mounted under it, on any other mount that is not `noexec` (read-only or not, the `/run/lock` tmpfs — Debian 13's own
+  `run-lock.mount` already mounts it `noexec` with a 5 MiB size, so the image ships nothing for it — and a `hugetlbfs`
+  mount included: the
+  image masks systemd's `dev-hugepages.mount`, which would mount one without `noexec`; the kernel's pseudo-filesystems
+  aside), and on any TCP or UDP listener outside the allowlist in the host's own tables, or any listener at all in a
+  second network namespace (read through `/proc/<pid>/net` too). It does not read unit files: a unit with no binary behind it is not caught by
+  this probe (regalia-kms-nsvv). `noexec` has three limits (`SSH.md`): an interpreter runs a script from such a mount
+  all the same, a mount namespace cloned before the boot's remount keeps its executable mounts (and another
+  process's private mount namespace, created at any time, is not read), and an executable in a memfd is on no listed
+  mount at all. The listener check is bounded to TCP and UDP by protocol and port — it does not reach an SCTP, raw or
+  packet socket, a connected UDP socket, an outbound connection, or a listener on an allowlisted port whose own service
+  is not running (the firewall comparison is a separate control that limits several of these). The staging image
+  variant's operator sshd (`image/staging/`) fails it by design, and its reason says so.
 - **Token clients root-only.** This host seals and re-seals its own PINs, so
   `seal-hsm-pin.sh` needs `opensc-tool` and `pkcs11-tool` here. They must be `root:root`, mode `0700`
   (`chown root:root … && chmod 0700 …`), so the KMS user cannot run them, and every process
@@ -340,10 +360,15 @@ A login at each console, and its session at the audit collector, are part of the
   login also leaves the PIN latch set: after its return it needs the fresh lease **and** an operator's
   PIN-block reset, as any failed login does. This holds for every key the daemon serves: the HSM's, a
   YubiKey's PIV slots and its OpenPGP applet; the daemon refuses to start with a provider that cannot
-  wait. Measured: `kms_runtime_admission_required` (the configuration the unit starts the daemon with
-  says `"required"`; `"disabled-for-lab"` fails it; and `regalia-admission.service` runs as the user
-  that configuration names, not root, with `NoNewPrivileges=yes` and no capability, as the kernel reports
-  for its running process).
+  wait. Measured: `kms_runtime_admission_required`. It reads the configuration file named after `-config` on the
+  running daemon's command line (`/proc/<MainPID>/cmdline`), so it needs `regalia-kms` running and fails while the
+  service is stopped; the unit's `ExecStart=` must name the same file. That file says `"required"`;
+  `"disabled-for-lab"` fails it; and `regalia-admission.service` runs as the user that configuration names, not
+  root, with `NoNewPrivileges=yes` and no capability, as the kernel reports for its running process. **What
+  this control cannot see** (regalia-kms-36aj): the file is read when the probe runs, not as the daemon loaded
+  it; which `-config` the daemon takes is decided by its own flag parsing, not by the probe; and the unit's
+  `-config` is compared as the unit's printed command splits it, so a value holding a space is compared only
+  up to that space.
 - **Authenticated time (`authtime.py`; the unit is NOT BUILT yet, #80).** Every expiry here (a
   heartbeat's, a lease's) is judged against the clock, so the clock itself must be vouched for. It counts
   as authenticated only while chrony is synchronised to **NTS** sources, **at least two of which agree**
@@ -441,8 +466,10 @@ PKCS#11 module locks its PIV backend out (measured, regalia#541).
 - One host's YubiKeys then serve PIV only, not the OpenPGP applet through OpenSC
   (`deploy/opensc/yubikey-openpgp.conf` asks OpenSC to drive the card; this asks it not to).
 
-Measured: `kms_opensc_leaves_piv_cards` (when the configuration the unit starts the daemon with names
-both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries `OPENSC_CONF`, and
+Measured: `kms_opensc_leaves_piv_cards`, on the same configuration file as `kms_runtime_admission_required`
+(the one named after `-config` on the running daemon's command line, which the unit must name too; so it also
+needs `regalia-kms` running, fails while the service is stopped, and has the same blind spots, listed there):
+when that file names both a PKCS#11 module and YubiKey PIV devices, the unit's `Environment=` carries `OPENSC_CONF`, and
 in that file the block `opensc-pkcs11.so` reads, `app opensc-pkcs11` if there is one and else
 `app default`, has an `ignored_readers` entry naming a YubiKey's reader). The block and the statement
 are chosen as OpenSC chooses them, and a file that is not well formed (braces that do not balance,
@@ -453,7 +480,8 @@ the unit fails it too: what it sets is not seen.
 
 The site config (`site.example.json`, validated by `sitecfg.py`; `"boot_mesh": null` and `"service_mesh": null` for a single-site
 host, section 7 otherwise) declares the host's address, the
-KMS and SSH ports, the zones allowed to reach each, and the only destinations the host may reach
+KMS port and the zones allowed to reach it, the SSH port that no zone may reach (q-20: no sshd; the admin zone may
+only ping), and the only destinations the host may reach
 (the audit and NTP sinks at least). From it:
 
 ```sh
@@ -471,6 +499,23 @@ else
   rm -f "$tmp"; echo "firewall NOT installed: the previous ruleset stays" >&2
 fi
 ```
+
+**A host enrolled before q-20 (no SSH, #791) must re-render this fragment at its image update.** Its fragment on `/var`
+still holds the old `ssh: admin only` rule, and every boot loads it back: the new image runs no sshd, but its firewall
+would keep admitting TCP :22 from the admin zone. Run the block above on each such host, from the new image's
+`firewall.py`, in the same maintenance window as the update, then check that neither the kernel nor `/var` admits :22:
+
+```sh
+nft list table inet regalia_kms | grep -nE 'dport (22|\{[^}]*\b22\b)|comment "ssh' && echo "LOADED RULES STILL ADMIT SSH" >&2
+grep -nE 'dport (22|\{[^}]*\b22\b)|comment "ssh' /var/lib/regalia-etc/nftables.d/regalia-kms.nft && echo "PERSISTED RULES STILL ADMIT SSH" >&2
+# then re-measure the host as at commissioning (host_probe.py): firewall_default_deny reads both, and fails while either admits :22
+```
+
+`host_probe.py`'s `firewall_default_deny` fails on such a host until both are clean, so its commissioning or
+re-commissioning evidence cannot pass with the old rule in place. It accepts one ruleset only: the one `firewall.py` renders
+from this host's `/etc/regalia/site.json`. It has nft load that ruleset, and the persisted fragment (after `nft -c -f`), each
+in a network namespace of its own, and compares their `nft -j` listings with the loaded table's. Handles, comments, the order
+of a set's elements and the order of neighbouring accept rules do not count; any other difference fails, and is named.
 
 It must also survive a reboot, and the KMS must never start without it. **The image does both; the file above is the
 only thing the operator writes** (regalia-kms-r1s.8: on a verity host `/etc` is made from the image at every boot, so
@@ -762,7 +807,8 @@ Proven on software TPMs and a real dm-crypt volume (`e2e/peer-unlock-swtpm.sh`):
     root volume's passphrase through the ask-password protocol (`/run/systemd/ask-password`), the
     console shows that request from the start, and the client answers the same request with the
     derived key once a peer has given its half. Whichever answers first wins. It answers the root
-    volume's request only (`cryptsetup:/dev/disk/by-partlabel/regalia-root`), and at most five distinct
+    volume's request only (`cryptsetup:<device>`, derived from the validated `/dev/disk/by-uuid/<luks-uuid>`
+    device pinned at boot), and at most five distinct
     requests with one key: a key the volume refuses is not offered for ever.
   - it stands down when the volume is open (`/dev/mapper/root` exists, by its answer or by the recovery
     key) or when systemd stops it at switch-root; NOT when the request merely goes away, since a
@@ -771,7 +817,7 @@ Proven on software TPMs and a real dm-crypt volume (`e2e/peer-unlock-swtpm.sh`):
   (an undecryptable or absent credential), hangs, crashes, or no peer helps, the prompt is up all the
   same and takes the recovery key. **A blackout ends by itself:** a host that boots while every peer is
   down waits at the prompt with its client still asking, and unlocks unattended when a peer comes
-  back, however long that takes. Neither waits forever by accident: crypttab says `tries=0,timeout=0`
+  back, however long that takes. Neither waits forever by accident: the unit that opens the volume says `tries=0,timeout=0`
   (ask again after a wrong key, no time limit on the prompt) and `x-systemd.device-timeout=0`, and the
   image's signed command line mounts `/var` from it with `x-systemd.device-timeout=0` (#61: `/` is a
   tmpfs, and the volume is `/var`, `systemd.mount-extra=`; its mount waits for the volume without limit; systemd's default is 90 s, after which the boot would fail into the
@@ -812,9 +858,24 @@ the client are on the console with no kernel argument. It is not secret. When a 
 - **The initrd** is built with dracut and the module `deploy/baremetal/initrd/dracut/90regalia-unlock`
   (`dracut --add regalia-unlock`): the client and its unit, `regalia-wg-boot.service` with its
   script (the initrd ruleset first, then the declared address, then WireGuard with the WG-BOOT key
-  systemd unsealed), `ip`, `wg`, `nft`, the network drivers, and one crypttab line, the same on every
-  host: `root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0` (the root
-  volume is the GPT partition labelled `regalia-root`). **The image holds nothing per host**, so one
+  systemd unsealed), `ip`, `wg`, `nft`, the network drivers, and a crypttab with no active
+  line. `regalia-cryptsetup-generator` (the client under another name) writes the unit that opens the root volume,
+  by the LUKS2 UUID in the measured `regalia.site.cred`. Only a host shown to be before its genesis is opened by its
+  LUKS2 label, `regalia-root`; anything else refuses the boot. Either way the disk is pinned once by its device
+  number, kernel `diskseq` (the whole disk's, or the parent gendisk's for a partition; refused if absent), and
+  LUKS2 header UUID, and its LUKS2 header is read once and must have the one shape `install-host.sh` writes (cipher,
+  key size, sector size, data offset, one segment, one digest, known tokens: `cmd/regalia-unlock/rootheader.go`).
+  Anything else refuses the boot before the attach and before any prompt, and names the field on the console.
+  systemd-cryptsetup is given the checked copy of the header, not the disk's. After attach and in
+  `regalia-root-verify.service`, the dm mapping's backing slave must match both the pinned `major:minor` and the
+  pinned `diskseq` (any mismatch or missing `diskseq` closes the mapping and refuses the boot). Legacy pins without
+  `diskseq` and `luks_uuid` are refused. By the label, the boot is refused too if another disk present at
+  that moment carries the same LUKS2 label (a disk that cannot be read is named on the console, not counted), so remove an
+  old host's disk before the first boot. **What this does not stop:** it checks the header's shape, not whose volume
+  it is. A planted disk with the UUID (before genesis, the label) and exactly the installer's shape is still attached
+  and prompted for, and opens with a passphrase of its own; only binding the volume to its enrolled volume-key digest,
+  which is not built yet, would refuse it. The unlock client still reads its tokens from the disk itself, and nothing
+  authenticates the encrypted data. **The image holds nothing per host**, so one
   image has one PCR 11 for every host (it does pin one thing that is the same for every host of a
   deployment: the membership root it trusts, `/usr/lib/regalia/root-key.json`, a build input,
   `build-initrd.sh --root-key`, held byte for byte by the image's review, #156). What differs per host
@@ -928,7 +989,8 @@ the client are on the console with no kernel argument. It is not secret. When a 
   (regalia-kms-bcw); a failed or missing mount still fails it at setup, by the document's path.
   - Seen as `RegaliaSiteMismatch` (`regalia_site_check_ok == 0`: it ran and refused) or
     `RegaliaSiteCheckMetricsMissing` (no `site-check.prom` since boot: it never ran). Both are `warning` for now.
-  - **Recovering a refused node**, at its console (the tunnels are down, the host is not):
+  - **Recovering a refused node**, at its console or the iLO's (2a; the tunnels are down, the host is not; a production
+    host has no sshd, q-20):
     `journalctl -u regalia-site-check` names the differing keys and both files. After a move, the ESP's
     document is the new site's: replace `/etc/regalia`'s site configuration with the new site's (the move
     sheet's). Then refresh the three files `enrol commit` rendered once from the old site — `resolv.conf`,
@@ -1057,9 +1119,10 @@ the client are on the console with no kernel argument. It is not secret. When a 
   rebuilt since the last edit. So it is checked on the image, before the image is approved:
   ```sh
   lsinitrd IMAGE | grep -E 'regalia|etc/crypttab|etc/cmdline\.d|usr/bin/(wg|nft)$'   # what it holds
-  lsinitrd -f etc/crypttab IMAGE          # one entry: root PARTLABEL=regalia-root none luks,x-initrd.attach,tries=0,timeout=0,x-systemd.device-timeout=0
+  lsinitrd -f etc/crypttab IMAGE | grep -v '^#'   # prints nothing: no active entry
+  lsinitrd IMAGE | grep regalia-cryptsetup-generator   # a link to /usr/bin/regalia-unlock
   ```
-  No file under `etc/cmdline.d` may configure LUKS (`rd.luks.*`), no other crypttab entry may name
+  No file under `etc/cmdline.d` may configure LUKS (`rd.luks.*`), no crypttab entry may name
   the root volume, and nothing may be under `etc/regalia`.
 - **Enrolment** is an operator step between two running hosts; the recovery key authorizes adding the
   keyslot. Order: enrol the recovery key, enrol both peer paths, reboot once and see a peer unlock the
@@ -1636,17 +1699,41 @@ TPM_FIRMWARE_VERSION=$(jq -er '.tpm_firmware_version | select(test("^[0-9a-f]{16
 
 ### Generate the TEST bundle
 
+First obtain the host's root LUKS2 UUID on the target machine in canonical lowercase form:
+
+```bash
+LUKS_UUID=$(cryptsetup luksUUID /dev/disk/by-partlabel/regalia-root | tr '[:upper:]' '[:lower:]')
+```
+
+Then run `testgenesis.py`:
+
     python3 -I /abs/path/to/checkout/deploy/baremetal/testgenesis.py --root-key HEX --root-pk8 TEST-root.pk8.pem --out DIR --node-id NODE \
         --site SITE --host-ipv4 ... --prefix N --gateway ... --nic-mac ... --boot-address ... \
         --owner-underlay ... --owner-address ... --client-cidr ... --monitoring-cidr ... --admin-cidr ... \
         --audit CIDR:tcp:PORT --outbound dns=ADDR/32:udp:53 --outbound dns-tcp=ADDR/32:tcp:53 --nts NAME=CIDR --nts NAME=CIDR \
         --uki "$UKI" --build-record "$RECORD" --verified-record-sha256 "$VERIFIED_RECORD_SHA256" \
-        --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device /dev/disk/by-partlabel/regalia-root \
+        --pcrs "$PCRS" --tpm-firmware-version "$TPM_FIRMWARE_VERSION" --device "/dev/disk/by-uuid/$LUKS_UUID" \
         --owner-recipient "$MAIN_PRIMARY:$MAIN_SUBKEY" --owner-recipient "$BACKUP_PRIMARY:$BACKUP_SUBKEY"
 
-Use the device path exactly as shown. `enrol commit` renders that literal into `regalia.site.cred`, so another
-spelling for the same volume yields different measured bytes. Use the same node ID as `enrol init`.
-It starts with a lowercase letter.
+Use the device path exactly as shown (`/dev/disk/by-uuid/<canonical lowercase uuid>`). `enrol commit` renders
+that literal into `regalia.site.cred`, so another spelling for the same volume yields different measured bytes.
+Use the same node ID as `enrol init`. It starts with a lowercase letter.
+
+**Coordinated UKI (PCR 11) and `regalia.site.cred` (PCR 12) cutover for existing hosts**: the LUKS2-UUID UKI
+(new PCR 11) strictly validates `regalia.site.cred`'s `device` as `/dev/disk/by-uuid/<canonical lowercase uuid>`
+and refuses a legacy `PARTLABEL` credential (old PCR 12) with no label fallback; `node.py site-advance` likewise
+preserves and strictly validates the existing `device` and does not migrate a legacy `PARTLABEL` credential.
+Therefore the UKI and `regalia.site.cred` MUST change together on an existing host:
+
+1. Obtain the host's lowercase LUKS2 UUID (`LUKS_UUID=$(cryptsetup luksUUID /dev/disk/by-partlabel/regalia-root | tr '[:upper:]' '[:lower:]')`).
+2. Render the new `regalia.site.cred` with `"/dev/disk/by-uuid/$LUKS_UUID"` (via `bootcreds.site_document` / `enrol.render_credentials`) and compute the host's new PCR 12 (`espcreds.pcr12` over `loader/credentials/`).
+3. Publish a signed measurements document / manifest epoch that approves the new measurement set pairing the new UKI's PCR 11 with the new PCR 12 (keeping the legacy UKI + legacy PCR 12 set accepted until every host has cut over).
+4. On the host, install the new UKI and replace `loader/credentials/regalia.site.cred` on the ESP together before rebooting — never reboot onto the new UKI with the legacy `PARTLABEL` credential, and never replace `regalia.site.cred` while still booting the old UKI. If a host boots with a mismatched pair, unattended unlock refuses (and the new UKI refuses a legacy `PARTLABEL` credential even before cryptsetup), requiring restoring the matching UKI + `regalia.site.cred` pair on the ESP or console recovery.
+
+**Root-device pin threat model**: physical access during the initrd boot window — such as a same-UUID disk hot-swap or kernel `major:minor` device-number reuse after hot removal — is a DoS-only residual (or a burned boot session), never key release or a booted attacker `/var`. The derived LUKS2 passphrase opens only the real volume's enrolled keyslot, and obtaining the remote half still requires a peer-verified TPM quote over PCRs 7, 11, and 12 or the owner's card. Pinning the resolved block device (`/dev/block/<maj>:<min>`) together with its non-reused kernel `diskseq` (whole disk or parent gendisk for a partition; failing closed when unavailable) and LUKS2 header UUID, rejecting legacy pins without those fields, and verifying both the dm mapping's backing slave `major:minor` and `diskseq` after attach (closing the mapping and refusing on any mismatch) are defence in depth.
+The post-attach answer gate is tracked as Part 1b.
+
+**ESP addon initrd threat model (PENDING (owner))**: `systemd-stub` unpacks ESP addon initrds after the UKI's initrd, so no in-initrd check can refuse them. They are measured into PCR 12, and the peers' PCR 7/11/12 quote then refuses automatic unlock: DoS-only. The residual is the human paths — owner unlock and console recovery — where a tampered initrd could capture what a person types. Before the first ceremony the owner chooses ONE mitigation (**PENDING (owner)**): (i) owner-unlock and console-recovery require a fresh PCR 7/11/12 quote, verified off the host by the owner's tooling, before the owner's contribution or a recovery passphrase is released; or (ii) an only-our-keys Secure Boot `db`, enrolled and verified by the enrolment probe.
 
 Run it by its absolute path under `python3 -I`: nothing from the working directory, the environment or the user site
 reaches the module path, and the tool adds the checkout it lives in (found from its own file, never the working
@@ -1861,7 +1948,7 @@ On the node:
 
 ```bash
 (cd /usr/lib/regalia-kms &&
-    sudo python3 -Es -m deploy.baremetal.enrol paths --esp "$ESP" --device /dev/disk/by-partlabel/regalia-root)
+    sudo python3 -Es -m deploy.baremetal.enrol paths --esp "$ESP")
 ```
 
 In the second console, set `NODE_XFER` to the same private directory used in Node identity.

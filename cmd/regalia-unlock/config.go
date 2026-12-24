@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Digital-Frontier-LDA/regalia-kms/cmd/regalia-unlock/bootcfg"
 )
 
 const (
@@ -32,7 +34,6 @@ var (
 )
 
 var (
-	plainPathPattern = regexp.MustCompile(`^[A-Za-z0-9/_.:=-]{1,255}$`)
 	// a host name or IPv4 address, or an IPv6 address in brackets; then a port
 	endpointPattern = regexp.MustCompile(`^(\[[0-9A-Fa-f:.]{2,45}\]|[A-Za-z0-9.-]{1,253}):([0-9]{1,5})$`)
 )
@@ -205,8 +206,8 @@ func (c *bootConfig) validate() error {
 		return errors.New("only a " + bootSingleSchema + " boot configuration has a topology and owner_keys")
 	case !nodeIDPattern.MatchString(c.NodeID):
 		return errors.New("node_id is not a node ID")
-	case !plainPathPattern.MatchString(c.Device):
-		return errors.New("device must be a plain path")
+	case !bootcfg.ValidRootDevice(c.Device):
+		return errors.New("device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
 	case len(c.PCRs) == 0 || !sort.IntsAreSorted(c.PCRs):
 		return errors.New("pcrs must be an ascending list of PCR indices 0-23")
 	case len(c.Peers) < 1 || len(c.Peers) > 8:
@@ -246,8 +247,8 @@ func (c *bootConfig) validateSingle() error {
 		return errors.New("a " + bootSingleSchema + " boot configuration is for the " + singleNode + " topology")
 	case !nodeIDPattern.MatchString(c.NodeID) || c.NodeID == ownerPeer:
 		return errors.New("node_id is not a node ID")
-	case !plainPathPattern.MatchString(c.Device):
-		return errors.New("device must be a plain path")
+	case !bootcfg.ValidRootDevice(c.Device):
+		return errors.New("device must be /dev/disk/by-uuid/<canonical lowercase uuid>")
 	case len(c.PCRs) == 0 || !sort.IntsAreSorted(c.PCRs):
 		return errors.New("pcrs must be an ascending list of PCR indices 0-23")
 	case len(c.Peers) != 1 || c.Peers[0].NodeID != ownerPeer:

@@ -1,5 +1,6 @@
 """deploy/baremetal/units (#80, step 3b): what each unit may do, pinned. The processes are node.py's; a run
 of the units under a real systemd is the end-to-end step that follows."""
+import ast
 import configparser
 import json
 import os
@@ -449,6 +450,224 @@ class AuditPruneUnit(unittest.TestCase):
             if done.returncode != 0 and "offline" in done.stderr:
                 self.skipTest("this systemd-analyze has no offline security scoring")
             self.assertLessEqual(float(re.search(r"exposure level for \S+: (\d+\.\d+)", done.stdout).group(1)), 3.0)
+
+
+class AuditPruneReadsTheShipperFiles(unittest.TestCase):
+    """regalia-kms-facm: the shipper's files are installed the way AUDIT-COLLECTOR.md section 3 documents them --
+    the one place that defines them, read, not copied -- and each regalia-audit-prune@ instance's user (its
+    owner.conf's User=) is then asked, for every file the unit's command line is given, whether it can read it.
+    The question is answered by the permission model, not by setuid: the owner/group/other bits against the
+    user's groups, with no capability -- the unit's CapabilityBoundingSet= is empty, so root as a file's owner
+    counts and CAP_DAC_OVERRIDE does not. It runs rootless: the files are made in a temporary tree with their
+    documented modes (chmod), and the model is asked about the documented owner and group (a chown needs root,
+    and it is the documentation, not this box, that is under test)."""
+
+    SHIPPER_DIR = "/etc/regalia/audit-ship"
+    # /etc/regalia/audit-ship.env is systemd's EnvironmentFile=: read by systemd as root before the unit's
+    # User= applies, so it is not in the model. /etc/regalia/node.json is read by trails.resolve as the
+    # instance's user (trails.NODE_CONFIG: 0644 root's, enrol.py _install).
+    NODE_JSON = (0o644, "root", "root")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def documented_layout(self):
+        """{path: (mode, owner, group) or None}: AUDIT-COLLECTOR.md section 3's table, one entry a row. The
+        rows name the directory and the files of /etc/regalia/audit-ship; a row without a mode and owner is
+        None."""
+        text = (UNITS.parent / "AUDIT-COLLECTOR.md").read_text()
+        layout = {}
+        rows = text.splitlines()
+        heads = [i for i, line in enumerate(rows) if [c.strip() for c in line.strip().strip("|").split("|")] == ["File", "Holds"]]
+        if len(heads) != 1:
+            raise AssertionError("AUDIT-COLLECTOR.md has %d '| File | Holds |' tables, not one" % len(heads))
+        table = []
+        for line in rows[heads[0] + 1:]:
+            if not line.startswith("|"):
+                break                                # the table ends at its first non-row line; the other tables are not the layout
+            table.append(line)
+        for line in table:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if set(cells[0]) <= {"-"}:                    # the header's separator row
+                continue
+            names = re.findall(r"`([^`]+)`", cells[0])
+            if len(cells) < 2 or not names:
+                raise AssertionError("AUDIT-COLLECTOR.md's layout table has a row this test cannot read: %r" % line)
+            mode = re.search(r"\b(0[0-7]{3}) ([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)", cells[1])
+            for name in names:
+                path = name if name.startswith("/") else self.SHIPPER_DIR + "/" + name
+                if path in layout:
+                    raise AssertionError("AUDIT-COLLECTOR.md's table names %s twice" % path)
+                if mode is None and (path == self.SHIPPER_DIR or path.startswith(self.SHIPPER_DIR + "/")):
+                    raise AssertionError("AUDIT-COLLECTOR.md's row for %s names no mode and owner:group" % path)
+                layout[path] = (int(mode.group(1), 8), mode.group(2), mode.group(3)) if mode else None
+        return layout
+
+    @staticmethod
+    def reaches(user, groups, owner, group, mode, kind):
+        """Whether the user -- its groups `groups`, and no capability -- may read a file (kind "file": the r
+        bit) or pass a directory (kind "directory": the x bit alone; r does not let a path through), as POSIX asks: the owner's bits if the user is
+        the owner, the group's bits if the file's group is one of the user's, other's bits otherwise. An empty
+        CapabilityBoundingSet leaves even root the owner's bits alone."""
+        need = 0o4 if kind == "file" else 0o1     # a directory on the path is passed with x alone; r without x is no way through
+        if user == owner:
+            return mode & (need << 6) == need << 6
+        if group in groups:
+            return mode & (need << 3) == need << 3
+        return mode & need == need
+
+    def instance_users(self):
+        """{trail: the user its prune instance runs as}: the drop-ins the units ship, one per trail of the
+        registry, each a single User= line (no Group=, no SupplementaryGroups=), so the user's groups are its
+        primary alone -- the sysusers line gives the user a group of its own name."""
+        from deploy.baremetal import trails
+        users = {}
+        for name in trails.TRAILS:
+            parser = configparser.ConfigParser(strict=False, interpolation=None, delimiters=("=",))
+            parser.optionxform = str
+            parser.read(UNITS / ("regalia-audit-prune@%s.service.d" % name) / "owner.conf")
+            self.assertEqual(sorted(parser["Service"]), ["User"],
+                             "regalia-audit-prune@%s's drop-in is the one line User=, not %s" % (name, sorted(parser["Service"])))
+            users[name] = parser["Service"]["User"]
+        return users
+
+    def trail_directory(self, name, tmpfiles, example):
+        """(mode, owner, group, path) of the trail's directory, as the host makes it: the writer's
+        StateDirectory, the tmpfiles line of a directory of its own, or the operator tools' root:regalia-audit
+        2750, which trails.py itself enforces (_tool_dir)."""
+        from deploy.baremetal import trails
+        directory = os.path.dirname(trails.where(name, example))
+        if trails.TRAILS[name][0].partition("/")[0] == "state_dir":
+            writer = unit("regalia-sync.service")["Service"]
+            return int(writer["StateDirectoryMode"], 8), writer["User"], writer["User"], directory
+        line = re.search(r"^d %s (\d+) (\S+) (\S+) -$" % re.escape(directory), tmpfiles, re.M)
+        if line is not None:
+            return int(line.group(1), 8), line.group(2), line.group(3), directory
+        if directory == trails.TOOL_DIR:
+            return 0o2750, "root", trails.TOOL_GROUP, directory
+        raise AssertionError("no shipped source makes %s" % directory)
+
+    def test_the_documentation_names_a_mode_and_owner_for_every_file_prune_reads(self):
+        """The table is the one place that defines the host's /etc/regalia/audit-ship, so it must name a mode
+        and an owner:group for the directory and every file -- the values this test installs and checks
+        against. client.key stays what it is (0640 root:regalia-audit-ship): the fix is client.crt's 0644, not
+        a widening of the key."""
+        layout = self.documented_layout()
+        problems = []
+        for path in (self.SHIPPER_DIR, self.SHIPPER_DIR + "/client.crt", self.SHIPPER_DIR + "/client.key",
+                     self.SHIPPER_DIR + "/collector-ca.pem", self.SHIPPER_DIR + "/collector-receipt.pub"):
+            if path not in layout:
+                problems.append("AUDIT-COLLECTOR.md's table has no row for %s" % path)
+            elif layout[path] is None:
+                problems.append("AUDIT-COLLECTOR.md's row for %s names no mode and owner" % path)
+        key = layout.get(self.SHIPPER_DIR + "/client.key")
+        if key is not None and key != (0o640, "root", "regalia-audit-ship"):
+            problems.append("client.key is documented %s %s:%s, not 0640 root:regalia-audit-ship" % (oct(key[0]), key[1], key[2]))
+        self.assertEqual(problems, [])
+
+    def test_every_prune_instance_reads_every_file_its_command_line_is_given(self):
+        from deploy.baremetal import trails
+        layout = self.documented_layout()
+        # the shipper's files, installed as the documentation says: real files in a temporary tree, at their
+        # documented modes; the documented owner and group are what the model is asked about
+        tree = {}
+        for path, entry in sorted(layout.items()):
+            if entry is None or not path.startswith("/etc/"):
+                continue
+            real = pathlib.Path(self.d, *path.strip("/").split("/"))
+            if path == self.SHIPPER_DIR:
+                real.mkdir(parents=True)
+            else:
+                real.parent.mkdir(parents=True, exist_ok=True)
+                real.write_bytes(b"")
+            os.chmod(real, entry[0])
+            if os.geteuid() == 0:
+                try:
+                    shutil.chown(real, entry[1], entry[2])
+                except KeyError:
+                    pass                                              # the documented account is not on this box
+            self.assertEqual(real.lstat().st_mode & 0o777, entry[0], path)        # installed as documented
+            tree[path] = entry
+        prune = unit("regalia-audit-prune@.service")["Service"]
+        ship = unit("regalia-audit-ship@.service")["Service"]
+        self.assertEqual(prune["CapabilityBoundingSet"], "")                     # the model: nothing but the bits
+        self.assertNotIn("Group", prune)
+        self.assertNotIn("SupplementaryGroups", prune)
+        tmpfiles = (UNITS / "regalia.tmpfiles.conf").read_text()
+        example = json.loads((UNITS.parent / "node.example.json").read_text())
+        etc_root = re.search(r"^d /var/lib/regalia-etc/regalia (\d+) (\S+) (\S+) -$",
+                             (UNITS / "00-regalia-etc.tmpfiles.conf").read_text(), re.M)
+        self.assertIsNotNone(etc_root)
+        # the shipper's head file, as cmd/regalia-audit-ship's replaceFile writes it: 0644, its own (its Chmod)
+        heads = ("/var/lib/" + ship["StateDirectory"], int(ship["StateDirectoryMode"], 8), ship["User"], ship["Group"])
+        denied = []
+        for name, user in self.instance_users().items():
+            groups = {user}
+            directory_mode, directory_owner, directory_group, trail_dir = self.trail_directory(name, tmpfiles, example)
+            if user != directory_owner:
+                denied.append("prune@%s (User=%s) is not the owner %s of its trail's directory %s" % (name, user, directory_owner, trail_dir))
+            # the directory: as documented; until the table names it, the host's own mkdir (0755 under umask
+            # 022, as both e2e fixtures make it) is what the model passes through, and the documentation test
+            # names the gap
+            shipper_dir = tree.get(self.SHIPPER_DIR, (0o755, "root", "root"))
+            entries = [("/etc/regalia", etc_root.group(2), etc_root.group(3), int(etc_root.group(1), 8), "directory"),
+                       (self.SHIPPER_DIR, shipper_dir[1], shipper_dir[2], shipper_dir[0], "directory")]
+            for file in ("client.crt", "collector-receipt.pub", "collector-ca.pem"):      # prune's command line, plus the CA
+                if self.SHIPPER_DIR + "/" + file in tree:
+                    mode, owner, group = tree[self.SHIPPER_DIR + "/" + file]
+                    entries.append((self.SHIPPER_DIR + "/" + file, owner, group, mode, "file"))
+            entries += [(heads[0], heads[2], heads[3], heads[1], "directory"),
+                        (heads[0] + "/%s.head.json" % name, ship["User"], ship["Group"], 0o644, "file"),
+                        ("/etc/regalia/node.json", self.NODE_JSON[1], self.NODE_JSON[2], self.NODE_JSON[0], "file"),
+                        (trail_dir, directory_owner, directory_group, directory_mode, "directory"),
+                        (trails.where(name, example), directory_owner, trails.TRAILS[name][3], trails.MODE, "file")]
+            for path, owner, group, mode, kind in entries:
+                if not self.reaches(user, groups, owner, group, mode, kind):
+                    denied.append("prune@%s (User=%s) cannot %s %s (%s %s:%s)"
+                                  % (name, user, "read" if kind == "file" else "pass", path, oct(mode), owner, group))
+        self.assertEqual(denied, [])
+
+
+class AuditFixtureHoldsItsLayoutWhateverTheUmask(unittest.TestCase):
+    """regalia-kms-facm: the e2e fixture's audit tree (e2e/lib/threenode.py _audit_start) lays out the
+    host's /etc/regalia/audit-ship in miniature -- 0711 and 0755 directories the non-root shipper user
+    and the non-root prune units pass by the other's bits. A mkdir's mode is masked by the process's
+    umask, and no harness resets it before the fixture (under a 0027 one they come out 0710 and 0750,
+    and the non-root users stop where the documentation says they walk). A mode the umask could change
+    must therefore be set by an explicit chmod after the mkdir; a mode with the owner's bits alone
+    (0700) no umask can change, and needs none. The test reads the fixture's source; it runs rootless."""
+
+    FIXTURE = pathlib.Path(__file__).resolve().parents[1] / "e2e" / "lib" / "threenode.py"
+
+    def test_a_mode_the_umask_could_change_is_set_by_an_explicit_chmod(self):
+        text = self.FIXTURE.read_text()
+        lines = text.splitlines()
+        methods = [node for node in ast.walk(ast.parse(text))
+                   if isinstance(node, ast.FunctionDef) and node.name == "_audit_start"]
+        self.assertEqual(len(methods), 1, "one _audit_start in %s, found %d" % (self.FIXTURE, len(methods)))
+        body = methods[0]
+        block = lines[body.lineno - 1:body.body[-1].end_lineno]
+        mkdirs = []
+        for number, line in enumerate(block, body.lineno):
+            for call in re.finditer(r"(\w+)\s*\.\s*mkdir\(\s*mode\s*=\s*(0o[0-7]+)", line):
+                mkdirs.append((number, call.group(1), int(call.group(2), 8)))
+        self.assertTrue(mkdirs, "no mkdir(mode=...) left in _audit_start: the test's search no longer finds the fixture")
+        chmods = []
+        for number, line in enumerate(block, body.lineno):
+            for pattern in (r"os\s*\.\s*chmod\(\s*(\w+)\s*,\s*(0o[0-7]+)\s*\)",
+                            r"(\w+)\s*\.\s*chmod\(\s*(0o[0-7]+)\s*\)"):
+                for call in re.finditer(pattern, line):
+                    chmods.append((number, call.group(1), int(call.group(2), 8)))
+        problems = []
+        for number, target, mode in mkdirs:
+            if mode & 0o077 == 0:
+                continue                            # the owner's bits alone: no umask can change them
+            if not any(after > number and after_target == target and after_mode == mode
+                       for after, after_target, after_mode in chmods):
+                problems.append("%s.mkdir(mode=%04o), line %d: no os.chmod(%s, %04o) after it, so the mode is whatever the umask allows"
+                                % (target, mode, number, target, mode))
+        self.assertEqual(problems, [])
 
 
 class NodeMetricsDirectories(unittest.TestCase):

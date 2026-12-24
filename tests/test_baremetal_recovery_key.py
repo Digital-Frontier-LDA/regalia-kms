@@ -54,7 +54,8 @@ class RecoveryKey(unittest.TestCase):
         self.img = os.path.join(self.dir, "disk.img")
         with open(self.img, "wb") as f:
             f.truncate(32 << 20)
-        self.cs("luksFormat", "--type", "luks2", "--batch-mode", *FAST, "--key-file", self.secret(INSTALLER), self.img)
+        self.cs("luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512", "--sector-size", "512", "--offset", "32768",
+                "--batch-mode", *FAST, "--key-file", self.secret(INSTALLER), self.img)
         # A shim in front of cryptsetup: it records every command line it is given, and can be told to
         # fail one subcommand. The script under test finds it first on PATH.
         self.bin = os.path.join(self.dir, "bin")

@@ -110,6 +110,7 @@ ESP = "/efi"                     # the unit's ESP; made by the test where the ru
 MADE = []
 ESP_MOUNTS = []
 SITE_CRED = pathlib.Path(ESP) / node.SITE_ON_ESP     # the measured site document regalia-site-check binds (#615)
+TEST_ROOT_DEVICE = "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd"  # synthetic site document, no disk access
 SITE_PROM = pathlib.Path(metrics.RUN_DIR) / "site-check" / "site-check.prom"
 ADMISSION_FILE = "/run/regalia/admission/admission.json"
 DAEMON_UNITS = ("regalia-kms.service", "regalia-audit-collector.service")
@@ -486,7 +487,7 @@ def provision(work):
         sh("mount", "-t", "tmpfs", "-o", "mode=0700", "tmpfs", ESP)
         ESP_MOUNTS.append(ESP)
     SITE_CRED.parent.mkdir(parents=True, exist_ok=True)
-    SITE_CRED.write_bytes(bootcreds.site_document(sitecfg.validate(site), "/dev/disk/by-partlabel/regalia-root"))
+    SITE_CRED.write_bytes(bootcreds.site_document(sitecfg.validate(site), TEST_ROOT_DEVICE))
     pathlib.Path("/etc/regalia/node.json").write_text(json.dumps(cfg))
     # the modes the units' StateDirectoryMode gives them; the store must be regalia-sync's (#190: an
     # enrolment run as root would leave files sync cannot open)
@@ -539,7 +540,7 @@ def idle_esp(work, agreed):
     on_backing.write_bytes(agreed)
     moved = sitecfg.validate(json.loads(pathlib.Path("/etc/regalia/site.json").read_text()))
     moved["host_ipv4"] = "192.0.2.77"                  # what a site-advance leaves on the ESP before the reboot
-    moved = bootcreds.site_document(moved, "/dev/disk/by-partlabel/regalia-root")
+    moved = bootcreds.site_document(moved, TEST_ROOT_DEVICE)
     sh("umount", ESP)
     ESP_MOUNTS.remove(ESP)
 
@@ -834,7 +835,7 @@ def scenario(work, binaries, user):
     agreed = SITE_CRED.read_bytes()
     moved = sitecfg.validate(json.loads(pathlib.Path("/etc/regalia/site.json").read_text()))
     moved["host_ipv4"] = "192.0.2.77"                  # the ESP now the new site's; site.json still the old one's
-    SITE_CRED.write_bytes(bootcreds.site_document(moved, "/dev/disk/by-partlabel/regalia-root"))
+    SITE_CRED.write_bytes(bootcreds.site_document(moved, TEST_ROOT_DEVICE))
     refused = sh("systemctl", "restart", "regalia-site-check.service", check=False)
     ok(refused.returncode != 0 and show("regalia-site-check.service", "ExecMainStatus")["ExecMainStatus"] == "2"
        and "differ in host_ipv4" in journal("regalia-site-check.service"),

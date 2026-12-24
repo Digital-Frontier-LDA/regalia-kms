@@ -27,6 +27,9 @@ A NEW COUNTER FORGETS WHAT THE TPM KNEW, so it is fenced as reanchor.py is:
   * VERIFIED FIRST, TYPED, RECORDED: everything is checked before anything changes; the operator types a
     phrase naming the index and the floor; the request is appended to the audit log before anything is
     asked or changed, then the outcome (ALLOW, DENY, or INCOMPLETE: run it again).
+  * THE COUNTER'S LOCK GOES BACK TO REGALIA-SYNC: root runs this, and a lock root made (0600) would stop the
+    service from accepting any heartbeat. It is given back each time it was taken, before the operator is
+    asked and again at the end, whatever the outcome (_give_back).
 
 The heartbeats a floor is taken from: the node's own freshness state (by default). If it is lost, the nodes'
 latest heartbeat is in any other node's freshness state: give that file with --heartbeat.
@@ -39,6 +42,7 @@ re-anchor first (reanchor.py), then recount.
 It needs the TPM's owner authorization, as defining the counter did.
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -52,6 +56,36 @@ Refused, require = membership.Refused, membership.require
 
 class Incomplete(Exception):
     """The counter was being replaced and the operation did not finish: run the command again."""
+
+
+class NotGivenBack(Exception):
+    """The counter was replaced (`value` is what it reads), but its lock is not regalia-sync's: running the command
+    again does not help, since the counter is usable now. _give_back has said what to do."""
+
+    def __init__(self, value):
+        super().__init__("the counter's lock was not given back")
+        self.value = value
+
+
+def _give_back(lock_path):
+    """The counter's lock, given back to the owner of the state directory (membership.hand_back and its checks). True when
+    it is the owner's or nothing needed it; else False, with what to do on standard error. It never raises a refusal of its
+    own, so in a `finally` it hides no earlier failure. A file refused for what it IS (a link, a second name, a third
+    user's) gets no command to run: regalia-sync controls the directory's entries, and a planted file is not chowned."""
+    try:
+        membership.hand_back(lock_path, files=(lock_path,))
+        return True
+    except (OSError, Refused) as failure:
+        directory = os.path.dirname(os.path.abspath(lock_path))
+        said = "recount: the counter's lock could not be given back to the owner of %s: %s. " % (directory, failure)
+        if isinstance(failure, Refused) or failure.errno == errno.ELOOP:
+            said += ("It is not a regular file of root's or of the directory's owner with one name: do NOT chown it. Look at it "
+                     "(ls -l %s), find out what made it, and remove the entry by name if it is not this node's" % lock_path)
+        else:
+            said += ("regalia-sync cannot take it until it is. Before starting the service, run:  chown -h --reference=%s -- %s"
+                     % (directory, lock_path))
+        print(said, file=sys.stderr)
+        return False
 
 
 def envelopes_in(document):
@@ -153,7 +187,12 @@ def plan(counter, manifest, documents, prior=0, owner_statement=None, signer=Non
                 "refused here, before the floor is carried and the counter deleted" % st["collector_sequence"])
     else:
         st = None
-    old, _ = counter.remains()
+    try:
+        old, _ = counter.remains()                # takes the counter's lock, and makes it if it is not there
+    finally:
+        # now, not at the end: a run killed while it waits for the operator's phrase runs no `finally`
+        given = _give_back(counter.lock_path)
+    require(given, "the counter's lock %s could not be given back to the owner of its directory: nothing was changed" % counter.lock_path)
     held = []
     for document in documents:
         for envelope in envelopes_in(document):
@@ -208,22 +247,25 @@ def recount(counter, manifest, documents, typed, sink, floor_path, owner_stateme
         sink(event("recount", {}, outcome="DENY", reason=str(refusal)[:240] or type(refusal).__name__))
         raise
     sink(event("recount-requested", planned))
-    began = []
+    began, given = [], True
     try:
         require(typed(dict(planned)) == phrase(counter.index, planned), "not confirmed: the phrase typed is not %r" % phrase(counter.index, planned))
         carry(floor_path, planned["floor"])           # durable BEFORE anything is deleted: a cut cannot lower it
-        with membership._exclusive(counter.lock_path):
-            defined = counter._defined()
-            for index in counter._indices():
-                if int(index, 16) in defined:
-                    began.append(index)
-                    require(counter._owner("nvundefine", index).returncode == 0, "cannot delete NV index %s" % index)
-            began.append("define")
-            counter._define_at(planned["floor"])           # under the same lock; no increment loop up to the floor
-            # read back BEFORE the lock goes to a waiting service (#244, from draft #373): after it, a legitimate advance
-            # by regalia-sync made a recovery that worked read as INCOMPLETE. value() takes no lock of its own
-            value = counter.value()
-            require(value == planned["floor"], "the new counter reads %d, not the floor %d" % (value, planned["floor"]))
+        try:
+            with membership._exclusive(counter.lock_path):
+                defined = counter._defined()
+                for index in counter._indices():
+                    if int(index, 16) in defined:
+                        began.append(index)
+                        require(counter._owner("nvundefine", index).returncode == 0, "cannot delete NV index %s" % index)
+                began.append("define")
+                counter._define_at(planned["floor"])       # under the same lock; no increment loop up to the floor
+                # read back BEFORE the lock goes to a waiting service (#244, from draft #373): after it, a legitimate
+                # advance by regalia-sync made a recovery that worked read as INCOMPLETE. value() takes no lock of its own
+                value = counter.value()
+                require(value == planned["floor"], "the new counter reads %d, not the floor %d" % (value, planned["floor"]))
+        finally:
+            given = _give_back(counter.lock_path)          # the lock may have been removed, and made again, since the plan
     except BaseException as failure:
         if not began:
             sink(event("recount", planned, outcome="DENY", reason=str(failure)[:240] or type(failure).__name__))
@@ -231,6 +273,8 @@ def recount(counter, manifest, documents, typed, sink, floor_path, owner_stateme
         sink(event("recount", planned, outcome="INCOMPLETE", reason=str(failure)[:240] or type(failure).__name__))
         raise Incomplete(str(failure) or type(failure).__name__) from failure
     sink(event("recount", planned, outcome="ALLOW", reason=""))
+    if not given:
+        raise NotGivenBack(value)
     return value
 
 
@@ -243,7 +287,8 @@ def _read_json(path, limit):
 
 
 def main(argv=None, ask=None, run=None):
-    """Exit status: 0 done; 1 refused, nothing changed; 2 usage; 3 INCOMPLETE: run it again."""
+    """Exit status: 0 done; 1 refused, nothing changed; 2 usage; 3 INCOMPLETE: run it again; 4 done, but the counter's
+    lock could not be given back to regalia-sync: do what was printed before starting the service."""
     from deploy.baremetal import node as node_module
     ap = argparse.ArgumentParser(prog="python3 -Es -m deploy.baremetal.recount", description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True, help="this host's node.json")
@@ -348,6 +393,10 @@ def main(argv=None, ask=None, run=None):
     except Incomplete as failure:
         print("INCOMPLETE: %s: run it again" % failure, file=sys.stderr)
         return 3
+    except NotGivenBack as failure:
+        print("the counter %s now reads %d, but its lock is not regalia-sync's: see above before starting the service" % (index, failure.value),
+              file=sys.stderr)
+        return 4
     except (Refused, OSError, ValueError) as failure:
         print("REFUSED: %s" % failure, file=sys.stderr)
         return 1

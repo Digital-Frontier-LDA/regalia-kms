@@ -100,7 +100,7 @@ the same opstate, Reserve, watch cache and state epoch as three nodes, with no r
       verified chain (`is_genesis_member`, enrol.py). When the chain proves otherwise — a later epoch (heartbeats were
       issued), a replacement (`--replace`, or the sole node's revocation), or a node not first named at epoch 1 — the
       commit is refused before anything is written. A node no manifest names is refused too (it fails closed: a signing
-      KMS never treats "unknown" as genesis), though `check_manifest` already refuses that earlier (enrol.py:922).
+      KMS never treats "unknown" as genesis), though `check_manifest` already refuses that earlier (enrol.py:951).
       For a lost disk, the refusal points to revoking and replacing the node (#76).
     - **Epoch-1 single-node lost-disk re-enrolment is refused.** Revocation and replacement (#76) is the intended
       path. On a surviving TPM it requires a retire/re-anchor step that is not yet proven (regalia-kms-s6fu).
