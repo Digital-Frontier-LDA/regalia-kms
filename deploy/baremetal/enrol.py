@@ -1310,7 +1310,7 @@ def is_genesis_member(envelopes, root_key, node_id):
     """Whether `node_id` is exactly a GENESIS member: first named at epoch 1 of the verified chain. `--bootstrap`
     is refused UNLESS this holds (a commit under --bootstrap whose verified chain proves otherwise is not the
     network's first bring-up). first_epoch > 1 is a node that joined after heartbeats ran. None is a node no
-    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:951,
+    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:954,
     `require(node_id in nodes, ...)`); this None arm is kept as defence in depth and fails closed, because a
     signing KMS never treats "unknown" as genesis."""
     epoch = first_epoch(envelopes, root_key, node_id)
@@ -2746,7 +2746,7 @@ def etcd_again(directory, renew=False, run=subprocess.run, seal=None, prefix="",
     """`enrol etcd`: enrol_etcd on a host whose commit has finished its trust anchors, from this node's own store (verified, and
     the manifest its TPM records). Without `renew`, for a host enrolled before commit made these files, or cut in that step.
     With it, a new peer key: the old one lost, exposed or near its certificate's end, or unreadable since a change of the Secure
-    Boot keys (PCR 7). A running etcd and daemon keep what they loaded until they are restarted, etcd first."""
+    Boot keys (PCR 7). A running etcd keeps the key it loaded until it is restarted; the daemon reads none of these files."""
     from deploy.baremetal import node as node_module
     journal = Journal(directory, _bundle(directory)["node_id"], create=False)
     require(journal.state("heartbeat_first") == "done", "this host's trust anchors are not finished: run `enrol commit` first, which makes "

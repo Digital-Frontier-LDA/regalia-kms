@@ -37,13 +37,29 @@ ADR-0002 D32 (regalia#571): every server serves, and the three servers keep thei
     - a client in the group served, and one outside it refused;
     - nothing in the data directory open to others.
 - **Keys:** one, the peer TLS key, `LoadCredentialEncrypted` (sealed to the host's TPM), read from `/run/credentials/regalia-etcd.service/`. Clients have no TLS: etcd ignores client TLS and `client-cert-auth` on a `unix://` URL (measured with v3.6.15, #491), so the socket's group is the client's admission. The renderer's `check()` refuses a client TLS block.
-- **Configuration:** `/etc/regalia/etcd.conf.yml`, rendered at enrolment. It holds the member name, the initial cluster from the root-signed manifest, the certificate paths, and the heartbeat and election timeout from the measured round trip (D32 item 5). Until it exists the unit is **skipped**, not failed.
+- **Configuration:** `/etc/regalia/etcd.conf.yml`. Under the single-node profile, `enrol commit` renders and writes it (below). For a multi-node cluster nothing writes it yet, except a returning node's rejoin. It holds the member name, the initial cluster from the root-signed manifest, the certificate paths, and the heartbeat and election timeout from the measured round trip (D32 item 5). Until it exists the unit is **skipped**, not failed.
 
 ## One member, under the single-node profile (regalia-kms-dx7.6)
 
 A v5 manifest of topology single-node has one node, and its etcd is a cluster of one (docs/design/single-node.md 4.8):
 the same opstate, Reserve, watch cache and state epoch as three nodes, with no replication.
 
+- **`enrol commit` makes the files it starts on** (`enrol.enrol_etcd`, regalia-kms-2kmi), as its last step and in this order:
+
+  | File | What it is |
+  |---|---|
+  | `/etc/credstore.encrypted/regalia-etcd-peer.key` | the peer key, P-256, made in memory and written only sealed |
+  | `/etc/regalia/etcd/peer.crt` | its self-signed certificate, valid for ten years, bound once by the node's TPM signing key |
+  | `/etc/regalia/etcd/peers.pem` | the trusted bundle: that certificate alone |
+  | `/etc/regalia/etcd.conf.yml` | the configuration, last: the unit is skipped until it is there, so etcd never starts on part of a set |
+
+  - **The seal** is the PINs' (PIN-CUSTODY.md): the host key and the TPM, PCR 7 directly, and PCR 11 through the image's
+    system-phase key. It opens only after `systemd-pcrphase.service`, so the unit starts after that one. Enrolment reads the
+    credential's type back and opens it once before it writes anything.
+  - **A commit that was cut** finishes the step when it is run again: the files' digests are journalled before the first is
+    written. A file there that enrolment did not write is refused and left.
+  - **`enrol etcd`** does the same on a host enrolled before `commit` made these files. What to set and start afterwards is in
+    README.md, section 9a.
 - `etcdconf.render` gives that member `https://127.0.0.1:2380` (`LOOPBACK_PEER_URL`) as its only peer URL, etcd's default
   timings (100 ms, 1000 ms: there is no round trip to measure, and none is taken), and the initial cluster of itself alone.
   Peer TLS stays on, against its own bound certificate.
@@ -100,12 +116,33 @@ the same opstate, Reserve, watch cache and state epoch as three nodes, with no r
       verified chain (`is_genesis_member`, enrol.py). When the chain proves otherwise — a later epoch (heartbeats were
       issued), a replacement (`--replace`, or the sole node's revocation), or a node not first named at epoch 1 — the
       commit is refused before anything is written. A node no manifest names is refused too (it fails closed: a signing
-      KMS never treats "unknown" as genesis), though `check_manifest` already refuses that earlier (enrol.py:951).
+      KMS never treats "unknown" as genesis), though `check_manifest` already refuses that earlier (enrol.py:954).
       For a lost disk, the refusal points to revoking and replacing the node (#76).
     - **Epoch-1 single-node lost-disk re-enrolment is refused.** Revocation and replacement (#76) is the intended
       path. On a surviving TPM it requires a retire/re-anchor step that is not yet proven (regalia-kms-s6fu).
       Use `--bootstrap` only for first bring-up, before any etcd history exists.
 - A take-over and a rejoin are refused under single-node (dx7.3), and a restore statement is refused under multi-node.
+
+### Replacing the peer key
+
+Replace it when:
+- **the Secure Boot keys changed.** From the next boot PCR 7 has another value and the sealed key no longer opens:
+  `regalia-etcd.service` fails with `243/CREDENTIALS`, and the node gets no lease. Plan it with the change;
+- the key was exposed, or one of the four files is gone. (A file that was changed is refused: remove it by hand first.)
+- the certificate is near its end, ten years after it was made. Nothing warns of that date (LIMITATIONS.md).
+
+As root on the node, booted on the approved image:
+
+```
+(cd /usr/lib/regalia-kms && sudo python3 -Es -m deploy.baremetal.enrol etcd --renew) &&
+    sudo systemctl restart regalia-etcd.service
+```
+
+- It takes the old configuration away first and writes the new one last, with a new key and certificate. Cut in between, it
+  leaves no configuration, so etcd is skipped rather than started on a mixed set. Run it again.
+- The data directory and the cluster stay as they are: one member dials no peer.
+- The daemon reads none of these files, and connects again once etcd is back.
+- Multi-node has no such command yet: every other member must trust the new certificate first.
 
 ## The disks: an fdatasync measurement plan for the DL360s (before production)
 etcd commits each Raft entry with an `fdatasync` of its WAL. etcd's hardware guidance asks for a **99th percentile WAL fdatasync under 10 ms**. A slow disk shows as leader elections and slow stateful operations (D32: about 10–40 ms each at 5–20 ms RTT, plus this).
@@ -128,14 +165,9 @@ cd / && rm -r /var/lib/regalia-etcd-fio
 - **A 10-minute run of `etcdctl check perf --load=s`** on the assembled cluster before the ceremony, which must report PASS.
 
 ## Limitations (also in LIMITATIONS.md)
-- **Built and pinned, not yet run on a host.** No cluster has been formed. The configuration renderer, the certificates issued at enrolment, member add/remove from the manifest and the netem scenario are #432's build (48 leads).
+- **Built and pinned, not yet run on a host.** No multi-node cluster has been formed. For one, the certificates and the configuration made at enrolment, member add/remove from the manifest and the netem scenario are #432's build (48 leads). The one-node test in CI runs etcd under this unit on the files enrolment made, with a software TPM.
 - **etcd tolerates crashes, not malicious members (D32).** Every entry carries its own authorization and is verified before it's applied.
 - **The TLS trust has no CA** (regalia-kms-ed on #484, agreed). Each member's certificate is self-signed at enrolment and pinned by its SHA-256 in the root-signed manifest. The trusted bundle each member loads is rendered from the manifest, so a member the root didn't approve can't join. The manifest field is to be agreed with 48 and 95 on #432.
-- **Not built yet:**
-  - generating the member's key in a pipe straight into `systemd-creds encrypt`, never written in clear;
-  - which PCRs that credential is sealed to (7 and 11, as the other node credentials; to confirm with 95);
-  - a test of the rendered configuration that asserts its safety settings (client URL is the unix socket only, peer URLs on the mesh, `client-cert-auth` and `peer-client-cert-auth` true, the tuned heartbeat and election timeout).
-
-  These come with the renderer (#432).
-- **Under the hermetic /usr design (#61),** `/etc/regalia/etcd.conf.yml` and `/etc/credstore.encrypted` must move to `/var` (the /etc inventory).
+- **Not built yet, for a multi-node cluster:** what makes each member's key, certificate and configuration at enrolment, and what carries the certificates between the members.
+- **The peer certificate lasts ten years, and nothing watches its end.** Replace the key before then (above).
 - **The disk measurement above hasn't been made.** It needs the DL360s.

@@ -102,6 +102,11 @@ STAGING_SECTIONS = (
     "**What the owner does, at the machine, in order:**",
     "**What this run cannot prove without the real machine \u2014 and, with it, what stays out of scope:**",
     "**Commands this run sheet names that are not on main**",
+    "## 5. After enrolment: etcd, the operational state and the first lease",
+    "**5.1 The TEST config of an enrolled host.**",
+    "**5.2 Start on enrolment's files.**",
+    "**5.3 etcd, the daemon's group, the applied revision and the lease.**",
+    "**5.4 The peer key, only when it no longer opens or must be replaced.**",
 )
 # Every line of the sheet that names production, NEVER_PRODUCTION aside: each says what production refuses, or how it differs from this
 # run. Never a step to take on a production host. Each number is written 0, so a citation may move.
