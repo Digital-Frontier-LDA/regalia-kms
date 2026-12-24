@@ -385,13 +385,27 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   - `reanchor` writes the ESP before the anchor (#391), as the advance does, but does not try the initrd's render first
     as the advance does (`boot_renderable`): a chain this node could not boot under is written and anchored without
     that warning.
-  - **Accepted:** enrolment (`enrol commit`) still anchors epoch 1 before it writes the ESP: its render
-    verifies the chain against the anchor, so the order is not cheap to swap. A crash in between leaves no
-    chain on the ESP. The next boot's render then fails and the console asks for the recovery key, as it
-    does at every boot until `enrol paths` has enrolled the peers' paths. Not stranding, two tooled ways
-    out: re-run `enrol commit`, which resumes from its journal (the anchor step is a no-op on a chain
-    already held, and the rendered files are replaced); or let `regalia-esp-advance` run at boot, which
-    writes the published chain to the ESP.
+  - A first enrolment (`enrol commit`) writes the ESP before it defines the anchor, the site document first
+    (regalia-kms-u3zp). Nothing more is written to the ESP, and nothing is defined in the TPM, before that document, its
+    name and the directories above it are synced to the disk. A crash or a refusal then leaves a host that boots: the
+    pre-genesis boot until the site document is in place, then the disk it names, with the recovery key asked for at
+    the console, as at every boot until `enrol paths` is done. The way on is the same `enrol commit` again.
+    **Accepted:**
+    - on FAT a renamed file is an empty one on the disk until it is synced under its new name. A power cut between the
+      site document's rename and the sync right after it can leave it empty: the next boot is then refused before any
+      prompt. The TPM holds no anchor yet. The way out is by hand, from a rescue system: remove
+      `loader/credentials/regalia.site.cred` from the ESP, boot (the pre-genesis boot), run `enrol commit` again. The
+      same cut on a sealed credential leaves the recovery-key boot, and the rerun names the empty file to remove;
+    - until the anchor is defined, the ESP holds a chain no anchor vouches for. It is verified under the typed root key
+      only, and the initrd renders nothing from it until the anchor is there;
+    - a cut between the TPM calls that define one anchor or counter still leaves it half defined, and the rerun
+      refuses it, as before: the host boots with the recovery key, but its enrolment does not finish by a rerun;
+    - a TPM that already holds an anchor, with no site document on the ESP (an enrolment cut short by the earlier
+      order, or an ESP made again), still has its boot refused before any prompt, on purpose. A commit refused there
+      says not to reboot, and what to run.
+    Shown by unit tests on a fake TPM and by the initrd's own decision code (`tests/vectors/enrol-boot-v1.json`),
+    not by a boot in QEMU or on a physical host. The syncs are tested for their order, on a model of FAT and not on
+    a FAT disk that lost its power.
 - **The ESP advance's trigger is edge-triggered.** `regalia-esp-advance.path` uses `PathChanged=`, and systemd folds
   a publication that lands during a run into that run, starting nothing afterwards. `esp_advance_settled` (#471)
   therefore re-reads the published chain after each run and runs again while it changed (at most 5 runs, then a

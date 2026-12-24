@@ -965,11 +965,11 @@ the client are on the console with no kernel argument. It is not secret. When a 
     `--esp-trail` names another file (the three-node fixture gives each node its own).
   - The anchor's run-time writer lock is its own (`/run/regalia-esp-advance/highwater.lock`). Enrolment and
     `reanchor.py`, run by hand, take a different lock, so do not run them while the node's units run.
-  - Enrolment still anchors epoch 1 before it writes the ESP: its render verifies the chain against the anchor,
-    so the order is not cheap to swap. A crash in between leaves no chain on the ESP, and the next boot asks for
-    the recovery key, as every boot does until `enrol paths` is done. The ways out: rerun `enrol commit`, which
-    resumes from its journal (the anchor step is a no-op on a chain already held; the rendered files are
-    replaced), or let `regalia-esp-advance` run at boot, which writes the published chain to the ESP.
+  - A first enrolment writes the ESP before it defines the anchor, the site document first and synced (regalia-kms-u3zp).
+    After a crash or a refusal the next boot is the pre-genesis boot (no site document yet) or asks for the recovery
+    key, as every boot does until `enrol paths` is done; one short window is left (LIMITATIONS.md). Run the same `enrol
+    commit` again: it resumes from its journal, but refuses an anchor or a counter that a crash left half defined; the
+    host still boots with the recovery key. On a TPM that already holds an anchor, the ESP is written after that step.
   - Proven by unit tests (`tests/test_baremetal_esp_advance.py`, `test_baremetal_store_anchors.py`), under a
     real systemd (`e2e/node-units-systemd.py` step 7, on a plain `/efi` directory and not a FAT partition), and
     by QEMU boots of the three ESP/anchor orders (boots 10-12). Those boots write the ESP with the test's own
@@ -1325,14 +1325,14 @@ removing only what it can prove it made.
   its PCR 11 must be accepted for this node. Then it writes, in order:
   - `node.json` and the site configuration under `/etc/regalia`, and the measurements document into the
     node's store by digest (`<state_dir>/measurements/`, `regalia-sync`'s, #332);
-  - the TPM anchor, the store and the heartbeat counter, as `regalia-sync`;
-  - `regalia.unlock-local` and `regalia.wg-boot-key`, sealed to this TPM (PCR 7, and PCR 11 through the
-    initrd key) into the ESP's `loader/credentials`. Their SHA-256 and size are journalled for PCR 12.
-  - the files `bootcreds.esp_files` renders from the anchored chain and the site (#271), confined to
-    `loader/credentials/` and `EFI/regalia/`. These are public and re-derivable, so they are replaced
-    atomically; a file it names as None is removed. Then the `espcreds` record of every credential on the
-    ESP: the PCR 12 the peers must expect.
-  No directory on the way is followed through a link or is writable by others, and no file is replaced.
+  - on the ESP, the public files of `bootcreds.first_esp_files` (#271), the site document first, then the chain: only in
+    `loader/credentials/` and `EFI/regalia/`, replaced when there already; a file it names as None is removed;
+  - `regalia.unlock-local` and `regalia.wg-boot-key`, sealed to this TPM (PCR 7, and PCR 11 through the initrd key), in
+    `loader/credentials`; then the `espcreds` record of every credential there: the PCR 12 the peers must expect;
+  - the TPM anchor, the store and the signing counter, then the heartbeat counter (who defines them: #419, above).
+  Each ESP file is synced before the next write or definition. On a TPM that already holds an anchor index the ESP comes
+  last instead, from the anchored chain (`bootcreds.esp_files`).
+  No directory on the way is followed through a link or is writable by others, and no sealed file is replaced.
   The initrd key is taken only from the root's chain: the approved set must name the image's signing
   keys (`"signing"`, #267), so a re-signed copy of an approved image is refused.
 - `commit --replace OLD_ID` (#76): a host that replaces a node is enrolled only as the replacement typed.
