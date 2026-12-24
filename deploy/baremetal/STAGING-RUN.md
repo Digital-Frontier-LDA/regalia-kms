@@ -228,7 +228,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   `metrics_reader_principals`.
   This run expects day 1 to have no collector, so **send the daemon no operation request on day 1**, bench token or not. A daemon
   whose audit journal already holds events refuses to start against a collector that holds none of them
-  (`AUDIT-COLLECTOR.md:138-142`, section 4.1), and section 5.1 adds the collector. With a bench token staged, every request
+  (`AUDIT-COLLECTOR.md:139-144`, section 4.1), and section 5.1 adds the collector. With a bench token staged, every request
   writes an event, a refused one too; the health endpoints write none. The hardware
   fields are all or nothing: the configuration refuses `pkcs11_module_path` without `pin_paths`,
   `secure_channel_evidence_path` and `audit_journal_path` (`internal/config/config.go:463-473`), so the four
@@ -1003,11 +1003,11 @@ they are. These fields go in, with the values of `config/daemon.example.json` un
 - `operational_state_endpoint`, `operational_state_dir` and `session_key_dir` (all three or none,
   `internal/config/config.go:560-565`).
 - `audit_sink_url`: the TEST collector's, if one runs. Without it the host gets its lease but refuses every operation: each
-  allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:462`, `internal/audit/audit.go:423-425`).
+  allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:462`, `internal/audit/audit.go:429-431`).
   With a bench token staged, set it before the daemon's first start on this config, and have the collector running and
   reachable from the host. If it does not answer, the daemon does not start, and it tries again every 5 seconds. Do not take
   the field out to get past that: the first operation request writes an event to the daemon's audit journal, and so can the
-  first `/v1/health/ready` check, which records the node's admission. The daemon could then not start against the collector.
+  first `/v1/health/ready` check, which records the node's admission. The daemon would then refuse to start against the collector until the owner lifts that refusal (`AUDIT-COLLECTOR.md` section 4.3).
 
 With a bench token staged, first check on the host that the audit journal is still empty (the path is the config's
 `audit_journal_path`):
@@ -1017,7 +1017,7 @@ stat -c '%s %n' /var/lib/regalia-kms/audit.jsonl
 ```
 
 It must print size 0, or say that there is no such file. A daemon whose journal already holds events refuses to start against a
-collector that holds none of them: `collector holds nothing for this stream` (`AUDIT-COLLECTOR.md:138-142`, section 4.1). This
+collector that holds none of them: `collector holds nothing for this stream` (`AUDIT-COLLECTOR.md:139-144`, section 4.1). This
 run expects an empty journal here, because day 1 sends no operation request (section 1.6).
 
 All three `fencing_*` fields stay out: nothing on a single node writes the site lease, and with them the daemon is never
@@ -1028,7 +1028,7 @@ section 1.6 says what stands in]**
 
 - `-check-config` fails: fix the file off-box.
 - The journal is not empty, or the daemon later refuses to start with `collector holds nothing for this stream`
-  (`journalctl -u regalia-kms`): stop the run and raise it with the maintainers. There is no procedure for this yet. Do not
+  (`journalctl -u regalia-kms`): stop the run. The way out is the owner's step in `AUDIT-COLLECTOR.md` section 4.3, which this run does not exercise: raise it with the maintainers. Do not
   delete, move or edit the journal, and do not take `audit_sink_url` out.
 
 **5.2 Start on enrolment's files.** First confirm that the commit made all four, on the host:
@@ -1065,7 +1065,7 @@ date; stat -c '%y %U %n' /run/regalia-state/applied.json /run/regalia-kms/sessio
 - `active` four times.
 - The group's number is among the daemon's `Groups:` (`units/regalia-kms.service.d/etcd.conf`).
 - Both files are `regalia-kms`'s, and `applied.json` is at most 10 s old: the daemon writes it again every 5 s
-  (`cmd/regalia-kms/main.go:885`), and a lease request refuses an older one (`lease.py:226-228`).
+  (`cmd/regalia-kms/main.go:932`), and a lease request refuses an older one (`lease.py:226-228`).
 - The admission has `"mode": "single"` and ends with `admitted for … more seconds (single-node, under its own lease)`.
 - Run the last command again after a minute: it is still admitted, so the lease renews.
 

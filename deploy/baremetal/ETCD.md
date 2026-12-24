@@ -149,7 +149,7 @@ As root on the node, booted on the approved image:
   again at its next round, with no backoff.
   - **For how long: about 6 s, plus the time etcd is down. This is an estimate from the constants, not a measurement.** It
     adds one `stateProgressEvery` (5 s) before the daemon asks, another without an answer, `stateRetry` (1 s)
-    (`cmd/regalia-kms/main.go:885-887`) and one admission round (`interval`, 5 s, `admission.py:449`), less the 10 s the file
+    (`cmd/regalia-kms/main.go:932-934`) and one admission round (`interval`, 5 s, `admission.py:449`), less the 10 s the file
     may age (`MAX_LIFETIME // 3`). After a crash, etcd is down for at least its unit's `RestartSec=` (5 s).
 - **While etcd is down, the daemon's log may not say so.** Its line `KMS operational state not watched` can be missing until
   etcd is back: the daemon's question to etcd waits for the connection, with no deadline
