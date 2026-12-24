@@ -107,7 +107,7 @@ echo "REGALIA-E2E-EXPORTER journal=${journal:-none}" > /dev/console
 # host's health (the settled is-system-running comes from the probe's line, after the report)
 listen="$(ss -ltnp 2>/dev/null)" || listen=""
 if [ -n "$listen" ]; then     # ss always prints its header: nothing at all is a read that failed, not a host with no listener
-  listen="$(printf '%s\n' "$listen" | sed -nE '1d; /^[[:space:]]*([^[:space:]]+[[:space:]]+){5}users:\(\("regalia-kms",pid=[0-9]+,fd=[0-9]+\)(,\("regalia-kms",pid=[0-9]+,fd=[0-9]+\))*\)[[:space:]]*$/d; s/^[[:space:]]*([^[:space:]]+[[:space:]]+){3}([^[:space:]]+).*$/\2/p' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
+  listen="$(printf '%s\n' "$listen" | LC_ALL=C sed -nE '1d; /^[[:space:]]*([^[:space:]]+[[:space:]]+){5}users:\(\("regalia-kms",pid=[0-9]+,fd=[0-9]+\)(,\("regalia-kms",pid=[0-9]+,fd=[0-9]+\))*\)[[:space:]]*$/d; s/^[[:space:]]*([^[:space:]]+[[:space:]]+){3}([^[:space:]]+).*$/\2/p' | grep -oE '[^ ]+:[0-9]+$' | sort -u)"
   listen="$(printf '%s' "$listen" | tr '\n' ' ' | sed 's/ $//')"
   [ -z "$listen" ] && listen=none
 else
