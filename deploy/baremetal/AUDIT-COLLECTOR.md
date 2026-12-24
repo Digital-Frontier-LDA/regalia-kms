@@ -120,15 +120,17 @@ unwrap, certificate-sign) included, with one node or with several. There is no s
 |---|---|---|---|
 | none configured | it starts, but is never ready | all refused | in the local journal only, queued for nobody |
 | configured, unreachable | it refuses to start (`audit collector unreachable at open`) | a daemon already running refuses all of them | in the local journal, and queued |
-| reachable again | it starts; `regalia-kms.service` tries again every 5 seconds | served again, with no restart of a running daemon | the queued ones ship first, in order. The time between attempts grows to 30 seconds, so allow for that |
+| reachable again | it starts (`regalia-kms.service` tries again every 5 seconds), unless its journal holds events and the collector holds none of them: see "Configure the collector before the daemon's first start" below | served again, with no restart of a running daemon | the queued ones ship first, in order. The time between attempts grows to 30 seconds, so allow for that |
 
 - **The refusal** is `DEPENDENCY_UNAVAILABLE` (503, retryable). It normally comes after policy reserved the request's
   nonce and quota, and they stay spent, so retry with a new nonce. A refused Cosmos signature has spent its account
-  sequence too: [COSMOS-SUPPORT.md](../../COSMOS-SUPPORT.md), "Procedure: Cosmos sequence recovery".
+  sequence too: [COSMOS-SUPPORT.md](../../COSMOS-SUPPORT.md), "Procedure: Cosmos sequence recovery". During a long
+  outage a refusal can take 30 seconds or more, because it waits for the next attempt to reach the collector and
+  overlapping requests wait one after another, so clients need their own timeout.
 - **Single-node, none configured: some refusals come earlier.** A stateful operation (wrap, key-agreement,
   release-secret, seal-envelope) is refused before policy, so it spends nothing, and is recorded as
   `collector-not-configured`. A sign that carries a Cosmos transaction (content type
-  `application/vnd.cosmos.tx+protobuf`, the one content type a Cosmos policy may allow) is refused the same way,
+  `application/vnd.cosmos.tx+protobuf`, the one content type a Cosmos policy signs) is refused the same way,
   because it would reserve the account sequence. Plain sign, unwrap and certificate-sign pass this check and are
   refused at the `authorized` record.
 - **Lost during an operation.** If the collector stops answering after the `authorized` record, the token may have

@@ -158,8 +158,10 @@ func OperationPaths() []string {
 	return paths
 }
 
-// statelessOperations is the set of operations that reserve no policy or opstate state: they sign
-// or open, and nothing the trail would record as "done" is spent on them. Every operation in
+// statelessOperations is the set of operations that sign or open and reserve only what policy reserves
+// for every operation it allows: a spend-once nonce and any quota its policy sets. One request is the
+// exception: a sign that carries a Cosmos transaction also reserves the account sequence, and the
+// single-node refusal below treats it as stateful (internal/operations, Execute). Every operation in
 // operationPaths that is not here is stateful — it reserves a spend-once nonce and quota, a Cosmos
 // sequence, or a data key bound to that spend — and is the set a single-node admission with no
 // audit collector refuses before policy (regalia-kms-dx7.9, PA decision D2: the restore-epoch set).

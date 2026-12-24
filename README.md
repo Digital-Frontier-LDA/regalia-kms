@@ -102,6 +102,10 @@ The table is copied from [`docs/single-node-limits.md`](docs/single-node-limits.
 acknowledges at genesis, and a test keeps the two equal. **supported**: the guarantee holds as on three nodes;
 **degraded**: it works, with the consequence named; **not supported**: it does not exist on one node.
 
+The table names the audit collector only for stateful operations. On one node or three, every operation, the
+stateless ones included, is refused unless a reachable audit collector acknowledges its record
+([AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1).
+
 | Feature or guarantee | 1 node | 3 nodes | Consequence with 1 node |
 |---|---|---|---|
 | Signing and decryption (stateless operations) | supported | supported | One HSM per node holds the keys either way |

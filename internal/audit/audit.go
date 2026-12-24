@@ -1,5 +1,6 @@
-// Package audit writes ordered, tamper-evident events and synchronously ships
-// them to an off-host sink for high-risk operations.
+// Package audit writes ordered, tamper-evident events and ships them to an
+// off-host sink. A caller can require the sink's acknowledgement before Record
+// returns; the coordinator does so for every operation policy allows.
 package audit
 
 import (
@@ -414,10 +415,11 @@ func (recorder *Recorder) Record(ctx context.Context, draft Draft, requireRemote
 	if err := writeAuditHighWater(recorder.path, highWaterMark{Sequence: event.Sequence, Hash: event.Hash}); err != nil {
 		return durable(fmt.Errorf("record audit high-water mark: %w", err))
 	}
-	// The event is durable, so shipping it can never be lost — only delayed. A
-	// high-risk operation still fails closed when the collector cannot acknowledge
-	// the event within the call, but the event itself ships as soon as the
-	// collector recovers rather than being dropped by the failed attempt.
+	// The event is durable, so shipping it can never be lost — only delayed. With
+	// requireRemote, which every operation policy allows is recorded with, the call
+	// still fails closed when the collector cannot acknowledge the event within it,
+	// but the event itself ships once the collector recovers rather than being
+	// dropped by the failed attempt.
 	if recorder.shipper == nil {
 		if requireRemote {
 			return durable(ErrSinkUnavailable)
