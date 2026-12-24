@@ -1302,6 +1302,140 @@ class TestKeys(Case):
         self.assertEqual(signed["signed"]["secure_boot_cert_sha256"], uki.sha256(der))
 
 
+class ProductionSet(Case):
+    """A production-shaped set for the signing step (regalia-kms-3nct): the two /usr image files, and the /usr record
+    that names them and says production, beside the fixture's other inputs. Construction only, shared with the
+    installer's tests (test_baremetal_install_host.py): no tests of its own."""
+
+    def setUp(self):
+        super().setUp()
+        self.usr, self.usr_verity = self.write("usr.erofs", b"E" * 4096), self.write("usr.verity", b"V" * 4096)
+        self.inputs["usr_record"] = self.write("rootfs-build.json", self.image_record())
+        self.marker = os.path.join(self.out, "image-7.manifest.json")
+
+    def image_record(self, variant="production", **change):
+        """build-rootfs.sh's record of this set's two image files, every field the installer reads."""
+        fields = {"erofs_sha256": uki.sha256(uki.read(self.usr)), "erofs_size": os.path.getsize(self.usr),
+                  "verity_sha256": uki.sha256(uki.read(self.usr_verity)), "verity_size": os.path.getsize(self.usr_verity),
+                  "verity_format": 1, "verity_hash": "sha256", "verity_data_block_size": 4096, "verity_hash_block_size": 4096}
+        fields.update(change)
+        return usr_record(variant=variant, **fields)
+
+    def usr_images(self):
+        return "--usr", self.usr, "--usr-verity", self.usr_verity
+
+    def staging_inputs(self):
+        """The same set as the staging build makes it: its word on the command line, its variant in the /usr record."""
+        return dict(self.inputs, cmdline=self.write("cmdline-staging", (BASE + " regalia.staging=1\n").encode()),
+                    usr_record=self.write("rootfs-build-staging.json", self.image_record(variant="staging")))
+
+    def sign_command(self, *more, keys=None, inputs=None, name="image-7"):
+        """`uki sign` on its command line, with the stand-in tools, for an image built here as `name`: the exit code (a
+        command line argparse refuses exits 2) and everything it printed."""
+        inputs = inputs or self.inputs
+        record = self.write(name + ".built.json", m.canonical(self.build(inputs=inputs, name=name)))
+        argv = ["sign"] + [a for k in uki.INPUTS if k in inputs for a in ("--" + k.replace("_", "-"), inputs[k])]
+        argv += ["--uname", self.UNAME, "--record", record, "--second-record", record, "--out", self.out]
+        for role, (key, cert) in (keys or self.signing_keys()).items():
+            argv += ["--%s-key" % role.replace("_", "-"), key, "--%s-cert" % role.replace("_", "-"), cert]
+        real, shown = uki.sign, io.StringIO()
+        with mock.patch.object(uki, "sign", lambda *args, **kw: real(*args, run=self.tools, **kw)), \
+                contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+            try:
+                code = uki.main(argv + list(more))
+            except SystemExit as stopped:
+                code = stopped.code
+        return code, shown.getvalue()
+
+    def signatures(self):
+        """The PCR signatures the stand-in tools were asked for: none, if a refusal came before any key was used."""
+        return [call for call in self.tools.calls if call[:2] == [uki.TOOLS["measure"], "sign"]]
+
+
+class ProductionMarker(ProductionSet):
+    """`uki sign --usr --usr-verity` writes the production marker install-host.sh requires (regalia-kms-3nct), from the
+    files it was given and the two it signed; and refuses, before any key is used, to write one for anything else."""
+
+    def refused_marker(self, reason, *more, name="image-7", **kw):
+        code, shown = self.sign_command(*more, name=name, **kw)
+        self.assertEqual(code, 1, "not refused: %s" % shown)
+        self.assertIn(reason, shown)
+        self.assertEqual(self.signatures(), [], "a key was used before the refusal")
+        for suffix in (".efi", ".signed.json", ".manifest.json"):
+            self.assertFalse(os.path.exists(os.path.join(self.out, name + suffix)), "a refused signing wrote %s%s" % (name, suffix))
+
+    def test_the_marker_is_the_five_files_and_the_two_words_and_nothing_else(self):
+        code, shown = self.sign_command(*self.usr_images())
+        self.assertEqual(code, 0, shown)
+        self.assertTrue(os.path.exists(self.marker), "no marker was written: %s" % shown)
+        with open(self.marker, "rb") as f:
+            marker = json.load(f)
+        five = (self.usr, self.usr_verity, self.inputs["usr_record"], os.path.join(self.out, "image-7.efi"),
+                os.path.join(self.out, "image-7.signed.json"))
+        self.assertEqual(marker, {"test_only": False, "variant": "production",
+                                  "files": {os.path.basename(path): uki.sha256(uki.read(path)) for path in five}})
+        self.assertIn("image-7.manifest.json", shown, "the signer does not say what it wrote")
+
+    def test_without_the_images_no_marker_is_written_and_the_signer_says_so(self):
+        code, shown = self.sign_command()
+        self.assertEqual(code, 0, shown)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertIn("no production marker will be written", shown)
+        # the staging build has its own marker: nothing is said to it
+        code, shown = self.sign_command(keys=self.staging_subject_keys(), inputs=self.staging_inputs(), name="staging")
+        self.assertEqual(code, 0, shown)
+        self.assertNotIn("production marker", shown)
+
+    def test_a_test_key_gets_no_production_marker(self):
+        staging = self.staging_inputs()
+        self.refused_marker("a TEST key signs no production set", *self.usr_images(), keys=self.staging_subject_keys(), inputs=staging)
+        # one TEST certificate of the three is enough, whichever it is
+        for role in ("initrd", "system", "secure_boot"):
+            with self.subTest(role=role):
+                keys = self.signing_keys(**{role: self.staging_subject_keys()[role]})
+                self.refused_marker("a TEST key signs no production set", *self.usr_images(), keys=keys, inputs=staging,
+                                    name="one-" + role.replace("_", "-"))
+        # and on a production build the signer's own check refuses the TEST key first
+        self.refused_marker("a TEST key signs only the staging variant", *self.usr_images(), keys=self.staging_subject_keys(), name="on-production")
+
+    def test_only_the_production_variant_gets_a_marker(self):
+        # signed with keys that do not say TEST: the set's own two words still decide
+        self.refused_marker("the command line carries regalia.staging", *self.usr_images(), name="word",
+                            inputs=dict(self.inputs, cmdline=self.staging_inputs()["cmdline"]))
+        for variant in ("staging", None):
+            with self.subTest(variant=variant):
+                record = self.write("rootfs-build-%s.json" % variant, self.image_record(variant=variant))
+                self.refused_marker("the /usr record says %r, not production" % variant, *self.usr_images(), name="variant-%s" % variant,
+                                    inputs=dict(self.inputs, usr_record=record))
+
+    def test_the_images_must_be_the_ones_the_usr_record_names(self):
+        other = self.write("other.erofs", b"X" * 4096)
+        self.refused_marker("--usr is not the usr.erofs the /usr record names", "--usr", other, "--usr-verity", self.usr_verity)
+        self.refused_marker("--usr-verity is not the usr.verity the /usr record names", "--usr", self.usr, "--usr-verity", other, name="verity")
+        record = self.write("rootfs-build-size.json", self.image_record(erofs_size=8192))
+        self.refused_marker("--usr is not the usr.erofs the /usr record names", *self.usr_images(), name="size",
+                            inputs=dict(self.inputs, usr_record=record))
+
+    def test_one_image_without_the_other_is_refused(self):
+        self.refused_marker("give --usr and --usr-verity together", "--usr", self.usr)
+        self.refused_marker("give --usr and --usr-verity together", "--usr-verity", self.usr_verity, name="verity")
+
+    def test_two_files_of_one_name_are_refused(self):
+        # the installer finds each file's digest by its name: two files of one name would leave one of them unnamed
+        os.mkdir(os.path.join(self.d, "elsewhere"))
+        same = self.write("elsewhere/usr.erofs", b"V" * 4096)
+        self.refused_marker("five different names", "--usr", self.usr, "--usr-verity", same)
+
+    def test_a_marker_already_there_is_not_overwritten(self):
+        os.mkdir(self.out)
+        os.symlink(os.path.join(self.d, "elsewhere.json"), self.marker)
+        code, shown = self.sign_command(*self.usr_images())
+        self.assertEqual(code, 1, shown)
+        self.assertIn("image-7.manifest.json already exists: nothing is overwritten", shown)
+        self.assertEqual(self.signatures(), [], "a key was used before the refusal")
+        self.assertFalse(os.path.exists(os.path.join(self.d, "elsewhere.json")))
+
+
 class Verify(Case):
     def setUp(self):
         super().setUp()
