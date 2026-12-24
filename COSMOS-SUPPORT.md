@@ -235,7 +235,9 @@ supported way out.
 
 **Covers:** a Cosmos account whose policy journal has spent one or more sequences that the chain
 never used. Causes: CheckTx refused the signed transaction (fees, gas, a message the chain rejects),
-the broadcast was lost, or the signature was `signature-unverified` or indeterminate.
+the broadcast was lost, the signature was `signature-unverified` or indeterminate, or the KMS refused
+the request with `DEPENDENCY_UNAVAILABLE` after reserving the sequence, because the audit collector
+did not acknowledge its record ([AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1).
 
 **Symptom:** the account's signing requests are denied with rule `sequence`, while the chain answers
 broadcasts with an account sequence mismatch. A request for the sequence the chain expects is refused

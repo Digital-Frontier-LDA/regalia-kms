@@ -32,10 +32,12 @@ var (
 	// was replaced mid-window must not keep spending from it.
 	ErrEpoch     = errors.New("stale fencing epoch")
 	noncePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
-	// CosmosSignDocContentType is the ONE content type a policy that names a Cosmos section may
-	// sign: a SignDoc. A Cosmos policy cannot allow any other content (the loader refuses it),
-	// so the presence of a Cosmos section and the presence of this content type are the same
-	// fact, and the sign that carries it is the sign that can reserve a Cosmos sequence.
+	// CosmosSignDocContentType is the ONE content type a policy that names a Cosmos section
+	// signs: a SignDoc. The loader refuses a Cosmos policy that does not list it, or that lists
+	// application/octet-stream, and refuses it in a policy with no Cosmos section. Any other type a
+	// Cosmos policy lists is denied per request, because it carries no parsed transaction
+	// (validateCosmos). So the sign that carries this type is the sign that can reserve a Cosmos
+	// sequence.
 	CosmosSignDocContentType = "application/vnd.cosmos.tx+protobuf"
 )
 

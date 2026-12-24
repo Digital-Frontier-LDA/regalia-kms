@@ -738,7 +738,8 @@ func loadIssuerCertificate(path string) (*x509.Certificate, error) {
 // auditSinkFor builds the configured sink once: startup reconciliation asks it for the
 // collector's committed position BEFORE the recorder opens, and the recorder then ships to
 // the same authenticated client. A journal-only host (no sink) gets nil, and reconciliation
-// has nothing to reconcile against — stated, not hidden.
+// has nothing to reconcile against — stated, not hidden. Such a host starts, but is never ready
+// and refuses every allowed operation: nothing can acknowledge its records.
 func auditSinkFor(settings config.Config) (audit.Sink, error) {
 	if settings.AuditSinkURL == "" {
 		return nil, nil

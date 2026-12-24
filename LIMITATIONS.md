@@ -416,13 +416,16 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   refusal that the unit's `Restart=` retries). A publication that lands between a run's last read and its exit is the
   remaining window: the next publication, or the unit's next start, catches it up. `RegaliaMembershipAnchorBehind`
   warns if that window ever holds for 15 minutes.
-- **One transient TPM error fails an anchor read.** `HighWater` reads the anchor's NV indices with one
+- **One transient TPM error fails an anchor read, except the boot render's.** In the initrd, `regalia-unlock -render`
+  asks a TPM that is busy or does not answer again, at most five times and for at most 10 s, then refuses
+  (`cmd/regalia-unlock/tpmretry.go`). Its check for a host not yet enrolled (`-render-check`) asks once, and an error
+  there refuses the boot render. On the running host `HighWater` reads the anchor's NV indices with one
   `tpm2_nvread` each and refuses on any failure, with no retry inside the tool. The services' units restart
   (the ESP advance every 15 s; sync and admission on their own schedules) and the next run reads again. CI's
   three-node fixture showed it intermittently on its shared software TPMs (#448). The refusal ends with the last
   line the tool printed, as `(TPM: …)` (#450), and the journal its last 400 characters; if that names a transient TPM code
   (`TPM_RC_RETRY`, `TPM_RC_YIELDED`, `TPM_RC_TESTING`, a busy socket), a small bounded retry on those codes alone is
-  the next step. Nothing is retried, `TPM_RC_SESSION_MEMORY` (0x903) included: until #592, a software TPM's
+  the next step. `HighWater` retries nothing, `TPM_RC_SESSION_MEMORY` (0x903) included: until #592, a software TPM's
   0x903 was flushed and asked once more (#512), because the three-node fixture reached each swtpm through its raw
   socket, where a call that died connected kept its session slot. The fixture now reaches each node's TPM through its
   own tpm2-abrmd (#605, #607), which ends a dead connection's sessions as a host's `/dev/tpmrm0` does, so a 0x903 is a
@@ -652,18 +655,36 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
 
 ## Single-node deployments
 
-A one-node KMS is being added as a supported topology beside three nodes (regalia-kms-dx7,
+One node is a supported topology beside three nodes (regalia-kms-dx7,
 [`docs/design/single-node.md`](docs/design/single-node.md)). Some guarantees do not exist on one node, on purpose.
 
-**Status on `main`: a one-node deployment is not built.** Built: the membership format and the genesis. Schema
-`regalia.membership/v5` carries the root-signed `topology` and validates a one-node manifest, in Python and Go
-(dx7.1, #734). The genesis is built too (dx7.2): `manifest propose --genesis` takes a required `--topology
-single-node|multi-node`, writes a v5 manifest whose thresholds come from it, and for one node prints the limits text
-and records its digest after the operator types the acknowledgement. Not built: the boot unlock, update and recovery
-paths, which do not know the profile yet. The table is the design; each row's slice is named below.
+**Status on `main`: the parts of a one-node deployment are built, but an installed node does not serve yet, and nothing
+is measured on production hardware.** CI runs one node on a software TPM and a software token (`e2e/one-node.py`): the
+genesis with its typed acknowledgement, the owner's boot unlock, serving under a self-issued lease, a planned-outage
+update, recovery from the owner's chain, and the owner's revocation. Still missing for the whole profile:
+
+- **serving on an installed node (regalia-kms-2kmi).** A host installed with today's units and enrolment gets no runtime
+  lease, so it does not serve. A lease request needs two state files that the daemon writes from its etcd watch, and
+  that watch does not run on an installed node:
+  - nothing writes etcd's configuration, so `regalia-etcd.service` is skipped;
+  - nothing sets the daemon's `operational_state_endpoint` and its two companion settings, so the daemon does not watch
+    etcd and does not write the two files;
+  - the daemon's unit is not in `regalia-etcd-client`, so it could not open etcd's socket.
+
+  CI does not show this gap: its test fixture writes the two files in the daemon's place;
+- the run on production hardware, with a real owner card and a timed restore (dx7.13);
+- operational state in etcd: the daemon records its spends in its own policy journal on the node's disk, not in etcd yet
+  (see "The operational state" above);
+- activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
+
+Each row marked degraded or not supported has a status entry below the table.
 
 The table is copied from [`docs/single-node-limits.md`](docs/single-node-limits.md), the text the operator
 acknowledges at genesis; `tests/test_single_node_limits.py` holds this copy and the README's equal to it.
+
+The table names the audit collector only for stateful operations. On one node or three, every operation, the
+stateless ones included, is refused unless a reachable audit collector acknowledges its record
+([AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1).
 
 | Feature or guarantee | 1 node | 3 nodes | Consequence with 1 node |
 |---|---|---|---|
@@ -695,23 +716,23 @@ acknowledges at genesis; `tests/test_single_node_limits.py` holds this copy and 
 
 Each row marked not supported or degraded is an accepted risk of the one-node profile:
 
-- **Stateful operations (approval spend-once, Cosmos sequence, key state)** (degraded): **accepted** (regalia-kms-dx7), because one disk holds the state, and a restore that raises the state epoch plus detection by the collector is the accepted bound (Q4). Built (dx7.6): single-member etcd on loopback (`etcdconf`, under the single-node profile only) and the epoch-raising restore (`restore.py`: the owner's signed statement names a state epoch above the collector's and its own ledger's, and the daemon starts only once the restored store holds it). Not built: the collector made mandatory (dx7.9).
+- **Stateful operations (approval spend-once, Cosmos sequence, key state)** (degraded): **accepted** (regalia-kms-dx7), because one disk holds the state, and a restore that raises the state epoch plus detection by the collector is the accepted bound (Q4). Built (dx7.6): single-member etcd on loopback (`etcdconf`, under the single-node profile only) and the epoch-raising restore (`restore.py`: the owner's signed statement names a state epoch above the collector's and its own ledger's, and the daemon starts only once the restored store holds it). Built (dx7.9): the daemon refuses a stateful operation while no audit collector is configured. Not built: the daemon does not commit its spends to that etcd yet; they are in its own policy journal on the node's disk.
 - **Activation after a crash during a grant** (degraded): **accepted** (regalia-kms-dx7), because a grant record that does not stand cannot prove the last activation epoch on one node (an activation is not bound to its genesis, and no co-signer can name the last grant), so the node fails closed rather than risk granting an epoch twice or overlapping a live lease (#736; the owner's decision of 2026-11-18). Built in dx7.3. Not built: the owner's floor restore (regalia-kms-dx7.24); until it is, a node in that state does not activate again on that TPM, and no tool (recount.py redefines the heartbeat counter, not the activation one) brings it back.
 - **Activation (who may serve)** (degraded): **accepted** (regalia-kms-dx7), because with one node there is no second signer to ask. 1-of-1 activation is built in dx7.3 (#736), and `activation.py` collects threshold - 1 co-signatures from the manifest's rule (none here) in dx7.4.
-- **Runtime lease (a revoked or cut-off node stops within 30 s)** (degraded): **accepted** (regalia-kms-dx7), because the self-issued lease keeps every binding but the outside vouch. Not built (dx7.3): a lease in `lease.py` is a peer vouching for the node, and admission's only lease-less mode (`recovery`) serves nothing.
+- **Runtime lease (a revoked or cut-off node stops within 30 s)** (degraded): **accepted** (regalia-kms-dx7), because the self-issued lease keeps every binding but the outside vouch. Built (dx7.3): the node issues its own lease (`issue_self` in `lease.py`), under the single-node profile only, and the daemon serves under it in admission mode `single`. The other two modes, `lease` and `recovery`, are refused under this profile. Not built: the setup that lets an installed node get this lease, so it does not serve yet (regalia-kms-2kmi, above).
 - **Survives the loss of a node** (not supported): **accepted** (regalia-kms-dx7), because inherent to one node: nothing to build.
 - **Survives a site, provider or network-path outage** (not supported): **accepted** (regalia-kms-dx7), because inherent to one site: nothing to build.
-- **Unattended reboot** (not supported): **accepted** (regalia-kms-dx7), because the price of keeping theft resistance and image retirement (Q1). The owner unlock is built (dx7.5): the owner's machine is the one unlock peer (`owner.py unlock`, the response signed by an owner key the single-node boot configuration holds), and enrolment makes one owner path beside the recovery keyslot. Not built: the boot mesh with the owner as its only WireGuard peer (dx7.6), and the run with a real owner card (dx7.13).
+- **Unattended reboot** (not supported): **accepted** (regalia-kms-dx7), because the price of keeping theft resistance and image retirement (Q1). The owner unlock is built (dx7.5): the owner's machine is the one unlock peer (`owner.py unlock`, the response signed by an owner key the single-node boot configuration holds), and enrolment makes one owner path beside the recovery keyslot. The boot mesh with the owner as its only WireGuard peer is built too (dx7.6, `bootnet.py`). Not measured: the run with a real owner card (dx7.13).
 - **Theft of a running node (hot theft)** (degraded): **accepted** (regalia-kms-dx7), because a server is normally powered off to be moved, and then the owner unlock holds (Q7). Owner-only revocation is built in dx7.4, and the owner unlock in dx7.5.
 - **Root compromise of the node** (not supported): **accepted** (regalia-kms-dx7), because inherent to one signer: nothing to build.
 - **Revocation** (degraded): **accepted** (regalia-kms-dx7), because the owner is the only other party. Built in dx7.4: the owner alone revokes (`revoke.py export`, then `import`), and a revocation of the only node is said to be a shutdown of the KMS, is committed only once the phrase `shut down the KMS on <node>` is typed at the console, and is recorded with that phrase in the sync trail.
 - **Heartbeats** (degraded): **accepted** (regalia-kms-dx7), because there is no peer for a heartbeat to bound (Q2). Built in dx7.4: `beat.py` collects threshold - 1 co-signatures from `heartbeat_signers`, so the node signs its own heartbeat on its NV sequence counter, and `owner.py beat` is refused (dx7.1).
-- **Rolling measured-boot update** (degraded): **accepted** (regalia-kms-dx7), because no peer can keep serving during the reboot. Not built (dx7.8): `--planned-outage` and retire evidence from the owner tool; today `rollout.may_reboot` refuses a node with no other authorizer.
-- **Site advance (PCR 12)** (degraded): **accepted** (regalia-kms-dx7), because as the rolling update. Not built (dx7.8).
-- **Re-anchor after anchor damage** (degraded): **accepted** (regalia-kms-dx7), because a new genesis for every damaged NV index would rotate K_A for a fault, not an attack (Q5). Not built (dx7.7): `reanchor` and `recover` still need another node's chain (two nodes, or one node plus the owner).
-- **Recovery after a total outage** (degraded): **accepted** (regalia-kms-dx7), because every boot of one node is attended anyway. The owner unlock is built (dx7.5). Not built: recovery from the owner chain (dx7.7).
-- **Lone-survivor mode, fencing, take-over, rejoin** (not supported): **accepted** (regalia-kms-dx7), because nothing to survive or fence. Built in part: `survivor.py` refuses a node that counts alone (regalia-4rt). Not built (dx7.3): refusals naming the profile in fence, take-over and rejoin.
-- **Cross-node detection (fleet alerts, a withheld chain)** (not supported): **accepted** (regalia-kms-dx7), because no fleet to compare with. Not built (dx7.9): the collector-relative alerts that replace it.
+- **Rolling measured-boot update** (degraded): **accepted** (regalia-kms-dx7), because no peer can keep serving during the reboot. Built (dx7.8): `--planned-outage` on `rollout may-reboot` and `update apply`, and the retire evidence from the owner's tool (`owner.py attest-booted`). The runbook is in [`KERNEL-UPDATE.md`](KERNEL-UPDATE.md). Not measured on production hardware (dx7.13).
+- **Site advance (PCR 12)** (degraded): **accepted** (regalia-kms-dx7), because as the rolling update. Built (dx7.8): it is the same planned outage, and the owner's unlock tool refuses a PCR 12 that the manifest no longer lists. Unit-tested only: the one-node CI run does no site advance.
+- **Re-anchor after anchor damage** (degraded): **accepted** (regalia-kms-dx7), because a new genesis for every damaged NV index would rotate K_A for a fault, not an attack (Q5). Built (dx7.7): `reanchor --owner-chain` takes the owner's chain alone, with a statement the owner signs that names the epoch the collector has seen. Unit-tested only: the one-node CI run does `recover` from the owner's chain and `recount` from the owner's signed statement, not `reanchor`.
+- **Recovery after a total outage** (degraded): **accepted** (regalia-kms-dx7), because every boot of one node is attended anyway. The owner unlock is built (dx7.5), and so is recovery from the owner's chain (dx7.7: `recover apply --owner-chain` and `recount --owner-statement`, in [`MEMBERSHIP-RECOVERY.md`](deploy/baremetal/MEMBERSHIP-RECOVERY.md)).
+- **Lone-survivor mode, fencing, take-over, rejoin** (not supported): **accepted** (regalia-kms-dx7), because nothing to survive or fence. Built: `survivor.py` refuses a node that counts alone (regalia-4rt), and a survivor authorization, `owner.py fence`, a take-over and a rejoin are each refused, naming the profile (dx7.3).
+- **Cross-node detection (fleet alerts, a withheld chain)** (not supported): **accepted** (regalia-kms-dx7), because no fleet to compare with. Built (dx7.9): the alerts that replace it, `RegaliaMembershipBehindCollector` and `RegaliaAnchorBehindCollector`, compare the node with the audit collector. They work only if the monitoring service scrapes the collector ([`MONITORING.md`](deploy/baremetal/MONITORING.md), section 4.1).
 
 ## Products on the roadmap
 

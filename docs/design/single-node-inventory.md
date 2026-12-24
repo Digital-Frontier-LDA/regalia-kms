@@ -76,8 +76,8 @@ Not counted (false positives checked and left out):
 | `FENCING.md:13` | a | "Two of the three servers co-sign it… the server's own signature must be one of them" → majority of N, with self counted. At N=1: self only. |
 | `FENCING.md:21` | b | "A server cut off from the majority can't renew": the partition safety argument; N=1 has no partition. |
 | `FENCING.md:27` | b | "A stateful operation is committed by a majority before the HSM is used" (etcd majority). N=1 etcd majority = itself; spend-once then rests on one disk. |
-| `FENCING.md:66` | b | "Stateful keys wait for a majority." |
-| `FENCING.md:104` | a | "Only stateful operations pay a majority round trip": latency claim; 0 at N=1. |
+| `FENCING.md:67` | b | "Stateful keys wait for a majority." |
+| `FENCING.md:108` | a | "Only stateful operations pay a majority round trip": latency claim; 0 at N=1. |
 | `LIMITATIONS.md:431` | a | "EtcdState (one Reserve, one majority transaction before the HSM)". The majority is of the etcd member count. |
 | `README.md:43` | a | "every server serves while it holds its own lease, which 2 of the 3 servers co-sign. Stateful operations commit on a majority". This should say "a majority of N". |
 | `tests/test_baremetal_membership_v4.py:66` | c | nodes4()` builds ("a","b","c"); it is reused by `test_baremetal_heartbeat_v4.py:33` and `test_baremetal_revoke.py:35`. |
@@ -160,7 +160,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/owner.py:426` | a | "give it to the survivor, and to the majority when it returns": majority language. |
 | `deploy/baremetal/survivor.py:15` | a | "it rules out the other two forming a majority". This should read "the other N-1". |
 | `deploy/baremetal/survivor.py:61` | a | The full-scope wait rationale "the far side is 2 of 3" (lines 61-62). For odd N the far side is a majority of N-1. |
-| `FENCING.md:61` | b | "A lone survivor serves only under the owner's recovery authorization", stateless only (lines 61-66). At N=1 the normal state looks like a "lone survivor"; must be distinguished. |
+| `FENCING.md:62` | b | "A lone survivor serves only under the owner's recovery authorization", stateless only (lines 62-67). At N=1 the normal state looks like a "lone survivor"; must be distinguished. |
 | `LIMITATIONS.md:55` | b | The survivor authorization needs "every other server stopped and the owner's typed fencing attestation". Not applicable at N=1. |
 | `LIMITATIONS.md:68` | b | "the owner's one-server decision (2026-10-05): scope full … from the owner's attestation plus 900 s plus 60 s". The wait exists to let the fenced far side's spends expire. At N=1 there is no far side. |
 | `LIMITATIONS.md:100` | a | "whether a management VPN reaches all three sites' iLOs". This should be "all N". |
@@ -342,7 +342,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/sitecfg.py:255` | b | service_mesh` needs a `boot_mesh`. For N=1 the service tunnel, which etcd peers and sync rely on, cannot be configured. |
 | `deploy/baremetal/sync.py:134` | a | The rate bucket `"lease": (18, 60)` is sized for "two asks a renewal ... at one peer when the other is down" (lines 134-137), i.e. exactly two peers. For N=5/7 the per-peer load differs. For N=1 there are no lease peers. |
 | `deploy/baremetal/units/regalia-admission.service:2` | b | "it asks the peers for a lease over the service tunnel". With N=1 there is no peer to issue a lease, so the daemon never serves. This needs a self-lease or owner-lease design (activation area). |
-| `deploy/baremetal/units/regalia-etcd.service:50` | b | IPAddressAllow=fd72:6567:6c61::/48` only. Harmless for N=1 if peer URLs move to localhost, otherwise see `etcdconf.py:230`. |
+| `deploy/baremetal/units/regalia-etcd.service:52` | b | IPAddressAllow=fd72:6567:6c61::/48` only. Harmless for N=1 if peer URLs move to localhost, otherwise see `etcdconf.py:230`. |
 | `deploy/baremetal/units/regalia-sync.service:8` | a | Description "between the three sites"; line 1 says "three-site transport". |
 | `deploy/baremetal/units/regalia.sysusers.conf:2` | a | User description "Regalia KMS three-site transport". |
 | `deploy/baremetal/wgsvc.py:9` | b | conf()` gives "one peer for every other node". For N=1 that is zero peers. `conf()` and `verify()` (217-227) appear to accept an empty set, but nothing tests it. |
@@ -527,7 +527,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/takeover.py:3` | a | "With two of three servers fenced ... the survivor's etcd has no quorum". For N=1 etcd always has quorum and takeover is never needed. For odd N it should say "a majority of N fenced". |
 | `deploy/baremetal/takeover.py:114` | b | alone()` requires the member list to equal `[node_id]`. That is the one-member state a 1-node cluster is always in, so "alone" would stop meaning "recovery". Under `single-node` take-over is refused by name (design 4.3). |
 | `deploy/baremetal/units/regalia-etcd.service:1` | a | Comment says "the three servers' operational-state store"; line 9 Description says "shared by the three servers". |
-| `deploy/baremetal/units/regalia-etcd.service:24` | b | "ready only once a majority has elected a leader: a lone survivor waits", with `TimeoutStartSec=infinity`. Fine for N=1. For N≥3 a lone node hangs at start. |
+| `deploy/baremetal/units/regalia-etcd.service:26` | b | "ready only once a majority has elected a leader: a lone survivor waits", with `TimeoutStartSec=infinity`. Fine for N=1. For N≥3 a lone node hangs at start. |
 | `internal/config/config.go:105-106` | a | "etcd replicates across the three servers". |
 | `internal/opstate/cache.go:1-2` | a | "etcd orders and replicates across the three servers". |
 | `internal/opstate/etcd.go:24-25, 44` | b | linearizable read "the majority agreed on"; `WithRequireLeader`, "a member cut off from the majority". Trivially satisfied by a single member, so the partition detection becomes meaningless. |
@@ -588,10 +588,10 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/SSH.md:50` | a | "replicated across the three hosts". |
 | `e2e/lib/threenode.py:1` | c | module title "Three KMS nodes on one machine"; becomes "N nodes (N>=1)" |
 | `e2e/three-node-netns.py:10` | c | "three nodes built ... one chain naming all three" |
-| `FENCING.md:120` | c | commissioning test "a cut-off minority stops serving within one lease". |
-| `FENCING.md:121` | c | commissioning test "when one server dies, the other two keep serving" → "the remaining majority". |
-| `FENCING.md:130` | c | test "a lone survivor serves stateless keys only". |
-| `FENCING.md:157` | a | "After a restart of all three servers at once, nothing serves for about one lease" → "all N". |
+| `FENCING.md:124` | c | commissioning test "a cut-off minority stops serving within one lease". |
+| `FENCING.md:125` | c | commissioning test "when one server dies, the other two keep serving" → "the remaining majority". |
+| `FENCING.md:134` | c | test "a lone survivor serves stateless keys only". |
+| `FENCING.md:161` | a | "After a restart of all three servers at once, nothing serves for about one lease" → "all N". |
 | `KERNEL-UPDATE.md:1, 3` | a | "Updating the kernel on the three KMS hosts", "three-site KMS". |
 | `KERNEL-UPDATE.md:204, 212` | a | "collecting the three hosts' answers", "the three DL360s". |
 | `LIMITATIONS.md:14` | a | "The three production hosts (HPE DL360 Gen9…)". This should be "the production hosts (N)". |

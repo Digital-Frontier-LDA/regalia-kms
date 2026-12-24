@@ -42,7 +42,7 @@ installer reads it (what each check reads, below). What the production path itse
   and the host probe fails an unapproved usrhash (`os_probe.py:1437-1439`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
   pins another root than the `--root-key` given (`uki.py:1124-1125`, `1399-1400`). Booted, it accepts only a chain
-  signed by its own root (`cmd/regalia-unlock/render.go:217`, `248`), so a production chain is refused.
+  signed by its own root (`cmd/regalia-unlock/render.go:219`, `250`), so a production chain is refused.
 - **The TEST Secure Boot signature.** The firmware refuses the UKI while the TEST certificate is not in db; that is
   the firmware's check, not this repository's. The probe requires the recorded certificate in db
   (`host_probe.py:514-517`), but does not flag an extra one: never append the TEST certificate on a production host.
@@ -212,7 +212,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
 
   Nothing else is changed: every other line is the production render's. Validate the result before carrying it:
   `nft -c -f ~/staging-build/regalia-kms.nft` **[nft is a standard tool]**.
-- **The TEST config.json** for the daemon (`deploy/systemd/regalia-kms.service:11` starts it with
+- **The TEST config.json** for the daemon (`deploy/systemd/regalia-kms.service:15` starts it with
   `-config /etc/regalia-kms/config.json`, which on this host is a link to
   `/var/lib/regalia-etc/regalia-kms/config.json`, `etc-inventory.txt`). Compose it with the e2e's field set
   as the e2e does (`e2e/kms-hardened-serve.sh:147-155`), from `config/daemon.example.json`: the TEST registry
@@ -279,7 +279,7 @@ into a file only the owner reads, outside the checkout and outside the set.
 
 **The value's file is never carried to the machine**, whichever way it was made. Leave a `testgenesis.py` one where it
 was made, out of whatever is copied from that directory: the README's own procedure lists `TEST-lockout.value` among
-the inputs copied to the node (README:1890) and feeds it to --set from there (README:1903); this run does not, 2.7a
+the inputs copied to the node (README:1893) and feeds it to --set from there (README:1906); this run does not, 2.7a
 types the value from the escrow. From `~/staging-build`, carry the set and the files of 1.6 by name, never the whole
 directory.
 
@@ -643,7 +643,7 @@ systemctl start nftables.service regalia-kms.service
 
 (README:534, "Loaded now, without a reboot").
 *Expected:* both active; `systemctl show regalia-kms -p ExecStart --value` names
-`-config /etc/regalia-kms/config.json` (`deploy/systemd/regalia-kms.service:11`); the daemon's live endpoint
+`-config /etc/regalia-kms/config.json` (`deploy/systemd/regalia-kms.service:15`); the daemon's live endpoint
 answers from the staging net — from the owner's machine on the staging management net, not the host (the image
 carries no curl, `image/packages.txt`), `curl --cacert <the TEST client CA, section 1.6>
 https://<the TEST config's listen_address>/v1/health/live` answers 200 over the TEST firewall's admitted net,
@@ -681,7 +681,7 @@ systemctl restart regalia-kms
 
 Exercise the daemon while it is in complain (the live endpoint, `/v1/health/live`; a sign operation if a
 bench token and its sealed TEST PIN are staged — the PIN path is `deploy/seal-hsm-pin.sh`,
-PIN-CUSTODY.md:69,213), then collect the events:
+PIN-CUSTODY.md:69,215), then collect the events:
 
 ```sh
 journalctl -k -g 'apparmor=.*profile="regalia-kms"'
@@ -736,7 +736,7 @@ journalctl -b -g 'verity' --no-pager
 ```
 
 *[findmnt is a standard tool.]* Expected, one line each: `/` from `tmpfs`, `/usr` from `/dev/mapper/usr` (the
-verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:5277-5278`), `/var` from
+verity mapping the QEMU boots hold to, `tests/test_baremetal_unlock_boot.py:5320-5321`), `/var` from
 `/dev/mapper/root`; the journald/veritysetup lines name the root hash, and it equals the set's usrhash
 (section 1.5).
 *Duration:* 2 min. *STOP:* `/usr` is not a dm-verity mapping, or the hash differs from the manifest — the
@@ -938,7 +938,7 @@ host-specific value (serials, addresses, PCRs, the machine ID, the digests of se
 - **Commissioning evidence.** `host_probe.py --evidence` (README section 5) needs the attested firmware
   evidence and the signed seals of a ceremony; this run exercises the paths it measures (AppArmor enforce,
   the ruleset loaded, the per-host /etc) without signing evidence, and the import-key certification
-  (README section 4, `deploy/seal-hsm-pin.sh --init-import-key`, PIN-CUSTODY.md:213) is a separate staging
+  (README section 4, `deploy/seal-hsm-pin.sh --init-import-key`, PIN-CUSTODY.md:215) is a separate staging
   item (regalia-kms-dx7.14), optional in this run.
 - **Drivers on other hosts.** Section 3.6 proves the modules the initrd carries cover this host's storage
   and NICs after switch-root; a gap found is recorded for resolution before hardware acceptance, and other

@@ -28,15 +28,20 @@ func newCoordinator(serving servingPath, authorizer operations.Authorizer, route
 	}
 	if serving.admission != nil {
 		coordinator.RequireAdmission(serving.admission)
-		// THE COLLECTOR IS MANDATORY FOR A SINGLE NODE'S STATEFUL OPERATIONS (regalia-kms-dx7.9,
-		// PA decision D2): under the self-issued single lease a stateful operation is refused while
-		// no audit sink is configured (a configured-but-unreachable one is not a refusal: it ships
-		// later and the backlog alerts). The mode is the gate's LIVE answer, read on every request:
-		// the lease service writes the admission file after this daemon opened (run opens the gate
-		// before the file exists), so a startup reading of the mode would be "" for a single
-		// node that starts unadmitted, and stateful operations would serve without the collector
-		// for the life of the process. The sink's presence is the configured one run built
-		// (auditSinkFor), already validated.
+		// A SINGLE NODE'S STATEFUL OPERATIONS ARE REFUSED BEFORE POLICY WHEN NO COLLECTOR IS
+		// CONFIGURED (regalia-kms-dx7.9, PA decision D2): under the self-issued single lease, so that
+		// the refusal spends no policy state. It is the earlier of two refusals. Every allowed
+		// operation, stateless ones included and in every mode, also needs the collector to
+		// acknowledge its authorized record before the token is used, so with no collector, or with
+		// one that is configured but unreachable, it is refused there
+		// (internal/operations/collector_outage_test.go).
+		//
+		// The mode is the gate's LIVE answer, read on every request: the lease service writes the
+		// admission file after this daemon opened (run opens the gate before the file exists), so a
+		// startup reading of the mode would be "" for a single node that starts unadmitted, and its
+		// stateful operations would spend policy state before being refused, for the life of the
+		// process. The sink's presence is the configured one run built (auditSinkFor), already
+		// validated.
 		coordinator.SetSingleNodeCollectorRequirement(serving.admission, collectorConfigured)
 		coordinator.SetStatelessOperations(api.StatelessOperations()...)
 	}

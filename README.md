@@ -78,6 +78,7 @@ YubiKey. What each can serve, and which are qualified, is in [`CONFIGURATIONS.md
   ceremony-controlled workflows ([regalia-ceremony](https://github.com/Digital-Frontier-LDA/regalia-ceremony)).
 
 **Not yet**
+- ⚠️ **Before you install 1.0 on one node**, read what it does not do, and what to do instead, in [`RELEASE-NOTES.md`](RELEASE-NOTES.md).
 - ⚠️ **The full list of current limitations** (not built, not measured, accepted risks) is in [`LIMITATIONS.md`](LIMITATIONS.md).
 - ⚠️ **Not production-qualified** — Nitrokey HSM 2 hardware qualification is open.
 - ⚠️ **No OpenBao plugin yet** — the contract it will meet is [`OPENBAO-COMPATIBILITY.md`](OPENBAO-COMPATIBILITY.md); nothing in it is a support claim until its real-server tests pass.
@@ -86,21 +87,37 @@ YubiKey. What each can serve, and which are qualified, is in [`CONFIGURATIONS.md
 
 ## 1 node or 3 nodes?
 
-Regalia KMS is designed for three nodes at three sites, and a one-node deployment is being added as a supported
-topology (regalia-kms-dx7, [design](docs/design/single-node.md)). The node count is chosen at genesis and signed into
+Regalia KMS is designed for three nodes at three sites. One node is a supported topology too
+(regalia-kms-dx7, [design](docs/design/single-node.md)). The node count is chosen at genesis and signed into
 the membership manifest; it is never inferred from how many nodes answer. Some guarantees do not exist on one node,
 and the operator acknowledges them at genesis.
 
-**Status on `main`: a one-node deployment is not built.** Built: the membership format and the genesis. Schema
-`regalia.membership/v5` carries the root-signed `topology` and validates a one-node manifest, in Python and Go
-(dx7.1, #734). The genesis is built too (dx7.2): `manifest propose --genesis` takes a required `--topology
-single-node|multi-node`, writes a v5 manifest whose thresholds come from it, and for one node prints the limits text
-and records its digest after the operator types the acknowledgement. Not built: the boot unlock, update and recovery
-paths, which do not know the profile yet. The table is the design; each row's status is in [LIMITATIONS](LIMITATIONS.md#single-node-deployments).
+**Status on `main`: the parts of a one-node deployment are built, but an installed node does not serve yet, and it has
+not run on production hardware.** Nothing sets up etcd or the daemon's connection to it at install, so an installed node
+gets no runtime lease (regalia-kms-2kmi). CI runs one node from genesis to revocation on a software TPM and a software
+token ([`e2e/one-node.py`](e2e/one-node.py)). It gets its lease there only because the test writes the daemon's two
+state files itself. What is built:
+
+- **Genesis:** `manifest propose --genesis` takes a required `--topology single-node|multi-node`. For one node it
+  prints the limits text and records its digest after the operator types the acknowledgement.
+- **Boot:** the owner's machine unlocks the disk at every boot, in the place of a peer.
+- **Serving:** the node can issue its own 30 s runtime lease, and the daemon can serve under it. This works in CI only:
+  an installed node gets no lease yet, so it does not serve.
+- **Update:** each reboot is a planned outage, with the owner present ([`KERNEL-UPDATE.md`](KERNEL-UPDATE.md)).
+- **Recovery:** from the owner's copy of the chain, checked against the audit collector
+  ([`MEMBERSHIP-RECOVERY.md`](deploy/baremetal/MEMBERSHIP-RECOVERY.md)).
+- **Revocation:** the owner alone revokes the node, and that stops the KMS.
+
+The table says what one node gives up. What is still missing, row by row, is in
+[LIMITATIONS](LIMITATIONS.md#single-node-deployments).
 
 The table is copied from [`docs/single-node-limits.md`](docs/single-node-limits.md), the text the operator
 acknowledges at genesis, and a test keeps the two equal. **supported**: the guarantee holds as on three nodes;
 **degraded**: it works, with the consequence named; **not supported**: it does not exist on one node.
+
+The table names the audit collector only for stateful operations. On one node or three, every operation, the
+stateless ones included, is refused unless a reachable audit collector acknowledges its record
+([AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1).
 
 | Feature or guarantee | 1 node | 3 nodes | Consequence with 1 node |
 |---|---|---|---|

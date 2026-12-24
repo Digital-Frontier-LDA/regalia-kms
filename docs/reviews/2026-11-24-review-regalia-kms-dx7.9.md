@@ -73,7 +73,7 @@
   - Add a test that feeds the endpoint's real output, run through the documented relabeling, into promtool.
 
 ### 3. HIGH (AC2 and D2 not met): `sign`, `unwrap` and `certificate-sign` reserve policy state and are still served
-- D2 is "every route that reserves policy or opstate state ... is refused". `internal/api/handler.go:161-170`
+- D2 is "every route that reserves policy or opstate state ... is refused". `internal/api/handler.go:161-174`
   declares sign, unwrap and certificate-sign stateless ("reserve no policy or opstate state").
 - That is not what the policy engine does. `internal/policy/policy.go:333-343` calls `engine.state.Reserve`
   on EVERY allowed evaluation, with the spend-once `Nonce`, the `DailyCaps` amounts and, for a Cosmos
