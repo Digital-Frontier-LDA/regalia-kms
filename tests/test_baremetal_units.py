@@ -237,8 +237,10 @@ class Units(unittest.TestCase):
         After= alone: systemd's own sysinit.target.wants pulls that unit into every boot. A stronger tie would stop sync with
         it, or keep sync from starting on a host that has none."""
         text = (UNITS / "regalia-sync.service").read_text()
+        # the [Unit]-section reader: systemd honours After= there alone, and an empty After= resets the list
+        self.assertIn("systemd-pcrphase.service", SealedCredentialsOpenInTheirPhase.ordered_after(text),
+                      "sync can propose a heartbeat before its key can sign")
         named = lambda key: [u for line in re.findall(r"(?m)^%s=(.*)$" % key, text) for u in line.split()]
-        self.assertIn("systemd-pcrphase.service", named("After"), "sync can propose a heartbeat before its key can sign")
         for tie in ("Wants", "Requires", "Requisite", "BindsTo", "PartOf", "Upholds"):
             self.assertNotIn("systemd-pcrphase.service", named(tie), tie)
 
