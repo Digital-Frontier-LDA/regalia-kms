@@ -109,6 +109,7 @@ ABRMD_READY_S = 15                                # a restarted daemon answers T
 ABRMD_WATCH_S = 0.5                               # how often the supervisor looks at each node's daemon
 ABRMD_AWAIT_S = ABRMD_READY_S + 10                # how long a call (tpm_of) waits for the supervisor's replacement
 PULL_INTERVAL_S = 10                              # the nodes' pull_interval: how long a sync rests between two rounds
+SYNC_LOOK_S = 5                                   # how long each question of a look at a node's sync may take (_sync_unserving)
 SYNC_START_S = 30                                 # sync_recovery_s: a sync's start on a busy runner, and its round's own TPM work
 
 
@@ -327,8 +328,8 @@ def process_began(unit):
     """When `unit`'s main process was started, on the clock of a file's mtime; None when systemd does not say (0: never).
     ExecMainStartTimestampMonotonic, in us, taken anew for each process, an automatic restart's included. CLOCK_MONOTONIC is
     this process's time.monotonic() too: no node's power cycle here restarts the machine or its systemd. An InvocationID also
-    changes at each start, but says nothing of when."""
-    said = sh("systemctl", "show", unit, "-p", "ExecMainStartTimestampMonotonic", check=False).stdout.strip()
+    changes at each start, but says nothing of when. No answer within SYNC_LOOK_S raises TimeoutExpired."""
+    said = sh("systemctl", "show", unit, "-p", "ExecMainStartTimestampMonotonic", check=False, timeout=SYNC_LOOK_S).stdout.strip()
     found = re.fullmatch(r"ExecMainStartTimestampMonotonic=([0-9]+)", said)
     if found is None or int(found.group(1)) == 0:
         return None
@@ -1494,17 +1495,22 @@ class Cluster:
         for its own sync, where it runs one (regalia-kms-b4l, _sync_recovering), and for a FRESH admission: its admission
         file serving, and both it and the lease it holds (lease.json) written after the restart answered. Its sync FIRST: a
         lone survivor or a single node takes no fresh lease for as long as that sync is gone, and its loss would never be
-        named. A node that runs sync and no admission waits for its sync only. Then the recovery counts (said once) and this
-        is False from then on."""
+        named. A node that runs sync and no admission waits for its sync only. One whose services were stopped meanwhile, and
+        not the node, waits until they run again: the admission it wrote before says nothing of the sync it will start. Then
+        the recovery counts (said once) and this is False from then on."""
         pending = self.__dict__.get("_abrmd_pending", {})
         since = pending.get(name)
         if since is None:
             return False
-        if self._sync_recovering(name) is not None:
+        runs = self._runs(name)                       # once, for the whole look: a stop() or a start() may run beside it
+        if self._sync_recovering(name, runs) is not None:
             return True
-        n, waits, runs = self.nodes[name], self.__dict__.setdefault("_abrmd_waits", {}), self._runs(name)
+        n, waits = self.nodes[name], self.__dict__.setdefault("_abrmd_waits", {})
+        if "admission" not in runs and "sync" not in runs:
+            waits[name] = "its services are stopped, and its recovery had not counted"
+            return True
         counted = "its sync serves, and it runs no admission"
-        if "admission" in runs or "sync" not in runs:
+        if "admission" in runs:
             try:
                 written = min((n.run / "admission" / "admission.json").stat().st_mtime, (n.admission / "lease.json").stat().st_mtime)
             except OSError:
@@ -1534,17 +1540,23 @@ class Cluster:
         restart = Cluster.restarts("sync")["RestartSec"]
         return int(restart.removesuffix("s")) + PULL_INTERVAL_S + 2 * 2 * node.sync.DEADLINE + SYNC_START_S
 
-    def _sync_recovering(self, name):
+    def _sync_recovering(self, name, runs=None):
         """Why node `name`'s sync does not serve yet after its tpm2-abrmd restart; None when it does, when the node runs none,
         or when no restart is pending. A loss is recorded here (_sync_lost), whatever its admission says: at once for a unit
         that has ended, and after sync_recovery_s() for one that has not served by then, whether it crash-loops, never
         listens or finishes no round. That time runs from the restart, or from the sync's own start or the last look that
-        found it serving when either is later: a lone survivor's recovery stays pending for as long as its peers are off."""
+        found it serving when either is later: a lone survivor's recovery stays pending for as long as its peers are off.
+        A question that gets no answer within SYNC_LOOK_S says that it does not serve yet. `runs`: the services the caller
+        already read (_runs)."""
         since = self.__dict__.get("_abrmd_pending", {}).get(name)
         started = self.__dict__.get("_sync_expected", {}).get(name)       # before its sync is looked at: a stop since is not a loss
-        if since is None or "sync" not in self._runs(name):
+        if since is None or "sync" not in (self._runs(name) if runs is None else runs):
             return None
-        served, unserving = self.__dict__.setdefault("_sync_served", {}), self._sync_unserving(name, since)
+        served = self.__dict__.setdefault("_sync_served", {})
+        try:
+            unserving = self._sync_unserving(name, since)
+        except subprocess.TimeoutExpired as stalled:
+            unserving = "whether %s's sync serves is not known: %s gave no answer in %d s" % (name, " ".join(stalled.cmd), stalled.timeout), False
         if unserving is None:
             served[name] = (since, time.monotonic())
             return None
@@ -1565,14 +1577,14 @@ class Cluster:
         is about to fail is still active and listening: its heartbeat watch writes its file at the end of each. Its own round,
         because that file outlives the process: one that ended after a round leaves it to the next, which has done none. The
         ports are read, not connected to: a connection would be a refused caller in the node's trail. A single-node host
-        listens on no tunnel."""
+        listens on no tunnel. Each question has SYNC_LOOK_S, and raises TimeoutExpired past it (_sync_recovering)."""
         n = self.nodes[name]
-        state = sh("systemctl", "is-active", self.unit(name, "sync"), check=False).stdout.strip()
+        state = sh("systemctl", "is-active", self.unit(name, "sync"), check=False, timeout=SYNC_LOOK_S).stdout.strip()
         if state != "active":                         # "activating": its unit waits out RestartSec= and starts it again
             return "%s's sync is not running after its broker restart (its unit is %s)" % (name, state or "unknown"), state in ("inactive", "failed")
         site = json.loads((n.dir / "etc" / "site.json").read_text())
         if site["service_mesh"] is not None:
-            listening = n.in_ns("ss", "-Hltn", check=False).stdout.split()
+            listening = n.in_ns("ss", "-Hltn", check=False, timeout=SYNC_LOOK_S).stdout.split()
             missing = [str(port) for port in (site["boot_mesh"]["unlock_port"], site["service_mesh"]["sync_port"])
                        if not any(word.endswith(":%d" % port) for word in listening)]
             if missing:
