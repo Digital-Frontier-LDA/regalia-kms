@@ -2,10 +2,16 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"syscall"
 
 	"github.com/Digital-Frontier-LDA/regalia-kms/cmd/regalia-unlock/membership"
 )
@@ -21,14 +27,25 @@ const (
 	rootDataOffset = 16 * 1024 * 1024 // both header copies and the keyslots area; the data segment starts here
 	rootDataStart  = "16777216"       // rootDataOffset as the header writes it
 	recoveryToken  = "systemd-recovery"
+
+	rootJSONSize     = "12288"    // the rest of a 16 KiB copy after its binary header
+	rootKeyslotsSize = "16744448" // from the end of the second copy to rootDataOffset
 )
+
+// rootKDFFields is what LUKS2 requires of each kind of key derivation. Which one a keyslot uses is not checked: the
+// installer's is argon2id, and unlock.py and recovery-key.sh add pbkdf2 ones.
+var rootKDFFields = map[string][]string{
+	"pbkdf2":   {"type", "salt", "hash", "iterations"},
+	"argon2i":  {"type", "salt", "time", "memory", "cpus"},
+	"argon2id": {"type", "salt", "time", "memory", "cpus"},
+}
 
 func refuseHeader(why string) error {
 	return errors.New("root volume unlock refused: LUKS2 header shape: " + why)
 }
 
 // readRootHeader reads the whole header area once and checks it. What it returns is what was checked: the caller
-// gives cryptsetup these bytes, not the disk again, so a disk that answers a second read differently gains nothing.
+// keeps these bytes for cryptsetup and the unlock client, so a disk that answers a second read differently gains nothing.
 func readRootHeader(device io.ReaderAt) ([]byte, error) {
 	header := make([]byte, rootDataOffset)
 	if _, err := io.ReadFull(io.NewSectionReader(device, 0, rootDataOffset), header); err != nil {
@@ -42,7 +59,8 @@ func readRootHeader(device io.ReaderAt) ([]byte, error) {
 
 // checkRootHeader checks EVERY valid copy, so it does not matter which one cryptsetup chooses. One copy may be torn
 // (power lost during a keyslot write): cryptsetup passes over it for the same reason. A copy this parser refuses for
-// any other reason, such as another checksum algorithm, could still be one that cryptsetup accepts: that refuses.
+// any other reason, such as another checksum algorithm, could still be one that cryptsetup accepts: that refuses. So
+// does a second copy anywhere else: header is the whole area up to the data segment, and holds every place to look.
 func checkRootHeader(header []byte) error {
 	valid := 0
 	for _, place := range []struct {
@@ -59,10 +77,20 @@ func checkRootHeader(header []byte) error {
 		if found.size != luksMinHeader { // another size puts the second copy where this did not look
 			return refuseHeader("header size is not 16 KiB")
 		}
+		if found.sequence == 0 { // the installer never writes 0; cryptsetup 2.7.5 would accept it
+			return refuseHeader("sequence number is 0")
+		}
 		if err := checkRootMetadata(found.json); err != nil {
 			return err
 		}
 		valid++
+	}
+	// When cryptsetup accepts neither copy above, it looks for a second copy wherever a larger header would put one. The
+	// image creates none, so what is there, even a broken one, was put there for cryptsetup to find.
+	for offset := int64(2 * luksMinHeader); offset <= luksMaxHeader; offset *= 2 {
+		if _, err := readLUKSHeader(bytes.NewReader(header), offset, "SKUL\xba\xbe"); !errors.Is(err, errLUKSMagic) {
+			return refuseHeader(fmt.Sprintf("there is another header copy at %d KiB", offset/1024))
+		}
 	}
 	if valid == 0 {
 		return refuseHeader("no header copy has a valid checksum")
@@ -94,24 +122,31 @@ func hasRootLabel(device io.ReaderAt) (bool, error) {
 }
 
 // checkRootMetadata names the first thing that differs, never the value found. Fields the image does not create are
-// refused, not ignored. The JSON is read strictly: with a duplicate key, or one that differs only in case or after a
-// NUL, this program and cryptsetup's C parser could read two different headers.
+// refused, not ignored, and so is the lack of one that cryptsetup requires: it would refuse the copy and look for
+// another. The JSON is read strictly: with a duplicate key, or one that differs only in case or after a NUL, this
+// program and cryptsetup's C parser could read two different headers.
 func checkRootMetadata(metadata []byte) error {
 	value, err := membership.Load(metadata, luksMinHeader)
 	root := object(value)
 	if err != nil || root == nil {
 		return refuseHeader("metadata is not one strict JSON object") // the parser's own error quotes the header
 	}
-	if !onlyFields(root, "keyslots", "tokens", "segments", "digests", "config") {
-		return refuseHeader("metadata has an unexpected field")
+	if err := checkFields("metadata", root, []string{"keyslots", "tokens", "segments", "digests", "config"}); err != nil {
+		return err
 	}
 
 	config := object(root["config"])
 	if _, found := config["requirements"]; found { // an unfinished re-encryption is one
 		return refuseHeader("config has requirements flags")
 	}
-	if !onlyFields(config, "json_size", "keyslots_size") {
-		return refuseHeader("config has an unexpected field")
+	if err := checkFields("config", config, []string{"json_size", "keyslots_size"}); err != nil {
+		return err
+	}
+	if config["json_size"] != rootJSONSize {
+		return refuseHeader("config json_size is not " + rootJSONSize)
+	}
+	if config["keyslots_size"] != rootKeyslotsSize {
+		return refuseHeader("config keyslots_size is not " + rootKeyslotsSize)
 	}
 
 	segments := object(root["segments"])
@@ -137,8 +172,8 @@ func checkRootMetadata(metadata []byte) error {
 	if segment["size"] != "dynamic" || segment["iv_tweak"] != "0" {
 		return refuseHeader("segment size or IV tweak is not the default")
 	}
-	if !onlyFields(segment, "type", "offset", "size", "iv_tweak", "encryption", "sector_size") {
-		return refuseHeader("segment has an unexpected field")
+	if err := checkFields("segment", segment, []string{"type", "offset", "size", "iv_tweak", "encryption", "sector_size"}); err != nil {
+		return err
 	}
 
 	keyslots := object(root["keyslots"])
@@ -155,9 +190,24 @@ func checkRootMetadata(metadata []byte) error {
 			return refuseHeader("keyslot key size is not 64 bytes")
 		case area["type"] != "raw" || area["encryption"] != rootCipher || area["key_size"] != rootKeyBytes:
 			return refuseHeader("keyslot area is not raw " + rootCipher + " with a 64-byte key")
-		case !onlyFields(keyslot, "type", "key_size", "priority", "af", "area", "kdf"),
-			!onlyFields(area, "type", "offset", "size", "encryption", "key_size"):
-			return refuseHeader("keyslot has an unexpected field")
+		}
+		if err := checkFields("keyslot", keyslot, []string{"type", "key_size", "af", "area", "kdf"}, "priority"); err != nil {
+			return err
+		}
+		if err := checkFields("keyslot area", area, []string{"type", "offset", "size", "encryption", "key_size"}); err != nil {
+			return err
+		}
+		if err := checkFields("keyslot af", object(keyslot["af"]), []string{"type", "stripes", "hash"}); err != nil {
+			return err
+		}
+		kdf := object(keyslot["kdf"])
+		kind, _ := kdf["type"].(string)
+		fields, known := rootKDFFields[kind]
+		if !known {
+			return refuseHeader("keyslot kdf type is not one that LUKS2 has")
+		}
+		if err := checkFields("keyslot kdf", kdf, fields); err != nil {
+			return err
 		}
 	}
 
@@ -174,15 +224,24 @@ func checkRootMetadata(metadata []byte) error {
 			return refuseHeader("digest type is not pbkdf2")
 		case len(covered) != 1 || covered[0] != "0" || !namesEvery(digest["keyslots"], keyslots):
 			return refuseHeader("digest does not cover the segment and every keyslot")
-		case !onlyFields(digest, "type", "keyslots", "segments", "hash", "iterations", "salt", "digest"):
-			return refuseHeader("digest has an unexpected field")
+		}
+		if err := checkFields("digest", digest, []string{"type", "keyslots", "segments", "hash", "iterations", "salt", "digest"}); err != nil {
+			return err
 		}
 	}
 
 	// recovery-key.sh and unlock.py write these two types; unlock.py (judge_tokens) refuses a systemd-tpm2 token too.
-	for _, value := range object(root["tokens"]) {
-		if kind := object(value)["type"]; kind != tokenType && kind != recoveryToken {
+	tokens := object(root["tokens"])
+	if tokens == nil {
+		return refuseHeader("tokens are not an object")
+	}
+	for _, value := range tokens {
+		token := object(value)
+		if kind := token["type"]; kind != tokenType && kind != recoveryToken {
 			return refuseHeader("token type is not " + tokenType + " or " + recoveryToken)
+		}
+		if token["keyslots"] == nil { // a token's other fields are its writer's, not cryptsetup's
+			return refuseHeader("token lacks a mandatory field")
 		}
 	}
 	return nil
@@ -194,14 +253,19 @@ func object(value any) map[string]any {
 	return fields
 }
 
-func onlyFields(fields map[string]any, allowed ...string) bool {
-	known := 0
-	for _, name := range allowed {
-		if _, found := fields[name]; found {
-			known++
+// checkFields requires every mandatory field, null being none, and refuses any other but the optional ones.
+func checkFields(what string, fields map[string]any, mandatory []string, optional ...string) error {
+	for _, name := range mandatory {
+		if fields[name] == nil {
+			return refuseHeader(what + " lacks a mandatory field")
 		}
 	}
-	return known == len(fields)
+	for name := range fields {
+		if !slices.Contains(mandatory, name) && !slices.Contains(optional, name) {
+			return refuseHeader(what + " has an unexpected field")
+		}
+	}
+	return nil
 }
 
 // namesEvery reports whether list holds the key of every keyslot once, and nothing else.
@@ -218,8 +282,23 @@ func namesEvery(list any, keyslots map[string]any) bool {
 	return len(seen) == len(keyslots)
 }
 
-// writeRootHeader puts the checked header where cryptsetup reads it, for root alone: it holds the keyslots, which an
-// offline guess at a passphrase starts from. One left by an attempt that was killed is replaced, never reused.
+// keepRootHeader puts the checked header where cryptsetup and the unlock client read it, for root alone: it holds the
+// keyslots, which an offline guess at a passphrase starts from. The directory is its own unit's (generator.go), which
+// removes it with what it holds before switch-root: without that unit nothing is kept, and nothing is attached.
+func keepRootHeader(header []byte, env pinEnv) error {
+	dir := filepath.Dir(env.headerPath)
+	info, err := env.lstat(dir)
+	if err != nil {
+		return fmt.Errorf("cannot keep the checked LUKS2 header: %w", err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || !info.IsDir() || info.Mode().Perm() != 0o700 || st.Uid != uint32(env.euid()) {
+		return errors.New("cannot keep the checked LUKS2 header: " + dir + " is not a directory of root's alone")
+	}
+	return writeRootHeader(env.headerPath, header)
+}
+
+// writeRootHeader writes a checked header for root alone. One left by an attempt that was killed is replaced, never
+// reused.
 func writeRootHeader(path string, header []byte) error {
 	failed := errors.New("cannot write the checked LUKS2 header to " + path)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -235,4 +314,37 @@ func writeRootHeader(path string, header []byte) error {
 		return failed
 	}
 	return nil
+}
+
+// readKeptRootHeader returns the kept copy, and refuses one that is not, byte for byte, what the pin says was read from
+// the disk and checked.
+func readKeptRootHeader(pin *rootDevicePin, env pinEnv) ([]byte, error) {
+	info, err := env.lstat(env.headerPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errRootHeaderCopy, err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || st.Uid != uint32(env.euid()) || info.Size() != rootDataOffset {
+		return nil, fmt.Errorf("%w: %s is not root's own file of the expected size", errRootHeaderCopy, env.headerPath)
+	}
+	header, err := env.readFile(env.headerPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errRootHeaderCopy, err)
+	}
+	if headerSHA256(header) != pin.HeaderSHA256 {
+		return nil, fmt.Errorf("%w: its SHA-256 is not the pinned one", errRootHeaderCopy)
+	}
+	uuid, err := readLUKS2HeaderUUID(bytes.NewReader(header))
+	if err != nil {
+		return nil, err
+	}
+	if uuid != pin.LUKSUUID {
+		return nil, fmt.Errorf("%w: the header copy's UUID is %s, want %s", errRootLUKSUUIDMismatch, uuid, pin.LUKSUUID)
+	}
+	return header, nil
+}
+
+func headerSHA256(header []byte) string {
+	sum := sha256.Sum256(header)
+	return hex.EncodeToString(sum[:])
 }
