@@ -6,9 +6,10 @@ for the UKI); it refuses, by its own extracted check, a UKI whose usrhash is not
 and it writes the manifest its extracted writer writes, with the sha256 of every file and the usrhash. Nothing it
 makes may be mistaken for a production image or key: every file carries TEST in its name, the manifest is marked
 test_only and names the TEST certificates, and no option builds another variant. The staging run sheet's own
-pinned steps are held the same way, against their text: the TEST lockout authorization made and escrowed before the
-day, the TPM lockout policy set and verified before any further reboot, and the hand-run recount, which gives its
-lock back itself and whose lock the operator checks before the sync starts again."""
+pinned steps are held the same way, against their text: the day-1 install command, which passes the set's marker
+and the staging word, the TEST lockout authorization made and escrowed before the day, the TPM lockout policy
+set and verified before any further reboot, and the hand-run recount, which gives its lock back itself and whose
+lock the operator checks before the sync starts again."""
 import hashlib
 import json
 import os
@@ -391,6 +392,51 @@ class TheManifest(unittest.TestCase):
         self.assertIn("is not a TEST certificate", proc.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
 
+    def test_it_accepts_a_test_cn_after_an_escaped_backslash(self):
+        self.fill(subject="/CN=TEST %s key/O=staging\\\\/")
+        manifest = self.manifest_of()
+        for role in self.ROLES:
+            subject = manifest["test_certificates"]["keys/TEST-%s.crt" % role]
+            self.assertTrue(subject.startswith("O=staging\\\\,CN=TEST %s key" % role), subject)
+        self.fill(subject="/CN=TEST %s key, not for production/O=staging\\\\/")
+        manifest = self.manifest_of()
+        for role in self.ROLES:
+            subject = manifest["test_certificates"]["keys/TEST-%s.crt" % role]
+            self.assertEqual(subject, "O=staging\\\\,CN=TEST %s key\\, not for production" % role)
+
+    def test_it_refuses_a_test_cn_hidden_behind_an_escaped_comma(self):
+        for subject in ("/CN=regalia-kms %s key/O=regalia,CN=TEST key/",
+                        "/CN=regalia-kms %s key/O=staging\\\\,CN=TEST key/"):
+            with self.subTest(subject=subject):
+                if os.path.exists(os.path.join(self.out, "TEST-manifest.json")):
+                    os.unlink(os.path.join(self.out, "TEST-manifest.json"))
+                self.fill(subject=subject)
+                proc = self.write()
+                self.assertNotEqual(proc.returncode, 0, "a non-TEST CN with an escaped comma inside O= got a TEST manifest")
+                self.assertIn("is not a TEST certificate", proc.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
+
+    def test_it_judges_every_cn_of_a_subject_that_carries_two(self):
+        # the RFC 2253 subject shows the CNs in the reverse of -subj's order: the one given first here is the second one
+        # read. The two are kept apart: as one literal, the subject reads as a credential to the secret scanner
+        # (.gitleaks.toml: compose, never allowlist)
+        production, second = "/CN=regalia-kms %s key", ",CN=TEST key"
+        for ends, shown in (("/", ""), ("\\\\/", "\\\\")):     # ... and an escaped backslash before the comma still separates them
+            with self.subTest(ends=ends):
+                self.fill(subject="/CN=TEST key" + production + ends)
+                manifest = self.manifest_of()
+                for role in self.ROLES:
+                    self.assertEqual(manifest["test_certificates"]["keys/TEST-%s.crt" % role], production[1:] % role + shown + second)
+                os.unlink(os.path.join(self.out, "TEST-manifest.json"))
+        # the word rule is the same for each CN: TESTNET is not TEST, and a comma escaped into a value starts no second CN
+        for subject in ("/CN=TESTNET key" + production + "/", production + second + "/"):
+            with self.subTest(subject=subject):
+                self.fill(subject=subject)
+                proc = self.write()
+                self.assertNotEqual(proc.returncode, 0, "a certificate with no CN that says TEST got a TEST manifest")
+                self.assertIn("is not a TEST certificate", proc.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.out, "TEST-manifest.json")))
+
 
 class TheOutCheck(unittest.TestCase):
     """The script's --out check, extracted and run on made-up paths: a missing directory is accepted (the
@@ -450,7 +496,8 @@ def flat(passage):
 
 
 class TheRunSheet(unittest.TestCase):
-    """deploy/baremetal/STAGING-RUN.md's pinned steps (regalia-kms-dx7.15): the TEST lockout authorization made and
+    """deploy/baremetal/STAGING-RUN.md's pinned steps (regalia-kms-dx7.15): the day-1 install command, which
+    passes the set's marker and the staging word (regalia-kms-kk0p), the TEST lockout authorization made and
     escrowed before the day, the TPM lockout policy set and verified before any further reboot (dx7.15.1), and the
     hand-run recount, which gives its lock back and whose lock the operator checks before the sync starts (dx7.15.2).
     Each is pinned to its section, its commands, its values and its STOP; the values and the refusals are compared
@@ -509,6 +556,18 @@ class TheRunSheet(unittest.TestCase):
             order.append(self.sheet.find("\n" + heading))
             self.assertNotEqual(order[-1], -1, "the sheet lost %r" % heading)
         self.assertEqual(order, sorted(order), "the sections moved out of order")
+
+    def test_the_install_command_passes_the_staging_word_and_the_sets_marker(self):
+        # the TEST set installs only with --staging, and the set's marker (--manifest) is a required input:
+        # the sheet's day-1 command must carry both, or the installer refuses the set before anything is
+        # written and the staging day stops there
+        step = self.section("**2.4 Install", "**2.5 Stage")
+        snippets = [snippet for snippet in re.findall(r"(?ms)^`{3}sh\n(.*?)^`{3}$", step) if "install-host.sh" in snippet]
+        self.assertEqual(len(snippets), 1, "the sheet's 2.4 must hold the one install command, and only it")
+        command = flat(" ".join(snippets))
+        self.assertIn("--staging", command, "the sheet's install command has no --staging: the marker would refuse the TEST set")
+        self.assertIn("--manifest", command, "the sheet's install command has no --manifest: a required input")
+        self.assertIn("TEST-manifest.json", command, "the sheet's --manifest does not name the set's own marker")
 
     def test_the_authorization_is_generated_in_the_form_the_script_takes(self):
         step = self.escrow_step()
