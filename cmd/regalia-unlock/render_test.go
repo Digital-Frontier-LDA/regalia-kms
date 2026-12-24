@@ -75,6 +75,7 @@ type renderFixture struct {
 	tpm          vectorNV
 	tpmFail      bool
 	slept        time.Duration
+	spent        time.Duration // what requests of the TPM took (tpmretry_test.go)
 	devices      map[string]bool
 }
 
