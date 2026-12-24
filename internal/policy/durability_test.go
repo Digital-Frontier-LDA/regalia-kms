@@ -57,6 +57,7 @@ func TestTruncatedJournalIsDetectedRatherThanResettingQuota(t *testing.T) {
 
 // A REWRITTEN JOURNAL OF THE SAME LENGTH IS ALSO A ROLLBACK. Swapping the history for a different
 // one that happens to be as long must not pass either.
+// spec: policy-state-journal/rewritten-journal-is-refused-at-open
 func TestRewrittenJournalOfEqualLengthIsDetected(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.jsonl")
 	state, err := OpenFileState(path)
@@ -94,6 +95,9 @@ func TestRewrittenJournalOfEqualLengthIsDetected(t *testing.T) {
 	if err == nil {
 		_ = reopened.Close()
 		t.Fatal("a journal swapped for a different history of the same length reopened")
+	}
+	if !strings.Contains(err.Error(), "policy state journal does not match its recorded history") {
+		t.Fatalf("error does not name the cause: %v", err)
 	}
 }
 
