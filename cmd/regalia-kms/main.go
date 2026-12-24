@@ -883,6 +883,7 @@ func fenceRunner(settings config.Config, registryDigest string, base operations.
 // progress notification every stateProgressEvery, so a quiet store still confirms itself well inside a lease.
 const (
 	stateProgressEvery = 5 * time.Second
+	statePublishEvery  = stateProgressEvery
 	stateRetry         = time.Second
 	stateDialTimeout   = 5 * time.Second
 )
@@ -912,7 +913,7 @@ func watchOperationalState(ctx context.Context, settings config.Config) (*opstat
 	if err := key.Publish(settings.SessionKeyDir); err != nil {
 		return nil, nil, nil, fmt.Errorf("operational state: %w", err)
 	}
-	publisher, err := opstate.NewPublisher(settings.OperationalStateDir, bootID, stateProgressEvery)
+	publisher, err := opstate.NewPublisher(settings.OperationalStateDir, bootID, statePublishEvery)
 	if err != nil {
 		return nil, nil, nil, err
 	}
