@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,9 @@ import (
 )
 
 const testOtherUUID = "11111111-2222-4333-8444-555555555555"
+
+// testHeaderPin is the pin's last line, for tests that need a well-formed one.
+const testHeaderPin = "header_sha256=abababababababababababababababababababababababababababababababab\n"
 
 func writeSysfsFile(t *testing.T, path, content string) {
 	t.Helper()
@@ -86,6 +91,7 @@ func newBlockPinFixture(t *testing.T, image []byte, diskseq string, partition bo
 	realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 	var out, diag bytes.Buffer
 	env := realPinEnv(pinPath, &out, &diag)
+	keepHeaderDir(t, env)
 	env.sysfsRoot = sysfsRoot
 	env.evalSymlinks = func(path string) (string, error) {
 		switch path {
@@ -428,13 +434,15 @@ func TestReadRootDevicePinRejectsLegacyOrMalformedPin(t *testing.T) {
 	})
 
 	cases := map[string]string{
-		"4-field missing diskseq":   "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\nluks_uuid=" + testRootUUID + "\n",
-		"4-field missing luks_uuid": "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\n",
-		"diskseq zero":              "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=0\nluks_uuid=" + testRootUUID + "\n",
-		"diskseq leading zero":      "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=01\nluks_uuid=" + testRootUUID + "\n",
-		"diskseq alpha":             "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=abc\nluks_uuid=" + testRootUUID + "\n",
-		"invalid luks_uuid":         "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=not-a-uuid\n",
-		"uppercase luks_uuid":       "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=" + strings.ToUpper(testRootUUID) + "\n",
+		"missing diskseq":       "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\nluks_uuid=" + testRootUUID + "\n" + testHeaderPin,
+		"missing luks_uuid":     "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\n" + testHeaderPin,
+		"diskseq zero":          "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=0\nluks_uuid=" + testRootUUID + "\n" + testHeaderPin,
+		"diskseq leading zero":  "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=01\nluks_uuid=" + testRootUUID + "\n" + testHeaderPin,
+		"diskseq alpha":         "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=abc\nluks_uuid=" + testRootUUID + "\n" + testHeaderPin,
+		"invalid luks_uuid":     "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=not-a-uuid\n" + testHeaderPin,
+		"uppercase luks_uuid":   "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=" + strings.ToUpper(testRootUUID) + "\n" + testHeaderPin,
+		"missing header_sha256": "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=" + testRootUUID + "\n",
+		"short header_sha256":   "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=" + testRootUUID + "\nheader_sha256=abab\n",
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -450,7 +458,7 @@ func TestReadRootDevicePinRejectsLegacyOrMalformedPin(t *testing.T) {
 
 	t.Run("luks_uuid disagrees with expected device", func(t *testing.T) {
 		_, _, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
-		content := "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=" + testOtherUUID + "\n"
+		content := "device=" + testRootDevice + "\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=" + testOtherUUID + "\n" + testHeaderPin
 		if err := os.WriteFile(env.pinPath, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -503,13 +511,16 @@ func TestRootPinRefusesLUKS2HeaderUUIDMismatch(t *testing.T) {
 		}
 	})
 
-	t.Run("header UUID changes after pin before attach", func(t *testing.T) {
-		_, realNode, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
-		if _, err := pinRootDevice(testRootDevice, env); err != nil {
-			t.Fatalf("pinRootDevice failed: %v", err)
+	t.Run("the checked bytes carry another UUID than the pin", func(t *testing.T) {
+		other := headerArea(rootImageWithUUIDs(t, testOtherUUID, testOtherUUID))
+		_, _, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
+		if err := os.WriteFile(env.headerPath, other, 0o600); err != nil {
+			t.Fatal(err)
 		}
-		writeRootDisk(t, realNode, rootImageWithUUIDs(t, testOtherUUID, testOtherUUID))
-
+		pin := fmt.Sprintf("device=%s\nrealpath=/dev/vda6\nrdev=254:6\ndiskseq=7\nluks_uuid=%s\nheader_sha256=%x\n", testRootDevice, testRootUUID, sha256.Sum256(other))
+		if err := os.WriteFile(env.pinPath, []byte(pin), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		var cmds [][]string
 		env.runCmd = func(args ...string) error {
 			cmds = append(cmds, append([]string(nil), args...))
@@ -521,15 +532,17 @@ func TestRootPinRefusesLUKS2HeaderUUIDMismatch(t *testing.T) {
 		if len(cmds) != 0 {
 			t.Fatalf("expected zero cryptsetup invocations on UUID mismatch, got %v", cmds)
 		}
+		if f, _, err := openRootDeviceForAgent(testRootDevice, env.pinPath, env); !errors.Is(err, errRootLUKSUUIDMismatch) || f != nil {
+			t.Fatalf("expected no header and errRootLUKSUUIDMismatch, got f=%v err=%v", f, err)
+		}
 	})
 
-	t.Run("openRootDeviceForAgent refuses diskseq change and UUID mismatch", func(t *testing.T) {
-		_, realNode, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
+	t.Run("openRootDeviceForAgent refuses a diskseq change", func(t *testing.T) {
+		_, _, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
 		if _, err := pinRootDevice(testRootDevice, env); err != nil {
 			t.Fatalf("pinRootDevice failed: %v", err)
 		}
 
-		// Diskseq changed.
 		writeSysfsFile(t, filepath.Join(env.sysfsRoot, "dev", "block", "254:6", "diskseq"), "8\n")
 		if f, _, err := openRootDeviceForAgent(testRootDevice, env.pinPath, env); !errors.Is(err, errRootDiskseqMismatch) || f != nil {
 			if f != nil {
@@ -537,15 +550,139 @@ func TestRootPinRefusesLUKS2HeaderUUIDMismatch(t *testing.T) {
 			}
 			t.Fatalf("expected nil file and errRootDiskseqMismatch, got f=%v err=%v", f, err)
 		}
-
-		// Restore diskseq, swap header UUID.
-		writeSysfsFile(t, filepath.Join(env.sysfsRoot, "dev", "block", "254:6", "diskseq"), "7\n")
-		writeRootDisk(t, realNode, rootImageWithUUIDs(t, testOtherUUID, testOtherUUID))
-		if f, _, err := openRootDeviceForAgent(testRootDevice, env.pinPath, env); !errors.Is(err, errRootLUKSUUIDMismatch) || f != nil {
-			if f != nil {
-				f.Close()
-			}
-			t.Fatalf("expected nil file and errRootLUKSUUIDMismatch, got f=%v err=%v", f, err)
-		}
 	})
+}
+
+// clientPathEpoch is the path epoch the unlock client would ask birch under, from the header it is given.
+func clientPathEpoch(env pinEnv) (uint64, error) {
+	source, _, err := openRootDeviceForAgent(testRootDevice, env.pinPath, env)
+	if err != nil {
+		return 0, err
+	}
+	defer source.Close()
+	paths, skipped, err := pathTokens(source, "alder")
+	if err != nil {
+		return 0, err
+	}
+	if len(paths["birch"]) != 1 {
+		return 0, fmt.Errorf("birch has %d paths, skipped %q", len(paths["birch"]), skipped)
+	}
+	return paths["birch"][0].PathEpoch, nil
+}
+
+func rootImageAtPathEpoch(t *testing.T, epoch int) []byte {
+	t.Helper()
+	metadata := rootMetadata(t)
+	at(metadata, "tokens", "1")["path_epoch"] = epoch
+	return rootImage(metadata)
+}
+
+func TestTheClientReadsItsTokensFromTheCheckedCopyNotTheDisk(t *testing.T) {
+	_, realNode, env, _, _ := newBlockPinFixture(t, rootImageAtPathEpoch(t, 3), "7", false)
+	if _, err := pinRootDevice(testRootDevice, env); err != nil {
+		t.Fatal(err)
+	}
+	writeRootDisk(t, realNode, rootImageAtPathEpoch(t, 9)) // the disk's tokens change once the header was checked
+	if epoch, err := clientPathEpoch(env); err != nil || epoch != 3 {
+		t.Fatalf("the client's path epoch is %d (%v), want 3, the checked copy's", epoch, err)
+	}
+}
+
+// The copy stands for the disk only while it holds the bytes the pin unit read from it. Attach and the client refuse any
+// other, here one with a token the disk does not have.
+func TestAHeaderCopyThatDiffersFromTheDiskIsRefused(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, path string){
+		"another token": func(t *testing.T, path string) {
+			if err := os.WriteFile(path, headerArea(rootImageAtPathEpoch(t, 9)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"cut short": func(t *testing.T, path string) {
+			if err := os.WriteFile(path, rootImage(rootMetadata(t)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"readable by others": func(t *testing.T, path string) {
+			if err := os.WriteFile(path, headerArea(rootImage(rootMetadata(t))), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"missing": func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
+			if _, err := pinRootDevice(testRootDevice, env); err != nil {
+				t.Fatal(err)
+			}
+			change(t, env.headerPath)
+			env.runCmd = func(args ...string) error {
+				t.Errorf("cryptsetup was called: %v", args)
+				return nil
+			}
+			if epoch, err := clientPathEpoch(env); err == nil {
+				t.Errorf("the client used it (path epoch %d)", epoch)
+			}
+			if err := attachPinnedRootDevice(testRootDevice, env); err == nil {
+				t.Error("the attach used it")
+			}
+		})
+	}
+}
+
+func TestThePinIsMadeOnlyWithACheckedCopyInRootsOwnDirectory(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, env *pinEnv){
+		"no directory": func(t *testing.T, env *pinEnv) {
+			env.headerPath = filepath.Join(filepath.Dir(env.headerPath), "absent", "header")
+		},
+		"a directory others can read": func(t *testing.T, env *pinEnv) {
+			if err := os.Chmod(filepath.Dir(env.headerPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, env, _, _ := newBlockPinFixture(t, rootImage(rootMetadata(t)), "7", false)
+			change(t, &env)
+			if _, err := pinRootDevice(testRootDevice, env); err == nil {
+				t.Error("the disk was pinned")
+			}
+			if _, err := os.Lstat(env.pinPath); !os.IsNotExist(err) {
+				t.Errorf("a pin was left (%v)", err)
+			}
+		})
+	}
+}
+
+// The header is refused by the unit that pins the disk. The console must still say which disk that was, and that nothing
+// is mapped: it is all an operator, or a boot test, has to go by.
+func TestARefusedHeaderNamesItsDiskAndLeavesNothing(t *testing.T) {
+	null := rootMetadata(t)
+	at(null, "segments", "0")["encryption"] = "cipher_null-ecb"
+	_, _, env, out, _ := newBlockPinFixture(t, rootImage(null), "7", false)
+	if _, err := pinRootDevice(testRootDevice, env); err == nil || !strings.Contains(err.Error(), "segment cipher") {
+		t.Fatalf("the header was not refused by the pin: %v", err)
+	}
+	if want := "regalia-unlock: pinned root device " + testRootDevice + " -> /dev/vda6 (254:6)"; !strings.Contains(out.String(), want) {
+		t.Errorf("the console does not name the disk: %q", out)
+	}
+	for _, path := range []string{env.pinPath, env.headerPath} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("%s was left (%v)", filepath.Base(path), err)
+		}
+	}
+
+	var said, diag bytes.Buffer
+	if code := runPinRootDevice([]string{"-pin-root-device", testRootDevice}, &said, &diag); code != 1 {
+		t.Fatalf("a disk that is not there was pinned: %d", code)
+	}
+	if !strings.Contains(diag.String(), "regalia-unlock: root mapping /dev/mapper/root=") {
+		t.Errorf("the refusal does not say the mapping's state: %q", diag.String())
+	}
 }

@@ -27,6 +27,7 @@ func newLabelledHost(t *testing.T, image []byte) *labelledHost {
 	h := &labelledHost{t: t, root: root, diag: &bytes.Buffer{}, nodes: map[string]string{}}
 	var out bytes.Buffer
 	h.env = realPinEnv(filepath.Join(root, "regalia-root-device"), &out, h.diag)
+	keepHeaderDir(t, h.env)
 	h.env.sysfsRoot = filepath.Join(root, "sys")
 	h.env.evalSymlinks = func(path string) (string, error) {
 		switch path {
@@ -39,7 +40,7 @@ func newLabelledHost(t *testing.T, image []byte) *labelledHost {
 	}
 	pinned := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 	h.env.stat = func(path string) (os.FileInfo, error) {
-		if path == "/dev/vda6" {
+		if path == "/dev/vda6" || path == "/dev/block/254:6" {
 			return pinned, nil
 		}
 		return nil, os.ErrNotExist
@@ -96,10 +97,7 @@ func TestThePreGenesisLabelIsRefusedBeforeAttachForAHeaderOfAnotherShape(t *test
 	null := rootMetadata(t)
 	at(null, "segments", "0")["encryption"] = "cipher_null-ecb"
 	h := newLabelledHost(t, rootImage(null))
-	if _, err := pinRootDevice(testLabelDevice, h.env); err != nil {
-		t.Fatalf("the label could not be pinned: %v", err)
-	}
-	err := attachPinnedRootDevice(testLabelDevice, h.env)
+	err := pinThenAttach(testLabelDevice, h.env)
 	if err == nil || !strings.Contains(err.Error(), "root volume unlock refused: LUKS2 header shape: segment cipher") {
 		t.Fatalf("a null-cipher volume with the label was not refused by its cipher: %v", err)
 	}
@@ -123,11 +121,12 @@ func TestThePreGenesisLabelIsAttachedByItsPinFromTheCheckedCopy(t *testing.T) {
 	attached := 0
 	h.env.runCmd = func(args ...string) error {
 		attached++
-		want := []string{"attach", "root", "/dev/block/254:6", "none", cryptsetupOptions + ",header=" + h.env.headerPath}
+		given := givenHeader(args)
+		want := []string{"attach", "root", "/dev/block/254:6", "none", cryptsetupOptions + ",header=" + given}
 		if strings.Join(args, " ") != strings.Join(want, " ") {
 			t.Errorf("cryptsetup was called with %q, want %q", args, want)
 		}
-		if got, err := os.ReadFile(h.env.headerPath); err != nil || !bytes.HasPrefix(got, image) || len(got) != testHeaderArea {
+		if got, err := os.ReadFile(given); err != nil || !bytes.HasPrefix(got, image) || len(got) != testHeaderArea {
 			t.Errorf("the header copy is not the header that was checked (%v)", err)
 		}
 		return nil

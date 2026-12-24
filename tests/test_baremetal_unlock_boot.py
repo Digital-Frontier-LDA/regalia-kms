@@ -4483,8 +4483,8 @@ class OnQemu(tub.OnSwtpm):
         boot_pin = root_pin(said)
         self.assertIsNotNone(boot_pin, "boot 7b-real: missing live REGALIA-E2E-ROOT-PIN")
         self.assertTrue(boot_pin["diskseq"].isdigit() and int(boot_pin["diskseq"]) > 0, boot_pin)
-        self.assertEqual({k: v for k, v in boot_pin.items() if k != "diskseq"},
-                         {k: v for k, v in real_pin.items() if k != "diskseq"})
+        self.assertEqual({k: v for k, v in boot_pin.items() if k not in ("diskseq", "header_sha256")},   # any change of the
+                         {k: v for k, v in real_pin.items() if k not in ("diskseq", "header_sha256")})   # header changes its hash
         slaves = root_slaves(said)
         self.assertIsNotNone(slaves, "missing live REGALIA-E2E-ROOT-SLAVES line")
         self.assertEqual(slaves["slaves"], [(real_slave_name, real_pin["rdev"])])

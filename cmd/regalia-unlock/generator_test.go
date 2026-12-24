@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -170,8 +171,9 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 	}
 	agentDropin := string(agentDropinRaw)
 	for _, want := range []string{
-		"Wants=" + testRootDeviceUnit + " " + pinRootDeviceUnitName,
-		"After=" + testRootDeviceUnit + " " + pinRootDeviceUnitName,
+		"Wants=" + testRootDeviceUnit + "\n",
+		"Requires=" + pinRootDeviceUnitName + "\n",
+		"After=" + testRootDeviceUnit + " " + pinRootDeviceUnitName + "\n",
 		"Environment=" + rootDevicePinEnvVar + "=" + rootDevicePinPath,
 	} {
 		if !strings.Contains(agentDropin, want) {
@@ -226,6 +228,86 @@ func TestGeneratorValidSiteWritesUUIDUnitInEarlyDirC1C2(t *testing.T) {
 				t.Errorf("%s drop-in missing %q:\n%s", mountUnit, want, string(mountDropin))
 			}
 		}
+	}
+}
+
+// unitValues is every word a unit file gives for one key, over all its lines.
+func unitValues(t *testing.T, earlyDir, name, key string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(earlyDir, name))
+	if err != nil {
+		t.Fatalf("missing generated file: %v", err)
+	}
+	var values []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if value, found := strings.CutPrefix(line, key+"="); found {
+			values = append(values, strings.Fields(value)...)
+		}
+	}
+	return values
+}
+
+// Attach and the client use the header copy that the pin unit checked. If that unit refuses, neither may start: with
+// Wants= the client did, and could ask a peer for a disk that was about to be refused.
+func TestAttachAndTheClientRequireTheUnitThatChecksTheHeader(t *testing.T) {
+	earlyDir := t.TempDir()
+	if err := writeAttachUnit(earlyDir, newTestGeneratorEnv(t, t.TempDir(), ioDiscardWriter{}), testRootDevice, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"systemd-cryptsetup@root.service", "regalia-unlock.service.d/50-root-device.conf"} {
+		for _, key := range []string{"Requires", "After"} {
+			if values := unitValues(t, earlyDir, name, key); !slices.Contains(values, "regalia-root-device.service") {
+				t.Errorf("%s: %s=%v does not name the unit that checks the header", name, key, values)
+			}
+		}
+	}
+}
+
+// The header copy holds the keyslots, so it must be gone before the root filesystem takes over. Its unit is stopped for
+// that. systemd carries a stop along Requires=, and the mount of /var requires the verification, which requires the
+// attach, which requires the pin: so nothing there may require the copy's unit, or be stopped with it, or switch-root
+// would unmount /var and close the volume.
+func TestTheHeaderCopyIsKeptForTheInitrdAndEndsBeforeSwitchRoot(t *testing.T) {
+	const keeper = "regalia-root-header.service"
+	if path := realPinEnv(rootDevicePinPath, ioDiscardWriter{}, ioDiscardWriter{}).headerPath; filepath.Dir(path) != "/run/regalia-root-header" {
+		t.Errorf("the copy is %s, outside its unit's directory", path)
+	}
+	for _, device := range []string{testRootDevice, testLabelDevice} {
+		t.Run(device, func(t *testing.T) {
+			earlyDir := t.TempDir()
+			if err := writeAttachUnit(earlyDir, newTestGeneratorEnv(t, t.TempDir(), ioDiscardWriter{}), device, device == testLabelDevice); err != nil {
+				t.Fatal(err)
+			}
+			for key, want := range map[string]string{
+				"Type":                 "oneshot",
+				"RemainAfterExit":      "yes",
+				"RuntimeDirectory":     "regalia-root-header",
+				"RuntimeDirectoryMode": "0700",
+				"Conflicts":            "initrd-switch-root.target shutdown.target",
+				"Before":               "initrd-switch-root.target shutdown.target",
+			} {
+				if got := strings.Join(unitValues(t, earlyDir, keeper, key), " "); got != want {
+					t.Errorf("%s: %s=%s, want %s", keeper, key, got, want)
+				}
+			}
+			for _, key := range []string{"Wants", "After"} {
+				if values := unitValues(t, earlyDir, pinRootDeviceUnitName, key); !slices.Contains(values, keeper) {
+					t.Errorf("the pin unit's %s=%v does not name %s", key, values, keeper)
+				}
+			}
+			chain := []string{pinRootDeviceUnitName, cryptsetupRootUnitName, verifyRootUnitName,
+				"sysroot-var.mount.d/50-regalia-root-verify.conf", "var.mount.d/50-regalia-root-verify.conf"}
+			for _, name := range chain {
+				for _, key := range []string{"Requires", "Requisite", "BindsTo", "PartOf"} {
+					if slices.Contains(unitValues(t, earlyDir, name, key), keeper) {
+						t.Errorf("%s would be stopped with the header copy (%s=)", name, key)
+					}
+				}
+				if slices.Contains(unitValues(t, earlyDir, name, "Conflicts"), "initrd-switch-root.target") {
+					t.Errorf("%s is stopped at switch-root, and /var with it", name)
+				}
+			}
+		})
 	}
 }
 
@@ -655,6 +737,7 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 
 	var out, diag bytes.Buffer
 	env := realPinEnv(pinPath, &out, &diag)
+	keepHeaderDir(t, env)
 	env.requireBlock = false
 	env.sysfsRoot = sysfsRoot
 	env.evalSymlinks = func(path string) (string, error) {
@@ -714,7 +797,7 @@ func TestPinnedRootDeviceIdentitySharedBetweenCryptsetupAndAgent(t *testing.T) {
 		t.Fatalf("missing attach diagnostic: %s", diag.String())
 	}
 
-	// Agent opens the exact same pinned backing disk and derives its request ID from it.
+	// Agent is given the pinned disk's checked header and derives its request ID from the same disk.
 	f, effective, err := openRootDeviceForAgent(testRootDevice, pinPath, env)
 	if err != nil {
 		t.Fatalf("openRootDeviceForAgent failed: %v", err)
@@ -770,6 +853,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 
 	var out, diag bytes.Buffer
 	env := realPinEnv(pinPath, &out, &diag)
+	keepHeaderDir(t, env)
 	env.sysfsRoot = sysfsRoot
 	env.evalSymlinks = func(path string) (string, error) {
 		switch path {
@@ -820,7 +904,7 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 		t.Fatalf("expected cryptsetup attach on /dev/block/254:6, got %v", cmds)
 	}
 
-	// The agent opens /dev/block/254:6 and derives its ask-password request ID from it.
+	// The agent opens no disk: it reads the checked copy, and derives its ask-password request ID from /dev/block/254:6.
 	openedPaths = nil
 	f, effective, err := openRootDeviceForAgent(testRootDevice, pinPath, env)
 	if err != nil {
@@ -830,8 +914,8 @@ func TestAttachPinnedRootDeviceUsesDevBlockAndRefusesSlaveMismatch(t *testing.T)
 	if effective != "/dev/block/254:6" {
 		t.Fatalf("effective = %q, want /dev/block/254:6", effective)
 	}
-	if len(openedPaths) != 1 || openedPaths[0] != "/dev/block/254:6" {
-		t.Fatalf("agent opened %v, want [/dev/block/254:6]", openedPaths)
+	if len(openedPaths) != 0 {
+		t.Fatalf("agent opened %v, want no disk", openedPaths)
 	}
 	if got := askpass.RequestID(effective); got != "cryptsetup:/dev/block/254:6" {
 		t.Fatalf("askpass.RequestID = %q, want cryptsetup:/dev/block/254:6", got)
@@ -880,6 +964,7 @@ func TestAttachPinnedRootDeviceRefusesDiskAppearingBetweenCheckAndAttach(t *test
 	symlinkTarget := "/dev/vda6"
 	var out, diag bytes.Buffer
 	env := realPinEnv(pinPath, &out, &diag)
+	keepHeaderDir(t, env)
 	env.sysfsRoot = sysfsRoot
 	env.evalSymlinks = func(path string) (string, error) {
 		switch path {
@@ -972,6 +1057,7 @@ func TestAttachAndVerifyFatalDetachOnFailure(t *testing.T) {
 
 	var out, diag bytes.Buffer
 	env := realPinEnv(pinPath, &out, &diag)
+	keepHeaderDir(t, env)
 	env.sysfsRoot = sysfsRoot
 	env.evalSymlinks = func(path string) (string, error) {
 		switch path {
@@ -1050,6 +1136,7 @@ func TestVerifyPinnedRootDeviceG2MissingUnreadableMalformedPinStillDetaches(t *t
 		realBlockInfo := blockFileInfo{name: "vda6", stat: syscall.Stat_t{Rdev: (254 << 8) | 6}}
 		var out, diag bytes.Buffer
 		env := realPinEnv(pinPath, &out, &diag)
+		keepHeaderDir(t, env)
 		env.sysfsRoot = sysfsRoot
 		env.evalSymlinks = func(path string) (string, error) {
 			switch path {

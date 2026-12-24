@@ -1073,7 +1073,7 @@ class Units(unittest.TestCase):
         self.assertEqual([v for k, v in service if k == "LoadCredential"], [])
         self.assertEqual((values["CapabilityBoundingSet"], values["NoNewPrivileges"], values["ProtectSystem"]), ("", "yes", "strict"))
         self.assertEqual(values["RestrictAddressFamilies"], "AF_UNIX AF_INET AF_INET6")
-        self.assertEqual((values["DevicePolicy"], sorted(v for k, v in service if k == "DeviceAllow")), ("closed", ["/dev/tpmrm0 rw", "block-* r"]))
+        self.assertEqual((values["DevicePolicy"], sorted(v for k, v in service if k == "DeviceAllow")), ("closed", ["/dev/tpmrm0 rw"]))   # no disk: it reads the checked copy of the header
         for forbidden in ("User", "Restart", "EnvironmentFile", "Environment"):
             self.assertNotIn(forbidden, values)
 
@@ -1506,7 +1506,9 @@ class OnSwtpm(unittest.TestCase):
         os.mkdir(installed[2])
         config, local = self.d + "/unlock.json", self.d + "/local"
         with open(installed[2] + "/e2e.conf", "w") as f:
-            f.write("[Service]\nExecCondition=\nExecCondition=%s -consumer-check unlock\n"
+            # (a device allowance the shipped unit does not have: no unit here pins the disk and keeps a checked copy of its
+            # header, so the client reads the volume's header itself)
+            f.write("[Service]\nExecCondition=\nExecCondition=%s -consumer-check unlock\nDeviceAllow=block-* r\n"
                     "ExecStart=\nExecStart=%s -config %s/unlock.json -tpm unix:%s/%s -request %s -volume /dev/mapper/%s\n"
                     "LoadCredentialEncrypted=\nLoadCredential=\nLoadCredential=%s:%s\n"
                     "BindReadOnlyPaths=%s:%s\nBindReadOnlyPaths=%s:%s\n"
