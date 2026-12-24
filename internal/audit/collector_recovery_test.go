@@ -364,6 +364,54 @@ func TestAnUnfinishedRecoveryIsNotOrdinaryLag(t *testing.T) {
 	}
 }
 
+// AN UNFINISHED RECOVERY NAMES THE WAY ON: the same file while the collector stands where that file still finishes it, and a
+// new request once it does not. An alarm is raised for events our mark says it confirmed, unless the owner signed for that loss.
+func TestAnUnfinishedRecoveryNamesTheFileOrANewRequest(t *testing.T) {
+	digests := RecordDigests{Registry: "r", Policy: "p", RBAC: "b"}
+	const signed = 2 // of a journal of 3; the authorization is event 4
+	for _, row := range []struct {
+		name         string
+		marked, held int
+		sameFile     bool
+		alarms       int
+	}{
+		{"at the signed position", 3, 2, true, 0},
+		{"part of it was sent", 3, 3, true, 0},
+		{"below the signed position", 3, 1, false, 1},
+		{"below the signed position, at our mark", 1, 1, false, 0},
+		{"it confirmed the authorization and holds it", 4, 4, true, 0},
+		{"it confirmed the authorization and lost it", 4, 3, false, 1},
+		{"it confirmed the authorization and lost everything", 4, 0, false, 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			path, _ := reconcileJournal(t, 3)
+			statement := json.RawMessage(fmt.Sprintf(`{"recovery":{"collector_sequence":%d}}`, signed))
+			if err := AuthorizeCollectorRecovery(path, digests, statement); err != nil {
+				t.Fatal(err)
+			}
+			events, err := Verify(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			markShipped(t, path, events, row.marked, "")
+			collector := &scriptedCollector{held: events[:row.held:row.held]}
+			err = ReconcileContinuity(t.Context(), path, collector, "sitea")
+			if err == nil || !strings.Contains(err.Error(), "authorized at event 4 and is not finished") {
+				t.Fatalf("got %v, want the refusal of an unfinished recovery", err)
+			}
+			if same := strings.Contains(err.Error(), "again with the same signed file"); same != row.sameFile {
+				t.Errorf("the refusal says to run the same file again: %v, want %v: %v", same, row.sameFile, err)
+			}
+			if request := strings.Contains(err.Error(), "-collector-recovery-request"); request == row.sameFile || errors.Is(err, ErrCollectorLostAgain) == row.sameFile {
+				t.Errorf("the refusal names a new request: %v, want %v: %v", request, !row.sameFile, err)
+			}
+			if len(collector.alarms) != row.alarms {
+				t.Errorf("%d alarms, want %d: %v", len(collector.alarms), row.alarms, collector.alarms)
+			}
+		})
+	}
+}
+
 // WHATEVER FOLLOWS THE AUTHORIZATION, the recovery is unfinished until collector-recovered does: a record another offline
 // command adds does not turn it into ordinary lag, and does not stop it from being finished.
 func TestLaterRecordsDoNotLiftAnUnfinishedRecovery(t *testing.T) {

@@ -180,11 +180,12 @@ event a collector acknowledged (the journal's `.shipped` mark), **C** the collec
 | `collector holds nothing for this stream` | C = 0: a new collector, or one that lost everything | the owner step, below |
 | `a mark ahead of the collector` | C < M: the collector lost events it had confirmed, or the mark was forged | the owner step, below |
 | `the client certificate changed` | the daemon has a new certificate and the collector still files its events under the old one | the hand-over, below. **Never the owner step** |
-| `a collector recovery was authorized at event … and is not finished` | the owner step was interrupted | step 5 again, with the same file |
+| `a collector recovery was authorized at event … and is not finished` | the owner step was interrupted | step 5 again, with the same file. If the refusal also says `it lost events again`, that file no longer finishes it: the owner step again, from step 2 |
 | `does not match what this site already shipped` | the two hold different histories. It names the first difference, if the collector gives receipts | an incident: nothing is sent, and no statement lifts it |
 | `the host holds less history than it already shipped` | C > N: this host's journal is the older one | an incident: find the journal that was replaced |
 
-Where the collector lost confirmed events, or the certificate changed, the daemon also raises an alarm at the collector.
+Where the collector lost confirmed events, or the certificate changed, the daemon also raises an alarm at the collector. It
+raises none for an interrupted owner step that the same file can still finish: the owner signed for that loss.
 
 **The certificate changed.** The daemon ships under its own TLS certificate (`tls_certificate_path`), so a renewed one needs
 the same hand-over as the shippers' ([README.md](README.md), "Rotating the audit client certificate"), before the daemon

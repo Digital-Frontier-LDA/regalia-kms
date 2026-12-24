@@ -56,6 +56,8 @@ const ownerStep = "Nothing was sent. If the collector's operator confirms the lo
 // A collector that lost events it had confirmed (it ends before our .shipped mark) also gets an
 // alarm, which reaches its operator although this daemon does not start. The way forward from
 // there, and from an empty collector, is the owner's signed statement (collector_recovery.go).
+// While a recorded statement can still finish its recovery there is no alarm: the owner signed
+// for that loss.
 func ReconcileContinuity(ctx context.Context, journalPath string, sink Sink, site string) error {
 	positioned, ok := sink.(PositionedSink)
 	if !ok {
@@ -94,7 +96,13 @@ func reconcilePositions(ctx context.Context, sink PositionedSink, events []Event
 	case lost && certificateChanged(sink, shipped):
 		refusal = errCertificateChanged(sink, shipped, head)
 	case unfinished:
-		return fmt.Errorf("a collector recovery was authorized at event %d and is not finished (the collector holds %d): run regalia-kms -recover-collector again with the same signed file, whose content is also in that event", authorization.Sequence, head)
+		// The floor the owner step holds the same file to, so the advice is the one it will take.
+		position := CollectorPosition{JournalSequence: sequenceOf(events), ShippedSequence: shipped.Sequence, CollectorSequence: head}
+		lostAgain := RequireRecoveryFloor(position, events)
+		if lostAgain == nil {
+			return fmt.Errorf("a collector recovery was authorized at event %d and is not finished (the collector holds %d): run regalia-kms -recover-collector again with the same signed file, whose content is also in that event", authorization.Sequence, head)
+		}
+		refusal = fmt.Errorf("a collector recovery was authorized at event %d and is not finished, and the same signed file no longer finishes it: %w. %s", authorization.Sequence, lostAgain, ownerStep)
 	case lost && head > 0:
 		refusal = fmt.Errorf("local shipped mark records sequence %d but the collector committed only through %d — a mark ahead of the collector means that it lost events it had confirmed, or that the mark was forged. %s", shipped.Sequence, head, ownerStep)
 	case head == 0:

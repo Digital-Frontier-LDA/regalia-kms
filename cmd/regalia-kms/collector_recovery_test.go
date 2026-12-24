@@ -298,11 +298,17 @@ func signedByP256(t *testing.T, party string, key *ecdsa.PrivateKey, statement m
 
 func (site *recoverySite) recoverAt(t *testing.T, signed map[string]any, now time.Time) error {
 	t.Helper()
+	return site.recoverSaying(t, signed, now, io.Discard)
+}
+
+// recoverSaying is recoverAt with what the command prints.
+func (site *recoverySite) recoverSaying(t *testing.T, signed map[string]any, now time.Time, out io.Writer) error {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "signed.json")
 	if err := os.WriteFile(path, membership.Canonical(signed), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return recoverCollector(t.Context(), site.settings, path, startupDigests, func() time.Time { return now }, io.Discard)
+	return recoverCollector(t.Context(), site.settings, path, startupDigests, func() time.Time { return now }, out)
 }
 
 func (site *recoverySite) recover(t *testing.T, signed map[string]any) error {
@@ -536,8 +542,12 @@ func TestAnEmptyCollectorNeedsTheOwner(t *testing.T) {
 			site.recovered(t, before, signed)
 			// The same file again: everything is recorded and held, so it changes nothing.
 			standing := site.standing(t)
-			if err := site.recover(t, signed); err != nil {
+			var said bytes.Buffer
+			if err := site.recoverSaying(t, signed, time.Now(), &said); err != nil {
 				t.Fatalf("the finished recovery, run again: %v", err)
+			}
+			if !strings.Contains(said.String(), "there is nothing left to send") || strings.Contains(said.String(), "going on from event") {
+				t.Fatalf("the finished recovery, run again, says %q", said.String())
 			}
 			if site.standing(t) != standing {
 				t.Fatal("the finished recovery, run again, changed something")
@@ -1064,6 +1074,60 @@ func TestACollectorThatLosesEventsDuringTheRecoveryIsNotFilledAgain(t *testing.T
 			}
 			site.recoveryRefused(t, "it lost events again", signed)
 			before := site.events(t)
+			again := signedBy(site.owner, site.statement(t))
+			if err := site.recover(t, again); err != nil {
+				t.Fatalf("a new statement for the later loss was refused: %v", err)
+			}
+			site.recovered(t, before, again)
+		})
+	}
+}
+
+// A COLLECTOR THAT LOSES EVENTS WHILE THE RECOVERY IS UNFINISHED, after it confirmed the authorization: the daemon's start no
+// longer names the same file, which would be refused, but a new request, and it tells the collector's operator.
+func TestALossDuringAnUnfinishedRecoveryNeedsANewRequest(t *testing.T) {
+	const history = 4
+	for _, held := range []int{0, history} {
+		t.Run(fmt.Sprintf("down to %d", held), func(t *testing.T) {
+			site := newRecoverySite(t, "membership-v5.json")
+			site.local(t, history)
+			signed := signedBy(site.owner, site.statement(t))
+			// A journal that others may read is not appended to: collector-recovered is not written.
+			var gate interceptor = func(_ http.ResponseWriter, request *http.Request) bool {
+				if request.URL.Path != "/v1/events" {
+					return false
+				}
+				if event, err := eventIn(request); err == nil && event.Sequence == history+1 {
+					if err := os.Chmod(site.settings.AuditJournalPath, 0o644); err != nil {
+						t.Error(err)
+					}
+				}
+				return false
+			}
+			site.intercept.Store(&gate)
+			err := site.recover(t, signed)
+			site.takeAll()
+			if !errors.Is(err, errCollectorRecoveryUnfinished) {
+				t.Fatalf("got %v, want an unfinished recovery", err)
+			}
+			if err := os.Chmod(site.settings.AuditJournalPath, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := site.events(t)
+			if mark := site.mark(t); len(before) != history+1 || mark.Sequence != history+1 {
+				t.Fatalf("the journal holds %d events and the .shipped mark is at %d, want the authorization at %d and confirmed", len(before), mark.Sequence, history+1)
+			}
+			site.startRefused(t, "again with the same signed file")
+			if alarms := site.alarms(t); alarms != "" {
+				t.Fatalf("alarms for a collector that lost nothing: %s", alarms)
+			}
+
+			site.restoreCollector(t, before[:held])
+			site.startRefused(t, "the same signed file no longer finishes it")
+			if alarms := site.alarms(t); !strings.Contains(alarms, "this host's mark records event 5 as acknowledged") {
+				t.Fatalf("the refusal raised no alarm at the collector: %q", alarms)
+			}
+			site.recoveryRefused(t, "it lost events again", signed)
 			again := signedBy(site.owner, site.statement(t))
 			if err := site.recover(t, again); err != nil {
 				t.Fatalf("a new statement for the later loss was refused: %v", err)

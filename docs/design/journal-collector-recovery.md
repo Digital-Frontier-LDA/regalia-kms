@@ -49,7 +49,7 @@ acknowledgement: an ordinary outage or crash always leaves M <= C.
 | **Client certificate changed**: C < M, and the mark was written under another certificate | Refuse, at start and in the owner step. Alarm | Both fingerprints and the hand-over |
 | **Chains differ**: our event C has another hash | Refuse. Send nothing | `the collector reports they first differ at event K: ours <hash>, the collector's <hash>`, or `they differ at or before event C` |
 | **Collector ahead**: C > N | Refuse | `the local journal ends at N`, C, and whether they agree at N, if the collector says |
-| **Owner step begun, not finished** | Refuse | Run the same command again |
+| **Owner step begun, not finished** | Refuse. Alarm if C < M and the signed file no longer finishes it (the floor, below) | Run the same command again, or, below the floor, the command to make a new request |
 | **Journal empty**, collector empty | Start: a new stream | The normal start |
 | **Journal empty**, collector not | Refuse: the "ahead" case with N = 0 | As "ahead" |
 
@@ -167,9 +167,11 @@ over this history. That the key is the owner's takes the membership chain and th
 **If it is interrupted**, run the same command with the same file.
 - It resumes only if that very statement is the journal's last authorization, the owner's signature still verifies, and
   the collector holds an exact point of our chain, at or after the floor. The certificate stays pinned.
-- **The floor** is the signed C until the collector has confirmed the authorization, and from then on everything it has
-  confirmed. A collector that ends lower lost something else, and that needs a new statement. So a finished statement
-  is spent: run again while the collector holds everything it changes nothing, and after any later loss it is refused.
+- **The floor** is the signed C until `.shipped` records that the collector confirmed the authorization, and from then on
+  what `.shipped` records. Once `collector-recovered` is written, it is at least the event before that one. If the command
+  stops after the collector confirmed the authorization and before `.shipped` says so, the floor is still the signed C. A
+  collector that ends lower lost something else, and that needs a new statement. So a finished statement is spent: run
+  again while the collector holds everything it changes nothing, and after any later loss it is refused.
 - The hour limits writing the authorization, not finishing the sending.
 - `.shipped` does not move during the sending. The daemon refuses to start while an authorization has no
   `collector-recovered` after it, so one event sent cannot turn the case into ordinary catch-up. Other records may follow
@@ -196,7 +198,7 @@ Each uses the real sink over mutual TLS and this repository's collector unless i
 | Empty | refused without a statement; with one, both histories above start, and the signature verifies from the collector's copy |
 | Certificate changed | refused and names the hand-over; starts after it. Also when the old stream is ahead of the journal: refused before the hand-over and, as "ahead", after it |
 | Bad statement | one row per signed field changed; signed for C = 0 and used at 5, and the reverse; a node's key; a former owner key; a P-256 owner key (accepted); a node that does not count; time window edges; replayed; daemon running; wrong user; no policy journal; no chain; corrupt journal or mark. Nothing changes on either side |
-| Interrupted | after the record, mid-way, after N+1 with and without the collector's confirmation, before N+2 is sent; expired in between; the collector's certificate changed during the sending; the collector lost events during the sending; a Cosmos sequence recovery's record after the authorization; the `.high-water` write failed for either record, then the same file again, or the daemon's start |
+| Interrupted | after the record, mid-way, after N+1 with and without the collector's confirmation, before N+2 is sent; expired in between; the collector's certificate changed during the sending; the collector lost events during the sending; it lost some before `collector-recovered` was written, and the start asks for a new request and raises an alarm; a Cosmos sequence recovery's record after the authorization; the `.high-water` write failed for either record, then the same file again, or the daemon's start |
 | After a recovery | `.shipped` at N+2; the same file again changes nothing, and is refused once the collector lost any event, N+2 alone included; a rolled-back policy journal is still refused |
 | The owner's tool | refused on a node; wrong typed line; a card that is not the owner's, before any PIN; `--pin-env` outside tests |
 

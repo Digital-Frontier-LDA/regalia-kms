@@ -188,9 +188,10 @@ func LastCollectorAuthorization(events []Event) (authorization Event, finished, 
 }
 
 // RequireRecoveryFloor refuses to go on with a recorded recovery when the collector ends before its floor: the position
-// the owner signed or, once the collector confirmed the authorization, everything it confirmed since. That is our mark,
-// and collector-recovered is written only after every event before it was confirmed. A collector that ends lower lost
-// something the owner did not sign for. The position and the events are one ReadCollectorPosition's.
+// the owner signed or, once our .shipped mark records that the collector confirmed the authorization, that mark. In a
+// finished recovery it is at least the event before collector-recovered, which is written only after every event before it
+// was confirmed. A collector that ends lower lost something the owner did not sign for. The position and the events are of
+// one reading.
 func RequireRecoveryFloor(position CollectorPosition, events []Event) error {
 	authorization, finished, ok := LastCollectorAuthorization(events)
 	if !ok {

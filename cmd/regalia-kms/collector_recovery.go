@@ -239,12 +239,16 @@ func recoverCollector(ctx context.Context, settings config.Config, signedPath st
 		return err
 	}
 	content := membership.Canonical(signed)
-	authorization, _, ok := audit.LastCollectorAuthorization(events)
+	authorization, finished, ok := audit.LastCollectorAuthorization(events)
 	if ok && sameDocument(authorization.Detail, content) {
 		if err := requireResumable(statement, authorization, position, events); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "this statement is already recorded, at event %d: going on from event %d\n", authorization.Sequence, position.CollectorSequence+1)
+		if finished && position.CollectorSequence == position.JournalSequence {
+			fmt.Fprintf(out, "this statement is already recorded, at event %d, and its recovery is finished: there is nothing left to send\n", authorization.Sequence)
+		} else {
+			fmt.Fprintf(out, "this statement is already recorded, at event %d: going on from event %d\n", authorization.Sequence, position.CollectorSequence+1)
+		}
 	} else {
 		if !position.OwnerStepNeeded() {
 			return fmt.Errorf("the collector holds %d of %d events and lost none it confirmed: no statement is needed, start the daemon", position.CollectorSequence, position.JournalSequence)
@@ -394,7 +398,8 @@ func sameDocument(recorded json.RawMessage, content []byte) bool {
 
 // requireResumable holds a recorded recovery to its own record: the statement signed exactly the history before it, and
 // the collector stands on our chain (ReadCollectorPosition), no earlier than where the owner was told it stood, or than
-// what it confirmed since (RequireRecoveryFloor). So a finished one is spent as soon as the collector loses an event.
+// what our mark says it confirmed since (RequireRecoveryFloor). So a finished one is spent as soon as the collector loses an
+// event.
 func requireResumable(statement map[string]any, authorization audit.Event, position audit.CollectorPosition, events []audit.Event) error {
 	if statement["journal_sequence"] != any(decimal(authorization.Sequence-1)) || statement["journal_hash"] != any(authorization.PreviousHash) {
 		return errors.New("the recorded statement was not signed over the history before it")
