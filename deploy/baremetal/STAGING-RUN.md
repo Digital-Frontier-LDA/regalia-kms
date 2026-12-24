@@ -98,11 +98,11 @@ python3 gpgv curl dpkg-deb` plus `python3-cryptography` (`build-initrd.sh:119-12
 toolchain `go.mod` pins (`build-rootfs.sh:120`; the builders take it from your PATH before they reset their own,
 or from `--go`), and for the UKI itself `ukify`, `systemd-measure`, `sbsign`, `sbverify`, `openssl`, `python3`
 and `python3-cryptography` (the tool set of `deploy/baremetal/uki.py`, `uki.py:211`; the e2e loop,
-`e2e/uki-build.sh:43-45`).
+`e2e/uki-build.sh:44-46`).
 *Duration:* 15 min to provision. *STOP:* a required tool is missing.
 
 **1.3 The TEST root key.** The initrd trusts a membership root (`build-initrd.sh`'s `--root-key`, its header).
-For a TEST build, derive one the way the QEMU job does (`e2e/unlock-boot-qemu.sh:174-175`):
+For a TEST build, derive one the way the QEMU job does (`e2e/unlock-boot-qemu.sh:176-177`):
 
 ```sh
 mkdir -p ~/staging-build   # the build's own files, OUTSIDE the checkout: the builders refuse a dirty tree
@@ -414,7 +414,7 @@ images against `TEST-rootfs-build.json`, every verity block, and the UKI's `usrh
 (`install-host.sh:260`, `264-327`) — then holds the five inputs to the marker's digests
 (`install-host.sh:408-410`) — and only then asks, at the console: the disk serial (twice, because `--wipe`), and
 the **installer passphrase for the /var volume, typed twice by the owner, at least 12 characters**
-(`install-host.sh:464-467`). It is the slot the recovery key later replaces (README section 3, "The recovery
+(`install-host.sh:464-469`). It is the slot the recovery key later replaces (README section 3, "The recovery
 key"). The owner alone types it; no one else sees or records it.
 *Expected:* `marker: the set says a TEST (test_only True), as its manifest says`, then
 `binding: the set's five install inputs are the files its marker's digests name`, then
@@ -698,7 +698,7 @@ systemctl restart regalia-kms
 
 and confirm the mode: `grep '^regalia-kms (' /sys/kernel/security/apparmor/profiles` prints
 `regalia-kms (enforce)` — the profile's NAME, not the file name: it carries a name and no attachment path
-(`deploy/baremetal/apparmor/usr.sbin.regalia-kms:49`; the e2e's own check, `e2e/lib/boot-guest/e2e-report:271`;
+(`deploy/baremetal/apparmor/usr.sbin.regalia-kms:49`; the e2e's own check, `e2e/lib/boot-guest/e2e-report:272`;
 this section's journal pattern already greps the name) (the image holds the `apparmor` package, not
 `apparmor-utils`, so there is no `aa-status`); the measured control is `kms_apparmor_enforced`, enforce mode
 only (README:261, `os_probe.py`).
@@ -850,7 +850,7 @@ hardware acceptance** (this run records the gap; it does not fix it). *Duration:
 if so, record exactly what `/proc/modules` and the inventory each say).
 
 **3.7 PCRs.** `tpm2_pcrread sha256:11` **[the tpm2 tools, as the repository's own TPM runs use them,
-`e2e/uki-build.sh:267-271`]** and compare with the signed record's `pcr11.system` (`TEST-staging.signed.json`; the
+`e2e/uki-build.sh:272-273`]** and compare with the signed record's `pcr11.system` (`TEST-staging.signed.json`; the
 QEMU boots hold the running PCR 11 to the build record's value, `e2e/unlock-boot-qemu.sh` boot 1). Record the
 values privately. *Duration:* 2 min. *STOP:* PCR 11 differs from the record — the host is not booting the
 signed UKI as built.
