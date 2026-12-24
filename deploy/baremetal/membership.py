@@ -95,20 +95,27 @@ three-node cluster in an outage, not a one-node cluster):
 Schema v6 (regalia-kms-8uuc): v5's fields and, on every node that is not RETIRED or REVOKED_STOLEN, `root_volume`: which
 LUKS2 volume is the node's root, as the volume's own header states it. A UUID alone can be given to any disk.
   * {"schema": "regalia.root-volume/v1", "uuid": <lowercase>, "digest": {"type", "hash", "iterations", "salt", "digest"},
-    "segment": {"type", "offset", "size", "iv_tweak", "encryption", "sector_size"}}. `digest` is the header's digest of the
-    volume key, which no other key matches; `segment` says how the data is encrypted, and has the one value the installer
-    makes and the initrd opens (ROOT_SEGMENT), so that nobody signs a volume in the clear. What a header may change in
-    ordinary use (keyslots, tokens, the label) is left out.
+    "segment": {"type", "offset", "size", "iv_tweak", "encryption", "sector_size"}}. `digest` is THIS HEADER'S digest of
+    the volume key, under the header's own salt: no other key matches it, and the same key under another salt has another
+    digest. `segment` says how the data is encrypted, and has the one value the installer makes and the initrd opens
+    (ROOT_SEGMENT), so that nobody signs a volume in the clear. What a header may change in ordinary use (keyslots,
+    tokens, the label) is left out.
   * It is an identity like the others: only the root sets or changes it (a replaced or reinstalled disk is a new epoch),
-    a tombstone keeps it, and a node retired before v6 is given none.
+    a tombstone keeps it, and a node retired before v6, or by the very manifest that moves the chain to v6, is given none.
+    THE CONSEQUENCE: no manifest then records that node's disk, and the rule below does not refuse it under a new node ID.
+    Retire a node after the move to v6, not before it nor in it, where there is a choice.
   * ITS UUID AND ITS DIGEST ARE EACH UNIQUE, across every node and tombstone: a volume that shares either one with
-    another is refused, whatever else differs. So a disk that outlives its node's TPM or board cannot be enrolled under the new node ID: the
-    new node is reinstalled, which makes a new volume key, and its files are restored.
-  * The manifest records the volume. Nothing here compares it with a disk.
-Each manifest is
-validated under the schema it names, so a chain that starts at v1 and moves to v2 verifies from epoch 1.
-The schema only moves forward, and only in a ROOT-signed manifest: v1 may be followed by v1 or v2, v2
-only by v2, and a revocation key cannot change it. A first manifest may be either.
+    another is refused, whatever else differs. So where a disk outlives its node's TPM or board, this header's volume
+    cannot be enrolled under the new node ID: the new node is reinstalled, which makes a new volume key, and its files are
+    restored.
+    THE LIMIT: the rule sees the header, not the data. Whoever holds the volume key can write another header for the same
+    data, with a new salt and a new UUID, and to the rule that is another volume. Nor does a manifest keep the volume a
+    node in service had before the root changed it. In both cases only the root can sign the new values.
+  * The manifest records the volume. Nothing here compares it with a disk, and until enrolment does, enrolment refuses a
+    manifest that names one for its host (enrol.check_manifest).
+Each manifest is validated under the schema it names, so a chain that starts at v1 and moves on verifies from epoch 1.
+The schema only moves forward (SCHEMAS, in order: a manifest's is the one before it or a later one), and only in a
+ROOT-signed manifest: neither a revocation key nor a quorum changes it. A first manifest may be of any schema.
 
 Transition rules (accept(current, candidate)):
   * the epoch rises by exactly one and prev_digest is the digest of the current manifest: a strict hash
@@ -786,8 +793,8 @@ def validate(manifest):
     require(isinstance(manifest, dict), "manifest must be an object")
     require(manifest.get("schema") in SCHEMAS, "schema must be %s" % " or ".join(SCHEMAS))
     sixth = manifest["schema"] == SCHEMA_V6                                 # v6 is v5 and each node's root_volume
-    fourth = manifest["schema"] in QUORUM_SCHEMAS                           # v5 is v4 and its topology
-    fifth = manifest["schema"] in TOPOLOGY_SCHEMAS
+    fourth = manifest["schema"] in QUORUM_SCHEMAS                           # v4 to v6: the nodes and the owner sign
+    fifth = manifest["schema"] in TOPOLOGY_SCHEMAS                          # v5 and v6: v4 and its topology
     second = manifest["schema"] in (SCHEMA_V2, SCHEMA_V3) + QUORUM_SCHEMAS  # v3 to v6 have v2's fields
     single = fifth and isinstance(manifest.get("topology"), dict) and manifest["topology"].get("profile") == SINGLE_NODE
     exact(manifest, V5_SINGLE_MANIFEST_KEYS if single else V5_MANIFEST_KEYS if fifth else V4_MANIFEST_KEYS if fourth else V2_MANIFEST_KEYS
@@ -945,6 +952,12 @@ def _restrictive(current, candidate, signer="revocation"):
 TERMINAL = ("RETIRED", "REVOKED_STOLEN")
 
 
+def _field_at_issue(entry, before):
+    """The field a refusal names when a tombstone's fields are not the ones it had: root_volume if it came or went, else
+    ssh_host_pub, whose text is recorded in the vectors of the schemas before v6 (a signing_key at issue has it too)."""
+    return "root_volume" if ("root_volume" in entry) != ("root_volume" in before) else "ssh_host_pub"
+
+
 def _tombstones(current, candidate):
     """No node ever leaves the manifest, and retirement is terminal, for EVERY signer, the root included.
     A node can only be retired, never removed. A node that is RETIRED or REVOKED_STOLEN
@@ -953,7 +966,7 @@ def _tombstones(current, candidate):
     moves from RETIRED to REVOKED_STOLEN. With the tombstone always present, validate()'s
     uniqueness rule refuses any reuse of its EK, AK, WireGuard keys, SSH host key, root volume, HSM serials or
     node ID, for ever. An entry that is, or becomes, a tombstone has exactly the FIELDS it had: a node retired
-    under v1 is never given an ssh_host_pub, and one retired under v2 never loses it."""
+    under v1 is never given an ssh_host_pub, and one retired under v2 never loses it; root_volume likewise, from v6."""
     old, new = validate(current), validate(candidate)
     for nid, node in old.items():
         if node["state"] not in TERMINAL:
@@ -964,15 +977,15 @@ def _tombstones(current, candidate):
             # the same step would leave the real ones free and protect the substitutes for ever.
             if new[nid]["state"] in TERMINAL:
                 require(set(new[nid]) == set(node), "tombstone: %s becomes %s and its fields cannot change in the same manifest "
-                        "(ssh_host_pub is neither added nor dropped)" % (nid, new[nid]["state"]))
+                        "(%s is neither added nor dropped)" % (nid, new[nid]["state"], _field_at_issue(new[nid], node)))
                 for k in identity_keys(node) + ("hsm_serials",):
                     require(new[nid][k] == node[k], "tombstone: %s becomes %s and its %s cannot change in the same manifest"
                             % (nid, new[nid]["state"], k))
             continue
         require(nid in new, "tombstone: %s is %s and must stay in every later manifest (its identities are never reused)"
                 % (nid, node["state"]))
-        require(set(new[nid]) == set(node), "tombstone: %s is %s and its fields cannot change (ssh_host_pub is neither added "
-                "nor dropped)" % (nid, node["state"]))
+        require(set(new[nid]) == set(node), "tombstone: %s is %s and its fields cannot change (%s is neither added nor dropped)"
+                % (nid, node["state"], _field_at_issue(new[nid], node)))
         for k in identity_keys(node) + ("hsm_serials",):
             require(new[nid][k] == node[k], "tombstone: %s is %s and its %s cannot change" % (nid, node["state"], k))
         require(new[nid]["state"] == node["state"] or (node["state"], new[nid]["state"]) == ("RETIRED", "REVOKED_STOLEN"),

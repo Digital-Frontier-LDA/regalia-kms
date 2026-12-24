@@ -856,6 +856,9 @@ def enrolled_measurements(root, document, site_cred, chain, signed_record, *, li
     node_id = record["node_id"]
     require(set(accepted) == {node_id} and len(accepted[node_id]["accepted"]) == 1,
             "the TEST bootstrap measurements must name only this enrolled node, with one set")
+    # as enrol.check_manifest does (regalia-kms-8uuc): nothing here reads the live disk's header, so a wrong one would pass
+    require("root_volume" not in membership.validate(tip)[node_id], "the genesis names a root_volume for %s, and its comparison with "
+            "this host's disk is not built yet: finalize a regalia.membership/v5 genesis" % node_id)
     current = accepted[node_id]["accepted"][0]
     site_file = "regalia.site.cred"
     site_only = espcreds.record({site_file: site_cred})

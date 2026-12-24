@@ -749,7 +749,7 @@ class TheRunSheet(unittest.TestCase):
                                  ("recount.py", 268, "given = _give_back(counter.lock_path)"),
                                  ("recount.py", 80, "the counter's lock could not be given back"),
                                  ("recount.py", 85, "chown -h --reference="),
-                                 ("membership.py", 389, "os.O_CREAT"),
+                                 ("membership.py", 396, "os.O_CREAT"),
                                  ("MEMBERSHIP-RECOVERY.md", 345, "exit status 4 means the"),
                                  ("units/regalia-sync.service", 21, "User=regalia-sync"),
                                  ("units/regalia-sync.service", 29, "StateDirectory=regalia-sync"),
@@ -760,10 +760,10 @@ class TheRunSheet(unittest.TestCase):
         for gone in ("recount.py:156", "recount.py:213"):
             self.assertNotIn(gone, limit, "the pre-hand-back citation %s is back" % gone)
         membership = text(os.path.join(REPO, "deploy", "baremetal", "membership.py")).splitlines()
-        self.assertIn("membership.py:361-366", limit, "the limit lost the give-back's own file check")
-        self.assertIn("O_NOFOLLOW", membership[360], "membership.py:361 says something else")
-        self.assertIn("stat.S_ISREG(held.st_mode) and held.st_nlink == 1", membership[365],
-                      "membership.py:366 says something else")
+        self.assertIn("membership.py:368-373", limit, "the limit lost the give-back's own file check")
+        self.assertIn("O_NOFOLLOW", membership[367], "membership.py:368 says something else")
+        self.assertIn("stat.S_ISREG(held.st_mode) and held.st_nlink == 1", membership[372],
+                      "membership.py:373 says something else")
 
 
 if __name__ == "__main__":

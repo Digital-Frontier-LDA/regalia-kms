@@ -161,7 +161,7 @@ func Validate(value any) (map[string]map[string]any, error) {
 	if schemaIndex(schema) < 0 {
 		return nil, refuse("schema must be %s", strings.Join(schemas, " or "))
 	}
-	fourth := quorumSchema(schema) // v5 is v4 and its topology
+	fourth := quorumSchema(schema) // v4 to v6: the nodes and the owner sign
 	fifth := topologySchema(schema)
 	second := schema == SchemaV2 || schema == SchemaV3 || fourth // v3 to v6 have v2's fields
 	keys, nodeKeySet := manifestKeys, nodeKeys
@@ -570,6 +570,15 @@ func sortedIDs(nodes map[string]map[string]any) []string {
 	return ids
 }
 
+// fieldAtIssue is membership._field_at_issue: the field a refusal names when a tombstone's fields are not the ones it had.
+func fieldAtIssue(entry, before map[string]any) string {
+	_, has := entry["root_volume"]
+	if _, had := before["root_volume"]; has != had {
+		return "root_volume"
+	}
+	return "ssh_host_pub"
+}
+
 // tombstones is membership._tombstones: no node leaves, and retirement is terminal, for every signer.
 func tombstones(current, candidate map[string]any) error {
 	old, err := Validate(current)
@@ -591,7 +600,7 @@ func tombstones(current, candidate map[string]any) error {
 			if terminal[next["state"].(string)] {
 				if !sameKeys(next, node) {
 					return refuse("tombstone: %s becomes %s and its fields cannot change in the same manifest "+
-						"(ssh_host_pub is neither added nor dropped)", id, next["state"])
+						"(%s is neither added nor dropped)", id, next["state"], fieldAtIssue(next, node))
 				}
 				for _, key := range append(append([]string(nil), identityKeysOf(node)...), "hsm_serials") {
 					if !equal(next[key], node[key]) {
@@ -605,7 +614,7 @@ func tombstones(current, candidate map[string]any) error {
 			return refuse("tombstone: %s is %s and must stay in every later manifest (its identities are never reused)", id, state)
 		}
 		if !sameKeys(next, node) {
-			return refuse("tombstone: %s is %s and its fields cannot change (ssh_host_pub is neither added nor dropped)", id, state)
+			return refuse("tombstone: %s is %s and its fields cannot change (%s is neither added nor dropped)", id, state, fieldAtIssue(next, node))
 		}
 		for _, key := range append(append([]string(nil), identityKeysOf(node)...), "hsm_serials") {
 			if !equal(next[key], node[key]) {

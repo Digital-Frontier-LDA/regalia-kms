@@ -11,6 +11,11 @@ import (
 // that is not a tombstone, root_volume: which LUKS2 volume is the node's root, by its UUID, its header's digest of the
 // volume key and its data segment's parameters. Only the root sets or changes it, a tombstone keeps it, and its UUID and
 // its digest are each on one node only. Nothing here compares it with a disk.
+//
+// What that does not cover: a node retired before v6, or by the manifest that moves the chain to v6, has no root_volume,
+// so nothing refuses its disk under a new node ID. And the rule sees this header's volume, not its data: whoever holds
+// the volume key can write another header for the same data, with a new salt and a new UUID, and that is another volume
+// to the rule. In both cases only the root can sign the new entry.
 
 const (
 	SchemaV6            = "regalia.membership/v6"

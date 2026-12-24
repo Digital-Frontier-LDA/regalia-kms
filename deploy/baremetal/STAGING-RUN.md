@@ -35,7 +35,7 @@ From section 1, one directory (the script's `--out`), checked by its own `TEST-c
 people: no production code reads them. What the production path itself refuses:
 
 - **An image the root did not approve.** Enrolment seals nothing to an image whose PCR 11 and three signing keys are
-  not in the root-signed measurements (`enrol.py:2174-2184`); a peer gives no disk share for a quote outside the
+  not in the root-signed measurements (`enrol.py:2178-2188`); a peer gives no disk share for a quote outside the
   approved sets (`attest.py:614-626`); an update stops on a host running an unapproved image (`update.py:89-92`);
   and the host probe fails an unapproved usrhash (`os_probe.py:1292-1294`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
@@ -926,8 +926,8 @@ host-specific value (serials, addresses, PCRs, the machine ID, the digests of se
   `/var/lib/regalia-sync/heartbeat-counter.lock` (the sync's state directory, `regalia-sync.service:29`;
   the lock the counter takes, `node.py:765`; the e2e's own unit writes the same path,
   `e2e/node-units-systemd.py:505`) and its nature: a regular file, not a link, with one name
-  (`membership.py:361-366`, the check the give-back itself makes); an absent lock is acceptable — the
-  sync's own take of it (`membership.py:389`) makes it, owned by the sync. The check is made however the
+  (`membership.py:368-373`, the check the give-back itself makes); an absent lock is acceptable — the
+  sync's own take of it (`membership.py:396`) makes it, owned by the sync. The check is made however the
   recount ended, a killed or abnormally ended run included: the plan takes the lock (`recount.py:191`,
   `heartbeat.py:247`) and gives it back before the phrase is asked for (`recount.py:194`), and the run
   gives it back again at the end, whatever the outcome of the replacement (`recount.py:268`) — a run
