@@ -330,6 +330,47 @@ func TestTheHeaderCopyIsKeptForTheInitrdAndEndsBeforeSwitchRoot(t *testing.T) {
 	}
 }
 
+// Switch-root isolates initrd-switch-root.target. That start pulls in initrd-fs.target, /var's mount and the units it
+// requires down to the pin unit, whose Wants= asks for a start of the header copy's unit, in the transaction that is to
+// stop it. With Conflicts= in the copy's unit alone systemd is bound to neither job, and drops one by the order of a hash
+// table with a random key: in some boots the unit, and the keyslots in its directory, stayed. With Conflicts= in the
+// target the stop is binding and always wins.
+func TestSwitchRootItselfStopsTheHeaderCopysUnit(t *testing.T) {
+	const dropin = "initrd-switch-root.target.d/50-regalia-root-header.conf"
+	for _, device := range []string{testRootDevice, testLabelDevice} {
+		t.Run(device, func(t *testing.T) {
+			earlyDir := t.TempDir()
+			if err := writeAttachUnit(earlyDir, newTestGeneratorEnv(t, t.TempDir(), ioDiscardWriter{}), device, device == testLabelDevice); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"Conflicts", "After"} {
+				if got := unitValues(t, earlyDir, dropin, key); !slices.Equal(got, []string{"regalia-root-header.service"}) {
+					t.Errorf("%s: %s=%v, want the header copy's unit alone", dropin, key, got)
+				}
+			}
+		})
+	}
+}
+
+// Whatever became of the copy's unit, the service that switches root removes the directory first. A removal that fails
+// does not stop the boot: only root can read the copy, and root can read the disk's own header.
+func TestTheHeaderCopyIsRemovedJustBeforeSwitchRoot(t *testing.T) {
+	const dropin = "initrd-switch-root.service.d/50-regalia-root-header.conf"
+	dir := filepath.Dir(realPinEnv(rootDevicePinPath, ioDiscardWriter{}, ioDiscardWriter{}).headerPath)
+	want := []string{"-/usr/bin/rm", "-rf", "--", dir}
+	for _, device := range []string{testRootDevice, testLabelDevice} {
+		t.Run(device, func(t *testing.T) {
+			earlyDir := t.TempDir()
+			if err := writeAttachUnit(earlyDir, newTestGeneratorEnv(t, t.TempDir(), ioDiscardWriter{}), device, device == testLabelDevice); err != nil {
+				t.Fatal(err)
+			}
+			if got := unitValues(t, earlyDir, dropin, "ExecStartPre"); !slices.Equal(got, want) {
+				t.Errorf("%s: ExecStartPre=%v, want %v", dropin, got, want)
+			}
+		})
+	}
+}
+
 func TestGeneratorCmdlineAndFstabByConstructionG1(t *testing.T) {
 	realEnv := realGeneratorEnv(stubCredentials, ioDiscardWriter{})
 	if realEnv.cmdlinePath != "/proc/cmdline" || realEnv.bakedCmdlinePath != "/usr/lib/regalia/cmdline" || realEnv.fstabPath != "/etc/fstab" {
