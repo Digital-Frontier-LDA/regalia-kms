@@ -926,8 +926,8 @@ host-specific value (serials, addresses, PCRs, the machine ID, the digests of se
   `/var/lib/regalia-sync/heartbeat-counter.lock` (the sync's state directory, `regalia-sync.service:29`;
   the lock the counter takes, `node.py:765`; the e2e's own unit writes the same path,
   `e2e/node-units-systemd.py:505`) and its nature: a regular file, not a link, with one name
-  (`membership.py:334-339`, the check the give-back itself makes); an absent lock is acceptable — the
-  sync's own take of it (`membership.py:362`) makes it, owned by the sync. The check is made however the
+  (`membership.py:361-366`, the check the give-back itself makes); an absent lock is acceptable — the
+  sync's own take of it (`membership.py:389`) makes it, owned by the sync. The check is made however the
   recount ended, a killed or abnormally ended run included: the plan takes the lock (`recount.py:191`,
   `heartbeat.py:247`) and gives it back before the phrase is asked for (`recount.py:194`), and the run
   gives it back again at the end, whatever the outcome of the replacement (`recount.py:268`) — a run

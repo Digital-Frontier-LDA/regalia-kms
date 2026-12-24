@@ -846,7 +846,7 @@ def enrolled_measurements(root, document, site_cred, chain, signed_record, *, li
     """Prepare the sole first-boot set after the live ESP matches the node's signed enrolment record."""
     check_root(root, allow)
     tip = manifest.verify_chain(chain, root)
-    require(tip["schema"] == membership.SCHEMA_V5 and tip["epoch"] == 1
+    require(tip["schema"] in membership.TOPOLOGY_SCHEMAS and tip["epoch"] == 1
             and membership.profile(tip) == membership.SINGLE_NODE,
             "finalization needs the signed epoch-1 single-node TEST genesis")
     accepted = measurements.bind(tip, document)

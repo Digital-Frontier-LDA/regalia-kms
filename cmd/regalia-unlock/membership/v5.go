@@ -32,14 +32,14 @@ const (
 	ProfileMultiNode  = multiNode
 )
 
-// Profile is membership.profile (regalia-kms-dx7.3): ProfileSingleNode only for a v5 manifest whose topology says so,
-// ProfileMultiNode for every other manifest (v4 and before are three-node clusters). A v5 manifest whose topology is
+// Profile is membership.profile (regalia-kms-dx7.3): ProfileSingleNode only for a v5 or v6 manifest whose topology says so,
+// ProfileMultiNode for every other manifest (v4 and before are three-node clusters). A v5 or v6 manifest whose topology is
 // neither is an error, never read as either: what depends on the profile fails closed.
 func Profile(manifest map[string]any) (string, error) {
 	if manifest == nil {
 		return "", refuse("a manifest is an object")
 	}
-	if manifest["schema"] != SchemaV5 {
+	if !topologySchema(manifest["schema"]) {
 		return multiNode, nil
 	}
 	object, _ := manifest["topology"].(map[string]any)
@@ -50,13 +50,13 @@ func Profile(manifest map[string]any) (string, error) {
 	return profile, nil
 }
 
-// quorumSchema is membership.QUORUM_SCHEMAS: the nodes and the owner sign. What v4 reads, v5 reads alike.
-func quorumSchema(schema any) bool { return schema == SchemaV4 || schema == SchemaV5 }
+// quorumSchema is membership.QUORUM_SCHEMAS: the nodes and the owner sign. What v4 reads, v5 and v6 read alike.
+func quorumSchema(schema any) bool { return schema == SchemaV4 || topologySchema(schema) }
 
-// designedNodes is membership.designed_nodes: a v5 manifest's topology.nodes, three for v4. Call it on a manifest
+// designedNodes is membership.designed_nodes: topology.nodes from v5, three for v4. Call it on a manifest
 // whose topology has been validated.
 func designedNodes(manifest map[string]any) *big.Int {
-	if manifest["schema"] != SchemaV5 {
+	if !topologySchema(manifest["schema"]) {
 		return big.NewInt(v4DesignedNodes)
 	}
 	n, _ := integer(manifest["topology"].(map[string]any)["nodes"])
@@ -158,9 +158,9 @@ func singleNodeRules(manifest map[string]any, live []string, byID map[string]map
 }
 
 // topologyRules is membership._topology_rules: set at genesis and never changed, by any signer, the root included; a
-// v1-v4 chain is a three-node cluster, and its root-signed move to v5 says so.
+// v1-v4 chain is a three-node cluster, and its root-signed move to v5 or v6 says so.
 func topologyRules(current, candidate map[string]any) error {
-	if current["schema"] == SchemaV5 {
+	if topologySchema(current["schema"]) {
 		if !equal(candidate["topology"], current["topology"]) {
 			return refuse("topology is set at genesis and never changes, for any signer: another size or profile is a new genesis")
 		}
@@ -169,7 +169,7 @@ func topologyRules(current, candidate map[string]any) error {
 	three := map[string]any{"profile": multiNode, "nodes": json3}
 	if !equal(candidate["topology"], three) {
 		return refuse("a %s chain is a three-node cluster: its move to %s names the topology {%s, %d nodes} (one node is a new genesis)",
-			current["schema"], SchemaV5, multiNode, v4DesignedNodes)
+			current["schema"], candidate["schema"], multiNode, v4DesignedNodes)
 	}
 	return nil
 }
