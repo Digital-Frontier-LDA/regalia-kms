@@ -330,8 +330,8 @@ kms_restarts="$(systemctl show -P NRestarts regalia-kms.service 2>/dev/null || e
 kms_denied="$(journalctl -b -o cat --no-pager 2>/dev/null | grep 'apparmor="DENIED"' | grep 'profile="regalia-kms"' | wc -l | tr -d ' ')"
 echo "REGALIA-E2E-KMS state=$kms_state restarts=${kms_restarts:-none} listen=$kms_listen probe=$kms_live" > /dev/console
 echo "REGALIA-E2E-KMS denied=${kms_denied:-0}" > /dev/console
-# ... and when systemd says it started that daemon, in the form os_probe asks for (regalia-kms-36aj): the reply as it is,
-# its newlines shown as |, beside the systemd version that gave it. Only where the daemon answered: a unit that is not
+# ... and when systemd says it started regalia-kms.service, in the form os_probe asks for (regalia-kms-36aj): the reply as it is,
+# its newlines shown as |, beside the systemd version that gave it (that its MainPID owns the listener is not checked yet: regalia-kms-0lux). Only where the health probe answered: a unit that is not
 # running has no main process to date
 case "$kms_live" in
   "ok 200 "*)
