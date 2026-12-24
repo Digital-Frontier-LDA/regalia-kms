@@ -41,8 +41,9 @@
    - The lease also names the etcd `cluster_id` and the `state_epoch` (`/regalia/v1/state-epoch`, signed, strictly
      increasing; 0 while absent). The Gate refuses a lease whose `state_epoch` isn't the one its own watch holds.
      After a survivor's `--force-new-cluster`, the cluster ID and revisions continue, so only the epoch tells the
-     survivor's history from the lost tail. Deleting the key reads as 0, which the issuers' floor refuses as going
-     back: it fails closed.
+     survivor's history from the lost tail. If the key is deleted, a daemon that has verified its entry since it
+     started refuses to serve. One that has not, or that has restarted since, reads 0, which an issuer that has seen the
+     higher epoch refuses as going back. That floor is in the issuer's memory, so it is lost when the issuer restarts.
 5. **The store orders and replicates; it never decides.**
    - The store is etcd: Raft, crash-fault tolerant, not Byzantine-tolerant.
    - Every entry carries its own authorization (the approvers' signatures, the policy authority's, or the

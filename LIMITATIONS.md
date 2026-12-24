@@ -480,14 +480,21 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     swap: the hosts are expected to run without swap, and nothing checks that.
   - **The state epoch is judged against the published chain.** `opstate.Judge` verifies
     `/regalia/v1/state-epoch` with `VerifyStateEpoch`, against the membership chain and bound to where it was read (the
-    cluster and its mod_revision). It is never absent once seen, a rise only. The cache reports the verified epoch, 0
-    while the key has never been seen, and -1 (unusable) for an entry that does not verify, goes back or is deleted.
-    The publisher then writes nothing (readers refuse the stale file) and the state gate refuses by name.
+    cluster and its mod_revision). Once an entry has verified, the key may only rise and may not go absent. The cache
+    reports the verified epoch, 0 while the store holds no entry and none has verified since the daemon started, and -1
+    (unusable) for an entry that does not verify or goes back, and for a verified one that is deleted. At -1 the
+    publisher writes nothing (readers refuse the stale file) and the state gate refuses by name.
     - An entry refused because the chain isn't published yet, or is behind the entry's manifest, is judged again every
-      5 s without a restart. One that goes back or is deleted stays refused.
-    - "Never absent once seen" is this daemon's own memory: it is lost at a restart. A daemon that starts on a store
-      with no state-epoch entry reports 0, as at genesis. So an etcd put back by hand from an older snapshot, without
-      `restore.py` (which writes the raised epoch), can't be told from the live history by a restarted daemon.
+      5 s without a restart. One that goes back stays refused.
+    - What a deleted entry reads as depends on what this daemon has verified since it started:
+      - **An entry had verified:** the key is refused (-1) until that entry is put back or a higher one verifies.
+      - **None had verified** (the chain was not published yet, for example): the refusal goes with the entry, and the
+        key reads as 0, as at genesis.
+      - **After a restart:** what had verified is forgotten. With no entry in the store the daemon reports 0, and an
+        older entry that verifies is reported at its own epoch.
+    - In the last two cases only an issuer that has already seen the higher epoch refuses the lower one, and its floor is
+      in memory too. So an etcd put back by hand from an older snapshot, without `restore.py` (which writes the raised
+      epoch), can't be told from the live history by a restarted daemon.
   - **Production must set the three settings, and `membership_chain_path` with them.** Without the three the daemon
     writes neither file, so its node requests no lease and stops serving. With the three and no chain it refuses to
     start: a state-epoch entry could never be judged.
