@@ -28,10 +28,17 @@ USES = ("ssh root@node-a systemctl reboot", 'subprocess.run(["ssh", host])', "sc
         "apt install dropbear", "dropbearmulti dropbear -F", "dbclient root@node-a", "tinysshd -v /etc/tinyssh/keys", "apt install tinyssh",
         "systemctl start lshd", "apt install lsh-server",
         # and lsh's clients
-        "lsh root@node-a", "/usr/bin/lsh -l root node-a", "lshg node-a", "lsftp node-a", "apt install lsh-client")
+        "lsh root@node-a", "/usr/bin/lsh -l root node-a", "lshg node-a", "lsftp node-a", "apt install lsh-client",
+        # a method of that name: only Go's own spelling, .Lsh(, is its shift
+        'host.lsh("node-a")', "new(client).lsh(one, 256)", "x.LSH(x, 8)",
+        # what runs ssh by itself
+        "sshuttle -r root@node-a 10.0.0.0/8", "pssh -H node-a uptime", "ansible all -m ping", "ansible-playbook site.yml")
 # what the guard says it does not see: (the name its NOT SEEN list gives, a line that holds it)
 NOT_SEEN = (("libssh2", "#include <libssh2.h>"), ("sshClient", "c := sshClient(host)"), ("NewSSHClient", "c := NewSSHClient(host)"),
-            ("telnet", "telnet node-a"), ("rsh", "rsh node-a"), ("rlogin", "rlogin node-a"))
+            ("telnet", "telnet node-a"), ("rsh", "rsh node-a"), ("rlogin", "rlogin node-a"),
+            ("rexec", "rexec node-a"), ("rexecd", "systemctl start rexecd"), ("in.rexecd", "/usr/sbin/in.rexecd"),
+            ("shellinabox", "apt install shellinabox"), ("shellinaboxd", "shellinaboxd -t"),
+            ("pdsh", "pdsh -w node-a uptime"), ("clush", "clush -w node-a uptime"), ("Lsh", 'host.Lsh("node-a")'))
 # what is not a way in: the format of a public key, a host's identity in the manifest, the site file's port field
 IDENTITY = ("ssh-ed25519 AAAA", "sk-ssh-ed25519@example", '"ssh_host_pub": "00"', "/etc/ssh/ssh_host_ed25519_key.pub", "ssh-keygen -t ed25519",
             '"ssh_port": 22', "the SSH host key the manifest names", "ApprovalsSHA256", "libssh2.so.1", "crosshatch", "new(big.Int).Lsh(one, 256)", "x.Lsh(x, 8)")
@@ -93,15 +100,21 @@ class TheRule(Tree):
 
 
 class TheStagingRunSheet(Tree):
-    """The one runbook left out of the scan. It is left out for what it says, so all of it has to stay under that: its opening, and
-    every section after it."""
+    """The one runbook that may log in to a host over SSH, for what it says: never production. So all of it has to stay under that: its
+    opening, every section after it in any style, every line that names production, and the number of lines that name SSH."""
 
     def setUp(self):
         super().setUp()
         self.text = (ROOT / SHEET).read_text(encoding="utf-8").rstrip("\n") + "\n"
 
     def sheet(self, text):
-        return self.problems({SHEET: text, TOOL: "clean\n"})
+        return self.problems({SHEET: text, TOOL: "clean\n"}, {name: entry for name, entry in guard.ALLOWED.items() if name == SHEET})
+
+    def added(self, step, before):
+        """The sheet with a step put before a line of it, a blank line on each side; and the step's own line number."""
+        self.assertEqual(self.text.count("\n" + before), 1, before)
+        above, below = self.text.split("\n" + before)
+        return "%s\n%s\n\n%s%s" % (above, step, before, below), above.count("\n") + 2
 
     def test_as_it_is_it_passes_with_the_ssh_it_names(self):
         self.assertRegex(self.text, r"\bssh\b")
@@ -113,14 +126,62 @@ class TheStagingRunSheet(Tree):
                         "Production run\n==============", "Production run\n---", "## 2. Day 1 (at the machine)"):
             with self.subTest(heading=heading):
                 found = self.sheet("%s\n%s\n\nssh root@node-a\n" % (self.text, heading))
+                self.assertEqual(len([f for f in found if f.startswith("%s:%d: " % (SHEET, line))]), 1, found)
+
+    def test_a_section_added_in_any_style_fails_and_is_named(self):
+        """No step here names SSH, and most do not name production: the title alone is refused."""
+        for title in ("**2.10 The production hosts.** Do 2.1 to 2.9 on each.", "**2.10 The three hosts.** Do 2.1 to 2.9 on each.",
+                      "__2.10 The three hosts.__ Do 2.1 to 2.9 on each.", "***2.10 The three hosts.*** Do 2.1 to 2.9 on each.",
+                      "- **2.10 The three hosts.** Do 2.1 to 2.9 on each.", "> **2.10 The three hosts.** Do 2.1 to 2.9 on each.",
+                      "**The three hosts.** Do 2.1 to 2.9 on each.", "> **The three hosts.** Do 2.1 to 2.9 on each.",
+                      "<h2>5. The production hosts</h2>", "<h2>5. The three hosts</h2>", '<H3 id="x">The three hosts</H3>', "<div><h2>The three hosts</h2></div>",
+                      "<strong>2.10 The three hosts.</strong>", "> ## 5. The production hosts", "> ## 5. The three hosts", ">## 5. The three hosts",
+                      "- ## 5. The production hosts", "- ## 5. The three hosts", "* ## The three hosts", "5. ## The three hosts", "> - ## The three hosts",
+                      "> The three hosts\n> ==="):
+            for before in ("## 0. ", "## 3. ", "**2.4 "):
+                with self.subTest(title=title, before=before):
+                    text, line = self.added(title, before)
+                    found = self.sheet(text)
+                    self.assertEqual(len([f for f in found if f.startswith("%s:%d: " % (SHEET, line))]), 1, found)
+
+    def test_a_line_that_names_production_fails_wherever_it_is(self):
+        for step in ("Then do the same on the production hosts.", "- On production, do 2.4 on each node.", "| Production | node-a, node-b |",
+                     "```sh\n# on each production host\n```", "HOSTS=$PROD_HOSTS", "Repeat 2.4 in prod.", "PRODUCTION: node-a"):
+            for before in ("## 0. ", "## 3. ", "**2.4 "):
+                with self.subTest(step=step, before=before):
+                    text, line = self.added(step, before)
+                    found = self.sheet(text)
+                    self.assertEqual(len([f for f in found if f.startswith("%s:%d: " % (SHEET, line + step.startswith("`")))]), 1, found)
+
+    def test_a_step_added_to_the_opening_fails(self):
+        """Neither names SSH nor production, nor has a title."""
+        for step in ("Then do sections 1 to 3 on node-a, node-b and node-c.", "- Do it on every host."):
+            with self.subTest(step=step):
+                found = self.sheet(self.added(step, "## 0. ")[0])
                 self.assertEqual(len(found), 1, found)
-                self.assertTrue(found[0].startswith("%s:%d: " % (SHEET, line)), found[0])
+                self.assertTrue(found[0].startswith(SHEET + ":1: "), found[0])
+
+    def test_one_more_line_that_names_ssh_fails_wherever_it_is(self):
+        for step in ("Then ssh root@node-a and do it again.", "- scp the set to node-b", "    ssh node-c systemctl reboot"):
+            for before in ("## 3. ", "**2.4 "):
+                with self.subTest(step=step, before=before):
+                    found = self.sheet(self.added(step, before)[0])
+                    self.assertEqual(len(found), 1, found)
+                    self.assertIn("lines name SSH and its entry allows", found[0])
+
+    def test_a_held_line_may_move_its_citations_and_nothing_else(self):
+        found = re.findall(r"^\(README:\d+-\d+\): render the production base .*\n", self.text, re.M)
+        self.assertEqual(len(found), 1, found)
+        held = found[0]
+        self.assertEqual(self.sheet(self.text.replace(held, re.sub(r"\d+-\d+", "1-20000", held))), [])
+        # the line it knows is gone; and a line in its place is one it does not know
+        self.assertEqual(len(self.sheet(self.text.replace(held, ""))), 1)
+        self.assertEqual(len(self.sheet(self.text.replace(held, held.replace("base", "host")))), 2)
 
     def test_a_section_put_between_two_others_fails(self):
         self.assertEqual(self.text.count("\n## 3. "), 1)
         found = self.sheet(self.text.replace("\n## 3. ", "\n## The production hosts\n\nssh root@node-a\n\n## 3. "))
-        self.assertEqual(len(found), 1, found)
-        self.assertIn("The production hosts", found[0])
+        self.assertEqual(len([f for f in found if "The production hosts" in f]), 1, found)
 
     def test_a_section_renamed_or_gone_fails(self):
         self.assertEqual(self.text.count("\n## 2. Day 1 (at the machine)\n"), 1)
@@ -132,7 +193,7 @@ class TheStagingRunSheet(Tree):
         says = "**TEST keys and bench tokens only, never production.**"
         self.assertEqual(self.text.count(says), 1)
         for label, text in (("the statement is gone", self.text.replace(says, "")),
-                            ("it is said below the opening only", self.text.replace(says, "") + "\n" + says + "\n"),
+                            ("it is said below the opening only", self.text.replace(says, "") + says + "\n"),
                             ("it is another run's sheet", self.text.replace("# Staging run: ", "# Production run: ", 1))):
             with self.subTest(label):
                 found = self.sheet(text)
@@ -212,17 +273,17 @@ class ThisCheckout(unittest.TestCase):
                 with mock.patch.object(guard, "uses", lambda root, n: real(root, n) + ([(9999, "ssh node-a")] if n == name else [])):
                     self.assertTrue(guard.problems(ROOT, names, guard.ALLOWED))
 
-    def test_the_staging_run_sheet_is_left_out_because_it_says_it_is_never_for_production(self):
+    def test_the_staging_run_sheet_is_read_and_allowed_its_ssh_because_it_is_never_for_production(self):
         """It is a runbook that logs in to a host over SSH: the staging host, whose image is the one variant with an sshd.
-        The day it stops saying so, or no longer names SSH, it is read like any other runbook."""
+        It is read like any other runbook, and the day it no longer names SSH its entry is stale."""
         name = "deploy/baremetal/STAGING-RUN.md"
         opening = (ROOT / name).read_text(encoding="utf-8").split("\n## ", 1)[0]
         self.assertTrue(opening.startswith("# Staging run: "), opening[:80])
         self.assertIn("**TEST keys and bench tokens only, never production.**", " ".join(opening.split()))
-        self.assertIn(name, guard.NOT_PRODUCTION)
-        read = tuple(p for p in guard.NOT_PRODUCTION if p != name)
-        with mock.patch.object(guard, "NOT_PRODUCTION", read):
-            self.assertTrue(guard.problems(ROOT, [name], {}), "it names no SSH: it needs no exemption")
+        self.assertTrue(guard.is_production(name), "it is not read")
+        self.assertIn(name, guard.ALLOWED)
+        self.assertIn("never production", guard.ALLOWED[name][1])
+        self.assertTrue(guard.problems(ROOT, [name], {}), "it names no SSH: it needs no entry")
 
     def test_the_texts_about_it_say_what_is_true_of_a_production_host(self):
         """The sentences an operator reads next to the allow-listed names: each said, or left open, SSH on a production host."""
@@ -238,10 +299,31 @@ class ThisCheckout(unittest.TestCase):
         self.assertNotIn("is an owner decision (q-20)", (ROOT / "deploy/baremetal/image/build-rootfs.sh").read_text(encoding="utf-8"))
         self.assertNotIn("admin SSH key", " ".join((ROOT / "LIMITATIONS.md").read_text(encoding="utf-8").split()))
 
+    def test_a_text_that_sends_the_operator_to_the_console_says_nobody_can_log_in_there_yet(self):
+        """README.md 2a says what is not built; the day a console login is, it changes and so do these."""
+        self.assertIn("**Not built: a console login.**", (ROOT / "deploy/baremetal/README.md").read_text(encoding="utf-8"))
+        for name, about in (("deploy/baremetal/SSH.md", r"at the repaired node's console[^:]*"), ("deploy/baremetal/redfish.py", r"systemctl reboot at the console[^:]*")):
+            with self.subTest(name=name):
+                self.assertRegex(" ".join((ROOT / name).read_text(encoding="utf-8").split()), about + r"log in[^:]*yet: `?README\.md`?, 2a")
+
+    def test_the_drill_runner_is_run_from_the_operator_workstation(self):
+        row = [line for line in (ROOT / "deploy/baremetal/image/packages.txt").read_text(encoding="utf-8").splitlines() if line.startswith("drill | ")]
+        self.assertEqual(len(row), 1, row)
+        self.assertIn("operator workstation", row[0])           # as drill.py says: never the offline signing laptop
+        self.assertNotIn("laptop", row[0])
+
+    def test_the_two_beads_of_the_console_drills_name_each_other(self):
+        """The drills' entries go when both are done, so each place that names one names the other."""
+        for name in ("deploy/baremetal/SSH.md", "deploy/baremetal/drill.py"):
+            with self.subTest(name=name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertGreater(text.count("regalia-kms-bpb"), 0)
+                self.assertEqual(text.count("regalia-kms-bpb and regalia-kms-fvg (c)"), text.count("regalia-kms-bpb"))
+
     def test_every_entry_gives_a_count_and_a_reason_that_names_its_bead_or_says_it_is_no_way_in(self):
         self.assertEqual(set(guard.DRILLS) & set(guard.KEPT_DESIGN) | set(guard.DRILLS) & set(guard.NOT_ACCESS)
                          | set(guard.KEPT_DESIGN) & set(guard.NOT_ACCESS), set(), "a file in two lists")
-        for entries, says in ((guard.DRILLS, r"regalia-kms-fvg \(c\)"), (guard.KEPT_DESIGN, r"deployed on no production host"), (guard.NOT_ACCESS, r"\S")):
+        for entries, says in ((guard.DRILLS, r"regalia-kms-fvg \(c\) and regalia-kms-bpb"), (guard.KEPT_DESIGN, r"deployed on no production host"), (guard.NOT_ACCESS, r"\S")):
             for name, (count, reason) in entries.items():
                 with self.subTest(name=name):
                     self.assertGreater(count, 0)
