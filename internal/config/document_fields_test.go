@@ -91,6 +91,7 @@ func documentFieldRows() []documentFieldRow {
 		`,"rbac_policy_path":"/etc/regalia/rbac.json"` + lab + `}`
 	yubikeyDocument := "{" + yubikeyTriple + "," + registryAndSite + "," + policyPair + `,"rbac_policy_path":"/etc/regalia/rbac.json"` + lab + `}`
 	stateDocument := `{"operational_state_endpoint":"/run/regalia-etcd/client.sock:0","operational_state_dir":"/run/regalia-state","session_key_dir":"/run/regalia-kms",` +
+		`"membership_chain_path":"/var/lib/regalia-sync/chain.json","membership_chain_owner":"regalia-sync",` +
 		`"runtime_admission":"required","runtime_admission_path":"/run/regalia/admission/admission.json","runtime_admission_owner":"regalia-admission","node_id":"site-a","boot_session_path":"/run/regalia/boot-session"}`
 	chainDocument := `{"membership_chain_path":"/var/lib/regalia-sync/chain.json","membership_chain_owner":"regalia-sync","membership_root_key_path":"/usr/lib/regalia/root-key.json",` +
 		`"runtime_admission":"required","runtime_admission_path":"/run/regalia/admission/admission.json","runtime_admission_owner":"regalia-admission","node_id":"site-a","boot_session_path":"/run/regalia/boot-session"}`

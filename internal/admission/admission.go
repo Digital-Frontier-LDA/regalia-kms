@@ -268,6 +268,12 @@ func (gate *Gate) chainTip() (uint64, string, string, error) {
 	return gate.tipEpoch, gate.tipDigest, gate.tipProfile, gate.tipErr
 }
 
+// Chain is the published membership chain, verified from the pinned root, epoch 1 first: what the operational state's
+// entries are judged against (opstate.Judge).
+func (gate *Gate) Chain() ([]map[string]any, error) {
+	return nil, errors.New("the verified chain is not kept yet")
+}
+
 // verifyChain returns the verified tip's epoch, digest and topology profile (membership.Profile).
 func verifyChain(raw []byte, root any) (uint64, string, string, error) {
 	document, err := membership.Load(raw, MaxChainBytes)

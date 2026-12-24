@@ -289,6 +289,7 @@ func TestTheOperationalStateIsAllOrNothingAndNeedsAdmission(t *testing.T) {
 	}
 	complete := func(cfg *Config) {
 		cfg.OperationalStateEndpoint, cfg.OperationalStateDir, cfg.SessionKeyDir = "/run/regalia-etcd/client.sock:0", "/run/regalia-state", "/run/regalia-kms"
+		cfg.MembershipChainPath, cfg.MembershipChainOwner = "/var/lib/regalia-sync/chain.json", "regalia-sync"
 	}
 	cfg := admitted()
 	complete(&cfg)
@@ -308,6 +309,9 @@ func TestTheOperationalStateIsAllOrNothingAndNeedsAdmission(t *testing.T) {
 		{"lab admission", func(c *Config) {
 			c.RuntimeAdmission, c.RuntimeAdmissionPath, c.RuntimeAdmissionOwner, c.NodeID, c.BootSessionPath = RuntimeAdmissionDisabledForLab, "", "", "", ""
 		}, "needs runtime_admission"},
+		// a state-epoch entry is judged against the chain: without one it could never be used, and it would show only
+		// after a restore (regalia-kms-gpg8)
+		{"no membership chain", func(c *Config) { c.MembershipChainPath, c.MembershipChainOwner = "", "" }, "the operational state needs membership_chain_path"},
 	} {
 		cfg := admitted()
 		complete(&cfg)

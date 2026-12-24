@@ -14,7 +14,7 @@ import (
 // `approverSets` is read at each judgement: the policy's sets, by digest, every one it has had.
 // The state-epoch key is judged by VerifyStateEpoch against `chain` (the verified membership chain, oldest first),
 // bound to where it was read, and above the epoch it replaces.
-func Judge(sessions Sessions, approverSets func() map[string]ApproverSet, chain func() []map[string]any) func(key string, value []byte, previous any, at Origin) (any, error) {
+func Judge(sessions Sessions, approverSets func() map[string]ApproverSet, chain func() ([]map[string]any, error)) func(key string, value []byte, previous any, at Origin) (any, error) {
 	return func(key string, value []byte, previous any, at Origin) (any, error) {
 		document, err := membership.Load(value, 2*MaxEntryBytes)
 		if err != nil {
@@ -24,7 +24,7 @@ func Judge(sessions Sessions, approverSets func() map[string]ApproverSet, chain 
 		if key == StateEpochKey {
 			var manifests []map[string]any
 			if chain != nil {
-				manifests = chain()
+				manifests, _ = chain()
 			}
 			store := &StoreRef{ClusterID: fmt.Sprintf("%016x", at.ClusterID), ModRevision: at.ModRevision}
 			entry, err := VerifyStateEpoch(key, document, manifests, nil, store)

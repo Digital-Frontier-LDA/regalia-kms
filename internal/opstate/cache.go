@@ -109,6 +109,8 @@ type Snapshot struct {
 	// through Verify), 0 while the key has never been seen (genesis writes none), and -1 when it is present but does
 	// not verify, or was deleted after it was seen: unusable, so nothing is published and the gate refuses.
 	StateEpoch int64
+	// StateEpochRefusal says why StateEpoch is -1; empty otherwise.
+	StateEpochRefusal string
 }
 
 type entry struct {

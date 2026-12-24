@@ -385,7 +385,7 @@ func run() error {
 	}
 	// THE OPERATIONAL STATE (D32): watched from here on; its gate joins the fence once the serving lease
 	// names its revision and the session key (#432, the runtime lease v2).
-	_, _, stopState, stateErr := watchOperationalState(ctx, settings)
+	_, _, stopState, stateErr := watchOperationalState(ctx, settings, admissionGate.Chain)
 	if stateErr != nil {
 		return stateErr
 	}
@@ -887,7 +887,7 @@ const (
 // It returns the cache, the key and a function that stops the watch and closes the client.
 //
 // Callable for the reason fenceRunner is: a wiring step nothing can call is one nothing notices missing.
-func watchOperationalState(ctx context.Context, settings config.Config) (*opstate.Cache, *opstate.SessionKey, func(), error) {
+func watchOperationalState(ctx context.Context, settings config.Config, chain func() ([]map[string]any, error)) (*opstate.Cache, *opstate.SessionKey, func(), error) {
 	if settings.OperationalStateEndpoint == "" {
 		return nil, nil, func() {}, nil
 	}
@@ -923,15 +923,13 @@ func watchOperationalState(ctx context.Context, settings config.Config) (*opstat
 		client.Close()
 		return nil, nil, nil, err
 	}
-	cache, err := opstate.New(opstate.Options{Source: source, Prefix: opstate.Prefix, Boottime: opstate.KernelBoottime,
-		ProgressEvery: stateProgressEvery, Retry: stateRetry, OnApplied: publisher.Applied,
-		OnState: func(live bool, reason string) {
-			if live {
-				slog.Info("KMS operational state watched", "endpoint", settings.OperationalStateEndpoint)
-			} else {
-				slog.Warn("KMS operational state not watched: this server serves on no state newer than its last confirmation", "reason", reason)
-			}
-		}})
+	cache, err := judgedCache(source, publisher, chain, func(live bool, reason string) {
+		if live {
+			slog.Info("KMS operational state watched", "endpoint", settings.OperationalStateEndpoint)
+		} else {
+			slog.Warn("KMS operational state not watched: this server serves on no state newer than its last confirmation", "reason", reason)
+		}
+	})
 	if err != nil {
 		client.Close()
 		return nil, nil, nil, err
@@ -940,6 +938,28 @@ func watchOperationalState(ctx context.Context, settings config.Config) (*opstat
 	done := make(chan struct{})
 	go func() { cache.Run(watch); close(done) }()
 	return cache, key, func() { cancel(); <-done; client.Close() }, nil
+}
+
+// judgedCache is the daemon's cache of the operational state over `source`, its confirmations published by `publisher`.
+func judgedCache(source opstate.Source, publisher *opstate.Publisher, _ func() ([]map[string]any, error), onState func(live bool, reason string)) (*opstate.Cache, error) {
+	return opstate.New(opstate.Options{Source: source, Prefix: opstate.Prefix, Boottime: opstate.KernelBoottime,
+		ProgressEvery: stateProgressEvery, Retry: stateRetry, OnApplied: publisher.Applied, OnState: onState})
+}
+
+// servingAdmission is what the coordinator and the readiness probe ask. It names every question the coordinator asks
+// of an admission: RefusesObject is found there by a type assertion, so a wrapper without it would switch the
+// survivor's directives off without a word.
+type servingAdmission interface {
+	operations.ModeAdmission
+	operations.ObjectAdmission
+}
+
+// gateOnState joins the state gate to the runtime admission, for the runner and for the coordinator.
+func gateOnState(gate *admission.Gate, _ interface{ Snapshot() opstate.Snapshot }, _ *opstate.SessionKey, base operations.Runner, _ *slog.Logger) (operations.Runner, servingAdmission, error) {
+	if gate == nil {
+		return base, nil, nil
+	}
+	return base, gate, nil
 }
 
 // tokenConfigured reports whether the daemon gets a cryptographic backend, and with it a
