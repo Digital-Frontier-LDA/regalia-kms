@@ -351,12 +351,18 @@ echo "REGALIA-E2E-ROOT-HEADER $root_header" > /dev/console
 #   Stopped regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.
 # before PID 1's line "Switching root.". A stop after that line does not count: it is the real root's, which has no unit file
 # for it. Says "stopped" or "not-stopped"; "no-switch-root" if the journal has no "Switching root.", "journal-unreadable"
-# if journalctl fails: only "stopped" is a pass
+# if journalctl fails: only "stopped" is a pass, and the value is never empty. The shell reads the lines itself: awk is a link
+# through /etc/alternatives on Debian, so the boot with no factory /etc has none
 if initrd_said="$(journalctl -b -o cat --no-pager 2>/dev/null)"; then
-    header_unit="$(printf '%s\n' "$initrd_said" | awk '
-        index($0, "Stopped regalia-root-header.service") == 1 && !switched { stopped = 1 }
-        $0 == "Switching root." { switched = 1 }
-        END { print (!switched ? "no-switch-root" : (stopped ? "stopped" : "not-stopped")) }')"
+    header_unit=no-switch-root; before_switch=not-stopped
+    while IFS= read -r said; do
+        case "$said" in
+            "Stopped regalia-root-header.service"*) before_switch=stopped ;;
+            "Switching root.") header_unit="$before_switch"; break ;;
+        esac
+    done <<EOF
+$initrd_said
+EOF
 else
     header_unit=journal-unreadable
 fi
