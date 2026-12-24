@@ -36,7 +36,8 @@ class Render(unittest.TestCase):
 
     def render(self):
         with unittest.mock.patch.object(bootcreds, "esp_files", self.esp_files):
-            return enrol.render_credentials(self.journal, self.esp, {"site": 1}, {"envelope": 1}, "ab" * 32, "ANCHOR", device=TEST_DEVICE)
+            enrol.render_credentials(self.journal, self.esp, {"site": 1}, {"envelope": 1}, "ab" * 32, "ANCHOR", device=TEST_DEVICE)
+        return enrol.record_credentials(self.journal, self.esp)
 
     def test_the_rendered_files_are_published_and_pcr12_covers_every_credential(self):
         record = self.render()
@@ -118,11 +119,18 @@ class WithTheRealRenderer(unittest.TestCase):
         os.makedirs(self.esp + "/loader/credentials")
         with open(self.esp + "/loader/credentials/regalia.wg-boot-conf.cred", "wb") as f:
             f.write(b"[Interface]\n")                                          # left by the earlier stage
-        record = enrol.render_credentials(self.journal, self.esp, self.site, self.envelopes, self.root, self.anchor, device=TEST_DEVICE)
+        enrol.render_credentials(self.journal, self.esp, self.site, self.envelopes, self.root, self.anchor, device=TEST_DEVICE)
+        record = enrol.record_credentials(self.journal, self.esp)
         self.assertEqual(sorted(c["file"] for c in record["credentials"]), ["regalia.site.cred"])
         self.assertFalse(os.path.exists(self.esp + "/loader/credentials/regalia.wg-boot-conf.cred"))
         with open(self.esp + "/EFI/regalia/membership.json", "rb") as f:
             self.assertEqual(f.read(), m.canonical(self.envelopes))
+
+    def test_an_anchored_tpm_never_takes_the_first_enrolments_way(self):
+        """regalia-kms-u3zp: `first` is for a TPM without an anchor; here even the anchored chain is refused through it."""
+        with self.assertRaisesRegex(Exception, "holds a membership anchor"):
+            enrol.render_credentials(self.journal, self.esp, self.site, self.envelopes, self.root, self.anchor, device=TEST_DEVICE, first=True)
+        self.assertFalse(os.path.exists(self.esp))
 
     def test_a_stale_chain_writes_nothing(self):
         with self.assertRaisesRegex(Exception, "ROLLBACK|below"):
