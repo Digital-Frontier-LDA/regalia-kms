@@ -29,8 +29,8 @@ var (
 	// journal. Record advances its sequence only once Write and Sync have both succeeded,
 	// and three of its failure returns come after that point: the high-water-mark write,
 	// the no-shipper case under requireRemote, and a remote acknowledgement that does not
-	// arrive. In all three the event is on disk and will ship when the collector recovers
-	// -- "the operation failed closed" and "the record was lost" are different facts, and
+	// arrive. In all three the event is on disk, and with a collector configured it ships
+	// once that collector answers -- "the operation failed closed" and "the record was lost" are different facts, and
 	// an error alone cannot tell them apart.
 	//
 	// Callers that count lost records must exclude these or they over-report; see
@@ -43,7 +43,8 @@ var (
 // Durable reports whether err was returned after the event reached the local journal.
 //
 // A true answer means the operation failed -- the caller still refuses -- but the audit
-// record itself is NOT lost: it is written, synced, and queued to ship. A metric counting
+// record itself is NOT lost: it is written and synced, and queued to ship when a collector is
+// configured. A metric counting
 // dropped records that includes these is measuring collector latency and calling it data
 // loss.
 func Durable(err error) bool { return err != nil && errors.Is(err, ErrDurable) }

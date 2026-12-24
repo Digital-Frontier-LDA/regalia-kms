@@ -106,6 +106,45 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
 
 ## 4. Failure behaviour and alerts
 
+This section has two parts, because an outage does two different things: the node's trails wait, and the KMS
+daemon refuses to work.
+
+### 4.1 The KMS daemon: no acknowledgement, no operation
+
+The daemon ships its own audit journal (`audit_sink_url` in its configuration). Every operation its policy allows
+writes an `authorized` record that the collector must acknowledge before the token is used, and a `success` record
+it must acknowledge before the output is returned. That holds for every operation, stateless ones (plain sign,
+unwrap, certificate-sign) included, with one node or with several. There is no setting that turns it off.
+
+| Collector | Daemon start | Allowed operations | Their audit events |
+|---|---|---|---|
+| none configured | it starts, but is never ready | all refused | in the local journal only, queued for nobody |
+| configured, unreachable | it refuses to start (`audit collector unreachable at open`) | a daemon already running refuses all of them | in the local journal, and queued |
+| reachable again | it starts; `regalia-kms.service` tries again every 5 seconds | served again, with no restart of a running daemon | the queued ones ship first, in order. The time between attempts grows to 30 seconds, so allow for that |
+
+- **The refusal** is `DEPENDENCY_UNAVAILABLE` (503, retryable). It normally comes after policy reserved the request's
+  nonce and quota, and they stay spent, so retry with a new nonce. A refused Cosmos signature has spent its account
+  sequence too: [COSMOS-SUPPORT.md](../../COSMOS-SUPPORT.md), "Procedure: Cosmos sequence recovery".
+- **Single-node, none configured: some refusals come earlier.** A stateful operation (wrap, key-agreement,
+  release-secret, seal-envelope) is refused before policy, so it spends nothing, and is recorded as
+  `collector-not-configured`. A sign that carries a Cosmos transaction (content type
+  `application/vnd.cosmos.tx+protobuf`, the one content type a Cosmos policy may allow) is refused the same way,
+  because it would reserve the account sequence. Plain sign, unwrap and certificate-sign pass this check and are
+  refused at the `authorized` record.
+- **Lost during an operation.** If the collector stops answering after the `authorized` record, the token may have
+  been used. The output is discarded and the caller gets the same 503.
+- **Configure the collector before the daemon's first start.** A daemon whose journal holds events refuses to start
+  against a collector that holds none of them (`collector holds nothing for this stream`): it cannot tell that from a
+  collector that lost its data. Two ordinary histories lead there: a collector configured after the daemon ran
+  without one, and a daemon restarted after an outage that began before the collector had acknowledged its first
+  event. There is no procedure for it yet ([POLICY-ANCHOR.md](../../POLICY-ANCHOR.md), "Operator recovery").
+- **Alerts** (`deploy/monitoring/regalia-kms.rules.yml`), from the daemon's own metrics, while events wait:
+  `RegaliaAuditBacklogGrowing`, `RegaliaAuditOldestUnshippedStale` and `RegaliaAuditShipperStuck`. With no collector
+  configured nothing waits, so none of them fires: `regalia_audit_shipping_configured` is 0 and the daemon is not
+  ready.
+
+### 4.2 The node's trails
+
 - **Unreachable.** The shipper retries each pass. The trail's writer is never slowed or blocked: the shipper only
   reads the trail file, and a trail rotates into archives (bounded) that are pruned only with a receipt.
 - **Alerts** (`deploy/monitoring/regalia-node.rules.yml`), from the shipper's metrics:
@@ -119,20 +158,10 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
   verified against the pinned key(s), for this node's identity and stream, and with the line chain recomputed
   over the archive (`trails.py prune`). A collector that is down or does not sign means trails grow; nothing is
   lost.
-- **Single-node: the collector is the floor.** Under a single-node admission with no audit collector
-  configured, the daemon refuses every stateful operation (wrap, key-agreement, release-secret,
-  seal-envelope) with `collector-not-configured` (503, retryable): stateful operations spend a nonce, a
-  quota, or a data key that the trail would record as done, and without an off-host witness there is no
-  durable copy of that spend — a replayed or rolled-back node could un-spend it. A sign carrying a Cosmos
-  transaction is refused like them: its allowed policy evaluation reserves the account sequence
-  (content type `application/vnd.cosmos.tx+protobuf`, the one content type a Cosmos policy may allow), so the
-  judgment is the policy engine's own, not a name. Plain sign, unwrap and certificate-sign keep serving: they
-  reserve no policy or opstate state beyond the nonce and quota the single-node decision accepts. A collector that is
-  configured but unreachable does NOT refuse: the trail's shipper retries, and the outage is an alert
-  (`RegaliaAuditTrailBehind`), not a refusal. The collector's own `/metrics` endpoint (scraped by the
+- **Single-node: the collector is the floor.** The collector's own `/metrics` endpoint (scraped by the
   monitoring service, job `regalia-collector`) is the reference the single-node behind rules compare against
-  (MONITORING.md, section 4.1): a configured collector that is not scraping is the blind state
-  `RegaliaCollectorEpochMissing` / `RegaliaCollectorAnchorEpochMissing`, not a refusal. A witness stream the collector
+  (MONITORING.md, section 4.1). A collector that answers the node but is not being scraped refuses nothing: it is the
+  blind state `RegaliaCollectorEpochMissing` / `RegaliaCollectorAnchorEpochMissing`. A witness stream the collector
   cannot read through its committed size withholds that trail's epoch and is named by
   `RegaliaCollectorWitnessUnreadable`; the collector's log line ("witness stream <path> is unreadable through its
   committed size") names the file and the error. Restore the stream from the collector's backup.

@@ -468,15 +468,20 @@ func run() error {
 		}
 		if admissionGate != nil {
 			coordinator.RequireAdmission(admissionGate)
-			// THE COLLECTOR IS MANDATORY FOR A SINGLE NODE'S STATEFUL OPERATIONS (regalia-kms-dx7.9,
-			// PA decision D2): under the self-issued single lease a stateful operation is refused while
-			// no audit sink is configured (a configured-but-unreachable one is not a refusal: it ships
-			// later and the backlog alerts). The mode is the gate's LIVE answer, read on every request:
-			// the lease service writes the admission file after this daemon opened (above: the gate is
-			// opened before the file exists), so a startup reading of the mode would be "" for a single
-			// node that starts unadmitted, and stateful operations would serve without the collector
-			// for the life of the process. The sink's presence is the configured one built above
-			// (auditSinkFor), already validated.
+			// A SINGLE NODE'S STATEFUL OPERATIONS ARE REFUSED BEFORE POLICY WHEN NO COLLECTOR IS
+			// CONFIGURED (regalia-kms-dx7.9, PA decision D2): under the self-issued single lease, so that
+			// the refusal spends no policy state. It is the earlier of two refusals. Every allowed
+			// operation, stateless ones included and in every mode, also needs the collector to
+			// acknowledge its authorized record before the token is used, so with no collector, or with
+			// one that is configured but unreachable, it is refused there
+			// (internal/operations/collector_outage_test.go).
+			//
+			// The mode is the gate's LIVE answer, read on every request: the lease service writes the
+			// admission file after this daemon opened (above: the gate is opened before the file exists),
+			// so a startup reading of the mode would be "" for a single node that starts unadmitted, and
+			// its stateful operations would spend policy state before being refused, for the life of the
+			// process. The sink's presence is the configured one built above (auditSinkFor), already
+			// validated.
 			coordinator.SetSingleNodeCollectorRequirement(admissionGate, auditSink != nil)
 			coordinator.SetStatelessOperations(api.StatelessOperations()...)
 		}
@@ -747,7 +752,8 @@ func loadIssuerCertificate(path string) (*x509.Certificate, error) {
 // auditSinkFor builds the configured sink once: startup reconciliation asks it for the
 // collector's committed position BEFORE the recorder opens, and the recorder then ships to
 // the same authenticated client. A journal-only host (no sink) gets nil, and reconciliation
-// has nothing to reconcile against — stated, not hidden.
+// has nothing to reconcile against — stated, not hidden. Such a host starts, but is never ready
+// and refuses every allowed operation: nothing can acknowledge its records.
 func auditSinkFor(settings config.Config) (audit.Sink, error) {
 	if settings.AuditSinkURL == "" {
 		return nil, nil

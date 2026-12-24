@@ -10,9 +10,10 @@ Events are serialized in deterministic field order and linked by SHA-256 over th
 previous hash. The local mode-0600 append-only buffer is `fsync`ed before delivery, and that buffer
 is the shipping queue: a background shipper replays the tail past the collector-acknowledged head,
 attempting only the head event so the off-host copy is always a prefix of the chain, and persisting
-each acknowledged head to a `.shipped` sidecar. Requiring remote acknowledgement still makes
-collector failure fail a high-risk operation closed, but the failed event is retained and retried
-with exponential backoff until the collector recovers; every retry carries the same
+each acknowledged head to a `.shipped` sidecar. Every allowed operation, stateless ones included,
+requires remote acknowledgement, so with no collector configured, or an unreachable one, it fails
+closed. The failed event is retained, and with a collector configured it is retried with exponential
+backoff until the collector recovers; every retry carries the same
 `Idempotency-Key`, so an acknowledgement lost in transit never double-applies. A restart resumes
 from the `.shipped` mark, and a journal that ends before it — or disagrees with it — is refused as
 missing collector-acknowledged events, a second truncation tripwire independent of the high-water

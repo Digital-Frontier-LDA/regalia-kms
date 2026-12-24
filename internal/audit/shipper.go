@@ -34,9 +34,10 @@ const (
 
 	// maxAuditBacklog bounds how many recorded events may be awaiting shipment
 	// before readiness fails. Events run about 600 bytes, so the in-memory tail
-	// stays near 2.5 MB, and at 50 operations a second the service tolerates
-	// roughly 80 seconds of full-rate outage before it stops accepting work behind
-	// a collector that is not keeping the off-host copy current.
+	// stays near 2.5 MB. It is a bound for a collector that answers its health check
+	// and does not keep up, not a grace period for an outage: while the collector is
+	// unreachable readiness is already false, and every allowed operation is refused
+	// at its first failed attempt (waitShipped).
 	maxAuditBacklog = 4096
 
 	// Shipments retry with exponential backoff from minShipBackoff to
