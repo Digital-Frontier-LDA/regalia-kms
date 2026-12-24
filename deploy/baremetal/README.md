@@ -799,7 +799,7 @@ Proven on software TPMs and a real dm-crypt volume (`e2e/peer-unlock-swtpm.sh`):
   membership decision. It runs no other program and writes no secret anywhere:
   - systemd unseals the local half with the TPM and passes it as the unit's credential
     `regalia-unlock-local` (`LoadCredentialEncrypted=`);
-  - the client reads the LUKS2 header for the peer paths, asks the peers of its boot configuration in
+  - the client reads the checked copy of the LUKS2 header for the peer paths, asks the peers of its boot configuration in
     turn (`unlock.boot_config`: node ID, disk, PCRs to quote, and each peer's address and TPM key
     names), each peer once per attempt, by one of its paths (the next one at the next attempt), and
     again after a pause that doubles from 2 s to 60 s (±20 %), for as long as the initrd lasts;
@@ -824,7 +824,7 @@ Proven on software TPMs and a real dm-crypt volume (`e2e/peer-unlock-swtpm.sh`):
   emergency path). `uki.py build` and `host_probe.py` refuse an image or a host without them.
 - **The client's unit** (`deploy/baremetal/initrd/regalia-unlock.service`, wanted by
   `cryptsetup.target`): sandboxed (no capability, no write anywhere but its own `/run/regalia` and the
-  answer to the request, no device but the TPM and the disks, read-only). Shown with a running systemd
+  answer to the request, no device but the TPM, so no disk). Shown with a running systemd
   and the real systemd-cryptsetup: the volume is mapped with the client's answer; with no peer the
   console's recovery key opens it and the client stands down; a mistyped recovery key neither stops nor
   restarts the client, and its attempts go on being numbered.
@@ -863,18 +863,18 @@ the client are on the console with no kernel argument. It is not secret. When a 
   by the LUKS2 UUID in the measured `regalia.site.cred`. Only a host shown to be before its genesis is opened by its
   LUKS2 label, `regalia-root`; anything else refuses the boot. Either way the disk is pinned once by its device
   number, kernel `diskseq` (the whole disk's, or the parent gendisk's for a partition; refused if absent), and
-  LUKS2 header UUID, and its LUKS2 header is read once and must have the one shape `install-host.sh` writes (cipher,
-  key size, sector size, data offset, one segment, one digest, known tokens: `cmd/regalia-unlock/rootheader.go`).
-  Anything else refuses the boot before the attach and before any prompt, and names the field on the console.
-  systemd-cryptsetup is given the checked copy of the header, not the disk's. After attach and in
+  LUKS2 header UUID, and its LUKS2 header is read once in the boot and must have the one shape `install-host.sh` writes (cipher,
+  key size, sector size, data offset, one segment, one digest, known tokens, every field LUKS2 requires, and no further header copy: `cmd/regalia-unlock/rootheader.go`).
+  Anything else refuses the boot before the attach, any prompt and any peer, and names the field on the console. The bytes that were checked
+  are kept for root alone in `/run/regalia-root-header`, which `initrd-switch-root.target` ends and `initrd-switch-root.service` removes before the root takes over; systemd-cryptsetup and the unlock client are given those bytes, never the disk's header again. After attach and in
   `regalia-root-verify.service`, the dm mapping's backing slave must match both the pinned `major:minor` and the
-  pinned `diskseq` (any mismatch or missing `diskseq` closes the mapping and refuses the boot). Legacy pins without
-  `diskseq` and `luks_uuid` are refused. By the label, the boot is refused too if another disk present at
+  pinned `diskseq` (any mismatch or missing `diskseq` closes the mapping and refuses the boot). Pins without
+  `diskseq`, `luks_uuid` and the copy's `header_sha256` are refused. By the label, the boot is refused too if another disk present at
   that moment carries the same LUKS2 label (a disk that cannot be read is named on the console, not counted), so remove an
   old host's disk before the first boot. **What this does not stop:** it checks the header's shape, not whose volume
   it is. A planted disk with the UUID (before genesis, the label) and exactly the installer's shape is still attached
   and prompted for, and opens with a passphrase of its own; only binding the volume to its enrolled volume-key digest,
-  which is not built yet, would refuse it. The unlock client still reads its tokens from the disk itself, and nothing
+  which is not built yet, would refuse it. Nothing
   authenticates the encrypted data. **The image holds nothing per host**, so one
   image has one PCR 11 for every host (it does pin one thing that is the same for every host of a
   deployment: the membership root it trusts, `/usr/lib/regalia/root-key.json`, a build input,
@@ -1730,7 +1730,7 @@ Therefore the UKI and `regalia.site.cred` MUST change together on an existing ho
 3. Publish a signed measurements document / manifest epoch that approves the new measurement set pairing the new UKI's PCR 11 with the new PCR 12 (keeping the legacy UKI + legacy PCR 12 set accepted until every host has cut over).
 4. On the host, install the new UKI and replace `loader/credentials/regalia.site.cred` on the ESP together before rebooting — never reboot onto the new UKI with the legacy `PARTLABEL` credential, and never replace `regalia.site.cred` while still booting the old UKI. If a host boots with a mismatched pair, unattended unlock refuses (and the new UKI refuses a legacy `PARTLABEL` credential even before cryptsetup), requiring restoring the matching UKI + `regalia.site.cred` pair on the ESP or console recovery.
 
-**Root-device pin threat model**: physical access during the initrd boot window — such as a same-UUID disk hot-swap or kernel `major:minor` device-number reuse after hot removal — is a DoS-only residual (or a burned boot session), never key release or a booted attacker `/var`. The derived LUKS2 passphrase opens only the real volume's enrolled keyslot, and obtaining the remote half still requires a peer-verified TPM quote over PCRs 7, 11, and 12 or the owner's card. Pinning the resolved block device (`/dev/block/<maj>:<min>`) together with its non-reused kernel `diskseq` (whole disk or parent gendisk for a partition; failing closed when unavailable) and LUKS2 header UUID, rejecting legacy pins without those fields, and verifying both the dm mapping's backing slave `major:minor` and `diskseq` after attach (closing the mapping and refusing on any mismatch) are defence in depth.
+**Root-device pin threat model**: physical access during the initrd boot window — such as a same-UUID disk hot-swap or kernel `major:minor` device-number reuse after hot removal — can stop the boot or burn its boot session, and it can do more: a disk planted before the pin, with the UUID and exactly the installer's header shape, is pinned and prompted for like the host's own, and if its own passphrase is typed at the console (the person planting it knows it) the host boots with **that disk's `/var`** (boot 7c of the QEMU suite shows it). Nothing refuses that until the volume is bound to its enrolled identity, which is not built yet. Two more paths need nobody at the console, and nothing refuses them either: the real volume's own ciphertext replayed at the same offsets under a copy of its real header (an older `/var`, or a mix of old and current sectors), and a `/var` forged by someone who holds the volume key; the enrolled identity would match in both, so they are carried to the slice that adds its check (regalia-kms-8uuc, S6). What it does not give is the real volume's data: the derived LUKS2 passphrase opens only the enrolled keyslot (a planted copy of the real header opens with it too, to noise: boot 7e), and obtaining the remote half still requires a peer-verified TPM quote over PCRs 7, 11, and 12 or the owner's card. Pinning the resolved block device (`/dev/block/<maj>:<min>`) together with its non-reused kernel `diskseq` (whole disk or parent gendisk for a partition; failing closed when unavailable) and LUKS2 header UUID, rejecting legacy pins without those fields, and verifying both the dm mapping's backing slave `major:minor` and `diskseq` after attach (closing the mapping and refusing on any mismatch) are defence in depth: they catch a disk that changes after the pin, not one planted before it.
 The post-attach answer gate is tracked as Part 1b.
 
 **ESP addon initrd threat model (PENDING (owner))**: `systemd-stub` unpacks ESP addon initrds after the UKI's initrd, so no in-initrd check can refuse them. They are measured into PCR 12, and the peers' PCR 7/11/12 quote then refuses automatic unlock: DoS-only. The residual is the human paths — owner unlock and console recovery — where a tampered initrd could capture what a person types. Before the first ceremony the owner chooses ONE mitigation (**PENDING (owner)**): (i) owner-unlock and console-recovery require a fresh PCR 7/11/12 quote, verified off the host by the owner's tooling, before the owner's contribution or a recovery passphrase is released; or (ii) an only-our-keys Secure Boot `db`, enrolled and verified by the enrolment probe.

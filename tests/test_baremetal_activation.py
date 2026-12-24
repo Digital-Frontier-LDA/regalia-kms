@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from deploy.baremetal import activation as act, beat, heartbeat, lease as runtime_lease, membership as m
 from tests.test_baremetal_membership_v4 import NODE_KEYS, OWNER_KEYS, STRANGER, manifest4, nodes4, p256_sig, pub
@@ -144,7 +145,7 @@ class Record(Case):
     def granted(self, counter, started=T0 - 3600):
         rec = act.GrantRecord(counter, self.path, started)
         _, expires = rec.check(lease(self.m1), T0)
-        rec.record(lease(self.m1), expires)
+        rec.record(lease(self.m1), expires, T0)
         return rec
 
     def test_a_grant_is_counted_recorded_and_then_binds_the_next(self):
@@ -278,7 +279,7 @@ class Issuance(Record):
 
     def test_one_retry_above_the_co_signer_s_last_grant_never_a_loop(self):
         a, b = self.node("a"), self.node("b")
-        b.record.record(lease(self.m1, activation_epoch=40), T0 + 600)        # b granted a at epoch 40, a's record lost
+        b.record.record(lease(self.m1, activation_epoch=40), T0 + 600, T0)        # b granted a at epoch 40, a's record lost
         asked = []
 
         def ask(peer, body):
@@ -332,7 +333,7 @@ class Issuance(Record):
 
         def ask(peer, body):
             sig = act.cosign(self.m1, peer, "a", body, self.clock(), b, lambda: True)
-            a.record.record(lease(self.m1, site="site-x", activation_epoch=99), T0 + 600)   # a co-signed another site meanwhile
+            a.record.record(lease(self.m1, site="site-x", activation_epoch=99), T0 + 600, T0)   # a co-signed another site meanwhile
             return sig
         with self.assertRaises(m.Refused):
             act.propose("a", "site-a", "sha256:" + "ab" * 32, self.m1, self.clock(), a, ask, ["b"], events.append)
@@ -358,6 +359,100 @@ class Issuance(Record):
                    not_before=stamp(T0 + 720), expires_at=stamp(T0 + 1320))
         sig2 = act.cosign(self.m1, "b", "c", l2, self.clock(T0 + 720), b_restarted, lambda: True)
         self.assertEqual((sig2["party"], counter.v), ("b", 2))
+
+
+class FailedWrite(Issuance):
+    """regalia-kms-5df: a grant whose record write fails after the counter moved, the process running on. The record no
+    longer stands, and the node started long ago: it must not be free to sign for another site while the lease it signed
+    before the failure still runs."""
+
+    def granted_b(self):
+        """b, up for an hour, has co-signed site-a on a at T0, until T0 + 600."""
+        path = pathlib.Path(self.d, "b-grant.json")
+        path.unlink(missing_ok=True)
+        b = self.node("b")
+        self.cosigned(b, "a", 1, T0)
+        return b
+
+    def cosigned(self, b, caller, epoch, at, life=600):
+        body = lease(self.m1, node_id=caller, site="site-" + caller, activation_epoch=epoch, not_before=stamp(at),
+                     expires_at=stamp(at + life))
+        return act.cosign(self.m1, "b", caller, body, self.clock(at), b, lambda: True)
+
+    def fail_replace(self, b):
+        with mock.patch.object(act.os, "replace", side_effect=OSError("replace failed")), self.assertRaisesRegex(OSError, "replace failed"):
+            self.cosigned(b, "a", 2, T0 + 60)
+
+    def fail_file_sync(self, b):
+        with mock.patch.object(act.os, "fsync", side_effect=OSError("fsync failed")), self.assertRaisesRegex(OSError, "fsync failed"):
+            self.cosigned(b, "a", 2, T0 + 60)
+
+    def fail_readback(self, b):
+        moved = b.record.counter.advance
+
+        def advance(n, allowance=None):
+            moved(n, allowance)
+            raise m.Refused("the counter could not be read back")
+        with mock.patch.object(b.record.counter, "advance", advance):
+            self.refused("could not be read back", self.cosigned, b, "a", 2, T0 + 60)
+
+    def lose_the_record(self, b):
+        self.cosigned(b, "a", 2, T0 + 60)
+        os.unlink(b.record.path)
+
+    def test_no_other_site_is_co_signed_until_the_wait_from_the_failure_has_passed(self):
+        for fault in (self.fail_replace, self.fail_file_sync, self.fail_readback, self.lose_the_record):
+            with self.subTest(fault.__name__):
+                b = self.granted_b()
+                fault(b)
+                self.assertEqual(b.record.counter.v, 2)       # the counter moved, the record on disk does not match it
+                self.refused("does not stand", self.cosigned, b, "c", 3, T0 + 120)          # site-a's lease runs until T0 + 600
+                self.refused("does not stand", self.cosigned, b, "a", 3, T0 + 120)          # nor the same site: every grant waits
+                free = T0 + 60 + act.RECOVERY_WAIT_S
+                self.refused("does not stand", self.cosigned, b, "c", 3, free - 1)
+                self.assertEqual(b.record.counter.v, 2)       # nothing refused moved the counter
+                self.assertEqual(self.cosigned(b, "c", 3, free)["party"], "b")
+                last, busy = b.record.state(free)             # and that grant wrote a record that stands: recovered
+                self.assertEqual((last["grants"], last["site"], busy), (3, "site-c", None))
+
+    def test_nor_does_the_node_activate_its_own_site(self):
+        b, c = self.granted_b(), self.node("c")
+        self.fail_replace(b)
+
+        def activate(at):
+            return act.propose("b", "site-b", "sha256:" + "ab" * 32, self.m1, self.clock(at), b,
+                               lambda peer, body: act.cosign(self.m1, peer, "b", body, self.clock(at), c, lambda: True), ["c"], lambda e: None)
+        self.refused("does not stand", activate, T0 + 120)
+        self.assertEqual(c.record.counter.v, 0)               # refused before any co-signer was asked
+        env = activate(T0 + 60 + act.RECOVERY_WAIT_S)
+        self.assertEqual([s["party"] for s in env["signatures"]], ["b", "c"])
+
+    def test_each_failure_restarts_the_wait(self):
+        b = self.granted_b()
+        self.fail_replace(b)
+        again = T0 + 60 + act.RECOVERY_WAIT_S
+        with mock.patch.object(act.os, "replace", side_effect=OSError("replace failed")), self.assertRaises(OSError):
+            self.cosigned(b, "a", 3, again)
+        self.refused("does not stand", self.cosigned, b, "c", 4, again + act.RECOVERY_WAIT_S - 1)
+        self.cosigned(b, "c", 4, again + act.RECOVERY_WAIT_S)
+
+    def test_a_shorter_renewal_never_shortens_what_the_record_holds(self):
+        """The lease until T0 + 600 still runs after a renewal until T0 + 90, whether that renewal's directory sync failed
+        (its record is in place, its signature never left) or it succeeded; and after a restart too."""
+        for fault in ([None, OSError("directory fsync failed")], [None, None]):
+            with self.subTest(fault=fault):
+                b = self.granted_b()
+                with mock.patch.object(act.os, "fsync", side_effect=fault):
+                    if fault[1] is None:
+                        self.cosigned(b, "a", 2, T0 + 60, life=30)
+                    else:
+                        with self.assertRaisesRegex(OSError, "directory fsync failed"):
+                            self.cosigned(b, "a", 2, T0 + 60, life=30)
+                for node in (b, self.node("b", b.record.counter, started=T0 + 100)):
+                    last, busy = node.record.state(T0 + 150)
+                    self.assertEqual((last["grants"], last["expires_at"], busy), (2, T0 + 600, None))
+                    self.refused("OVERLAP", self.cosigned, node, "c", 3, T0 + 150)
+                self.cosigned(b, "c", 3, T0 + 600 + act.SKEW_S)
 
 
 if __name__ == "__main__":

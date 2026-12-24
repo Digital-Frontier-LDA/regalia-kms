@@ -268,7 +268,7 @@ Not counted (false positives checked and left out):
 | `cmd/regalia-unlock/bootcfg/bootcfg.go:329` | b | len(pins)==0 → "the manifest leaves %s no peer with an address"; :332 len > 8. |
 | `cmd/regalia-unlock/config.go:85` | a | len(c.Peers) < 1 \|\| > 8 → "peers must list 1 to 8 peers" (mirror of unlock.py:605). |
 | `cmd/regalia-unlock/config.go:98` | b | "peer %s is listed twice, or is the node itself". |
-| `cmd/regalia-unlock/disk.go:46` | b | path token refused when t.Target == t.Peer: no self-path. |
+| `cmd/regalia-unlock/disk.go:48` | b | path token refused when t.Target == t.Peer: no self-path. |
 | `cmd/regalia-unlock/main.go:2` | b | "a key that needs the host's TPM and one peer, never the TPM alone". |
 | `cmd/regalia-unlock/wire.go:58` | b | credential(local, contribution, target, peer, epoch): two-party HKDF, peer is mandatory. |
 | `deploy/baremetal/attest.py:4` | b | "A peer decides whether to help a node boot from a TPM quote". There is no remote verifier at N=1. |
