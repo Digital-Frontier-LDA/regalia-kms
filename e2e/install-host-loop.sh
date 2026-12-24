@@ -17,7 +17,8 @@
 #   ext4 labelled regalia-var holding nothing (rootfs.tar is not extracted);
 #   the ESP holding the UKI at \EFI\Linux\<name>.efi and \EFI\BOOT\BOOTX64.EFI, byte for byte, and nothing else;
 #   the install record (v3), naming the root hash, every PARTUUID and the LUKS UUID.
-# And refused, each before anything is written: an image that is not its record's, AN IMAGE WHOSE RECORD NAMES ITS
+# And refused, each before anything is written: a TEST set whose marker says test_only without --staging (the marker's
+# content decides, regalia-kms-kk0p), an image that is not its record's, AN IMAGE WHOSE RECORD NAMES ITS
 # sha256 BUT WHOSE BLOCKS veritysetup REFUSES, a record whose PARTUUIDs are not the root hash's halves, a record with no
 # "usr", a UKI that is not its record's, --rootfs (no longer installed), a mirror (--disk twice), a disk too small for
 # the layout, the test mode on a disk that is not a loop device or on a loop device over a block device, a whole-device
@@ -63,7 +64,7 @@ import json, sys
 usr = dict(l.rstrip("\n").partition("=")[::2] for l in open(sys.argv[1]) if l.strip())
 for key in ("source_date_epoch", "erofs_size", "verity_size", "verity_format", "verity_data_block_size", "verity_hash_block_size"):
     usr[key] = int(usr[key])
-r = {"schema": "regalia.rootfs-build/v1", "commit": sys.argv[2], "usr": usr}
+r = {"schema": "regalia.rootfs-build/v1", "commit": sys.argv[2], "variant": "production", "usr": usr}
 exec(sys.argv[4])
 with open(sys.argv[3], "w") as f:
     json.dump(r, f, indent=1, sort_keys=True)
@@ -79,11 +80,23 @@ uki_record(){   # uki_record OUT IMAGE_SHA USR_ROOTHASH CMDLINE_USRHASH
     "$2" "$3" "$4" > "$1"; }
 UKI_SHA="$(sha256sum < "$W/e2e-test.efi" | cut -d' ' -f1)"
 uki_record "$W/e2e-test.signed.json" "$UKI_SHA" "$ROOTHASH" "$ROOTHASH"
+# the set's marker, as install-host.sh requires it (regalia-kms-kk0p): this stand-in set is a production one, and
+# the marker holds the set's five install inputs to their sha256 (the installer's own binding check)
+python3 -I - "$W" > "$W/manifest.json" <<'PY'
+import hashlib, json, sys
+w = sys.argv[1]
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+inputs = (w + "/img/usr.erofs", w + "/img/usr.verity", w + "/rootfs-build.json", w + "/e2e-test.efi", w + "/e2e-test.signed.json")
+json.dump({"test_only": False, "files": {p.rsplit("/", 1)[1]: digest(p) for p in inputs}}, sys.stdout, indent=1, sort_keys=True)
+sys.stdout.write("\n")
+PY
 truncate -s 16G "$W/disk.img"
 LOOP="$(losetup --find --show --partscan "$W/disk.img")"
 # install DISK RECORD [USR] [VERITY] [more arguments]
 install(){ REGALIA_INSTALL_TEST=1 "$INSTALLER" --disk "$1" --usr "${3:-$USR}" --usr-verity "${4:-$VER}" --rootfs-record "$2" \
-             --uki "$W/e2e-test.efi" --uki-record "$W/e2e-test.signed.json" --out "$W/out" "${@:5}" <<< "$PASS"; }
+             --uki "$W/e2e-test.efi" --uki-record "$W/e2e-test.signed.json" --manifest "$W/manifest.json" --out "$W/out" "${@:5}" <<< "$PASS"; }
 untouched(){ for d in "$@"; do [ -z "$(lsblk -no NAME "$d" | tail -n +2)" ] && [ -z "$(wipefs --noheadings "$d")" ] || return 1; done; }
 refused(){   # refused WHY DISK RECORD [USR] [VERITY] [more]: the installer fails, saying WHY, and DISK is untouched
   local why="$1" out rc; shift
@@ -127,6 +140,11 @@ ok $? "a UKI whose usrhash= is another /usr's (one digit) is refused, the disk u
 uki_record "$W/e2e-test.signed.json" "$UKI_SHA" "$ROOTHASH" "$OTHERHASH"
 refused "the UKI's command line does not carry exactly usrhash=$ROOTHASH" "$LOOP" "$W/rootfs-build.json"
 ok $? "a UKI record whose usr_roothash is not its command line's usrhash= is refused"
+# the set's marker (regalia-kms-kk0p): the TEST set (its manifest says test_only, and names the TEST certificates'
+# subjects) is refused without --staging, the disk untouched — the marker's content decides, as the files are named
+printf '{"schema": "regalia.staging-artifacts/v1", "test_only": true, "test_certificates": {"keys/TEST-secure-boot.crt": "CN=TEST secure-boot key\\\\, not for production"}}\n' > "$W/test-manifest.json"
+refused "the set's marker says test_only" "$LOOP" "$W/rootfs-build.json" "" "" --manifest "$W/test-manifest.json"
+ok $? "a TEST set (its manifest says test_only) is refused without --staging, the disk untouched"
 printf '{"signed": {"image_sha256": "%s"}}\n' "$UKI_SHA" > "$W/e2e-test.signed.json"
 refused "the UKI's record names no /usr" "$LOOP" "$W/rootfs-build.json"; ok $? "a UKI record built before usrhash= (no usr_roothash) is refused"
 cp "$W/uki-good.json" "$W/e2e-test.signed.json"
@@ -139,7 +157,7 @@ truncate -s 8G "$W/small.img"; SMALL="$(losetup --find --show "$W/small.img")"
 refused "the layout needs" "$SMALL" "$W/rootfs-build.json"; ok $? "a disk too small for the layout and a /var is refused, untouched"
 losetup -d "$SMALL"; SMALL=""
 out="$(REGALIA_INSTALL_TEST=1 "$INSTALLER" --disk /dev/null --usr "$USR" --usr-verity "$VER" --rootfs-record "$W/rootfs-build.json" --uki "$W/e2e-test.efi" \
-         --uki-record "$W/e2e-test.signed.json" --out "$W/out" <<< "$PASS" 2>&1)" && rc=0 || rc=$?
+         --uki-record "$W/e2e-test.signed.json" --manifest "$W/manifest.json" --out "$W/out" <<< "$PASS" 2>&1)" && rc=0 || rc=$?
 [ "$rc" != 0 ] && grep -qE "not a block device|is for a /dev/loopN only" <<< "$out"; ok $? "the test mode is refused for anything but a loop device"
 # a loop device over a block device is that device: the test mode asks no serial, so it is refused there too
 OVER="$(losetup --find --show "$LOOP")"
@@ -249,6 +267,7 @@ assert r["usr"]["roothash"] == roothash and r["usr"]["slot"] == "a" and r["usr"]
 assert r["uki_sha256"] == uki and r["luks_uuid"] == luks and r["rootfs_commit"] == commit, r
 assert r["partuuids"] == {"esp": esp, "usr_a": ua, "usr_a_verity": uav, "usr_b": ub, "usr_b_verity": ubv, "var": var}, r["partuuids"]
 assert r["usr_partition_size"] == 4 * 1024 ** 3 and r["usr_verity_partition_size"] == 128 * 1024 ** 2, r
+assert r["test_only"] is False, r
 assert r["efi_entry"] is False and "rootfs_sha256" not in r
 PY
 

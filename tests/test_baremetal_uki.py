@@ -38,17 +38,26 @@ USRHASH = hashlib.sha256(b"the TEST /usr image").hexdigest()
 VAR_MOUNT = "systemd.mount-extra=/dev/mapper/root:/var:ext4:x-initrd.mount,x-systemd.device-timeout=0,nodev,nosuid,noexec"
 VERITY = "root=tmpfs usrhash=%s systemd.verity_usr_options=panic-on-corruption %s" % (USRHASH, VAR_MOUNT)
 BASE = "quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot rootflags=x-systemd.device-timeout=0"
+# the production CN (of a role) that follows a first CN=TEST in the escaping tests. Kept apart from it: written as one
+# literal, the subject reads as a credential to the secret scanner (.gitleaks.toml: compose, never allowlist)
+PRODUCTION_CN = ",CN=regalia-kms %s key"
+# ... and the TEST CN (of a role) that follows a first, production CN, kept apart from it for the same reason
+TEST_CN = ",CN=TEST %s key"
 
 
 def uuid(half):
     return "-".join((half[:8], half[8:12], half[12:16], half[16:20], half[20:]))
 
 
-def usr_record(roothash=USRHASH, **usr):
-    """build-rootfs.sh's rootfs-build.json, the fields uki.py reads: "usr", its root hash and the PARTUUIDs its halves."""
+def usr_record(roothash=USRHASH, variant=None, **usr):
+    """build-rootfs.sh's rootfs-build.json, the fields uki.py reads: "usr", its root hash and the PARTUUIDs its
+    halves, and the variant the build says (build-rootfs.sh --variant: its record's "variant")."""
     fields = {"roothash": roothash, "usr_partuuid": uuid(roothash[:32]), "usr_verity_partuuid": uuid(roothash[32:])}
     fields.update(usr)
-    return json.dumps({"schema": "regalia.rootfs-build/v1", "commit": "ab" * 20, "usr": fields}).encode()
+    record = {"schema": "regalia.rootfs-build/v1", "commit": "ab" * 20, "usr": fields}
+    if variant is not None:
+        record["variant"] = variant
+    return json.dumps(record).encode()
 
 
 def pe(sections, virtual=None, addresses=None, size_of_image=None):
@@ -187,8 +196,11 @@ def write_inventory(data, directory):
 
 
 def setUpModule():
-    """The TEST keys, once for the module: three signing keys, a fourth, one too large and one that is not RSA.
-    And the inventory the fixture's initrd is reviewed against, in place of the reviewed image's (#198)."""
+    """The signing keys, once for the module: three, a fourth, one too large and one that is not RSA. The
+    fixture's build is a production one, and uki.py sign refuses a TEST certificate on it (regalia-kms-kk0p):
+    the fixture's certificates carry production subjects, and the three roles' keys are made a second time with
+    the staging build's TEST subjects ("CN=TEST <role> key, not for production"), for the refusal tests. And the
+    inventory the fixture's initrd is reviewed against, in place of the reviewed image's (#198)."""
     global KEYS
     KEYS = tempfile.mkdtemp()
     unittest.addModuleCleanup(shutil.rmtree, KEYS, True)
@@ -200,7 +212,9 @@ def setUpModule():
         key = os.path.join(KEYS, name)
         run("genrsa", "-out", key + ".key", str(bits))
         run("rsa", "-in", key + ".key", "-pubout", "-out", key + ".pub")
-        run("req", "-new", "-x509", "-key", key + ".key", "-out", key + ".crt", "-subj", "/CN=TEST %s key, not for production/" % name, "-days", "30")
+        run("req", "-new", "-x509", "-key", key + ".key", "-out", key + ".crt", "-subj", "/CN=regalia-kms %s key/" % name, "-days", "30")
+        if name in ("initrd", "system", "secure_boot"):
+            run("req", "-new", "-x509", "-key", key + ".key", "-out", key + ".test.crt", "-subj", "/CN=TEST %s key, not for production/" % name, "-days", "30")
     run("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", os.path.join(KEYS, "ec.key"))
     run("pkey", "-in", os.path.join(KEYS, "ec.key"), "-pubout", "-out", os.path.join(KEYS, "ec.pub"))
 
@@ -364,6 +378,12 @@ class Case(unittest.TestCase):
         keys = {role: (self.key(role, "key"), self.key(role, "crt")) for role in ("initrd", "system", "secure_boot")}
         keys.update(change)
         return keys
+
+    def staging_subject_keys(self):
+        """The same three keys, their certificates saying TEST (the staging build's subject): for the refusal
+        tests. The keys are the record's and the image's; only the certificates' word changes. (A helper, not a
+        test: a name beginning test_ would make unittest collect it as a passing test in every Case subclass.)"""
+        return {role: (self.key(role, "key"), self.key(role, "test.crt")) for role in ("initrd", "system", "secure_boot")}
 
     def sign(self, record=None, keys=None, source="file", inputs=None, second=None):
         record = record or self.build()
@@ -821,8 +841,10 @@ class Sign(Case):
         self.assertEqual(len(json.loads(dict(uki.sections(image))[".pcrsig"])["sha256"]), 2)
         # each signature was asked of its own key, for its own phase, with a certificate; the second appended to the first
         asked = [FakeTools.options(c[2:]) for c in self.tools.calls if c[:2] == [uki.TOOLS["measure"], "sign"]]
-        self.assertEqual([(o["--phase"], o["--private-key"], o["--certificate"]) for o in asked],
-                         [([uki.PHASE_PATHS[p]], [self.key(p, "key")], [self.key(p, "crt")]) for p in attest.PHASES])
+        self.assertEqual([(o["--phase"], o["--private-key"]) for o in asked],
+                         [([uki.PHASE_PATHS[p]], [self.key(p, "key")]) for p in attest.PHASES])
+        self.assertTrue(all(len(o["--certificate"]) == 1 and o["--certificate"][0] != self.key(p, "crt")
+                            for o, p in zip(asked, attest.PHASES)))
         self.assertEqual(["--append" in o for o in asked], [False, True])
         self.assertFalse([o for o in asked if "--private-key-source" in o])
         with open(os.path.join(self.out, "image-7.signed.json"), "rb") as f:
@@ -1005,6 +1027,279 @@ class Hardening(Case):
         os.symlink(os.path.join(self.d, "elsewhere.json"), os.path.join(self.out, "image-7.record.json"))
         self.refused("already exists: nothing is overwritten", self.build)
         self.assertFalse(os.path.exists(os.path.join(self.d, "elsewhere.json")))
+
+
+class TestKeys(Case):
+    """A TEST key signs only the staging variant (regalia-kms-kk0p): the certificates say so in their subjects
+    (the staging build makes them "CN=TEST <role> key, not for production"), and the staging variant is what the
+    build itself says — regalia.staging=1 on the measured command line, once, and "variant": "staging" in the
+    /usr record. A production build with a TEST key is refused at signing, before anything is written; the
+    refusal rests on the certificates' subjects, not on the files' names."""
+
+    def test_a_test_key_is_refused_on_a_production_build(self):
+        record = self.build()
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=self.staging_subject_keys())
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")), "a refused signing wrote an image")
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.signed.json")), "a refused signing wrote a record")
+
+    def test_a_test_key_signs_the_staging_variant(self):
+        inputs = dict(self.inputs,
+                      cmdline=self.write("cmdline-staging", (BASE + " regalia.staging=1\n").encode()),
+                      usr_record=self.write("usr-record-staging", usr_record(variant="staging")))
+        record = self.build(inputs=inputs)
+        signed = self.sign(record, keys=self.staging_subject_keys(), inputs=inputs)
+        self.assertIn("signed", signed)
+
+    def test_the_staging_variant_is_both_words_not_either(self):
+        # only the command line's word: the /usr record is not the staging variant
+        inputs = dict(self.inputs, cmdline=self.write("cmdline-staging", (BASE + " regalia.staging=1\n").encode()))
+        record = self.build(inputs=inputs, name="only-the-word")
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=self.staging_subject_keys(), inputs=inputs)
+        # only the record's variant: the measured command line has no staging word
+        inputs = dict(self.inputs, usr_record=self.write("usr-record-staging", usr_record(variant="staging")))
+        record = self.build(inputs=inputs, name="only-the-variant")
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=self.staging_subject_keys(), inputs=inputs)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "only-the-word.efi")))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "only-the-variant.signed.json")))
+
+    def test_the_refusal_rests_on_the_certificates_not_their_names(self):
+        record = self.build()
+        # the TEST certificates renamed to production names: the subject still says TEST, and the refusal stands
+        renamed = {}
+        for role in ("initrd", "system", "secure_boot"):
+            renamed[role] = (self.key(role, "key"), self.write(role + "-signing.crt", uki.read(self.key(role, "test.crt"))))
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=renamed)
+        # ... and a production certificate renamed to a TEST name signs: the name is not the word
+        production = {}
+        for role in ("initrd", "system", "secure_boot"):
+            production[role] = (self.key(role, "key"), self.write("TEST-" + role + "-named.crt", uki.read(self.key(role, "crt"))))
+        signed = self.sign(record, keys=production)
+        self.assertIn("signed", signed)
+
+    def test_the_cn_attribute_decides_not_the_subjects_start(self):
+        # the CN says TEST, but another attribute stands before it in the RFC 2253 subject: still a TEST key
+        not_first = {role: "O=staging,CN=TEST %s key" % role for role in ("initrd", "system", "secure_boot")}
+        self.refused("a TEST key signs only the staging variant", uki.check_signing_keys, not_first, BASE, usr_record(variant="production"))
+        # a production subject that merely contains TEST elsewhere (another attribute, or mid-CN) is not a TEST key
+        production = {
+            "initrd": "O=regalia TEST site,CN=regalia-kms initrd key",
+            "system": "CN=regalia-kms system key",
+            "secure_boot": "CN=regalia-kms TESTNET secure-boot key",
+        }
+        uki.check_signing_keys(production, BASE, usr_record(variant="production"))
+
+    def test_the_refusal_holds_when_the_cn_is_not_first_in_the_subject(self):
+        # certificates whose RFC 2253 subject carries another attribute before the CN: the refusal rests on the
+        # parsed subject, so a production build is still refused
+        keys = {}
+        for role in ("initrd", "system", "secure_boot"):
+            base = os.path.join(self.d, "notfirst-" + role)
+            # the certificate from the fixture's own key: the refusal must rest on the subject, not a key mismatch
+            subprocess.run(["openssl", "req", "-new", "-x509", "-key", self.key(role, "key"),
+                            "-out", base + ".crt", "-days", "1", "-subj", "/CN=TEST %s key/O=staging/" % role],
+                           check=True, capture_output=True)
+            keys[role] = (self.key(role, "key"), base + ".crt")
+            shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", base + ".crt"],
+                                   check=True, stdout=subprocess.PIPE, text=True).stdout
+            self.assertTrue(shown.strip().removeprefix("subject=").strip().startswith("O=staging"),
+                            "the fixture does not carry another attribute before the CN: %s" % shown)
+        record = self.build()
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=keys)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")), "a refused signing wrote an image")
+        # ... and the same three keys in production subjects that carry TEST only outside the CN sign: that is not the word
+        production = {}
+        for role in ("initrd", "system", "secure_boot"):
+            base = os.path.join(self.d, "prod-" + role)
+            subprocess.run(["openssl", "req", "-new", "-x509", "-key", self.key(role, "key"),
+                            "-out", base + ".crt", "-days", "1", "-subj", "/O=regalia TEST site/CN=regalia-kms %s key/" % role],
+                           check=True, capture_output=True)
+            production[role] = (self.key(role, "key"), base + ".crt")
+        signed = self.sign(record, keys=production)
+        self.assertIn("signed", signed)
+
+    def test_escaped_backslashes_and_escaped_commas_in_subjects(self):
+        # an even number of backslashes leaves the comma as an attribute separator; an odd number escapes it
+        self.assertEqual(uki.certificate_cn("O=staging\\\\,CN=TEST initrd key"), "TEST initrd key")
+        self.assertTrue(uki.says_test("O=staging\\\\,CN=TEST initrd key"))
+        self.refused("a TEST key signs only the staging variant", uki.check_signing_keys,
+                     {"initrd": "O=staging\\\\,CN=TEST initrd key"}, BASE, usr_record(variant="production"))
+        self.assertEqual(uki.certificate_cn("O=regalia\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"), "regalia-kms initrd key")
+        self.assertFalse(uki.says_test("O=regalia\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"))
+        self.assertIsNone(uki.certificate_cn("O=regalia\\,CN=TEST initrd key"))
+        self.assertFalse(uki.says_test("O=regalia\\,CN=TEST initrd key"))
+        self.assertEqual(uki.certificate_cn("O=staging\\\\\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"), "regalia-kms initrd key")
+        self.assertFalse(uki.says_test("O=staging\\\\\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd"))
+        self.assertEqual(uki.certificate_cn("CN=TEST initrd key\\, not for production"), "TEST initrd key\\, not for production")
+        self.assertTrue(uki.says_test("CN=TEST initrd key\\, not for production"))
+        uki.check_signing_keys(
+            {"initrd": "O=regalia\\,CN=TEST initrd key" + PRODUCTION_CN % "initrd",
+             "system": "O=staging\\\\\\,CN=TEST system key" + PRODUCTION_CN % "system",
+             "secure_boot": "O=regalia\\,CN=TEST secure_boot key"},
+            BASE, usr_record(variant="production"))
+        # real certificates with a trailing backslash in O before CN=TEST
+        keys = {}
+        for role in ("initrd", "system", "secure_boot"):
+            base = os.path.join(self.d, "esc-bs-" + role)
+            subprocess.run(["openssl", "req", "-new", "-x509", "-key", self.key(role, "key"),
+                            "-out", base + ".crt", "-days", "1", "-subj", "/CN=TEST %s key/O=staging\\\\/" % role],
+                           check=True, capture_output=True)
+            shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", base + ".crt"],
+                                   check=True, stdout=subprocess.PIPE, text=True).stdout
+            self.assertTrue(shown.strip().removeprefix("subject=").strip().startswith("O=staging\\\\,"), shown)
+            keys[role] = (self.key(role, "key"), base + ".crt")
+        record = self.build()
+        self.refused("a TEST key signs only the staging variant", self.sign, record, keys=keys)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")))
+        # real certificates with an escaped comma inside O and a production CN
+        production = {}
+        for role in ("initrd", "system", "secure_boot"):
+            base = os.path.join(self.d, "esc-comma-" + role)
+            subprocess.run(["openssl", "req", "-new", "-x509", "-key", self.key(role, "key"),
+                            "-out", base + ".crt", "-days", "1", "-subj", "/CN=regalia-kms %s key/O=regalia,CN=TEST key/" % role],
+                           check=True, capture_output=True)
+            shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", base + ".crt"],
+                                   check=True, stdout=subprocess.PIPE, text=True).stdout
+            self.assertTrue(shown.strip().removeprefix("subject=").strip().startswith("O=regalia\\,CN=TEST key,"), shown)
+            production[role] = (self.key(role, "key"), base + ".crt")
+        signed = self.sign(record, keys=production)
+        self.assertIn("signed", signed)
+
+    def test_any_cn_that_says_test_makes_a_test_key(self):
+        # a subject may carry more than one CN: one that says TEST, wherever it stands among them, is the certificate's word
+        for subject in ("CN=regalia-kms initrd key" + TEST_CN % "initrd",
+                        "CN=TEST initrd key" + PRODUCTION_CN % "initrd",
+                        "CN=regalia-kms initrd key+" + (TEST_CN % "initrd")[1:],
+                        "CN=regalia-kms initrd key,O=staging" + (TEST_CN % "initrd").replace("CN=TEST", "cn=test-"),
+                        "CN=regalia-kms initrd key" + PRODUCTION_CN % "second" + TEST_CN % "initrd",
+                        "CN=" + TEST_CN % "initrd",
+                        # an even number of backslashes: the comma separates, and the TEST CN is an attribute of its own
+                        "CN=regalia-kms initrd key\\\\" + TEST_CN % "initrd"):
+            with self.subTest(subject=subject):
+                self.assertTrue(uki.says_test(subject))
+                self.refused("a TEST key signs only the staging variant", uki.check_signing_keys, {"initrd": subject}, BASE,
+                             usr_record(variant="production"))
+        # the word rule is the one CN's, for each of them: not TESTNET, not another attribute, not a comma escaped into a value
+        for subject in ("CN=regalia-kms initrd key" + (TEST_CN % "initrd").replace("TEST", "TESTNET"),
+                        "CN=regalia-kms initrd key" + PRODUCTION_CN % "TEST",
+                        "CN=regalia-kms initrd key" + PRODUCTION_CN % "second" + ",O=TEST site",
+                        "CN=regalia-kms initrd key\\" + TEST_CN % "initrd",
+                        "CN=regalia-kms initrd key\\\\\\" + TEST_CN % "initrd"):
+            with self.subTest(subject=subject):
+                self.assertFalse(uki.says_test(subject))
+                uki.check_signing_keys({"initrd": subject}, BASE, usr_record(variant="production"))
+        # certificate_cn still names the first CN
+        self.assertEqual(uki.certificate_cn("CN=regalia-kms initrd key" + TEST_CN % "initrd"), "regalia-kms initrd key")
+
+    def test_a_certificate_whose_second_cn_says_test_signs_no_production_build(self):
+        # one role's certificate at a time, the other two the production ones: the RFC 2253 subject shows the CNs in the
+        # reverse of -subj's order, so the TEST CN given first is the second one read
+        record = self.build()
+        for role in ("initrd", "system", "secure_boot"):
+            with self.subTest(role=role):
+                cert = os.path.join(self.d, "two-cn-" + role + ".crt")
+                given = "/CN=TEST %s key" % role + "/CN=regalia-kms %s key/" % role
+                subprocess.run(["openssl", "req", "-new", "-x509", "-key", self.key(role, "key"), "-out", cert, "-days", "1", "-subj", given],
+                               check=True, capture_output=True)
+                shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", cert],
+                                       check=True, stdout=subprocess.PIPE, text=True).stdout
+                self.assertEqual(shown.strip().removeprefix("subject=").strip(), "CN=regalia-kms %s key" % role + TEST_CN % role)
+                self.refused("a TEST key signs only the staging variant", self.sign, record,
+                             keys=self.signing_keys(**{role: (self.key(role, "key"), cert)}))
+                self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")), "a refused signing wrote an image")
+                self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.signed.json")), "a refused signing wrote a record")
+
+    def test_the_variant_is_judged_from_the_usr_record_whose_digest_matched(self):
+        # the build says staging on its command line only: its /usr record is the production one, so a TEST key is refused.
+        # The file says staging for whoever reads it a second time, and is the record's own again for the copy that is built
+        genuine, swapped = usr_record(variant="production"), usr_record(variant="staging")
+        path = self.write("usr-record-swapped", genuine)
+        inputs = dict(self.inputs, usr_record=path, cmdline=self.write("cmdline-staging", (BASE + " regalia.staging=1\n").encode()))
+        record = self.build(inputs=inputs)
+        real, reads = uki.read, []
+
+        def read(name, *limit):
+            content = real(name, *limit)
+            if name == path:
+                reads.append(content)
+                self.write("usr-record-swapped", swapped if len(reads) == 1 else genuine)
+            return content
+
+        with mock.patch.object(uki, "read", read):
+            self.refused("the /usr record says 'production', not staging", self.sign, record, keys=self.staging_subject_keys(), inputs=inputs)
+        self.assertEqual(reads, [genuine], "the /usr record was read again after its digest was checked")
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")), "a refused signing wrote an image")
+
+    def test_no_input_is_read_again_from_its_path_between_its_digest_check_and_its_copy(self):
+        # two reads of each input's own path: the one whose digest is checked, and the one that makes the private copy,
+        # whose digest is checked again. Whatever else the signer judges or shows comes from bytes it has checked
+        record = self.build()
+        real, reads = uki.read, {self.inputs[key]: 0 for key in record["inputs"]}
+
+        def read(name, *limit):
+            if name in reads:
+                reads[name] += 1
+            return real(name, *limit)
+
+        with mock.patch.object(uki, "read", read):
+            self.assertIn("signed", self.sign(record))
+        self.assertEqual({key: reads[self.inputs[key]] for key in record["inputs"]}, {key: 2 for key in record["inputs"]})
+
+    def test_certificates_replaced_after_the_subject_check_are_not_what_signs(self):
+        record = self.build()
+        certs, orig_bytes, keys = {}, {}, {}
+        for role in ("initrd", "system", "secure_boot"):
+            orig_bytes[role] = uki.read(self.key(role, "crt"))
+            certs[role] = self.write("mutable-%s.crt" % role, orig_bytes[role])
+            keys[role] = (self.key(role, "key"), certs[role])
+        replaced = []
+
+        def swap(options):
+            if not replaced:
+                replaced.append(True)
+                for role in ("initrd", "system", "secure_boot"):
+                    with open(certs[role], "wb") as f:
+                        f.write(uki.read(self.key(role, "test.crt")))
+
+        self.tools.on_ukify = swap
+        recorded = []
+        orig_measure = self.tools.systemd_measure
+        orig_sbsign = self.tools.sbsign
+        orig_sbverify = self.tools.sbverify
+
+        def measure_spy(argv, ok):
+            if argv[1] == "sign":
+                opts = FakeTools.options(argv[2:])
+                phase = opts["--phase"][0]
+                role = "initrd" if phase == uki.PHASE_PATHS["initrd"] else "system"
+                path = opts["--certificate"][0]
+                recorded.append(("measure", role, path, uki.read(path)))
+            return orig_measure(argv, ok)
+
+        def sbsign_spy(argv, ok):
+            opts = FakeTools.options(argv[1:-1])
+            path = opts["--cert"][0]
+            recorded.append(("sbsign", "secure_boot", path, uki.read(path)))
+            return orig_sbsign(argv, ok)
+
+        def sbverify_spy(argv, ok):
+            opts = FakeTools.options(argv[1:-1])
+            path = opts["--cert"][0]
+            recorded.append(("sbverify", "secure_boot", path, uki.read(path)))
+            return orig_sbverify(argv, ok)
+
+        self.tools.systemd_measure = measure_spy
+        self.tools.sbsign = sbsign_spy
+        self.tools.sbverify = sbverify_spy
+        signed = self.sign(record, keys=keys)
+        self.assertTrue(replaced, "the swap hook never ran")
+        self.assertEqual([(step, role) for step, role, _, _ in recorded],
+                         [("measure", "initrd"), ("measure", "system"), ("sbsign", "secure_boot"), ("sbverify", "secure_boot")])
+        for step, role, path, data in recorded:
+            self.assertNotEqual(path, certs[role], "%s read the mutable certificate path instead of its copy" % step)
+            self.assertEqual(data, orig_bytes[role], "%s read replaced certificate bytes" % step)
+        der = subprocess.run(["openssl", "x509", "-outform", "der"], input=orig_bytes["secure_boot"],
+                             check=True, capture_output=True).stdout
+        self.assertEqual(signed["signed"]["secure_boot_cert_sha256"], uki.sha256(der))
 
 
 class Verify(Case):
@@ -1459,6 +1754,32 @@ class RootKey(Case):
         said = []
         uki.sign(inputs, record, self.signing_keys(), "file", self.out, run=self.tools, second_record=json.loads(json.dumps(record)),
                  report=said.append)
+        self.assertIn("the initrd trusts membership root ed25519 %s" % json.loads(ROOT_KEY)[:16], said[0])
+
+    def test_the_root_the_signer_shows_is_the_one_whose_digest_matched(self):
+        # the file holds another root from its digest check until the line is shown, and its own again for the copy
+        record = self.build()
+        path = self.write("root-key-swapped.json", ROOT_KEY)
+        inputs = dict(self.inputs, root_key=path)
+        real, reads, said = uki.read, [], []
+
+        def read(name, *limit):
+            content = real(name, *limit)
+            if name == path:
+                reads.append(content)
+                if len(reads) == 1:
+                    self.write("root-key-swapped.json", self.OTHER)
+            return content
+
+        def report(line):
+            said.append(line)
+            self.write("root-key-swapped.json", ROOT_KEY)
+
+        with mock.patch.object(uki, "read", read):
+            signed = uki.sign(inputs, record, self.signing_keys(), "file", self.out, run=self.tools,
+                              second_record=json.loads(json.dumps(record)), report=report)
+        self.assertIn("signed", signed)
+        self.assertEqual(len(said), 1)
         self.assertIn("the initrd trusts membership root ed25519 %s" % json.loads(ROOT_KEY)[:16], said[0])
 
 

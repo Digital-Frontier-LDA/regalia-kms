@@ -41,7 +41,7 @@
 #   OUT/TEST-checksums.txt      sha256sum -c lines for the install inputs (what install-host.sh reads)
 #
 # THE USRHASH CHECK, before the manifest: the signed record's usr_roothash, and the one usrhash= of its measured
-# command line, must be the rootfs record's usr.roothash (the same judgement install-host.sh:118-197 makes of the
+# command line, must be the rootfs record's usr.roothash (the same judgement install-host.sh:264-329 makes of the
 # same two files). A mismatch refuses the set: the UKI would open no /usr from the disk, and no manifest is written.
 #
 # THE KERNEL COMMAND LINE: uki-build.sh:121's base (a physical host: no serial console word), plus
@@ -52,8 +52,9 @@
 #
 # LIMITATIONS: as the builders' (their headers): network at the pinned snapshot, an unsigned build record, checked
 # once and used later. The staging variant is a STAGING-ONLY image (deploy/baremetal/imagevariant.py refuses a
-# production build that holds any of it); never install this set on a production host: install-host.sh reads neither the
-# name nor the marker and would write it (STAGING-RUN.md, "Not a production artifact", says what does refuse it).
+# production build that holds any of it); never install this set on a production host: install-host.sh reads the
+# set's marker (its manifest) and refuses the TEST set without --staging (regalia-kms-kk0p; STAGING-RUN.md,
+# "Not a production artifact", says what does refuse it).
 
 set -euo pipefail
 umask 022
@@ -157,7 +158,9 @@ python3 -BEs -m deploy.baremetal.bootpins unpack linux "$OUT/linux.deb" "$OUT/li
 python3 -BEs -m deploy.baremetal.bootpins fetch stub "$OUT/stub.deb"
 python3 -BEs -m deploy.baremetal.bootpins unpack stub "$OUT/stub.deb" "$OUT/stub"
 
-# 4. the TEST keys, the way e2e/unlock-boot-qemu.sh:352-356 makes its own: one RSA-2048 key per role, named TEST
+# 4. the TEST keys: one RSA-2048 key per role, self-signed, their certificates' subjects saying TEST, not for
+#    production (uki.py sign takes these subjects only for the staging variant: this build is it, and the e2e
+#    jobs' stand-ins for the production signing keys say stand-in in theirs, not TEST)
 mkdir -p "$OUT/keys"
 for k in initrd system secure-boot; do
   openssl genrsa -out "$OUT/keys/TEST-$k.key" 2048 2>/dev/null
@@ -195,7 +198,7 @@ python3 -BEs -m deploy.baremetal.uki sign "${UKI_IN[@]}" --record "$OUT/uki/$NAM
   --second-record "$OUT/uki-second/$NAME.record.json" --out "$OUT/uki" "${UKI_KEYS[@]}" > "$OUT/uki-sign.log" 2>&1 \
   || { tail -20 "$OUT/uki-sign.log"; die "uki.py sign refused (above)"; }
 
-# 7. the usrhash check, before anything is declared a set (the same judgement install-host.sh:118-197 makes).
+# 7. the usrhash check, before anything is declared a set (the same judgement install-host.sh:264-329 makes).
 # The check takes its two records as $1 and $2, so it can be run on made-up records without a build
 # (tests/test_baremetal_staging_artifacts.py extracts it between the markers).
 usrhash_check(){  # $1 the signed UKI record, $2 the rootfs record
@@ -226,15 +229,43 @@ if ! usrhash_check "$OUT/uki/$NAME.signed.json" "$OUT/rootfs/TEST-rootfs-build.j
   die "the usrhash check refused the set (above): the UKI's usrhash is not the rootfs's root hash, and no manifest is written"
 fi
 
-# 8. the manifest: the marker (test_only, and the subjects read from the certificates themselves), the commit, the
-# snapshot, the variant, the usrhash, and the sha256 of the files it lists. A set whose rootfs is not the staging
-# variant, or with a certificate that does not say TEST, gets no manifest.
+# 8. the manifest: the marker (test_only, and the subjects read from the certificates themselves — a TEST
+# certificate by any CN of its subject, at whatever position and whatever its case), the commit,
+# the snapshot, the variant, the usrhash, and the sha256 of the files it lists. A set whose rootfs is not the
+# staging variant, or with a certificate that does not say TEST, gets no manifest.
 # As the check, it takes its inputs as $1 and $2 (tests/test_baremetal_staging_artifacts.py runs it on a made-up OUT).
 write_manifest(){  # $1 OUT, $2 NAME (with its TEST- prefix)
 # MANIFEST-BEGIN
   python3 -I - "$1" "$2" <<'PY'
-import hashlib, json, os, subprocess, sys
+import hashlib, json, os, re, subprocess, sys
 out, name = sys.argv[1], sys.argv[2]
+
+def cns_of(subject):
+    # every CN attribute of the subject (RFC 2253), as its values, whatever position each holds and whatever its
+    # case; the same judgement uki.py's says_test and install-host.sh's marker make of the same subjects (keep
+    # the three in step). Split on ',' or '+' only when preceded by an even number of backslashes.
+    if not isinstance(subject, str):
+        return []
+    parts, start, backslashes = [], 0, 0
+    for i, ch in enumerate(subject):
+        if ch == "\\":
+            backslashes += 1
+            continue
+        if ch in (",", "+") and backslashes % 2 == 0:
+            parts.append(subject[start:i])
+            start = i + 1
+        backslashes = 0
+    parts.append(subject[start:])
+    cns = []
+    for part in parts:
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip().casefold() == "cn":
+            cns.append(value.strip())
+    return cns
+
+def says_test(subject):
+    return any(re.match(r"test(?![0-9a-z])", cn.casefold()) is not None for cn in cns_of(subject))
+
 rootfs = json.load(open(os.path.join(out, "rootfs", "TEST-rootfs-build.json")))
 if rootfs["variant"] != "staging":
     sys.exit("the rootfs is the %s variant, not the staging variant: no TEST manifest is written for it" % rootfs["variant"])
@@ -243,8 +274,8 @@ for rel in ("keys/TEST-initrd.crt", "keys/TEST-system.crt", "keys/TEST-secure-bo
     shown = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253", "-in", os.path.join(out, rel)],
                            check=True, stdout=subprocess.PIPE, text=True).stdout
     subjects[rel] = shown.strip().removeprefix("subject=").strip()
-    if not subjects[rel].startswith("CN=TEST "):
-        sys.exit("%s is not a TEST certificate (its subject is %s): no manifest is written" % (rel, subjects[rel]))
+    if not says_test(subjects[rel]):
+        sys.exit("%s is not a TEST certificate (its subject is %s, and no CN in it says TEST): no manifest is written" % (rel, subjects[rel]))
 files = [
     "rootfs/TEST-rootfs.tar", "rootfs/TEST-rootfs-listing.txt", "rootfs/TEST-usr.erofs", "rootfs/TEST-usr.verity",
     "rootfs/TEST-rootfs-build.json",
@@ -297,4 +328,4 @@ say "  UKI       $NAME.efi $UKI_SHA"
 SB_SHA=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["signed"]["secure_boot_cert_sha256"])' "$OUT/uki/$NAME.signed.json")
 say "  SB cert   sha256 $SB_SHA (the record's; the operator appends the certificate itself to db)"
 say "  manifest  $OUT/TEST-manifest.json; install inputs check with: cd $OUT && sha256sum -c TEST-checksums.txt"
-say "next, on the staging host: deploy/baremetal/image/install-host.sh (STAGING-RUN.md, day 1)"
+say "next, on the staging host: deploy/baremetal/image/install-host.sh --staging --manifest $OUT/TEST-manifest.json (STAGING-RUN.md, day 1)"
