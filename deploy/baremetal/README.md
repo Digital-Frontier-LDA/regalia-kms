@@ -313,7 +313,7 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   after any change, restart the service. It says `"required"`; `"disabled-for-lab"` fails it; and
   `regalia-admission.service` runs as the user it names, not root, with `NoNewPrivileges=yes` and no capability, as the
   kernel reports for its process. **Not seen:** file times or mounts root forged, a clock stepped back since the start,
-  and quoting in `ExecStart=`, which systemd's print drops. A clock stepped back between the file's last change and the
+  quoting in `ExecStart=`, which systemd's print drops, and a directory on the path renamed into place after the start (root only; regalia-kms-7n7r). A clock stepped back between the file's last change and the
   start fails a sound host until the service is restarted at a later time than the file's.
 - **Authenticated time (`authtime.py`; the unit is NOT BUILT yet, #80).** Every expiry here (a
   heartbeat's, a lease's) is judged against the clock, so the clock itself must be vouched for. It counts
