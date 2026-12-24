@@ -53,7 +53,8 @@ sign    refuses a record whose initrd review did not pass (#198). It
         takes TWO records of the same image built on two machines, which must be identical: one builder
         alone decides nothing. It copies every input into its private work directory ONCE and builds only
         from those copies, so no input can change between the builds it makes. It then builds the image
-        again from the same inputs, which must hash to the record's values; signs the
+        again from the same inputs, which must hash to the record's values and hold the command line and the
+        sections the record states (the comparison `verify` makes), before any key is used; signs the
         initrd-phase PCR 11 with one key and the booted-phase PCR 11 with another (two keys, so a secret
         sealed for the booted system does not open in the initrd); checks both signatures itself with
         OpenSSL against the policy it computed; attaches them (.pcrsig); requires EVERY section (the
@@ -1593,6 +1594,8 @@ def _write(path, record):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "wb") as f:
         f.write(_record_bytes(record))
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def _place(source, destination):
@@ -1932,16 +1935,21 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
             content = read(inputs[key]) if inputs.get(key) else None
             require(content is not None and sha256(content) == entry["sha256"], "the input --%s is not the one the record was built from"
                     % key.replace("_", "-"))
-            if key in ("usr_record", "root_key"):
+            if key in ("cmdline", "usr_record", "root_key"):
                 checked[key] = content
         require(set(k for k in INPUTS if inputs.get(k)) == set(record["inputs"]), "the inputs given are not the record's set of inputs")
+        # the command line the image gets, made from the checked bytes as the build makes it. The staging word is judged on
+        # this one, never on the record's word for it; the built image is held to the same text below (check_image)
+        cmdline = image_cmdline(checked["cmdline"], checked["usr_record"])
+        require(cmdline == record["cmdline"], "the command line that --cmdline and --usr-record give the image is not the one the record "
+                "states: nothing is signed")
         # the certificates' own word, before anything is written: a TEST key (its subject says so) signs only the
         # staging variant; a production build signed with a TEST key is the confusable one (regalia-kms-kk0p)
         subjects = {role: certificate_subject(cert_bytes[role], "the %s certificate" % role.replace("_", " "), run, tools)
                     for role in keys}
-        check_signing_keys(subjects, record["cmdline"], checked["usr_record"])
+        check_signing_keys(subjects, cmdline, checked["usr_record"])
         name, uname = record["name"], record["uname"]
-        files = None if usr_images is None else production_files(subjects, record["cmdline"], checked["usr_record"], name,
+        files = None if usr_images is None else production_files(subjects, cmdline, checked["usr_record"], name,
                                                                  inputs["usr_record"], *usr_images)
         os.makedirs(out_dir, exist_ok=True)
         for path in [os.path.join(out_dir, name + suffix) for suffix in (".efi", ".signed.json") + ((".manifest.json",) if files else ())]:
@@ -1970,10 +1978,8 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
             data = _ukify(inputs, uname, os.path.join(work, "unsigned.efi"), run, tools)
             require(sha256(data) == record["unsigned_sha256"], "this machine built another image than the record's (%s, not %s): "
                     "nothing is signed" % (sha256(data), record["unsigned_sha256"]))
-            parts = measured(data)
-            values, flags = _predict(parts, run, tools, work)
-            require(values == record["pcr11"], "the image does not measure what its record says")
-            require(stub_sections(data) == record["stub_sections"], "the image's stub is not the record's")
+            parts = check_image(data, record, run, tools)
+            _, flags = _predict(parts, run, tools, work)             # and this machine's systemd-measure gives the same PCR 11
             if source == "fd":
                 # every check has passed: only now are the offline keys read, each into its own sealed memfd, and each must
                 # be the key of its certificate before any tool signs with it
@@ -2010,14 +2016,31 @@ def _signed(inputs, record, keys, source, out_dir, run, tools, second_record, re
             require(sections(signed) == sections(carrying), "the Secure Boot signature changed a section of the image")
             certificate = _run(run, [tools["openssl"], "x509", "-outform", "der"], "reading the Secure Boot certificate", input=cert_bytes["secure_boot"])
             _place(final, os.path.join(out_dir, name + ".efi"))
-    result = dict(record, signed=dict({"image_sha256": sha256(signed), "pcr_signatures": signatures, "secure_boot_cert_sha256": sha256(certificate)},
-                                      **({"key_provenance": key_provenance} if key_provenance else {})))
-    _write(os.path.join(out_dir, name + ".signed.json"), result)
-    if files:
-        # last, so a signing that stops part way leaves no marker
-        files.update({name + ".efi": result["signed"]["image_sha256"], name + ".signed.json": sha256(_record_bytes(result))})
-        _write(os.path.join(out_dir, name + ".manifest.json"), {"test_only": False, "variant": "production", "files": files})
+            result = dict(record, signed=dict({"image_sha256": sha256(signed), "pcr_signatures": signatures,
+                                               "secure_boot_cert_sha256": sha256(certificate)},
+                                              **({"key_provenance": key_provenance} if key_provenance else {})))
+            _write(os.path.join(out_dir, name + ".signed.json"), result)
+            if files:
+                # last, so a signing that stops part way leaves no marker; and whole: it is written and synced here, and only then
+                # takes its name, so a crash leaves no part of one there
+                files.update({name + ".efi": result["signed"]["image_sha256"], name + ".signed.json": sha256(_record_bytes(result))})
+                _write(os.path.join(work, "manifest.json"), {"test_only": False, "variant": "production", "files": files})
+                _place(os.path.join(work, "manifest.json"), os.path.join(out_dir, name + ".manifest.json"))
     return result
+
+
+def check_image(data, record, run, tools):
+    """The image `data`, held to what `record` (as load_record takes it) says of its content: every measured section, the
+    stub's, the PCR 11 they give, and the key it carries. Its command line is then record["cmdline"], which load_record
+    holds to the .cmdline digest. The one comparison of `sign`, on the image it built, before any key is used, and of
+    `verify`, on the signed one, so the two cannot differ. Returns the measured sections."""
+    parts = measured(data)
+    require({"." + n: sha256(c) for n, c in parts.items()} == record["sections"], "the image's measured sections are not the record's")
+    require(stub_sections(data) == record["stub_sections"], "the image's stub is not the record's")
+    require({phase: pcr11(parts, path) for phase, path in PHASE_PATHS.items()} == record["pcr11"], "the image does not measure what its record says")
+    require(public_key(parts["pcrpkey"], "the image's .pcrpkey", run, tools)[0] == record["pcrpkey_pkfp"],
+            "the image's .pcrpkey is not the system-phase key")
+    return parts
 
 
 def verify(image, record, public_keys, secure_boot_cert, run=subprocess.run, tools=TOOLS, inventory=None):
@@ -2028,15 +2051,11 @@ def verify(image, record, public_keys, secure_boot_cert, run=subprocess.run, too
     require(secure_boot_cert, "the Secure Boot certificate is required: without it nothing vouches for the stub")
     data = read(image)
     require(sha256(data) == record["signed"]["image_sha256"], "the image is not the file the record names")
-    parts = measured(data)
-    require({"." + n: sha256(c) for n, c in parts.items()} == record["sections"], "the image's measured sections are not the record's")
-    require(stub_sections(data) == record["stub_sections"], "the image's stub is not the record's")
-    require({phase: pcr11(parts, path) for phase, path in PHASE_PATHS.items()} == record["pcr11"], "the image does not measure what its record says")
+    parts = check_image(data, record, run, tools)
     keys = {phase: public_key(public_keys[phase], "the %s-phase public key" % phase, run, tools) for phase in attest.PHASES}
     for phase in attest.PHASES:
         require(keys[phase][0] == record["signed"]["pcr_signatures"][phase]["pkfp"], "the %s-phase key given is not the one the record names" % phase)
-    require(keys["system"][0] == record["pcrpkey_pkfp"] and public_key(parts["pcrpkey"], "the image's .pcrpkey", run, tools)[0] == keys["system"][0],
-            "the image's .pcrpkey is not the system-phase key")
+    require(keys["system"][0] == record["pcrpkey_pkfp"], "the image's .pcrpkey is not the system-phase key")
     found = dict(sections(data)).get(".pcrsig")
     require(found is not None, "the image carries no PCR signatures")
     check_pcrsig(found, record, keys, run, tools)

@@ -2147,8 +2147,11 @@ marker holds nothing else, and no key material. Never write one by hand.
 
 - **It refuses, before any key is used,** a certificate that says TEST, a command line that carries
   `regalia.staging`, a /usr record that does not say `production`, and a /usr image that is not the one the record names.
-- **Give both options at the first signing.** Without them the image is signed, no marker is written, and the
-  signer says so; the installer then takes no production set. A marker then needs another signing, with another `--out`.
+  The command line is the one the image is built with: build records that state another one, or other sections than the
+  built image has, are refused too.
+- **Give both options at the first signing.** Without them the image is signed, no marker is written, and `sign` still
+  exits 0: only a NOTE on stderr says so. Never install a set without the signer's own marker; the installer takes no
+  production set without one. A marker then needs another signing, with another `--out`.
 - **Keep the five files' names.** The marker lists them by name, and the installer refuses a file it cannot find there.
 
 Then, on the host, without `--staging`:
@@ -2160,6 +2163,9 @@ sudo deploy/baremetal/image/install-host.sh --disk /dev/sdX --usr usr.erofs --us
 ```
 
 **What the marker does not show:** it is signed by nothing. It says the five files belong together and are a
-production set, not that the ceremony made them. So compare the root hash and the UKI digest the installer prints
-with the ceremony's before typing the disk's serial. Which root-committed document should name both the /usr image
-and the UKI is still open (#61, open question 1).
+production set, not that the ceremony made them. **Someone who can replace the five files can also write a marker that
+matches them.** The two records are signed by nothing either, so they can make those say `production` and leave
+`regalia.staging` out, and the installer accepts the set: its checks catch a mixed-up set, not a forged one. The check
+against a forged set is yours: compare the root hash and the UKI digest the installer prints with the ceremony's own
+record, not with a file that came with the set, before typing the disk's serial. If either differs, stop. Which
+root-committed document should name both the /usr image and the UKI is still open (#61, open question 1).
