@@ -9,9 +9,10 @@ needed. Break-glass is the host's console (deploy/baremetal/README.md, "2a. Brea
 PRODUCTION is every tracked file except NOT_PRODUCTION below, so a new runbook, tool or directory is read from its first
 commit. Comments and docstrings count: they are where a tool's operator is told how to run it.
 
-A USE is a line that names ssh, sshd, scp, sftp, rsync (its remote form runs over ssh) or an SSH library, in any case and as
-part of an identifier (ssh_runner). What is left once IDENTITY is taken out of the line is what is judged: a public key's
-format, a host's key in the manifest and the site file's port field are data, not a way in.
+A USE is a line that names ssh, sshd, scp, sftp, rsync (its remote form runs over ssh), another SSH server or client (dropbear,
+tinyssh, lsh) or an SSH library, in any case and as part of an identifier (ssh_runner). What is left once IDENTITY is taken out
+of the line is what is judged: a public key's format, a host's key in the manifest and the site file's port field are data, not a
+way in.
 
 ALLOWED gives a file the exact NUMBER of lines it may have, with the reason. One more is a new use, and fails. One fewer, or a
 file that is gone, is a stale entry, and fails too: the list can only shrink with the code.
@@ -26,7 +27,8 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-USE = re.compile(r"(?<![A-Za-z0-9])(?:sshd?|scp|sftp|rsync|paramiko|asyncssh|sshpass|sshfs|autossh|openssh|ssh2|libssh|sshj|fabric|jsch|plink|pscp|mosh)(?![A-Za-z0-9])", re.I)
+USE = re.compile(r"(?<![A-Za-z0-9])(?:sshd?|scp|sftp|rsync|paramiko|asyncssh|sshpass|sshfs|autossh|openssh|ssh2|libssh|sshj|fabric|jsch|plink|pscp|mosh"
+                 r"|dropbear(?:multi)?|dbclient|tinysshd?|lshd|lsh-server)(?![A-Za-z0-9])", re.I)
 IDENTITY = re.compile(r"(?:sk-)?ssh-(?:ed25519|rsa)(?![A-Za-z0-9])|(?:/etc/ssh/)?ssh_host_(?:pub|key|ed25519_key)|ssh-keygen|ssh_port|ssh host keys?", re.I)
 
 # What never tells anyone how to reach a production host. A path ending in "/" is the directory; the others are one file.
@@ -36,28 +38,28 @@ NOT_PRODUCTION = (
     "docs/design/", "docs/reviews/",        # decision records and past reviews: what was thought then, not a procedure
     "deploy/baremetal/image/staging/",      # the staging variant's sources: imagevariant.py refuses them in a production build
     "deploy/baremetal/testgenesis.py",      # TEST genesis material, for a staging box only
+    # the staging host's run sheet: TEST keys only, never production, and that host's image is the one variant with an sshd.
+    # This one file: a run sheet for a production host is read (the test holds the sheet to saying so)
+    "deploy/baremetal/STAGING-RUN.md",
     "TESTING.md",                           # how the tests are run
     "tools/no_ssh_guard.py",                # this file
 )
 NOT_PRODUCTION_NAME = re.compile(r"_test\.go$|(?:^|/)testdata/")
 
-# The production SSH that is left in the drills. regalia-kms-fvg (c) replaces it with drills run from the console: each
-# entry goes with its code, and this dict with the last one.
+# The SSH that is left in the drills, for staging hosts only: drill.py refuses to use it without --staging. regalia-kms-fvg (c)
+# replaces it with drills run from the console: each entry goes with its code, and this dict with the last one.
 DRILLS = {
-    "deploy/baremetal/drill.py": (17, "regalia-kms-fvg (c): ssh_runner cuts and restores a server's network from the workstation"),
+    "deploy/baremetal/drill.py": (25, "regalia-kms-fvg (c): ssh_runner cuts and restores a staging server's network from the workstation; refused without --staging"),
     "deploy/baremetal/redfish.py": (1, "regalia-kms-fvg (c): the module text sends a graceful restart over SSH"),
-    "deploy/baremetal/image/packages.txt": (2, "regalia-kms-fvg (c): the drill runner's row (the other row is ssh_trust's, regalia-kms-r1s.12)"),
+    "deploy/baremetal/image/packages.txt": (20, "regalia-kms-fvg (c): the drill runner's row; the others are the 18 servers os_probe.py proves absent, and ssh_trust's"),
 }
 
-# Administrator SSH, designed before production was decided to have no sshd: regalia-kms-r1s.12 removes the firewall's admission
-# and settles what is left of the design. Nothing here opens a session, and the image has no sshd to answer one.
-NOT_REMOVED_YET = {
-    "deploy/baremetal/SSH.md": (32, "regalia-kms-r1s.12: the administrator SSH design"),
-    "deploy/baremetal/ssh_trust.py": (32, "regalia-kms-r1s.12: writes an administrator's known_hosts from the manifest"),
-    "deploy/baremetal/sshd-regalia-kms.conf.example": (14, "regalia-kms-r1s.12: that design's server side, installed by nothing"),
-    "deploy/baremetal/firewall.py": (5, "regalia-kms-r1s.12: admits the admin zone to ssh_port"),
-    "deploy/baremetal/network_probe.py": (3, "regalia-kms-r1s.12: probes the port the firewall admits"),
-    "deploy/baremetal/sitecfg.py": (7, "regalia-kms-r1s.12: validates that port against the others"),
+# Administrator SSH, designed before production was decided to have no sshd (regalia-kms-r1s.12) and kept as a record: SSH.md
+# opens with that decision and says why the rest stays. Nothing here opens a session, and no production host would answer one.
+KEPT_DESIGN = {
+    "deploy/baremetal/SSH.md": (46, "the decision that there is none, then the administrator SSH design, deployed on no production host"),
+    "deploy/baremetal/ssh_trust.py": (32, "that design's known_hosts, written from the manifest; deployed on no production host"),
+    "deploy/baremetal/sshd-regalia-kms.conf.example": (14, "that design's server side, installed by nothing and deployed on no production host"),
 }
 
 # Lines that name it and are no way into a host.
@@ -67,23 +69,30 @@ NOT_ACCESS = {
     "OPENBAO-COMPATIBILITY.md": (1, "a secrets engine that is not claimed"),
     "OPENPGP-COMPATIBILITY.md": (1, "signature consumers"),
     "README.md": (1, "a signature type the service makes"),
-    "THREE-SITE-THREAT-MODEL.md": (2, "says no host runs a remote login service, and that the administrator-SSH design is being removed"),
+    "THREE-SITE-THREAT-MODEL.md": (3, "says no host runs a remote login service, and that the administrator-SSH design is a record only"),
     "api/openapi.json": (2, "a signature format and its media type"),
     "cmd/regalia-unlock/bootcfg/bootcfg.go": (1, "says the boot configuration has no such port"),
-    "deploy/baremetal/README.md": (12, "says there is none in the image or the tunnels, the older administrator-SSH design being removed, the firewall's port, and TEST key files"),
+    "deploy/baremetal/README.md": (23, "says there is none in the image, the firewall or the tunnels, how that is measured, how to find an old rule that still admits it, and TEST key files"),
     "deploy/baremetal/attest.py": (1, "a host key kept by someone never verifies"),
     "deploy/baremetal/bootnet.py": (1, "says the boot network admits none"),
     "deploy/baremetal/cardrecord.py": (12, "the owner cards' signing keys, in the card record"),
     "deploy/baremetal/chainbundle.py": (2, "says the bundles replaced it (regalia-kms-fvg (b))"),
+    "deploy/baremetal/firewall.py": (5, "says it admits none, from any zone or tunnel"),
+    "deploy/baremetal/host_probe.py": (1, "names the measurement that there is no server"),
+    "deploy/baremetal/network_probe.py": (4, "checks that its port is closed from every zone"),
+    "deploy/baremetal/os_probe.py": (23, "measures that the running host has no server: sshd_absent and the names it looks for"),
+    "deploy/baremetal/sitecfg.py": (12, "reserves its port, so no service of the host can take it"),
     "deploy/baremetal/enrol.py": (7, "the host key as an identity in the manifest"),
     "deploy/baremetal/image/build-rootfs.sh": (12, "the staging variant's sshd, and host keys removed from the image"),
+    "deploy/baremetal/image/build-staging-artifacts.sh": (2, "the staging set's builder: the staging variant's sshd"),
+    "deploy/baremetal/image/units-enabled.txt": (1, "why a mount is masked: the check that there is no server refuses it"),
     "deploy/baremetal/image/etc-inventory.txt": (4, "the host key's /etc path, and that no sshd reads it"),
-    "deploy/baremetal/imagevariant.py": (8, "the check that refuses an sshd in a production image"),
+    "deploy/baremetal/imagevariant.py": (25, "the check that refuses an SSH server in a production image, and the names it refuses"),
     "deploy/baremetal/units/00-regalia-etc.tmpfiles.conf": (3, "the host key's link to /var"),
     "tools/custody_manifest.py": (1, "a private key header it refuses in a manifest"),
 }
 
-ALLOWED = {**DRILLS, **NOT_REMOVED_YET, **NOT_ACCESS}
+ALLOWED = {**DRILLS, **KEPT_DESIGN, **NOT_ACCESS}
 
 
 def is_production(name):
