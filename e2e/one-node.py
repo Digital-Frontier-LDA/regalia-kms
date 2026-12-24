@@ -5,8 +5,9 @@ software TPM, its real services, a real LUKS2 volume, and the owner's machine be
 and the REAL regalia-kms daemon (SoftHSM token) judging a's admission against a's published chain.
 
     REGALIA_UNLOCK_BIN=<built cmd/regalia-unlock> REGALIA_AUDIT_BIN=<dir with regalia-audit-ship, regalia-audit-collector> \
-    REGALIA_KMS_BIN=<built cmd/regalia-kms, -tags piv> \
-        sudo --preserve-env=RUNNER_ENVIRONMENT,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN,REGALIA_KMS_BIN python3 -Es e2e/one-node.py
+    REGALIA_KMS_BIN=<built cmd/regalia-kms, -tags piv> REGALIA_ETCD_BIN=<etcd 3.6> REGALIA_ETCDCTL_BIN=<etcdctl 3.6> \
+        sudo --preserve-env=RUNNER_ENVIRONMENT,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN,REGALIA_KMS_BIN,REGALIA_ETCD_BIN,REGALIA_ETCDCTL_BIN \
+        python3 -Es e2e/one-node.py
 
 IT CHANGES THE MACHINE (namespaces, interfaces, loop devices, dm-crypt mappings, transient units), so it runs only on a
 GitHub-hosted runner, or on a throwaway host whose /etc/machine-id is in REGALIA_THREE_NODE_HOST_OK.
@@ -18,9 +19,13 @@ GitHub-hosted runner, or on a throwaway host whose /etc/machine-id is in REGALIA
      nowhere on the node; with no owner answering the disk stays locked although the TPM releases its half; the owner's
      machine answering over the boot tunnel (owner.serve_unlock, its key on SoftHSM): the real pre-root client opens the volume
      through the owner's keyslot, and the owner says it SENT a signed response
-  3  self-lease serving (dx7.3): a's admission holds a lease a issued itself, in mode single; the daemon is ready, signs (the
-     signature verifies under the token's key), refuses the same nonce again (409), and still refuses it after a restart
-     (the spend is state, on disk, not memory)
+  3  self-lease serving (dx7.3), from what the product alone writes (regalia-kms-2kmi): before enrolment's etcd step etcd is
+     skipped and a's admission refuses, naming applied.json; the real daemon with no etcd changes nothing; enrolment's own step
+     (enrol.enrol_etcd) writes the four files, etcd.conf.yml last, and the shipped regalia-etcd.service starts on them; a daemon
+     outside etcd's client group still gets no lease. Then the daemon as shipped: a's admission holds a lease a issued itself, in
+     mode single; the daemon is ready, signs (the signature verifies under the token's key), refuses the same nonce again (409),
+     and still refuses it after a restart (the spend is state, on disk, not memory). THE PROOF OF ORIGIN, each its own check:
+     what applied.json and session-key.json say is held to the live daemon and to etcd, and the peer files to the journal
   4  a refused survivor authorization (dx7.3): the owner's tool refuses to make one for the single-node chain, by name; one
      made by hand is refused by survivor.verify_authorization; admission refuses recovery when the lease runs out, then
      returns to mode single and signs when renewal resumes
@@ -42,9 +47,23 @@ GitHub-hosted runner, or on a throwaway host whose /etc/machine-id is in REGALIA
      import without the typed shutdown phrase, and committed with it (the phrase in a's sync trail); within ONE lease
      (lease.MAX_LIFETIME) the daemon refuses to sign and a's admission stops serving, its own lease refused naming the state
   8  #340: every line of a's sync, admission and ESP-advance trail, and of its update and recount trails, is in the audit
-     collector, and the shutdown's commit is in a's sync stream
+     collector, and the shutdown's commit is in a's sync stream; and no step tried to write a file only the product writes
+
+WHAT STILL STANDS IN FOR A HOST (regalia-kms-2kmi: the list, so that a green run is not read as more than it is):
+  * `enrol commit` is not run: the fixture lays down its trust anchors, and this test calls its etcd step, the same function.
+    That commit calls it, last, is tests/test_baremetal_single_node_enrol.py's;
+  * the peer key is sealed to the machine's key alone (--with-key=host): PID 1 cannot use a node's software TPM. The TPM recipe is
+    tests/test_baremetal_enrol_etcd.py's, on a stand-in for systemd-creds; no test here opens a TPM-sealed key at a boot;
+  * regalia-etcd.service is the shipped file, whole, with one drop-in: etcd's path, the node's files bound where a host has
+    them, its namespace, and its condition on the node's own file. The binary is upstream's, not the image's build;
+  * regalia-kms.service is a transient unit of that name with the shipped unit's user, groups, umask, runtime directories and
+    memory lock; not the rest of its sandbox, its drop-ins' firewall and AppArmor, or its sealed PIN;
+  * the daemon's configuration is this test's; the three operational-state settings are the shipped example's;
+  * the token is SoftHSM, the TPM swtpm, authenticated time the fixture's, and a reboot stops the units and empties the node's
+    /run (and etcd's), the machine staying up.
 """
 import base64
+import configparser
 import contextlib
 import datetime
 import errno
@@ -71,11 +90,16 @@ import uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "lib"))
 import threenode                                     # noqa: E402
 from threenode import sh, until                      # noqa: E402
+import product_files                                  # noqa: E402
 from deploy.baremetal import admission, lease, measurements, membership, node, owner, ownerunlock, recover, revoke, rollout   # noqa: E402
-from deploy.baremetal import survivor, unlock   # noqa: E402
+from deploy.baremetal import enrol, etcdconf, signkey, survivor, unlock   # noqa: E402
 from deploy.baremetal import manifest as manifest_tool   # noqa: E402
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
 passed, failed = 0, 0
+# a fixture that writes one of the product's files is refused where it stands; main() turns it on (regalia-kms-2kmi)
+GUARD = product_files.Guard(getattr(enrol, "enrol_etcd", None))
 SERVICES = ("sync", "wg-apply", "admission")
 OBJECT, SITE, DEVICE, PRINCIPAL = "e2e1-signing-key", "e2e1-site", "softhsm-e2e1", "spiffe://regalia/workload/e2e1"
 PORT, SINK = 18463, 18464                           # the daemon, and its own audit collector (the nodes' is COLLECTOR_PORT)
@@ -83,6 +107,14 @@ SOFTHSM = threenode.SOFTHSM
 ADMISSION_USER = "regalia-admission"
 NEXT = "image-2"                                    # the image the planned-outage update moves a onto (step 5)
 ROOT_KEY = threenode.hbt.pub(threenode.hbt.ROOT)    # the pinned membership root, as the owner's tools take it (64 hex)
+KMS_UNIT, ETCD_UNIT = "regalia-kms.service", "regalia-etcd.service"     # their real names: admission asks systemd about the first
+UNITS = ROOT / "deploy" / "baremetal" / "units"
+SHIPPED_KMS = ROOT / "deploy" / "systemd" / "regalia-kms.service"
+SHIPPED_EXAMPLE = ROOT / "config" / "daemon.example.json"
+# what the daemon's transient unit takes from the shipped unit and its shipped drop-ins, and nothing typed here
+KMS_IDENTITY = ("User", "Group", "SupplementaryGroups", "UMask", "RuntimeDirectory", "RuntimeDirectoryMode", "NoNewPrivileges", "LimitMEMLOCK")
+OPERATIONAL_STATE = ("operational_state_endpoint", "operational_state_dir", "session_key_dir")
+CONFIRMED_EVERY = 5                                 # seconds: how often the daemon confirms a quiet etcd (main.go, stateProgressEvery)
 
 
 def ok(condition, text, detail=""):
@@ -117,11 +149,144 @@ def admission_trail(cluster, name):
         return []
 
 
+def shipped(unit, keys):
+    """{setting: value} of the [Service] settings `keys` in the shipped file `unit` and its shipped drop-ins, read as systemd
+    reads them: the unit, then the drop-ins by file name. A list setting (SupplementaryGroups) adds up; any other is replaced."""
+    found = {}
+    for path in [unit] + sorted((UNITS / (unit.name + ".d")).glob("*.conf")):
+        parser = configparser.ConfigParser(strict=False, interpolation=None, delimiters=("=",))
+        parser.optionxform = str
+        parser.read(path)
+        for key in keys:
+            if parser.has_option("Service", key):
+                value = parser.get("Service", key)
+                found[key] = "%s %s" % (found[key], value) if key == "SupplementaryGroups" and key in found else value
+    return found
+
+
+def unit_shows(unit, *names):
+    """{property: value} of a unit, from systemd."""
+    said = sh("systemctl", "show", unit, *["--property=" + name for name in names], check=False).stdout
+    return dict(line.split("=", 1) for line in said.splitlines() if "=" in line)
+
+
+def main_pid(unit):
+    """The unit's main process, or 0."""
+    return int(unit_shows(unit, "MainPID").get("MainPID") or 0)
+
+
+def state_file(path):
+    """A state file's contents as JSON, or None while there is none (or it is being replaced)."""
+    try:
+        return json.loads(pathlib.Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+class Etcd:
+    """regalia-etcd.service for node a: the SHIPPED unit under its own name, on the files enrolment wrote, with the one drop-in
+    the module text names. It changes the machine as the node's units do; close() takes away everything it made."""
+
+    DATA, RUN = pathlib.Path(etcdconf.DATA_DIR), pathlib.Path(etcdconf.WORKING_DIR)
+    UNIT = pathlib.Path("/run/systemd/system") / ETCD_UNIT
+    MOUNT_POINT = pathlib.Path("/etc/regalia")
+
+    def __init__(self, work):
+        self.d, self.root = work / "etcd", work / "a" / "root"        # root: node a's disk, as enrolment's `prefix`
+        self.config = pathlib.Path(str(self.root) + enrol.stored(etcdconf.CONFIG_PATH))
+        self.made_mount_point = False
+        self.installed = False
+
+    def enrol(self, cluster):
+        """Enrolment's own etcd step on node a, booted, its TPM signing the binding: enrol.enrol_etcd, as `enrol commit` ends
+        with it. One argument is not a host's: the seal (module text). Returns what the journal says of the step."""
+        n = cluster.nodes["a"]
+        directory = n.dir / "enrol"
+        directory.mkdir(mode=0o700)
+        journal = enrol.Journal(str(directory), "a")
+        with cluster._as_booted("a"), cluster.tpm_of("a"):
+            system_pub = pathlib.Path(signkey.PCR_PUBLIC_KEY_PATH).read_bytes()
+            enrol.enrol_etcd(journal, cluster.manifest, membership.digest(cluster.chain[0]["manifest"]), n.tcti, system_pub,
+                             seal=self.seal, prefix=str(self.root))
+        return journal.get("etcd")
+
+    @staticmethod
+    def seal(name, plaintext, system_pub, run):
+        """The peer key sealed to this machine's key alone (module text)."""
+        done = run(["systemd-creds", "encrypt", "--with-key=host", "--name=" + name, "-", "-"], input=plaintext, capture_output=True)
+        if done.returncode != 0:
+            raise RuntimeError("systemd-creds encrypt --with-key=host failed (%d): %s" % (done.returncode, done.stderr[-300:]))
+        return done.stdout
+
+    def install(self):
+        """The unit file whole, and the drop-in."""
+        self.d.mkdir()
+        os.chmod(self.d, 0o755)
+        binary = self.d / "etcd"
+        shutil.copyfile(os.environ["REGALIA_ETCD_BIN"], binary)      # regalia-etcd may not pass through a runner's home (0750)
+        os.chmod(binary, 0o755)
+        if not self.MOUNT_POINT.exists():
+            self.MOUNT_POINT.mkdir()
+            self.made_mount_point = True
+        self.installed = True
+        dropin = self.UNIT.parent / (ETCD_UNIT + ".d")
+        dropin.mkdir(parents=True)
+        self.UNIT.write_text((UNITS / ETCD_UNIT).read_text())
+        etc, credential = self.config.parent, str(self.root) + enrol.stored(enrol.ETCD_PEER_CREDENTIAL)
+        (dropin / "90-one-node.conf").write_text(
+            "[Unit]\nConditionPathExists=\nConditionPathExists=%s\n"
+            "[Service]\nExecStart=\nExecStart=%s --config-file %s\nNetworkNamespacePath=/run/netns/e2e3-a\n"
+            "BindReadOnlyPaths=%s %s:%s\nLoadCredentialEncrypted=\nLoadCredentialEncrypted=%s:%s\n"
+            % (self.config, binary, etcdconf.CONFIG_PATH, self.d, etc, self.MOUNT_POINT, enrol.ETCD_PEER_NAME, credential))
+        sh("systemctl", "daemon-reload")
+
+    def start(self, seconds=60):
+        """Started as at a boot: the socket's directory from the image's own tmpfiles line, then the unit. True once it is
+        active (Type=notify: etcd said it is ready)."""
+        line = [x for x in (UNITS / "regalia.tmpfiles.conf").read_text().splitlines() if x.startswith("d %s " % self.RUN)]
+        (self.d / "etcd.tmpfiles.conf").write_text("\n".join(line) + "\n")
+        sh("systemd-tmpfiles", "--create", str(self.d / "etcd.tmpfiles.conf"))
+        sh("systemctl", "start", "--no-block", ETCD_UNIT)
+        return until(lambda: unit_shows(ETCD_UNIT, "ActiveState").get("ActiveState") == "active", seconds, 1) is True
+
+    def stop(self):
+        """Stopped as by a shutdown: /run is empty at the next boot, the data directory is not."""
+        sh("systemctl", "stop", ETCD_UNIT, check=False)
+        sh("systemctl", "reset-failed", ETCD_UNIT, check=False)
+        shutil.rmtree(self.RUN, ignore_errors=True)
+
+    def ctl(self, *args):
+        return sh(os.environ["REGALIA_ETCDCTL_BIN"], "--endpoints", etcdconf.client_endpoint(), "--dial-timeout=3s", "--command-timeout=5s",
+                  *args).stdout
+
+    def says(self):
+        """etcd's own answer: (its cluster's ID as the daemon writes it, 16 hex; its revision)."""
+        header = json.loads(self.ctl("endpoint", "status", "-w", "json"))[0]["Status"]["header"]
+        return "%016x" % header["cluster_id"], header["revision"]
+
+    def log(self, lines=30):
+        return sh("journalctl", "-u", ETCD_UNIT, "-n", str(lines), "--no-pager", "-o", "cat", check=False).stdout[-2500:]
+
+    def close(self):
+        if not self.installed:
+            return
+        self.stop()
+        self.UNIT.unlink(missing_ok=True)
+        shutil.rmtree(self.UNIT.parent / (ETCD_UNIT + ".d"), ignore_errors=True)
+        sh("systemctl", "daemon-reload", check=False)
+        shutil.rmtree(self.DATA, ignore_errors=True)       # main() refuses to run where there was one before
+        if self.made_mount_point:
+            with contextlib.suppress(OSError):
+                self.MOUNT_POINT.rmdir()
+
+
 class Daemon:
     """The real regalia-kms (REGALIA_KMS_BIN) for node a: a SoftHSM token with one P-256 key, a one-run PKI, and a
     configuration that requires runtime admission from a's admission file, judged against a's published chain under the
-    pinned root (membership_chain_path), with its boot session from a's run directory. It runs as root in the host's network
-    namespace on 127.0.0.1 (the node's namespace has nothing it needs: every file it reads is a's)."""
+    pinned root (membership_chain_path), with its boot session from a's run directory, and that watches a's etcd by the shipped
+    example's settings. It runs under systemd as regalia-kms.service, as the user, with the groups and the runtime directories
+    the shipped unit and drop-ins give it (regalia-kms-2kmi: run as root it needed no group, and hid that the unit had none), in
+    the host's network namespace on 127.0.0.1 (the node's namespace has nothing it needs: every file it reads is a's)."""
 
     def __init__(self, work):
         self.d = work / "kms"
@@ -195,17 +360,26 @@ class Daemon:
                 "runtime_admission": "required", "runtime_admission_path": str(n.run / "admission" / "admission.json"),
                 "runtime_admission_owner": ADMISSION_USER, "node_id": name, "boot_session_path": str(n.run / "boot-session"),
                 "membership_chain_path": str(n.state / node.PUBLISHED), "membership_chain_owner": "regalia-sync",
-                "membership_root_key_path": str(etc / "root-key.json")},
+                "membership_root_key_path": str(etc / "root-key.json"),
+                # the operational state as the shipped example has it: a setting missing there is missing here
+                **{key: value for key, value in json.loads(SHIPPED_EXAMPLE.read_text()).items() if key in OPERATIONAL_STATE}},
         }
         for file, document in documents.items():
             (etc / file).write_text(json.dumps(document, indent=1) + "\n")
         for path in etc.iterdir():
             path.chmod(0o600)
+        self.user = shipped(SHIPPED_KMS, ("User",))["User"]
+        sh("chown", "-R", "%s:" % self.user, str(self.d))              # its configuration, its token and its state are the daemon's
+        self.bin = self.d / "regalia-kms"                              # that user may not pass through a runner's home (0750)
+        shutil.copyfile(os.environ["REGALIA_KMS_BIN"], self.bin)
+        os.chmod(self.bin, 0o755)
         context = ssl.create_default_context(cafile=str(etc / "ca.pem"))
         context.load_cert_chain(str(etc / "client.pem"), str(etc / "client.key"))
         self.context = context
 
-    def start(self):
+    def start(self, grouped=True):
+        """The daemon's unit, started. grouped=False leaves out the shipped SupplementaryGroups: the host as it was before
+        regalia-kms-2kmi, whose daemon may not reach etcd's socket."""
         if not self.processes:
             collector = pathlib.Path(os.environ["REGALIA_AUDIT_BIN"]) / "regalia-audit-collector"
             (self.d / "collector").mkdir(mode=0o700, exist_ok=True)
@@ -214,19 +388,25 @@ class Daemon:
                                                     "-client-ca", str(self.etc / "ca.pem")],
                                                    stdout=open(self.d / "collector.log", "a"), stderr=subprocess.STDOUT))
             time.sleep(2)
-        self.daemon = subprocess.Popen([os.environ["REGALIA_KMS_BIN"], "-config", str(self.etc / "config.json")], env=self.env,
-                                       stdout=open(self.d / "daemon.log", "a"), stderr=subprocess.STDOUT)
-        self.processes.append(self.daemon)
+        settings = shipped(SHIPPED_KMS, KMS_IDENTITY)
+        if not grouped:
+            settings.pop("SupplementaryGroups", None)
+        settings.update({"Environment": "SOFTHSM2_CONF=" + self.env["SOFTHSM2_CONF"], "TimeoutStopSec": "20",
+                         "StandardOutput": "append:%s" % (self.d / "daemon.log"), "StandardError": "append:%s" % (self.d / "daemon.log")})
+        sh("systemd-run", "--quiet", "--unit", KMS_UNIT, *sum((["-p", "%s=%s" % item] for item in settings.items()), []),
+           str(self.bin), "-config", str(self.etc / "config.json"))
 
     def stop_daemon(self):
-        self.daemon.send_signal(signal.SIGTERM)
-        try:
-            self.daemon.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            self.daemon.kill()
-            self.daemon.wait()
+        sh("systemctl", "stop", KMS_UNIT, check=False)
+        sh("systemctl", "reset-failed", KMS_UNIT, check=False)         # a failed transient unit stays loaded, and its name taken
+
+    def exited(self):
+        """None while the daemon's unit runs, else how systemd says it ended."""
+        shown = unit_shows(KMS_UNIT, "ActiveState", "Result", "ExecMainStatus")
+        return None if shown.get("ActiveState") in ("active", "activating") else shown
 
     def close(self):
+        self.stop_daemon()
         for process in self.processes:
             if process.poll() is None:
                 process.send_signal(signal.SIGTERM)
@@ -261,8 +441,8 @@ class Daemon:
     def wait_ready(self, want, seconds):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if self.daemon.poll() is not None:
-                return "the daemon exited (%s)" % self.daemon.returncode
+            if self.exited() is not None:
+                return "the daemon exited (%s)" % self.exited()
             if self.ready() == want:
                 return want
             time.sleep(0.5)
@@ -312,6 +492,129 @@ class Daemon:
             return (self.d / "daemon.log").read_text()[-limit:]
         except OSError:
             return ""
+
+
+def no_applied_state(cluster, kms, seconds=60):
+    """The state no lease comes from, seen whole: the daemon runs and has published its session key; three of its confirmation
+    intervals later there is still no applied.json; and a's admission, not serving, says that is why. Returns (whether, what
+    was seen)."""
+    key = until(lambda: state_file(lease.SESSION_KEY_PATH), 30, 0.5)
+    time.sleep(3 * CONFIRMED_EVERY)
+    seen = {"exited": kms.exited(), "session_key": isinstance(key, dict), "applied": os.path.exists(lease.APPLIED_PATH),
+            "refused": refused_without_state(cluster, seconds), "ready": kms.ready()}
+    return (seen["exited"] is None and seen["session_key"] and not seen["applied"] and seen["refused"] is True
+            and seen["ready"] != 200), seen
+
+
+def refused_without_state(cluster, seconds):
+    """True once a's admission file, not serving, names the missing applied.json; else its last reason."""
+    path = cluster.nodes["a"].run / "admission" / "admission.json"
+    last = {}
+
+    def refused():
+        document = state_file(path) or {}
+        last["reason"] = document.get("reason")
+        return document.get("serve_until_boottime_ms") == 0 and "%s does not exist" % lease.APPLIED_PATH in (last["reason"] or "")
+    return True if until(refused, seconds, 1) is True else last.get("reason")
+
+
+def enrolment_files(etcd):
+    """{path as a host names it: its stat} of the four files enrolment's etcd step writes, those that are there."""
+    found = {}
+    for path in (enrol.ETCD_PEER_CREDENTIAL, etcdconf.CERT_DIR + "/peer.crt", etcdconf.CERT_DIR + "/peers.pem", etcdconf.CONFIG_PATH):
+        with contextlib.suppress(OSError):
+            found[path] = os.lstat(str(etcd.root) + enrol.stored(path))
+    return found
+
+
+def before_the_state(cluster, kms, etcd):
+    """Step 3's first half (regalia-kms-2kmi): what a does while a part of the chain from enrolment to etcd to the daemon is
+    missing, each part then put there by the product. Seven checks. The daemon is left stopped, etcd running."""
+    kms.configure(cluster, "a")
+    etcd.install()
+    started = etcd.start(seconds=5)
+    shown = unit_shows(ETCD_UNIT, "ActiveState", "ConditionResult", "Result")
+    ok(not started and shown == {"ActiveState": "inactive", "ConditionResult": "no", "Result": "success"},
+       "before enrolment's etcd step the shipped regalia-etcd.service is skipped, not failed: a has no etcd.conf.yml", shown)
+    said = refused_without_state(cluster, 90)
+    ok(said is True and not os.path.exists(lease.APPLIED_PATH) and not os.path.exists(lease.SESSION_KEY_PATH) and not cluster.lease("a"),
+       "a's services alone get no lease: neither state file exists, and its admission says so (%s does not exist)" % lease.APPLIED_PATH, said)
+    kms.start()
+    alone, seen = no_applied_state(cluster, kms)
+    ok(alone, "the real daemon with no etcd publishes its session key and no applied.json: still no lease, and not ready", (seen, kms.log()))
+    kms.stop_daemon()
+
+    step = etcd.enrol(cluster)
+    files = enrolment_files(etcd)
+    modes = {path: (stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, stat.S_ISREG(st.st_mode)) for path, st in files.items()}
+    public = (0o644, 0, 0, True)
+    want = {enrol.ETCD_PEER_CREDENTIAL: (0o600, 0, 0, True), etcdconf.CERT_DIR + "/peer.crt": public,
+            etcdconf.CERT_DIR + "/peers.pem": public, etcdconf.CONFIG_PATH: public}
+    last = max(files, key=lambda path: (files[path].st_ctime_ns, path == etcdconf.CONFIG_PATH)) if files else None
+    ok(modes == want and last == etcdconf.CONFIG_PATH,
+       "enrolment's etcd step (enrol.enrol_etcd) writes the sealed peer key (0600), its certificate and the trusted bundle, and "
+       "etcd.conf.yml last", {"files": modes, "last": last})
+    digests = {path: hashlib.sha256(pathlib.Path(str(etcd.root) + enrol.stored(path)).read_bytes()).hexdigest() for path in files}
+    refused = refusal(etcdconf.check, etcd.config.read_text() if etcd.config.exists() else "{}", membership.SINGLE_NODE)
+    ok(step.get("state") == "done" and step.get("files") == digests and set(digests) == set(want) and refused is None,
+       "the enrolment journal holds the digest of each of the four, and the configuration passes etcdconf.check as single-node",
+       {"journal": step.get("files"), "files": digests, "check": refused})
+
+    started = etcd.start()
+    alone = etcd.ctl("member", "list", "-w", "simple").splitlines() if started else []
+    ok(started and len(alone) == 1 and ", started, a, %s, " % etcdconf.LOOPBACK_PEER_URL in alone[0],
+       "regalia-etcd.service, the shipped unit, starts on those files: a cluster of one, a, on the loopback peer URL",
+       {"members": alone, "log": etcd.log()})
+    kms.start(grouped=False)
+    outside, seen = no_applied_state(cluster, kms)
+    ok(outside, "with etcd running, a daemon outside its client group (the shipped SupplementaryGroups left out) still publishes no "
+       "applied.json, and a gets no lease", (seen, kms.log()))
+    kms.stop_daemon()
+
+
+def proof_of_origin(cluster, kms, etcd):
+    """Step 3's layer C (regalia-kms-2kmi): what the state files, the lease and etcd's files say is held to the live processes
+    and to the journal, so a fixture that wrote them would be seen whatever it did. Six checks."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    pid = main_pid(KMS_UNIT)
+    daemon = pwd.getpwnam(shipped(SHIPPED_KMS, ("User",))["User"])
+    owned = {}
+    for path in (lease.APPLIED_PATH, lease.SESSION_KEY_PATH):
+        for at in (path, os.path.dirname(path)):
+            st = os.lstat(at)
+            owned[at] = (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    ok(pid > 0 and all(got == (daemon.pw_uid, daemon.pw_gid, 0o644 if at.endswith(".json") else 0o755) for at, got in owned.items())
+       and os.stat("/proc/%d" % pid).st_uid == daemon.pw_uid,
+       "applied.json and session-key.json are %s's, 0644, in the runtime directories its unit made; the daemon runs as that user"
+       % daemon.pw_name, {"pid": pid, "owned": owned})
+    key = state_file(lease.SESSION_KEY_PATH) or {}
+    began = admission.process_started_ms(pid)
+    ok(key.get("daemon_started") == began and key.get("boot_id") == lease.this_boot(),
+       "session-key.json names this boot and the moment the live daemon (pid %d) started, as /proc has it" % pid, {"file": key, "proc": began})
+    cluster_id, before = etcd.says()
+    applied = state_file(lease.APPLIED_PATH) or {}
+    ok(applied.get("cluster_id") == cluster_id and applied.get("state_epoch") == 0,
+       "applied.json names the cluster etcd says it is (%s), not a made-up one" % cluster_id, applied)
+    etcd.ctl("put", "/e2e/one-node", "a write only etcd saw")
+    _, after = etcd.says()
+    followed = until(lambda: (state_file(lease.APPLIED_PATH) or {}).get("revision", 0) >= after, 4 * CONFIRMED_EVERY, 0.5)
+    ok(after > before and applied.get("revision", after) < after and followed is True,
+       "a write to etcd moves its revision (%d to %d), and applied.json follows it there: it is the daemon's watch" % (before, after),
+       {"before": applied, "after": state_file(lease.APPLIED_PATH)})
+    held = ((state_file(cluster.nodes["a"].admission / "lease.json") or {}).get("envelope") or {}).get("lease", {})
+    ok(held.get("session_key") == key.get("session_key") is not None and held.get("cluster_id") == cluster_id,
+       "the lease a holds names that daemon's session key and that etcd cluster",
+       {k: held.get(k) for k in ("issuer", "session_key", "cluster_id", "state_revision")})
+    etcd_pid = main_pid(ETCD_UNIT)
+    read = pathlib.Path("/proc/%d/root%s" % (etcd_pid, etcdconf.CONFIG_PATH)).read_bytes()
+    opened = serialization.load_pem_private_key(pathlib.Path("/proc/%d/root%s/%s" % (etcd_pid, etcdconf.CREDENTIALS, enrol.ETCD_PEER_NAME)).read_bytes(), None)
+    certificate = x509.load_pem_x509_certificate(pathlib.Path("/proc/%d/root%s/peer.crt" % (etcd_pid, etcdconf.CERT_DIR)).read_bytes())
+    journal = json.loads((cluster.nodes["a"].dir / "enrol" / "journal.json").read_text())["steps"]["etcd"]["files"]
+    ok(journal.get(etcdconf.CONFIG_PATH) == hashlib.sha256(read).hexdigest()
+       and opened.public_key().public_numbers() == certificate.public_key().public_numbers(),
+       "the running etcd (pid %d) sees the configuration the journal records, and the key systemd opened for it is the enrolled "
+       "certificate's" % etcd_pid)
 
 
 def owner_connection_refused(result, before):
@@ -620,8 +923,8 @@ def serving_again(cluster, kms, name, message):
             and status == 200 and kms.verifies(message, answer)), seen
 
 
-def planned_outage_update(cluster, kms):
-    """Step 5 (dx7.8, docs/design/single-node.md 4.6): see the module text. Nine checks."""
+def planned_outage_update(cluster, kms, etcd):
+    """Step 5 (dx7.8, docs/design/single-node.md 4.6): see the module text. Ten checks."""
     cfg = cluster.nodes["a"].cfg_path
     current = cluster.image_set("a")["label"]
     m2, _ = cluster.accept("a", {"a": [None, NEXT]}, "v2")         # the root's epoch 2, delivered to a running a (deliver.py)
@@ -683,7 +986,9 @@ def planned_outage_update(cluster, kms):
        "update apply --planned-outage: its ALLOW on a's update trail (planned_outage true, no authorizer, %s to %s), BootNext "
        "armed for the next image, and the reboot asked for" % (current, NEXT), {"trail": allowed, "armed": applied["armed"]})
 
-    kms.stop_daemon()                                  # the host goes down, and the daemon with it
+    identity, revision = etcd.says()
+    kms.stop_daemon()                                  # the host goes down, and the daemon and etcd with it
+    etcd.stop()
     cluster.stop("a")                                  # the reboot apply asked for: a power cycle, /run emptied
     cluster.boot("a", NEXT)                            # the BootNext image: PCR 11 measures NEXT
     rebooted = cluster.reset_count("a")
@@ -696,7 +1001,12 @@ def planned_outage_update(cluster, kms):
        "unlocked it through the owner's keyslot (owner.py unlock SENT its signed response)" % (before, rebooted, NEXT),
        {"unlock": opened, "owner": owner_said[-6:]})
     cluster.start("a", SERVICES)
-    kms.start()                                        # the host's daemon, started by its boot
+    up = etcd.start()                                  # etcd and the daemon, started by the host's boot
+    came_back = etcd.says() if up else (None, 0)
+    ok(came_back[0] == identity and came_back[1] >= revision,
+       "etcd comes back on its own data after the reboot: the same cluster (%s), at revision %d or above" % (identity, revision),
+       {"after": came_back, "log": etcd.log()})
+    kms.start()
     again, seen = serving_again(cluster, kms, "a", b"one node, on the next image")
     ok(again, "a serves again on %s: its own lease in mode single, the daemon READY and its signature verifying" % NEXT,
        dict(seen, journal=cluster.journal("a", "admission")[-600:], daemon=kms.log()))
@@ -807,8 +1117,10 @@ def owner_chain_reanchor(cluster, kms):
        "signature verifying", dict(seen, journal=cluster.journal("a", "sync")[-600:], daemon=kms.log()))
 
 
-def scenario(cluster, kms):
+def scenario(cluster, kms, etcd):
     header("1  genesis: schema v5, topology single-node, the limits acknowledged")
+    ok(GUARD.live(cluster.work), "this process refuses to write a file only the product writes (a planted applied.json), so the "
+       "last check of step 8 means something")
     cluster.build()
     m1 = cluster.manifest
     ok(m1["schema"] == membership.SCHEMA_V5 and m1["topology"] == {"profile": membership.SINGLE_NODE, "nodes": 1,
@@ -866,25 +1178,33 @@ def scenario(cluster, kms):
 
     header("3  self-lease serving: mode single, a signature, a stateful spend")
     cluster.start("a", SERVICES)
+    before_the_state(cluster, kms, etcd)
+    kms.start()                                       # as shipped, with etcd up: nothing else is given to a
     serving = until(lambda: cluster.lease("a"), 180, 3)
-    ok(bool(serving) and serving.get("mode") == "single" and cluster.lease_issuer("a") == "a",
+    ok(isinstance(serving, dict) and serving.get("mode") == "single" and cluster.lease_issuer("a") == "a",
        "a's admission holds a lease a issued itself, in mode single", {"admission": serving, "issuer": cluster.lease_issuer("a"),
-                                                                        "journal": cluster.journal("a", "admission")[-600:]})
+                                                                        "journal": cluster.journal("a", "admission")[-600:], "daemon": kms.log()})
     own = [e for e in admission_trail(cluster, "a") if e.get("event") == "admission-renew" and e.get("outcome") == "ALLOW"]
     ok(bool(own) and all(e.get("peer") == "a" for e in own), "every lease a renewed is its own (admission-renew ALLOW, peer a)", own[-3:])
-    kms.configure(cluster, "a")
-    kms.start()
     ready = kms.wait_ready(200, 90)
     ok(ready == 200, "the KMS daemon is READY on a's admission, judged against a's single-node chain", "%s | %s" % (ready, kms.log()))
+    proof_of_origin(cluster, kms, etcd)
     message = b"one node signs"
     status, answer, nonce = kms.sign(message)
     ok(status == 200 and kms.verifies(message, answer), "a sign request is served, and the signature verifies under the token's key",
        "%s %s" % (status, answer))
     again, answer2, _ = kms.sign(message, nonce)
     ok(again == 409, "the same nonce again is refused (409): the spend is held", "%s %s" % (again, answer2))
+    first_key = state_file(lease.SESSION_KEY_PATH) or {}
     kms.stop_daemon()
+    left = [path for path in (lease.APPLIED_PATH, lease.SESSION_KEY_PATH) if os.path.exists(path)]
+    ok(not left, "a stopped daemon leaves neither state file: nothing else writes them", left)
     kms.start()
-    back = kms.wait_ready(200, 90)
+    back = kms.wait_ready(200, 180)                   # it serves only on a lease that names its new session key
+    second_key = state_file(lease.SESSION_KEY_PATH) or {}
+    ok(second_key.get("session_key") not in (None, first_key.get("session_key"))
+       and second_key.get("daemon_started") == admission.process_started_ms(main_pid(KMS_UNIT)),
+       "the restarted daemon published a new session key, of its own start", {"first": first_key, "second": second_key})
     restarted, answer3, _ = kms.sign(message, nonce)
     ok(back == 200 and restarted == 409, "after a daemon restart the spent nonce is still refused (409): the spend is state",
        "%s %s %s | %s" % (back, restarted, answer3, kms.log()))
@@ -928,7 +1248,7 @@ def scenario(cluster, kms):
         installed.unlink()
 
     header("5  a planned-outage update: the owner unlocks the next image, and its tool judges the boot")
-    planned_outage_update(cluster, kms)
+    planned_outage_update(cluster, kms, etcd)
 
     header("6  the owner-chain re-anchor: recover and recount from the owner's chain, the collector its witness")
     owner_chain_reanchor(cluster, kms)
@@ -978,6 +1298,7 @@ def scenario(cluster, kms):
        {"%s.%s" % k: v for k, v in wrong.items()})
     shutdown = cluster.audit_has("a", "sync", since=committed_at, event="revoke-commit", epoch=3, outcome="ALLOW", shutdown=phrase)
     ok(bool(shutdown), "the shutdown's commit, with its typed phrase, is in a's sync stream", shutdown[-1:] if shutdown else None)
+    ok(GUARD.refused == [], "no step of this test tried to write a file only the product writes (regalia-kms-2kmi)", GUARD.refused)
 
 
 def main():
@@ -994,18 +1315,26 @@ def main():
     if present:
         print("one-node: refused: %s exists: another run's leftovers are here" % ", ".join(present))
         return 2
-    needed = ("REGALIA_UNLOCK_BIN", "REGALIA_KMS_BIN")
+    # regalia-kms-2kmi: the daemon and etcd run under their real names and paths here, so neither may be there already
+    present = [u for u in (KMS_UNIT, ETCD_UNIT) if unit_shows(u, "LoadState").get("LoadState") != "not-found"]
+    present += [str(p) for p in (Etcd.UNIT, Etcd.DATA, Etcd.RUN, pathlib.Path(etcdconf.CONFIG_PATH)) + tuple(
+        pathlib.Path(p).parent for p in (lease.APPLIED_PATH, lease.SESSION_KEY_PATH)) if os.path.lexists(p)]
+    if present:
+        print("one-node: refused: %s is here: this host has a KMS or an etcd of its own, or another run's leftovers" % ", ".join(present))
+        return 2
+    needed = ("REGALIA_UNLOCK_BIN", "REGALIA_KMS_BIN", "REGALIA_ETCD_BIN", "REGALIA_ETCDCTL_BIN")
     if os.geteuid() != 0 or not all(os.access(os.environ.get(v, "/nonexistent"), os.X_OK) for v in needed) or SOFTHSM is None:
         print("one-node: run as root, with REGALIA_UNLOCK_BIN and REGALIA_KMS_BIN naming built cmd/regalia-unlock and cmd/regalia-kms "
-              "(-tags piv), REGALIA_AUDIT_BIN the audit binaries, and SoftHSM installed")
+              "(-tags piv), REGALIA_ETCD_BIN and REGALIA_ETCDCTL_BIN etcd's own, REGALIA_AUDIT_BIN the audit binaries, and SoftHSM installed")
         return 2
+    GUARD.install()
     work = pathlib.Path(tempfile.mkdtemp(prefix="one-node-", dir="/tmp"))   # where swtpm's AppArmor profile lets it write
     os.chmod(work, 0o711)
-    kms = Daemon(work)
+    kms, etcd = Daemon(work), Etcd(work)
     cluster = None
     try:
         cluster = threenode.Cluster(work, audit=True, topology=membership.SINGLE_NODE, hsm_serials={"a": [kms.token()]})
-        scenario(cluster, kms)
+        scenario(cluster, kms, etcd)
     except Exception:                     # noqa: BLE001 - a step that could not run is a failure, said once
         import traceback
         ok(False, "the scenario ran to its end", traceback.format_exc()[-2000:])
@@ -1013,8 +1342,10 @@ def main():
             for service in ("sync", "admission"):
                 print("----- a %s\n%s" % (service, cluster.journal("a", service)))
         print("----- the daemon\n%s" % kms.log(4000))
+        print("----- etcd\n%s" % etcd.log())
     finally:
         kms.close()
+        etcd.close()
         if cluster is not None:
             if failed:
                 print(threenode.render_state_files(cluster))  # before the close: whose each state file is (regalia-kms-mx6f)

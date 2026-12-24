@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from deploy.baremetal import os_probe
+from deploy.baremetal import etcdconf, lease, os_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / "deploy/baremetal/apparmor/usr.sbin.regalia-kms"
@@ -129,10 +129,26 @@ class Profile(unittest.TestCase):
                         self.assertTrue(allowed(path + ".high-water.tmp", "rw"))
                     elif setting == "pkcs11_module_path":
                         self.assertTrue(allowed(path, "mr"))
+                    elif setting == "operational_state_endpoint":
+                        self.assertTrue(allowed(path, "rw"))                  # a socket: connect(2) needs both
+                    elif setting in ("operational_state_dir", "session_key_dir"):
+                        name = {"operational_state_dir": "applied.json", "session_key_dir": "session-key.json"}[setting]
+                        self.assertTrue(allowed(path + "/", "r"))             # a directory: the profile's rule ends in "/"
+                        self.assertFalse(allowed(path + "/", "w"))
+                        self.assertTrue(allowed("%s/%s" % (path, name), "rw"))
+                        self.assertTrue(allowed("%s/.%s.12345" % (path, name), "rw"))
                     else:
                         self.assertTrue(allowed(path, "r"))
                         self.assertFalse(allowed(path, "w"))
         self.assertGreaterEqual(checked, 11)
+        # regalia-kms-2kmi: the example an operator starts from has the operational state, as etcd's unit and the daemon's have
+        # it, with the chain its admissions are judged against: one without the others serves nothing on a host
+        self.assertEqual({key: config.get(key) for key in os_probe.OPERATIONAL_STATE}, os_probe.OPERATIONAL_STATE)
+        self.assertEqual((config.get("membership_chain_path"), config.get("membership_chain_owner")),
+                         (os_probe.MEMBERSHIP_CHAIN, os_probe.SYNC_USER))
+        self.assertEqual("unix://" + config["operational_state_endpoint"], etcdconf.client_endpoint())
+        self.assertEqual((config["operational_state_dir"] + "/applied.json", config["session_key_dir"] + "/session-key.json"),
+                         (lease.APPLIED_PATH, lease.SESSION_KEY_PATH))
         self.assertTrue(allowed(config["policy_state_path"], "k"))   # the exclusive flock
         self.assertTrue(allowed("/etc/regalia-kms/config.json", "r"))
         self.assertTrue(allowed("/run/pcscd/pcscd.comm", "rw"))

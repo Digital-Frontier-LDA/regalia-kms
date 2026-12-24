@@ -20,8 +20,11 @@ from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from deploy.baremetal import attest, evidence, host_probe, importkey
+from deploy.baremetal import attest, etcdconf, evidence, host_probe, importkey
+from tests.test_baremetal_etcdconf import certificate as etcd_certificate
 from tests.test_baremetal_importkey import Stand_in
+from tests.test_baremetal_membership_v4 import manifest4, nodes4
+from tests.test_baremetal_membership_v5 import single5
 
 SB_ON = b"\x06\x00\x00\x00\x01"
 
@@ -2602,7 +2605,9 @@ KMS, LEASE = host_probe.os_probe.SERVICE, host_probe.os_probe.ADMISSION_SERVICE
 ETC_CONFIG = "/etc/regalia-kms/config.json"
 KMS_CONFIG = {"runtime_admission": "required", "runtime_admission_path": "/run/regalia/admission/admission.json",
               "runtime_admission_owner": "regalia-admission", "node_id": "site-a", "boot_session_path": "/run/regalia/boot-session",
-              "membership_chain_path": "/var/lib/regalia-sync/chain.json", "membership_chain_owner": "regalia-sync"}
+              "membership_chain_path": "/var/lib/regalia-sync/chain.json", "membership_chain_owner": "regalia-sync",
+              "operational_state_endpoint": "/run/regalia-etcd/client.sock:0", "operational_state_dir": "/run/regalia-state",
+              "session_key_dir": "/run/regalia-kms"}
 
 
 def shipped_command():
@@ -2623,8 +2628,9 @@ class TreeHost(host_probe.Host):
         self.root = os.path.realpath(root)
         self.between_the_reads = None       # called once, after the first read of the process and before the second
         self.command = self.unit = shipped_command()
+        self.manifest, self.etcd_state = single5(1, ""), "active"
         stored = self.root + "/var/lib/regalia-etc/regalia-kms"
-        for directory in (stored, self.root + "/etc", self.root + "/proc/20", self.root + "/proc/30"):
+        for directory in (stored, self.root + "/etc/regalia", self.root + "/proc/20", self.root + "/proc/30"):
             os.makedirs(directory)
         os.symlink(stored, self.root + "/etc/regalia-kms")
         os.symlink("/usr/sbin/regalia-kms", self.root + "/proc/20/exe")
@@ -2632,6 +2638,8 @@ class TreeHost(host_probe.Host):
         self.put("/proc/20/auxv", "the first image's addresses")
         self.put("/proc/20/stat", "20 (regalia-kms) S 1 20 20 0 -1 4194560 0 0 0 0 0 0 0 0 0 0 20 0 9 0 4242 0 0\n")
         self.put("/proc/30/status", "Name:\tpython3\nUid:\t991\t991\t991\t991\n")
+        self.put("/proc/20/status", "Name:\tregalia-kms\nUid:\t995\t995\t995\t995\nGid:\t995\t995\t995\t995\nGroups:\t994 \n")
+        self.put(etcdconf.CONFIG_PATH, etcdconf.render(self.manifest, "a", "ab" * 32, {"a": etcd_certificate("etcd-a", 0)}, None)[0])
         self.put(ETC_CONFIG, json.dumps(KMS_CONFIG))
         self.start(+1)
 
@@ -2649,6 +2657,10 @@ class TreeHost(host_probe.Host):
     def read_bytes(self, path): return super().read_bytes(self.root + path)
     def file_stamp(self, path): return super().file_stamp(self.root + path)
     def stat(self, path): return super().stat(self.root + path)
+
+    def anchored_manifest(self, config):
+        """The chain and the TPM's record of it are stood in for: tests/test_baremetal_approved_usrhash.py has the real ones."""
+        return {}, self.manifest
 
     def realpath(self, path):
         real = super().realpath(self.root + path)
@@ -2669,7 +2681,10 @@ class TreeHost(host_probe.Host):
                                           "pid=20 ; code=(null) ; status=0/0 }\nLoadState=loaded\n" % (self.unit.split()[0], self.unit, self.started),
             (LEASE, "User,NoNewPrivileges,CapabilityBoundingSet,MainPID,LoadState"):
                 "User=regalia-admission\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nMainPID=30\nLoadState=loaded\n",
+            ("regalia-etcd.service", "ActiveState,LoadState"): "ActiveState=%s\nLoadState=loaded\n" % self.etcd_state,
         }
+        if argv == ["getent", "group", "regalia-etcd-client"]:
+            return 0, "regalia-etcd-client:x:994:\n"
         if argv == ["getent", "passwd", "regalia-admission"]:
             return 0, "regalia-admission:x:991:991::/var/lib/regalia-admission:/usr/sbin/nologin\n"
         if argv[:2] == ["systemctl", "show"] and argv[3] == "-p" and (argv[2], argv[4]) in show:
@@ -2697,6 +2712,26 @@ class TheDaemonsConfigurationOnTheProductionHost(unittest.TestCase):
         self.assertIn(ETC_CONFIG + ": runtime_admission required, node site-a", admission[1])
         self.assertTrue(opensc[0], opensc[1])
         self.assertIn("nothing to keep apart", opensc[1])
+
+    def test_the_operational_state_is_judged_by_what_the_settings_rest_on(self):
+        """regalia-kms-2kmi: the settings alone passed on a host whose etcd never had a configuration to start on."""
+        def under_multi_node(host):
+            host.manifest = manifest4(1, "", nodes4())
+
+        for label, change, reason in (
+            ("no etcd configuration", lambda host: os.unlink(host.root + etcdconf.CONFIG_PATH), "cannot read " + etcdconf.CONFIG_PATH),
+            ("one that is not etcdconf's", lambda host: host.put(etcdconf.CONFIG_PATH, "{}"), "etcd's configuration is not this host's"),
+            ("not JSON", lambda host: host.put(etcdconf.CONFIG_PATH, "name: a"), "etcd's configuration is not this host's"),
+            ("a single-node one under a three-node manifest", under_multi_node, "is not on the service mesh over TLS"),
+            ("etcd stopped", lambda host: setattr(host, "etcd_state", "failed"), "regalia-etcd.service is not active (it is 'failed')"),
+            ("a daemon started before its drop-in", lambda host: host.put("/proc/20/status", "Uid:\t995\t995\t995\t995\nGroups:\t\n"),
+             "is not in regalia-etcd-client (gid 994)"),
+        ):
+            with self.subTest(label):
+                admission, opensc = self.judge(change)
+                self.assertFalse(admission[0], admission[1])
+                self.assertIn(reason, admission[1])
+                self.assertTrue(opensc[0], opensc[1])
 
     def test_each_way_to_judge_a_configuration_the_daemon_did_not_load_refuses(self):
         other = "/var/lib/other/config.json"
