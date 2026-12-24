@@ -1,0 +1,561 @@
+.github/workflows/node-units.yml	three-node-netns:
+.github/workflows/node-units.yml	grep -q '^three-node-netns: 44 passed, 0
+.github/workflows/node-units.yml	three-node-replace:
+deploy/baremetal/membership.py	Schema v4 (#199: the three nodes and the
+deploy/baremetal/membership.py	Capabilities by state (the #59 matrix):
+deploy/baremetal/membership.py	# TODO(regalia-afi step 2): once the
+deploy/baremetal/node.py	"the site configuration has no boot_mesh or
+deploy/baremetal/node.py	def peers(self,
+e2e/lib/threenode.py	def __init__(self, work, names=None,
+e2e/lib/threenode.py	self.nodes = {n: NodeHere(self.work, n, i +
+e2e/lib/threenode.py	n = NodeHere(self.work, name, max(m.index for
+e2e/lib/threenode.py	seed = next((name for name in self.nodes if
+e2e/node-replacement-swtpm.sh	# node-replacement-swtpm.sh — replacing a
+e2e/regalia-sync-netns.py	NODES = ("a", "b",
+e2e/rolling-threenode.py	a, b, c = names
+e2e/three-node-leases.py	names = ["a", "b",
+e2e/three-node-netns.py	cluster = threenode.Cluster(work,
+e2e/three-node-outage.py	cluster = threenode.Cluster(work,
+e2e/three-node-reanchor.py	a, b, c = names
+e2e/three-node-replace.py	names = ["a", "b",
+e2e/three-node-replace.py	cluster.replace("c", "c2")
+e2e/three-node-site-advance.py	a, b, c = names
+e2e/three-node-theft.py	names = ["a", "b",
+e2e/three-node-wan.py	names = ["a", "b",
+LIMITATIONS.md	- no authorization when every other node is
+tests/test_threenode_abrmd.py	c.nodes = {name: threenode.NodeHere(work,
+tests/vectors/make-highwater-v1.py	nodes = [dict(node(i), ssh_host_pub="%02x" %
+tests/vectors/make-membership-v4.py	suite = unittest.TestSuite(t for t in
+THREE-SITE-THREAT-MODEL.md	- **S2.** Eligibility is defined separately
+.github/workflows/node-units.yml	three-node-leases:
+cmd/regalia-unlock/membership/v4.go	-
+cmd/regalia-unlock/membership/v4.go	least := floor
+deploy/baremetal/membership.py	THE FLOORS ARE THE FORMAT'S: the heartbeat
+deploy/baremetal/membership.py	-
+deploy/baremetal/membership.py	least = 1 if owner_alone and parties ==
+deploy/baremetal/membership.py	require(least <= t <= len(parties),
+e2e/three-node-leases.py	3  14.2: a's issuer crashes; a's next renewal
+e2e/three-node-leases.py	other = next(n for n in ("b", "c") if n !=
+e2e/three-node-wan.py	other = next(n for n in ("b", "c") if n !=
+e2e/three-node-wan.py	"the two connected nodes serve throughout",
+FENCING.md	- Two of the three servers co-sign it with
+FENCING.md	- It lives 30 seconds and is renewed every 10
+FENCING.md	3. **A stateful operation is committed by a
+FENCING.md	- Stateful keys wait for a
+FENCING.md	- Only stateful operations pay a majority
+LIMITATIONS.md	- `EtcdState` (one Reserve, one majority
+README.md	- **Serving by majority lease** (decided,
+tests/test_baremetal_membership_v4.py	for i, nid in enumerate(("a", "b",
+tests/test_baremetal_membership_v4.py	"heartbeat_signers": {"threshold": 2,
+tests/test_baremetal_membership_v4.py	"revocation_signers": [{"threshold": 2,
+tests/test_baremetal_membership_v4.py	("a heartbeat threshold of 1", lambda x:
+tests/test_baremetal_membership_v4.py	("a node revocation rule at 1", lambda x:
+tests/vectors/make-highwater-v1.py	"heartbeat_signers": {"threshold": 2,
+THREE-SITE-THREAT-MODEL.md	serving. **Since ADR-0002 D32 (2026-10-05),
+THREE-SITE-THREAT-MODEL.md	another site's. A partition minority cannot
+deploy/baremetal/enrol.py	given. The first three hosts enrol on epoch
+deploy/baremetal/manifest.py	python3 -Es -m deploy.baremetal.manifest
+deploy/baremetal/manifest.py	# so "2 of {a, b, c, owner}" already means at
+deploy/baremetal/manifest.py	require(isinstance(owners, dict) and
+deploy/baremetal/manifest.py	require(isinstance(entries, list) and
+deploy/baremetal/manifest.py	-
+deploy/baremetal/manifest.py	-
+deploy/baremetal/manifest.py	-
+deploy/baremetal/README.md	4. **Attestation key (three-site, #65):**
+LIMITATIONS.md	2.0) have not run this software (#253). **EK
+LIMITATIONS.md	`ekroots/servers/server-1.json`, with its
+PIN-CUSTODY.md	design.** The 2026-08-01 ratification of
+PIN-CUSTODY.md	else. A 2-of-3 scheme is a later experiment
+tests/test_baremetal_manifest.py	self.entries = [{k: v for k, v in n.items()
+tests/test_baremetal_manifest.py	self.assertEqual([n["state"] for n in
+tests/test_baremetal_manifest.py	self.assertEqual(candidate["heartbeat_signers"], {"threshold": 2, "parties": ["a", "b", "c", "owner"]})
+tests/vectors/ownerauth-v1-gen.py	ownerauth(nodes a, b, c). Kept:
+tools/custody_manifest.py	if environment == "production" and custody !=
+tools/custody_manifest.py	if len(set(sites)) <
+tools/custody_manifest.py	if recovery.get("minimum_replicas") !=
+tools/custody_manifest.py	if len(checked_bindings) < 2 or
+deploy/baremetal/activation.py	THE RULE, AND WHY IT IS NOT "ANY 2 OF {a, b,
+deploy/baremetal/activation.py	* NORMAL: `activation_signers`' threshold of
+deploy/baremetal/activation.py	* RECOVERY: the owner with fewer nodes, only
+deploy/baremetal/activation.py	require(len(node_parties) >=
+deploy/baremetal/activation.py	require(node_parties, "the owner alone never
+deploy/baremetal/activation.py	others = [p for p in rule["parties"] if p !=
+deploy/baremetal/activation.py	# ---- issuance between the nodes (#432 §5):
+deploy/baremetal/activation.py	lets authorize, or holds a newer epoch than
+deploy/baremetal/activation.py	require(caller in counting and caller != me,
+deploy/baremetal/activation.py	for peer in dict.fromkeys(p for p in peers if
+deploy/baremetal/activation.py	done = {"lease": lease, "signatures": [own] +
+deploy/baremetal/activation.py	raise Refused("no node co-signed this
+deploy/baremetal/admission.py	# requested 0: no peer vouched, so recovery
+deploy/baremetal/admission.py	serve_until, mode, requested = before + (left
+e2e/lib/threenode.py	"activation_signers": {"threshold": 2,
+internal/admission/admission.go	if document.ServeUntilBoottimeMs != 0 &&
+internal/admission/admission.go	"stateless-only gate yet: it serves
+internal/opstate/state_epoch.go	// must is survivor.fenceable: every other
+internal/opstate/state_epoch.go	return nil, refuse("a lone survivor needs
+LIMITATIONS.md	- **The survivor's admission mode** (ADR-0002
+LIMITATIONS.md	- **Activation by quorum: partly built**
+LIMITATIONS.md	**The runtime lease (`lease.py`)
+LIMITATIONS.md	- The normal path is 2 of the 3 nodes, which
+LIMITATIONS.md	- Activation by the owner plus one node is a
+LIMITATIONS.md	- The owner alone never
+LIMITATIONS.md	- **Availability cost:** with one node dead
+LIMITATIONS.md	- **Once the runtime lease v2 (#489) is in,
+LIMITATIONS.md	and publishes nothing, so the file goes
+LIMITATIONS.md	- three-node-outage's step 5 (a node without
+tests/test_baremetal_admission.py	return self.issue("c",
+tests/test_baremetal_admission.py	self.assertEqual(self.holder.held()["lease"]["issuer"], "c")
+THREE-SITE-THREAT-MODEL.md	needs two signatures from {node a, node b,
+THREE-SITE-THREAT-MODEL.md	needs the server's own runtime lease,
+THREE-SITE-THREAT-MODEL.md	| One server, running, root compromised | Its
+THREE-SITE-THREAT-MODEL.md	lease (FENCING.md; since D32, each server's
+deploy/baremetal/fence.py	ilo_isolated_or_disabled), so no node can
+deploy/baremetal/fence.py	owner.py fence --chain chain.json --root-key
+deploy/baremetal/fence.py	are every other node but the RETIRED and
+deploy/baremetal/owner.py	w = sub.add_parser("sign-survivor",
+deploy/baremetal/owner.py	note = "disabled %s; keep it, give it to the
+deploy/baremetal/survivor.py	off or cut off until they hold that epoch
+deploy/baremetal/survivor.py	# owner's attestation time plus the longest a
+FENCING.md	6. **A lone survivor serves only under the
+LIMITATIONS.md	- one owner authorization, held only at the
+LIMITATIONS.md	- **the owner's one-server decision
+LIMITATIONS.md	- whether a management VPN reaches all three
+LIMITATIONS.md	server back on. It then holds an older epoch
+LIMITATIONS.md	- Two active sites remain possible only if a
+THREE-SITE-THREAT-MODEL.md	that must sit in a failure domain independent
+e2e/three-node-recovery.py	ok(sorted(got["leases"]) == ["b", "c"] and
+internal/approval/approval.go	// Signer is the ONE node that may spend this
+internal/approval/approval.go	Signer string
+internal/operations/approvals_test.go	// approvals given for site-b do not (the
+internal/operations/approvals_test.go	t.Fatalf("DEFECT: a request naming signer
+internal/operations/coordinator.go	// A KEY THE OWNER DISABLED ON A LONE
+internal/operations/coordinator.go	// disabled key is permanent here
+LIMITATIONS.md	- **An approval is for one node** (#432 G3,
+LIMITATIONS.md	- A request stays spendable at most 900 s
+deploy/baremetal/admission.py	# seconds each connection of a renewal may
+deploy/baremetal/admission.py	RENEW_TIMEOUT =
+deploy/baremetal/beat.py	heartbeat counts when two of {a, b, c, owner}
+deploy/baremetal/beat.py	in order (beat-sign, sync.py) until threshold
+deploy/baremetal/beat.py	co-signature must not make the heartbeat a
+deploy/baremetal/beat.py	bodies under one number, and two different
+deploy/baremetal/beat.py	return sorted(p for p in
+deploy/baremetal/beat.py	if p != membership.OWNER and p in nodes and
+deploy/baremetal/beat.py	for peer in [n for n in
+deploy/baremetal/beat.py	envelope = {"heartbeat": body, "signatures":
+deploy/baremetal/beat.py	raise Refused("%s sequence %d (%s)" % ("no
+deploy/baremetal/heartbeat.py	others would go on helping a node that was
+deploy/baremetal/heartbeat.py	#199), a short-lived statement that a
+deploy/baremetal/heartbeat.py	CURRENT manifest's heartbeat_signers (two of
+deploy/baremetal/heartbeat.py	WHAT THE BOUND TRADES. It is how long a peer
+deploy/baremetal/heartbeat.py	tolerance of a signer outage with a longer
+deploy/baremetal/heartbeat.py	counting parties must meet the manifest's
+deploy/baremetal/heartbeat.py	rule = manifest["heartbeat_signers"]
+deploy/baremetal/heartbeat.py	% (", ".join(sorted(parties)) or "no counting
+deploy/baremetal/heartbeat.py	if membership.OWNER in
+deploy/baremetal/heartbeat.py	"(this one: %d s)" %
+deploy/baremetal/lease.py	"""Runtime trust leases: a running node keeps
+deploy/baremetal/lease.py	A PEER ISSUES (issue) only if, in its current
+deploy/baremetal/lease.py	* PARTITION. A peer that has not received the
+deploy/baremetal/lease.py	require(issuer_id != subject_id, "a node does
+deploy/baremetal/lease.py	# The other peer answered first and its lease
+deploy/baremetal/membership.py	the owner AND at least one node: the
+deploy/baremetal/node.py	require(peers, "no peer to ask for a
+deploy/baremetal/owner.py	WHEN. After a total outage, one node is
+deploy/baremetal/owner.py	from 300 s up to heartbeat_max_lifetime_s):
+deploy/baremetal/owner.py	heartbeat.verify applies the quorum and the
+deploy/baremetal/owner.py	require(parties == [node.node_id,
+deploy/baremetal/README.md	**A dependency this adds.** A peer helps only
+deploy/baremetal/README.md	- **Heartbeats** need two signatures from
+deploy/baremetal/README.md	- **The hand recovery** when fewer than two
+e2e/lib/threenode.py	"heartbeat_signers": {"threshold": 2,
+e2e/lib/threenode.py	goes at once when it holds none for it). With
+e2e/lib/threenode.py	if counting and len(counting) >=
+e2e/three-node-netns.py	ok(until(lambda: answered(cluster, "b", "c",
+e2e/three-node-netns.py	ok(until(lambda: answered(cluster, "b", "a",
+e2e/three-node-outage.py	X up, the hand recovery: X and an owner key
+e2e/three-node-recovery.py	counting = [s for s in survivors if s in
+e2e/three-node-replace.py	fresh = cluster.fresh(["a", "b"], 2,
+e2e/three-node-theft.py	fresh = cluster.fresh(["b", "c"], 2,
+tests/test_baremetal_beat.py	self.nodes = {n: Parts(self, n) for n in
+tests/test_baremetal_beat.py	for n in ("a", "b",
+tests/test_baremetal_heartbeat_v4.py	self.assertEqual(hb.signed_by(quorum(heartbeat, B, C), self.man)[3], {"b", "c"})
+tests/test_baremetal_heartbeat_v4.py	man = manifest4(1, "", nodes4(),
+tests/test_baremetal_heartbeat.py	"nodes": [node(n, states.get(n, "ACTIVE"), i)
+THREE-SITE-THREAT-MODEL.md	built by #199, which retired the revocation
+THREE-SITE-THREAT-MODEL.md	peer goes on helping a node revoked meanwhile
+.github/workflows/node-units.yml	three-node-theft:
+deploy/baremetal/README.md	- **Revocation and quarantine** (`revoke.py`)
+deploy/baremetal/revoke.py	"""A restrictive membership change without
+deploy/baremetal/revoke.py	or by the owner alone. There is no authority
+deploy/baremetal/revoke.py	COMMITTING. Once the signatures meet one of
+deploy/baremetal/revoke.py	def cosign(current, envelope, node_id, key,
+deploy/baremetal/revoke.py	return dict(envelope,
+deploy/baremetal/revoke.py	print("WRITTEN: %s (%s)" % (args.out, "signed
+deploy/baremetal/revoke.py	else "unsigned; the owner signs it off the
+deploy/baremetal/unlock.py	* A peer that has not heard of a revocation
+e2e/convergence-swtpm.sh	# convergence-swtpm.sh —
+e2e/lib/threenode.py	"revocation_signers": [{"threshold": 2,
+e2e/lib/threenode.py	def revoke_by_nodes(self, proposer, cosigner,
+e2e/lib/threenode.py	pull = [n for n in self.nodes if n !=
+e2e/peer-unlock-swtpm.sh	#   6  a is reported stolen (the revocation
+e2e/regalia-sync-netns.py	header("4  c is revoked: convergence, and the
+e2e/three-node-leases.py	6  14.3: running a revoked by b and c, each
+e2e/three-node-leases.py	cluster.revoke_by_nodes("b", "c", "a",
+e2e/three-node-leases.py	off = until(lambda: all(service_a not in
+e2e/three-node-outage.py	header("4  two nodes revoke the third; their
+e2e/three-node-outage.py	cluster.revoke_by_nodes("a", "b", "c",
+e2e/three-node-outage.py	revoked = {"b commits":
+e2e/three-node-theft.py	# one node stolen and one cut off: no two
+e2e/three-node-theft.py	ok(got["rc"] == 0 and got["peer"] == "c",
+e2e/three-node-theft.py	ok(until(lambda: all(boot_a not in
+KERNEL-UPDATE.md	| A host is down and must not hold the others
+LIMITATIONS.md	- **Accepted:** a one-peer recovery cannot
+tests/test_baremetal_convergence.py	nodes = [self.entry(n, state if n == node
+tests/test_baremetal_convergence.py	"nodes": [hbt.node(n, states.get(n,
+tests/test_baremetal_revoke.py	def half(self, target="c",
+.github/workflows/ci.yml	peer-unlock-swtpm:
+cmd/regalia-unlock/agent.go	for _, peer := range config.Peers
+cmd/regalia-unlock/agent.go	return nil, "", "", nil, errors.New("the disk
+cmd/regalia-unlock/bootcfg/bootcfg.go	if !single && (!ok || len(peers) < 1 ||
+cmd/regalia-unlock/bootcfg/bootcfg.go	if !nodeIDPattern.MatchString(pid) ||
+cmd/regalia-unlock/bootcfg/bootcfg.go	if len(pins) == 0
+cmd/regalia-unlock/config.go	case len(c.Peers) < 1 || len(c.Peers) >
+cmd/regalia-unlock/config.go	case seen[peer.NodeID]:
+cmd/regalia-unlock/disk.go	case !nodeIDPattern.MatchString(t.Target) ||
+cmd/regalia-unlock/main.go	// exists: a key that needs the host's TPM
+cmd/regalia-unlock/wire.go	func credential(local, contribution []byte,
+deploy/baremetal/attest.py	A peer decides whether to help a node boot
+deploy/baremetal/bootcreds.py	"""The boot credentials of a KMS host: what
+deploy/baremetal/bootcreds.py	Refused when the chain does not verify, is
+deploy/baremetal/enrol.py	def peers_to_enrol(manifest,
+deploy/baremetal/enrol.py	require(peers, "no other node may authorize
+deploy/baremetal/enrol.py	print("ENROLLED: a path from every peer (%s);
+deploy/baremetal/enrolpeer.py	require(peer != node_id and peer in nodes,
+deploy/baremetal/evidence.py	"unlock_peers": ["b", "c"]
+deploy/baremetal/heartbeat.py	def authorize(manifest, peer_id,
+deploy/baremetal/heartbeat.py	return freshness.check(manifest)
+deploy/baremetal/host_probe.py	# The peer-assisted shape (#67): the TPM AND
+deploy/baremetal/host_probe.py	how.append("%s unlocks with the TPM and a
+deploy/baremetal/host_probe.py	# The peer-assisted shape (#67): every
+deploy/baremetal/host_probe.py	# sits beside the paths, NV-backed or not: a
+deploy/baremetal/initrd/dracut/90regalia-unlock/crypttab	-
+deploy/baremetal/initrd/regalia-unlock.service	# answers the same request once a peer has
+deploy/baremetal/initrd/regalia-unlock.service	Description=Give the root volume's key: TPM
+deploy/baremetal/measurements.py	reference values it is handed, bound or not.
+deploy/baremetal/measurements.py	policy never lists the peer
+deploy/baremetal/README.md	- **Full-disk encryption** (LUKS2), opened in
+deploy/baremetal/README.md	## 7. Peer-assisted disk unlock (three-site,
+deploy/baremetal/README.md	it: the disk needs the host's TPM **and** one
+deploy/baremetal/README.md	keyslot. Order: enrol the recovery key, enrol
+deploy/baremetal/README.md	- **`unlock.judge_tokens`** judges the LUKS2
+deploy/baremetal/unlock.py	"""Peer-assisted disk unlock: a KMS host's
+deploy/baremetal/unlock.py	THE CREDENTIAL. One LUKS2 keyslot per peer
+deploy/baremetal/unlock.py	* P decides with replacement.may_unlock: the
+deploy/baremetal/unlock.py	require(isinstance(config["peers"], list) and
+deploy/baremetal/unlock.py	require(pin["node_id"] != target and
+deploy/baremetal/unlock.py	for n, node in nodes.items() if n != target
+deploy/baremetal/unlock.py	require(peer != target, "a node is not its
+e2e/lib/threenode.py	"""One peer path from each of `peers` (by
+e2e/lib/threenode.py	peers = [p for p in self.nodes if p != name
+e2e/lib/threenode.py	local = unlock.unseal_local(tokens[0]["local"], tpm2_device=n.tcti)
+e2e/peer-unlock-swtpm.sh	# (regalia-kms#67, Phase 7; closes the
+e2e/peer-unlock-swtpm.sh	#   3  PoC 7.2-7.4: with b down, c restores a
+e2e/three-node-recovery.py	1  three disks, LUKS2 on loop devices, each
+e2e/three-node-recovery.py	for target, peer in
+e2e/three-node-replace.py	cluster.enrol("c2", peers=["a",
+e2e/wg-boot-netns.sh	asked alder "${TUN[birch]}" && asked alder
+PIN-CUSTODY.md	**and** a peer: each keyslot needs a half
+PIN-CUSTODY.md	lists it. Once retired, its TPM still
+PIN-CUSTODY.md	Each KMS host's encrypted root has one
+tests/vectors/make-bootcreds-v1.py	def site(node, nodes=("a", "b", "c"),
+tests/vectors/unlock-v1.json	"peer_id": "birch",
+THREE-SITE-THREAT-MODEL.md	- **S1.** In unattended bootstrap, no single
+THREE-SITE-THREAT-MODEL.md	| One server, powered off, stolen | Its
+THREE-SITE-THREAT-MODEL.md	| A malicious or compromised peer | It can
+THREE-SITE-THREAT-MODEL.md	| TPM (vendor bug, fTPM, physical attack) |
+THREE-SITE-THREAT-MODEL.md	available *before* revocation reaches a peer:
+THREE-SITE-THREAT-MODEL.md	3. **Malicious peer.** Can deny service
+THREE-SITE-THREAT-MODEL.md	unattended-availability invariants A1 and
+.github/workflows/ci.yml	sudo bash e2e/wg-boot-netns.sh
+.github/workflows/node-units.yml	three-node-wan:
+deploy/baremetal/bootnet.py	"""The other nodes the manifest lets do
+deploy/baremetal/bootnet.py	require(peers, "the manifest leaves %s no
+deploy/baremetal/bootnet.py	require(peers, "the manifest leaves %s no
+deploy/baremetal/etcdconf.py	require(found is not None and
+deploy/baremetal/firewall.py	With a `boot_mesh` (three-site, #66), two
+deploy/baremetal/firewall.py	% (mesh["interface"], mesh["address"],
+deploy/baremetal/firewall.py	underlays = _set([p["underlay"] + "/32" for p
+deploy/baremetal/initrd/regalia-wg-boot.service	Description=Boot mesh: WireGuard to the
+deploy/baremetal/initrd/wg-boot	if [ "$(wg show "$IF" private-key
+deploy/baremetal/README.md	**The service mesh (#80).** The running
+deploy/baremetal/sitecfg.py	"boot_mesh": null,
+deploy/baremetal/sitecfg.py	"peers": [                                     # the other nodes: where each is, outside and inside the tunnel
+deploy/baremetal/sitecfg.py	]
+deploy/baremetal/sitecfg.py	require(isinstance(mesh["peers"], list) and 1
+deploy/baremetal/sitecfg.py	require(boot is not None, "service_mesh needs
+deploy/baremetal/sync.py	# class -> (requests, per seconds); the
+deploy/baremetal/units/regalia-admission.service	# Its own user, regalia-admission
+deploy/baremetal/units/regalia-etcd.service	IPAddressAllow=fd72:6567:6c61::/48
+deploy/baremetal/units/regalia-sync.service	Description=Regalia KMS: membership,
+deploy/baremetal/units/regalia.sysusers.conf	u regalia-sync - "Regalia KMS three-site
+deploy/baremetal/wgsvc.py	* conf() renders the interface from the
+e2e/lib/threenode.py	Underlay: a bridge in a switch namespace,
+e2e/lib/threenode.py	others = [o for o in self.nodes.values() if o
+e2e/lib/threenode.py	"nic_mac": "52:54:00:12:34:%02x" % (0x50 +
+e2e/regalia-sync-netns.py	Three throwaway namespaces on one bridge: the
+e2e/regalia-sync-netns.py	UNDERLAY = {"a": "192.0.2.11", "b":
+e2e/regalia-sync-netns.py	ok(peers_of("a") == {public["b"],
+e2e/three-node-leases.py	cluster.partition("a",
+e2e/three-node-netns.py	"""Three KMS nodes on one machine, each its
+e2e/three-node-netns.py	3  the service mesh: every node reaches both
+e2e/three-node-netns.py	ok(len(peers) == 2 and n.in_ns("ip", "link",
+e2e/three-node-netns.py	ok("READ" not in said and "CONNECTED" not in
+e2e/three-node-wan.py	for name, other in (("a", "b"), ("b", "c"),
+e2e/three-node-wan.py	others = [o for o in ("a", "b", "c") if o !=
+e2e/three-node-wan.py	for name, other in (("a", "b"), ("b", "c"),
+e2e/wg-boot-netns.sh	#   birch     two running peers: interface
+e2e/wg-boot-netns.sh	NS=(alder birch acacia outsider
+e2e/wg-boot-netns.sh	# The manifests (epoch 1: all ACTIVE; epoch
+e2e/wg-boot-netns.sh	[ "$(x alder wg show wg-boot private-key)" =
+LIMITATIONS.md	- three-node-wan (#432, the owner's ~500 km
+.github/workflows/node-units.yml	three-node-site-advance:
+deploy/baremetal/siteadvance.py	Moving a node to a new address changes that
+deploy/baremetal/siteadvance.py	the set it boots on now and the same set with
+e2e/three-node-netns.py	manifest, _ = cluster.advance("b")
+e2e/three-node-site-advance.py	5  one at a time, each node rebooted onto its
+e2e/three-node-site-advance.py	"""Whether each of the two other nodes has
+e2e/three-node-site-advance.py	ok(bool(until(lambda: everyone_saw(cluster,
+e2e/three-node-site-advance.py	"a, booted with its old site document after
+LIMITATIONS.md	An image approval, or a replacement, signed
+LIMITATIONS.md	three-node fixture (an ESP directory per
+LIMITATIONS.md	document already lists the booted set with
+.github/workflows/ci.yml	- name: "rolling-policy-swtpm: Rolling
+.github/workflows/node-units.yml	rolling-threenode:
+deploy/baremetal/attest.py	# 140 bytes a boot: 4 MiB is some 10,000
+deploy/baremetal/bootnext.py	What resets a trial boot that HANGS (at the
+deploy/baremetal/README.md	## 4a. Updating the kernel on three nodes
+deploy/baremetal/README.md	to the lease lifetime (30 s), and two nodes
+deploy/baremetal/README.md	lease (lease v2, #489), so while the next
+deploy/baremetal/README.md	Proven on three software TPMs, with real
+deploy/baremetal/README.md	second set) and the timing of three reboots
+deploy/baremetal/rollout.py	An update rolls a new boot image through
+deploy/baremetal/rollout.py	* rebooting a node when nobody is left to
+deploy/baremetal/rollout.py	4  every other node that may authorize has
+deploy/baremetal/rollout.py	means the peers have seen the fallback, so
+deploy/baremetal/rollout.py	saw a node fall back. Refused unless, for
+deploy/baremetal/rollout.py	may authorize is taken, and a node's own
+deploy/baremetal/rollout.py	* A lease proves the peer could authorize up
+deploy/baremetal/rollout.py	node comes back. One remaining authorizer is
+deploy/baremetal/rollout.py	Two nodes down at once for that long is
+deploy/baremetal/rollout.py	authorizers = [n for n in sorted(nodes) if n
+deploy/baremetal/rollout.py	require(authorizers, "no other node may
+deploy/baremetal/rollout.py	missing = [n for n in authorizers if n not in
+deploy/baremetal/rollout.py	"unlock it after the reboot" % "; ".join("%s
+deploy/baremetal/rollout.py	absent = sorted(n for n in nodes if
+deploy/baremetal/rollout.py	"the one that saw a node fall back" % ",
+deploy/baremetal/update.py	3  rollout.may_reboot says yes, on LIVE
+deploy/baremetal/update.py	inside sync's per-caller limit (6 in 60 s)
+deploy/baremetal/update.py	after both peers vouched. The leases are
+deploy/baremetal/update.py	def authorizers(manifest,
+deploy/baremetal/update.py	return [n for n in
+deploy/baremetal/update.py	say("%s runs %s (Boot%s). Its peers %s vouch
+deploy/baremetal/update.py	% (node_id, running["label"], current, " and
+deploy/baremetal/update.py	leases, refused = fresh_leases(host,
+deploy/baremetal/update.py	% ("; ".join("%s: %s" % (p, refused[p]) for p
+e2e/rolling-policy-swtpm.sh	# rolling-policy-swtpm.sh — a kernel update
+e2e/rolling-policy-swtpm.sh	# judges the other two: its own membership
+e2e/rolling-policy-swtpm.sh	#   15.6  b goes when it has itself seen a
+e2e/rolling-threenode.py	"""#75 (Phase 15), tier N: a new image rolled
+e2e/rolling-threenode.py	CURRENT (step 6) or onto the retired image
+e2e/rolling-threenode.py	from before that has not run out yet. The
+e2e/rolling-threenode.py	"a, booted onto %s under epoch 1, gets no
+e2e/rolling-threenode.py	ok(verdict == [], "the retire locks out
+KERNEL-UPDATE.md	A KMS host comes up unattended only because
+KERNEL-UPDATE.md	TPM quote matches a boot image the peer
+KERNEL-UPDATE.md	- the three hosts must not be down together,
+KERNEL-UPDATE.md	- the three hosts must not be down together,
+KERNEL-UPDATE.md	| 0.1 | All three hosts are ACTIVE, serving,
+KERNEL-UPDATE.md	| 2.7 | Bring manifest N+1 and the document
+KERNEL-UPDATE.md	| 2.8 | Check that all three hold epoch N+1:
+KERNEL-UPDATE.md	| 3.2 | `sudo python3 -Es -m
+KERNEL-UPDATE.md	| 3.4 | The host is unlocked by a peer and
+KERNEL-UPDATE.md	| 3.6 | **If the host is not back up on the
+KERNEL-UPDATE.md	| 3.8 | Once the host is back up on the new
+KERNEL-UPDATE.md	| 4.1 | Collect each host's attestation state
+KERNEL-UPDATE.md	| 5.1 | Check the step: `python3 -Es -m
+KERNEL-UPDATE.md	- CURRENT, then NEXT before it is approved:
+tests/test_baremetal_rollout_cli.py	"nodes": {n: ["image-1", "image-2"] for n in
+tests/test_baremetal_rollout_cli.py	return self.states(epoch, **{p: {n: label for
+tests/test_baremetal_rollout_cli.py	self.assertEqual((rc, result["transition"],
+tests/test_baremetal_rollout.py	CURRENT = document("v1", **{n:
+tests/test_baremetal_rollout.py	NEXT = document("v3", **{n: [one("image-2",
+tests/test_baremetal_rollout.py	self.assertEqual(sorted(measurements.bind(m3,
+tests/test_baremetal_rollout.py	for up to the lease lifetime two nodes can be
+tests/test_baremetal_update.py	self.assertEqual([p for p, _ in
+tests/test_baremetal_update.py	(["b", "c"], ["b", "c"], "image-1",
+tests/test_baremetal_update.py	self.host.refusing = {"c": "c did not answer
+.github/workflows/node-units.yml	- e2e/three-node-netns.py
+.github/workflows/node-units.yml	three-node-recovery:
+.github/workflows/node-units.yml	three-node-outage:
+.github/workflows/node-units.yml	three-node-reanchor:
+deploy/baremetal/convergence.py	require(len(all_sources) >=
+deploy/baremetal/convergence.py	for source in
+deploy/baremetal/convergence.py	"%r is not a source this chain trusts: not a
+deploy/baremetal/convergence.py	if minimum is
+deploy/baremetal/convergence.py	minimum = 1 if store.pinned() else
+deploy/baremetal/convergence.py	minimum = 1 if store.pinned() else
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	| `recovery needs whole chains from 2
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	- it needs whole chains from **at least two
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	crash window (`recovery needs whole chains
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	**What is left.** The owner and one node
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	All three servers are down, and when the
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	they are opened by hand too. Rehearsed end to
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	**A server whose two peers are both destroyed
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	- **Not rehearsed:** one peer left (the owner
+deploy/baremetal/MEMBERSHIP-RECOVERY.md	whole operation on three nodes is not run in
+deploy/baremetal/membership.py	recovered by fetching the chain from a peer.
+deploy/baremetal/membership.py	two other nodes that agree (reanchor.py;
+deploy/baremetal/membership.py	disk alone (pinned() is False):
+deploy/baremetal/membership.py	chain from more than this node's word:
+deploy/baremetal/owner.py	v = sub.add_parser("sign-recovery",
+deploy/baremetal/reanchor.py	* TWO OTHER NODES. Whole chains from at least
+deploy/baremetal/reanchor.py	ONE OTHER NODE AND THE OWNER (--one-source,
+deploy/baremetal/reanchor.py	require(len(sources) >= 2, "re-anchoring
+deploy/baremetal/reanchor.py	require(len(sources) == 1, "--one-source
+deploy/baremetal/reanchor.py	require(node_id not in sources, "%s cannot be
+deploy/baremetal/reanchor.py	longest, newest =
+deploy/baremetal/reanchor.py	ap.add_argument("--bundle", action="append",
+deploy/baremetal/reanchor.py	"(default %(default)s, its
+deploy/baremetal/recount.py	The heartbeats a floor is taken from: the
+deploy/baremetal/recount.py	require(held, "no heartbeat given verifies
+deploy/baremetal/recover.py	source when only one other node is left
+deploy/baremetal/recover.py	-
+deploy/baremetal/recover.py	ONE SOURCE (--one-source) only when one other
+deploy/baremetal/recover.py	others = [n["node_id"] for n in tip["nodes"]
+deploy/baremetal/recover.py	require(not answered, "%s answers over the
+deploy/baremetal/recover.py	minimum = None if one_source is None else
+deploy/baremetal/recover.py	-
+deploy/baremetal/survivor.py	"""The lone survivor (ADR-0002 D32 item 6,
+deploy/baremetal/survivor.py	Nothing has to be reconciled after: the
+deploy/baremetal/survivor.py	require(others, "%s is the only node under
+deploy/baremetal/survivor.py	require(targets, "every other node is RETIRED
+e2e/lib/threenode.py	NAMES = ("a", "b",
+e2e/lib/threenode.py	if not any(other != name and
+e2e/three-node-outage.py	"""#71 (Phase 11): a total outage, restored
+e2e/three-node-outage.py	then the other two by themselves, through
+e2e/three-node-reanchor.py	"""#388: a re-anchor in a total outage,
+e2e/three-node-reanchor.py	TPM anchor is unusable. Without an authority
+e2e/three-node-reanchor.py	ok(rc == 1 and "bundles from 1 of the 2 other
+e2e/three-node-recovery.py	"""#70 (Phase 10), PR 2: every directed peer
+e2e/three-node-recovery.py	3  PoC 10.2-10.4: for each survivor, the two
+e2e/three-node-recovery.py	survivor, crashed, rebooted = "a", "b",
+KERNEL-UPDATE.md	| All three hosts are down | total-outage
+LIMITATIONS.md	- **The lone survivor (ADR-0002 D32 item 6):
+LIMITATIONS.md	The store is never cleared by the tool: until
+LIMITATIONS.md	- The directives live on the survivor alone
+LIMITATIONS.md	- **Recovery with only one surviving peer:
+LIMITATIONS.md	a DL360 TPM. With **both** peers gone,
+LIMITATIONS.md	`regalia_esp_advance_ok 0`. The repair is
+LIMITATIONS.md	- **The total-outage re-anchor is rehearsed
+LIMITATIONS.md	The one-peer and both-peers-destroyed cases
+LIMITATIONS.md	for the one-peer recovery witness
+PIN-CUSTODY.md	does not serve again until it is re-anchored
+PIN-CUSTODY.md	`e2e/three-node-reanchor.py`). With only one
+PIN-CUSTODY.md	the second source (`--one-source`, the same
+THREE-SITE-THREAT-MODEL.md	- **A1.** Any one node that reboots is
+THREE-SITE-THREAT-MODEL.md	- **A2.** Any two nodes that reboot are
+THREE-SITE-THREAT-MODEL.md	- **A3.** A total outage (all three down) is
+THREE-SITE-THREAT-MODEL.md	| Rollback of a node's disk, or of its
+THREE-SITE-THREAT-MODEL.md	anchor (#68) and by retiring old measured
+deploy/baremetal/ETCD.md	ADR-0002 D32 (regalia#571): every server
+deploy/baremetal/ETCD.md	- **Starting:** `Type=notify` with
+deploy/baremetal/ETCD.md	**On each of the three servers, on the disk
+deploy/baremetal/ETCD.md	- **The round trip between every pair of
+deploy/baremetal/etcdconf.py	# THE TWO RETURNERS CATCH UP TOGETHER (05's
+deploy/baremetal/etcdconf.py	MAX_LEARNERS =
+deploy/baremetal/etcdconf.py	require(isinstance(rtt_p99_ms, (int, float))
+deploy/baremetal/etcdconf.py	"initial-cluster": ",".join("%s=%s" % (n,
+deploy/baremetal/etcdconf.py	require(config["max-learners"] ==
+deploy/baremetal/lease.py	--force-new-cluster keeps the cluster ID and
+deploy/baremetal/opstate.py	"""The operational state the three servers
+deploy/baremetal/rejoin.py	back one node at a time, AS AN ETCD LEARNER:
+deploy/baremetal/rejoin.py	etcdconf.MAX_LEARNERS learners other than R
+deploy/baremetal/rejoin.py	the survivor's commits, now needing two of
+deploy/baremetal/rejoin.py	THE TWO-OF-TWO WINDOW (05). From the first
+deploy/baremetal/takeover.py	must remain active, even with only one
+deploy/baremetal/takeover.py	require([m.get("name") for m in members] ==
+deploy/baremetal/units/regalia-etcd.service	# etcd, the three servers' operational-state
+deploy/baremetal/units/regalia-etcd.service	# etcd says it is ready only once a majority
+internal/config/config.go	// The operational state (ADR-0002 D32,
+internal/config/config.go	// etcd replicates across the three servers.
+internal/opstate/cache.go	// Package opstate is the daemon's read side
+internal/opstate/cache.go	// spent approvals and high-water marks,
+internal/opstate/etcd.go	// List is a linearizable read of the prefix:
+internal/opstate/etcd.go	// majority agreed
+internal/opstate/etcd.go	// RequireLeader: a member cut off from the
+internal/opstate/reserve.go	// EtcdState is policy.State on the
+internal/opstate/reserve.go	// committed by a majority BEFORE the HSM is
+LIMITATIONS.md	data directory are shown, but **peer TLS on
+LIMITATIONS.md	- the rejoin on a real host.
+LIMITATIONS.md	- from the first returner's promotion until
+LIMITATIONS.md	- `max-learners: 2`, so after a survivor's
+LIMITATIONS.md	back to back. This shrinks the two-of-two
+LIMITATIONS.md	the two returners as learners together, never
+deploy/baremetal/drill.py	"""The production burn-in and recurring
+deploy/baremetal/drill.py	REQUIRED_CHECKS = ("three-serving",
+deploy/baremetal/heartbeat_watch.py	THE CONDITION THIS PUTS ON THE SIGNERS: they
+deploy/baremetal/heartbeat_watch.py	change, the thresholds here
+deploy/baremetal/heartbeat_watch.py	THRESHOLDS = (50, 25, 10)       # percent of
+deploy/baremetal/metrics.py	"regalia_admission_recovery": ("gauge", "1
+deploy/baremetal/MONITORING.md	chooses: no Prometheus or Alertmanager runs
+deploy/baremetal/MONITORING.md	-
+deploy/monitoring/regalia-node.rules.yml	summary: The freshness heartbeat has under
+deploy/monitoring/regalia-node.rules.yml	- alert: RegaliaSurvivorRecoveryActive
+deploy/monitoring/regalia-node.rules.yml	< on(job) group_left max by (job)
+deploy/monitoring/regalia-node.rules.yml	< on(job) group_left max by (job)
+deploy/monitoring/regalia-node.rules.yml	- alert: RegaliaNextBootNeedsRecoveryKey
+LIMITATIONS.md	advance never runs, and sync's file can say
+LIMITATIONS.md	metrics to be scraped together (one job per
+deploy/baremetal/AUDIT-COLLECTOR.md	**audit collector outside the three
+e2e/three-node-leases.py	ok(renewals.get("5", 0) == 2, "step 5's two
+e2e/three-node-outage.py	ok(len(through) == 2 * len(names) and
+e2e/three-node-reanchor.py	named = {"one peer only":
+e2e/three-node-replace.py	ok(len(unlocks) == 2 and
+e2e/three-node-replace.py	ok(len(leases) == 2 and all(leases.values()),
+LIMITATIONS.md	- the majority committing a directive as a
+LIMITATIONS.md	are never checked end to end in a three-node
+LIMITATIONS.md	For any of these, read the trail. In the
+tests/test_threenode_moving_line.py	three-node scenarios' audit steps take as the
+.github/workflows/ci.yml	needs: [build-test, e2e-swtpm,
+.github/workflows/node-units.yml	schedule:
+deploy/baremetal/image/packages.txt	drill | the fault-injection drill runner
+deploy/baremetal/node.py	three-node-recovery; on a host, the unit's
+deploy/baremetal/node.py	parser.add_argument("--esp-trail",
+deploy/baremetal/README.md	guest. Three DL360 Gen9 with the HPE TPM 2.0
+deploy/baremetal/README.md	## 8. The node's running services
+deploy/baremetal/signkey.py	heartbeats and restrictive membership changes
+deploy/baremetal/site.example.json	"site": "site-a",
+deploy/baremetal/SSH.md	| **A company-wide CA inside the KMS** | Not
+e2e/lib/threenode.py	"""Three KMS nodes on one machine, for the
+e2e/three-node-netns.py	1  three nodes built: a software TPM each, an
+FENCING.md	- a cut-off minority stops serving within one
+FENCING.md	- when one server dies, the other two keep
+FENCING.md	- a lone survivor serves stateless keys only,
+FENCING.md	After a restart of all three servers at once,
+KERNEL-UPDATE.md	# Updating the kernel on the KMS
+KERNEL-UPDATE.md	The whole procedure for a Debian kernel (or
+KERNEL-UPDATE.md	from for `may-reboot`, and collecting the
+KERNEL-UPDATE.md	6. A rehearsal on the three DL360s (#65),
+LIMITATIONS.md	been held, and no Shamir share set exists
+LIMITATIONS.md	hosts' TPMs have not been read. Every
+LIMITATIONS.md	automatically. In the three-node scenarios,
+PIN-CUSTODY.md	sudo deploy/seal-hsm-pin.sh --id
+README.md	Two HSMs you buy once, on hosts you already
+README.md	| **cost** | ~$25,400/yr (2 HSMs for HA ×
+README.md	- **Availability:** cold standby with a human
+THREE-SITE-THREAT-MODEL.md	# Three-site KMS: threat model and invariants
+THREE-SITE-THREAT-MODEL.md	- **A4.** No single provider, datacenter,
+THREE-SITE-THREAT-MODEL.md	| One provider (two sites may share provider
+THREE-SITE-THREAT-MODEL.md	6. **Independent provider or site failure.**
+THREE-SITE-THREAT-MODEL.md	| Three YubiKeys (staging) | not attached
+THREE-SITE-THREAT-MODEL.md	| HPE DL360 Gen9 ×3 with TPM 2.0 | **not
