@@ -487,12 +487,20 @@ def unattended(test, said):
     test.assertIn("regalia-unlock: gave the key of ", said)
     test.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
     header_copy_gone(test, said)
+    header_unit_stopped(test, said)
 
 
 def header_copy_gone(test, said):
     """The running host has no /run/regalia-root-header: the initrd's copy of the LUKS2 header holds the keyslots, and an
     offline guess at a passphrase starts from those. Its unit must have removed it by switch-root (regalia-kms-8uuc)."""
     test.assertEqual(root_header(said), "absent", "the checked copy of the LUKS2 header outlived the initrd")
+
+
+def header_unit_stopped(test, said):
+    """The initrd's systemd stopped the header copy's unit before switch-root, by the journal. The copy being gone does not
+    show it: initrd-switch-root.service removes the directory too. With initrd-switch-root.target's Conflicts= lost, the
+    unit's own still ends it in about half of the boots, so every unattended boot asks, not one."""
+    test.assertEqual(root_header_unit(said), "stopped", "regalia-root-header.service was not seen stopped before switch-root")
 
 
 def var_owner(said):
@@ -3841,6 +3849,11 @@ class OnQemu(tub.OnSwtpm):
         print("    %s: %d lines, saying %s" % (NOSHELL_MARK, text.count(NOSHELL_MARK), sorted(set(noshell_verdicts(text)))), file=sys.stderr)
         refused = lockout_refusal("boot " + label, lockout)
         self.assertIsNone(refused, refused)
+        # every boot that reached the running host, whoever opened its root: a copy left behind showed up in some boots only.
+        # Asked here, so that no boot, nor one added later, goes without. It is not enough to ask when the report has the
+        # copy's line: a report without it fails. A kernel message can cut a line, so either line says the host was reached
+        if re.search(r"REGALIA-E2E-ROOT-(?:UP|HEADER) ", text):
+            header_copy_gone(self, text)
         return text
 
     def plug_in_hot_disk(self):

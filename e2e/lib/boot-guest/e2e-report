@@ -346,6 +346,21 @@ fi
 root_header=absent
 if [ -e /run/regalia-root-header ] || [ -L /run/regalia-root-header ]; then root_header=present; fi
 echo "REGALIA-E2E-ROOT-HEADER $root_header" > /dev/console
+# ... and by which of its two ends: the directory is also removed just before switch-root, which would hide a unit that was
+# left active. So: did the initrd's systemd stop the unit? The journal keeps its lines across switch-root. It looks for
+#   Stopped regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.
+# before PID 1's line "Switching root.". A stop after that line does not count: it is the real root's, which has no unit file
+# for it. Says "stopped" or "not-stopped"; "no-switch-root" if the journal has no "Switching root.", "journal-unreadable"
+# if journalctl fails: only "stopped" is a pass
+if initrd_said="$(journalctl -b -o cat --no-pager 2>/dev/null)"; then
+    header_unit="$(printf '%s\n' "$initrd_said" | awk '
+        index($0, "Stopped regalia-root-header.service") == 1 && !switched { stopped = 1 }
+        $0 == "Switching root." { switched = 1 }
+        END { print (!switched ? "no-switch-root" : (stopped ? "stopped" : "not-stopped")) }')"
+else
+    header_unit=journal-unreadable
+fi
+echo "REGALIA-E2E-ROOT-HEADER-UNIT $header_unit" > /dev/console
 verify_journal="$(journalctl -b -u regalia-root-verify.service -o cat --no-pager 2>/dev/null | grep -m1 'verified root mapping' || true)"
 if [ -n "$verify_journal" ]; then
     echo "REGALIA-E2E-ROOT-VERIFY $verify_journal" > /dev/console
