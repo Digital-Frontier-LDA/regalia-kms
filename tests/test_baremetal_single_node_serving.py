@@ -242,7 +242,7 @@ class Activation(Case):
 
     def test_under_multi_node_the_counter_still_counts_grants(self):
         a, counter = self.inherited(2, 100)
-        a.record.record({"activation_epoch": 101, "site": "site-a", "node_id": "a"}, T0 + 600)
+        a.record.record({"activation_epoch": 101, "site": "site-a", "node_id": "a"}, T0 + 600, T0)
         self.assertEqual(counter.v, 3)
 
     def test_under_multi_node_one_node_alone_never_activates(self):

@@ -145,7 +145,7 @@ class Record(Case):
     def granted(self, counter, started=T0 - 3600):
         rec = act.GrantRecord(counter, self.path, started)
         _, expires = rec.check(lease(self.m1), T0)
-        rec.record(lease(self.m1), expires)
+        rec.record(lease(self.m1), expires, T0)
         return rec
 
     def test_a_grant_is_counted_recorded_and_then_binds_the_next(self):
@@ -279,7 +279,7 @@ class Issuance(Record):
 
     def test_one_retry_above_the_co_signer_s_last_grant_never_a_loop(self):
         a, b = self.node("a"), self.node("b")
-        b.record.record(lease(self.m1, activation_epoch=40), T0 + 600)        # b granted a at epoch 40, a's record lost
+        b.record.record(lease(self.m1, activation_epoch=40), T0 + 600, T0)        # b granted a at epoch 40, a's record lost
         asked = []
 
         def ask(peer, body):
@@ -333,7 +333,7 @@ class Issuance(Record):
 
         def ask(peer, body):
             sig = act.cosign(self.m1, peer, "a", body, self.clock(), b, lambda: True)
-            a.record.record(lease(self.m1, site="site-x", activation_epoch=99), T0 + 600)   # a co-signed another site meanwhile
+            a.record.record(lease(self.m1, site="site-x", activation_epoch=99), T0 + 600, T0)   # a co-signed another site meanwhile
             return sig
         with self.assertRaises(m.Refused):
             act.propose("a", "site-a", "sha256:" + "ab" * 32, self.m1, self.clock(), a, ask, ["b"], events.append)

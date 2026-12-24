@@ -38,8 +38,9 @@ LEASE_KEYS = ("schema", "node_id", "site", "registry_digest", "activation_epoch"
 RECOVERY_KEYS = ("fenced", "quarantine_epoch")
 MAX_LEASE_S = 600                 # internal/fencing.MaxLeaseDuration (10 min): one bound, a test holds the two equal
 SKEW_S = 60                       # a signer's allowance for not_before ahead of its authenticated time (the Gate has none)
-# the recovery path's wait, and a node's busy window after a start without its record: any activation lease AND any
-# runtime lease the cut-off side may hold has expired by then (#432, amendment 1). Derived, never a second literal.
+# the recovery path's wait, and a node's busy window, without a record that stands, after its start or its last attempted
+# grant: any activation lease AND any runtime lease the cut-off side may hold has expired by then (#432, amendment 1).
+# Derived, never a second literal.
 # Assumes (1) any two nodes' fencing gates disagree on time by at most SKEW_S (60 s) and (2) a node's restart timestamp
 # is no earlier than its last signing; the signer's own future-date check (not_before <= now + SKEW_S) establishes
 # neither. Under those, 2 * SKEW_S covers a grant whose not_before was up to SKEW_S in the signer's future plus a gate
@@ -157,9 +158,12 @@ class GrantRecord:
     way back). Activation epochs therefore only rise within this node's record, across a new genesis on a reused TPM too. The first such grant on a reused TPM (a counter that counted multi-node grants, or an old
     cluster's) lifts it from its count to the epoch in one raise of at most MAX_FLOOR_JUMP increments.
 
-    BUSY. When the record does not stand, this node cannot know what it granted, so it signs nothing until `started`
-    (its authenticated time at THIS start, never persisted) + RECOVERY_WAIT_S: any lease it might have granted has
-    expired by then. After that it signs again, and its next grant writes a record that stands. So a NEW cluster
+    BUSY. When the record does not stand, this node cannot know what it granted, so it signs nothing, the same site's
+    renewal included, until `since` + RECOVERY_WAIT_S: any lease it might have granted has expired by then. `since` is
+    its authenticated time at THIS start or at its last attempted grant, whichever is later, never persisted: a record
+    write that fails after the counter moved, the process running on, restarts the wait (regalia-kms-5df), and so does
+    a record lost since that grant. After the wait it signs again, and its next grant writes a record that stands: what
+    stopped the write must be repaired, nothing else, and a restart only starts the wait again. So a NEW cluster
     (every counter at 0) has every node busy for RECOVERY_WAIT_S (about 12 minutes) after its first start, and its
     first activation waits for that: correct by the rule, not a fault (d9).
 
@@ -168,7 +172,7 @@ class GrantRecord:
     check on the same `last` (d9's race)."""
 
     def __init__(self, counter, path, started):
-        self.counter, self.path, self.started = counter, path, int(started)
+        self.counter, self.path, self.since = counter, path, int(started)
         self.lock_path = path + ".lock"
 
     def _held(self):
@@ -185,17 +189,21 @@ class GrantRecord:
         """(the last grant if the record stands, else None; why this node is busy, or None). The record stands when it
         holds as many grants as the counter, and at least one. Otherwise, a node that never granted included (it may be
         a new TPM, or a disk wiped together with a counter that was redefined), the node is busy for RECOVERY_WAIT_S
-        after this start. A counter that cannot be read (an absent index) raises: it signs nothing (d9)."""
+        after this start or its last attempted grant. A counter that cannot be read (an absent index) raises: it signs
+        nothing (d9)."""
         held, count = self._held(), self.counter.value()
         if held is not None and count > 0 and held["grants"] == count:
             return held, None
-        if now < self.started + RECOVERY_WAIT_S:
+        left = self.since + RECOVERY_WAIT_S - now
+        if left > 0:
             return None, ("this node's grant record does not stand (%s on disk, %d grants on its TPM counter): it signs no "
-                          "activation until %d s after its start" % (held and held.get("grants"), count, RECOVERY_WAIT_S))
+                          "activation until %d s after its start or its last attempted grant, %d s from now"
+                          % (held and held.get("grants"), count, RECOVERY_WAIT_S, left))
         return None, None
 
     def check(self, lease, now):
-        """Refused unless this node may co-sign `lease` now (authenticated seconds). Returns (not_before, expires)."""
+        """Refused unless this node may co-sign `lease` now (authenticated seconds). Returns (not_before, the
+        expiry to record: the lease's, or for a renewal the last grant's if that is later)."""
         start, expires = validate(lease)
         last, busy = self.state(now)
         require(busy is None, busy or "")
@@ -211,14 +219,19 @@ class GrantRecord:
                 require(start >= last["expires_at"] + SKEW_S, "OVERLAP: this node granted site %s on %s until %d; a lease for site %s on %s "
                         "may not begin before that, and the %d s skew margin" % (last["site"], last.get("node_id"), last["expires_at"],
                                                                                 lease["site"], lease["node_id"], SKEW_S))
+            else:
+                expires = max(expires, last["expires_at"])    # a shorter renewal does not end the longer lease it follows
         return start, expires
 
-    def record(self, lease, expires, floor=False):
-        now = self.counter.value()
-        count = max(now + 1, lease["activation_epoch"]) if floor else now + 1
-        require(count - now <= MAX_FLOOR_JUMP, "raising this node's activation counter from %d to epoch %d is %d increments, above "
-                "%d: nothing is signed" % (now, count, count - now, MAX_FLOOR_JUMP))
-        self.counter.advance(count, count - now)             # reserved first: a crash after it costs a count
+    def record(self, lease, expires, now, floor=False):
+        """Count and record the grant of `lease` until `expires` (check()'s), at `now` (authenticated seconds)."""
+        was = self.counter.value()
+        count = max(was + 1, lease["activation_epoch"]) if floor else was + 1
+        require(count - was <= MAX_FLOOR_JUMP, "raising this node's activation counter from %d to epoch %d is %d increments, above "
+                "%d: nothing is signed" % (was, count, count - was, MAX_FLOOR_JUMP))
+        # before the counter moves, so whatever fails from here on, the record not standing, waits from this attempt
+        self.since = max(self.since, int(now))
+        self.counter.advance(count, count - was)             # reserved first: a crash after it costs a count
         tmp = self.path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -265,7 +278,7 @@ class Signer:
                         "granted, so it signs no activation until the owner re-establishes the floor (regalia-kms-dx7.24)"
                         % (held and held.get("grants"), count, membership.SINGLE_NODE))
             _, expires = self.record.check(lease, now)
-            self.record.record(lease, expires, floor=single)
+            self.record.record(lease, expires, now, floor=single)
             return {"party": self.node_id, "key": self.key, "sig": self._sign(message(lease))}
 
 
