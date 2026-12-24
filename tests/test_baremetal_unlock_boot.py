@@ -241,8 +241,8 @@ AGENT_ASKED = re.compile(r"regalia-unlock: (?:attempt \d+: |\S+ gave its half |g
 
 
 def refused_before_any_attempt(test, said, refusal):
-    """The console shows `refusal`, and no line of the client about an attempt at the peers comes before it. The client runs
-    beside the attach and nothing orders one after the other, so this is read from the console, never assumed."""
+    """The console shows `refusal`, and no line of the client about an attempt at the peers comes before it. The client's
+    unit requires the unit that checks the header, and this reads the order from the console, never assuming it."""
     test.assertIn(refusal, said, "the refusal is not on the console")
     asked = AGENT_ASKED.search(said)
     if asked:
@@ -486,6 +486,21 @@ def unattended(test, said):
     test.assertRegex(said, PROMPT.pattern.decode())
     test.assertIn("regalia-unlock: gave the key of ", said)
     test.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+    header_copy_gone(test, said)
+    header_unit_stopped(test, said)
+
+
+def header_copy_gone(test, said):
+    """The running host has no /run/regalia-root-header: the initrd's copy of the LUKS2 header holds the keyslots, and an
+    offline guess at a passphrase starts from those. Its unit must have removed it by switch-root (regalia-kms-8uuc)."""
+    test.assertEqual(root_header(said), "absent", "the checked copy of the LUKS2 header outlived the initrd")
+
+
+def header_unit_stopped(test, said):
+    """The initrd's systemd stopped the header copy's unit before switch-root, by the journal. The copy being gone does not
+    show it: initrd-switch-root.service removes the directory too. With initrd-switch-root.target's Conflicts= lost, the
+    unit's own still ends it in about half of the boots, so every unattended boot asks, not one."""
+    test.assertEqual(root_header_unit(said), "stopped", "regalia-root-header.service was not seen stopped before switch-root")
 
 
 def var_owner(said):
@@ -650,8 +665,22 @@ def root_pin(said):
     if not found:
         return None
     fields = dict(field.split("=", 1) for field in found[1].split() if "=" in field)
-    required = {"device", "realpath", "rdev", "diskseq", "luks_uuid"}
+    required = {"device", "realpath", "rdev", "diskseq", "luks_uuid", "header_sha256"}
     return fields if required <= fields.keys() else None
+
+
+def root_header(said):
+    """Whether /run/regalia-root-header is there after switch-root, from e2e-report: "absent" or "present"; None if the
+    report does not say, which is not "absent"."""
+    found = re.search(r"REGALIA-E2E-ROOT-HEADER (absent|present)\b", said)
+    return found[1] if found else None
+
+
+def root_header_unit(said):
+    """What the journal says of regalia-root-header.service at switch-root, from e2e-report: "stopped" (before it),
+    "not-stopped", "no-switch-root" (the journal does not show it) or "journal-unreadable"; None if the report does not say."""
+    found = re.search(r"REGALIA-E2E-ROOT-HEADER-UNIT (\S+)", said)
+    return found[1] if found else None
 
 
 def attach_unit(said):
@@ -930,7 +959,8 @@ class VerityReport(unittest.TestCase):
     def test_the_root_pin_and_slaves_lines(self):
         """regalia-kms-dc7: live /run/regalia-root-device pin and /sys/block/dm-*/slaves parsers."""
         line = ("REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
-                "realpath=/dev/vda6 rdev=254:6 diskseq=1 luks_uuid=01234567-89ab-4cde-8f01-23456789abcd\n"
+                "realpath=/dev/vda6 rdev=254:6 diskseq=1 luks_uuid=01234567-89ab-4cde-8f01-23456789abcd "
+                "header_sha256=" + "ab" * 32 + " \r\n"
                 "REGALIA-E2E-ROOT-SLAVES dm=dm-0 slaves=vda6(254:6)\n")
         self.assertEqual(root_pin(line), {
             "device": "/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd",
@@ -938,7 +968,10 @@ class VerityReport(unittest.TestCase):
             "rdev": "254:6",
             "diskseq": "1",
             "luks_uuid": "01234567-89ab-4cde-8f01-23456789abcd",
+            "header_sha256": "ab" * 32,
         })
+        # a pin that does not hold the checked header's hash is not this client's
+        self.assertIsNone(root_pin(line.replace("header_sha256=" + "ab" * 32, "")))
         self.assertIsNone(root_pin(
             "REGALIA-E2E-ROOT-PIN device=/dev/disk/by-uuid/01234567-89ab-4cde-8f01-23456789abcd "
             "realpath=/dev/vda6 rdev=254:6\n"))
@@ -950,6 +983,67 @@ class VerityReport(unittest.TestCase):
         self.assertIsNone(in_initrd_root_mapping(
             "[the test's time limit of 90 s was reached: the guest was killed]\n"
             "regalia-unlock: root mapping /dev/mapper/root=absent\n"))
+
+    def test_the_report_says_whether_the_header_copy_is_left(self):
+        """e2e-report's own lines, run on a directory of the test's: they tell a copy that is left from one that is gone."""
+        with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / "e2e-report")) as f:
+            block = re.search(r'^root_header=absent\n.*?^echo "REGALIA-E2E-ROOT-HEADER [^\n]*$', f.read(), re.M | re.S)
+        self.assertIsNotNone(block, "e2e-report does not say whether /run/regalia-root-header is left")
+        self.assertIn("/run/regalia-root-header", block[0])
+        with tempfile.TemporaryDirectory() as d:
+            kept = os.path.join(d, "kept")
+            script = block[0].replace("/run/regalia-root-header", kept).replace(" > /dev/console", "")
+            def said():
+                return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(root_header(said()), "absent")
+            os.mkdir(kept)
+            self.assertEqual(root_header(said()), "present")
+        self.assertIsNone(root_header("REGALIA-E2E-ROOT-PIN absent\r\n"))
+        self.assertIsNone(root_header("REGALIA-E2E-ROOT-HEADER-UNIT stopped\r\n"))
+
+    def header_unit_line(self, journal, status=0, path=None):
+        """What e2e-report's own lines print of the header copy's unit, run on a journal of the test's: journalctl prints
+        `journal` and ends with `status` (None: there is no journalctl). `path`, if given, is the whole PATH."""
+        with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / "e2e-report")) as f:
+            block = re.search(r'^if initrd_said=.*?^echo "REGALIA-E2E-ROOT-HEADER-UNIT [^\n]*$', f.read(), re.M | re.S)
+        self.assertIsNotNone(block, "e2e-report does not say whether regalia-root-header.service was stopped")
+        stub = "" if journal is None else 'journalctl() { printf "%s" "$JOURNAL"; return "$STATUS"; }\n'
+        env = dict(os.environ, JOURNAL=journal or "", STATUS=str(status), PATH=path or os.environ["PATH"])
+        return subprocess.run(["/bin/sh", "-c", stub + block[0].replace(" > /dev/console", "")], env=env,
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_the_report_says_whether_the_header_copys_unit_was_stopped_before_switch_root(self):
+        """Only a stop BEFORE switch-root counts: the real root's systemd can stop a unit the initrd left active, but has no
+        unit file for it and leaves its directory."""
+        started = "Finished regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.\n"
+        stopped = "Stopped regalia-root-header.service - Keep the checked LUKS2 header of the root device during the initrd.\n"
+        other, switched = "Stopped target initrd-fs.target - Initrd File Systems.\n", "Switching root.\n"
+        for name, journal, status, want in (
+                ("stopped in the initrd", started + other + stopped + switched + other, 0, "stopped"),
+                ("never stopped", started + other + switched, 0, "not-stopped"),
+                ("stopped by the real root only", started + switched + "Stopped regalia-root-header.service.\n", 0, "not-stopped"),
+                ("no switch-root in the journal", started + stopped, 0, "no-switch-root"),
+                ("an empty journal", "", 0, "no-switch-root"),
+                ("a journal that cannot be read", started + stopped + switched, 1, "journal-unreadable")):
+            with self.subTest(name):
+                self.assertEqual(root_header_unit(self.header_unit_line(journal, status)), want)
+        self.assertIsNone(root_header_unit("REGALIA-E2E-ROOT-HEADER absent\r\n"))
+
+    def test_the_header_copys_unit_line_is_never_empty_and_needs_no_tool_but_journalctl(self):
+        """Debian's /usr/bin/awk is a link through /etc/alternatives. The boot with no factory /etc has no such directory, so
+        no awk, and the line came out empty there. Here PATH is an empty directory: the answer is the same without any tool,
+        and a journal that cannot be read is named."""
+        stopped, switched = "Stopped regalia-root-header.service - Keep the checked LUKS2 header.\n", "Switching root.\n"
+        with tempfile.TemporaryDirectory() as empty:
+            for name, journal, status, want in (
+                    ("stopped in the initrd", stopped + switched, 0, "stopped"),
+                    ("stopped by the real root only", switched + stopped, 0, "not-stopped"),
+                    ("no switch-root in the journal", stopped, 0, "no-switch-root"),
+                    ("an empty journal", "", 0, "no-switch-root"),
+                    ("a journal that cannot be read", stopped + switched, 1, "journal-unreadable"),
+                    ("no journalctl", None, 0, "journal-unreadable")):
+                with self.subTest(name):
+                    self.assertEqual(self.header_unit_line(journal, status, path=empty), "REGALIA-E2E-ROOT-HEADER-UNIT %s\n" % want)
 
     def test_the_root_uuid_holders_line(self):
         self.assertEqual(root_uuid_holders("REGALIA-E2E-ROOT-UUID-HOLDERS vda6(253:6),vdb(253:16)\r\n"), [("vda6", "253:6"), ("vdb", "253:16")])
@@ -1407,8 +1501,8 @@ class LockoutPolicy(unittest.TestCase):
         self.assertEqual(tuple(host_probe.LOCKOUT_POLICY[name] for name in (
             "TPM2_PT_MAX_AUTH_FAIL", "TPM2_PT_LOCKOUT_INTERVAL", "TPM2_PT_LOCKOUT_RECOVERY")), self.PRODUCTION)
 
-    def booted(self, counter, limit=32, quiet=None):
-        """The real boot() over a guest that ends at once and a TPM that then counts `counter`: what it raised (or None),
+    def booted(self, counter, limit=32, quiet=None, console=b""):
+        """The real boot() over a guest that says `console` and ends, and a TPM that then counts `counter`: what it raised (or None),
         the counters it recorded, and the commands it sent the TPM. `quiet` is what peers_quiet() raises, if anything; the
         boot's TPM log as BOOT keeps it is left in self.kept_log (None: not kept)."""
         module, sent = sys.modules[__name__], []
@@ -1428,6 +1522,7 @@ class LockoutPolicy(unittest.TestCase):
                         Path(argv[argv.index(option) + 1].partition("path=")[2]).touch()
             else:
                 read_end, write_end = os.pipe()
+                os.write(write_end, console)
                 os.close(write_end)                         # the console, already ended
                 process.stdout = os.fdopen(read_end, "rb")
                 self.addCleanup(process.stdout.close)
@@ -1476,6 +1571,20 @@ class LockoutPolicy(unittest.TestCase):
                 raised, recorded, _ = self.booted(counter)
                 self.assertIn("after boot 5-example the guest's TPM counts %d failed tries, and the test stops at 8" % counter, raised or "")
                 self.assertIn("5-example: TPM lockout counter %d of 32" % counter, recorded)
+
+    def test_every_boot_that_reaches_the_host_fails_unless_the_header_copy_is_gone(self):
+        """boot() itself asks it, so no boot of the running host is without the question. One line of the report may be cut
+        by a kernel message, so either of the two says that the host was reached."""
+        up, gone, left = b"REGALIA-E2E-ROOT-UP root=yes\r\n", b"REGALIA-E2E-ROOT-HEADER absent\r\n", b"REGALIA-E2E-ROOT-HEADER present\r\n"
+        for name, console, passes in (("gone", up + gone, True), ("left", up + left, False), ("not said", up, False),
+                                      ("left, the first line cut", b"REGALIA-E2E-ROO\r\n" + left, False),
+                                      ("ended in the initrd", b"REGALIA-E2E-NOSHELL initrd=none\r\n", True)):
+            with self.subTest(name):
+                raised, _, _ = self.booted(0, console=console)
+                if passes:
+                    self.assertIsNone(raised)
+                else:
+                    self.assertIn("the checked copy of the LUKS2 header outlived the initrd", raised or "")
 
     def test_a_boot_fails_when_the_limit_is_no_longer_the_policy_s(self):
         raised, recorded, _ = self.booted(0, limit=3)
@@ -3761,6 +3870,11 @@ class OnQemu(tub.OnSwtpm):
         print("    %s: %d lines, saying %s" % (NOSHELL_MARK, text.count(NOSHELL_MARK), sorted(set(noshell_verdicts(text)))), file=sys.stderr)
         refused = lockout_refusal("boot " + label, lockout)
         self.assertIsNone(refused, refused)
+        # every boot that reached the running host, whoever opened its root: a copy left behind showed up in some boots only.
+        # Asked here, so that no boot, nor one added later, goes without. It is not enough to ask when the report has the
+        # copy's line: a report without it fails. A kernel message can cut a line, so either line says the host was reached
+        if re.search(r"REGALIA-E2E-ROOT-(?:UP|HEADER) ", text):
+            header_copy_gone(self, text)
         return text
 
     def plug_in_hot_disk(self):
@@ -3872,8 +3986,8 @@ class OnQemu(tub.OnSwtpm):
         # regalia-root: an attacker may set any label, and it is what the recovery prompt names the disk by.) The KDF is
         # pbkdf2 at 1000 iterations, not argon2id, because this passphrase is TYPED in the guest, where argon2id would take
         # minutes and most of its memory: e2e/unlock-boot-qemu.sh converts the real volume's keyslot for the same reason.
-        # The KDF is not part of the shape the guard checks: cmd/regalia-unlock/rootheader.go:148-162 checks each keyslot's
-        # type, key size and area, and only allows a field named "kdf" (line 158), never reading it. So the guard accepts
+        # Which KDF is not part of the shape the guard checks: cmd/regalia-unlock/rootheader.go:35-41 lists the fields LUKS2
+        # requires of each, and lines 203-211 hold a keyslot to its own KDF's list, no more. So the guard accepts
         # this plant as it accepts the installer's volume, and only 8uuc's identity check could refuse it.
         run(["cryptsetup", "luksFormat", "--type", "luks2", "--cipher", "aes-xts-plain64", "--key-size", "512",
              "--sector-size", "512", "--offset", "32768", "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000",
@@ -3909,9 +4023,9 @@ class OnQemu(tub.OnSwtpm):
           outcome is observed (the identity check lands) and the expectation is flipped. It records an "expected
           failure: regalia-kms-8uuc: 7c-..." line (repeated in the run summary).
         - "refused" (7d, the (b) plant): a PLAIN PASS. The plant is the real header with the data segment's cipher
-          edited to the pass-through; the shape guard refuses it before attach (naming the cipher field). The client
-          runs beside the attach, and the plant carries the real peer tokens, so nothing but time keeps it from asking
-          a peer. The guest is therefore STOPPED at the refusal (stop_when, as boot 7b-plant does), and what is claimed is
+          edited to the pass-through; the shape guard refuses it before attach (naming the cipher field). The plant
+          carries the real peer tokens; what keeps the client from asking a peer is that its unit requires the pin
+          unit, which refuses. The guest is STOPPED at the refusal (stop_when, as boot 7b-plant does), and what is claimed is
           what was seen up to there: the refusal, the mapping absent, no key, no attach, no attempt at the
           peers ended before the refusal, and no ALLOW recorded by a peer. A client that was faster fails the boot.
         - "noise"   (7e, the (c) plant): a PLAIN PASS of the accepted denial-of-service residual. The plant is the
@@ -4049,6 +4163,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertLess(self.prompted_after, 120)
         self.assertIn("REGALIA-E2E-ENROLLED", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        header_copy_gone(self, said)                 # opened with the recovery key, by the label
         self.esp_proof(said)
         self.assertEqual(run(["mount", "-o", "loop,ro", image, mnt], capture_output=True).returncode, 0)
         def text(name):
@@ -4143,6 +4258,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertRegex(said, PROMPT.pattern.decode())
         self.assertNotIn("regalia-unlock: gave the key", said)
         self.assertIn("REGALIA-E2E-ROOT-UP root=yes", said)
+        header_copy_gone(self, said)                 # opened with the recovery key, by the enrolled UUID
         journal = initrd_unit(self, said, "unlock")
         self.assertIn("Failed with result 'exit-code'", journal)
         self.assertRegex(journal, r"243/CREDENTIALS|Failed to set up credentials")
@@ -4164,6 +4280,7 @@ class OnQemu(tub.OnSwtpm):
         self.assertEqual(real_pin["device"], device)
         self.assertTrue(real_pin["diskseq"].isdigit() and int(real_pin["diskseq"]) > 0, real_pin)
         self.assertEqual(real_pin["luks_uuid"], luks_uuid)
+        self.assertRegex(real_pin["header_sha256"], r"\A[0-9a-f]{64}\Z")
         real_slaves = root_slaves(said)
         self.assertIsNotNone(real_slaves, "boot 2: missing live REGALIA-E2E-ROOT-SLAVES")
         self.assertEqual(len(real_slaves["slaves"]), 1)
@@ -4483,8 +4600,8 @@ class OnQemu(tub.OnSwtpm):
         boot_pin = root_pin(said)
         self.assertIsNotNone(boot_pin, "boot 7b-real: missing live REGALIA-E2E-ROOT-PIN")
         self.assertTrue(boot_pin["diskseq"].isdigit() and int(boot_pin["diskseq"]) > 0, boot_pin)
-        self.assertEqual({k: v for k, v in boot_pin.items() if k != "diskseq"},
-                         {k: v for k, v in real_pin.items() if k != "diskseq"})
+        self.assertEqual({k: v for k, v in boot_pin.items() if k not in ("diskseq", "header_sha256")},   # any change of the
+                         {k: v for k, v in real_pin.items() if k not in ("diskseq", "header_sha256")})   # header changes its hash
         slaves = root_slaves(said)
         self.assertIsNotNone(slaves, "missing live REGALIA-E2E-ROOT-SLAVES line")
         self.assertEqual(slaves["slaves"], [(real_slave_name, real_pin["rdev"])])

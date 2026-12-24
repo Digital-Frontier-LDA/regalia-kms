@@ -768,7 +768,11 @@ func token(peer, slot string, epoch uint64) map[string]any {
 // luksCopyWithUUID is one copy of a LUKS2 header as cryptsetup writes it: the 4096-byte binary header with its
 // SHA-256 checksum and optional UUID at offset 168, then the JSON area.
 func luksCopyWithUUID(magic string, offset, sequence uint64, uuid string, metadata []byte) []byte {
-	const size = luksMinHeader
+	return luksCopySized(magic, offset, sequence, luksMinHeader, uuid, metadata)
+}
+
+// luksCopySized is luksCopyWithUUID for a header of another size: a header's size is also where its second copy starts.
+func luksCopySized(magic string, offset, sequence, size uint64, uuid string, metadata []byte) []byte {
 	out := make([]byte, size)
 	copy(out, magic)
 	binary.BigEndian.PutUint16(out[6:], 2)
@@ -871,6 +875,29 @@ func TestTheLUKS2HeaderIsReadFromTheDiskAndItsNewerValidCopyIsUsed(t *testing.T)
 	notJSON := luksCopy("LUKS\xba\xbe", 0, 5, []byte("{"))
 	_, _, err := pathTokens(bytes.NewReader(notJSON), "alder")
 	wantError(t, err, "the LUKS2 metadata is not readable JSON")
+}
+
+// The client reads the metadata as the header's check does. A lenient reader would take the last of two equal keys, or a
+// key in another case, and so act on tokens the check never saw.
+func TestTheClientReadsTheTokensAsStrictlyAsTheHeaderCheck(t *testing.T) {
+	first, _ := json.Marshal(token("birch", "1", 3))
+	second, _ := json.Marshal(token("birch", "1", 9))
+	doubled := []byte(`{"tokens":{"1":` + string(first) + `},"tokens":{"1":` + string(second) + `}}`)
+	if paths, _, err := pathTokens(bytes.NewReader(luksCopy("LUKS\xba\xbe", 0, 5, doubled)), "alder"); err == nil {
+		t.Errorf("metadata with two token lists was read: %v", paths)
+	}
+	otherCase := strings.Replace(string(first), `"path_epoch"`, `"Path_Epoch"`, 1)
+	if otherCase == string(first) {
+		t.Fatal("the test did not edit the token")
+	}
+	raw := []byte(`{"tokens":{"1":` + otherCase + `}}`)
+	paths, skipped, err := pathTokens(bytes.NewReader(luksCopy("LUKS\xba\xbe", 0, 5, raw)), "alder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 0 || len(skipped) != 1 || skipped[0] != "token 1: it has unknown or malformed fields" {
+		t.Errorf("a token with a field name in another case was used: paths %v, skipped %q", paths, skipped)
+	}
 }
 
 // editCipher is what e2e/lib/luks2edit.py does to build the (b) plant: change the data segment's cipher - its

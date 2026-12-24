@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Digital-Frontier-LDA/regalia-kms/cmd/regalia-unlock/membership"
 )
 
 const (
@@ -28,13 +30,13 @@ var localKeyTypes = map[string]bool{"0c7cc07b117645919c4b0bea08bc20fe": true, "f
 
 // pathToken is the LUKS2 token of one peer path (deploy/baremetal/unlock.py, "ON THE DISK").
 type pathToken struct {
-	Type      string   `json:"type"`
-	Keyslots  []string `json:"keyslots"`
-	Version   int      `json:"version"`
-	Target    string   `json:"target"`
-	Peer      string   `json:"peer"`
-	PathEpoch uint64   `json:"path_epoch"`
-	Local     string   `json:"local"`
+	Type      string
+	Keyslots  []string
+	Version   int
+	Target    string
+	Peer      string
+	PathEpoch uint64
+	Local     string
 }
 
 func (t *pathToken) validate(nodeID string) error {
@@ -144,21 +146,62 @@ func luksMetadata(device io.ReaderAt) ([]byte, error) {
 	return primary.json, nil
 }
 
+// readPathToken is a token's JSON object as a pathToken. Each field has one exact name and one type: encoding/json into
+// the struct would take a name in another case, and null for any type.
+func readPathToken(fields map[string]any) (pathToken, bool) {
+	var token pathToken
+	for name, value := range fields {
+		ok, err := true, error(nil)
+		switch name {
+		case "type":
+			token.Type, ok = value.(string)
+		case "target":
+			token.Target, ok = value.(string)
+		case "peer":
+			token.Peer, ok = value.(string)
+		case "local":
+			token.Local, ok = value.(string)
+		case "version":
+			number, _ := value.(json.Number)
+			token.Version, err = strconv.Atoi(string(number))
+		case "path_epoch":
+			number, _ := value.(json.Number)
+			token.PathEpoch, err = strconv.ParseUint(string(number), 10, 64)
+		case "keyslots":
+			var slots []any
+			slots, ok = value.([]any)
+			for _, value := range slots {
+				slot, isString := value.(string)
+				ok = ok && isString
+				token.Keyslots = append(token.Keyslots, slot)
+			}
+		default:
+			ok = false
+		}
+		if !ok || err != nil {
+			return pathToken{}, false
+		}
+	}
+	return token, true
+}
+
 // pathTokens reads the disk's path tokens for this node, by peer, the newest path epoch first (during
-// a rotation the old keyslot is still there). Tokens that are not usable are reported, not fatal.
+// a rotation the old keyslot is still there). Tokens that are not usable are reported, not fatal. The JSON is
+// read as the header's check reads it (membership.Load), so both see the same tokens.
 func pathTokens(device io.ReaderAt, nodeID string) (map[string][]pathToken, []string, error) {
 	metadata, err := luksMetadata(device)
 	if err != nil {
 		return nil, nil, err
 	}
-	var header struct {
-		Tokens map[string]json.RawMessage `json:"tokens"`
-	}
-	if err := json.Unmarshal(metadata, &header); err != nil {
+	value, err := membership.Load(metadata, luksMaxHeader)
+	root := object(value)
+	list, found := root["tokens"]
+	tokens := object(list)
+	if err != nil || root == nil || found && tokens == nil {
 		return nil, nil, errors.New("the LUKS2 metadata is not readable JSON")
 	}
-	ids := make([]string, 0, len(header.Tokens))
-	for id := range header.Tokens {
+	ids := make([]string, 0, len(tokens))
+	for id := range tokens {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
@@ -170,16 +213,12 @@ func pathTokens(device io.ReaderAt, nodeID string) (map[string][]pathToken, []st
 		if len(skipped) >= maxReported {
 			break
 		}
-		var kind struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal(header.Tokens[id], &kind) != nil || kind.Type != tokenType {
+		fields := object(tokens[id])
+		if fields["type"] != tokenType {
 			continue
 		}
-		var token pathToken
-		decoder := json.NewDecoder(bytes.NewReader(header.Tokens[id]))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&token); err != nil {
+		token, ok := readPathToken(fields)
+		if !ok {
 			skipped = append(skipped, "token "+id+": it has unknown or malformed fields")
 			continue
 		}
