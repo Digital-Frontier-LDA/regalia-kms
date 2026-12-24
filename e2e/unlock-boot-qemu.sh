@@ -374,6 +374,10 @@ printf '%s\n' "${REGALIA_BOOT_CMDLINE:-console=ttyS0,115200 net.ifnames=0 panic=
 # the command line here gives none of them (uki.py refuses one that does)
 for r in "$W"/usr-*/rootfs-build.json; do d="${r%/rootfs-build.json}"; cp "$r" "$ROOT/tmp/uki/${d##*/}.json"; done
 [ -f "$W/usr-wrong.json" ] && cp "$W/usr-wrong.json" "$ROOT/tmp/uki/usr-wrong.json"
+# the set the disk is installed from, for the signer's production marker (regalia-kms-3nct): it lists the files by name,
+# so they are here under the names install-host.sh is given. Linked, not copied: the image is large, and only read
+mkdir "$ROOT/tmp/uki/usr-a"
+ln "$W/usr-a/usr.erofs" "$W/usr-a/usr.verity" "$W/usr-a/rootfs-build.json" "$ROOT/tmp/uki/usr-a/"
 KEYS="--initrd-key /tmp/uki/keys/TEST-initrd.key --initrd-cert /tmp/uki/keys/TEST-initrd.crt --system-key /tmp/uki/keys/TEST-system.key"
 KEYS="$KEYS --system-cert /tmp/uki/keys/TEST-system.crt --secure-boot-key /tmp/uki/keys/TEST-secure-boot.key --secure-boot-cert /tmp/uki/keys/TEST-secure-boot.crt"
 # #198: the review build records, run alone first, so that a refusal says what. The image is checked
@@ -395,7 +399,7 @@ if ! chroot "$ROOT" sh -c "cd /tmp/uki/src && python3 -Es -m deploy.baremetal.uk
 fi
 echo "the initrd passes uki.py's review (#198): inventory $(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["inventory_sha256"][:16])' "$W/review.json")"
 # shellcheck disable=SC2086  # the two lists are words on purpose
-# uki_image NAME CMDLINE LINUX USR-RECORD (paths in the chroot): built twice (the signer requires a second builder's
+# uki_image NAME CMDLINE LINUX USR-RECORD [SIGN-OPTIONS] (paths in the chroot): built twice (the signer requires a second builder's
 # identical record), then signed; to $W/NAME.efi and its signed record $W/NAME.record.json
 images_built=0
 uki_image(){
@@ -423,14 +427,16 @@ PY
   # shellcheck disable=SC2086  # the lists are words on purpose
   chroot "$ROOT" sh -c "cd /tmp/uki/src && $builder $ukargs $packages --name $name --out /tmp/uki/out --unlock-client /tmp/uki/regalia-unlock.compiled \
     && $builder $ukargs $packages --name $name --out /tmp/uki/second --unlock-client /tmp/uki/regalia-unlock.compiled \
-    && python3 -Es -m deploy.baremetal.uki sign $ukargs --record /tmp/uki/out/$name.record.json --second-record /tmp/uki/second/$name.record.json --out /tmp/uki/out $KEYS" \
+    && python3 -Es -m deploy.baremetal.uki sign $ukargs --record /tmp/uki/out/$name.record.json --second-record /tmp/uki/second/$name.record.json --out /tmp/uki/out $KEYS ${5:-}" \
     > "$W/uki-$name.log" 2>&1 || { cat "$W/uki-$name.log"; echo "unlock-boot-qemu: the image $name did not build or sign"; exit 2; }
   cp "$ROOT/tmp/uki/out/$name.efi" "$W/$name.efi"; cp "$ROOT/tmp/uki/out/$name.signed.json" "$W/$name.record.json"
   test -s "$W/$name.efi"
   test -s "$W/$name.record.json"
   images_built=$((images_built + 1))
 }
-uki_image e2e /tmp/uki/cmdline /tmp/uki/linux /tmp/uki/usr-a.json
+uki_image e2e /tmp/uki/cmdline /tmp/uki/linux /tmp/uki/usr-a/rootfs-build.json "--usr /tmp/uki/usr-a/usr.erofs --usr-verity /tmp/uki/usr-a/usr.verity"
+# the marker, and the signed record under the name the marker lists it by
+cp "$ROOT/tmp/uki/out/e2e.signed.json" "$ROOT/tmp/uki/out/e2e.manifest.json" "$W/"
 grep 'PCR 11' "$W/uki-e2e.log"
 if [ "$CASES" = unlock ]; then
   # A SECOND SIGNED IMAGE of the same build (#135): the same initrd and kernel, one inert word more on its command
@@ -476,20 +482,10 @@ echo "### the disk, as install-host.sh lays out a host's (#61 K61V-4, its test m
 truncate -s 14G "$W/disk.img"
 LOOP="$(losetup --find --show --partscan "$W/disk.img")"
 mkdir "$W/install"
-# the set's marker, as install-host.sh requires it (regalia-kms-kk0p): this set is a production one, and the marker
-# holds the set's five install inputs to their sha256 (the installer's own binding check)
-python3 -I - > "$W/manifest.json" <<PY
-import hashlib, json, sys
-def digest(path):
-    with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
-inputs = ("$W/usr-a/usr.erofs", "$W/usr-a/usr.verity", "$W/usr-a/rootfs-build.json", "$W/e2e.efi", "$W/e2e.record.json")
-json.dump({"test_only": False, "files": {p.rsplit("/", 1)[1]: digest(p) for p in inputs}}, sys.stdout, indent=1, sort_keys=True)
-sys.stdout.write("\n")
-PY
+# a production set, as a host's is installed: the marker is the one uki.py sign wrote (regalia-kms-3nct), and no --staging
 printf '%s\n' "$RECOVERY" | REGALIA_INSTALL_TEST=1 deploy/baremetal/image/install-host.sh --disk "$LOOP" --usr "$W/usr-a/usr.erofs" \
-  --usr-verity "$W/usr-a/usr.verity" --rootfs-record "$W/usr-a/rootfs-build.json" --uki "$W/e2e.efi" --uki-record "$W/e2e.record.json" \
-  --manifest "$W/manifest.json" --out "$W/install" > "$W/install.log" 2>&1 || { cat "$W/install.log"; echo "unlock-boot-qemu: install-host.sh refused the guest's disk"; exit 2; }
+  --usr-verity "$W/usr-a/usr.verity" --rootfs-record "$W/usr-a/rootfs-build.json" --uki "$W/e2e.efi" --uki-record "$W/e2e.signed.json" \
+  --manifest "$W/e2e.manifest.json" --out "$W/install" > "$W/install.log" 2>&1 || { cat "$W/install.log"; echo "unlock-boot-qemu: install-host.sh refused the guest's disk"; exit 2; }
 cat "$W/install.log"
 PART="${LOOP}p6"
 for _ in $(seq 1 50); do [ -b "$PART" ] && break; sleep 0.1; done
