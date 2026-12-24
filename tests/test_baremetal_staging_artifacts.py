@@ -614,7 +614,7 @@ class TheRunSheet(unittest.TestCase):
         self.assertIn("Leave a `testgenesis.py` one where it was made, out of whatever is copied from that directory", step)
         self.assertIn("never the whole directory", step)
         readme = text(os.path.join(REPO, "deploy", "baremetal", "README.md")).splitlines()
-        for line, says in ((1890, "`TEST-lockout.value`"), (1903, '--set < "$TEST_INPUTS/TEST-lockout.value"')):
+        for line, says in ((1894, "`TEST-lockout.value`"), (1907, '--set < "$TEST_INPUTS/TEST-lockout.value"')):
             self.assertIn("README:%d" % line, step, "1.8 no longer says how the README's procedure differs")
             self.assertIn(says, readme[line - 1], "README:%d says something else" % line)
         # no other step may name the file: it is in neither the set, nor the per-host inputs, nor a host command
