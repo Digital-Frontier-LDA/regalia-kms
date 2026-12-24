@@ -18,11 +18,15 @@ import (
 // a spend-once approval, a Cosmos sequence, a data key bound to that spend — is refused while
 // no audit collector is configured, before any of that state is reserved. The node's one disk
 // is the only history; without the off-host copy the spend could be replayed after a disk loss,
-// and no alert could ever say so. A configured collector that is UNREACHABLE does not refuse:
-// the trail ships later and RegaliaAuditTrailBehind alerts. A STATELESS operation (sign,
-// unwrap, certificate-sign — the set api.StatelessOperations names) keeps serving: it reserves
-// nothing. The fixture mirrors the daemon's wiring (cmd/regalia-kms/main.go): the requirement is
-// on by the mode, not the profile, and the stateless set is the daemon's own.
+// and no alert could ever say so. A STATELESS operation (sign, unwrap, certificate-sign — the set
+// api.StatelessOperations names) is not refused by this requirement. The fixture mirrors the daemon's
+// wiring (cmd/regalia-kms/main.go): the requirement is on by the mode, not the profile, and the
+// stateless set is the daemon's own.
+//
+// THE RECORDER HERE IS A FAKE THAT ACCEPTS EVERY RECORD, so "served" in this file means "not refused
+// by this requirement", and nothing more. In the daemon every allowed operation also needs the
+// collector to acknowledge its record, so with no collector, or an unreachable one, all of them are
+// refused, stateless ones included: collector_outage_test.go pins that with the real recorder.
 //
 // The gate the coordinator is handed reports the mode through the admission package's own
 // Status, so the refusal lives in the real shape of the answer.
@@ -44,8 +48,8 @@ var _ ModeAdmission = (*modeGate)(nil)
 // collectorFixture builds the coordinator the way the daemon does (New, admission runner over the
 // executor on the same gate, RequireAdmission) and names the single-node collector requirement
 // against the gate itself: the live mode its answer reports and whether the collector is
-// configured. The daemon turns it on whenever a gate exists, whatever the mode reads (multi-node
-// and no collector must keep serving), so the fixture does the same.
+// configured. The daemon turns it on whenever a gate exists, whatever the mode reads (the
+// requirement itself does not refuse a multi-node node), so the fixture does the same.
 func collectorFixture(t *testing.T, mode string, collectorConfigured bool) (*Coordinator, *fakePolicy, *fakeAudit, *fakeHardware, *fakeRouter) {
 	t.Helper()
 	router := &fakeRouter{route: registry.Route{ObjectID: "production-sops", Purpose: "sops-data-key", Environment: "production",
@@ -109,14 +113,15 @@ func TestASingleNodeWithNoCollectorRefusesAStatefulOperationBeforePolicy(t *test
 	}
 }
 
-// THE OUTAGE IS NOT A REFUSAL: the collector is CONFIGURED (the gate is up, the sink is built),
-// and a stateful operation serves as it does under multi-node. Whether the sink can reach the
-// collector right now is the shipper's problem — it ships later, and the backlog alerts.
+// A CONFIGURED COLLECTOR SATISFIES THE REQUIREMENT: with the sink built and acknowledging (the fake
+// recorder accepts every record), a stateful operation serves as it does under multi-node. The
+// requirement does not ask whether the collector can be reached; the authorized record does, and an
+// unreachable collector refuses the operation there (collector_outage_test.go).
 func TestASingleNodeWithACollectorServesAStatefulOperation(t *testing.T) {
 	coordinator, semantic, recorder, hardware, _ := collectorFixture(t, admission.ModeSingle, true)
 	result, err := coordinator.Execute(context.Background(), statefulRequest())
 	if err != nil {
-		t.Fatalf("a configured-but-silent collector refuses the operation: %v (an outage alerts, it does not refuse)", err)
+		t.Fatalf("a configured collector that acknowledges refuses the operation: %v", err)
 	}
 	wantServed(t, hardware, recorder, result, err)
 	if semantic.calls != 1 {
@@ -125,7 +130,7 @@ func TestASingleNodeWithACollectorServesAStatefulOperation(t *testing.T) {
 }
 
 // THE SET IS THE DAEMON'S OWN, AND ITS COMPLEMENT CROSSES NO LINE: every operation the daemon
-// names stateless (sign, unwrap, certificate-sign) is served under the refusal, and every
+// names stateless (sign, unwrap, certificate-sign) passes the requirement, and every
 // operation it does not name is refused. One list, two sides, no drift: a name added to
 // api.StatelessOperations that should stay refused (or removed that should be served) fails here,
 // not in production.
@@ -152,8 +157,9 @@ func TestEveryOperationTheDaemonNamesStatelessIsServedUnderTheRefusal(t *testing
 	}
 }
 
-// MULTI-NODE IS UNCHANGED: no collector configured, a stateful operation serves, as it always
-// has (the fleet's reconciliation and backlog alerts are its controls).
+// THE REQUIREMENT IS THE SINGLE-NODE PROFILE'S: under multi-node with no collector configured it
+// refuses nothing before policy. The daemon still refuses the operation at its authorized record
+// (collector_outage_test.go); the fake recorder accepts it here.
 func TestAMultiNodeNodeWithoutACollectorIsUnchanged(t *testing.T) {
 	coordinator, semantic, recorder, hardware, _ := collectorFixture(t, admission.ModeLease, false)
 	result, err := coordinator.Execute(context.Background(), statefulRequest())
@@ -167,8 +173,8 @@ func TestAMultiNodeNodeWithoutACollectorIsUnchanged(t *testing.T) {
 // The lease service writes the admission file after the daemon has opened its gate (main.go
 // names the ordering): a single node starts unadmitted, the first lease arrives later, and the
 // requirement must be in force for the FIRST stateful operation it admits. A snapshot of the
-// mode at startup would read "" (not single) and serve stateful operations with no collector
-// for the life of the process. The same gate that stopped being admitted is refused
+// mode at startup would read "" (not single) and let stateful operations spend policy state with no
+// collector for the life of the process. The same gate that stopped being admitted is refused
 // "not-admitted" by the earlier check, never "collector-not-configured": the two refusals are
 // distinct and both named.
 func TestTheSingleNodeRequirementFollowsTheLiveAdmission(t *testing.T) {
@@ -208,8 +214,7 @@ func TestTheSingleNodeRequirementFollowsTheLiveAdmission(t *testing.T) {
 	if len(recorder.drafts) != 2 || recorder.drafts[1].Decision != "deny" || recorder.drafts[1].Outcome != "collector-not-configured" {
 		t.Fatalf("audit events = %#v: the live single admission is refused and named", recorder.drafts)
 	}
-	// A stateless operation is served under the same requirement: the refusal is for state, not
-	// for the node.
+	// A stateless operation passes the same requirement: this refusal is for state, not for the node.
 	statelessResult, statelessErr := coordinator.Execute(context.Background(), statelessNamedRequest("sign"))
 	wantServed(t, hardware, recorder, statelessResult, statelessErr)
 	// And a node that STOPS being admitted is refused not-admitted again, not collector-not-configured:
@@ -225,7 +230,7 @@ func TestTheSingleNodeRequirementFollowsTheLiveAdmission(t *testing.T) {
 }
 
 // No admission at all (no lease service configured) is the old path, whatever the profile:
-// nothing refuses.
+// the requirement refuses nothing.
 func TestNoAdmissionAtAllIsUnchanged(t *testing.T) {
 	router := &fakeRouter{route: registry.Route{ObjectID: "production-sops", Purpose: "sops-data-key", Environment: "production",
 		Algorithm: "rsa2048", PolicyID: "sops", Binding: registry.Binding{DeviceID: "hsm-sitea"}}}
@@ -247,12 +252,12 @@ func TestNoAdmissionAtAllIsUnchanged(t *testing.T) {
 // reserves policy or opstate state is refused" under a single-node admission with no collector,
 // and the policy engine reserves on EVERY allowed evaluation — a nonce and a quota, and, for a
 // Cosmos transaction, the account sequence. The daemon's stateless set names sign among the
-// operations that keep serving, so the coordinator cannot tell a plain sign from the one that
+// operations the requirement lets through, so the coordinator cannot tell a plain sign from the one that
 // carries a Cosmos transaction by name alone: the POLICY says. A sign whose content is a Cosmos
 // SignDoc under a policy that names a Cosmos section will reserve the sequence if allowed, so it
-// is refused like the stateful set — before the reservation — and the plain sign keeps serving.
+// is refused like the stateful set — before the reservation — and the plain sign is not.
 // unwrap and certificate-sign reserve only the nonce and quota the D2 set itself accepts without
-// the collector; they are not refused.
+// the collector; this requirement does not refuse them.
 func TestASingleNodeWithNoCollectorRefusesASignWithACosmosTransaction(t *testing.T) {
 	coordinator, semantic, recorder, hardware, router := collectorFixture(t, admission.ModeSingle, false)
 	semantic.cosmos = true // this object's sign policy names a Cosmos section: its content is a SignDoc
@@ -269,9 +274,10 @@ func TestASingleNodeWithNoCollectorRefusesASignWithACosmosTransaction(t *testing
 	}
 }
 
-// THE PLAIN SIGN KEEPS SERVING: the same refusal, the same node, a sign that carries a digest —
+// THE PLAIN SIGN PASSES THE REQUIREMENT: the same node, a sign that carries a digest —
 // no Cosmos section in its policy, no sequence to reserve. The D2 set's acceptance: a nonce and
-// a quota are the spend the PA decided a node without the collector may still make.
+// a quota are the spend the PA decided a node without the collector may still make. The daemon then
+// refuses it at the authorized record, which this fake recorder accepts (collector_outage_test.go).
 func TestASingleNodeWithNoCollectorServesAPlainSign(t *testing.T) {
 	coordinator, semantic, recorder, hardware, _ := collectorFixture(t, admission.ModeSingle, false)
 	result, err := coordinator.Execute(context.Background(), statelessNamedRequest("sign"))

@@ -19,11 +19,12 @@ before any policy or opstate reservation — the refusal is in the coordinator, 
 A sign carrying a Cosmos transaction (content type `application/vnd.cosmos.tx+protobuf`) is refused
 likewise: its allowed evaluation reserves the Cosmos account sequence, so the coordinator asks the
 policy engine before it routes — a plain sign reserves nothing the decision did not already accept.
-Stateless operations (plain sign, unwrap, certificate-sign) keep serving. A collector that is configured
-but unreachable does not refuse: the shipper retries, and the outage is an alert, not a refusal.
-Existing synchronous audit acknowledgement, backlog readiness and startup continuity checks remain in
-force. Collector downtime is not an additional offline configuration failure; those separate controls
-may still refuse an operation.
+Stateless operations (plain sign, unwrap, certificate-sign) pass this check, and so does any operation when
+a collector is configured but unreachable. Neither is served: the synchronous audit acknowledgement
+refuses every allowed operation the collector does not acknowledge, and the startup continuity check
+refuses to start a daemon whose configured collector does not answer. Those controls and backlog readiness
+remain in force. Collector downtime is not an additional offline configuration failure.
+[AUDIT-COLLECTOR.md](../../deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1, has the behaviour case by case.
 
 Direct loader tests cover offline behavior and invalid configuration. Existing CLI check, probe
 and conformance tests retain the command contract. This extraction alone does not complete dx7.9.

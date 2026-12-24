@@ -653,6 +653,10 @@ paths, which do not know the profile yet. The table is the design; each row's sl
 The table is copied from [`docs/single-node-limits.md`](docs/single-node-limits.md), the text the operator
 acknowledges at genesis; `tests/test_single_node_limits.py` holds this copy and the README's equal to it.
 
+The table names the audit collector only for stateful operations. On one node or three, every operation, the
+stateless ones included, is refused unless a reachable audit collector acknowledges its record
+([AUDIT-COLLECTOR.md](deploy/baremetal/AUDIT-COLLECTOR.md), section 4.1).
+
 | Feature or guarantee | 1 node | 3 nodes | Consequence with 1 node |
 |---|---|---|---|
 | Signing and decryption (stateless operations) | supported | supported | One HSM per node holds the keys either way |
