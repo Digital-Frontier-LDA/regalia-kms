@@ -1290,6 +1290,123 @@ class KmsConfigStaging(unittest.TestCase):
             return f.read()
 
 
+class ReportWithoutAlternatives(unittest.TestCase):
+    """regalia-kms-2c5u: Debian's awk is a link through /etc/alternatives, which the boot with no factory /etc does not have.
+    e2e-report's own lines, run with a PATH that holds only the tools named here, still say what is mounted and what
+    listens, and an input that cannot be read is named: never a false or an empty value."""
+
+    TOOLS = ("cat", "grep", "mktemp", "rm", "sed", "sort", "tr")     # coreutils, grep, sed: real files in the image
+    SOCKETS = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+    KMS = 'LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*         users:(("regalia-kms",pid=412,fd=7))\n'
+    EXPORTER = 'LISTEN 0      4096   192.0.2.10:9100    0.0.0.0:*         users:(("prometheus-node",pid=501,fd=3))\n'
+    # ss prints SOCKETS and ends with STATUS; while the file LATE is there, it takes it away and fails
+    SS = 'ss() { if [ -e "$LATE" ]; then rm -f "$LATE"; return 1; fi; printf "%s" "$SOCKETS"; return "$STATUS"; }\n'
+
+    def setUp(self):
+        with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / "e2e-report")) as f:
+            self.report = f.read()
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.dir = scratch.name
+        self.tools = os.path.join(self.dir, "bin")
+        os.mkdir(self.tools)
+        for tool in self.TOOLS:
+            os.symlink(shutil.which(tool), os.path.join(self.tools, tool))
+
+    def block(self, start, end):
+        """e2e-report's lines from `start` up to `end`, which is left out."""
+        first = self.report.index(start)
+        return self.report[first:self.report.index(end, first)]
+
+    def sh(self, script, **env):
+        return subprocess.run(["/bin/sh", "-c", script], env=dict(os.environ, **env, PATH=self.tools), capture_output=True, text=True, check=True).stdout
+
+    def test_the_report_names_no_awk(self):
+        self.assertEqual([n for n, line in enumerate(self.report.splitlines(), 1) if "awk" in line], [],
+                         "e2e-report's lines that name awk, which the boot with no factory /etc does not have")
+
+    def esp_line(self, mountinfo):
+        """The REGALIA-E2E-ESP line for a /proc/self/mountinfo of the test's (None: it cannot be read)."""
+        script = self.block("esp=failed\n", '\nif [ "$esp" != ok ]').replace(" > /dev/console", "")
+        with tempfile.TemporaryDirectory(dir=self.dir) as root:
+            os.makedirs(os.path.join(root, "efi", "EFI"))
+            table = os.path.join(root, "mountinfo")
+            if mountinfo is not None:
+                Path(table).write_text(mountinfo)
+            for path, ours in (("/proc/self/mountinfo", table), ("/efi/EFI", root + "/efi/EFI"), ("/boot/EFI", root + "/boot/EFI"),
+                               ("/usr/lib/modules", root + "/modules")):
+                self.assertIn(path, script)
+                script = script.replace(path, ours)
+            stubs = ('uname() { echo 6.12.0; }\n'
+                     'lsblk() { [ "$*" = "--nodeps --raw --noheadings --output PARTUUID -- /dev/vda1" ] && echo 11223344-5566; }\n')
+            return self.sh(stubs + script)
+
+    def test_the_esp_line_reads_the_mount_table(self):
+        others = ("22 1 0:21 / / rw,relatime - tmpfs tmpfs rw,mode=755\n"
+                  "40 22 254:16 / /usr ro,relatime shared:3 - erofs /dev/mapper/usr ro\n"
+                  "51 22 0:38 / /efi rw,relatime shared:20 - autofs systemd-1 rw,fd=60,direct\n")
+        esp = "60 51 254:1 / /efi rw,nosuid,nodev,noexec,relatime %s- vfat /dev/vda1 rw,fmask=0077,dmask=0077\n"
+        said = ("REGALIA-E2E-ESP mount=ok source=/dev/vda1 partuuid=11223344-5566 type=vfat options=rw,nosuid,nodev,noexec,relatime "
+                "super-options=rw,fmask=0077,dmask=0077 probe=ok boot-competing=%s kernel=6.12.0 modules-tree=absent target=/efi\n")
+        none = ("REGALIA-E2E-ESP mount=%s source= partuuid= type= options= super-options= probe=none boot-competing=%s "
+                "kernel=6.12.0 modules-tree=absent target=\n")
+        for name, mountinfo, want in (
+                ("mounted", others + esp % "shared:31 ", said % "absent"),
+                ("no optional field", others + esp % "", said % "absent"),
+                ("two optional fields", others + esp % "shared:31 master:2 ", said % "absent"),
+                ("the same device at /boot", others + esp % "" + "61 22 254:1 / /boot rw,relatime shared:9 - vfat /dev/vda1 rw\n", said % "present"),
+                ("another device at /boot", others + esp % "" + "61 22 254:2 / /boot rw,relatime - vfat /dev/vda2 rw\n", said % "absent"),
+                ("only the automount", others, none % ("failed", "absent")),
+                ("a vfat mount elsewhere", others + (esp % "").replace(" /efi ", " /efi2 "), none % ("failed", "absent")),
+                ("no mount table", None, none % ("mountinfo-unreadable", "mountinfo-unreadable")),
+                ("an empty mount table", "", none % ("mountinfo-unreadable", "mountinfo-unreadable"))):
+            with self.subTest(name):
+                self.assertEqual(self.esp_line(mountinfo), want)
+
+    def test_the_exporter_listeners_are_read(self):
+        script = self.block('listen="$(ss -ltnp ', "\netclink=") + '\nprintf "%s\\n" "$listen"\n'
+        stranger = 'LISTEN 0      128    [::1]:8080         [::]:*            users:(("a stranger",pid=600,fd=4))\n'
+        for name, stubs, sockets, status, want in (
+                ("the exporter beside the KMS", self.SS, self.SOCKETS + self.KMS + self.EXPORTER, 0, "192.0.2.10:9100"),
+                ("two listeners, one twice", self.SS, self.SOCKETS + stranger + self.EXPORTER + self.EXPORTER, 0, "192.0.2.10:9100 [::1]:8080"),
+                ("the KMS alone", self.SS, self.SOCKETS + self.KMS, 0, "none"),
+                ("no listener", self.SS, self.SOCKETS, 0, "none"),
+                ("ss fails", self.SS, self.SOCKETS + self.EXPORTER, 1, "sockets-unreadable"),
+                ("ss prints nothing", self.SS, "", 0, "sockets-unreadable"),
+                ("no ss", "", "", 0, "sockets-unreadable")):
+            with self.subTest(name):
+                said = self.sh(stubs + script, SOCKETS=sockets, STATUS=str(status), LATE=self.dir + "/never")
+                # [ sorts before or after a digit as the locale says: the set is what counts
+                self.assertEqual(sorted(said.rstrip("\n").split(" ")), sorted(want.split(" ")))
+
+    def test_the_kms_listener_is_read(self):
+        script = ('systemctl() { case "$*" in *ActiveState*) echo active ;; *) echo running ;; esac; }\nsleep() { :; }\n%s'
+                  + self.block("# THE KMS IS SERVING ", "\nkms_live=").replace("%", "%%") + '\nprintf "%%s\\n" "$kms_listen"\n')
+        other = "LISTEN 0      4096   192.0.2.10:9100    0.0.0.0:*\n"
+        kms = "LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*\n"
+        late = os.path.join(self.dir, "late")
+        for name, stubs, sockets, status, fails_once, want in (
+                ("listening", self.SS, self.SOCKETS + other + kms, 0, False, "127.0.0.1:8443"),
+                ("not listening", self.SS, self.SOCKETS + other, 0, False, "none"),
+                ("ss fails once, then answers", self.SS, self.SOCKETS + kms, 0, True, "127.0.0.1:8443"),
+                ("ss fails", self.SS, self.SOCKETS + kms, 1, False, "sockets-unreadable"),
+                ("ss prints nothing", self.SS, "", 0, False, "sockets-unreadable"),
+                ("no ss", "", "", 0, False, "sockets-unreadable")):
+            with self.subTest(name):
+                if fails_once:
+                    Path(late).touch()
+                self.assertEqual(self.sh(script % stubs, SOCKETS=sockets, STATUS=str(status), LATE=late), want + "\n")
+
+    def test_the_kms_probe_names_sockets_that_could_not_be_read(self):
+        """The health probe is given the listener line's word: with no address in it, it says which of the two it was."""
+        os.symlink(shutil.which("cut"), os.path.join(self.tools, "cut"))
+        script = ('python3() { "$PYTHON" "$@"; }\n' + self.block('kms_live="$(python3 ', "\nkms_state=")
+                  + '\nprintf "%s\\n" "$kms_live"\n')
+        for listen, want in (("none", "refused no-listener"), ("sockets-unreadable", "refused sockets-unreadable")):
+            with self.subTest(listen):
+                self.assertEqual(self.sh(script, PYTHON=sys.executable, kms_listen=listen).strip(), want)
+
+
 class HostTpmFault(unittest.TestCase):
     """regalia-a0y's signature, judged without a guest: the firmware's line from runs 39919392188 and 39922567279."""
 
