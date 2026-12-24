@@ -188,7 +188,9 @@ func (coordinator *Coordinator) SetSingleNodeCollectorRequirement(gate ModeAdmis
 
 // SetStatelessOperations names the operations the single-node collector requirement does not refuse
 // (regalia-kms-dx7.9): a sign and a decrypt reserve nothing beyond the nonce and quota that decision
-// accepts. Not refused by the requirement is not served: with no collector configured they are
+// accepts. The exception is a sign that carries a Cosmos transaction: it also reserves the account
+// sequence, so the requirement refuses it although its operation is named here (Execute). Not refused
+// by the requirement is not served: with no collector configured they are
 // refused at the authorized record, which nothing can acknowledge (Execute). Every other operation
 // this daemon serves is stateful — it reserves a spend-once nonce and quota, a Cosmos sequence, or a
 // data key bound to that spend — and is refused before policy instead.
