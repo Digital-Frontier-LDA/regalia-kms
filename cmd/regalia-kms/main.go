@@ -883,7 +883,7 @@ func fenceRunner(settings config.Config, registryDigest string, base operations.
 // progress notification every stateProgressEvery, so a quiet store still confirms itself well inside a lease.
 const (
 	stateProgressEvery = 5 * time.Second
-	statePublishEvery  = stateProgressEvery
+	statePublishEvery  = stateProgressEvery / 2 // shorter, so a confirmation that comes a little early is written too
 	stateRetry         = time.Second
 	stateDialTimeout   = 5 * time.Second
 )

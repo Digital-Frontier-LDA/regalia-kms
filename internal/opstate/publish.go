@@ -54,7 +54,8 @@ func NewPublisher(dir, bootID string, every time.Duration) (*Publisher, error) {
 }
 
 // Applied is a Cache's OnApplied: a new revision is written at once, the same one again only once Every has
-// passed since the last write (a progress notification confirming a quiet store).
+// passed since the last write (a progress notification confirming a quiet store). Every must be shorter than the interval
+// between confirmations: one skipped for coming a little early leaves the file to age for two of them.
 func (p *Publisher) Applied(s Snapshot) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
