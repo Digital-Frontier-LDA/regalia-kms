@@ -1378,6 +1378,13 @@ class ReportWithoutAlternatives(unittest.TestCase):
                 said = self.sh(stubs + script, SOCKETS=sockets, STATUS=str(status), LATE=self.dir + "/never")
                 # [ sorts before or after a digit as the locale says: the set is what counts
                 self.assertEqual(sorted(said.rstrip("\n").split(" ")), sorted(want.split(" ")))
+        # ss prints a process name as the kernel holds it, cut at 15 bytes, perhaps inside a character: in the guest's
+        # UTF-8 locale such a row is still a listener (the \udcff is the byte 0xff in the environment)
+        odd = 'LISTEN 0      128    [::1]:8081         [::]:*            users:(("caf\udcff",pid=601,fd=4))\n'
+        said = self.sh(self.SS + script, SOCKETS=self.SOCKETS + odd + self.EXPORTER, STATUS="0", LATE=self.dir + "/never",
+                       LC_ALL="C.UTF-8")
+        self.assertEqual(sorted(said.rstrip("\n").split(" ")), ["192.0.2.10:9100", "[::1]:8081"],
+                         "a listener whose process name is not valid UTF-8")
 
     def test_the_kms_listener_is_read(self):
         script = ('systemctl() { case "$*" in *ActiveState*) echo active ;; *) echo running ;; esac; }\nsleep() { :; }\n%s'
