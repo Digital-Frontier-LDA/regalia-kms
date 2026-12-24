@@ -124,6 +124,9 @@ func RecordCatchUp(ctx context.Context, journalPath string, sink Sink, site stri
 	if position.OwnerStepNeeded() {
 		return CatchUp{}, fmt.Errorf("the collector holds %d of %d events and our mark records %d: this start needs the owner's statement", position.CollectorSequence, position.JournalSequence, position.ShippedSequence)
 	}
+	if err := raiseHighWater(journalPath, position); err != nil {
+		return CatchUp{}, err
+	}
 	// Continuity under this client certificate, so the mark is this certificate's from now on: after a hand-over
 	// it named the old one, and before this field existed it named none.
 	if position.ShippedSequence > 0 && position.ClientCertSHA256 != "" && position.ClientCertSHA256 != position.PreviousClientCertSHA256 {
@@ -248,13 +251,17 @@ func FinishCollectorRecovery(ctx context.Context, journalPath string, sink Posit
 
 // sendMissing sends the events after the collector's last one, in order, stops at the first that is not
 // acknowledged, and moves the .shipped mark only once the collector says it holds the journal's last event. It holds the
-// position it reads to the recovery's floor, each time: the collector can lose events between two sendings.
+// position it reads to the recovery's floor, each time: the collector can lose events between two sendings. The .high-water
+// mark goes first (raiseHighWater).
 func sendMissing(ctx context.Context, journalPath string, sink PositionedSink, site string) error {
 	position, events, err := ReadCollectorPosition(ctx, journalPath, sink, site)
 	if err != nil {
 		return err
 	}
 	if err := RequireRecoveryFloor(position, events); err != nil {
+		return err
+	}
+	if err := raiseHighWater(journalPath, position); err != nil {
 		return err
 	}
 	for _, event := range events[position.CollectorSequence:] {
@@ -272,6 +279,24 @@ func sendMissing(ctx context.Context, journalPath string, sink PositionedSink, s
 	mark := highWaterMark{Sequence: head, Hash: headHash, ClientCertSHA256: position.ClientCertSHA256}
 	if err := writeShippedMark(journalPath, mark); err != nil {
 		return fmt.Errorf("local shipped mark: %w", err)
+	}
+	return nil
+}
+
+// raiseHighWater brings the .high-water mark up to the journal's last event, if it is behind. A record is durable before its
+// mark is written, so a write that failed, or a crash, leaves the mark behind. It has to be repaired before the collector is
+// sent those events: once .shipped is ahead of .high-water, VerifyIntegrity takes one of them for forged and nothing opens
+// the journal again. The position is one ReadCollectorPosition's, so the journal has just been verified against both marks.
+func raiseHighWater(journalPath string, position CollectorPosition) error {
+	mark, err := readAuditHighWater(journalPath)
+	if err != nil {
+		return fmt.Errorf("local high-water mark: %w", err)
+	}
+	if mark.Sequence >= position.JournalSequence {
+		return nil
+	}
+	if err := writeAuditHighWater(journalPath, highWaterMark{Sequence: position.JournalSequence, Hash: position.JournalHash}); err != nil {
+		return fmt.Errorf("local high-water mark: %w", err)
 	}
 	return nil
 }

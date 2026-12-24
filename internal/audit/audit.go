@@ -265,14 +265,14 @@ func VerifyIntegrity(path string) ([]Event, error) {
 	if len(events) >= 2 && !markFileExists {
 		return nil, fmt.Errorf("audit journal has %d events but no high-water mark recording a prior position — the write order makes that impossible beyond the first event's crash window, so the tail and the mark were deleted together", len(events))
 	}
-	// PRESENT mark sitting at genesis: a state the writer cannot produce. There is exactly
-	// one write site for the mark (Record, after the append is durable) and it always
-	// writes event.Sequence, which is never zero — so a genesis-valued file beside ANY
-	// history, one event included, is a downgrade written after the fact. Refusing it
-	// costs no legitimate crash window: the crash leaves the mark ABSENT or BEHIND, never
-	// reset to zero.
+	// PRESENT mark sitting at genesis: a state the writer cannot produce. Its two
+	// write sites (Record, after the append is durable, and raiseHighWater, for a journal
+	// that was just verified) write an event's sequence, which is never zero — so a
+	// genesis-valued file beside ANY history, one event included, is a downgrade written
+	// after the fact. Refusing it costs no legitimate crash window: the crash leaves the
+	// mark ABSENT or BEHIND, never reset to zero.
 	if len(events) >= 1 && markFileExists && mark.Sequence == 0 {
-		return nil, fmt.Errorf("audit journal has %d events but its high-water mark sits at genesis — the only write site never records zero, so the mark was reset to hide how far the journal reached", len(events))
+		return nil, fmt.Errorf("audit journal has %d events but its high-water mark sits at genesis — no write site records zero, so the mark was reset to hide how far the journal reached", len(events))
 	}
 	var reached uint64
 	var reachedHash = genesisHash

@@ -238,7 +238,11 @@ chain. The statement is good for one hour, one collector and one position.
 **What step 5 prints when it stops:**
 - `collector recovery REFUSED, nothing was sent`: the collector has not changed, and normally the journal has not either. If
   the hour passed, or the collector, its certificate or the manifest changed, go back to step 2. If the error is about
-  writing the audit record, the statement may be recorded all the same: fix the cause and run step 5 again.
+  writing the audit record (`audit record collector-recovery-authorized`), fix the cause and run step 5 again with the same
+  file. If that error says `audit event is already durable`, the statement is recorded, and the hour no longer matters.
+  Otherwise it may be recorded or not: the next run goes on with it, or records it if the hour has not passed. If the next
+  run refuses with `local journal`, the journal itself is damaged, for example by a record written only in part, and this
+  procedure does not repair it.
 - `collector recovery NOT FINISHED`: the statement is recorded and the sending stopped. Run step 5 again with the same
   file, also after the hour. The daemon does not start until it has finished, whatever else is recorded meanwhile. If only
   the last record, `collector-recovered`, was not sent, starting the daemon is enough. If the file is lost, its content is

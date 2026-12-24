@@ -157,7 +157,9 @@ the owner signed.
 registry, policy and RBAC digests are those of the configured documents, as in the Cosmos sequence recovery. The
 command then sends C+1 to N+1, checks that the collector's last event is N+1, moves `.shipped` there, appends and sends
 `collector-recovered` (N+2), and moves `.shipped` to N+2. Before each of the two sendings it reads the collector's position
-again and holds it to the floor below.
+again and holds it to the floor below, and brings `.high-water` up to the journal's last event if a failed write or a crash
+left it behind: a `.shipped` mark ahead of it would make every later check refuse the journal. The daemon's start does
+the same before it sends the rest.
 
 **What an auditor can conclude** from the collector's copy alone: that the key named in the record signed this statement
 over this history. That the key is the owner's takes the membership chain and the pinned root as well.
@@ -194,7 +196,7 @@ Each uses the real sink over mutual TLS and this repository's collector unless i
 | Empty | refused without a statement; with one, both histories above start, and the signature verifies from the collector's copy |
 | Certificate changed | refused and names the hand-over; starts after it. Also when the old stream is ahead of the journal: refused before the hand-over and, as "ahead", after it |
 | Bad statement | one row per signed field changed; signed for C = 0 and used at 5, and the reverse; a node's key; a former owner key; a P-256 owner key (accepted); a node that does not count; time window edges; replayed; daemon running; wrong user; no policy journal; no chain; corrupt journal or mark. Nothing changes on either side |
-| Interrupted | after the record, mid-way, after N+1 with and without the collector's confirmation, before N+2 is sent; expired in between; the collector's certificate changed during the sending; the collector lost events during the sending; a Cosmos sequence recovery's record after the authorization |
+| Interrupted | after the record, mid-way, after N+1 with and without the collector's confirmation, before N+2 is sent; expired in between; the collector's certificate changed during the sending; the collector lost events during the sending; a Cosmos sequence recovery's record after the authorization; the `.high-water` write failed for either record, then the same file again, or the daemon's start |
 | After a recovery | `.shipped` at N+2; the same file again changes nothing, and is refused once the collector lost any event, N+2 alone included; a rolled-back policy journal is still refused |
 | The owner's tool | refused on a node; wrong typed line; a card that is not the owner's, before any PIN; `--pin-env` outside tests |
 
