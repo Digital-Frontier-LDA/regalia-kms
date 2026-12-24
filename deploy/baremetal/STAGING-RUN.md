@@ -996,8 +996,9 @@ they are. These fields go in, with the values of `config/daemon.example.json` un
 - `membership_chain_path` and `membership_chain_owner`, always with the next three: never one group without the other.
 - `operational_state_endpoint`, `operational_state_dir` and `session_key_dir` (all three or none,
   `internal/config/config.go:560-565`).
-- `audit_sink_url`: the TEST collector's, if one runs. Without it the host serves stateless operations and refuses every
-  stateful one (`cmd/regalia-kms/main.go:472-480`).
+- `audit_sink_url`: the TEST collector's, if one runs. Without it the host gets its lease but refuses every operation: each
+  allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:448`, `internal/audit/audit.go:420-422`).
+  Leave it out if the collector cannot be reached from the host: the daemon would not start.
 
 All three `fencing_*` fields stay out: nothing on a single node writes the site lease, and with them the daemon is never
 ready (`internal/fencing/standby.go:45-49`). Check the file with `-check-config` as in section 1.6, then put it on the host at
@@ -1043,7 +1044,8 @@ date; stat -c '%y %U %n' /run/regalia-state/applied.json /run/regalia-kms/sessio
 - The admission has `"mode": "single"` and ends with `admitted for … more seconds (single-node, under its own lease)`.
 - Run the last command again after a minute: it is still admitted, so the lease renews.
 
-With a bench token staged, `/v1/health/ready` answers 200 from the owner's machine (section 2.8 says how to ask).
+With a bench token staged and the TEST collector set, `/v1/health/ready` answers 200 from the owner's machine (section 2.8
+says how to ask).
 *Duration:* 5 min. *STOP:* any of these is not so. Record `journalctl -b --no-pager -n 60` of `regalia-etcd`, `regalia-kms`
 and `regalia-admission` (`-u` for each). What the usual failures mean:
 

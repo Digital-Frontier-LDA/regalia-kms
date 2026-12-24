@@ -2203,7 +2203,8 @@ steps once, after the commit. STAGING-RUN.md, section 5, has them for the stagin
   them, or with `runtime_admission` not `"required"`.
 - **Leave out `fencing_lease_path`, `fencing_state_path` and `fencing_public_key_path`.** Nothing on a single node writes the
   site lease they wait for, so the daemon would hold its runtime lease and still never be ready.
-- **Set `audit_sink_url` to the audit collector.** Without it, a single node refuses every stateful operation.
+- **Set `audit_sink_url` to the audit collector.** The daemon waits for the collector to confirm each allowed operation, so
+  without one the node gets its lease and still refuses every operation. With one it cannot reach, the daemon does not start.
 
 **2. Start everything.** systemd reads a unit's conditions only when it starts the unit, so what the last boot skipped stays
 skipped until it is started again.
