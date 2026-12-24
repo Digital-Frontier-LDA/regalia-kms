@@ -15,7 +15,7 @@ The mainstream reference is Pacemaker's fence_redfish: reset, then poll PowerSta
     Model, the Reset action's target and its ResetType@Redfish.AllowableValues) and the iLO's firmware
     (/redfish/v1/Managers/1/). A ResetType the iLO does not list is refused before anything is sent. iLO 4 (the Gen9s)
     is expected to list On, ForceOff, ForceRestart, Nmi and PushPowerButton, and no GracefulRestart (iLO 5's): a
-    graceful restart is in-band (systemctl reboot over SSH), not this client's.
+    graceful restart is in-band (systemctl reboot: at the console, or over SSH on a staging host only), not this client's.
   * THE RIGHT BOX. The iLO's SerialNumber must be the --serial given: fencing the wrong server is the classic failure.
   * PINNED TLS. iLOs present self-signed certificates: the peer certificate's SHA-256 must be --cert-sha256, recorded at
     commissioning. There is no "insecure" switch.
