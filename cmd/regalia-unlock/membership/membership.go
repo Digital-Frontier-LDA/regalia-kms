@@ -26,7 +26,7 @@ const (
 )
 
 var (
-	schemas      = []string{SchemaV1, SchemaV2, SchemaV3, SchemaV4, SchemaV5} // in order: a chain never goes back
+	schemas      = []string{SchemaV1, SchemaV2, SchemaV3, SchemaV4, SchemaV5, SchemaV6} // in order: a chain never goes back
 	capabilities = map[string][]string{"ACTIVE": {"authorize", "request", "serve"}, "MAINTENANCE": {"request"}, "DRAINING": {"serve"},
 		"QUARANTINED": {}, "RETIRED": {}, "REVOKED_STOLEN": {}}
 	terminal       = map[string]bool{"RETIRED": true, "REVOKED_STOLEN": true}
@@ -100,24 +100,18 @@ func integer(value any) (*big.Int, bool) {
 	return n, ok
 }
 
-// identityKeysOf is membership.identity_keys: v1's four, ssh_host_pub from v2, and signing_key from v4.
+// identityKeysOf is membership.identity_keys: v1's four, ssh_host_pub from v2, signing_key from v4 and root_volume from v6.
 func identityKeysOf(node map[string]any) []string {
 	keys := identityKeys
 	if _, has := node["ssh_host_pub"]; has {
 		keys = v2IdentityKeys
 	}
-	if _, has := node["signing_key"]; has {
-		keys = append(append([]string(nil), keys...), "signing_key")
+	for _, key := range []string{"signing_key", "root_volume"} {
+		if _, has := node[key]; has {
+			keys = append(append([]string(nil), keys...), key)
+		}
 	}
 	return keys
-}
-
-// identityValue is membership.identity_value: the field itself, or a typed key's hex (signing_key).
-func identityValue(node map[string]any, key string) string {
-	if key == "signing_key" {
-		return node[key].(map[string]any)["key"].(string)
-	}
-	return node[key].(string)
 }
 
 func sameKeySet(object map[string]any, keys []string) bool {
@@ -167,9 +161,9 @@ func Validate(value any) (map[string]map[string]any, error) {
 	if schemaIndex(schema) < 0 {
 		return nil, refuse("schema must be %s", strings.Join(schemas, " or "))
 	}
-	fourth := quorumSchema(schema) // v5 is v4 and its topology
-	fifth := schema == SchemaV5
-	second := schema == SchemaV2 || schema == SchemaV3 || fourth // v3, v4 and v5 have v2's fields
+	fourth := quorumSchema(schema) // v4 to v6: the nodes and the owner sign
+	fifth := topologySchema(schema)
+	second := schema == SchemaV2 || schema == SchemaV3 || fourth // v3 to v6 have v2's fields
 	keys, nodeKeySet := manifestKeys, nodeKeys
 	topologyObject, _ := manifest["topology"].(map[string]any)
 	single := fifth && topologyObject != nil && topologyObject["profile"] == singleNode
@@ -182,9 +176,12 @@ func Validate(value any) (map[string]map[string]any, error) {
 	} else if second {
 		keys, nodeKeySet = v2ManifestKeys, v2NodeKeys
 	}
-	// A tombstone keeps exactly the fields it had: one retired under an earlier schema may lack what later
-	// schemas added (ssh_host_pub from v2, signing_key from v4), and nothing is invented for it.
-	shapes := [][]string{v4NodeKeys, v2NodeKeys, nodeKeys}
+	if schema == SchemaV6 {
+		nodeKeySet = v6NodeKeys // v6 is v5 and each node's root_volume
+	}
+	// A tombstone keeps exactly the fields it had: one retired under an earlier schema may lack what later schemas
+	// added (ssh_host_pub from v2, signing_key from v4, root_volume from v6), and nothing is invented for it.
+	shapes := [][]string{v6NodeKeys, v4NodeKeys, v2NodeKeys, nodeKeys}
 	for len(shapes) > 0 && len(shapes[0]) != len(nodeKeySet) {
 		shapes = shapes[1:]
 	}
@@ -297,6 +294,11 @@ func Validate(value any) (map[string]map[string]any, error) {
 				return nil, err
 			}
 		}
+		if _, has := node["root_volume"]; has {
+			if err := validRootVolume(node["root_volume"], label+".root_volume"); err != nil {
+				return nil, err
+			}
+		}
 		serials, ok := node["hsm_serials"].([]any)
 		if !ok {
 			return nil, refuse("%s.hsm_serials", label)
@@ -308,12 +310,11 @@ func Validate(value any) (map[string]map[string]any, error) {
 			}
 		}
 		// No identity may belong to two nodes, compared by value across roles.
-		for _, key := range identityKeysOf(node) {
-			value := identityValue(node, key)
-			if owner, used := seen[value]; used {
-				return nil, refuse("%s of %s is already used (%s)", key, id, owner)
+		for _, identity := range identityValuesOf(node) {
+			if owner, used := seen[identity.value]; used {
+				return nil, refuse("%s of %s is already used (%s)", identity.name, id, owner)
 			}
-			seen[value] = key + " of " + id
+			seen[identity.value] = identity.name + " of " + id
 		}
 		for _, serial := range serials {
 			key := "\x00hsm\x00" + serial.(string) // never equal to an identity value (hex)
@@ -569,6 +570,15 @@ func sortedIDs(nodes map[string]map[string]any) []string {
 	return ids
 }
 
+// fieldAtIssue is membership._field_at_issue: the field a refusal names when a tombstone's fields are not the ones it had.
+func fieldAtIssue(entry, before map[string]any) string {
+	_, has := entry["root_volume"]
+	if _, had := before["root_volume"]; has != had {
+		return "root_volume"
+	}
+	return "ssh_host_pub"
+}
+
 // tombstones is membership._tombstones: no node leaves, and retirement is terminal, for every signer.
 func tombstones(current, candidate map[string]any) error {
 	old, err := Validate(current)
@@ -590,7 +600,7 @@ func tombstones(current, candidate map[string]any) error {
 			if terminal[next["state"].(string)] {
 				if !sameKeys(next, node) {
 					return refuse("tombstone: %s becomes %s and its fields cannot change in the same manifest "+
-						"(ssh_host_pub is neither added nor dropped)", id, next["state"])
+						"(%s is neither added nor dropped)", id, next["state"], fieldAtIssue(next, node))
 				}
 				for _, key := range append(append([]string(nil), identityKeysOf(node)...), "hsm_serials") {
 					if !equal(next[key], node[key]) {
@@ -604,7 +614,7 @@ func tombstones(current, candidate map[string]any) error {
 			return refuse("tombstone: %s is %s and must stay in every later manifest (its identities are never reused)", id, state)
 		}
 		if !sameKeys(next, node) {
-			return refuse("tombstone: %s is %s and its fields cannot change (ssh_host_pub is neither added nor dropped)", id, state)
+			return refuse("tombstone: %s is %s and its fields cannot change (%s is neither added nor dropped)", id, state, fieldAtIssue(next, node))
 		}
 		for _, key := range append(append([]string(nil), identityKeysOf(node)...), "hsm_serials") {
 			if !equal(next[key], node[key]) {
@@ -667,7 +677,7 @@ func Accept(current map[string]any, envelope any, root any) (map[string]any, err
 	if err := tombstones(current, candidate); err != nil {
 		return nil, err
 	}
-	bothV4 := quorumSchema(current["schema"]) && quorumSchema(candidate["schema"]) // v4 or v5, either side
+	bothV4 := quorumSchema(current["schema"]) && quorumSchema(candidate["schema"]) // v4 to v6, either side
 	// K_A is named by every node's TPM objects (#361): no signer changes it; a new K_A is a new genesis. (v3 -> v4,
 	// root-signed, is where it is first set.)
 	if bothV4 && !equal(candidate["anchor_policy_key"], current["anchor_policy_key"]) {
@@ -683,7 +693,7 @@ func Accept(current map[string]any, envelope any, root any) (map[string]any, err
 			return nil, err
 		}
 	}
-	if candidate["schema"] == SchemaV5 {
+	if topologySchema(candidate["schema"]) {
 		if err := topologyRules(current, candidate); err != nil {
 			return nil, err
 		}
