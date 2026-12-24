@@ -21,10 +21,12 @@ import tempfile
 import unittest
 
 from deploy.baremetal import membership, uki
+from tests import test_baremetal_uki as uki_fixture
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTALLER = os.path.join(REPO, "deploy", "baremetal", "image", "install-host.sh")
 BUILDER = os.path.join(REPO, "deploy", "baremetal", "image", "build-staging-artifacts.sh")
+BOOT_JOB = os.path.join(REPO, "e2e", "unlock-boot-qemu.sh")
 MARKER_BEGIN, MARKER_END = "# SET-MARKER-BEGIN", "# SET-MARKER-END"
 BIND_BEGIN, BIND_END = "# SET-BIND-BEGIN", "# SET-BIND-END"
 SNAPSHOT_BEGIN, SNAPSHOT_END = "# INPUT-SNAPSHOT-BEGIN", "# INPUT-SNAPSHOT-END"
@@ -68,6 +70,59 @@ def block(script, begin, end):
 def run_block(snippet, *args):
     """Run an extracted block as bash with the given $1..$n (never the whole script: no disk, no root)."""
     return subprocess.run(["bash", "-c", snippet, "__", *args], capture_output=True, text=True)
+
+
+def run_installer_step1(work, roothash, manifest, staging, inputs, mutate_after_snapshot=False):
+    """Run the installer's own step 1 (snapshot, marker, record checks, binding), extracted, with a stand-in
+    veritysetup that logs its arguments and accepts only `roothash` on existing files. `staging`: the --staging flag
+    as "0" or "1"; `inputs`: the UKI, its signed record, the rootfs record, usr.erofs, usr.verity."""
+    installer = text(INSTALLER)
+    stub_bin = os.path.join(work, "stub-bin")
+    os.makedirs(stub_bin, exist_ok=True)
+    verity_log = os.path.join(work, "verity.log")
+    if os.path.exists(verity_log):
+        os.unlink(verity_log)
+    stub = os.path.join(stub_bin, "veritysetup")
+    with open(stub, "w") as f:
+        f.write('#!/usr/bin/env bash\n'
+                'printf "%%s\\n" "$*" >> %s\n'
+                '[ "$1" = verify ] && [ -f "$2" ] && [ -f "$3" ] && [ "$4" = %s ]\n'
+                % (shlex.quote(verity_log), shlex.quote(roothash)))
+    os.chmod(stub, 0o755)
+    snippet = (
+        'set -euo pipefail\n'
+        'umask 077\n'
+        'export PATH=%s:"$PATH"\n'
+        'die(){ echo "install-host: $*" >&2; exit 2; }\n'
+        'MIB=$((1024 * 1024))\n'
+        'USR_SIZE=$((4096 * MIB))\n'
+        'USR_VERITY_SIZE=$((128 * MIB))\n'
+        'MANIFEST="$1" STAGING="$2" UKI="$3" UKI_RECORD="$4" ROOTFS_RECORD="$5" USR="$6" USR_VERITY="$7"\n'
+        'MUTATE="$8"\n'
+        'MANIFEST_ORIG="$MANIFEST"\n'
+        'set_marker(){\n%s\n}\n'
+        'set_bind(){\n%s\n}\n'
+        '%s\n'
+        'printf "SNAP_DIR=%%s\\n" "$SNAP"\n'
+        'printf "SNAP_MODE=%%s\\n" "$(stat -Lc %%a "$SNAP")"\n'
+        'if [ "$MUTATE" = "1" ]; then\n'
+        '  printf "changed\\n" > "$USR_ORIG"\n'
+        '  printf "changed\\n" > "$USR_VERITY_ORIG"\n'
+        '  printf "changed\\n" > "$ROOTFS_RECORD_ORIG"\n'
+        '  printf "changed\\n" > "$UKI_ORIG"\n'
+        '  printf "changed\\n" > "$UKI_RECORD_ORIG"\n'
+        '  printf "changed\\n" > "$MANIFEST_ORIG"\n'
+        'fi\n'
+        'set_marker "$MANIFEST" "$STAGING" || die "the set\'s marker is refused (above): nothing was written"\n'
+        '%s\n'
+        'BIND_FIELDS="$(set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY" '
+        '"$UKI_ORIG" "$UKI_RECORD_ORIG" "$ROOTFS_RECORD_ORIG" "$USR_ORIG" "$USR_VERITY_ORIG")" '
+        '|| die "the set\'s files are refused (above): nothing was written"\n'
+        'printf "%%s\\n" "$BIND_FIELDS"\n'
+    ) % (shlex.quote(stub_bin), block(installer, MARKER_BEGIN, MARKER_END), block(installer, BIND_BEGIN, BIND_END),
+         block(installer, SNAPSHOT_BEGIN, SNAPSHOT_END), block(installer, RECORD_CHECKS_BEGIN, RECORD_CHECKS_END))
+    proc = run_block(snippet, manifest, staging, *inputs, "1" if mutate_after_snapshot else "0")
+    return proc, verity_log
 
 
 # the TEST certificates' subjects, as the staging build's manifest names them (RFC 2253, the comma escaped)
@@ -393,9 +448,6 @@ class TheRealStagingSet(unittest.TestCase):
         cls.installer = text(INSTALLER)
         cls.builder = text(BUILDER)
         cls.marker = block(cls.installer, MARKER_BEGIN, MARKER_END)
-        cls.snapshot_block = block(cls.installer, SNAPSHOT_BEGIN, SNAPSHOT_END)
-        cls.record_checks = block(cls.installer, RECORD_CHECKS_BEGIN, RECORD_CHECKS_END)
-        cls.binding = block(cls.installer, BIND_BEGIN, BIND_END)
         cls.manifest_writer = block(cls.builder, MANIFEST_BEGIN, MANIFEST_END)
 
     def setUp(self):
@@ -537,53 +589,8 @@ class TheStagingSetThroughTheStagingPath(TheRealStagingSet):
                 os.path.join(self.out, "rootfs", "TEST-usr.verity"))
 
     def run_step1(self, mutate_after_snapshot=False):
-        """Run the installer's extracted step 1 (snapshot, marker, record checks, binding) with a stand-in
-        veritysetup that logs its arguments and accepts only the fixture's root hash on existing files."""
-        stub_bin = os.path.join(self.dir.name, "stub-bin")
-        os.makedirs(stub_bin, exist_ok=True)
-        verity_log = os.path.join(self.dir.name, "verity.log")
-        if os.path.exists(verity_log):
-            os.unlink(verity_log)
-        stub = os.path.join(stub_bin, "veritysetup")
-        with open(stub, "w") as f:
-            f.write('#!/usr/bin/env bash\n'
-                    'printf "%%s\\n" "$*" >> %s\n'
-                    '[ "$1" = verify ] && [ -f "$2" ] && [ -f "$3" ] && [ "$4" = %s ]\n'
-                    % (shlex.quote(verity_log), shlex.quote(ROOTHASH)))
-        os.chmod(stub, 0o755)
-        snippet = (
-            'set -euo pipefail\n'
-            'umask 077\n'
-            'export PATH=%s:"$PATH"\n'
-            'die(){ echo "install-host: $*" >&2; exit 2; }\n'
-            'MIB=$((1024 * 1024))\n'
-            'USR_SIZE=$((4096 * MIB))\n'
-            'USR_VERITY_SIZE=$((128 * MIB))\n'
-            'MANIFEST="$1" STAGING="$2" UKI="$3" UKI_RECORD="$4" ROOTFS_RECORD="$5" USR="$6" USR_VERITY="$7"\n'
-            'MUTATE="$8"\n'
-            'MANIFEST_ORIG="$MANIFEST"\n'
-            'set_marker(){\n%s\n}\n'
-            'set_bind(){\n%s\n}\n'
-            '%s\n'
-            'printf "SNAP_DIR=%%s\\n" "$SNAP"\n'
-            'printf "SNAP_MODE=%%s\\n" "$(stat -Lc %%a "$SNAP")"\n'
-            'if [ "$MUTATE" = "1" ]; then\n'
-            '  printf "changed\\n" > "$USR_ORIG"\n'
-            '  printf "changed\\n" > "$USR_VERITY_ORIG"\n'
-            '  printf "changed\\n" > "$ROOTFS_RECORD_ORIG"\n'
-            '  printf "changed\\n" > "$UKI_ORIG"\n'
-            '  printf "changed\\n" > "$UKI_RECORD_ORIG"\n'
-            '  printf "changed\\n" > "$MANIFEST_ORIG"\n'
-            'fi\n'
-            'set_marker "$MANIFEST" "$STAGING" || die "the set\'s marker is refused (above): nothing was written"\n'
-            '%s\n'
-            'BIND_FIELDS="$(set_bind "$MANIFEST" "$STAGING" "$UKI" "$UKI_RECORD" "$ROOTFS_RECORD" "$USR" "$USR_VERITY" '
-            '"$UKI_ORIG" "$UKI_RECORD_ORIG" "$ROOTFS_RECORD_ORIG" "$USR_ORIG" "$USR_VERITY_ORIG")" '
-            '|| die "the set\'s files are refused (above): nothing was written"\n'
-            'printf "%%s\\n" "$BIND_FIELDS"\n'
-        ) % (shlex.quote(stub_bin), self.marker, self.binding, self.snapshot_block, self.record_checks)
-        proc = run_block(snippet, self.manifest_path, "1", *self.inputs(), "1" if mutate_after_snapshot else "0")
-        return proc, verity_log
+        """The installer's step 1 on this set, with the staging run's own word."""
+        return run_installer_step1(self.dir.name, ROOTHASH, self.manifest_path, "1", self.inputs(), mutate_after_snapshot)
 
     def test_the_staging_word_admits_the_set_and_binds_its_files_before_the_first_write(self):
         self.assertIs(self.manifest["test_only"], True)
@@ -786,6 +793,140 @@ class TheFilesHeldToTheMarker(unittest.TestCase):
                 proc = run_block(self.marker, path, "0")
                 self.assertNotEqual(proc.returncode, 0, "a self-contradicting marker was read as production: %r" % (doc,))
                 self.assertIn("contradicts itself", proc.stdout + proc.stderr)
+
+
+class TheProductionSetFromTheSigner(uki_fixture.ProductionSet):
+    """A production-shaped set made through the build's own signing step (`uki.py sign`, regalia-kms-3nct), with the
+    marker that step wrote, and no marker of the test's own: the installer's step 1 takes it without --staging. A
+    TEST set through the same step gets no marker, and the marker holds each of the five files it names."""
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("openssl") is None:
+            raise unittest.SkipTest("no openssl on this machine")
+        super().setUpClass()
+        uki_fixture.setUpModule()           # the fixture's signing keys and inventory, removed with this module
+        cls.binding = block(text(INSTALLER), BIND_BEGIN, BIND_END)
+
+    def install_inputs(self):
+        """The five install inputs, in the order the installer gives set_bind: the UKI and its signed record as the
+        signer wrote them, then the /usr record and images it was given."""
+        return (os.path.join(self.out, "image-7.efi"), os.path.join(self.out, "image-7.signed.json"),
+                self.inputs["usr_record"], self.usr, self.usr_verity)
+
+    def signed_set(self):
+        code, shown = self.sign_command(*self.usr_images())
+        self.assertEqual(code, 0, "the signing step did not take the production set's /usr images: %s" % shown)
+        self.assertTrue(os.path.exists(self.marker), "the signing step wrote no production marker: %s" % shown)
+
+    def test_the_set_the_signer_made_installs_without_the_staging_word(self):
+        self.signed_set()
+        proc, verity_log = run_installer_step1(self.d, uki_fixture.USRHASH, self.marker, "0", self.install_inputs())
+        shown = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, "the installer refused the production set the signer made: %s" % shown)
+        self.assertIn("marker: the set says production (test_only False), as its manifest says", proc.stdout)
+        self.assertIn("binding: the set's five install inputs are the files its marker's digests name, and the files say production",
+                      proc.stdout)
+        with open(verity_log) as f:
+            self.assertTrue(f.read().strip().endswith(uki_fixture.USRHASH), "the /usr image was not verified")
+        # the same set is not the staging run's: with --staging the marker and the command line disagree
+        proc, _ = run_installer_step1(self.d, uki_fixture.USRHASH, self.marker, "1", self.install_inputs())
+        self.assertNotEqual(proc.returncode, 0, "a production set installed with --staging")
+        self.assertIn("they must agree", proc.stdout + proc.stderr)
+
+    def test_a_test_set_through_the_same_step_is_refused(self):
+        inputs = self.staging_inputs()
+        code, shown = self.sign_command(*self.usr_images(), keys=self.staging_subject_keys(), inputs=inputs)
+        self.assertEqual(code, 1, "the signing step did not refuse the TEST set: %s" % shown)
+        self.assertIn("a TEST key signs no production set", shown)
+        self.assertFalse(os.path.exists(self.marker), "the TEST set got a production marker")
+        self.assertFalse(os.path.exists(os.path.join(self.out, "image-7.efi")), "a refused signing wrote an image")
+
+    def test_the_signers_marker_holds_each_of_the_five_files(self):
+        self.signed_set()
+        inputs = self.install_inputs()
+        proc = run_block(self.binding, self.marker, "0", *inputs)
+        self.assertEqual(proc.returncode, 0, "(control) the set as signed was refused: %s" % (proc.stdout + proc.stderr))
+        for path, label in zip(inputs, ("the UKI (--uki)", "the UKI's signed record (--uki-record)",
+                                        "the rootfs record (--rootfs-record)", "usr.erofs (--usr)", "usr.verity (--usr-verity)")):
+            with self.subTest(file=os.path.basename(path)):
+                with open(path, "rb") as f:
+                    before = f.read()
+                with open(path, "wb") as f:
+                    f.write(before + b"\n")
+                proc = run_block(self.binding, self.marker, "0", *inputs)
+                shown = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, "a file the marker does not describe was taken")
+                self.assertIn("the set's marker names a different sha256 for %s" % label, shown)
+                self.assertIn("nothing was written", shown)
+                with open(path, "wb") as f:
+                    f.write(before)
+        # and through the whole of step 1: a record still well-formed, so only the marker's digest can refuse it
+        with open(self.inputs["usr_record"], "ab") as f:
+            f.write(b"\n")
+        proc, _ = run_installer_step1(self.d, uki_fixture.USRHASH, self.marker, "0", inputs)
+        self.assertNotEqual(proc.returncode, 0, "the installer took a rootfs record the marker does not describe")
+        self.assertIn("different sha256 for the rootfs record", proc.stdout + proc.stderr)
+
+
+class TheBootJobsMarker(unittest.TestCase):
+    """e2e/unlock-boot-qemu.sh installs its guest's disk with the marker `uki.py sign` wrote (regalia-kms-3nct), and
+    writes none itself. The job needs root and QEMU: here its text is read, its comments left out and each continued
+    command joined into one line."""
+
+    @classmethod
+    def setUpClass(cls):
+        code = "\n".join(line for line in text(BOOT_JOB).splitlines() if not line.lstrip().startswith("#"))
+        cls.lines = code.replace("\\\n", " ").splitlines()
+
+    def one(self, pattern):
+        """The one command line that matches: (its index, its words)."""
+        found = [(i, line) for i, line in enumerate(self.lines) if re.search(pattern, line)]
+        self.assertEqual(len(found), 1, "%d command lines match %r" % (len(found), pattern))
+        return found[0][0], shlex.split(found[0][1])
+
+    def install(self):
+        """The installer's words: from its --disk to the redirection of its output."""
+        at, words = self.one(r"image/install-host\.sh --disk")
+        return at, words[words.index("--disk"):words.index(">")]
+
+    @staticmethod
+    def option(words, name):
+        return words[words.index(name) + 1]
+
+    def test_the_signer_is_given_the_set_the_disk_is_installed_from(self):
+        _, call = self.one(r"^uki_image e2e ")
+        self.assertEqual(len(call), 6, "the signing of the installed image is given no /usr images: %r" % (call,))
+        given = call[5].split()
+        self.assertEqual(given[::2], ["--usr", "--usr-verity"])
+        sign = [line for line in self.lines if "deploy.baremetal.uki sign" in line]
+        self.assertEqual(len(sign), 1)
+        self.assertIn("$KEYS ${5:-}", sign[0], "uki_image does not hand its fifth argument to the signer")
+        # the marker lists the files by name: the installer must be given each under the name the signer saw
+        _, words = self.install()
+        for signed, option in ((given[1], "--usr"), (given[3], "--usr-verity"), (call[4], "--rootfs-record"),
+                               ("e2e.efi", "--uki"), ("e2e.signed.json", "--uki-record")):
+            with self.subTest(option=option):
+                self.assertEqual(os.path.basename(self.option(words, option)), os.path.basename(signed))
+
+    def test_the_installer_is_given_the_signers_marker_and_no_staging_word(self):
+        _, words = self.install()
+        self.assertEqual(self.option(words, "--manifest"), "$W/e2e.manifest.json", "the installer is not given the signer's marker")
+        self.assertNotIn("--staging", words, "a production set is installed without the staging run's word")
+
+    def test_the_signers_marker_is_carried_out_before_the_build_is_removed(self):
+        signed, _ = self.one(r"^uki_image e2e ")
+        carried, words = self.one(r"^cp .*out/e2e\.manifest\.json")
+        self.assertEqual(words, ["cp", "$ROOT/tmp/uki/out/e2e.signed.json", "$ROOT/tmp/uki/out/e2e.manifest.json", "$W/"])
+        removed, _ = self.one(r'^rm -rf "\$ROOT/tmp/uki"')
+        installed, _ = self.install()
+        self.assertEqual(sorted((signed, carried, removed, installed)), [signed, carried, removed, installed], "out of order")
+
+    def test_the_job_writes_no_marker_of_its_own(self):
+        self.assertEqual([line for line in self.lines if "test_only" in line], [], "the job writes a marker by hand")
+        # a marker is named twice: carried out of the build, and given to the installer
+        named = [line for line in self.lines if "manifest.json" in line]
+        self.assertEqual(len(named), 2, "a marker is made or used elsewhere: %r" % (named,))
 
 
 if __name__ == "__main__":

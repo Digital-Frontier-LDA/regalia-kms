@@ -37,11 +37,11 @@ called. The marker is the set's own word on itself — what the set is, said pos
 installer reads it (what each check reads, below). What the production path itself refuses:
 
 - **An image the root did not approve.** Enrolment seals nothing to an image whose PCR 11 and three signing keys are
-  not in the root-signed measurements (`enrol.py:2174-2184`); a peer gives no disk share for a quote outside the
+  not in the root-signed measurements (`enrol.py:2178-2188`); a peer gives no disk share for a quote outside the
   approved sets (`attest.py:614-626`); an update stops on a host running an unapproved image (`update.py:89-92`);
   and the host probe fails an unapproved usrhash (`os_probe.py:1437-1439`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
-  pins another root than the `--root-key` given (`uki.py:1115-1116`, `1390-1391`). Booted, it accepts only a chain
+  pins another root than the `--root-key` given (`uki.py:1124-1125`, `1399-1400`). Booted, it accepts only a chain
   signed by its own root (`cmd/regalia-unlock/render.go:217`, `248`), so a production chain is refused.
 - **The TEST Secure Boot signature.** The firmware refuses the UKI while the TEST certificate is not in db; that is
   the firmware's check, not this repository's. The probe requires the recorded certificate in db
@@ -61,11 +61,14 @@ five, or a different digest for one of them, and installs nothing (`install-host
 UKI's signed command line carries `regalia.staging=1` (`install-host.sh:400-401`). Nor does `uki.py sign` sign a
 TEST key onto a non-staging build: a certificate with any CN that says TEST signs only the staging variant —
 `regalia.staging=1` on the measured command line, once, and `"variant": "staging"` in the /usr record — and the
-signing refuses it before anything is written (`uki.py:1791-1813`, run at `uki.py:1890`, before the output
-directory is made at `uki.py:1892`); on any build it still checks that the three keys differ and that the system
-key is the image's (`uki.py:1873-1875`). What stays the operator's is the release check: the records are
-signed by nothing, and the marker is signed by nothing (`install-host.sh:80-89`), so the operator compares the
-printed root hash and UKI digest with the ceremony's (`install-host.sh:424`).
+signing refuses it before anything is written (`uki.py:1806-1828`, run at `uki.py:1950`, before the output
+directory is made at `uki.py:1954`); on any build it still checks that the three keys differ and that the system
+key is the image's (`uki.py:1928-1930`). A production set's marker comes from that same `uki.py sign`, given the two
+/usr images (README section 10): it is written last (`uki.py:2027-2028`), and never for a TEST key or the staging
+variant (`uki.py:1841-1865`), so `TEST-manifest.json` is the only marker this set has. What stays the
+operator's is the release check: the records are signed by nothing, and the marker is signed by nothing
+(`install-host.sh:80-89`), so the operator compares the printed root hash and UKI digest with the ceremony's
+(`install-host.sh:424`).
 
 Plus the clean checkout at the recorded commit (1.1): the installer makes the firmware entry through the
 checkout's own `bootnext.py` (`install-host.sh:102`, `540`), so section 2.4 runs from the checkout's root, and
@@ -87,7 +90,7 @@ is a link to `/var/lib/regalia-etc/regalia-kms` (`units/00-regalia-etc.tmpfiles.
 checks what the link resolves to (the profile's own rule for `/etc/resolv.conf`,
 `deploy/baremetal/apparmor/usr.sbin.regalia-kms:168-169`) — without the grant the bead makes for
 `/var/lib/regalia-etc/regalia-kms`, the daemon, which the image loads in enforce mode at every boot
-(README:252), cannot read its own config, and a build from an earlier commit fails section 2.8 on a
+(README:306), cannot read its own config, and a build from an earlier commit fails section 2.8 on a
 correctly staged host (the day-before check, section 1.5; the AppArmor case, section 2.8).
 *Expected:* a 40-hex SHA. *Duration:* 2 min. *STOP:* the checkout is not clean at the recorded commit — the
 builders will refuse; record and fix before building.
@@ -97,7 +100,7 @@ What the builders require: `mmdebstrap git python3 gpgv curl tar` (`build-rootfs
 python3 gpgv curl dpkg-deb` plus `python3-cryptography` (`build-initrd.sh:119-120`), a `go` that launches the
 toolchain `go.mod` pins (`build-rootfs.sh:120`; the builders take it from your PATH before they reset their own,
 or from `--go`), and for the UKI itself `ukify`, `systemd-measure`, `sbsign`, `sbverify`, `openssl`, `python3`
-and `python3-cryptography` (the tool set of `deploy/baremetal/uki.py`, `uki.py:211`; the e2e loop,
+and `python3-cryptography` (the tool set of `deploy/baremetal/uki.py`, `uki.py:220`; the e2e loop,
 `e2e/uki-build.sh:44-46`).
 *Duration:* 15 min to provision. *STOP:* a required tool is missing.
 
@@ -162,7 +165,7 @@ tar -xOf ~/staging-build/staging-artifacts/rootfs/TEST-rootfs.tar ./etc/apparmor
 *Expected:* all three lines — the read grants of `/var/lib/regalia-etc/regalia-kms/` and
 `/var/lib/regalia-etc/regalia-kms/**`, and the `audit deny` line for that path. *STOP:* any of the three
 missing — the recorded commit predates the bead regalia-kms-srke fix, and the daemon, loaded in enforce
-mode at every boot (README:252), would be denied its own config: back to 1.1 with a commit that includes
+mode at every boot (README:306), would be denied its own config: back to 1.1 with a commit that includes
 the fix, and rebuild.
 
 **1.6 The per-host TEST inputs (off-box, on the build machine or the owner's laptop).** These are per-host
@@ -194,7 +197,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   staging address (`host_ipv4`) and, in `client_cidrs`, the staging management net: the render admits the daemon's port
   from `client_cidrs` and `monitoring_cidrs` only (`firewall.py:63`, `113`), and section 2.8's health request comes from
   that net. Do not put it in `admin_cidrs` (ping only; an overlap is refused, `sitecfg.py:146-149`). Render the production base the way the README does
-  it (README:437-446, the `D=…` block), the site.json at `~/staging-build/site.json`:
+  it (README:491-500, the `D=…` block), the site.json at `~/staging-build/site.json`:
   `python3 -Es deploy/baremetal/firewall.py ~/staging-build/site.json > ~/staging-build/regalia-kms.nft`
   — both written OUTSIDE the checkout (section 1.3's directory on the build machine; made beside the
   checkout on the laptop): the checkout goes to the machine in sections 2.3-2.4, and an untracked file in
@@ -276,7 +279,7 @@ into a file only the owner reads, outside the checkout and outside the set.
 
 **The value's file is never carried to the machine**, whichever way it was made. Leave a `testgenesis.py` one where it
 was made, out of whatever is copied from that directory: the README's own procedure lists `TEST-lockout.value` among
-the inputs copied to the node (README:1836) and feeds it to --set from there (README:1849); this run does not, 2.7a
+the inputs copied to the node (README:1890) and feeds it to --set from there (README:1903); this run does not, 2.7a
 types the value from the escrow. From `~/staging-build`, carry the set and the files of 1.6 by name, never the whole
 directory.
 
@@ -470,7 +473,7 @@ find /mnt/lib -type f -printf '%p %U:%G %m\n' | sort   # numbers: the live ISO's
 
 and compare every line with the list above: owner 0, the group 0 unless the list names root:$KMS_GID or
 root:$SHIP_GID, and the mode the list gives (the find prints 0640 as `640`). Where the list's values come from: the
-KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:391; the ruleset, README:443; `client.crt` and
+KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:445; the ruleset, README:497; `client.crt` and
 `client.key`, `etc-inventory.txt`; the SSH host key pair, `image/staging/sshd-hostkey-check.sh`; the others are this
 sheet's own choice. Correct a wrong owner or mode here (`chown`, `chmod`) and list again; then
 `umount /mnt && cryptsetup close regalia-var`.
@@ -628,7 +631,7 @@ bench token is staged), `opensc.conf` and
 links the image makes at every boot, `etc-inventory.txt`: write the /var name, never the /etc name — an mv
 onto the link would replace it with a file the next boot does not have, README "Host firewall"). If the
 ruleset is being rendered on the host rather than carried from section 1.6, do it the way the README does it
-(README:437-446): render the production base with `firewall.py` to a temporary name in
+(README:491-500): render the production base with `firewall.py` to a temporary name in
 `/var/lib/regalia-etc/nftables.d`, add the section-1.6 staging sshd line (the production render admits no SSH,
 `firewall.py:9-15`), `nft -c -f` it, and only then `nft -f` it and move it over `regalia-kms.nft` — a failed
 render leaves the previous working ruleset in
@@ -638,7 +641,7 @@ place. Then start what the boot skipped or the host now has files for:
 systemctl start nftables.service regalia-kms.service
 ```
 
-(README:480, "Loaded now, without a reboot").
+(README:534, "Loaded now, without a reboot").
 *Expected:* both active; `systemctl show regalia-kms -p ExecStart --value` names
 `-config /etc/regalia-kms/config.json` (`deploy/systemd/regalia-kms.service:11`); the daemon's live endpoint
 answers from the staging net — from the owner's machine on the staging management net, not the host (the image
@@ -664,7 +667,7 @@ in the private run record, and fix the profile in the repository afterwards the 
 **2.9 The complain-mode exercise, then restore enforcement.** The image loads the daemon's profile in
 **enforce** mode at every boot (`apparmor.service`, README "AppArmor"); a live reload covers the complain
 exercise — no separate complain image or second usrhash is needed (the profile's own header carries this
-sequence, `deploy/baremetal/apparmor/usr.sbin.regalia-kms`; the same sequence, README:254-261). The profile file the host loads is the factory copy's, in `/etc/apparmor.d` (the profile itself,
+sequence, `deploy/baremetal/apparmor/usr.sbin.regalia-kms`; the same sequence, README:308-315). The profile file the host loads is the factory copy's, in `/etc/apparmor.d` (the profile itself,
 `deploy/baremetal/apparmor/usr.sbin.regalia-kms`, whose header carries this sequence):
 
 First record the mode the boot loaded, before anything changes it, and save the line in the private run record
@@ -689,7 +692,7 @@ repository — not on the host: the profile the host loads is the factory copy a
 tmpfs `/`, refreshed from `/usr/share/factory/etc` at every boot (`build-rootfs.sh:543-546`,
 `units/regalia-etc-factory.service`), so a host edit does not survive a reboot. **Only then restore
 enforcement**, the
-same file without `-C` (the header's sequence, and README:259):
+same file without `-C` (the header's sequence, and README:313):
 
 ```sh
 apparmor_parser -r /etc/apparmor.d/usr.sbin.regalia-kms
@@ -701,7 +704,7 @@ and confirm the mode: `grep '^regalia-kms (' /sys/kernel/security/apparmor/profi
 (`deploy/baremetal/apparmor/usr.sbin.regalia-kms:49`; the e2e's own check, `e2e/lib/boot-guest/e2e-report:272`;
 this section's journal pattern already greps the name) (the image holds the `apparmor` package, not
 `apparmor-utils`, so there is no `aa-status`); the measured control is `kms_apparmor_enforced`, enforce mode
-only (README:261, `os_probe.py`).
+only (README:315, `os_probe.py`).
 When section 2.8 sent the daemon here over profile denials, the daemon failing again after this restore is
 the expected, recorded result: the host reloads the same, uncorrected profile file, in enforce, and denies
 the same accesses again. That is not a fault of this run — leave the profile in enforce, record the
@@ -947,8 +950,8 @@ host-specific value (serials, addresses, PCRs, the machine ID, the digests of se
   `/var/lib/regalia-sync/heartbeat-counter.lock` (the sync's state directory, `regalia-sync.service:29`;
   the lock the counter takes, `node.py:765`; the e2e's own unit writes the same path,
   `e2e/node-units-systemd.py:505`) and its nature: a regular file, not a link, with one name
-  (`membership.py:334-339`, the check the give-back itself makes); an absent lock is acceptable — the
-  sync's own take of it (`membership.py:362`) makes it, owned by the sync. The check is made however the
+  (`membership.py:368-373`, the check the give-back itself makes); an absent lock is acceptable — the
+  sync's own take of it (`membership.py:396`) makes it, owned by the sync. The check is made however the
   recount ended, a killed or abnormally ended run included: the plan takes the lock (`recount.py:191`,
   `heartbeat.py:247`) and gives it back before the phrase is asked for (`recount.py:194`), and the run
   gives it back again at the end, whatever the outcome of the replacement (`recount.py:268`) — a run

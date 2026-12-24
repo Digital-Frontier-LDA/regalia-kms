@@ -979,6 +979,10 @@ def check_manifest(directory, chain, root_key, typed, document, replace=None):
     require(sorted(node["hsm_serials"]) == sorted(bundle["hsm_serials"]),
             "the manifest's hsm_serials for %s (%s) are not this host's tokens (%s): the daemon would refuse to serve. Nothing was written"
             % (node_id, ", ".join(node["hsm_serials"]), ", ".join(bundle["hsm_serials"])))
+    # v6 (regalia-kms-8uuc): the bundle does not say which volume this host's root is, and nothing here reads the disk's header.
+    # A wrong root_volume must not pass unnoticed: refused until it is compared, as every field above is
+    require("root_volume" not in node, "the manifest names a root_volume for %s, and its comparison with this host's disk is not "
+            "built yet: a wrong one would pass unnoticed. Nothing was written" % node_id)
     try:
         measurements.bind(manifest, document)
     except membership.Refused as refusal:            # measurements raises the same class
@@ -1299,7 +1303,7 @@ def is_genesis_member(envelopes, root_key, node_id):
     """Whether `node_id` is exactly a GENESIS member: first named at epoch 1 of the verified chain. `--bootstrap`
     is refused UNLESS this holds (a commit under --bootstrap whose verified chain proves otherwise is not the
     network's first bring-up). first_epoch > 1 is a node that joined after heartbeats ran. None is a node no
-    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:922,
+    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:951,
     `require(node_id in nodes, ...)`); this None arm is kept as defence in depth and fails closed, because a
     signing KMS never treats "unknown" as genesis."""
     epoch = first_epoch(envelopes, root_key, node_id)

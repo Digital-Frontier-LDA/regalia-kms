@@ -64,8 +64,8 @@
 #     outside /usr is the /etc and /var inventory's (etc-inventory.txt).
 #   * HARDENING: the units' own sandboxes, the daemon's AppArmor profile, and the kernel settings in
 #     /usr/lib/sysctl.d/90-regalia-kms.conf (regalia-kms-r1s.5). AppArmor profiles for the other services, and removing
-#     unwanted binaries (#61's baseline), are later slices. There is no sshd in the image (packages.txt); whether one is
-#     ever added is an owner decision (q-20).
+#     unwanted binaries (#61's baseline), are later slices. A production image has no sshd: decided (q-20, SSH.md).
+#     Only the staging variant has one (image/staging/).
 #   * PACKAGES ARE AUTHENTICATED BY APT ONLY: every .deb is checked by apt against the snapshot's signed index with
 #     the pinned keyring. The independent per-file check build-initrd.sh makes (debverify, #246) is not run on the
 #     host tree.

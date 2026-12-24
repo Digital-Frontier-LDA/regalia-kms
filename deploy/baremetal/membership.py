@@ -9,7 +9,7 @@ node claims (THREE-SITE-THREAT-MODEL.md S2, ADR-0002 D23).
                                                  "sig": "<hex Ed25519 signature>"}}
              | {"manifest": {...}, "signatures": [{"party": "<node_id>" | "owner", "key": "<hex>", "sig": "<hex>"}, ...]}  (v4)
 
-    manifest = {"schema": "regalia.membership/v1" | ... | "regalia.membership/v5", "epoch": <int >= 1>,
+    manifest = {"schema": "regalia.membership/v1" | ... | "regalia.membership/v6", "epoch": <int >= 1>,
                 "prev_digest": "<64 hex, or "" at epoch 1>",
                 "policy_version": "<text>", "issued_at": "YYYY-MM-DDTHH:MM:SSZ",
                 "heartbeat_max_lifetime_s": <int> (v2 only),
@@ -91,10 +91,31 @@ three-node cluster in an outage, not a one-node cluster):
     owner's WireGuard public key (64 hex), the boot mesh's only peer, as every node's wg_boot_pub is pinned. It is an
     identity like theirs (no node's or role's key), and a ROOT_FIELD: the root rotates it in a new epoch, a quorum never.
     A multi-node manifest has no such field.
-Each manifest is
-validated under the schema it names, so a chain that starts at v1 and moves to v2 verifies from epoch 1.
-The schema only moves forward, and only in a ROOT-signed manifest: v1 may be followed by v1 or v2, v2
-only by v2, and a revocation key cannot change it. A first manifest may be either.
+
+Schema v6 (regalia-kms-8uuc): v5's fields and, on every node that is not RETIRED or REVOKED_STOLEN, `root_volume`: which
+LUKS2 volume is the node's root, as the volume's own header states it. A UUID alone can be given to any disk.
+  * {"schema": "regalia.root-volume/v1", "uuid": <lowercase>, "digest": {"type", "hash", "iterations", "salt", "digest"},
+    "segment": {"type", "offset", "size", "iv_tweak", "encryption", "sector_size"}}. `digest` is THIS HEADER'S digest of
+    the volume key, under the header's own salt: no other key matches it, and the same key under another salt has another
+    digest. `segment` says how the data is encrypted, and has the one value the installer makes and the initrd opens
+    (ROOT_SEGMENT), so that nobody signs a volume in the clear. What a header may change in ordinary use (keyslots,
+    tokens, the label) is left out.
+  * It is an identity like the others: only the root sets or changes it (a replaced or reinstalled disk is a new epoch),
+    a tombstone keeps it, and a node retired before v6, or by the very manifest that moves the chain to v6, is given none.
+    THE CONSEQUENCE: no manifest then records that node's disk, and the rule below does not refuse it under a new node ID.
+    Retire a node after the move to v6, not before it nor in it, where there is a choice.
+  * ITS UUID AND ITS DIGEST ARE EACH UNIQUE, across every node and tombstone: a volume that shares either one with
+    another is refused, whatever else differs. So where a disk outlives its node's TPM or board, this header's volume
+    cannot be enrolled under the new node ID: the new node is reinstalled, which makes a new volume key, and its files are
+    restored.
+    THE LIMIT: the rule sees the header, not the data. Whoever holds the volume key can write another header for the same
+    data, with a new salt and a new UUID, and to the rule that is another volume. Nor does a manifest keep the volume a
+    node in service had before the root changed it. In both cases only the root can sign the new values.
+  * The manifest records the volume. Nothing here compares it with a disk, and until enrolment does, enrolment refuses a
+    manifest that names one for its host (enrol.check_manifest).
+Each manifest is validated under the schema it names, so a chain that starts at v1 and moves on verifies from epoch 1.
+The schema only moves forward (SCHEMAS, in order: a manifest's is the one before it or a later one), and only in a
+ROOT-signed manifest: neither a revocation key nor a quorum changes it. A first manifest may be of any schema.
 
 Transition rules (accept(current, candidate)):
   * the epoch rises by exactly one and prev_digest is the digest of the current manifest: a strict hash
@@ -124,6 +145,7 @@ Transition rules (accept(current, candidate)):
 Capabilities by state (the #59 matrix): ACTIVE serves, requests bootstrap and authorizes peers;
 MAINTENANCE only requests; DRAINING only serves; QUARANTINED, RETIRED and REVOKED_STOLEN nothing.
 """
+import base64
 import contextlib
 import copy
 import datetime
@@ -156,8 +178,11 @@ SCHEMA_V4 = "regalia.membership/v4"
 # v5 (regalia-kms-dx7.1, docs/design/single-node.md 4.1) is v4 plus `topology`: the DESIGNED size of the cluster, from
 # which the signer floors are derived. See "Schema v5" in the docstring.
 SCHEMA_V5 = "regalia.membership/v5"
-SCHEMAS = (SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5)          # in order: a chain never goes back
-QUORUM_SCHEMAS = (SCHEMA_V4, SCHEMA_V5)                          # the nodes and the owner sign: what v4 reads, v5 reads alike
+# v6 (regalia-kms-8uuc) is v5 plus each node's `root_volume`. See "Schema v6" in the docstring.
+SCHEMA_V6 = "regalia.membership/v6"
+SCHEMAS = (SCHEMA, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6)      # in order: a chain never goes back
+QUORUM_SCHEMAS = (SCHEMA_V4, SCHEMA_V5, SCHEMA_V6)               # the nodes and the owner sign: what v4 reads, v5 and v6 read alike
+TOPOLOGY_SCHEMAS = (SCHEMA_V5, SCHEMA_V6)                        # the manifest names its topology
 HEARTBEAT_MIN_S, HEARTBEAT_HARD_MAX_S = 3600, 7 * 24 * 3600      # what a v2 manifest may set as heartbeat_max_lifetime_s
 OWNER_HEARTBEAT_MIN_S = 300                                      # the least a v4 manifest may set as owner_heartbeat_lifetime_s
 OWNER = "owner"                                                  # the owner's party name in a v4 signer rule (never a node_id)
@@ -203,6 +228,15 @@ V5_MANIFEST_KEYS = V4_MANIFEST_KEYS + ("topology",)
 # dx7.6 (docs/design/single-node.md 4.5, 4.9): a single-node manifest also pins the owner's WireGuard public key, the boot
 # mesh's only peer, as every node's wg_boot_pub is pinned. Under multi-node there is no such field.
 V5_SINGLE_MANIFEST_KEYS = V5_MANIFEST_KEYS + ("owner_wg_pub",)
+V6_NODE_KEYS = V4_NODE_KEYS + ("root_volume",)                   # v6's manifest fields are v5's
+ROOT_VOLUME_SCHEMA = "regalia.root-volume/v1"
+ROOT_VOLUME_KEYS = ("schema", "uuid", "digest", "segment")
+VOLUME_UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+ROOT_DIGEST = {"type": "pbkdf2", "hash": "sha256"}               # beside iterations, salt and digest
+DIGEST_ITERATIONS_MIN, DIGEST_ITERATIONS_MAX = 1000, 2 ** 31 - 1   # LUKS2's least, and the most a C int holds
+# the one data segment of image/install-host.sh's root volume; cmd/regalia-unlock/rootheader.go opens no other
+ROOT_SEGMENT = {"type": "crypt", "encryption": "aes-xts-plain64", "offset": "16777216", "size": "dynamic", "iv_tweak": "0",
+                "sector_size": 512}
 # What only the root may change: a quorum (or a v1-v3 revocation key) leaves every one as it was. (topology: not even
 # the root, transition() below.)
 ROOT_FIELDS = ("policy_version", "revocation_keys", "heartbeat_max_lifetime_s") + SIGNER_FIELDS + ("card_record", "topology", "owner_wg_pub")
@@ -543,14 +577,52 @@ def verify_revocation(alg, key, message, sig, what):
 
 
 def identity_keys(node):
-    """The identity fields a validated node entry carries: v1's four, ssh_host_pub from v2, and signing_key
-    from v4."""
-    return (V2_IDENTITY_KEYS if "ssh_host_pub" in node else IDENTITY_KEYS) + (("signing_key",) if "signing_key" in node else ())
+    """The identity fields a validated node entry carries: v1's four, ssh_host_pub from v2, signing_key from v4 and
+    root_volume from v6."""
+    return (V2_IDENTITY_KEYS if "ssh_host_pub" in node else IDENTITY_KEYS) + tuple(k for k in ("signing_key", "root_volume") if k in node)
 
 
-def identity_value(node, k):
-    """An identity as one comparable value: the field itself, or a typed key's hex (signing_key)."""
-    return node[k]["key"] if k == "signing_key" else node[k]
+def identity_values(node):
+    """[(name, value)]: the values no other node may have, each comparable by itself. A field is its own value, a typed
+    key (signing_key) its hex. root_volume is TWO, its UUID and its volume key digest: compared as one object, a volume
+    that shares only one of them would pass as another."""
+    values = []
+    for k in identity_keys(node):
+        if k == "root_volume":
+            values += [("root_volume.uuid", node[k]["uuid"]), ("root_volume.digest", node[k]["digest"]["digest"])]
+        else:
+            values.append((k, node[k]["key"] if k == "signing_key" else node[k]))
+    return values
+
+
+def _root_volume(value, label):
+    """A v6 node's root_volume (ROOT_VOLUME_KEYS): exact fields, exact types, and the one shape the initrd opens."""
+    def constants(obj, expected, where):
+        for k, want in expected.items():
+            require(type(obj[k]) is type(want) and obj[k] == want, "%s.%s must be %s" % (where, k, json.dumps(want)))
+
+    exact(value, ROOT_VOLUME_KEYS, label)
+    require(value["schema"] == ROOT_VOLUME_SCHEMA, "%s.schema must be %s" % (label, ROOT_VOLUME_SCHEMA))
+    require(isinstance(value["uuid"], str) and VOLUME_UUID.fullmatch(value["uuid"]) is not None, "%s.uuid must be a UUID in lowercase" % label)
+    key = value["digest"]
+    exact(key, tuple(ROOT_DIGEST) + ("iterations", "salt", "digest"), "%s.digest" % label)
+    constants(key, ROOT_DIGEST, "%s.digest" % label)
+    require(type(key["iterations"]) is int and DIGEST_ITERATIONS_MIN <= key["iterations"] <= DIGEST_ITERATIONS_MAX,
+            "%s.digest.iterations must be an integer from %d to %d" % (label, DIGEST_ITERATIONS_MIN, DIGEST_ITERATIONS_MAX))
+    for k in ("salt", "digest"):
+        _base64_32(key[k], "%s.digest.%s" % (label, k))
+    exact(value["segment"], tuple(ROOT_SEGMENT), "%s.segment" % label)
+    constants(value["segment"], ROOT_SEGMENT, "%s.segment" % label)
+
+
+def _base64_32(value, label):
+    """32 bytes in base64, in its ONE spelling: the last digit of 32 bytes has two spare bits, and a decoder that ignores
+    them would let one digest be written four ways, each unlike the others to the uniqueness rule."""
+    try:
+        raw = base64.b64decode(value, validate=True) if isinstance(value, str) else b""
+    except ValueError:                                           # not base64, or not ASCII
+        raw = b""
+    require(len(raw) == 32 and base64.b64encode(raw).decode() == value, "%s must be the base64 of 32 bytes" % label)
 
 
 def rename_party(rules, old_id, new_id):
@@ -563,9 +635,9 @@ def rename_party(rules, old_id, new_id):
 
 
 def designed_nodes(manifest):
-    """The cluster's designed size: a v5 manifest's topology.nodes, and three for v4, which predates the field. Never
+    """The cluster's designed size: topology.nodes from v5, and three for v4, which predates the field. Never
     counted from the nodes a manifest lists, nor from how many are live."""
-    return manifest["topology"]["nodes"] if manifest["schema"] == SCHEMA_V5 else V4_DESIGNED_NODES
+    return manifest["topology"]["nodes"] if manifest["schema"] in TOPOLOGY_SCHEMAS else V4_DESIGNED_NODES
 
 
 def node_floor(manifest):
@@ -574,12 +646,12 @@ def node_floor(manifest):
 
 
 def profile(manifest):
-    """The manifest's topology profile (docs/design/single-node.md 4.1): SINGLE_NODE only for a v5 manifest whose topology
-    says so, MULTI_NODE for every other manifest (a v4 or older one is a three-node cluster, V4_DESIGNED_NODES). A v5
+    """The manifest's topology profile (docs/design/single-node.md 4.1): SINGLE_NODE only for a v5 or v6 manifest whose topology
+    says so, MULTI_NODE for every other manifest (a v4 or older one is a three-node cluster, V4_DESIGNED_NODES). A v5 or v6
     manifest whose topology is not one of the two is refused, never read as either: what depends on the profile fails
     closed."""
     require(isinstance(manifest, dict), "a manifest is an object")
-    if manifest.get("schema") != SCHEMA_V5:
+    if manifest.get("schema") not in TOPOLOGY_SCHEMAS:
         return MULTI_NODE
     topology = manifest.get("topology")
     require(isinstance(topology, dict) and topology.get("profile") in (SINGLE_NODE, MULTI_NODE),
@@ -598,7 +670,7 @@ def not_single_node(manifest, what):
 
 
 def _topology(manifest, by_id):
-    """A v5 manifest's topology field, and the number of its nodes that are not RETIRED or REVOKED_STOLEN against it.
+    """A v5 or v6 manifest's topology field, and the number of its nodes that are not RETIRED or REVOKED_STOLEN against it.
     Checked before the signer rules, whose floors it gives."""
     topology = manifest["topology"]
     require(isinstance(topology, dict), "topology must be an object")
@@ -635,7 +707,7 @@ def _single_node_rules(manifest, live, by_id):
 
 
 def _signer_rules(manifest, by_id, seen):
-    """A v4 or v5 manifest's signer fields: the owner's keys, the owner's heartbeat bound, and the rules. The floors are
+    """A v4, v5 or v6 manifest's signer fields: the owner's keys, the owner's heartbeat bound, and the rules. The floors are
     the designed size's (node_floor), so no root-signed manifest can lower a threshold into danger."""
     floor = node_floor(manifest)
     owners = manifest["owner_keys"]
@@ -720,16 +792,18 @@ def validate(manifest):
     """Schema and uniqueness. Returns the manifest's nodes by ID."""
     require(isinstance(manifest, dict), "manifest must be an object")
     require(manifest.get("schema") in SCHEMAS, "schema must be %s" % " or ".join(SCHEMAS))
-    fourth = manifest["schema"] in QUORUM_SCHEMAS                           # v5 is v4 and its topology
-    fifth = manifest["schema"] == SCHEMA_V5
-    second = manifest["schema"] in (SCHEMA_V2, SCHEMA_V3) + QUORUM_SCHEMAS  # v3, v4 and v5 have v2's fields
+    sixth = manifest["schema"] == SCHEMA_V6                                 # v6 is v5 and each node's root_volume
+    fourth = manifest["schema"] in QUORUM_SCHEMAS                           # v4 to v6: the nodes and the owner sign
+    fifth = manifest["schema"] in TOPOLOGY_SCHEMAS                          # v5 and v6: v4 and its topology
+    second = manifest["schema"] in (SCHEMA_V2, SCHEMA_V3) + QUORUM_SCHEMAS  # v3 to v6 have v2's fields
     single = fifth and isinstance(manifest.get("topology"), dict) and manifest["topology"].get("profile") == SINGLE_NODE
     exact(manifest, V5_SINGLE_MANIFEST_KEYS if single else V5_MANIFEST_KEYS if fifth else V4_MANIFEST_KEYS if fourth else V2_MANIFEST_KEYS
           if second else MANIFEST_KEYS, "manifest")
-    node_keys = V4_NODE_KEYS if fourth else V2_NODE_KEYS if second else NODE_KEYS
-    # A tombstone keeps exactly the fields it had: one retired under an earlier schema may lack what later
-    # schemas added (ssh_host_pub from v2, signing_key from v4), and nothing is invented for it.
-    tombstone_shapes = (V4_NODE_KEYS, V2_NODE_KEYS, NODE_KEYS)[(V4_NODE_KEYS, V2_NODE_KEYS, NODE_KEYS).index(node_keys):]
+    node_keys = V6_NODE_KEYS if sixth else V4_NODE_KEYS if fourth else V2_NODE_KEYS if second else NODE_KEYS
+    # A tombstone keeps exactly the fields it had: one retired under an earlier schema may lack what later schemas
+    # added (ssh_host_pub from v2, signing_key from v4, root_volume from v6), and nothing is invented for it.
+    shapes = (V6_NODE_KEYS, V4_NODE_KEYS, V2_NODE_KEYS, NODE_KEYS)
+    tombstone_shapes = shapes[shapes.index(node_keys):]
     if second:
         life = manifest["heartbeat_max_lifetime_s"]
         require(isinstance(life, int) and HEARTBEAT_MIN_S <= life <= HEARTBEAT_HARD_MAX_S,
@@ -777,13 +851,14 @@ def validate(manifest):
             hex_field(node["ssh_host_pub"], 64, "nodes[%d].ssh_host_pub" % i)
         if "signing_key" in node:
             typed_key(node["signing_key"], "nodes[%d].signing_key" % i, SIGNING_KEY_ALGS)
+        if "root_volume" in node:
+            _root_volume(node["root_volume"], "nodes[%d].root_volume" % i)
         require(isinstance(node["hsm_serials"], list) and all(isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9]{1,32}", s)
                                                              for s in node["hsm_serials"]), "nodes[%d].hsm_serials" % i)
         # No identity may belong to two nodes: a substituted TPM, key or token would otherwise pass as another.
         # Compared by value across roles: one WireGuard key cannot be a boot key and a service key, on
         # one node or two, one TPM name cannot be an EK and an AK, and an SSH host key is no other key.
-        for k in identity_keys(node):
-            value = identity_value(node, k)
+        for k, value in identity_values(node):
             require(value not in seen, "%s of %s is already used (%s)" % (k, node["node_id"], seen.get(value)))
             seen[value] = "%s of %s" % (k, node["node_id"])
         for s in node["hsm_serials"]:
@@ -877,15 +952,21 @@ def _restrictive(current, candidate, signer="revocation"):
 TERMINAL = ("RETIRED", "REVOKED_STOLEN")
 
 
+def _field_at_issue(entry, before):
+    """The field a refusal names when a tombstone's fields are not the ones it had: root_volume if it came or went, else
+    ssh_host_pub, whose text is recorded in the vectors of the schemas before v6 (a signing_key at issue has it too)."""
+    return "root_volume" if ("root_volume" in entry) != ("root_volume" in before) else "ssh_host_pub"
+
+
 def _tombstones(current, candidate):
     """No node ever leaves the manifest, and retirement is terminal, for EVERY signer, the root included.
     A node can only be retired, never removed. A node that is RETIRED or REVOKED_STOLEN
     stays in every later manifest as a tombstone: the same node_id, identities and HSM serials (as they
     were BEFORE it was retired: the retiring manifest cannot change them either), and a state that only
     moves from RETIRED to REVOKED_STOLEN. With the tombstone always present, validate()'s
-    uniqueness rule refuses any reuse of its EK, AK, WireGuard keys, SSH host key, HSM serials or node ID,
-    for ever. An entry that is, or becomes, a tombstone has exactly the FIELDS it had: a node retired
-    under v1 is never given an ssh_host_pub, and one retired under v2 never loses it."""
+    uniqueness rule refuses any reuse of its EK, AK, WireGuard keys, SSH host key, root volume, HSM serials or
+    node ID, for ever. An entry that is, or becomes, a tombstone has exactly the FIELDS it had: a node retired
+    under v1 is never given an ssh_host_pub, and one retired under v2 never loses it; root_volume likewise, from v6."""
     old, new = validate(current), validate(candidate)
     for nid, node in old.items():
         if node["state"] not in TERMINAL:
@@ -896,15 +977,15 @@ def _tombstones(current, candidate):
             # the same step would leave the real ones free and protect the substitutes for ever.
             if new[nid]["state"] in TERMINAL:
                 require(set(new[nid]) == set(node), "tombstone: %s becomes %s and its fields cannot change in the same manifest "
-                        "(ssh_host_pub is neither added nor dropped)" % (nid, new[nid]["state"]))
+                        "(%s is neither added nor dropped)" % (nid, new[nid]["state"], _field_at_issue(new[nid], node)))
                 for k in identity_keys(node) + ("hsm_serials",):
                     require(new[nid][k] == node[k], "tombstone: %s becomes %s and its %s cannot change in the same manifest"
                             % (nid, new[nid]["state"], k))
             continue
         require(nid in new, "tombstone: %s is %s and must stay in every later manifest (its identities are never reused)"
                 % (nid, node["state"]))
-        require(set(new[nid]) == set(node), "tombstone: %s is %s and its fields cannot change (ssh_host_pub is neither added "
-                "nor dropped)" % (nid, node["state"]))
+        require(set(new[nid]) == set(node), "tombstone: %s is %s and its fields cannot change (%s is neither added nor dropped)"
+                % (nid, node["state"], _field_at_issue(new[nid], node)))
         for k in identity_keys(node) + ("hsm_serials",):
             require(new[nid][k] == node[k], "tombstone: %s is %s and its %s cannot change" % (nid, node["state"], k))
         require(new[nid]["state"] == node["state"] or (node["state"], new[nid]["state"]) == ("RETIRED", "REVOKED_STOLEN"),
@@ -950,21 +1031,21 @@ def transition(current, candidate, signer):
         _restrictive(current, candidate, signer)              # a quorum: topology is a ROOT_FIELD
     elif both:
         _card_record_rules(current, candidate)
-    if candidate["schema"] == SCHEMA_V5:
+    if candidate["schema"] in TOPOLOGY_SCHEMAS:
         _topology_rules(current, candidate)
     return candidate
 
 
 def _topology_rules(current, candidate):
     """topology (dx7.1, decision Q3): set at genesis and never changed in this epic, by any signer, the root included; a
-    v4 chain is a three-node cluster, and its root-signed move to v5 says so. Another size or profile is a new genesis."""
-    if current["schema"] == SCHEMA_V5:
+    v4 chain is a three-node cluster, and its root-signed move to v5 or v6 says so. Another size or profile is a new genesis."""
+    if current["schema"] in TOPOLOGY_SCHEMAS:
         require(candidate["topology"] == current["topology"], "topology is set at genesis and never changes, for any signer: "
                 "another size or profile is a new genesis")
     else:
         require(candidate["topology"] == {"profile": MULTI_NODE, "nodes": V4_DESIGNED_NODES},
                 "a %s chain is a three-node cluster: its move to %s names the topology {%s, %d nodes} (one node is a new genesis)"
-                % (current["schema"], SCHEMA_V5, MULTI_NODE, V4_DESIGNED_NODES))
+                % (current["schema"], candidate["schema"], MULTI_NODE, V4_DESIGNED_NODES))
 
 
 def _card_record_rules(current, candidate):

@@ -234,8 +234,8 @@ class SchemaV2(unittest.TestCase):
 
     def test_an_unknown_schema_is_refused(self):
         every = ("schema must be regalia.membership/v1 or regalia.membership/v2 or regalia.membership/v3 or regalia.membership/v4 or "
-                 "regalia.membership/v5")
-        for bad in ("regalia.membership/v6", "regalia.membership/v0", "", None, 2, ["regalia.membership/v2"]):
+                 "regalia.membership/v5 or regalia.membership/v6")
+        for bad in ("regalia.membership/v7", "regalia.membership/v0", "", None, 2, ["regalia.membership/v2"]):
             with self.subTest(schema=bad):
                 self.refused(every, self.m2, dict(self.next2(v2(three())), schema=bad))
         missing = self.next2(v2(three()))
@@ -1232,11 +1232,13 @@ class PolicyOnlyUnderV4(unittest.TestCase):
                          "policy only (re-anchor it)")
         self.assertIn("is owner-written", self.hw(m.SCHEMA_V4).unusable())        # what a re-anchor is for
 
-    def test_owner_written_is_unusable_under_v5(self):
-        """dx7.1: v5 is v4 and its topology, so production too: policy only, one node or three."""
-        with self.assertRaisesRegex(m.Unusable, "NV index 0x1500016 is owner-written: under regalia.membership/v4 the anchor is written by "
-                                    "policy only"):
-            self.hw(m.SCHEMA_V5).value()
+    def test_owner_written_is_unusable_under_v5_and_v6(self):
+        """dx7.1: v5 is v4 and its topology, and v6 is v5 and its root volumes, so production too: policy only, one node or
+        three."""
+        for schema in (m.SCHEMA_V5, "regalia.membership/v6"):
+            with self.subTest(schema), self.assertRaisesRegex(m.Unusable, "NV index 0x1500016 is owner-written: under "
+                                                              "regalia.membership/v4 the anchor is written by policy only"):
+                self.hw(schema).value()
 
     def test_the_tip_is_asked_for_once_and_only_for_an_owner_written_index(self):
         asked = []

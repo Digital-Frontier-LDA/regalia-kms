@@ -614,7 +614,7 @@ class TheRunSheet(unittest.TestCase):
         self.assertIn("Leave a `testgenesis.py` one where it was made, out of whatever is copied from that directory", step)
         self.assertIn("never the whole directory", step)
         readme = text(os.path.join(REPO, "deploy", "baremetal", "README.md")).splitlines()
-        for line, says in ((1836, "`TEST-lockout.value`"), (1849, '--set < "$TEST_INPUTS/TEST-lockout.value"')):
+        for line, says in ((1890, "`TEST-lockout.value`"), (1903, '--set < "$TEST_INPUTS/TEST-lockout.value"')):
             self.assertIn("README:%d" % line, step, "1.8 no longer says how the README's procedure differs")
             self.assertIn(says, readme[line - 1], "README:%d says something else" % line)
         # no other step may name the file: it is in neither the set, nor the per-host inputs, nor a host command
@@ -808,7 +808,7 @@ class TheRunSheet(unittest.TestCase):
                                  ("recount.py", 268, "given = _give_back(counter.lock_path)"),
                                  ("recount.py", 80, "the counter's lock could not be given back"),
                                  ("recount.py", 85, "chown -h --reference="),
-                                 ("membership.py", 362, "os.O_CREAT"),
+                                 ("membership.py", 396, "os.O_CREAT"),
                                  ("MEMBERSHIP-RECOVERY.md", 345, "exit status 4 means the"),
                                  ("units/regalia-sync.service", 21, "User=regalia-sync"),
                                  ("units/regalia-sync.service", 29, "StateDirectory=regalia-sync"),
@@ -819,10 +819,10 @@ class TheRunSheet(unittest.TestCase):
         for gone in ("recount.py:156", "recount.py:213"):
             self.assertNotIn(gone, limit, "the pre-hand-back citation %s is back" % gone)
         membership = text(os.path.join(REPO, "deploy", "baremetal", "membership.py")).splitlines()
-        self.assertIn("membership.py:334-339", limit, "the limit lost the give-back's own file check")
-        self.assertIn("O_NOFOLLOW", membership[333], "membership.py:334 says something else")
-        self.assertIn("stat.S_ISREG(held.st_mode) and held.st_nlink == 1", membership[338],
-                      "membership.py:339 says something else")
+        self.assertIn("membership.py:368-373", limit, "the limit lost the give-back's own file check")
+        self.assertIn("O_NOFOLLOW", membership[367], "membership.py:368 says something else")
+        self.assertIn("stat.S_ISREG(held.st_mode) and held.st_nlink == 1", membership[372],
+                      "membership.py:373 says something else")
 
 
 if __name__ == "__main__":

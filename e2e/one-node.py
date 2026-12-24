@@ -908,7 +908,8 @@ def scenario(cluster, kms):
         previous = cluster.lease("a")
         if not previous or previous.get("mode") != "single":
             raise RuntimeError("a must hold a live self-lease before withholding renewal")
-        refused_at_runtime = survivor_runtime_refusal(cluster, previous)
+        with cluster.sync_down("a"):                    # stopped by the scenario itself: not a sync lost to a broker restart
+            refused_at_runtime = survivor_runtime_refusal(cluster, previous)
         seen = set()
 
         def renewed_since():

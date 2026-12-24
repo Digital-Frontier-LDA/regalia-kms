@@ -4,9 +4,10 @@ Each node is what a host is, less the boot (tier N of #70's design): its own net
 software TPM (EK, AK, the membership anchor and the heartbeat counter in it), its own configuration and
 state directories, and its own processes: the node's real programs (deploy/baremetal/node.py's services),
 each a transient systemd unit (systemd-run) in the node's namespace, with the IDENTITY of its installed unit
-(User, Group, SupplementaryGroups, capabilities, NoNewPrivileges, UMask: read from the unit file itself, so
-the two cannot drift) and no view of the other nodes' directories (InaccessiblePaths). The rest of the
-installed units' sandbox is e2e/node-units-systemd.py's test, for one node.
+(User, Group, SupplementaryGroups, capabilities, NoNewPrivileges, UMask) and its restarts (Restart=,
+RestartSec=...), both read from the unit file itself, so the two cannot drift, and no view of the other nodes'
+directories (InaccessiblePaths). The rest of the installed units' sandbox is e2e/node-units-systemd.py's test,
+for one node.
 
     cluster = Cluster(work)          # namespaces, TPMs, identities, the chain, the configurations
     cluster.build()
@@ -98,18 +99,23 @@ ABRMD_NAME = "com.intel.tss2.Tabrmd"
 # thread (Cluster._abrmd_watch) keeps the evidence of each death (its signal, its log, the swtpm log's length then),
 # says it, and restarts the daemon at most ABRMD_RESTARTS times per node per scenario (one Cluster), each restart counted
 # only once a probe through it answers within ABRMD_READY_S. A death past the bound is not restarted and fails the run
-# (Cluster.abrmd_report, from close). A node's recovery counts only after a fresh admission (recovery_pending): until then
-# lease() and fresh() say it has none. Never a raw-socket retry: the daemon is replaced, and the services' own clients
-# reconnect to it as they would on a host. Fixture only: production units reach /dev/tpmrm0 and refuse tabrmd.
+# (Cluster.abrmd_report, from close). A node's recovery counts only after a fresh admission, and once its own sync, which
+# exits when its TPM does not answer, serves its peers again, within sync_recovery_s() (recovery_pending, regalia-kms-b4l):
+# until then lease() and fresh() refuse to answer for it, and unlock() waits for the syncs it needs. Never a raw-socket
+# retry: the daemon is replaced, and the services' own clients reconnect to it as they would on a host. Fixture only:
+# production units reach /dev/tpmrm0 and refuse tabrmd.
 ABRMD_RESTARTS = 2
 ABRMD_READY_S = 15                                # a restarted daemon answers TPM2_GetRandom within this (plus one probe's 5 s), or the run fails
 ABRMD_WATCH_S = 0.5                               # how often the supervisor looks at each node's daemon
 ABRMD_AWAIT_S = ABRMD_READY_S + 10                # how long a call (tpm_of) waits for the supervisor's replacement
+PULL_INTERVAL_S = 10                              # the nodes' pull_interval: how long a sync rests between two rounds
+SYNC_LOOK_S = 5                                   # how long each question of a look at a node's sync may take (_sync_unserving)
+SYNC_START_S = 30                                 # sync_recovery_s: a sync's start on a busy runner, and its round's own TPM work
 
 
 class RecoveryPending(RuntimeError):
     """regalia-q84 (review F1 on #800): what lease() raises, and fresh() ends on, for a node whose recovery from a tpm2-abrmd
-    restart waits for a fresh admission. Never None or False: those would satisfy a NEGATIVE check ("holds no lease")
+    restart is not complete (recovery_pending). Never None or False: those would satisfy a NEGATIVE check ("holds no lease")
     without testing anything. A direct read raises it. An until() that ends on it returns it, and it has no truth value:
     `bool()`, `not`, `if` on it raise, so neither `ok(bool(until(...)))` nor `not until(...)` can pass on it, and
     `until(...) is True` is False. fresh() records each answer it gave on one, and close() fails the run for it."""
@@ -316,6 +322,18 @@ def show_state(unit):
     out = sh("systemctl", "show", unit, "-p", "LoadState,ActiveState,Result,InvocationID", check=False).stdout
     props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     return props.get("LoadState"), props.get("ActiveState"), props.get("Result"), props.get("InvocationID")
+
+
+def process_began(unit):
+    """When `unit`'s main process was started, on the clock of a file's mtime; None when systemd does not say (0: never).
+    ExecMainStartTimestampMonotonic, in us, taken anew for each process, an automatic restart's included. CLOCK_MONOTONIC is
+    this process's time.monotonic() too: no node's power cycle here restarts the machine or its systemd. An InvocationID also
+    changes at each start, but says nothing of when. No answer within SYNC_LOOK_S raises TimeoutExpired."""
+    said = sh("systemctl", "show", unit, "-p", "ExecMainStartTimestampMonotonic", check=False, timeout=SYNC_LOOK_S).stdout.strip()
+    found = re.fullmatch(r"ExecMainStartTimestampMonotonic=([0-9]+)", said)
+    if found is None or int(found.group(1)) == 0:
+        return None
+    return time.time() - (time.monotonic() - int(found.group(1)) / 1e6)
 
 
 # The failure diagnostic (regalia-kms-mxx9): what a node's regalia-sync looked like when the run failed. It prints
@@ -1297,12 +1315,16 @@ class Cluster:
             self.__dict__.setdefault("threads", []).append(self._abrmd_watcher)
 
     def _abrmd_watch(self):
-        """Every ABRMD_WATCH_S, each node's daemon looked at (supervise_abrmd). A supervisor that fails is itself a
-        failure of the run, said at once and again at close, never swallowed."""
+        """Every ABRMD_WATCH_S, each node's daemon looked at (supervise_abrmd), and a recovery that waits (recovery_pending: a
+        sync whose unit has ended is named now, one that does not serve within sync_recovery_s() then, whether or not the
+        scenario reads that node and whatever its admission says). A supervisor that fails is itself a failure of the run,
+        said at once and again at close, never swallowed."""
         while not self.stop_threads:
             for name in list(self.nodes):
                 try:
                     self.supervise_abrmd(name)
+                    if not any(proc is self.nodes[name].abrmd for _, proc, _ in self.__dict__.get("abrmd_given_up", [])):
+                        self.recovery_pending(name)
                 except Exception as failure:          # noqa: BLE001 - kept, said, and failing the run at close
                     self._abrmd_give_up(name, self.nodes[name].abrmd, "the supervisor failed on %s: %r" % (name, failure))
             time.sleep(ABRMD_WATCH_S)
@@ -1423,14 +1445,15 @@ class Cluster:
                 self._abrmd_give_up(name, proc, evidence["outcome"])
                 return evidence
             since = time.time()
-            starting = self.__dict__.get("_abrmd_starting", {}).get(name, ())
-            if "admission" in self.services.get(name, ()) or "admission" in starting:   # starting: CodeRabbit on #800
+            runs = self._runs(name)
+            if "admission" in runs or "sync" in runs:
                 # the gate BEFORE the replacement is in place: whoever sees the new daemon (tpm_of's wait) sees its
                 # recovery pending too (CodeRabbit on #800, fresh()'s read after tpm_of waited out this restart)
                 self.__dict__.setdefault("_abrmd_pending", {})[name] = since
-                counts = "its recovery counts only after a fresh admission"
-            else:                                     # no admission runs there: nothing could ever count it, so nothing is gated
-                counts = "no admission runs on %s, so no fresh admission can count its recovery: reported only" % name
+                counts = "its recovery counts only after a fresh admission" if "admission" in runs else \
+                    "its recovery counts only once its sync serves again"
+            else:                                     # neither runs there: nothing could ever count it, so nothing is gated
+                counts = "no admission runs on %s, nor sync, so nothing can count its recovery: reported only" % name
             n.abrmd = replacement
             self._abrmd_next_generation(name)
             evidence["outcome"] = "restarted (restart %d of at most %d, --flush-all) and answers; %s" % (restart, ABRMD_RESTARTS, counts)
@@ -1463,38 +1486,225 @@ class Cluster:
         given_up = [why for _, p, why in self.__dict__.get("abrmd_given_up", []) if p is proc]
         return "%s | %s" % (dead, ("not restarted: " + given_up[-1]) if given_up else "no supervised restart within %d s" % ABRMD_AWAIT_S)
 
+    def _runs(self, name):
+        """The services node `name` runs, those a start() still under way has begun included (CodeRabbit on #800)."""
+        return tuple(self.services.get(name, ())) + tuple(self.__dict__.get("_abrmd_starting", {}).get(name, ()))
+
     def recovery_pending(self, name):
-        """regalia-q84: whether node `name`'s recovery from a supervised tpm2-abrmd restart still waits for a FRESH
-        admission: its admission file serving, and both it and the lease it holds (lease.json) written after the restart
-        answered. Once there is one, the recovery counts (said once) and this is False from then on."""
+        """regalia-q84: whether node `name`'s recovery from a supervised tpm2-abrmd restart is still to be counted. It waits
+        for its own sync, where it runs one (regalia-kms-b4l, _sync_recovering), and for a FRESH admission: its admission
+        file serving, and both it and the lease it holds (lease.json) written after the restart answered. Its sync FIRST: a
+        lone survivor or a single node takes no fresh lease for as long as that sync is gone, and its loss would never be
+        named. A node that runs sync and no admission waits for its sync only. One whose services were stopped meanwhile, and
+        not the node, waits until they run again: the admission it wrote before says nothing of the sync it will start. Then
+        the recovery counts (said once) and this is False from then on."""
         pending = self.__dict__.get("_abrmd_pending", {})
         since = pending.get(name)
         if since is None:
             return False
-        n = self.nodes[name]
-        try:
-            written = min((n.run / "admission" / "admission.json").stat().st_mtime, (n.admission / "lease.json").stat().st_mtime)
-        except OSError:
+        runs = self._runs(name)                       # once, for the whole look: a stop() or a start() may run beside it
+        if self._sync_recovering(name, runs) is not None:
             return True
-        if written <= since or self._lease_document(name) is None:
+        n, waits = self.nodes[name], self.__dict__.setdefault("_abrmd_waits", {})
+        if "admission" not in runs and "sync" not in runs:
+            waits[name] = "its services are stopped, and its recovery had not counted"
             return True
+        counted = "its sync serves, and it runs no admission"
+        if "admission" in runs:
+            try:
+                written = min((n.run / "admission" / "admission.json").stat().st_mtime, (n.admission / "lease.json").stat().st_mtime)
+            except OSError:
+                written = 0
+            if written <= since or self._lease_document(name) is None:
+                waits[name] = "no fresh admission"
+                return True
+            counted = "a fresh admission at %s" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written))
         with self._abrmd_guard():                     # only the entry judged here: a second restart since is still pending
-            if pending.get(name) != since:            # (CodeRabbit on #800: check-then-delete)
+            if pending.get(name) is None:             # counted meanwhile by the supervisor's look, or the scenario's
+                return False
+            if pending[name] != since:                # (CodeRabbit on #800: check-then-delete)
                 return True
             del pending[name]
-        print("e2e3: %s's recovery from its tpm2-abrmd restart counted: a fresh admission at %s (restart at %s)"
-              % (name, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))), flush=True)
+            waits.pop(name, None)
+        print("e2e3: %s's recovery from its tpm2-abrmd restart counted: %s (restart at %s)"
+              % (name, counted, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))), flush=True)
         return False
+
+    @staticmethod
+    def sync_recovery_s():
+        """How long a sync may take to serve again after its node's tpm2-abrmd restart: its installed unit's RestartSec=, then
+        one round at its slowest: the rest between two rounds (a sync that did not exit may be at its start), and both peers
+        silent, each asked twice (the pull, then the heartbeat's co-signature) for sync.DEADLINE each time; then SYNC_START_S.
+        85 s. Longer than any restart that works, because a false loss fails a good run; shorter than the 120 s a scenario
+        waits for a node's lease, so that the loss is named before that wait ends."""
+        restart = Cluster.restarts("sync")["RestartSec"]
+        return int(restart.removesuffix("s")) + PULL_INTERVAL_S + 2 * 2 * node.sync.DEADLINE + SYNC_START_S
+
+    def _sync_recovering(self, name, runs=None):
+        """Why node `name`'s sync does not serve yet after its tpm2-abrmd restart; None when it does, when the node runs none,
+        or when no restart is pending. A loss is recorded here (_sync_lost), whatever its admission says: at once for a unit
+        that has ended, and after sync_recovery_s() for one that has not served by then, whether it crash-loops, never
+        listens or finishes no round. That time runs from the restart, or from the sync's own start or the last look that
+        found it serving when either is later: a lone survivor's recovery stays pending for as long as its peers are off.
+        A question that gets no answer within SYNC_LOOK_S says that it does not serve yet. `runs`: the services the caller
+        already read (_runs)."""
+        since = self.__dict__.get("_abrmd_pending", {}).get(name)
+        started = self.__dict__.get("_sync_expected", {}).get(name)       # before its sync is looked at: a stop since is not a loss
+        if since is None or "sync" not in (self._runs(name) if runs is None else runs):
+            return None
+        served = self.__dict__.setdefault("_sync_served", {})
+        try:
+            unserving = self._sync_unserving(name, since)
+        except subprocess.TimeoutExpired as stalled:
+            unserving = "whether %s's sync serves is not known: %s gave no answer in %d s" % (name, " ".join(stalled.cmd), stalled.timeout), False
+        if unserving is None:
+            served[name] = (since, time.monotonic())
+            return None
+        why, gone = unserving
+        self.__dict__.setdefault("_abrmd_waits", {})[name] = why
+        if started is not None:
+            waited = min(time.time() - since, time.monotonic() - started)
+            if served.get(name, (None, 0))[0] == since:
+                waited = min(waited, time.monotonic() - served[name][1])
+            if gone or waited > self.sync_recovery_s():
+                self._sync_lost(name, since, started, why if gone else "%s, for %d s" % (why, waited))
+        return why
+
+    def _sync_unserving(self, name, since):
+        """None once node `name`'s sync serves its peers after a tpm2-abrmd restart at `since`; until then (why not, whether
+        its unit has ended and will not start it again). It serves when its unit is active, it listens on both its tunnel
+        ports, and the process that runs now has finished a round since the restart. The round, because a sync whose TPM call
+        is about to fail is still active and listening: its heartbeat watch writes its file at the end of each. Its own round,
+        because that file outlives the process: one that ended after a round leaves it to the next, which has done none. The
+        ports are read, not connected to: a connection would be a refused caller in the node's trail. A single-node host
+        listens on no tunnel. Each question has SYNC_LOOK_S, and raises TimeoutExpired past it (_sync_recovering)."""
+        n = self.nodes[name]
+        state = sh("systemctl", "is-active", self.unit(name, "sync"), check=False, timeout=SYNC_LOOK_S).stdout.strip()
+        if state != "active":                         # "activating": its unit waits out RestartSec= and starts it again
+            return "%s's sync is not running after its broker restart (its unit is %s)" % (name, state or "unknown"), state in ("inactive", "failed")
+        site = json.loads((n.dir / "etc" / "site.json").read_text())
+        if site["service_mesh"] is not None:
+            listening = n.in_ns("ss", "-Hltn", check=False, timeout=SYNC_LOOK_S).stdout.split()
+            missing = [str(port) for port in (site["boot_mesh"]["unlock_port"], site["service_mesh"]["sync_port"])
+                       if not any(word.endswith(":%d" % port) for word in listening)]
+            if missing:
+                return "%s's sync is not listening on tcp %s after its broker restart" % (name, " and ".join(missing)), False
+        try:
+            finished = (n.state / "heartbeat-watch.json").stat().st_mtime
+        except OSError:
+            finished = 0
+        if finished <= since:
+            return "%s's sync has finished no round since its broker restart" % name, False
+        # asked last: a process started before that round is the one that listened above and finished it, as only one runs at a
+        # time. The next starts RestartSec= (5 s) after the last ended, far more than the two clocks' reads differ by
+        began = process_began(self.unit(name, "sync"))
+        if began is None:
+            return "when %s's sync was started cannot be read, so its last round may be another process's" % name, False
+        if finished <= began:
+            return "%s's sync has finished no round since it was started again, after its broker restart" % name, False
+        return None
+
+    def _sync_lost(self, name, since, started, why):
+        """A sync that did not come back: said once for each broker restart, and kept for close (abrmd_report). Not one the
+        fixture has not started yet, or is stopping: `started` is the start() it belongs to (_sync_expected), taken before its
+        unit was looked at, and stop() ends that before it stops the unit. Nor one whose refusal the scenario is there to see
+        (expect_restarts)."""
+        if name in self.__dict__.get("_restarts_expected", {}):
+            return
+        with self._abrmd_guard():
+            lost = self.__dict__.setdefault("abrmd_sync_lost", {})
+            if (name, since) in lost or started is None or self.__dict__.get("_sync_expected", {}).get(name) != started:
+                return
+            lost[(name, since)] = why
+        print("e2e3: FAIL %s: its sync was lost to the restart, and answers no peer" % why, flush=True)
+
+    def _sync_loss_kept(self, name):
+        """Why node `name`'s sync was lost to a broker restart, whichever one and whatever came after it (a power cycle, another
+        restart, a sync that serves again); None when none was. The run fails for it at close."""
+        with self._abrmd_guard():
+            return next((why for (node_id, _), why in self.__dict__.get("abrmd_sync_lost", {}).items() if node_id == name), None)
+
+    def _await_peer_syncs(self, name, peers, what):
+        """regalia-kms-b4l: `what` on node `name` asks `peers`, and no other node: one it never asks can neither delay nor refuse
+        it. A peer whose broker died and is not replaced yet, or whose sync is still coming back, is waited for, up to
+        ABRMD_AWAIT_S and sync_recovery_s(). One whose broker was given up, that does not serve by then, or whose sync was
+        ever lost (_sync_loss_kept) refuses `what` with that reason, instead of leaving it to fail for want of a peer the
+        scenario believes is up. A peer's admission is not waited for: a lone survivor's lease waits for the very nodes it
+        unlocks."""
+        for peer in peers:
+            deadline = time.monotonic() + ABRMD_AWAIT_S + self.sync_recovery_s()
+            while True:
+                # the broker first: its replacement is in place only once the recovery is pending (supervise_abrmd), so a death
+                # not seen here is one that _sync_recovering sees
+                dead = self.abrmd_death(peer) if "sync" in self._runs(peer) else None
+                why = dead or self._sync_recovering(peer)
+                lost = self._sync_loss_kept(peer)
+                if why is None and lost is None:
+                    break
+                given_up = dead and any(proc is self.nodes[peer].abrmd for _, proc, _ in self.__dict__.get("abrmd_given_up", []))
+                if lost or given_up or time.monotonic() >= deadline:
+                    raise RecoveryPending("%s for %s: %s" % (what, name, lost or why))
+                time.sleep(ABRMD_WATCH_S)
+
+    @contextlib.contextmanager
+    def sync_down(self, name):
+        """The scenario stops node `name`'s sync itself, and starts it again (one-node's step 4): meanwhile its absence is not
+        a loss."""
+        self._judge_restarts(name, ("sync",))         # before its unit is gone, as stop() does
+        with self._abrmd_guard():
+            self.__dict__.get("_sync_expected", {}).pop(name, None)
+        try:
+            yield
+        finally:
+            with self._abrmd_guard():
+                self.__dict__.setdefault("_sync_expected", {})[name] = time.monotonic()
+
+    # ---- regalia-kms-b4l: what systemd restarted without a word ----
+
+    def expect_restarts(self, name, why):
+        """The scenario is about to make node `name`'s services refuse and be restarted by their units, for the reason `why`:
+        until its next stop() that is neither an unexpected restart (_judge_restarts) nor a sync lost to a broker restart."""
+        self.__dict__.setdefault("_restarts_expected", {})[name] = why
+
+    def _judge_restarts(self, name, services=("sync", "admission")):
+        """How often systemd restarted node `name`'s sync and admission, read before they are stopped (the units are --collect:
+        nothing remembers it afterwards), and said. As on a host, their units start them again whatever ended them, so the
+        run no longer fails for want of them: a restart is a FAILURE (kept for abrmd_report) unless the node's tpm2-abrmd
+        died since its start, or the scenario said it expects one (expect_restarts). So is a count that cannot be read."""
+        runs, counts = self._runs(name), {}
+        for service in services:
+            if service in runs:
+                said = sh("systemctl", "show", self.unit(name, service), "-p", "NRestarts", check=False).stdout.strip()
+                found = re.fullmatch(r"NRestarts=([0-9]+)", said)
+                counts[service] = int(found.group(1)) if found else None
+        if not counts:
+            return
+        expected = self.__dict__.get("_restarts_expected", {}).get(name)
+        died = self._abrmd_deaths_of(name) > self.__dict__.get("_deaths_at_start", {}).get(name, 0) or self.abrmd_death(name) is not None
+        why = "expected: %s" % expected if expected else "its tpm2-abrmd died" if died else "its tpm2-abrmd did not die"
+        print("e2e3: %s stops; restarted by systemd since their start: %s (%s)"
+              % (name, ", ".join("%s %s" % (service, "unknown" if count is None else count) for service, count in counts.items()), why), flush=True)
+        if expected or died:
+            return
+        for service, count in counts.items():
+            if count != 0:
+                what = "%s's %s %s" % (name, service, "restarts could not be read" if count is None else
+                                       "was restarted %d time(s) by systemd, and %s's tpm2-abrmd did not die: it ended by itself" % (count, name))
+                self.__dict__.setdefault("unexpected_restarts", []).append(what)
+                print("e2e3: FAIL " + what, flush=True)
 
     def abrmd_report(self, say=print):
         """At close: every fixture tpm2-abrmd death of the scenario said again, with its evidence. Raises, so the run fails
         whatever its checks said, when any daemon was given up (past the bound, a restart that did not answer, a supervisor
-        that failed) or a node running admission never had its recovery counted (no fresh admission since its restart,
-        nor a power cycle: lease() and fresh() said None for it meanwhile, which no check may take for the real answer)."""
+        that failed), a node running admission or sync never had its recovery counted (no fresh admission since its restart,
+        or a sync that does not serve, nor a power cycle: lease() and fresh() answered nothing for it meanwhile), a node's
+        sync was lost to a restart, even when a later power cycle brought it back, or a service was restarted with no
+        daemon's death to explain it (_judge_restarts)."""
         evidence = self.__dict__.get("abrmd_evidence", [])
         given_up = self.__dict__.get("abrmd_given_up", [])
         gated = self.__dict__.get("abrmd_gated_answers", [])
-        if not evidence and not given_up and not gated:
+        restarted = self.__dict__.get("unexpected_restarts", [])
+        if not evidence and not given_up and not gated and not restarted:
             say("e2e3: no fixture tpm2-abrmd died in this scenario")
             return
         per_node = {name: self._abrmd_deaths_of(name) for name in self.nodes}
@@ -1504,22 +1714,28 @@ class Cluster:
             say("e2e3:   %s" % json.dumps({k: v for k, v in e.items() if k != "death"}, sort_keys=True))
         if self.__dict__.get("abrmd_gated_reads"):
             say("e2e3: reads refused while a recovery was pending (RecoveryPending): %s" % json.dumps(self.abrmd_gated_reads, sort_keys=True))
-        never = sorted(self.__dict__.get("_abrmd_pending", {}))
-        for name in never:                            # it ran admission, and none came after the restart: a check that read
-            say("e2e3: FAIL %s's recovery from its tpm2-abrmd restart was never counted: no fresh admission since" % name)
-        failures = ["%s: %s" % (name, why) for name, _, why in given_up] + ["%s: recovery never counted (no fresh admission)" % name for name in never] \
-            + ["%s: %s answered while its recovery was pending (gated)" % (name, what) for name, what in gated]
+        waits = self.__dict__.get("_abrmd_waits", {})
+        never = {name: waits.get(name, "no fresh admission") for name in sorted(self.__dict__.get("_abrmd_pending", {}))}
+        for name, why in never.items():               # its recovery did not complete after the restart
+            say("e2e3: FAIL %s's recovery from its tpm2-abrmd restart was never counted: %s" % (name, why))
+        failures = ["%s: %s" % (name, why) for name, _, why in given_up] + ["%s: recovery never counted (%s)" % kv for kv in never.items()] \
+            + ["%s: %s" % (name, why) for (name, _), why in self.__dict__.get("abrmd_sync_lost", {}).items()] \
+            + ["%s: %s answered while its recovery was pending (gated)" % (name, what) for name, what in gated] + restarted
         if failures:
             raise RuntimeError("fixture tpm2-abrmd supervision failed (regalia-q84): %s" % " || ".join(failures))
 
     def _abrmd_power_off(self, n):
         """power_cycle's stop of the node's daemon, and the end of any recovery it had pending (a new boot, a new daemon),
         both under the guard (review F3 on #800): a supervisor restart in flight finishes before, never between them, so
-        its pending entry cannot outlive the power cycle and fail the run as a recovery never counted."""
+        its pending entry cannot outlive the power cycle and fail the run as a recovery never counted. A sync already lost
+        (stop() looked once more) stays a failure, and is said here."""
         with self._abrmd_guard():
             self._abrmd_down(n)
-            if self.__dict__.get("_abrmd_pending", {}).pop(n.name, None) is not None:
-                print("e2e3: %s powered off before a fresh admission counted its recovery from a tpm2-abrmd restart" % n.name, flush=True)
+            since = self.__dict__.get("_abrmd_pending", {}).pop(n.name, None)
+            if since is not None:
+                lost = self.__dict__.get("abrmd_sync_lost", {}).get((n.name, since))
+                print("e2e3: %s powered off before a fresh admission counted its recovery from a tpm2-abrmd restart%s"
+                      % (n.name, "" if lost is None else ": its sync was lost, which still fails the run (%s)" % lost), flush=True)
 
     def _abrmd_down(self, n, bus=False):
         """The node's tpm2-abrmd stopped (before its TPM is), and with `bus` its dbus-daemon too (close). A daemon that had
@@ -2007,7 +2223,7 @@ class Cluster:
         cfg = dict(example, pcrs=self.attested(example["pcrs"]), node_id=n.name, site=str(n.dir / "etc" / "site.json"), root_key=hbt.pub(hbt.ROOT), tcti=abrmd_tcti(n.name),
                    state_dir=str(n.state), admission_dir=str(n.admission), run_dir=str(n.run), admission_log_dir=str(n.admission_log),
                    wg_service_key=str(n.dir / "etc" / "wg-service.key"), measurements=str(n.dir / "etc" / "measurements.json"),
-                   time_servers=["nts1.e2e3.invalid", "nts2.e2e3.invalid"], pull_interval=10,
+                   time_servers=["nts1.e2e3.invalid", "nts2.e2e3.invalid"], pull_interval=PULL_INTERVAL_S,
                    beat_interval_s=heartbeat.MIN_INTERVAL_S)    # #199: the shortest the product allows (600 s)
         _replace(n.cfg_path, json.dumps(cfg))
 
@@ -2089,15 +2305,26 @@ class Cluster:
         return "%s%s-%s" % (UNIT_PREFIX, name, service)
 
     IDENTITY = ("User", "Group", "SupplementaryGroups", "CapabilityBoundingSet", "AmbientCapabilities", "NoNewPrivileges", "UMask")
+    RESTART = ("Restart", "RestartSec", "RestartPreventExitStatus", "StartLimitIntervalSec")
 
     @staticmethod
     def identity(service):
         """The installed unit's identity settings, read from deploy/baremetal/units/regalia-<service>.service."""
+        return Cluster._installed(service, Cluster.IDENTITY)
+
+    @staticmethod
+    def restarts(service):
+        """The installed unit's restart settings, read from the same file. regalia-kms-b4l: regalia-sync exits when its TPM
+        does not answer (fail closed) and its unit starts it again; without them here, a tpm2-abrmd that died and was
+        replaced left the node answering no peer until its next power cycle."""
+        return Cluster._installed(service, Cluster.RESTART)
+
+    @staticmethod
+    def _installed(service, keys):
         parser = configparser.ConfigParser(strict=False, interpolation=None, delimiters=("=",))
         parser.optionxform = str
         parser.read(ROOT / "deploy" / "baremetal" / "units" / ("regalia-%s.service" % service))
-        unit = parser["Service"]
-        return {key: unit[key] for key in Cluster.IDENTITY if key in unit}
+        return {key: parser[section][key] for section in ("Unit", "Service") for key in keys if key in parser[section]}
 
     def properties(self, name, service):
         """systemd-run -p for one service of one member: its namespace, the installed unit's identity, and no view
@@ -2133,6 +2360,7 @@ class Cluster:
         self._authtime_resume(name)                   # its writer runs again once it is booted (halted at power-off)
         with self._abrmd_guard():                     # regalia-q84 (CodeRabbit on #800): a restart from here on is gated as if
             self.__dict__.setdefault("_abrmd_starting", {})[name] = tuple(services)   # these ran (self.services is set below)
+            self.__dict__.setdefault("_deaths_at_start", {}).setdefault(name, self._abrmd_deaths_of(name))   # until stop() (_judge_restarts)
         if "sync" in services:                        # its path unit FIRST, as paths.target precedes the services on a host:
             self._esp_watch(n)                        # sync publishes at once, and a change before the watch is missed
         for service in services:
@@ -2149,6 +2377,8 @@ class Cluster:
         with self._abrmd_guard():
             self.services[name] = tuple(dict.fromkeys(self.services[name] + tuple(services)))   # stop() clears it
             self.__dict__.get("_abrmd_starting", {}).pop(name, None)
+            if "sync" in services:                    # from here until stop(), its sync runs, or something is wrong (_sync_lost)
+                self.__dict__.setdefault("_sync_expected", {})[name] = time.monotonic()
         if self.audit and name in self.nodes:         # the node's trail shippers run with it, as regalia-audit-ship@ does
             self._ship_start(name)
         if "sync" in services:
@@ -2274,12 +2504,11 @@ class Cluster:
     def _esp_watch(self, n):
         """#66 B3: regalia-esp-advance.path's stand-in, at every new published chain: the chain to the node's ESP, then
         the TPM anchor. A run that fails is in its journal; anchored() says where the anchor is."""
-        # retried on failure as the installed unit is (Restart=on-failure, StartLimitIntervalSec=0): a transient TPM error on
-        # the shared software TPM must not leave the anchor behind until the next chain, as it would not on a host. 2 s
-        # here, where the unit waits 15 s, so the fixture's 60 s wait for the anchor holds several retries
-        self._run(n, "esp-advance", unit=self.unit(n.name, "esp-watch"), args=self._esp_args(n),
-                  extra=["--path-property=PathChanged=%s" % (n.state / node.PUBLISHED), "-p", "Type=oneshot",
-                         "-p", "Restart=on-failure", "-p", "RestartSec=2s", "-p", "StartLimitIntervalSec=0"])
+        # retried on failure as the installed unit is (_run): a transient TPM error on the shared software TPM must not
+        # leave the anchor behind until the next chain, as it would not on a host. 2 s here, where the unit waits 15 s, so
+        # the fixture's 60 s wait for the anchor holds several retries
+        self._run(n, "esp-advance", unit=self.unit(n.name, "esp-watch"), args=self._esp_args(n), restart={"RestartSec": "2s"},
+                  extra=["--path-property=PathChanged=%s" % (n.state / node.PUBLISHED), "-p", "Type=oneshot"])
 
     def _esp_advance(self, n):
         """regalia-esp-advance's run at start (its unit is WantedBy=multi-user.target), once sync has published: the path
@@ -2315,12 +2544,18 @@ class Cluster:
         path = self.esp(name) / "EFI" / "regalia" / "membership.json"
         return membership.load(path.read_bytes(), membership.MAX_CHAIN_BYTES)[-1]["manifest"]["epoch"] if path.exists() else None
 
-    def _run(self, n, service, oneshot=False, unit=None, extra=(), args=()):
+    def _run(self, n, service, oneshot=False, unit=None, extra=(), args=(), restart=()):
+        """One of the node's services as a transient unit. `oneshot`: run once and waited for. Any other stays, or is
+        triggered later (`unit` and `extra`: a path unit's), and restarts as its installed unit does; `restart` names the
+        settings the fixture gives another value on purpose."""
         argv = ["systemd-run", "--unit", unit or self.unit(n.name, service), "--collect"] + list(extra)
         for prop in self.properties(n.name, service):
             argv += ["-p", prop]
         if oneshot:
             argv += ["--wait", "-p", "Type=oneshot"]
+        else:
+            for setting in dict(self.restarts(service), **dict(restart)).items():
+                argv += ["-p", "%s=%s" % setting]
         done = sh(*(argv + ["/usr/bin/python3", "-Es", "-m", "deploy.baremetal.node", "--config", str(n.cfg_path), service] + list(args)), check=False)
         if done.returncode != 0:                      # what the unit itself said: a oneshot's own output is in its journal
             said = sh("journalctl", "-u", unit or self.unit(n.name, service), "-n", "30", "--no-pager", "-o", "cat", check=False).stdout
@@ -2502,6 +2737,10 @@ class Cluster:
         emptied (tmpfs on a host), its tunnels gone, its TPM through the power loss (power_cycle) and its time no
         longer authenticated until it starts again. power=None: the services only, as a crash."""
         n = self.member(name)
+        self._sync_recovering(name)                   # a sync already lost to a broker restart is named before it is stopped
+        with self._abrmd_guard():
+            self.__dict__.get("_sync_expected", {}).pop(name, None)       # before any unit: the supervisor's look runs beside this
+        self._judge_restarts(name)                    # while its units are there to be asked
         for unit in [self.unit(name, s) for s in ("admission", "sync", "wg-apply")] + \
                 [self.unit(name, w) + t for w in ("wg-watch", "esp-watch") for t in (".path", ".service")] + \
                 [self.unit(name, "ship-" + trail) for trail in self._node_trails(name)]:
@@ -2509,7 +2748,8 @@ class Cluster:
             sh("systemctl", "reset-failed", unit, check=False)
         with self._abrmd_guard():
             self.services[name] = ()
-            self.__dict__.get("_abrmd_starting", {}).pop(name, None)   # a start() that raised leaves its mark: cleared here
+            for until_now in ("_abrmd_starting", "_deaths_at_start", "_restarts_expected"):   # a start() that raised leaves its mark: cleared here
+                self.__dict__.get(until_now, {}).pop(name, None)
         if os.path.exists("/dev/mapper/e2e3-" + name):
             sh("cryptsetup", "close", "e2e3-" + name, check=False)
         if power:
@@ -2750,13 +2990,15 @@ class Cluster:
         with self.tpm_of(name):
             manifest = self.node(name).store().load()      # the chain the node holds: its initrd's credentials say the same
         site = sitecfg.load(str(n.dir / "etc" / "site.json"))
+        boot = unlock.boot_config(manifest, name, self.devices[name], self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
+        # the peers its client will ask, by the manifest it HOLDS, not the cluster's newest (a single-node host's owner is no node)
+        self._await_peer_syncs(name, [pin["node_id"] for pin in boot["peers"] if pin["node_id"] in self.nodes], "unlock()")
         n.in_ns("ip", "link", "add", "wg-boot", "type", "wireguard")
         n.in_ns("wg", "setconf", "wg-boot", "/dev/stdin", input=bootnet.with_key(bootnet.boot_wg_conf(site, manifest), self.keys[name]["boot"][0]))
         n.in_ns("wg", "set", "wg-boot", "listen-port", str(site["boot_mesh"]["listen_port"]))
         n.in_ns("ip", "address", "add", "%s/%d" % (n.boot_address, site["boot_mesh"]["prefix"]), "dev", "wg-boot")
         n.in_ns("ip", "link", "set", "wg-boot", "up")
         config = n.dir / "unlock.json"
-        boot = unlock.boot_config(manifest, name, self.devices[name], self.attested([7, 11]), bootnet.unlock_endpoints(site, manifest))
         config.write_text(json.dumps(boot))
         creds = n.dir / "creds"
         shutil.rmtree(creds, True)
@@ -2828,7 +3070,7 @@ class Cluster:
 
     def lease(self, name):
         """The node's admission file, if it holds a lease that has not run out: {epoch, ...}; else None. regalia-q84: while
-        its recovery from a tpm2-abrmd restart waits for a fresh admission (recovery_pending), neither: RecoveryPending is
+        its recovery from a tpm2-abrmd restart is not complete (recovery_pending), neither: RecoveryPending is
         raised, so no check, positive or negative, takes the gate for the node's real answer."""
         ticket = self._abrmd_ticket(name)
         if not ticket[1]:
@@ -2842,7 +3084,8 @@ class Cluster:
         """A read of node `name` refused by the recovery gate: counted (for the report) and returned as RecoveryPending."""
         self.__dict__.setdefault("abrmd_gated_reads", {}).setdefault(name, 0)
         self.abrmd_gated_reads[name] += 1
-        return RecoveryPending("%s for %s: its recovery from a tpm2-abrmd restart waits for a fresh admission" % (what, name))
+        return RecoveryPending("%s for %s: its recovery from a tpm2-abrmd restart is not complete: %s"
+                               % (what, name, self.__dict__.get("_abrmd_waits", {}).get(name, "no fresh admission")))
 
     def _lease_document(self, name):
         from deploy.baremetal import admission
@@ -3268,17 +3511,20 @@ class Cluster:
     def _ship_start(self, name):
         """regalia-audit-ship for each of the node's own trails, with regalia-audit-ship@<trail>'s identity: its own user, the
         trail's reader group and nothing else (the shipped drop-ins, #286), no capability, a read-only system but for its
-        head files; one stream per node, e2e3-<node>.<trail>. (Not its whole sandbox, nor its metrics file:
-        e2e/audit-ship-systemd.py runs the shipped unit itself.)"""
+        head files; one stream per node, e2e3-<node>.<trail>. It restarts as that unit does: not after exit 3, a trail that
+        no longer holds what was committed. (Not its whole sandbox, nor its metrics file: e2e/audit-ship-systemd.py runs
+        the shipped unit itself.)"""
         d = self.audit_dir
+        restart = [word for setting in self.restarts("audit-ship@").items() for word in ("-p", "%s=%s" % setting)]
         self._trail_groups(name)
         for trail in self._node_trails(name):
             unit = self.unit(name, "ship-" + trail)
             if sh("systemctl", "is-active", unit, check=False).stdout.strip() == "active":
                 continue
+            sh("systemctl", "stop", unit, check=False)     # one that failed and waits out its RestartSec= is started now
             sh("systemctl", "reset-failed", unit, check=False)
             sh("systemd-run", "--unit", unit, "--collect", "-p", "User=regalia-audit-ship", "-p", "SupplementaryGroups=" + self._trail_group(trail),
-               "-p", "CapabilityBoundingSet=", "-p", "NoNewPrivileges=yes", "-p", "ProtectSystem=strict",
+               *restart, "-p", "CapabilityBoundingSet=", "-p", "NoNewPrivileges=yes", "-p", "ProtectSystem=strict",
                "-p", "ReadWritePaths=%s" % (d / "heads"),
                str(self.audit_bin / "regalia-audit-ship"), "-trail", trail, "-path", str(self._trail_path(name, trail)),
                "-collector", "https://127.0.0.1:%d" % COLLECTOR_PORT, "-site", "e2e3-" + name,

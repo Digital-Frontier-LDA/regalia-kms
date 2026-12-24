@@ -81,8 +81,8 @@ def may_unlock(manifest, peer_id, requester_id, session_id, evidence, attester, 
 
 def identities(node):
     """Every value that identifies a node's hardware: its TPM names, its WireGuard keys, its SSH host key
-    (schema v2), its TPM signing key (v4, by its hex), its HSM serials."""
-    return {membership.identity_value(node, k) for k in membership.identity_keys(node)} | {"hsm:" + s for s in node["hsm_serials"]}
+    (schema v2), its TPM signing key (v4, by its hex), its root volume's UUID and key digest (v6), its HSM serials."""
+    return {value for _, value in membership.identity_values(node)} | {"hsm:" + s for s in node["hsm_serials"]}
 
 
 def check_replacement(current, candidate, old_id, new_id):

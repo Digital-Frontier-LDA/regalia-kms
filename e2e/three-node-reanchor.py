@@ -214,6 +214,7 @@ def scenario(cluster, work):
     # before it applies a chain), and the fixture's start raises on a oneshot that fails: on a host that is a failed unit
     # and the boot goes on, so the refusal is taken here, and must be the anchor's
     reason = "not defined" if "not defined" in (said or "") else (said or "")[:40]
+    cluster.expect_restarts(b, "its sync refuses a membership whose epoch counter is gone from its TPM")     # every 5 s, as on a host
     try:
         cluster.start(b, SERVICES)
         refused_at_start = None

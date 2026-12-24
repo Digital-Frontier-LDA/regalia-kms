@@ -51,7 +51,7 @@ Commissioning has two halves:
 | AC power recovery ("Automatic Power-On") | **Restore last state / always on** | attested: `ac_power_recovery` |
 | Power supplies | both fitted, on **A and B feeds** where the datacenter offers them | attested: `redundant_power_supplies` |
 | Chassis intrusion | the detection kit **fitted and armed** (it is optional on Gen9: check) | attested: `chassis_intrusion_armed` |
-| iLO 4 | default password changed; on an **isolated management network**, or disabled | attested: `ilo_isolated_or_disabled` |
+| iLO 4 | default password changed; **enabled**, on a **dedicated out-of-band network**, never the service network (2a, below) | attested: `ilo_isolated_or_disabled`, which still accepts a disabled iLO: that the iLO is enabled is checked by hand |
 | Internal USB port | the **Nitrokey HSM 2** goes here, inside the chassis | measured: `hsm_token_attached` (USB 20a0:4230 in sysfs; path pinned in the evidence) |
 
 **Our certificate in db (kms#543).** Nothing boots through a shim: `install-host.sh` makes the firmware
@@ -66,13 +66,66 @@ still refused). So:
   db, enrol a signature; the menu path is HPE's documentation and has NOT yet been walked on a host).
   iLO 4's Redfish SecureBoot resource only resets or clears keys, so this is a console step, once per host.
 - **Before the first seal:** a db change moves PCR 7, which the PINs and the disk paths are bound to
-  (section 4). The order is install-host, then db, then reboot, then the evidence and the seals.
+  (section 4). The order is install-host (its set: section 10), then db, then reboot, then the evidence and the seals.
 - **Record it** as `host.secure_boot_cert_sha256`: the signed image record's
   `signed.secure_boot_cert_sha256` (the SHA-256 of the certificate's DER). The probe reads db
   (efivarfs) and fails unless an X.509 entry has that digest; a db that does not parse fails too.
 
 Rotating the Secure Boot signing key is then a console visit per host. Owning PK and KEK too would make it
 an authenticated update from the OS, at the cost of a key ceremony; it is not part of this step.
+
+## 2a. Break-glass: the console, on site or through the iLO
+
+Break-glass is an operator working on a host by hand because the normal paths do not work: a recovery
+key at the disk prompt, a membership recovery, a re-anchor. A production host runs **no sshd**, so it
+has two ways in, and both are its console:
+
+| Way in | What it needs | Available when |
+|---|---|---|
+| **Physical console** | a person at the server, with a screen and a keyboard | always |
+| **iLO virtual serial console** | the out-of-band network and the iLO credentials, which the owner holds | the iLO is reachable |
+
+The rules (the owner decided):
+
+- **An enabled iLO is mandatory at every production site.** A site whose iLO is disabled or unreachable has
+  on-site-only break-glass: nobody can work on that host, or reset it (KERNEL-UPDATE.md, step 3.6), without
+  travelling to it. That is a fault to repair, not a posture to choose.
+- **The iLO is on a dedicated out-of-band network only**, never the service network: whoever holds its
+  console holds the host's. Its address and firewall rules are in
+  [THREE-SITE-THREAT-MODEL.md](../../THREE-SITE-THREAT-MODEL.md#break-glass-access).
+- **The console's shell needs the same strong local authentication as the disk unlock**: the owner's card, or
+  an equivalent. Never a password-only root login, over the virtual serial console above all.
+- **The owner holds the production iLO credentials**, encrypted with SOPS, never on a host. No automated agent
+  holds or uses them.
+- **Every console and iLO session is logged to the audit collector**, the iLO's by forwarding its event log.
+- **Break-glass is the one exception to "no manual change in production".** It is used only when the automated
+  path cannot do the work, and every change it made is brought back into the infrastructure code by a pull
+  request within a stated time (still to be set).
+
+What holds this today, and what does not (what is not built is tracked in regalia-kms-fvg):
+
+- **Enforced:** a production image with an sshd is refused at build (`imagevariant.py`, run by
+  `image/build-rootfs.sh` and in CI), and CI refuses a production runbook or tool that names SSH as a way
+  in (`tools/no_ssh_guard.py`; its allow-list holds the exceptions, the staging-only drill runner first of all).
+- **Enforced:** the host firewall admits SSH from no zone (`firewall.py`; `network_probe.py` checks it from each zone).
+- **Measured:** the running host has no remote-shell server (`os_probe.py`, `sshd_absent`; section 3 has its limits).
+- **The older administrator-SSH design is kept as a record only:** [`SSH.md`](SSH.md), `ssh_trust.py` and
+  `sshd-regalia-kms.conf.example`. It is deployed on no production host.
+- **Enforced:** the image starts a login prompt on the physical console (`getty@tty1.service`,
+  `image/units-enabled.txt`).
+- **Attested only:** the iLO's isolation, its firmware version and its changed default password. Nothing on
+  the host can read them.
+- **Not built: a console login.** The image sets no password, so every account is locked
+  (`image/etc-inventory.txt`) and the prompt on tty1 admits nobody yet.
+- **Not built: the strong authentication** that login must have.
+- **Not built: the serial console.** The image enables no getty on a serial line, and nothing under
+  `deploy/` sets the `console=` kernel argument that would make systemd start one. Until that is built and
+  shown on the hardware, the iLO path gives the firmware's screens and not a shell.
+- **Not built: the session audit.** Neither console sessions nor the iLO's event log reach the audit collector.
+- **Not built: a check that a break-glass change was brought back** into the infrastructure code.
+
+A login at each console, and its session at the audit collector, are part of the hardware acceptance
+(docs/design/single-node.md, slice dx7.13).
 
 ## 3. Operating system (Debian 13)
 
@@ -196,8 +249,9 @@ an authenticated update from the OS, at the cost of a key ceremony; it is not pa
   running main process. It needs two users, neither root, with different uids and different primary groups. Each
   process's uids must be its own user's, and neither process may hold the other's primary group.
 - **No SSH** (q-20: ABSENT, ruled under owner delegation 2026-11-25; regalia-kms-r1s.12). A production KMS
-  host runs no sshd: the image ships none (`image/packages.txt`), the host firewall admits SSH from no zone, and
-  administration goes through the console or the iLO and the owner-run flows (`SSH.md`). Measured: `sshd_absent`.
+  host runs no sshd: the image ships none (`image/packages.txt`), a build that has one is refused
+  (`imagevariant.py`), the host firewall admits SSH from no zone, and administration goes through the console or
+  the iLO (2a) and the owner-run flows (`SSH.md`). Measured: `sshd_absent`.
   It fails on a remote-shell server binary at a known path or on `PATH`, on a remote-shell server package in the
   package database, on a `/usr` that is not the verity-verified one — the one mount there, of the whole filesystem,
   read-only, on the device number device-mapper's own `usr` carries (the `dev` file of the one `/sys/class/block/dm-*/`
@@ -935,7 +989,7 @@ the client are on the console with no kernel argument. It is not secret. When a 
   (regalia-kms-bcw); a failed or missing mount still fails it at setup, by the document's path.
   - Seen as `RegaliaSiteMismatch` (`regalia_site_check_ok == 0`: it ran and refused) or
     `RegaliaSiteCheckMetricsMissing` (no `site-check.prom` since boot: it never ran). Both are `warning` for now.
-  - **Recovering a refused node**, at its console or the iLO's (the tunnels are down, the host is not; a production
+  - **Recovering a refused node**, at its console or the iLO's (2a; the tunnels are down, the host is not; a production
     host has no sshd, q-20):
     `journalctl -u regalia-site-check` names the differing keys and both files. After a move, the ESP's
     document is the new site's: replace `/etc/regalia`'s site configuration with the new site's (the move
@@ -2132,3 +2186,40 @@ node into the approved staging UKI. In a second owner terminal, check for a rece
 `sudo wg show wg-test-owner latest-handshakes`. The node's first owner-assisted quote must match the
 full enrolled ESP. Epoch 2 refuses the site-only PCR 12. Once the console shows the disk opened and the
 boot is complete, stop the owner listener and remove the dedicated TEST interface.
+
+## 10. A production install set and its marker
+
+`deploy/baremetal/image/install-host.sh` installs five files (`usr.erofs`, `usr.verity`, `rootfs-build.json`,
+`NAME.efi`, `NAME.signed.json`) and requires a sixth, the set's marker (`--manifest`), which says what the set is
+and lists the five files' SHA-256. The staging build writes its own marker (`TEST-manifest.json`, STAGING-RUN.md).
+
+**The signing step writes a production set's marker.** On the signing machine, give `uki.py sign`
+(KERNEL-UPDATE.md, step 1.3) the two /usr images beside their record: `--usr-record rootfs-build.json
+--usr usr.erofs --usr-verity usr.verity`. It then also writes `NAME.manifest.json`: `"test_only": false`,
+`"variant": "production"`, and the five digests, taken from the files it was given and the two it signed. The
+marker holds nothing else, and no key material. Never write one by hand.
+
+- **It refuses, before any key is used,** a certificate that says TEST, a command line that carries
+  `regalia.staging`, a /usr record that does not say `production`, and a /usr image that is not the one the record names.
+  The command line is the one the image is built with: build records that state another one, or other sections than the
+  built image has, are refused too.
+- **Give both options at the first signing.** Without them the image is signed, no marker is written, and `sign` still
+  exits 0: only a NOTE on stderr says so. Never install a set without the signer's own marker; the installer takes no
+  production set without one. A marker then needs another signing, with another `--out`.
+- **Keep the five files' names.** The marker lists them by name, and the installer refuses a file it cannot find there.
+
+Then, on the host, without `--staging`:
+
+```bash
+sudo deploy/baremetal/image/install-host.sh --disk /dev/sdX --usr usr.erofs --usr-verity usr.verity \
+    --rootfs-record rootfs-build.json --uki NAME.efi --uki-record NAME.signed.json \
+    --manifest NAME.manifest.json --out DIR
+```
+
+**What the marker does not show:** it is signed by nothing. It says the five files belong together and are a
+production set, not that the ceremony made them. **Someone who can replace the five files can also write a marker that
+matches them.** The two records are signed by nothing either, so they can make those say `production` and leave
+`regalia.staging` out, and the installer accepts the set: its checks catch a mixed-up set, not a forged one. The check
+against a forged set is yours: compare the root hash and the UKI digest the installer prints with the ceremony's own
+record, not with a file that came with the set, before typing the disk's serial. If either differs, stop. Which
+root-committed document should name both the /usr image and the UKI is still open (#61, open question 1).
