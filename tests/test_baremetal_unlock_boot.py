@@ -565,6 +565,20 @@ def kms_unit(said):
     return {"dropins": [p for p in found.group(1).split(",") if p], "credentials": found.group(2)} if found else None
 
 
+def kms_serving(said):
+    """The REGALIA-E2E-KMS lines (regalia-kms-srke.1) as {"state", "restarts", "listen", "probe", "denied"}, or None:
+    the daemon that read its configuration through /etc's link to /var, still running after it bound - its unit's
+    state (a refused configuration read leaves it in a restart loop, never "running"), its restart count (NRestarts),
+    the listener it holds (ss), its live health endpoint's answer, and the boot journal's AppArmor DENIED lines for
+    the profile (the report's own grep, as it reads the journal for the exporter's journal line)."""
+    main = re.search(r"REGALIA-E2E-KMS state=(\S+) restarts=(\S+) listen=(\S+) probe=(.*)", said)
+    if not main:
+        return None
+    denied = re.search(r"REGALIA-E2E-KMS denied=(\S+)", said)
+    return {"state": main.group(1), "restarts": main.group(2), "listen": main.group(3),
+            "probe": main.group(4).rstrip("\r\n "), "denied": denied.group(1) if denied else ""}
+
+
 def machine(said):
     """The REGALIA-E2E-MACHINE line as {"id", "kept", "first-boot", "etc-links"}, or None."""
     found = re.search(r"REGALIA-E2E-MACHINE id=(\S+) kept=(\S+) first-boot=(\S+) etc-links=(\d+)", said)
@@ -1000,6 +1014,122 @@ class VerityReport(unittest.TestCase):
         self.assertIn("ok", exporter_probes(plaintext)["missing"], "an unauthenticated client got metrics")
         self.assertIn("ok", exporter_probes(plaintext)["plaintext"], "plaintext was accepted")
         self.assertEqual(exporter_probes("nothing"), {})
+
+    def test_the_kms_serving_lines(self):
+        """regalia-kms-srke.1: the KMS's serving lines, as e2e-report writes them. The green shape is the daemon
+        that read its configuration through /etc's link to /var: still running (not in a restart loop) with zero
+        restarts, its listener bound, its live health endpoint answering, and the boot journal's AppArmor lines
+        for the profile empty. The red shape is the same boot with the profile's /var grant removed: the
+        configuration read is refused, the unit is activating/auto-restart with restarts recorded, nothing is
+        bound, the endpoint is unreachable, and the journal holds the DENIED lines."""
+        green = ("REGALIA-E2E-KMS state=active/running restarts=0 listen=127.0.0.1:8443 probe=ok 200 {\"status\":\"ok\"}\n"
+                 "REGALIA-E2E-KMS denied=0\n")
+        self.assertEqual(kms_serving(green), {"state": "active/running", "restarts": "0",
+                                              "listen": "127.0.0.1:8443", "probe": "ok 200 {\"status\":\"ok\"}",
+                                              "denied": "0"})
+        red = ("REGALIA-E2E-KMS state=activating/auto-restart restarts=1 listen=none probe=refused no-listener\n"
+               "REGALIA-E2E-KMS denied=2\n")
+        self.assertEqual(kms_serving(red), {"state": "activating/auto-restart", "restarts": "1",
+                                            "listen": "none", "probe": "refused no-listener", "denied": "2"})
+        # the KMSUNIT line is another report with the same prefix: it is not a serving line
+        self.assertIsNone(kms_serving(self.SAID))
+        self.assertIsNone(kms_serving("nothing"))
+
+
+class KmsConfigStaging(unittest.TestCase):
+    """regalia-kms-srke.1: the minimal VALID KMS configuration the verity enrolment boot stages, and the shape of
+    the e2e-enrol and e2e-report lines around it, judged on the repository's own files (no guest, no root)."""
+
+    def test_the_staged_config_is_the_daemon_s_minimal_valid_set(self):
+        cfg = json.loads(OnQemuVerity.KMS_CONFIG)
+        # strict JSON as the daemon decodes it (DisallowUnknownFields): the field set is exactly the three the
+        # minimal daemon names - a loopback listener, its custody manifest, the site
+        self.assertEqual(sorted(cfg), ["listen_address", "registry_path", "site"])
+        self.assertEqual(cfg["listen_address"], OnQemuVerity.KMS_LISTEN)
+        host, _, port = cfg["listen_address"].rpartition(":")
+        self.assertEqual((host, port), ("127.0.0.1", "8443"), "a non-loopback listener would need the mutual TLS block")
+        # the daemon's identifier rule (registry.Load refuses a site that is not a lowercase identifier)
+        self.assertRegex(cfg["site"], r"^[a-z0-9][a-z0-9-]{2,62}$")
+        # the /etc name, the link's name: the daemon is confined to the profile's layout (/etc/regalia-kms), and
+        # the file lands on /var under the link (00-regalia-etc.tmpfiles.conf)
+        self.assertTrue(cfg["registry_path"].startswith("/etc/regalia-kms/"), cfg["registry_path"])
+        self.assertFalse(cfg["registry_path"].startswith("/var/"), "the /var name is the writer's, not the daemon's")
+
+    def test_the_staged_manifest_is_what_the_config_names(self):
+        cfg = json.loads(OnQemuVerity.KMS_CONFIG)
+        man = json.loads(OnQemuVerity.KMS_MANIFEST)
+        self.assertEqual((man["schema_version"], bool(man["manifest_id"]), bool(man["generated_at"])), (1, True, True))
+        self.assertEqual(len(man["objects"]), 1)
+        obj = man["objects"][0]
+        # the daemon's own enum sets (internal/registry/registry.go): a value outside them is refused at Load
+        for name, value, allowed in (("kind", obj["kind"], {"asymmetric-key", "symmetric-key", "opaque-secret", "password"}),
+                                     ("classification", obj["classification"], {"public", "internal", "confidential", "restricted", "critical"}),
+                                     ("custody", obj["custody"], {"direct-hardware", "hardware-envelope", "exception", "fido-multi-enrollment"})):
+            self.assertIn(value, allowed, (name, value))
+        for name in ("id", "purpose"):
+            self.assertRegex(obj[name], r"^[a-z0-9][a-z0-9-]{2,62}$", name)
+        self.assertEqual(obj["operations"], ["sign"],   # no seal-envelope or release-secret: the KEK block would be required
+                         "an operation that needs a usable KEK binding would refuse the manifest")
+        self.assertEqual(len(obj["bindings"]), 1)
+        binding = obj["bindings"][0]
+        self.assertEqual(binding["site"], cfg["site"], "the binding's site is the site the registry loads for")
+        self.assertRegex(binding["object_id"], r"^(?:[0-9a-f]{2}){1,64}$", "the PKCS#11 object_id rule")
+        self.assertEqual(binding["state"], "planned", "a commissioned binding would name hardware the test has none of")
+        self.assertNotIn("device_serial", binding)
+        self.assertTrue(binding["public_fingerprint"].startswith("sha256:"))
+        # the config names the manifest at the /etc link's name; e2e-enrol installs it at the /var name behind it
+        self.assertEqual(os.path.basename(cfg["registry_path"]), "manifest.json")
+
+    def test_enrol_installs_the_staged_files_at_the_var_names(self):
+        enrol = self._guest_script("e2e-enrol")
+        for disk_name, var_name in ((OnQemuVerity.KMS_CONFIG_NAME, "config.json"), (OnQemuVerity.KMS_MANIFEST_NAME, "manifest.json")):
+            # the disk's file, at its /var name, 0640 root:regalia-kms (config.Load's own rule: not group- or
+            # world-writable; the daemon runs as the regalia-kms user)
+            self.assertIn("install -D -m 0640 -o root -g regalia-kms /mnt/enrol/%s /var/lib/regalia-etc/regalia-kms/%s" % (disk_name, var_name), enrol,
+                          "e2e-enrol does not stage %s at /var/lib/regalia-etc/regalia-kms/%s" % (disk_name, var_name))
+
+    def test_the_report_says_what_started_asserts(self):
+        report = self._guest_script("e2e-report")
+        # the two lines the assertions parse, NRestarts, the probe's endpoint, the listener's port (the config's
+        # own), and the journal's AppArmor grep, as the profile's own header greps it
+        for line in ('systemctl show -P NRestarts regalia-kms.service',
+                     'echo "REGALIA-E2E-KMS state=$kms_state restarts=${kms_restarts:-none} listen=$kms_listen probe=$kms_live" > /dev/console',
+                     'echo "REGALIA-E2E-KMS denied=${kms_denied:-0}" > /dev/console',
+                     'apparmor="DENIED"',
+                     'profile="regalia-kms"',
+                     "/v1/health/live",
+                     ":8443"):
+            self.assertIn(line, report, "e2e-report lacks %r" % line)
+
+    def test_the_exporter_listener_excludes_only_the_kms_process(self):
+        """regalia-kms-srke.1: e2e-report's exporter listener measurement keeps every listening socket except
+        regalia-kms's own, identified strictly by its ss -ltnp users: process field (not by port alone), so a
+        package-default wildcard :9100 or any unexpected listener still appears."""
+        report = self._guest_script("e2e-report")
+        start = report.index('listen="$(ss -ltnp ')
+        end = report.index("\netclink=", start)
+        block = report[start:end]
+        script = "ss() { cat; }\n" + block + '\nprintf "%s\\n" "$listen"\n'
+        header = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+        kms_row = 'LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*         users:(("regalia-kms",pid=412,fd=7))\n'
+        samples = (
+            ("kms alone", header + kms_row, "none"),
+            ("kms + exporter", header + kms_row + 'LISTEN 0      4096   192.0.2.10:9100    0.0.0.0:*         users:(("prometheus-node",pid=501,fd=3))\n', "192.0.2.10:9100"),
+            ("kms + wildcard exporter", header + kms_row + 'LISTEN 0      4096   *:9100             *:*               users:(("prometheus-node",pid=501,fd=3))\n', "*:9100"),
+            ("kms + stranger on another port", header + kms_row + 'LISTEN 0      128    0.0.0.0:8080       0.0.0.0:*         users:(("stranger",pid=600,fd=4))\n', "0.0.0.0:8080"),
+            ("stranger on 8443", header + 'LISTEN 0      128    127.0.0.1:8443     0.0.0.0:*         users:(("impostor",pid=601,fd=4))\n', "127.0.0.1:8443"),
+            ("prefix process on 8443", header + 'LISTEN 0      128    127.0.0.1:8443     0.0.0.0:*         users:(("regalia-kms-fake",pid=602,fd=4))\n', "127.0.0.1:8443"),
+            ("shared socket with stranger", header + 'LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*         users:(("regalia-kms",pid=412,fd=7),("stranger",pid=603,fd=4))\n', "127.0.0.1:8443"),
+            ("unattributed socket on 8443", header + "LISTEN 0      4096   127.0.0.1:8443     0.0.0.0:*\n", "127.0.0.1:8443"),
+        )
+        for name, sample, expected in samples:
+            with self.subTest(name):
+                done = subprocess.run(["/bin/sh", "-c", script], input=sample, capture_output=True, text=True, check=True)
+                self.assertEqual(done.stdout.rstrip("\n"), expected)
+
+    def _guest_script(self, name):
+        with open(str(Path(__file__).resolve().parents[1] / "e2e" / "lib" / "boot-guest" / name)) as f:
+            return f.read()
 
 
 class HostTpmFault(unittest.TestCase):
@@ -4558,6 +4688,59 @@ class OnQemuVerity(OnQemu):
     # machine only): the production web.yml's RequireAndVerifyClientCert, as the test's scraper would meet it
     NODE_EXPORTER_TLS = None
     CHRONY = b"# the test's: two NTS servers no guest reaches (chronyd runs, and synchronises with nothing)\nserver 198.18.3.2 iburst nts\nserver 198.18.3.3 iburst nts\n"
+    # THE KMS DAEMON'S OWN FILES (regalia-kms-srke.1): a minimal VALID configuration and the custody manifest it
+    # names. "Minimal valid" is what the daemon's own checks say: config.Load (a regular file, not group- or
+    # world-writable), config.Decode (strict JSON, no unknown field), config.Validate (a loopback listener needs no
+    # TLS; registry_path and site together; no token, so no hardware block and no runtime admission) and preflight
+    # (the manifest loads for the site). The manifest is registry.Load's: one object, a PLANNED binding (no
+    # hardware, no active binding: the daemon serves its health and refuses every operation, the posture of an
+    # unconfigured host), test material only, no real keys. e2e-enrol writes them to /var/lib/regalia-etc/regalia-kms/
+    # (the /etc/regalia-kms link's target, 00-regalia-etc.tmpfiles.conf); the unit's -config reads the /etc names,
+    # and the profile's /var grant is what the enforcing boot holds
+    KMS_CONFIG_NAME = "regalia-kms-config.json"
+    KMS_MANIFEST_NAME = "regalia-kms-manifest.json"
+    KMS_LISTEN = "127.0.0.1:8443"
+    KMS_CONFIG = b"""{
+  "listen_address": "127.0.0.1:8443",
+  "registry_path": "/etc/regalia-kms/manifest.json",
+  "site": "e2e-site"
+}
+"""
+    KMS_MANIFEST = b"""{
+  "schema_version": 1,
+  "manifest_id": "verity-boot-e2e",
+  "generated_at": "2026-01-01T00:00:00Z",
+  "objects": [
+    {
+      "id": "e2e-signing-key",
+      "name": "Verity boot test key: planned, no hardware, test material only",
+      "kind": "asymmetric-key",
+      "classification": "internal",
+      "environment": "staging",
+      "owner": "e2e",
+      "purpose": "e2e-signing",
+      "custody": "direct-hardware",
+      "algorithm": "p256",
+      "operations": ["sign"],
+      "policy_id": "e2e-sign",
+      "bindings": [
+        {
+          "site": "e2e-site",
+          "backend": "nitrokey-pkcs11",
+          "device_id": "verity-e2e",
+          "object_id": "01",
+          "public_fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "state": "planned"
+        }
+      ],
+      "recovery": {"mode": "shamir-4-of-6", "authority_id": "e2e", "minimum_replicas": 2, "status": "planned"},
+      "rotation": {"maximum_age_days": 365, "last_rotated": null},
+      "migration": {"status": "planned", "source": "e2e"},
+      "verification": {"status": "planned", "last_verified": null, "evidence": "e2e"}
+    }
+  ]
+}
+"""
     # THE PER-HOST FILES (regalia-kms-r1s.8), each at its /var name (e2e-enrol writes them as an operator does): what the
     # image's gates read. The node units' gate, node.json, is NOT written: the guest is no member of a membership, so
     # those units must stay skipped, which is their gate's other half shown
@@ -4600,7 +4783,8 @@ class OnQemuVerity(OnQemu):
                                                                   serialization.NoEncryption()),
                 "audit-ship-collector-ca.pem": certificate("e2e collector CA", ca_key, "e2e collector CA", ca_key, True),
                 "audit-ship-collector-receipt.pub": receipt.hex().encode() + b"\n",
-                "kms-e2e.pin": b"e2e-test-pin-not-a-secret"}
+                "kms-e2e.pin": b"e2e-test-pin-not-a-secret",
+                self.KMS_CONFIG_NAME: self.KMS_CONFIG, self.KMS_MANIFEST_NAME: self.KMS_MANIFEST}
 
     def var_rename(self, pairs):
         """Renames files on the guest's /var (the LUKS2 volume, partition 6) while it is off: [(old, new)], each under
@@ -4807,9 +4991,12 @@ class OnQemuVerity(OnQemu):
 
     def started(self, said, exporter="none"):
         """The image's own units, enabled under /usr, ran: the factory /etc, the system users, AppArmor with the KMS's
-        profile, chronyd, node_exporter, and the KMS's main process (started is what is shown, not serving: the test
-        gives it no configuration). Not `systemctl is-enabled`: it counts links under /etc and /run only, and says
-        "disabled" for a unit the image wants from /usr (measured on the first local run); started is the proof.
+        profile, chronyd, node_exporter, and the KMS serving (regalia-kms-srke.1): the main process started AND is
+        still running after it bound - the enrolment boot staged its minimal valid configuration on /var (the /etc
+        link's target), and the serving line says it read it under the enforcing profile (its state, its listener,
+        its live health endpoint, the journal's AppArmor lines for the profile empty). Not `systemctl is-enabled`:
+        it counts links under /etc and /run only, and says "disabled" for a unit the image wants from /usr (measured
+        on the first local run); started is the proof.
         `exporter` (regalia-kms-r1s.17): the per-host EnvironmentFile is on /var, so the exporter is configured
         (active, its main process started) or skipped (its ConditionPathExists says no)."""
         units = unit_states(said)
@@ -4824,6 +5011,22 @@ class OnQemuVerity(OnQemu):
         elif exporter == "skipped":
             self.exporter_skipped(said, units)
         self.assertGreater(units["regalia-kms.service"]["started"], 0, "regalia-kms.service's main process never started")
+        # regalia-kms-srke.1: "started" is the weak half of this proof: a main process that starts and dies (its
+        # configuration read refused on the /etc link's target, its unit in a restart loop) still "started". The
+        # serving line says the daemon is still running AFTER it bound: its unit's state, the listener it holds,
+        # its live health endpoint's answer, and the boot journal's AppArmor lines for the profile
+        serving = kms_serving(said)
+        self.assertIsNotNone(serving, "no REGALIA-E2E-KMS line: the report did not run")
+        self.assertEqual(serving["state"], "active/running",
+                         "regalia-kms.service is not still running after it bound (a refused configuration read leaves it in a restart loop): %r" % serving)
+        self.assertEqual(serving["restarts"], "0",
+                         "regalia-kms.service restarted (the daemon bounced before or after binding): %r" % serving)
+        self.assertEqual(serving["listen"], self.KMS_LISTEN,
+                         "the KMS listener is not bound (the daemon died before its net.Listen): %r" % serving)
+        self.assertRegex(serving["probe"], r'^ok 200 \{"status":"ok"\}$',
+                         "the daemon did not answer GET /v1/health/live on its listener: %r" % serving)
+        self.assertEqual(serving["denied"], "0",
+                         "the journal has an AppArmor DENIED line for regalia-kms (its configuration read, refused on the link's target): %r" % serving)
         self.per_host_started(said)
         self.assertRegex(said, r"REGALIA-E2E-APPARMOR enabled=Y regalia-kms=regalia-kms \(enforce\) etc-passwd=present")
         # chronyd confined by its profile in enforce mode while it reads /etc/chrony/regalia.conf through the link to /var
@@ -5186,6 +5389,7 @@ class OnQemuVerity(OnQemu):
         said = self.boot("v7-fallback-a", credentials, nvram="host")
         unattended(self, said)
         self.proven(said, "a")
+        self.started(said)
 
         # boot v8, A BROKEN FACTORY /etc (#723's runtime case): image C, the image with /usr/share/factory/etc taken out,
         # in slot B. regalia-etc-factory.service's assert fails; systemd-sysusers and apparmor.service require it and do
