@@ -150,7 +150,10 @@ def first_esp_files(site, envelopes, root_key, device, anchor):
     before the anchor is defined, so that no crash between the two leaves a host whose boot is refused. The chain is
     verified under `root_key` alone: no anchor exists that it could be older than, or fork from. Refused once the TPM holds
     any of the anchor's indices (a node in service, or an enrolment past this step: esp_files decides there), and when the
-    TPM does not answer. The initrd still renders nothing from a chain the anchor does not vouch for."""
+    TPM does not answer. The initrd renders nothing from this chain while there is no anchor. From the anchor's definition
+    (epoch 0, no manifest recorded) to the store's first commit it renders from ANY chain the root signed, within the jump
+    bound; no peer holds a path to the disk yet, so nothing opens unattended. From that commit on, only from the anchored
+    chain."""
     return _files(unanchored(envelopes, root_key, anchor), site, envelopes, device)
 
 

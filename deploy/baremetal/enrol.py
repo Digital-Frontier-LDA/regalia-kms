@@ -2237,11 +2237,42 @@ def _seal(name, plaintext, initrd_pub, run):
     return done.stdout
 
 
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_renamed(fd, *directories):
+    """What makes a rename on the ESP outlast a power cut, before anything is written or defined after it. `fd`: the renamed
+    file, still open. On FAT the new name is an entry with no cluster and size 0 until the file itself is written back, and
+    its directory's sync does not do that: it can put the empty entry on the disk. So the file is synced again, then the
+    directory it is in now, then the one it left (else the old name can come back, on the clusters of the new one)."""
+    os.fsync(fd)
+    for directory in directories:
+        _sync_directory(directory)
+
+
+def _ensure_esp_dir(esp, relative):
+    """The directory `relative` of the ESP, trusted and made where missing (_ensure_trusted_dir), and every directory above
+    it, up to `esp`, synced: a directory's name is on the disk only then. Always, not only when this run made one: a run
+    that was stopped may have made it and not synced it. Returns its path."""
+    directory = os.path.join(esp, relative)
+    _ensure_trusted_dir(directory)
+    while relative:
+        relative = os.path.dirname(relative)
+        _sync_directory(os.path.join(esp, relative))
+    return directory
+
+
 def _publish_esp(journal, step, directory, filename, data):
     """`data` to directory/filename on the ESP, never replacing a file. The ESP is FAT: no link(2), so the
     target's absence is checked and the temporary file renamed onto it (only root writes the ESP). Its digest
     is journalled as PENDING before the rename and as the file's after it, so a resumed run accepts exactly
-    what this enrolment published, and refuses anything else there."""
+    what this enrolment published, and refuses anything else there. It is on the disk (_sync_renamed) when this returns:
+    the clear copy of what was sealed is removed next."""
     facts = {k: v for k, v in journal.get(step).items() if k not in ("state", "at")}
     target, tmp = os.path.join(directory, filename), os.path.join(os.path.dirname(directory), "." + filename + ".enrol-new")
     if facts.get("tmp:" + filename) and os.path.lexists(tmp):
@@ -2261,15 +2292,11 @@ def _publish_esp(journal, step, directory, filename, data):
         try:
             os.write(fd, data)
             os.fsync(fd)
+            require(not os.path.lexists(target), "%s appeared while it was being written" % target)
+            os.rename(tmp, target)
+            _sync_renamed(fd, directory, os.path.dirname(tmp))
         finally:
             os.close(fd)
-        require(not os.path.lexists(target), "%s appeared while it was being written" % target)
-        os.rename(tmp, target)
-        dfd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
         facts[filename] = facts["pending:" + filename]
     facts.pop("tmp:" + filename, None)
     facts.pop("pending:" + filename, None)
@@ -2323,7 +2350,7 @@ def seal_credentials(journal, directory, esp, initrd_pub, run=subprocess.run):
             with open(path, "rb") as f:
                 require(hashlib.sha256(f.read(1 << 20)).hexdigest() == fact["sha256"], "%s changed since this enrolment sealed it" % path)
     else:
-        _ensure_trusted_dir(directory_esp)
+        _ensure_esp_dir(esp, "loader/credentials")
         if journal.state("seal") is None:
             _journal_facts(journal, "seal", {})
         boot_key = journal.get("wg_boot")["path"]
@@ -2372,9 +2399,9 @@ def _rendered_path(path):
 
 def _replace_esp(directory, filename, data, staging=None):
     """A RENDERED file (public, re-derivable from the anchored chain) written over whatever is there: a temporary
-    file in the same directory (or in `staging`, on the same filesystem), fsynced, renamed onto the name, the directory
-    fsynced. The sealed files are never replaced (_publish_esp); a rendered one must be, after every manifest change
-    (regalia-kms-ed on #276)."""
+    file in the same directory (or in `staging`, on the same filesystem), fsynced, renamed onto the name, then the file
+    again and the directory fsynced (_sync_renamed). The sealed files are never replaced (_publish_esp); a rendered one
+    must be, after every manifest change (regalia-kms-ed on #276)."""
     target, tmp = os.path.join(directory, filename), os.path.join(staging or directory, "." + filename + ".enrol-new")
     for leftover in {tmp, os.path.join(directory, os.path.basename(tmp))}:
         if os.path.lexists(leftover):
@@ -2383,14 +2410,10 @@ def _replace_esp(directory, filename, data, staging=None):
     try:
         os.write(fd, data)
         os.fsync(fd)
+        os.replace(tmp, target)
+        _sync_renamed(fd, directory, *([staging] if staging else []))
     finally:
         os.close(fd)
-    os.replace(tmp, target)
-    dfd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
 
 
 class EspChain:
@@ -2471,7 +2494,8 @@ def render_credentials(journal, esp, site, chain, root_key, anchor, device=None,
     THE SITE DOCUMENT GOES FIRST (regalia-kms-u3zp): with it on the ESP the initrd attaches the disk it names and asks for
     the recovery key, whatever else is missing; without it, any other file here has the boot refused before it asks. Its
     temporary file is made one directory up, as the sealed ones are (_publish_esp): the pre-genesis boot is refused for any
-    entry in loader/credentials (cmd/regalia-unlock/pregenesis.go)."""
+    entry in loader/credentials (cmd/regalia-unlock/pregenesis.go). Each file, and the directories above it, is on the disk
+    before the next one is begun (_ensure_esp_dir, _sync_renamed): an empty site document has the boot refused too."""
     from deploy.baremetal import bootcreds
     envelopes = chain if isinstance(chain, list) else [chain]
     resolved = resolve_root_device(device, run=run)
@@ -2483,8 +2507,7 @@ def render_credentials(journal, esp, site, chain, root_key, anchor, device=None,
     journal.started("espcreds")                         # what it recorded is what this changes: record_credentials says it again
     done = {}
     for relative, data in planned:
-        directory, filename = os.path.join(esp, os.path.dirname(relative)), os.path.basename(relative)
-        _ensure_trusted_dir(directory)
+        directory, filename = _ensure_esp_dir(esp, os.path.dirname(relative)), os.path.basename(relative)
         target = os.path.join(directory, filename)
         if data is None:
             removed = False
@@ -2529,15 +2552,26 @@ def write_boot_files(journal, directory, esp, site, chain, root_key, anchor, ini
         record["pcr12"], ", ".join(c["file"] for c in record["credentials"])), file=out)
 
 
-def stopped_note(directory, esp):
-    """What a commit that stopped tells the operator about the next boot, or None when it changed nothing about it (the site
-    document is not on the ESP) or the host unlocks by itself already (`enrol paths` is done)."""
+def stopped_note(directory, esp, run=subprocess.run):
+    """What a commit that stopped tells the operator about the next boot. With no site document on the ESP: that it is
+    refused, when the TPM holds an anchor index (an enrolment cut short by the earlier order, or an ESP made again); None
+    when the TPM holds none (nothing has changed: the pre-genesis boot), or does not say. With one: that it asks for the
+    recovery key, or None when the host unlocks by itself already (`enrol paths` is done)."""
+    from deploy.baremetal import node as node_module
     try:
         if not os.path.isfile(os.path.join(esp, SITE_ON_ESP)):
-            return None
+            config = node_module.load(stored(NODE_JSON))
+            anchor = membership.HighWater(config["nv_epoch"], config["tcti"], run)
+            if not anchor._defined() & anchor.indices():
+                return None
+            return ("DO NOT REBOOT this host: its TPM holds a membership anchor, or part of one, and the ESP has no site document, "
+                    "so the next boot is refused before it asks for the recovery key. Once what was refused is put right, run the "
+                    "same `enrol commit` again, here, before any reboot: it writes the site document after the anchor and the first "
+                    "heartbeat, and from then on the boot asks for the recovery key. If what it refuses is the anchor itself, no "
+                    "rerun finishes: the host is enrolled again as a replacement (#76)")
         if Journal(directory, _bundle(directory)["node_id"], create=False).state("paths") == "done":
             return None
-    except (Refused, OSError, ValueError, KeyError, TypeError):
+    except (Refused, membership.Refused, OSError, ValueError, KeyError, TypeError):
         return None
     return ("THE NEXT BOOT asks for the recovery key at the console: the ESP names this host's disk and its enrolment is not "
             "finished. Once what was refused is put right, run the same `enrol commit` again: it goes on from where it stopped")
@@ -2568,10 +2602,12 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     and the anchor, the store and the heartbeat counter set up AS regalia-sync. `boot` = {"image", "record", "initrd_pub",
     "system_pub", "secure_boot_cert", "esp"}; the CLI always gives it, and only tests of the other steps leave it out,
     which write no ESP. The peers' paths and the enrolment record follow in later steps.
-    A CRASH OR A REFUSAL AT ANY STEP leaves a host that boots (regalia-kms-u3zp): the pre-genesis boot until the site document
-    is on the ESP, then the attach of the disk it names, asking for the recovery key. An anchor without the site document
-    would have the initrd refuse the boot before it asks, so the ESP comes first. On a TPM that already holds an anchor
-    index (a resumed commit, a node in service) it comes after: only a chain that anchor vouches for is written there.
+    A CRASH OR A REFUSAL leaves a host that boots (regalia-kms-u3zp): the pre-genesis boot until the site document is on the
+    ESP, then the attach of the disk it names, asking for the recovery key. Nothing more is written there or defined in the
+    TPM until that document is on the disk; only a power cut between its rename and the sync right after it can leave it
+    empty, and that boot refused (LIMITATIONS.md). An anchor without the site document would have the initrd refuse the boot
+    before it asks, so the ESP comes first. On a TPM that already holds an anchor index (a resumed commit, a node in
+    service) it comes after: only a chain that anchor vouches for is written there.
     `ownerauth_given`: (ownerauth.Auth, ownerauth.record.json) as read from standard input before the operator typed the
     root's fingerprint; judged here once that fingerprint has confirmed the root key, before anything is written. Under
     v4 the TPM's owner and lockout authorizations must both be set (#242: ownerauth.require_production).
