@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -72,11 +73,34 @@ func TestEveryV6DecisionIsTheSame(t *testing.T) {
 			t.Errorf("%s: refused for another reason:\nPython: %s\nGo:     %v", c["name"], c["refused"], err)
 		}
 	}
-	if len(cases) < 110 || accepted < 25 || refused < 80 || quorum < 12 || single < 45 {
+	if len(cases) < 125 || accepted < 29 || refused < 96 || quorum < 23 || single < 53 {
 		t.Fatalf("%d cases (%d accepted, %d refused, %d quorum-signed, %d single-node): the file is not the one this test was written for",
 			len(cases), accepted, refused, quorum, single)
 	}
 	t.Logf("%d accepted and %d refused (%d quorum-signed, %d single-node), as the Python decided", accepted, refused, quorum, single)
+}
+
+// sameReason leaves out a parenthesised hint at the end, and here the hint is what says which field a tombstone gained or
+// lost: these refusals are held to the Python's word for word.
+func TestATombstoneRefusalNamesRootVolume(t *testing.T) {
+	const hint = " (root_volume is neither added nor dropped)"
+	held := 0
+	for _, value := range v6Cases(t) {
+		c := value.(map[string]any)
+		want, _ := c["refused"].(string)
+		if !strings.HasPrefix(want, "tombstone: ") || !strings.Contains(want, "its fields cannot change") {
+			continue
+		}
+		held++
+		current, _ := c["current"].(map[string]any)
+		_, err := Accept(current, c["envelope"], c["root_public"])
+		if err == nil || err.Error() != want || !strings.HasSuffix(want, hint) {
+			t.Errorf("%s:\nPython: %s\nGo:     %v", c["name"], want, err)
+		}
+	}
+	if held < 9 {
+		t.Fatalf("%d refusals of a tombstone's fields: the file is not the one this test was written for", held)
+	}
 }
 
 // A single-node v6 manifest read as multi-node would pass every guard that refuses one node (regalia-kms-8uuc): the

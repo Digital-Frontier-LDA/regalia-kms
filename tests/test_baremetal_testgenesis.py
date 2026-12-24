@@ -902,14 +902,18 @@ class EnrolledMeasurements(Case):
         self.assertEqual(measurements.transition(self.bootstrap, updated, emergency=True), "replace-without-overlap")
         self.assertEqual(self.load("TEST-measurements.json"), self.bootstrap)
 
-    def test_a_v6_tip_is_finalized_as_a_v5_one(self):
+    def test_a_v6_tip_is_not_finalized_until_its_root_volume_is_compared(self):
+        """regalia-kms-8uuc: finalization does not look at the live disk's header, so it says so and stops, rather than pass a
+        root_volume nobody compared. The same tip under v5 is the control."""
         from tests.test_baremetal_membership_v6 import SCHEMA_V6, volume
 
-        under_v5 = self.finalize(self.signed_record())
+        self.finalize(self.signed_record())
         self.tip = dict(self.tip, schema=SCHEMA_V6, nodes=[dict(self.node, root_volume=volume(0))])
         self.chain = [self.sign_manifest(self.tip)]
         record = self.signed_record(dict(self.entry, manifest_digest=membership.digest(self.tip)))
-        self.assertEqual(self.finalize(record), under_v5)
+        with self.assertRaisesRegex(testgenesis.Refused, "names a root_volume for %s, and its comparison with this host's disk is "
+                                    "not built yet" % NODE):
+            self.finalize(record)
 
     def verify_boot_quote(self, verifier, epoch, entry):
         nonce = verifier.nonce(NODE)

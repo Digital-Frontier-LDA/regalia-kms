@@ -226,6 +226,19 @@ class OnlyTheRoot(Case):
         kept = m.accept(first, quorum(manifest6(2, m.digest(first), nodes), A, B), ROOT_PUB)          # the control: the same revocation alone
         self.assertEqual((kept["nodes"][1]["state"], kept["nodes"][0]["root_volume"]), ("QUARANTINED", volume(0)))
 
+    def test_a_quorum_cannot_change_only_the_salt(self):
+        """The salt is no identity (two nodes may have one salt), and yet only the root changes it."""
+        first = self.genesis(manifest6(1, "", nodes6()))
+        salted = edited(nodes6(b="QUARANTINED"), ((0, "root_volume", "digest", "salt"), volume(7)["digest"]["salt"]))
+        self.refused("a revocation quorum cannot change root_volume of a", m.accept, first,
+                     quorum(manifest6(2, m.digest(first), salted), A, B), ROOT_PUB)
+
+    def test_a_quorum_cannot_drop_it_from_a_live_node(self):
+        first = self.genesis(manifest6(1, "", nodes6()))
+        bare = edited(nodes6(b="QUARANTINED"), ((0, "root_volume"), GONE))
+        self.refused("nodes[0] fields mismatch: missing=['root_volume'] unknown=[]", m.accept, first,
+                     quorum(manifest6(2, m.digest(first), bare), A, B), ROOT_PUB)
+
     def test_the_root_changes_it(self):
         """A replaced disk: the next epoch names the new volume and only that one."""
         first = self.genesis(single6(1, ""))
@@ -247,6 +260,7 @@ class OnlyTheRoot(Case):
 
 class Tombstones(Case):
     """A retired node's volume stays on record, whoever signs: neither changed, dropped nor added."""
+    FIELD = " (root_volume is neither added nor dropped)"      # a refusal names the field at issue
 
     def test_retiring_a_node_keeps_it(self):
         first = self.genesis(manifest6(1, "", nodes6()))
@@ -256,7 +270,7 @@ class Tombstones(Case):
                     ("another volume", ((2, "root_volume"), volume(7)), "c becomes RETIRED and its root_volume cannot change in the same manifest"),
                     ("another digest", ((2, "root_volume", "digest", "digest"), volume(7)["digest"]["digest"]),
                      "c becomes RETIRED and its root_volume cannot change in the same manifest"),
-                    ("no volume", ((2, "root_volume"), GONE), "c becomes RETIRED and its fields cannot change in the same manifest")):
+                    ("no volume", ((2, "root_volume"), GONE), "c becomes RETIRED and its fields cannot change in the same manifest" + self.FIELD)):
                 with self.subTest(who=who, change=name):
                     self.refused("tombstone: " + reason, m.accept, first, signed(manifest6(2, m.digest(first), edited(kept, change))), ROOT_PUB)
             retired = m.accept(first, signed(manifest6(2, m.digest(first), kept)), ROOT_PUB)
@@ -270,7 +284,7 @@ class Tombstones(Case):
             for name, changes, reason in (
                     ("another UUID", [((2, "root_volume", "uuid"), volume(7)["uuid"])], "its root_volume cannot change"),
                     ("another digest", [((2, "root_volume", "digest", "digest"), volume(7)["digest"]["digest"])], "its root_volume cannot change"),
-                    ("no volume", [((2, "root_volume"), GONE)], "its fields cannot change"),
+                    ("no volume", [((2, "root_volume"), GONE)], "its fields cannot change" + self.FIELD),
                     ("another volume as it becomes REVOKED_STOLEN", [((2, "root_volume"), volume(7)), ((2, "state"), "REVOKED_STOLEN")],
                      "its root_volume cannot change")):
                 with self.subTest(epoch=current["epoch"], change=name):
@@ -287,12 +301,34 @@ class Tombstones(Case):
         self.assertNotIn("root_volume", v6["nodes"][2])
         for current in (v5, v6):
             with self.subTest(epoch=current["epoch"]):
-                self.refused("tombstone: c is RETIRED and its fields cannot change", m.accept, current,
+                self.refused("tombstone: c is RETIRED and its fields cannot change" + self.FIELD, m.accept, current,
                              sign(manifest6(current["epoch"] + 1, m.digest(current), given), ROOT), ROOT_PUB)
         live = self.genesis(manifest5(1, "", nodes4()))                          # and one retired by the very manifest that moves the chain
-        self.refused("tombstone: c becomes RETIRED and its fields cannot change in the same manifest", m.accept, live,
+        self.refused("tombstone: c becomes RETIRED and its fields cannot change in the same manifest" + self.FIELD, m.accept, live,
                      sign(manifest6(2, m.digest(live), given), ROOT), ROOT_PUB)
         self.assertEqual(m.accept(live, sign(manifest6(2, m.digest(live), bare), ROOT), ROOT_PUB)["epoch"], 2)
+
+    def test_no_quorum_changes_or_drops_a_tombstones(self):
+        kept = nodes6(c="RETIRED")
+        first = self.genesis(manifest6(1, "", kept))
+        for name, path, value, reason in (
+                ("another UUID", ("root_volume", "uuid"), volume(7)["uuid"], "its root_volume cannot change"),
+                ("another digest", ("root_volume", "digest", "digest"), volume(7)["digest"]["digest"], "its root_volume cannot change"),
+                ("no volume", ("root_volume",), GONE, "its fields cannot change" + self.FIELD)):
+            with self.subTest(name):
+                man = manifest6(2, m.digest(first), edited(kept, ((2,) + path, value)))
+                self.refused("tombstone: c is RETIRED and " + reason, m.accept, first, quorum(man, A, B), ROOT_PUB)
+        same = m.accept(first, quorum(manifest6(2, m.digest(first), kept), A, B), ROOT_PUB)           # the control: the tombstone as it was
+        self.assertEqual(same["nodes"][2]["root_volume"], volume(2))
+
+    def test_no_quorum_gives_one_to_a_node_retired_before_v6(self):
+        bare = nodes6()[:2] + nodes4(c="RETIRED")[2:]
+        v5 = self.genesis(manifest5(1, "", nodes4(c="RETIRED")))
+        v6 = m.accept(v5, sign(manifest6(2, m.digest(v5), bare), ROOT), ROOT_PUB)
+        self.refused("tombstone: c is RETIRED and its fields cannot change" + self.FIELD, m.accept, v6,
+                     quorum(manifest6(3, m.digest(v6), nodes6(c="RETIRED")), A, B), ROOT_PUB)
+        same = m.accept(v6, quorum(manifest6(3, m.digest(v6), bare), A, B), ROOT_PUB)                 # the control: still none
+        self.assertNotIn("root_volume", same["nodes"][2])
 
 
 class Unique(Case):
@@ -333,6 +369,15 @@ class Unique(Case):
         fresh = m.accept(first, sign(single6(2, m.digest(first), [one6("a", "RETIRED"), one6("b")], nid="b"), ROOT), ROOT_PUB)
         replacement.check_replacement(first, fresh, "a", "b")
 
+    def test_the_move_to_v6_gives_no_volume_twice(self):
+        """The volumes enter a v5 chain in the manifest that moves it: that one is held to the rule too."""
+        v5 = self.genesis(manifest5(1, "", nodes4()))
+        for field, path, value in (("uuid", ("uuid",), volume(0)["uuid"]), ("digest", ("digest", "digest"), volume(0)["digest"]["digest"])):
+            with self.subTest(field):
+                twice = edited(nodes6(), ((1, "root_volume") + path, value))
+                self.refused("root_volume.%s of b is already used (root_volume.%s of a)" % (field, field), m.accept, v5,
+                             sign(manifest6(2, m.digest(v5), twice), ROOT), ROOT_PUB)
+
     def test_a_replacement_counts_both_values(self):
         self.assertEqual(replacement.identities(one6("a")) - replacement.identities(one("a")),
                          {volume(0)["uuid"], volume(0)["digest"]["digest"]})
@@ -353,7 +398,7 @@ class Vectors(unittest.TestCase):
                 want = {k: case[k] for k in ("accepted", "refused") if k in case}
                 self.assertEqual(outcome, want)
                 seen[next(iter(want))] += 1
-        self.assertTrue(seen["accepted"] >= 25 and seen["refused"] >= 80, seen)
+        self.assertTrue(seen["accepted"] >= 29 and seen["refused"] >= 96, seen)
 
 
 if __name__ == "__main__":
