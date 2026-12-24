@@ -812,7 +812,7 @@ the client are on the console with no kernel argument. It is not secret. When a 
   LUKS2 header UUID, and its LUKS2 header is read once in the boot and must have the one shape `install-host.sh` writes (cipher,
   key size, sector size, data offset, one segment, one digest, known tokens, every field LUKS2 requires, and no further header copy: `cmd/regalia-unlock/rootheader.go`).
   Anything else refuses the boot before the attach, any prompt and any peer, and names the field on the console. The bytes that were checked
-  are kept for root alone in `/run/regalia-root-header` until switch-root; systemd-cryptsetup and the unlock client are given those bytes, never the disk's header again. After attach and in
+  are kept for root alone in `/run/regalia-root-header`, which `initrd-switch-root.target` ends and `initrd-switch-root.service` removes before the root takes over; systemd-cryptsetup and the unlock client are given those bytes, never the disk's header again. After attach and in
   `regalia-root-verify.service`, the dm mapping's backing slave must match both the pinned `major:minor` and the
   pinned `diskseq` (any mismatch or missing `diskseq` closes the mapping and refuses the boot). Pins without
   `diskseq`, `luks_uuid` and the copy's `header_sha256` are refused. By the label, the boot is refused too if another disk present at
