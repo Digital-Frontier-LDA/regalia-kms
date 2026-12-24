@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,7 +31,8 @@ import (
 
 // THE DAEMON JUDGES ITS OPERATIONAL STATE AND SERVES ONLY ON THE STATE ITS LEASE NAMES (regalia-kms-gpg8). opstate.Judge
 // and opstate.StateGate were built and tested with no caller here: a restored host got no lease, and a lease of another
-// history was served on. These hold the wiring, judgedCache and gateOnState, that watchOperationalState and run use.
+// history was served on. These hold the wiring, judgedCache, gateOnState and newCoordinator, that watchOperationalState
+// and run use.
 
 const gateTestBoot = "0123abcd-0000-4000-8000-0123456789ab"
 
@@ -212,11 +217,18 @@ func (r oneRoute) RouteForUnwrap(context.Context, string, string, string) (regis
 }
 func (oneRoute) Digest() string { return "sha256:registry" }
 
-// countedPolicy allows everything and counts what it was asked: each time, the real one spends a nonce and a quota.
-type countedPolicy struct{ asked int }
+// countedPolicy allows everything, after `during` when it is set, and counts what it was asked: each time, the real one
+// spends a nonce and a quota.
+type countedPolicy struct {
+	asked  int
+	during func()
+}
 
 func (p *countedPolicy) Evaluate(context.Context, policy.Request) policy.Decision {
 	p.asked++
+	if p.during != nil {
+		p.during()
+	}
 	return policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}
 }
 func (*countedPolicy) ReservesCosmosSequence(string, string, string) bool { return false }
@@ -244,8 +256,8 @@ func (h *oneToken) Execute(context.Context, registry.Route, string, string, stri
 
 const gateTestCluster = 0x62ff5b5c1a2e3d4f
 
-// gatedDaemon is the daemon's serving path as run builds it, over a real admission gate and its file: gateOnState's
-// runner and admission, in a real coordinator.
+// gatedDaemon is the daemon's serving path, built by the functions run builds it with (gateOnState, newCoordinator), over
+// a real admission gate and its file.
 type gatedDaemon struct {
 	t           *testing.T
 	directory   string
@@ -280,15 +292,14 @@ func newGatedDaemon(t *testing.T, directives string) *gatedDaemon {
 		t.Fatal(err)
 	}
 	d.state = &fixedState{opstate.Snapshot{ClusterID: gateTestCluster, Revision: 4800, ConfirmedAt: now, Live: true, StateEpoch: 3}}
-	runner, serving, err := gateOnState(gate, d.state, d.key, admission.NewRunner(gate, &passthroughRunner{}), slog.New(slog.NewTextHandler(d.log, nil)))
+	serving, err := gateOnState(gate, d.state, d.key, admission.NewRunner(gate, &passthroughRunner{}), slog.New(slog.NewTextHandler(d.log, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.serving = serving
-	if d.coordinator, err = operations.New(allowAll{}, oneRoute{}, d.policy, d.audit, runner, d.token, "sha256:policy", nil, time.Now); err != nil {
+	d.serving = serving.admission
+	if d.coordinator, err = newCoordinator(serving, allowAll{}, oneRoute{}, d.policy, d.audit, d.token, "sha256:policy", nil, true); err != nil {
 		t.Fatal(err)
 	}
-	d.coordinator.RequireAdmission(serving)
 	d.lease(nil)
 	return d
 }
@@ -424,6 +435,96 @@ func TestAStateEpochThatRisesMidOperationYieldsNoOutput(t *testing.T) {
 	}
 }
 
+// THE DAEMON'S COORDINATOR STANDS ON THE STATE GATE IN BOTH PLACES: the admission it asks before policy, and the runner
+// that asks again before the token. Each case is one only that place can refuse in time, so either one given the plain
+// admission gate again fails here.
+func TestTheDaemonsCoordinatorIsGatedOnTheStateInBothPlaces(t *testing.T) {
+	t.Run("the admission", func(t *testing.T) {
+		d := newGatedDaemon(t, "")
+		d.state.snapshot.StateEpoch = 4
+		result, err := d.execute()
+		d.wantRefused(result, err)
+		if d.policy.asked != 0 {
+			t.Fatalf("policy was asked %d times: only the runner refused, after a nonce and a quota were spent", d.policy.asked)
+		}
+	})
+	t.Run("the runner", func(t *testing.T) {
+		d := newGatedDaemon(t, "")
+		d.policy.during = func() { d.state.snapshot.StateEpoch = 4 }
+		result, err := d.execute()
+		d.wantRefused(result, err)
+		if d.policy.asked != 1 || d.token.used != 0 {
+			t.Fatalf("policy asked %d times and the token used %d times: want the state to move after policy, and the token not used", d.policy.asked, d.token.used)
+		}
+	})
+}
+
+// AND RUN SERVES WITH THAT COORDINATOR. run needs a token to get that far, so its source is read: it builds its
+// coordinator with newCoordinator, and nothing else in the daemon builds one, gives one an admission, or makes the
+// servingPath it stands on.
+func TestTheDaemonBuildsItsCoordinatorInOnePlace(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]map[string]bool{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, declaration := range parsed.Decls {
+			in := "a declaration in " + name
+			if function, ok := declaration.(*ast.FuncDecl); ok {
+				in = function.Name.Name
+			}
+			saw := func(what string) {
+				if found[what] == nil {
+					found[what] = map[string]bool{}
+				}
+				found[what][in] = true
+			}
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				switch n := node.(type) {
+				case *ast.CallExpr:
+					switch called := n.Fun.(type) {
+					case *ast.Ident:
+						if called.Name == "newCoordinator" {
+							saw("newCoordinator")
+						}
+					case *ast.SelectorExpr:
+						if of, ok := called.X.(*ast.Ident); ok && of.Name == "operations" && called.Sel.Name == "New" {
+							saw("operations.New")
+						}
+						if called.Sel.Name == "RequireAdmission" {
+							saw("RequireAdmission")
+						}
+					}
+				case *ast.CompositeLit:
+					if of, ok := n.Type.(*ast.Ident); ok && of.Name == "servingPath" {
+						saw("servingPath")
+					}
+				}
+				return true
+			})
+		}
+	}
+	for what, want := range map[string]string{"newCoordinator": "run", "operations.New": "newCoordinator",
+		"RequireAdmission": "newCoordinator", "servingPath": "gateOnState"} {
+		var in []string
+		for function := range found[what] {
+			in = append(in, function)
+		}
+		sort.Strings(in)
+		if got := strings.Join(in, ", "); got != want {
+			t.Errorf("%s is used in %q, want only in %q", what, got, want)
+		}
+	}
+}
+
 // THE SURVIVOR'S DIRECTIVES SURVIVE THE STATE GATE (owner item 212): the coordinator finds RefusesObject by a type
 // assertion, so an admission that lost it would serve a key the owner disabled, with nothing said.
 func TestTheStateGateKeepsTheSurvivorsDirectives(t *testing.T) {
@@ -460,17 +561,17 @@ func TestWithoutTheOperationalStateNothingIsJoined(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runner, serving, err := gateOnState(gate, nil, nil, base, slog.Default()); err != nil || runner != operations.Runner(base) || serving != servingAdmission(gate) {
-		t.Fatalf("with no operational state: %v, %v, %v", runner, serving, err)
+	if serving, err := gateOnState(gate, nil, nil, base, slog.Default()); err != nil || serving.runner != operations.Runner(base) || serving.admission != servingAdmission(gate) {
+		t.Fatalf("with no operational state: %v, %v", serving, err)
 	}
-	if runner, serving, err := gateOnState(nil, nil, nil, base, slog.Default()); err != nil || runner != operations.Runner(base) || serving != nil {
-		t.Fatalf("with no admission: %v, %v, %v", runner, serving, err)
+	if serving, err := gateOnState(nil, nil, nil, base, slog.Default()); err != nil || serving.runner != operations.Runner(base) || serving.admission != nil {
+		t.Fatalf("with no admission: %v, %v", serving, err)
 	}
 	key, err := opstate.NewSessionKey(gateTestBoot, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := gateOnState(nil, &fixedState{}, key, base, slog.Default()); err == nil {
+	if _, err := gateOnState(nil, &fixedState{}, key, base, slog.Default()); err == nil {
 		t.Fatal("an operational state with no admission to join was taken")
 	}
 }

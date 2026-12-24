@@ -391,13 +391,13 @@ func run() error {
 		return stateErr
 	}
 	defer stopState()
-	servingRunner, serving, joinErr := gateOnState(admissionGate, stateCache, sessionKey, admittedRunner, slog.Default())
+	serving, joinErr := gateOnState(admissionGate, stateCache, sessionKey, admittedRunner, slog.Default())
 	if joinErr != nil {
 		return joinErr
 	}
 	var admissionProbe server.ReadinessProbe
-	if serving != nil {
-		admissionProbe = serving
+	if serving.admission != nil {
+		admissionProbe = serving.admission
 		slog.Info("KMS runtime admission required", "node", settings.NodeID, "file", settings.RuntimeAdmissionPath)
 	} else if settings.RuntimeAdmission == config.RuntimeAdmissionDisabledForLab {
 		slog.Warn("KMS runtime admission is DISABLED FOR LAB: this daemon serves with no runtime lease; never on a production host")
@@ -467,12 +467,12 @@ func run() error {
 		recorder.StartVerifier(ctx, audit.DefaultVerifyInterval)
 
 		coordinator, coordErr = operations.New(rbacPolicy, keyRegistry, policyEngine, recorder,
-			servingRunner, hardware, purposePolicyDigest, approverKeys, time.Now)
+			serving.runner, hardware, purposePolicyDigest, approverKeys, time.Now)
 		if coordErr != nil {
 			return coordErr
 		}
 		if admissionGate != nil {
-			coordinator.RequireAdmission(serving)
+			coordinator.RequireAdmission(serving.admission)
 			// THE COLLECTOR IS MANDATORY FOR A SINGLE NODE'S STATEFUL OPERATIONS (regalia-kms-dx7.9,
 			// PA decision D2): under the self-issued single lease a stateful operation is refused while
 			// no audit sink is configured (a configured-but-unreachable one is not a refusal: it ships
@@ -994,15 +994,15 @@ func leaseFacts(status admission.Status) opstate.LeaseFacts {
 // audits as not-admitted; fencing's would be audited as the token's failure.
 //
 // Callable for the reason fenceRunner is: a wiring step nothing can call is one nothing notices missing.
-func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snapshot }, key *opstate.SessionKey, base operations.Runner, logger *slog.Logger) (operations.Runner, servingAdmission, error) {
+func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snapshot }, key *opstate.SessionKey, base operations.Runner, logger *slog.Logger) (servingPath, error) {
 	if key == nil {
 		if gate == nil {
-			return base, nil, nil // nil itself, not a nil gate in an interface
+			return servingPath{runner: base}, nil // the admission is nil itself, not a nil gate in an interface
 		}
-		return base, gate, nil
+		return servingPath{runner: base, admission: gate}, nil
 	}
 	if gate == nil {
-		return nil, nil, errors.New("the operational state needs runtime admission: the lease that names its revision is admission's")
+		return servingPath{}, errors.New("the operational state needs runtime admission: the lease that names its revision is admission's")
 	}
 	state, err := opstate.NewStateGate(opstate.StateGateOptions{
 		Lease: func(ctx context.Context) opstate.LeaseFacts { return leaseFacts(gate.Check(ctx)) },
@@ -1016,10 +1016,10 @@ func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snaps
 		},
 	})
 	if err != nil {
-		return nil, nil, err
+		return servingPath{}, err
 	}
 	joined := stateAdmission{Gate: gate, state: state}
-	return admission.NewRunner(joined, base), joined, nil
+	return servingPath{runner: admission.NewRunner(joined, base), admission: joined}, nil
 }
 
 // tokenConfigured reports whether the daemon gets a cryptographic backend, and with it a
