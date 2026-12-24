@@ -641,6 +641,9 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   ([`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md), 4.3; regalia-kms-l7kx). What that step does not cover:
   - It decides from this host's `.shipped` mark. Whoever can write the state directory can lower or remove the mark, and
     a collector that lost events then looks like one that is only behind.
+  - If the daemon fails to write that mark, it neither logs nor counts the failure (regalia-kms-fcu9). Until a later write
+    succeeds, the mark says less than the collector confirmed, and a collector that loses just those events also looks like
+    one that is only behind.
   - Root on the node holds the client key, so it can send events to an empty collector without the owner.
   - The statement's hour is the node's clock. A host and a collector put back to exactly the signed positions within that
     hour could use it again.
