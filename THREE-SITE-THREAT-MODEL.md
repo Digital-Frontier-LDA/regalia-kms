@@ -178,9 +178,11 @@ assumed.
 
 ## Single-node profile (regalia-kms-dx7)
 
-**Status: design, decided 2026-11-18, not built.** Only the membership format is built (schema v5's root-signed
-`topology`, dx7.1). The design is [docs/design/single-node.md](docs/design/single-node.md); the limits the operator
-acknowledges at genesis are [docs/single-node-limits.md](docs/single-node-limits.md); what is built is in
+**Status: decided 2026-11-18 and built, but not run on production hardware yet.** CI runs one node on a software TPM and a
+software token (`e2e/one-node.py`). An installed node does not serve yet: nothing writes etcd's configuration or the
+daemon's operational-state setting, so the node never gets its runtime lease; CI writes those state files itself
+(regalia-kms-2kmi, see [LIMITATIONS.md](LIMITATIONS.md#single-node-deployments)). The design is [docs/design/single-node.md](docs/design/single-node.md); the limits the operator
+acknowledges at genesis are [docs/single-node-limits.md](docs/single-node-limits.md); what is still missing is in
 [LIMITATIONS.md](LIMITATIONS.md#single-node-deployments).
 
 A single-node deployment is a profile of its own, signed at genesis (`topology.profile` = `single-node`), not a

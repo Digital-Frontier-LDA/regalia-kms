@@ -9,7 +9,9 @@
 Description=Regalia KMS: etcd, the operational-state store shared by the three servers
 Documentation=https://github.com/Digital-Frontier-LDA/regalia-kms/blob/main/deploy/baremetal/ETCD.md
 ConditionPathExists=/etc/regalia/etcd.conf.yml
-After=regalia-wg-apply.service regalia-authtime.service
+# systemd-pcrphase: the peer key's credential opens only under PCR 11 as signed for the system phase, which that unit
+# extends last ("ready"). Before it, the start fails on the credential (243/CREDENTIALS), regalia-kms-2kmi
+After=regalia-wg-apply.service regalia-authtime.service systemd-pcrphase.service
 Wants=regalia-wg-apply.service
 
 [Service]

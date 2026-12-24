@@ -1548,10 +1548,10 @@ site field `service_mesh.authority` are gone: a site file that still names one i
 
 - **Heartbeats** need two signatures from {node a, node b, node c, the owner} (the manifest's
   `heartbeat_signers`). Each node signs with its TPM signing key (`signkey.py`), usable only under the approved
-  image's PCR policy; `beat.py` proposes one from each node every `beat_interval_s` (node.json, at least
-  `heartbeat.MIN_INTERVAL_S`, 600 s) and the peers co-sign over sync. A node's highest signed sequence is its own
-  TPM counter (`nv_signing`); the highest accepted is `nv_heartbeat`, which `recount.py` redefines when it is
-  unusable (#244).
+  image's PCR policy, in the system phase (`regalia-sync.service` is ordered after `systemd-pcrphase.service`, which
+  begins it); `beat.py` proposes one from each node every `beat_interval_s` (node.json, at least
+  `heartbeat.MIN_INTERVAL_S`, 600 s) and the peers co-sign over sync. A node's highest signed sequence is its own TPM
+  counter (`nv_signing`); the highest accepted is `nv_heartbeat`, which `recount.py` redefines when it is unusable (#244).
 - **The hand recovery** when fewer than two nodes run: `python3 -Es -m deploy.baremetal.owner beat`, as root at
   the node's console. The node proposes and signs, the owner's YubiKey co-signs after the typed confirmation, and the
   heartbeat lives at most the manifest's `owner_heartbeat_lifetime_s` (one hour by the genesis default; a
