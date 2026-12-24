@@ -210,8 +210,8 @@ func TestAWatchThatStopsAnsweringIsListedAgain(t *testing.T) {
 	// the cache writes applied.json before it opens its watch: resuming before the watch exists would be overwritten by
 	// that watch's own start, and the test would pass without the watch ever going unanswered
 	etcd.await(t, "the first watch", func(_, watches int) bool { return watches >= 1 })
+	listed, _ := etcd.counts() // before resume: the re-list may come within one progress interval of it
 	etcd.resume()
-	listed, _ := etcd.counts()
 	clk.advance(time.Minute)
 	written("after the watch resumed", time.Hour+time.Minute)
 	if lists, _ := etcd.counts(); lists <= listed {
