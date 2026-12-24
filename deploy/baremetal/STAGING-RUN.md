@@ -232,7 +232,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   otherwise. Validate it off-box before the day: the check opens the paths the config names — the registry,
   the RBAC and the policy are loaded by the same preflight the daemon runs at start
   (`cmd/regalia-kms/preflight.go:77-97`, `cmd/regalia-kms/main.go:239-243`), and the TLS certificate, key and
-  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:593-603`) — so put the TEST files
+  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:598-608`) — so put the TEST files
   at those /etc names on the build machine first, a local `/etc/regalia-kms/` holding the very files that go
   on the host, the e2e's own order, install then check (`kms-hardened-serve.sh:157-158, 179`), and then build
   the daemon OUTSIDE the checkout (`go build -tags piv -trimpath -o ~/staging-build/regalia-kms
@@ -997,7 +997,7 @@ they are. These fields go in, with the values of `config/daemon.example.json` un
 - `operational_state_endpoint`, `operational_state_dir` and `session_key_dir` (all three or none,
   `internal/config/config.go:560-565`).
 - `audit_sink_url`: the TEST collector's, if one runs. Without it the host gets its lease but refuses every operation: each
-  allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:448`, `internal/audit/audit.go:420-422`).
+  allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:462`, `internal/audit/audit.go:423-425`).
   Leave it out if the collector cannot be reached from the host: the daemon would not start.
 
 All three `fencing_*` fields stay out: nothing on a single node writes the site lease, and with them the daemon is never
@@ -1040,7 +1040,7 @@ date; stat -c '%y %U %n' /run/regalia-state/applied.json /run/regalia-kms/sessio
 - `active` four times.
 - The group's number is among the daemon's `Groups:` (`units/regalia-kms.service.d/etcd.conf`).
 - Both files are `regalia-kms`'s, and `applied.json` is at most 10 s old: the daemon writes it again every 5 s
-  (`cmd/regalia-kms/main.go:879`), and a lease request refuses an older one (`lease.py:226-228`).
+  (`cmd/regalia-kms/main.go:885`), and a lease request refuses an older one (`lease.py:226-228`).
 - The admission has `"mode": "single"` and ends with `admitted for … more seconds (single-node, under its own lease)`.
 - Run the last command again after a minute: it is still admitted, so the lease renews.
 
