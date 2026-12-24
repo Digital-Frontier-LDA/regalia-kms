@@ -10,6 +10,7 @@ phrase stays. Only rows may cite a line: a dated note or a paragraph that does i
 import os
 import re
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INVENTORY = os.path.join(REPO, "docs", "design", "single-node-inventory.md")
@@ -141,6 +142,37 @@ class Citations(unittest.TestCase):
         for text in ("Makefile:12", "line #12", "§ to 9", "§-9", "§ or 9"):
             with self.subTest(text):
                 self.assertTrue(UNREAD.search(CITATION.sub("§", text)))
+
+
+class Controls(unittest.TestCase):
+    """The real inventory with one text changed must fail the named test at the changed line."""
+
+    def refused(self, test, old, new):
+        doc = read(INVENTORY)
+        self.assertEqual(doc.count(old), 1, "the control's own text is not in one place")
+        changed, at, real = doc.replace(old, new), doc[:doc.index(old)].count("\n") + 1, read
+        result = unittest.TestResult()
+        with mock.patch.dict(globals(), read=lambda path: changed if path == INVENTORY else real(path)):
+            Citations(test).run(result)
+        self.assertEqual(result.errors, [])
+        self.assertIn("inventory line %d:" % at, "".join(text for _, text in result.failures), "%s passes with %r" % (test, new))
+
+    def test_a_changed_count_is_refused(self):
+        self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :536", "count 24 at :536")
+
+    def test_a_changed_quoted_total_is_refused(self):
+        for new in ("three-node-netns: 45 passed", "three-node-wan: 44 passed", "45 passed"):
+            with self.subTest(new):
+                self.refused("test_each_count_is_the_one_the_workflow_checks", "three-node-netns: 44 passed", new)
+
+    def test_a_range_spelled_with_to_is_refused(self):
+        self.refused("test_no_citation_goes_unread", "which feeds :1056", "which feeds :1056 to 999999")
+
+    def test_a_number_in_a_form_not_read_is_refused(self):
+        for new in (":1056,999999", ":1056 - 999999", "lines 1056 - 999999", ":1056; 999999", ":1056..999999",
+                    ":1056 (node.py: 999999)", ":1056 (`node.py`: 999999)", ":1056 (LIMITATIONS:999999)"):
+            with self.subTest(new):
+                self.refused("test_no_citation_goes_unread", "which feeds :1056", "which feeds " + new)
 
 
 if __name__ == "__main__":
