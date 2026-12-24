@@ -142,6 +142,19 @@ As root on the node, booted on the approved image:
   leaves no configuration, so etcd is skipped rather than started on a mixed set. Run it again.
 - The data directory and the cluster stay as they are: one member dials no peer.
 - The daemon reads none of these files, and connects again once etcd is back.
+- **The node can stop serving for a short time,** after this or any other restart of etcd under a running daemon. The watch
+  may go unanswered after the restart. The daemon then lists the store again, and writes `applied.json` only after that. A
+  lease renewal that falls due while the file is more than 10 s old is refused (`lease.py:226-228`), and admission writes "not
+  serving" at once, even with time left on the lease it holds (`admission.py:342-343`). This fails closed. Admission asks
+  again at its next round, with no backoff.
+  - **For how long: about 6 s, plus the time etcd is down. This is an estimate from the constants, not a measurement.** It
+    adds one `stateProgressEvery` (5 s) before the daemon asks, another without an answer, `stateRetry` (1 s)
+    (`cmd/regalia-kms/main.go:885-887`) and one admission round (`interval`, 5 s, `admission.py:449`), less the 10 s the file
+    may age (`MAX_LIFETIME // 3`). After a crash, etcd is down for at least its unit's `RestartSec=` (5 s).
+- **While etcd is down, the daemon's log may not say so.** Its line `KMS operational state not watched` can be missing until
+  etcd is back: the daemon's question to etcd waits for the connection, with no deadline
+  (`internal/opstate/cache.go:275-280`). Look at `systemctl status regalia-etcd.service` and at the reason admission gives.
+  Safety does not depend on that line: `applied.json` goes stale, and the lease is refused as above.
 - Multi-node has no such command yet: every other member must trust the new certificate first.
 
 ## The disks: an fdatasync measurement plan for the DL360s (before production)

@@ -182,7 +182,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   - the entries (spend, sequence, quota, key-state), the etcd key each lives under, their verification, each kind's
     transition rule, and one Reserve's transaction rule, as a library with a vector for the Go side.
   Not built yet:
-  - nothing writes or reads etcd: the daemon's transactions and watch cache are regalia-kms-ed's;
+  - the daemon's transactions: it watches etcd, but nothing writes these entries there yet (regalia-kms-ed);
   - nothing yet writes the session entries (`sessions/<node>/<boot_id>/<key>`, signed by the node's signing key at each
     daemon start), nor the spend's approvals into the signer's audit line, which the collector re-verifies against
     `approvals_sha256` (`check_approvals`); the daemon calls `may_sign` at sign (ed);
@@ -647,10 +647,11 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
 One node is a supported topology beside three nodes (regalia-kms-dx7,
 [`docs/design/single-node.md`](docs/design/single-node.md)). Some guarantees do not exist on one node, on purpose.
 
-**Status on `main`: a one-node deployment is built, and an enrolled node gets its runtime lease and serves once the steps
-after enrolment are done. It has not run on production hardware.** CI runs one node on a software TPM and a software token
-(`e2e/one-node.py`): the genesis with its typed acknowledgement, the owner's boot unlock, serving under a self-issued
-lease, a planned-outage update, recovery from the owner's chain, and the owner's revocation.
+**Status on `main`: a one-node deployment is built. A newly enrolled node gets its runtime lease once the steps after
+enrolment are done, and serves once an audit collector is configured. A replacement does neither yet: it is held until a
+restore, and a restored node gets no lease (below). None of this has run on production hardware.** CI runs one node on a
+software TPM and a software token (`e2e/one-node.py`): the genesis with its typed acknowledgement, the owner's boot unlock,
+serving under a self-issued lease, a planned-outage update, recovery from the owner's chain, and the owner's revocation.
 
 How an installed node comes to serve (regalia-kms-2kmi; the steps are in
 [the bare-metal README](deploy/baremetal/README.md#9a-after-enrolment-on-a-single-node-etcd-the-operational-state-and-the-first-lease), section 9a):
@@ -670,6 +671,8 @@ top of the test lists what else stands in for a host.
 Still missing for the whole profile:
 
 - the run on production hardware, with a real owner card and a timed restore (dx7.13);
+- a restored node's lease: the daemon has no judge of the state epoch, so a node whose store was restored, a replacement
+  included, gets no lease and does not serve (regalia-kms-gpg8);
 - operational state in etcd: the daemon records its spends in its own policy journal on the node's disk, not in etcd yet
   (see "The operational state" above);
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).

@@ -2194,7 +2194,8 @@ boot is complete, stop the owner listener and remove the dedicated TEST interfac
 
 A single node issues its own runtime lease, and only while its daemon watches etcd. `enrol commit` makes the files etcd
 starts on (ETCD.md, "One member"), but it starts nothing, and it does not write the daemon's configuration. Do these
-steps once, after the commit. STAGING-RUN.md, section 5, has them for the staging host.
+steps once, after the commit. Write step 1's configuration before the owner-assisted boot that ends section 9: that boot is
+then the reboot of step 2. STAGING-RUN.md, section 5, has these steps, in the same order, for the staging host.
 
 **1. The daemon's configuration** is `/var/lib/regalia-etc/regalia-kms/config.json`. Take these fields from
 `config/daemon.example.json`, with its values (`node_id` aside, which is this node's, as in `node.json`):

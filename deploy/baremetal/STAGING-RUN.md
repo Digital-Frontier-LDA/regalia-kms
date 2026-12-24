@@ -990,7 +990,8 @@ tools), `tpm2_pcrread` (3.7), `date -u -s` (2.2).
 
 Not part of day 1: sections 0 to 4 run on a host that is not enrolled. Do this section once the staging host's
 `enrol commit --bootstrap` has succeeded and its epoch-2 measurements are delivered (README, section 9), before the first
-owner-assisted boot. Everything in it is TEST material. Why each step is needed is in the README, section 9a.
+owner-assisted boot. The configuration of 5.1 is written before that boot, and the reboot of 5.2 is that boot, as in the
+README, section 9a, which also says why each step is needed. Everything in this section is TEST material.
 
 **5.1 The TEST config of an enrolled host.** Compose it off-box from the config of section 1.6, whose TEST files stay as
 they are. These fields go in, with the values of `config/daemon.example.json` unless said otherwise:
@@ -1005,8 +1006,8 @@ they are. These fields go in, with the values of `config/daemon.example.json` un
   allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:462`, `internal/audit/audit.go:423-425`).
   With a bench token staged, set it before the daemon's first start on this config, and have the collector running and
   reachable from the host. If it does not answer, the daemon does not start, and it tries again every 5 seconds. Do not take
-  the field out to get past that: the daemon would record its first lease in its audit journal, and could then not start
-  against the collector.
+  the field out to get past that: the first operation request writes an event to the daemon's audit journal, and so can the
+  first `/v1/health/ready` check, which records the node's admission. The daemon could then not start against the collector.
 
 With a bench token staged, first check on the host that the audit journal is still empty (the path is the config's
 `audit_journal_path`):

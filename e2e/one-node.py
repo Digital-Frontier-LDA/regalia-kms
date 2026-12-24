@@ -58,7 +58,11 @@ WHAT STILL STANDS IN FOR A HOST (regalia-kms-2kmi: the list, so that a green run
     them, its namespace, and its condition on the node's own file. The binary is upstream's, not the image's build;
   * regalia-kms.service is a transient unit of that name with the shipped unit's user, groups, umask, runtime directories and
     memory lock; not the rest of its sandbox, its drop-ins' firewall and AppArmor, or its sealed PIN;
-  * the daemon's configuration is this test's; the three operational-state settings are the shipped example's;
+  * the daemon's configuration is this test's, and so is its audit collector, on certificates made for the run; the three
+    operational-state settings are the shipped example's;
+  * no step restarts etcd under a serving daemon: step 5, the only one that restarts etcd, stops the daemon first. Two Go tests
+    cover such a restart: TestAQuietRealEtcdIsConfirmed (internal/opstate/etcd_test.go: a real etcd, killed and started again)
+    and TestAWatchThatStopsAnsweringIsListedAgain (internal/opstate/quiet_test.go: a watch that goes unanswered);
   * the token is SoftHSM, the TPM swtpm, authenticated time the fixture's, and a reboot stops the units and empties the node's
     /run (and etcd's), the machine staying up.
 """
