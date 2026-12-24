@@ -225,7 +225,11 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   `"required"`, `internal/config/config.go:563-565`; section 5 puts them back), `audit_sink_url` (no
   collector runs on this day: a host with no sink is a journal-only host, `internal/audit/reconcile.go:33-35`,
   and with a bench token a configured sink would be asked and fail the start) and
-  `metrics_reader_principals`. The hardware
+  `metrics_reader_principals`.
+  This run expects day 1 to have no collector, so **send the daemon no operation request on day 1**, bench token or not. A daemon
+  whose audit journal already holds events refuses to start against a collector that holds none of them
+  (`AUDIT-COLLECTOR.md:138-142`, section 4.1), and section 5.1 adds the collector. With a bench token staged, every request
+  writes an event, a refused one too; the health endpoints write none. The hardware
   fields are all or nothing: the configuration refuses `pkcs11_module_path` without `pin_paths`,
   `secure_channel_evidence_path` and `audit_journal_path` (`internal/config/config.go:463-473`), so the four
   go in together, only if a bench token and its sealed TEST PIN are staged (section 2.9), and out together
@@ -681,9 +685,10 @@ apparmor_parser -r -C /etc/apparmor.d/usr.sbin.regalia-kms   # complain: logs, r
 systemctl restart regalia-kms
 ```
 
-Exercise the daemon while it is in complain (the live endpoint, `/v1/health/live`; a sign operation if a
-bench token and its sealed TEST PIN are staged — the PIN path is `deploy/seal-hsm-pin.sh`,
-PIN-CUSTODY.md:69,213), then collect the events:
+Exercise the daemon while it is in complain: the restart above, which opens the bench token if one and its sealed TEST PIN
+are staged (the PIN path is `deploy/seal-hsm-pin.sh`, PIN-CUSTODY.md:69,213), and the live endpoint, `/v1/health/live`. Send no
+sign or other operation (section 1.6): with no collector it would be refused before the token is used, and its audit
+event would block section 5.1. Then collect the events:
 
 ```sh
 journalctl -k -g 'apparmor=.*profile="regalia-kms"'
@@ -998,13 +1003,32 @@ they are. These fields go in, with the values of `config/daemon.example.json` un
   `internal/config/config.go:560-565`).
 - `audit_sink_url`: the TEST collector's, if one runs. Without it the host gets its lease but refuses every operation: each
   allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:462`, `internal/audit/audit.go:423-425`).
-  Leave it out if the collector cannot be reached from the host: the daemon would not start.
+  With a bench token staged, set it before the daemon's first start on this config, and have the collector running and
+  reachable from the host. If it does not answer, the daemon does not start, and it tries again every 5 seconds. Do not take
+  the field out to get past that: the daemon would record its first lease in its audit journal, and could then not start
+  against the collector.
+
+With a bench token staged, first check on the host that the audit journal is still empty (the path is the config's
+`audit_journal_path`):
+
+```sh
+stat -c '%s %n' /var/lib/regalia-kms/audit.jsonl
+```
+
+It must print size 0, or say that there is no such file. A daemon whose journal already holds events refuses to start against a
+collector that holds none of them: `collector holds nothing for this stream` (`AUDIT-COLLECTOR.md:138-142`, section 4.1). This
+run expects an empty journal here, because day 1 sends no operation request (section 1.6).
 
 All three `fencing_*` fields stay out: nothing on a single node writes the site lease, and with them the daemon is never
 ready (`internal/fencing/standby.go:45-49`). Check the file with `-check-config` as in section 1.6, then put it on the host at
 its /var name, `/var/lib/regalia-etc/regalia-kms/config.json`. **[NOT ON MAIN: no repository command writes the TEST config;
 section 1.6 says what stands in]**
-*Expected:* `-check-config` passes on the build machine. *Duration:* 10 min. *STOP:* it fails: fix the file off-box.
+*Expected:* the journal is empty or absent, and `-check-config` passes on the build machine. *Duration:* 10 min. *STOP:*
+
+- `-check-config` fails: fix the file off-box.
+- The journal is not empty, or the daemon later refuses to start with `collector holds nothing for this stream`
+  (`journalctl -u regalia-kms`): stop the run and raise it with the maintainers. There is no procedure for this yet. Do not
+  delete, move or edit the journal, and do not take `audit_sink_url` out.
 
 **5.2 Start on enrolment's files.** First confirm that the commit made all four, on the host:
 
