@@ -327,7 +327,7 @@ membership chain. The statement is good for one hour, one trail and one position
    again repeats the refusal.
 2. **Write the request**, as the shipper's own user, through the trail's reader group. It sends no event:
 
-       runuser -u regalia-audit-ship -G regalia-audit-sync -- python3 -Es /usr/lib/regalia-kms/deploy/baremetal/trails.py exec-ship sync \
+       runuser -u regalia-audit-ship -g regalia-audit-ship -G regalia-audit-sync -- python3 -Es /usr/lib/regalia-kms/deploy/baremetal/trails.py exec-ship sync \
            -- -collector https://collector.example:8443 -site sitea \
            -tls-cert /etc/regalia/audit-ship/client.crt -tls-key /etc/regalia/audit-ship/client.key \
            -server-ca /etc/regalia/audit-ship/collector-ca.pem -head /var/lib/regalia-audit-ship/sync.head.json \
@@ -337,8 +337,10 @@ membership chain. The statement is good for one hour, one trail and one position
    `trails.py exec-ship` resolves the trail's path from its registry, as the unit does; the collector and the site
    are the unit's own, in `/etc/regalia/audit-ship.env`. The group is the trail's reader group, the unit's own
    (`regalia-audit-ship@sync.service.d/reader.conf`): `regalia-audit-sync` for sync, `regalia-audit` for the
-   operator tools' trails. The trails are 0640, and the shipper's user reads them through that group. If the
-   collector is not behind the mark, it writes nothing and says so.
+   operator tools' trails. The trails are 0640, and the shipper's user reads them through that group. `-g`
+   keeps the shipper's own primary group: with only `-G`, `runuser` takes the first supplementary group as the
+   primary, and the user cannot read its `client.key` (0640 root:regalia-audit-ship), and fails before writing
+   the request. If the collector is not behind the mark, it writes nothing and says so.
 3. **The owner asks the collector's operator**, by another route than the node:
    - What is the fingerprint of the collector's certificate? It must be the request's `collector_cert_sha256`.
    - Which streams does it hold for this site, **under any certificate**, and what is the last sequence and hash of
