@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -80,5 +81,54 @@ func TestAPendingRecordWithTrailingDataIsCorrupt(t *testing.T) {
 		if _, err := readHandoverPendingRecord(path); err == nil || !errors.Is(err, errPendingRecordCorrupt) {
 			t.Fatalf("a record with a trailing %q: %v, want errPendingRecordCorrupt", suffix, err)
 		}
+	}
+}
+
+// TestAFailedPendingRecordSaveIsNotReReported: the alarm reaches the collector, but writing the
+// record that says so fails. The next pass of the same shipper must retry only the save: the
+// report is remembered by the running process (the pendingAlarmReported the loop keeps), not
+// raised again, and Alarm:true is written only once the report is made. The two passes share that
+// memory, the way the loop's passes do; a restart would be a new memory and re-raise.
+func TestAFailedPendingRecordSaveIsNotReReported(t *testing.T) {
+	_, path, headPath, sink := pendingStateScenario(t)
+	dir := filepath.Dir(headPath)
+	head, herr := readHeadFile(headPath, "sync", "sitea.sync")
+	if herr != nil {
+		t.Fatal(herr)
+	}
+	o := options{trail: "sync", path: path, site: "sitea", head: headPath, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
+	movePendingRecordFirstSeen(t, headPath, time.Now().Add(-time.Hour-30*time.Minute))
+	if err := os.Chmod(dir, 0o555); err != nil { // the record's save fails: the directory will not take the rename
+		t.Fatal(err)
+	}
+	reported := &pendingAlarmReported{} // the process's memory, shared by both passes
+	if err := handoverPending(context.Background(), sink, o, head, reported); err == nil || !strings.Contains(err.Error(), "the hand-over pending record") {
+		t.Fatalf("the pass with a failed save: %v, want the record-save error", err)
+	}
+	if len(sink.alarms) != 1 {
+		t.Fatalf("the pass with a failed save raised %d alarms, want 1", len(sink.alarms))
+	}
+	var rec pendingRecordFile
+	if raw, rerr := os.ReadFile(pendingRecordPath(headPath)); rerr != nil {
+		t.Fatal(rerr)
+	} else if jerr := json.Unmarshal(raw, &rec); jerr != nil || rec.Alarm {
+		t.Fatalf("the save failed but the record says Alarm: %s %v", raw, jerr)
+	}
+	// the save can succeed again: only it is retried, not the report (same process, same memory)
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := handoverPending(context.Background(), sink, o, head, reported); !errors.Is(err, errHandoverPending) {
+		t.Fatalf("the retrying pass: %v, want errHandoverPending", err)
+	}
+	if len(sink.alarms) != 1 {
+		t.Fatalf("the retrying pass raised %d alarms, want 1 (the report went once)", len(sink.alarms))
+	}
+	raw, rerr := os.ReadFile(pendingRecordPath(headPath))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if jerr := json.Unmarshal(raw, &rec); jerr != nil || !rec.Alarm {
+		t.Fatalf("the retried save did not record Alarm:true: %s %v", raw, jerr)
 	}
 }
