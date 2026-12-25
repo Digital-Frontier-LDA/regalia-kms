@@ -570,6 +570,40 @@ class Rotation(Case):
                 os.unlink(hold)
             os.unlink(head)
 
+    def test_a_stopped_shippers_hold_also_leaves_the_archives_a_cut_prune_left(self):
+        """A prune cut after its marker left the archive it covered standing behind it. A
+        hold that stands then removes nothing at all: neither the archive the receipts name
+        nor the one the cut left — the cut's archive would be unlinked first of all, before
+        the receipts were ever checked. The next unheld prune takes it, the cut's own
+        completion."""
+        for i in range(12):
+            trails.append(self.path, {"event": "e", "i": i})
+        before = self.archives()
+        self.assertGreaterEqual(len(before), 2)
+        first = open(os.path.join(self.d, before[0]), "rb").read().count(b"\n")
+        head, _ = self.head(first)
+        hold = head + ".held"
+        try:
+            # the cut: the marker is in, the archive it covers still stands
+            with unittest.mock.patch.object(trails.os, "unlink", side_effect=OSError("cut")):
+                with self.assertRaises(OSError):
+                    self.prune(head)
+            self.assertEqual(self.archives(), before)
+            with open(hold, "w") as f:
+                json.dump({"reason": "the shipper stands stopped", "time": "2026-02-11T00:00:00Z"}, f)
+            with unittest.mock.patch("sys.stderr") as stderr:
+                self.assertEqual(self.prune(head), 0)
+            self.assertEqual(self.archives(), before)
+            self.assertIn("HELD", stderr.write.call_args_list[0][0][0])
+            # the hold gone: the cut's own completion
+            os.unlink(hold)
+            self.assertEqual(self.prune(head), 1)
+            self.assertEqual(self.archives(), before[1:])
+        finally:
+            if os.path.exists(hold):
+                os.unlink(hold)
+            os.unlink(head)
+
     def test_the_receipt_key_can_rotate_with_an_overlap(self):
         """#288 (regalia-kms-24): the pinned keys are a set. With old and new pinned, receipts by either
         hold; once the old is dropped, a receipt it signed is refused."""

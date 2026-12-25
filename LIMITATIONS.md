@@ -692,6 +692,11 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     the host's only copy of the lines a rolled-back collector no longer holds; the shipper's first successful
     pass removes the hold, and the prune resumes. A rollback the shipper has not yet seen (before its next pass)
     is not covered by the hold: a prune that runs in that window still works from the receipts as they stand.
+    The hold's own writing can fail in its turn (the state directory's file system full or unwritable): the
+    stop then retries only the write, on the shipper's pass interval, the metric meanwhile saying the trail is
+    stopped, and a run that ends before the hold stands exits 1 — the exit the unit restarts — so a hold that
+    can never be written keeps the shipper restarting, stopping again and retrying the hold on every run; the
+    prune is not held in the window from the stop until the hold is written.
   - The trail shippers' zero position is the same answer for two states, and no endpoint of the contract tells
     them apart: a hand-over that has not happened (the collector knows nothing for the new certificate) and a
     hand-over that has, with the collector's stream for the site empty (it lost everything, or an empty stream

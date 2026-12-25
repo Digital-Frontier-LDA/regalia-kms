@@ -349,9 +349,12 @@ alarm log for what was recorded.
 membership chain. The statement is good for one hour, one trail and one position.
 
 1. **The shipper is already stopped** (it exits 3 and the unit does not restart it). Leave it stopped: starting it
-   again repeats the refusal. **Stop the trail's prune timer** (`systemctl stop regalia-audit-prune@<trail>.timer`)
-   while you act: the hold file covers the stops the shipper has seen, and a rollback before its next pass is not
-   among them (LIMITATIONS.md) — with the timer stopped, no prune runs while the recovery is open.
+   again repeats the refusal. **Stop the trail's prune timer and a run of the prune already going**
+   (`systemctl stop regalia-audit-prune@<trail>.timer regalia-audit-prune@<trail>.service`) while you act: the
+   hold file covers the stops the shipper has seen, and a rollback before its next pass is not among them
+   (LIMITATIONS.md) — the timer stopped, no prune starts while the recovery is open, and the one that was
+   running is stood down with it: `systemctl is-active regalia-audit-prune@<trail>.timer regalia-audit-prune@<trail>.service`
+   says `inactive` for both, and no prune runs while the recovery is open.
 2. **Write the request**, as the shipper's own user, through the trail's reader group. It sends no event:
 
        runuser -u regalia-audit-ship -g regalia-audit-ship -G regalia-audit-sync -- python3 -Es /usr/lib/regalia-kms/deploy/baremetal/trails.py exec-ship sync \

@@ -259,14 +259,37 @@ func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer, r
 		// (trailHoldPath) before the exit: with the shipper stood down, the head file's
 		// receipts stand unverified against the collector's present position, and a collector
 		// rolled back behind them would leave the archives the host's only copy of the lines.
+		// A stop does not exit 3 until the hold is written: a hold write that fails is
+		// retried on the pass's own interval, and a stop that ends first (the context, or its
+		// one pass under -owner-step) exits 1, which the unit restarts, so the hold is
+		// written before the next exit.
 		stopped := errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt) || errors.Is(err, errPendingRecordCorrupt)
 		if metricsErr := writeMetrics(o.metrics, o.trail, committed, total, stopped, err == nil); metricsErr != nil {
 			fmt.Fprintf(out, "regalia-audit-ship: the metrics file could not be written: %v\n", metricsErr)
 		}
 		if stopped {
 			if o.head != "" {
-				if holdErr := writeTrailHold(trailHoldPath(o.head), err.Error()); holdErr != nil {
+				// The exit 3 stands on the hold: it is what the prune checks, and a stop that
+				// exits without it would leave the prune free to run over the stale receipts.
+				// A write that fails is retried on the pass's own interval — no new pass, no
+				// new alarm, the metric already says stopped — and only when the hold stands
+				// does the stop return the error the unit does not restart. A stop that ends
+				// first (the context, or its one pass under -owner-step) exits 1 instead: the
+				// unit restarts it, the next run stops again, and the hold is written before
+				// that exit.
+				for {
+					if holdErr := trailHoldWrite(trailHoldPath(o.head), err.Error()); holdErr == nil {
+						return err
+					}
 					fmt.Fprintf(out, "regalia-audit-ship: the prune hold could not be written: %v\n", holdErr)
+					if o.once {
+						return fmt.Errorf("%w: %s", errHoldUnwritten, err)
+					}
+					select {
+					case <-ctx.Done():
+						return fmt.Errorf("%w: %s", errHoldUnwritten, err)
+					case <-time.After(o.interval):
+					}
 				}
 			}
 			return err
@@ -573,6 +596,13 @@ func replaceFile(path string, body []byte) error {
 	return os.Rename(temporary.Name(), path)
 }
 
+// errHoldUnwritten: a stop that ended before its prune hold stood — the context of a running
+// shipper, or the one pass of -owner-step — is not the exit the unit does not restart: it
+// exits 1, the unit restarts it, the next run stops again, and writes the hold before its own
+// exit. It does not wrap the stop's error: wrapped, the stop's sentinel would follow it into
+// the exit mapping, and the exit would be the 3 that stands the stop down without the hold.
+var errHoldUnwritten = errors.New("the stop's prune hold is not yet written")
+
 // trailHoldPath is the prune hold's place: beside the head file, in the shipper's own state
 // directory. The name is one rule, one place each side: deploy/baremetal/trails.py's prune
 // derives the same path (its _prune_hold is this hold's check), and removes nothing while the
@@ -595,6 +625,11 @@ func writeTrailHold(path, reason string) error {
 	}
 	return replaceFile(path, encoded)
 }
+
+// trailHoldWrite is the hold's write, a variable so a test can refuse it deterministically,
+// the way handoverPendingSave refuses the record's save: a full state directory is not a
+// failure a test can make on its own.
+var trailHoldWrite = writeTrailHold
 
 func saturatingBacklog(total, committed uint64) uint64 {
 	if committed >= total {

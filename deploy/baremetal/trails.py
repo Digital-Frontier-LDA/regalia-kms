@@ -584,25 +584,35 @@ def _prune_hold(head_path):
     (path, reason) when the prune waits — the reason is the shipper's, from the file when it
     reads, and this check's own words when the file cannot be read, is not a regular file, or
     cannot be checked at all: a hold that cannot be made certain of waits, since removing an
-    archive is not undone. Returns None when the check is made and no hold stands."""
+    archive is not undone. Returns None when the check is made and no hold stands. The check
+    and the read are one open of the path (O_NOFOLLOW, never through a link), and the type is
+    the descriptor's: a path swapped for a link or another file under the check is refused by
+    the open, and no later step reads a file the check did not make."""
     hold_path = head_path + ".held"
     try:
-        st = os.lstat(hold_path)
+        fd = os.open(hold_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError as failure:
         return hold_path, "the hold file %s cannot be checked: %s" % (hold_path, failure)
-    if not stat.S_ISREG(st.st_mode):
-        return hold_path, "the hold file %s is not a regular file" % hold_path
     try:
-        with open(hold_path, "rb") as f:
-            raw = f.read(4096)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return hold_path, "the hold file %s is not a regular file" % hold_path
+        raw = b""
+        while len(raw) < 4096:                                           # the hold is small; 4096 is its bound
+            part = os.read(fd, 4096 - len(raw))
+            if not part:
+                break
+            raw += part
         record = json.loads(raw)
         reason = record.get("reason") if isinstance(record, dict) else None
         if not isinstance(reason, str) or not reason:
             return hold_path, "the hold file %s names no reason" % hold_path
     except (OSError, ValueError) as failure:
         return hold_path, "the hold file %s cannot be read: %s" % (hold_path, failure)
+    finally:
+        os.close(fd)
     return hold_path, reason
 
 
