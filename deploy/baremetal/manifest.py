@@ -193,7 +193,7 @@ TOPOLOGY_NODES = {membership.SINGLE_NODE: 1, membership.MULTI_NODE: 3}
 # constant equal to the file's bytes: a new version of the text changes both, in one commit.
 SINGLE_NODE_LIMITS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                   "docs", "single-node-limits.md")
-SINGLE_NODE_LIMITS_SHA256 = "613b325fe73eaae0aacf7bdd62a305193e42358aa374bc8e83f3fbf696578e72"
+SINGLE_NODE_LIMITS_SHA256 = "696f304f0c909affdf161817920eaf079cb3ffa0242248ce2d8009c5dbf25418"
 SINGLE_NODE_LIMITS_MAX = 64 * 1024
 # What the operator types at the console (never an argument): the first 8 hex of the text's digest bind the phrase to
 # the text printed above it.
