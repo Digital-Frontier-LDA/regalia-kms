@@ -695,7 +695,11 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     the new certificate's own stream, and a recovery request would have to name a position it cannot prove —
     and raises a distinct alarm at the collector naming the state — once, after the state has been pending
     for an hour, measured from the first time this shipper saw it, kept on disk beside the head file, so a
-    restart continues the same hour, and a restart after the alarm raises no second one: the stream is empty
+    restart continues the same hour, and a restart after the alarm raises no second one — the shipper's word
+    for what it sent, not a count the collector's log is held to: a report that keeps failing can leave no
+    alarm there at all, and a recorded report whose response was lost, or a crash before the record is saved,
+    can give a second, so the operator checks both the shipper's error and the collector's alarm log. The
+    state: the stream is empty
     at the collector while the head records another client certificate, and the way out needs no owner — if
     the hand-over is pending, run `regalia-audit-ship handover`; if the stream was lost, restore it from the
     collector's backup, or set the head file to this certificate with committed 0, as

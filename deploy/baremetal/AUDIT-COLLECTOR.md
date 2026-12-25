@@ -313,8 +313,11 @@ run `regalia-audit-ship handover`; if the collector lost the stream, restore it 
 backup, or, having verified that on the collector's host, set the trail's head file to this certificate with
 `committed` 0. A zero position has those two readings because the contract (section 1) reports positions
 only — no endpoint reports the hand-over state — so the shipper refuses the pending way in both, and
-closing the gap needs a new endpoint in the collector's contract. The alarm reaches the collector's log
-even when nobody has looked at the shipper's error.
+closing the gap needs a new endpoint in the collector's contract. The alarm is meant to reach the
+collector's log even when nobody has looked at the shipper's error, but a report that keeps failing can
+leave no alarm in that log at all, and a recorded report whose response was lost — or a crash before the
+record is saved — can give a second one: the operator checks both the shipper's error and the collector's
+alarm log for what was recorded.
 - **The hand-over is not recorded** — on the collector's host, by another route than the node: `handovers.jsonl`
   holds no line for this certificate, and the alarm log names no record for it. Make it: 4.3, "The
   certificate changed." The shipper then reads the line's first identity's streams and goes on its own. If
