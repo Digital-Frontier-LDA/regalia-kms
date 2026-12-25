@@ -379,7 +379,7 @@ def main():
         for path in (DROPIN / "reader.conf", ADM_DROPIN / "reader.conf", ADM_HEAD, METRICS.with_name("admission.prom"),
                      ENROL_DROPIN / "reader.conf", HEAD.with_name("enrol.head.json"), METRICS.with_name("enrol.prom"), ENROL_TRAIL,
                      INSTALLED, BIN, ENV, NODE_JSON, ETC / "client.crt", ETC / "client.key", ETC / "collector-ca.pem",
-                     ETC / "collector-receipt.pub", METRICS, HEAD):
+                     ETC / "collector-receipt.pub", METRICS, HEAD, HEAD.with_name("sync.head.json.handover-pending.json")):
             if path.exists():
                 path.unlink()
         for directory in (DROPIN, ADM_DROPIN, ENROL_DROPIN, ETC, METRICS.parent):

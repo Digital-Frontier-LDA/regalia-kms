@@ -693,11 +693,15 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     hand-over that has, with the collector's stream for the site empty (it lost everything, or an empty stream
     file loaded: the collector accepts one). The shipper refuses the pending way in both — shipping would start
     the new certificate's own stream, and a recovery request would have to name a position it cannot prove —
-    and raises a distinct alarm at the collector naming the state: the stream is empty at the collector after
-    the head recorded a hand-over, and recovery needs the owner. The operator distinguishes the two on the
-    collector's host (handovers.jsonl and the alarm log) and acts as
-    [`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md) 4.4 says. Closing the gap needs a new endpoint in
-    the collector's contract — one that reports the hand-over state — which the reference collector does not serve.
+    and raises a distinct alarm at the collector naming the state — once, after the state has been pending
+    for an hour, measured from the first time this shipper saw it, kept on disk beside the head file, so a
+    restart continues the same hour, and a restart after the alarm raises no second one: the stream is empty
+    at the collector while the head records another client certificate, and the way out needs no owner — if
+    the hand-over is pending, run `regalia-audit-ship handover`; if the stream was lost, restore it from the
+    collector's backup, or set the head file to this certificate with committed 0, as
+    [`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md) 4.4 says. The operator distinguishes the two on
+    the collector's host (handovers.jsonl and the alarm log). Closing the gap needs a new endpoint in the
+    collector's contract — one that reports the hand-over state — which the reference collector does not serve.
 
 ## Single-node deployments
 

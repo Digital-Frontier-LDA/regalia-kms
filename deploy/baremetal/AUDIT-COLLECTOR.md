@@ -302,13 +302,19 @@ signed under the trail's mark N, which is now M: make a new request`.
 **An empty stream after a hand-over reads as a pending one, and the shipper says so out loud.** When the
 trail's head file still records another client certificate and the collector answers this one with position
 zero, the shipper cannot ship — its `hand-over pending` refusal — and it cannot write a recovery request
-either, which would have to name a position it cannot prove. It waits, and every pass raises a distinct
-alarm at the collector on the same path as the collector-behind alarm: the stream is empty at the collector
-after the head recorded a hand-over; the hand-over may be pending, or the collector may have lost the
-stream, and recovery in the latter case needs the owner. A zero position has those two readings because the
-contract (section 1) reports positions only — no endpoint reports the hand-over state — so the shipper
-refuses the pending way in both, and closing the gap needs a new endpoint in the collector's contract. The
-alarm reaches the collector's log even when nobody has looked at the shipper's error.
+either, which would have to name a position it cannot prove. It waits, refusing on every pass, and after the
+state has been pending for an hour it raises a distinct alarm at the collector — once, on the same path as
+the collector-behind alarm. The hour runs from the first time this shipper saw the state, and that first
+seen is kept on disk beside the head file, so a shipper that restarts often continues the same hour; a
+restart after the alarm raises no second one, and a report that failed is raised again on later passes
+until it is recorded. The alarm names the state and the way out, and neither needs the owner: the stream is
+empty at the collector while the head records another client certificate, so if the hand-over is pending,
+run `regalia-audit-ship handover`; if the collector lost the stream, restore it from the collector's
+backup, or, having verified that on the collector's host, set the trail's head file to this certificate with
+`committed` 0. A zero position has those two readings because the contract (section 1) reports positions
+only — no endpoint reports the hand-over state — so the shipper refuses the pending way in both, and
+closing the gap needs a new endpoint in the collector's contract. The alarm reaches the collector's log
+even when nobody has looked at the shipper's error.
 - **The hand-over is not recorded** — on the collector's host, by another route than the node: `handovers.jsonl`
   holds no line for this certificate, and the alarm log names no record for it. Make it: 4.3, "The
   certificate changed." The shipper then reads the line's first identity's streams and goes on its own. If
