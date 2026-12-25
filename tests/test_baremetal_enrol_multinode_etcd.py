@@ -4,8 +4,8 @@ journals a binding that verifies under the manifest — instead of refusing. A n
 the manifest is refused and writes nothing. Renewal of a multi-node member is refused until the render
 step's slice (slice 4): no key, no TPM call, no file. A member the manifest names without a signing key
 (no manifest before schema v4 carries one) is refused the same way, and so is a whole manifest before
-schema v4. The trusted bundle and etcd.conf.yml wait on the other members' bindings and the measured
-round trip (the render step, slice 2), so they are not written yet. No TPM here: as in
+schema v4. The trusted bundle and etcd.conf.yml are not written by this step: they are the render step's
+(`enrol render`, slice 2, tests/test_baremetal_enrol_multinode_render.py). No TPM here: as in
 tests/test_baremetal_enrol_etcd.py, the signing key's signature and systemd-creds are stood in for, and
 the recipe they are given is what is checked."""
 import unittest
