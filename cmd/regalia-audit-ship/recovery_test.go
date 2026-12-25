@@ -59,6 +59,9 @@ func (sink *recoveryCollector) ClientCertificateSHA256() string { return strings
 // owner key, beside its root key, as the node publishes it.
 func verifiedChain(t *testing.T, dir string) (string, string, ed25519.PrivateKey) {
 	t.Helper()
+	if err := os.Chmod(dir, 0o755); err != nil { // CI's umask 002 makes it group-writable
+		t.Fatal(err)
+	}
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "vectors", "membership-v5.json"))
 	if err != nil {
 		t.Fatal(err)

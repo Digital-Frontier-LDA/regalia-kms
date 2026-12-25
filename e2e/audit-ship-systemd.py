@@ -319,7 +319,7 @@ def scenario(work, binaries):
     ok(status.get("ActiveState") == "failed" and status.get("NRestarts") == "0", "systemd did not restart it", status)
     alarms = [json.loads(line) for line in (state / "alarms.jsonl").read_text().splitlines()]
     ours = [a for a in alarms if a.get("site") == "sitea.sync" and "reported by the client" in a.get("reason", "")]
-    ok(len(ours) == 1 and "cut short" in ours[0]["reason"], "the collector's alarm log holds the shipper's alarm", alarms)
+    ok(len(ours) == 1 and "are gone from the file" in ours[0]["reason"], "the collector's alarm log holds the shipper's alarm", alarms)
     ok(stream_lines(state) == 6, "the collector's stream still holds the 6 committed lines", stream_lines(state))
     ok(until(lambda: metrics_say('regalia_audit_trail_tampered{trail="sync"} 1'), 30), "the metrics say tampered",
        METRICS.read_text() if METRICS.exists() else "")
