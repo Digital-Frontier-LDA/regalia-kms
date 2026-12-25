@@ -91,18 +91,17 @@ func TestAPendingRecordWithTrailingDataIsCorrupt(t *testing.T) {
 // memory, the way the loop's passes do; a restart would be a new memory and re-raise.
 func TestAFailedPendingRecordSaveIsNotReReported(t *testing.T) {
 	_, path, headPath, sink := pendingStateScenario(t)
-	dir := filepath.Dir(headPath)
 	head, herr := readHeadFile(headPath, "sync", "sitea.sync")
 	if herr != nil {
 		t.Fatal(herr)
 	}
 	o := options{trail: "sync", path: path, site: "sitea", head: headPath, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
 	movePendingRecordFirstSeen(t, headPath, time.Now().Add(-time.Hour-30*time.Minute))
-	if err := os.Chmod(dir, 0o555); err != nil { // the record's save fails: the directory will not take the rename
-		t.Fatal(err)
-	}
-	// an early failure leaves no unwritable directory behind
-	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	// the record's save fails: a refused save, deterministic for any user — root ignores the
+	// directory mode that used to make the rename fail
+	save := handoverPendingSave
+	handoverPendingSave = func(string, handoverPendingRecord) error { return errors.New("the record's save is refused") }
+	t.Cleanup(func() { handoverPendingSave = save })
 	// the process's memory, shared by both passes
 	reported := &pendingAlarmReported{}
 	if err := handoverPending(context.Background(), sink, o, head, reported); err == nil || !strings.Contains(err.Error(), "the hand-over pending record") {
@@ -118,9 +117,7 @@ func TestAFailedPendingRecordSaveIsNotReReported(t *testing.T) {
 		t.Fatalf("the save failed but the record says Alarm: %s %v", raw, jerr)
 	}
 	// the save can succeed again: only it is retried, not the report (same process, same memory)
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	handoverPendingSave = save
 	if err := handoverPending(context.Background(), sink, o, head, reported); !errors.Is(err, errHandoverPending) {
 		t.Fatalf("the retrying pass: %v, want errHandoverPending", err)
 	}

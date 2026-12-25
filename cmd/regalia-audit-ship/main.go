@@ -764,7 +764,7 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		// record is a new state, and is reported again.
 		reported.clear()
 		rec = handoverPendingRecord{Previous: head.Identity, Mark: head.Committed, Identity: o.identity, FirstSeen: now}
-		if err := writeHandoverPendingRecord(recordPath, rec); err != nil {
+		if err := handoverPendingSave(recordPath, rec); err != nil {
 			return fmt.Errorf("the hand-over pending record: %w", err)
 		}
 	}
@@ -790,7 +790,7 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		// a failed save leaves Alarm:false on disk and is retried on the next pass, without the
 		// report being raised again.
 		rec.Alarm = true
-		if err := writeHandoverPendingRecord(recordPath, rec); err != nil {
+		if err := handoverPendingSave(recordPath, rec); err != nil {
 			return fmt.Errorf("the hand-over pending record: %w", err)
 		}
 		reported.clear() // the record is saved with the alarm: the memory exists only for a failed save
@@ -811,6 +811,11 @@ func handoverPendingAlarmReason(trail, identity string, mark uint64) string {
 // handoverPendingNow is the clock the pending state's hour is measured on. A variable so a test
 // can move time without sleeping.
 var handoverPendingNow = time.Now
+
+// handoverPendingSave is the pending record's save. A variable so a test can refuse it
+// deterministically: the save's failure used to be a directory mode, and a root runner
+// ignores modes.
+var handoverPendingSave = writeHandoverPendingRecord
 
 // pendingAlarmAfter is how long the shipper waits in the pending state before its alarm goes.
 const pendingAlarmAfter = time.Hour

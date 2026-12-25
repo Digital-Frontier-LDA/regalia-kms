@@ -55,12 +55,12 @@ func TestARemovedPendingRecordIsReportedAgain(t *testing.T) {
 	}
 	o := options{trail: "sync", path: path, site: "sitea", head: headPath, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
 	reported := &pendingAlarmReported{} // the process's memory, shared by the passes, as the loop's are
-	dir := filepath.Dir(headPath)
 	writePendingRecord(t, headPath, time.Now().Add(-time.Hour-30*time.Minute))
-	if err := os.Chmod(dir, 0o555); err != nil { // the record's save fails: the directory will not take the rename
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	// the record's save fails: a refused save, deterministic for any user — root ignores the
+	// directory mode that used to make the rename fail
+	save := handoverPendingSave
+	handoverPendingSave = func(string, handoverPendingRecord) error { return errors.New("the record's save is refused") }
+	t.Cleanup(func() { handoverPendingSave = save })
 	if err := handoverPending(context.Background(), sink, o, head, reported); err == nil || !strings.Contains(err.Error(), "the hand-over pending record") {
 		t.Fatalf("the pass with a failed save: %v, want the record-save error", err)
 	}
@@ -74,9 +74,7 @@ func TestARemovedPendingRecordIsReportedAgain(t *testing.T) {
 		t.Fatalf("the failed save recorded Alarm:true: %s %v", raw, jerr)
 	}
 	// the record is deleted from disk: the state now lives in the record the next pass writes
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	handoverPendingSave = save
 	if err := os.Remove(pendingRecordPath(headPath)); err != nil {
 		t.Fatal(err)
 	}
