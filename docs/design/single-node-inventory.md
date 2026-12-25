@@ -87,7 +87,7 @@ Not counted (false positives checked and left out):
 | `FENCING.md:21` | b | "A server cut off from the majority can't renew": the partition safety argument; N=1 has no partition. |
 | `FENCING.md:27` | b | "A stateful operation is committed by a majority before the HSM is used" (etcd majority). N=1 etcd majority = itself; spend-once then rests on one disk. |
 | `FENCING.md:67` | b | "Stateful keys wait for a majority." |
-| `FENCING.md:108` | a | "Only stateful operations pay a majority round trip": latency claim; 0 at N=1. |
+| `FENCING.md:111` | a | "Only stateful operations pay a majority round trip": latency claim; 0 at N=1. |
 | `LIMITATIONS.md:461` | a | "EtcdState (one Reserve, one majority transaction before the HSM)". The majority is of the etcd member count. |
 | `README.md:43` | a | "every server serves while it holds its own lease, which 2 of the 3 servers co-sign. Stateful operations commit on a majority". This should say "a majority of N". |
 | `tests/test_baremetal_membership_v4.py:66` | c | nodes4()` builds ("a","b","c"); it is reused by `test_baremetal_heartbeat_v4.py:33` and `test_baremetal_revoke.py:35`. |
@@ -719,10 +719,10 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/SSH.md:91` | a | "replicated across the three hosts". |
 | `e2e/lib/threenode.py:1` | c | module title "Three KMS nodes on one machine"; becomes "N nodes (N>=1)" |
 | `e2e/three-node-netns.py:10` | c | "three nodes built ... one chain naming all three" |
-| `FENCING.md:124` | c | commissioning test "a cut-off minority stops serving within one lease". |
-| `FENCING.md:125` | c | commissioning test "when one server dies, the other two keep serving" → "the remaining majority". |
-| `FENCING.md:134` | c | test "a lone survivor serves stateless keys only". |
-| `FENCING.md:161` | a | "After a restart of all three servers at once, nothing serves for about one lease" → "all N". |
+| `FENCING.md:127` | c | commissioning test "a cut-off minority stops serving within one lease". |
+| `FENCING.md:128` | c | commissioning test "when one server dies, the other two keep serving" → "the remaining majority". |
+| `FENCING.md:137` | c | test "a lone survivor serves stateless keys only". |
+| `FENCING.md:164` | a | "After a restart of all three servers at once, nothing serves for about one lease" → "all N". |
 | `KERNEL-UPDATE.md:1, 3` | a | "Updating the kernel on the three KMS hosts", "three-site KMS". |
 | | | *2026-12-24 (6790883b): neither line says "three" now: "the KMS hosts" and "the KMS".* |
 | `KERNEL-UPDATE.md:283, 291` | a | "collecting the three hosts' answers", "the three DL360s". |

@@ -95,8 +95,11 @@ before the executor admits an operation, before the hardware is used, and before
    - It also refuses when the last progress notification is older than the lease's length. A stalled watch
      means stale state, not quiet state.
    - In the daemon this is `opstate.StateGate`, joined to the runtime admission rather than to `FencedRunner`. The
-     coordinator asks it before any policy state is spent, and the admission runner asks three times as above. It also
-     compares the lease's session key, cluster ID and state epoch with the daemon's own.
+     coordinator asks it before any policy state is spent, and the admission runner asks three times as above. The
+     coordinator also asks it a fourth time after the audit collector has acknowledged the success record and before
+     the result is handed back: a refusal there withholds the result, but the reservation the policy spent is not
+     given back (recovering from a spent reservation is tracked separately, regalia-kms-uyps). It also compares the
+     lease's session key, cluster ID and state epoch with the daemon's own.
 
 Checks 1 and 2 are cached on the chain file's identity, the lease bytes, and the admission's epoch and
 digest. They are redone when any of these changes, and at least once a minute. Checks 3 and 4 run on every
