@@ -735,9 +735,9 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 			// Not raised yet by this shipper for this record: raise it. A report that failed sets
 			// no memory, so it is raised again on later passes. The record is written Alarm:true
 			// only once the report is made, so a failed report is not recorded.
-			reason := fmt.Sprintf("the trail %s shipped under client certificate %s (its head file records line %d confirmed), and the collector knows nothing for this one: the stream is empty at the collector — the hand-over may be pending (run regalia-audit-ship handover), or the collector may have lost the stream: restore it from the collector's backup, or set the trail's head file to this certificate with committed 0 while the trail holds line 1 (4.4)", o.trail, head.Identity, head.Committed)
+			reason := handoverPendingAlarmReason(o.trail, head.Identity, head.Committed)
 			if len(reason) > 512 {
-				reason = reason[:512]
+				reason = reason[:512] // a last guard for a name longer than the registry's; the text is built to need no cut
 			}
 			if err := sink.ReportAlarm(ctx, 0, "", reason); err != nil {
 				return fmt.Errorf("%w (and the alarm could not be raised at the collector: %v)", errHandoverPending, err)
@@ -754,6 +754,15 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		return fmt.Errorf("%w (alarm raised at the collector)", errHandoverPending)
 	}
 	return errHandoverPending
+}
+
+// handoverPendingAlarmReason is the pending state's alarm reason, built in one place so the
+// alarm's 512-byte bound is tested on the text it actually builds, before any cut: for the
+// longest trail name the registry holds, a full 64-hex identity, and the largest mark, the whole
+// text — the state, the remedy, and the remedy's condition with its pointer — is within the
+// bound. The cut in handoverPending is a last guard for a name longer than the registry's.
+func handoverPendingAlarmReason(trail, identity string, mark uint64) string {
+	return fmt.Sprintf("the trail %s shipped under certificate %s (head file: line %d confirmed), and the collector knows nothing for this one: the stream is empty at the collector — the hand-over is pending (run regalia-audit-ship handover), or the collector lost the stream: restore it from its backup, or set the head file to this certificate with committed 0, which works only while the trail holds line 1 (AUDIT-COLLECTOR.md 4.4)", trail, identity, mark)
 }
 
 // handoverPendingNow is the clock the pending state's hour is measured on. A variable so a test

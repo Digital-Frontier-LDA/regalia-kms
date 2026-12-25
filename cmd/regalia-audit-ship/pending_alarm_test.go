@@ -3,18 +3,24 @@ package main
 // THE PENDING ALARM, RAISED FOR THE RECORD, NOT FOR THE MEMORY: a record that is deleted and
 // re-created, or a pending state that ends and comes back, is reported again — the in-process
 // memory of a raised alarm is bound to the exact record it was raised for, and a new record is
-// not the record it was raised for. And a report that failed is neither remembered nor
-// recorded, so it is raised again.
+// not the record it was raised for. A report that failed is neither remembered nor recorded, so
+// it is raised again. And the reason the alarm carries names its remedy's condition whole,
+// within the bound, for the longest trail name the registry holds.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 )
 
 // writePendingRecord puts the scenario's pending record on disk with its first seen at when, the
@@ -188,5 +194,52 @@ func TestAFailedAlarmReportIsNotRemembered(t *testing.T) {
 	}
 	if sink.raises != 2 {
 		t.Fatalf("a failed report set the memory: %d raises over two passes, want 2", sink.raises)
+	}
+}
+
+// TestTheHandOverPendingAlarmNamesTheConditionWhole: the worst inputs the shipper accepts — the
+// longest trail name the registry holds (deploy/baremetal/trails.py), a full 64-hex identity,
+// and the largest mark — and the alarm the pass actually raises: at most 512 bytes, with the
+// remedy's condition and its pointer whole. On the pre-fix text this fails: the text ran 522
+// bytes for these inputs, was cut to 512 mid-word, and lost "while the trail holds line 1" and
+// the pointer with it.
+func TestTheHandOverPendingAlarmNamesTheConditionWhole(t *testing.T) {
+	dir := t.TempDir()
+	const trail = "recovery-reconcile" // the longest trail name the registry holds
+	path := filepath.Join(dir, trail+"-audit.jsonl")
+	if err := os.WriteFile(path, []byte(`{"at":1,"event":"e","prev":"","seq":1}`+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	identity := strings.Repeat("c3", 32) // a full 64-hex identity
+	mark := uint64(math.MaxUint64)       // the largest mark
+	head := filepath.Join(dir, trail+".head.json")
+	if err := os.WriteFile(head, []byte(fmt.Sprintf(`{"identity":"%s","trail":"%s","stream":"sitea.%s","committed":%d,"archives":[]}`, identity, trail, trail, mark)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec := pendingRecordFile{Previous: identity, Mark: mark, Identity: strings.Repeat("bb", 32), FirstSeen: time.Now().Add(-time.Hour - 30*time.Minute).Unix()}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pendingRecordPath(head), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sink := &fakeSink{}
+	o := options{trail: trail, path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
+	var out bytes.Buffer
+	if err := loop(context.Background(), sink, o, &out, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) {
+		t.Fatalf("the pass: %v\n%s", err, out.String())
+	}
+	if len(sink.alarms) != 1 {
+		t.Fatalf("the pass raised %d alarms, want 1: %s", len(sink.alarms), out.String())
+	}
+	alarm := sink.alarms[0]
+	if len(alarm) > 512 {
+		t.Fatalf("the alarm is %d bytes, over the 512 bound: %q", len(alarm), alarm)
+	}
+	for _, phrase := range []string{"committed 0", "while the trail holds line 1", "AUDIT-COLLECTOR.md 4.4"} {
+		if !strings.Contains(alarm, phrase) {
+			t.Fatalf("the alarm does not hold %q whole (a cut would lose the condition or its pointer): %q", phrase, alarm)
+		}
 	}
 }

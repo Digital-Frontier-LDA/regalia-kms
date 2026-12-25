@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -523,7 +524,7 @@ func TestTheHandOverPendingStateRaisesAnAlarm(t *testing.T) {
 	if len(alarm) > 512 {
 		t.Fatalf("the alarm is %d bytes, over the 512 bound, and would be truncated: %q", len(alarm), alarm)
 	}
-	for _, phrase := range []string{strings.Repeat("aa", 32), "empty", "handover", "committed 0", "line 1", "4.4"} {
+	for _, phrase := range []string{strings.Repeat("aa", 32), "empty", "handover", "committed 0", "line 1", "AUDIT-COLLECTOR.md 4.4"} {
 		if !strings.Contains(alarm, phrase) {
 			t.Fatalf("the alarm does not name the state, the way out, or the remedy's conditions (%q): %q", phrase, alarm)
 		}
@@ -537,6 +538,22 @@ func TestTheHandOverPendingStateRaisesAnAlarm(t *testing.T) {
 	}
 	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || len(sink.alarms) != 1 {
 		t.Fatalf("still pending: %v, %d alarms", err, len(sink.alarms))
+	}
+}
+
+// TestTheHandOverPendingAlarmReasonFitsTheBound: the reason is built in one place, and the
+// bound is tested on the text it actually builds — before any cut — for the worst inputs the
+// shipper accepts: the longest trail name the registry holds (deploy/baremetal/trails.py), a
+// full 64-hex identity, and the largest mark.
+func TestTheHandOverPendingAlarmReasonFitsTheBound(t *testing.T) {
+	reason := handoverPendingAlarmReason("recovery-reconcile", strings.Repeat("c3", 32), math.MaxUint64)
+	if len(reason) > 512 {
+		t.Fatalf("the reason is %d bytes, over the 512 bound, and would be cut: %q", len(reason), reason)
+	}
+	for _, phrase := range []string{"committed 0", "line 1", "AUDIT-COLLECTOR.md 4.4"} {
+		if !strings.Contains(reason, phrase) {
+			t.Fatalf("the reason does not hold %q: %q", phrase, reason)
+		}
 	}
 }
 
