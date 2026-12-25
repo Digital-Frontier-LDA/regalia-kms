@@ -153,7 +153,7 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (36a36c62): recovery is now refused under `single-node`. The node vouches for itself, with its own lease.* |
 | `e2e/lib/threenode.py:2355` | b | activation_signers {threshold 2, parties nodes}: cannot be met with one node; needs threshold 1 (and a decision whether one node may activate alone) or floor(N/2)+1 |
 | | | *2026-12-24 (0a32a901): built: under `single-node` the fixture's genesis comes from `_single_node_genesis()`, with threshold 1. The cited line is now the multi-node one.* |
-| `internal/admission/admission.go:521-526` | b | ModeRecovery`: "this daemon has no stateless-only gate yet: it serves nothing". An N=1 node can only serve under a peer lease (impossible) or recovery (refused), so today it serves nothing. |
+| `internal/admission/admission.go:551-556` | b | ModeRecovery`: "this daemon has no stateless-only gate yet: it serves nothing". An N=1 node can only serve under a peer lease (impossible) or recovery (refused), so today it serves nothing. |
 | | | *2026-12-24 (36a36c62, 748e6f91): mode `single` is built: the daemon can serve at N=1 under the node's own lease, and CI runs it. An installed node gets its lease once the steps after enrolment are done (README section 9a), and serves once an audit collector is configured (regalia-kms-2kmi). It has not run on production hardware. The quoted refusal still holds for mode `recovery`.* |
 | `internal/opstate/state_epoch.go:461-482` | b | a lone survivor "needs every other node quarantined, revoked or retired". At N=1 `loose` and `must` are empty, so the survivor check passes vacuously. What the fence evidence (lines 484-487) means with no other nodes is undefined. |
 | | | *2026-12-24 (36a36c62): a survivor authorization is now refused first under `single-node`, so the vacuous pass is not reached.* |
@@ -167,9 +167,9 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (36a36c62): the threshold of 2 is no longer today's at N=1: under `single-node` the node activates itself, {1, [n]}.* |
 | `LIMITATIONS.md:267` | b | "The owner alone never activates." This should stay true at N=1, so the node must always sign. |
 | `LIMITATIONS.md:270` | b | "with one node dead … an unplanned reboot of a second node stops lease renewals". This is N=3 arithmetic. |
-| `LIMITATIONS.md:490` | b | "Production must set the three settings, with `membership_chain_path`. Without them … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
-| `LIMITATIONS.md:494` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
-| `LIMITATIONS.md:793` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
+| `LIMITATIONS.md` (text gone; was line 490 at b2d6471c) | b | "Production must set the three settings, with `membership_chain_path`. Without them … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
+| `LIMITATIONS.md:510` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
+| `LIMITATIONS.md:809` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
 | `tests/test_baremetal_admission.py:104, 112` | c | issuer "c". |
 | `THREE-SITE-THREAT-MODEL.md:24` | a | "needs two signatures from {node a, node b, node c, the owner}, two of the three servers being the normal path". This should become a node-only quorum of floor(N/2)+1 of the nodes, so that any two node quorums intersect. The owner-assisted path stays the separate recovery step behind its conditions (LIMITATIONS.md:262), never a threshold over the nodes plus the owner, which would admit disjoint quorums such as {a, b} and {c, owner}. At N=1 the node quorum is the node itself (decisions Q2 and Q1: self-signed heartbeats and activation; the owner's card at boot). |
 | `THREE-SITE-THREAT-MODEL.md:46` | a | S4: "co-signed by two of the three servers". This should be "a majority of N". At N=1 the node signs its own lease. |
@@ -445,7 +445,7 @@ Not counted (false positives checked and left out):
 | `e2e/wg-boot-netns.sh:84` | c | "the three site configs" |
 | `e2e/wg-boot-netns.sh:293` | c | `wg show wg-boot peers \| wc -l` = 2; becomes N-1 (0 at N=1: the boot mesh is empty) |
 | | | *2026-12-24 (6c1e6a12): at N=1 the boot mesh is not empty: its one peer is the owner.* |
-| `LIMITATIONS.md:787` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
+| `LIMITATIONS.md:803` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
 
 ## Site advance (10)
 
@@ -610,7 +610,7 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (efabf58e): no longer impossible at N=1: `reanchor --owner-chain`.* |
 | `LIMITATIONS.md:346` | c | "rehearsed on software TPMs only (#391, e2e/three-node-reanchor.py)". Three-node fixture. |
 | `LIMITATIONS.md:348` | c | "The one-peer and both-peers-destroyed cases aren't rehearsed". The N=1 case (zero peers) is the both-destroyed case. |
-| `LIMITATIONS.md:643` | b | "This matters for the one-peer recovery witness (#387)". Peer-based. |
+| `LIMITATIONS.md:659` | b | "This matters for the one-peer recovery witness (#387)". Peer-based. |
 | `PIN-CUSTODY.md:289` | b | "re-anchored from its two peers' chains, with those peers opened the same way first". This should be "N-1 peers". Impossible at N=1. |
 | | | *2026-12-24 (efabf58e): no longer impossible at N=1: `reanchor --owner-chain`.* |
 | `PIN-CUSTODY.md:292` | b | "With only one peer left, the owner's signature over that peer's chain is the second source". Fixed at 2 sources. |
@@ -697,8 +697,8 @@ Not counted (false positives checked and left out):
 | `e2e/three-node-replace.py:200` | c | len(unlocks) == 2 |
 | `e2e/three-node-replace.py:203` | c | len(leases) == 2 |
 | `LIMITATIONS.md:140` | b | "the majority committing a directive as a key-state change on its return". Majority of N. |
-| `LIMITATIONS.md:623` | c | "never checked end to end in a three-node scenario". |
-| `LIMITATIONS.md:640` | c | "In the three-node fixture, advance() prints the puller's trail". |
+| `LIMITATIONS.md:639` | c | "never checked end to end in a three-node scenario". |
+| `LIMITATIONS.md:656` | c | "In the three-node fixture, advance() prints the puller's trail". |
 | `tests/test_threenode_moving_line.py:2` | c | "three-node scenarios' audit steps": wording only; moving_line itself is N-agnostic |
 
 ## Other docs and wording (31)
