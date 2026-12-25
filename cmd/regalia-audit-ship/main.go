@@ -843,8 +843,16 @@ func writeTrailRecoveryRequest(ctx context.Context, sink recoverySink, o options
 	}
 	// A collector that stands behind the prune marker lost lines the host no longer holds: no
 	// statement can cover them, and the pass will refuse them as tampering. Say so now, where
-	// the owner can still act on the collector.
-	if marker, err := readRegular(o.path+".pruned", 4096); err == nil {
+	// the owner can still act on the collector. Only an absent marker skips the check: a marker
+	// that is present but readRegular refuses is refused here, as openSegmentsOnce refuses it,
+	// and not an absence to paper over — the owner would otherwise sign a statement the pass
+	// then cannot act on.
+	marker, markerErr := readRegular(o.path+".pruned", 4096)
+	if markerErr != nil {
+		if !errors.Is(markerErr, os.ErrNotExist) {
+			return fmt.Errorf("the prune marker: %w", markerErr)
+		}
+	} else {
 		decoder := json.NewDecoder(bytes.NewReader(marker))
 		decoder.DisallowUnknownFields()
 		var start audit.TrailStart
