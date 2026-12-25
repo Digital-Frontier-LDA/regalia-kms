@@ -278,7 +278,8 @@ func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer, r
 				// unit restarts it, the next run stops again, and the hold is written before
 				// that exit.
 				for {
-					if holdErr := trailHoldWrite(trailHoldPath(o.head), err.Error()); holdErr == nil {
+					holdErr := trailHoldWrite(trailHoldPath(o.head), err.Error())
+					if holdErr == nil {
 						return err
 					}
 					fmt.Fprintf(out, "regalia-audit-ship: the prune hold could not be written: %v\n", holdErr)
@@ -599,7 +600,7 @@ func replaceFile(path string, body []byte) error {
 // errHoldUnwritten: a stop that ended before its prune hold stood — the context of a running
 // shipper, or the one pass of -owner-step — is not the exit the unit does not restart: it
 // exits 1, the unit restarts it, the next run stops again, and writes the hold before its own
-// exit. It does not wrap the stop's error: wrapped, the stop's sentinel would follow it into
+// exit. It does not wrap the stop's error: wrapped, the stop's error value would follow it into
 // the exit mapping, and the exit would be the 3 that stands the stop down without the hold.
 var errHoldUnwritten = errors.New("the stop's prune hold is not yet written")
 
