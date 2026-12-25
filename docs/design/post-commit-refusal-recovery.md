@@ -119,11 +119,19 @@ would put a secret on the journal's disk and, in the three-node form, in etcd, b
 holds operational state only, and no secret" (FENCING.md:52) and "The KMS stores no secret"
 (`internal/api/handler.go:364`), and undoing the output zeroing the coordinator already does
 (`coordinator.go:504, 538, 546, 554, 560`, `handler.go:239`). For those operations (a) holds
-nothing to release; the recovery they get is the audited void of (b) where its invariant
-permits — which for a P4 refusal it does, the classification stating it (below) — and **none**
-where it does not — the reason is the exclusion itself: re-delivery would require a durable copy
-of the secret, which this system does not keep, so the client's remedy where the void is refused
-is a fresh request (a fresh nonce, and for `release-secret` a fresh envelope), not a release.
+nothing to release, and nothing is ever stored for them, on any path; the recovery they get is
+the audited void of (b) where its invariant permits, and **none** where it does not. The
+partition for them, stated here in full and repeated identically in (b), in the recommendation,
+in the open-decision table and in the test plan, is three buckets: **voidable** — no durable
+"success" and no output left the host — P4, the third check of P12, the after-verification
+sub-case of P13, and P8 in the sub-case in which the "success" record's own local write failed,
+plus the paths that are voidable for every operation (P1–P3, P5, P6, P7, P10, P11, P16, and
+P12/P13 before verification); **never voidable, no release (the client re-issues)** — a
+durable "success" exists — P8 in the sub-case in which its "success" was durable locally, P9,
+P14 and P15. The reason the void is refused in the second bucket is the exclusion itself:
+re-delivery would require a durable copy of the secret, which this system does not keep, so the
+client's remedy where the void is refused is a fresh request (a fresh nonce, and for
+`release-secret` a fresh envelope), not a release.
 
 **Mechanism.** The moment the token's output exists and, where a verifier exists, has verified —
 for a chain request, after `verifyCosmosSignature` (`coordinator.go:501`); for `seal-envelope`,
@@ -155,12 +163,20 @@ sign that timed out for the caller can still finish, reach the write, and land a
 void has committed for its reservation — a stored result beside a void is the double execution
 the void exists to prevent. So the write and the void are serialized on the record, and the write
 fails — no entry, no marker, the output zeroed with the refusal — where the record carries a
-void: on one node the write takes the journal's exclusive lock (the same lock the store's file is
-opened under, and the same lock the void takes with the daemon stopped,
-`cmd/regalia-kms/sequence_recovery.go:7-9`) and re-checks, under it, that no void stands for the
-reservation — the stopped-daemon premise stands beside that check, not on it alone; on three
-nodes the write is a shared-state transaction that fails on a void, or on a state version above
-the write's, in the reservation's record (`reserve.go:22-42`). The one never-voidable path a void
+void. The zeroing is the coordinator's own (`coordinator.go:504`) where the refusal reached it;
+where the executor's timeout won before the operation's goroutine finished
+(`executor.go:82-85`), the coordinator's zeroing ran while `output` was still nil, and the late
+goroutine zeroes its own buffer inside the callback when the conditional commit fails. On one
+node there are two different locks, and only one of them is the check's ground: the journal's
+`flock` is held for the process lifetime from open (`internal/policy/state.go:313-321`), and
+it is what keeps the offline void CLI out of the journal while the daemon runs — the CLI opens
+the same journal (`cmd/regalia-kms/sequence_recovery.go:285`) and the lock refuses it
+(`sequence_recovery.go:7-9`) — so the stopped-daemon premise stands beside the re-check, not on
+it alone; in-process, the write and any in-process void or void fixture serialize on
+`FileState.mu` (`internal/policy/state.go:34`), and the write re-checks, under it, that no void
+stands for the reservation. On three nodes the write is a shared-state transaction that fails on
+a void, or on a state version above the write's, in the reservation's record
+(`reserve.go:22-42`). The one never-voidable path a void
 can refuse the write of — P13's after-verification sub-case, in the window between the 504 and
 the write — is already voided when the write is refused, so the at-most-one-void rule ends the
 story and the entry it would have held never exists.
@@ -177,7 +193,8 @@ whose `Data` is empty and whose approval commits to the nonce and ciphertext len
 route's, derived from the object and binding, not caller-chosen), and for `wrap`, the
 request's envelope AAD — the `envelope_aad_base64` field the handler accepts
 (`handler.go:111`, decoded at `handler.go:392` and carried to the backend as `handler.go:57`),
-which the token's wrap consumes (`provider.go:442`) — a retry that keeps the nonce, the payload
+which the token's wrap consumes (`internal/backend/nitrokey/provider.go:442`; the YubiKey
+backend's wrap does the same, `internal/backend/yubikey/provider.go:351`) — a retry that keeps the nonce, the payload
 and the digest but changes the AAD never matches the stored entry. A retry is matched against the
 store before policy is asked; on a match — and only on a match — the stored result is released without touching the token
 and without a new reservation. A same-nonce request with different bytes does not match the stored
@@ -216,8 +233,10 @@ collector-outage case (its "success" was durable locally) stays the open decisio
 P14, P15, and the case where the answer was lost in flight — P15 by mechanism: the KMS succeeded
 and the client saw nothing, and the re-ask finds the stored result. It does **not** cover P1–P3,
 P5, P6, P7, P10, P11, P16, or the pre-verification sub-cases of P12 and P13: no verified, deliverable
-result exists to return, and for the secret-bearing operations the store holds nothing by
-exclusion.
+result exists to return; and it covers no path of the secret-bearing operations at all — it
+holds nothing to release for them (nothing is ever stored for them, above), and their recovery
+is the (b) void where its invariant permits (the voidable set stated above) and re-issue where a
+durable "success" stands (the never-voidable, no-release set stated above).
 
 **What a replaying attacker gains.** Nothing beyond the original authorization. The release key
 includes the principal and the nonce (the nonce key, `state.go:557-559`), and the release re-passes
@@ -288,11 +307,12 @@ nonce, its sequence slot and its quota amount, with an audited reason (which pos
 caused the spend), the failed request id, and the actor. After the void, the identical retry
 passes policy and is signed fresh. The rules are at least the recovery's own: it is audited
 before and after (`cmd/regalia-kms/sequence_recovery.go:11-18`), v1 runs it with the daemon
-stopped under the journal's exclusive lock (the same guarantee as today's recovery,
-`sequence_recovery.go:7-9`), the void and the store write are serialized on the reservation's
-state record — the (a) write is a conditional commit that fails where a void stands, so a late
-write from a sign whose timeout won (`executor.go:63-84`) cannot land beside the void — and the
-following invariants stand above the rest:
+stopped — the journal's `flock`, held by the daemon for the process lifetime from open
+(`state.go:313-321`), is the same lock the recovery's CLI takes, the same guarantee as today's
+recovery (`sequence_recovery.go:7-9`) — and in-process the void and the store write serialize on
+`FileState.mu` (`state.go:34`): the (a) write is a conditional commit that fails where a void
+stands, so a late write from a sign whose timeout won (`executor.go:63-84`) cannot land beside
+the void — and the following invariants stand above the rest:
 
 > **A void is refused if any of these exists for the reservation: a durable "success" audit
 > event, a durable "release" audit event, an entry in the result store, or — once the entry
@@ -321,7 +341,11 @@ following invariants stand above the rest:
 > re-sign is digest-bound like every other. Fail-closed either way: a signature that may have
 > left the host is always one a durable "success" covers — the "success" record at
 > `coordinator.go:545` precedes the response write, and a record that is acknowledged is one that
-> was written and synced locally (`audit.go:413-418`).
+> was written and synced locally (`audit.go:413-418`). For the secret-bearing operations, whose
+> entries the exclusion never writes, the durable "success" is the only fact that can exist for
+> them: it stands for P8 in its durable-locally sub-case, P9, P14 and P15, and it refuses the
+> void on each of them — no "release" can ever stand for them (there is no entry to release),
+> and their remaining paths hold no fact and are voidable.
 
 The invariant partitions the paths, and nothing in the partition rests on prose: a path is
 voidable because none of the refusal facts — a durable "success", a durable "release", a
@@ -331,15 +355,18 @@ persists no entry and no marker (only non-empty output is persisted, above) and 
 record, so no fact exists for it, yet it is labelled never voidable — no deliverable result
 exists, (a) holds nothing to release for it, and the client's remedy is re-issue.
 **Voidable** — P1–P3, P5, P6, P7, P10, P11, P16, the pre-verification sub-cases of P12 and
-P13, and, for the secret-bearing operations, P4 and P8 in the sub-case in which the
-"success" record's own local write failed: none of the facts can exist for them (no
+P13, and, for the secret-bearing operations, P4, the third check of P12, the after-verification
+sub-case of P13, and P8 in the sub-case in which the "success" record's own local write failed:
+none of the facts can exist for them (no
 "success" is recorded on any of them, the store entry and its created marker are written only
 after verification and only for the operations the store holds, and no "release" can follow
 an entry that does not exist), and whatever the token made never left the host — P5's signature
 fails verification and is refused, P6's is unverified, P7 produced nothing, P16's is zeroed
-with the refusal, the secret-bearing P4 and P8-failed-write hold nothing at all (the exclusion
-writes no entry and no marker, no "success" is durable — P4 is refused before the record is
-attempted, P8's own write failed — and the output is zeroed on the refusal), and the rest
+with the refusal, the secret-bearing P4, P12-third-check and P13-after-verification hold nothing
+at all (the exclusion writes no entry and no marker, no "success" is durable — each is refused
+before the record is attempted — and the output is zeroed on the refusal), P8's failed-local-
+write sub-case holds no durable "success" (its own write failed) and its output is zeroed on the
+refusal, and the rest
 never reached a verified output — with whatever existed zeroed on the refusal
 (`coordinator.go:504, 538, 546`). **Never voidable, release only** — P4, P8, P9, the
 after-verification sub-cases of P12 and P13, P14, P15, for the operations the store holds: one
@@ -353,7 +380,17 @@ caller sees the response torn. P8 in particular is never voidable in all its sub
 the operations the store holds: the store write precedes the "success" record that fails on
 it, so the entry exists whether or not that record was durable, and (a) holds the result either
 way; for the secret-bearing operations, whose entry the exclusion never writes, the
-failed-local-write sub-case holds no fact at all and is voidable on the ground stated above.
+failed-local-write sub-case holds no fact at all and is voidable on the ground stated above,
+and its durable-locally sub-case, like P9, P14 and P15, is never voidable and holds no release
+(the client re-issues).
+
+**Never voidable, no release (the client re-issues)** — for the secret-bearing operations, P8
+in the sub-case in which its "success" was durable locally, P9, P14 and P15: a durable
+"success" exists for each, the void is refused, and there is no entry to release — the
+exclusion writes none — so the client's remedy is re-issue. Nothing is ever stored for the
+secret-bearing operations: the exclusion writes no entry and no marker on any path, so their
+partition is exactly the two sets stated for them in (a) above — the voidable set, and this
+never-voidable, no-release set.
 
 **The sequence, and the nonce.** Un-spending a Cosmos sequence is allowed only where no
 signature may have left the host (the voidable set above: every one of them zeroed whatever the
@@ -432,10 +469,11 @@ is a library no daemon writes and no running collector runs (docs/single-node-li
 The open-time reconciliation is therefore named as something to build, in its own slice (slice
 5), not claimed as a property the void has.
 
-**Single node vs three nodes.** Single node: a file-journal event under the exclusive lock,
-daemon stopped for v1 — the same lock the result store's write takes and re-checks for a void
-under (slice 2), so a void and a late write cannot interleave, and the stopped-daemon premise
-stands beside that check, not on it alone. Three nodes: the void must be a shared-state
+**Single node vs three nodes.** Single node: a file-journal event, daemon stopped for v1 —
+the journal's process-lifetime `flock` (`state.go:313-321`) is what refuses the CLI while the
+daemon runs (`sequence_recovery.go:7-9`), and in-process the result store's write re-checks for
+a void under `FileState.mu` (`state.go:34`, slice 2), so a void and a late write cannot
+interleave, and the stopped-daemon premise stands beside that check, not on it alone. Three nodes: the void must be a shared-state
 transaction, visible to every node before any of them signs the freed sequence — and the result
 store's write is a conditional commit on the same reservation's record: it fails where the
 record carries a void, or a state version above the write's, so a late write from a sign whose
@@ -488,21 +526,24 @@ form, so a re-sign produces different bytes anyway.
   signature exists and must never be signed twice. It stores nothing that is a secret; it moves
   no journal state and weakens no rule.
 - (b) is the only way to free a spend that was made with no verified, deliverable signature
-  (P1–P3, P5, P6 and P12/P13 before verification, P7, P10, P11, P16 — and P4 for the
-  secret-bearing operations, where the exclusion writes no entry and no marker and the output
-  never left the host). It re-uses the recovery's proven rule family — back only, operator-acted,
+  (P1–P3, P5, P6 and P12/P13 before verification, P7, P10, P11, P16 — and, for the
+  secret-bearing operations, P4, the third check of P12, the after-verification sub-case of
+  P13, and P8 in its failed-local-write sub-case, where the exclusion writes no entry and no
+  marker and the output never left the host). It re-uses the recovery's proven rule family — back only, operator-acted,
   audited, re-checked at every open — plus the invariants above (no void past a durable
   "success", a durable "release", a store entry or its created marker; tail-only and
   digest-bound sequences; at most one void per reservation), rather than inventing a new class
   of state change.
 - Together they cover every path in the table: the voidable set by void; the
-  never-voidable set by re-release; and the secret-bearing operations by void-where-permitted or
-  none. (c) is what the client and the operator do in the meantime and forever.
+  never-voidable set by re-release; and the secret-bearing operations by void-where-permitted
+  (the set above) and by re-issue where a durable "success" stands (P8's durable-locally
+  sub-case, P9, P14 and P15) — nothing is ever stored for them, so no release exists for them.
+  (c) is what the client and the operator do in the meantime and forever.
 - What this leaves open, and who decides:
 
 | Decision | Options and recommendation | Decided by |
 |---|---|---|
-| The secret-bearing operations (`release-secret`, `unwrap`, `key-agreement`): confirm the exclusion from the durable store, and the recovery partition that follows (the audited void where its invariant permits; none where a verified signature or a durable "success" exists — the client re-issues), **including the classification of their P4 — and of P8 in its failed-local-write sub-case — as voidable** | Excluded, partition as stated — a durable copy of a secret is the one thing the store must not hold (FENCING.md:52, `handler.go:364`); P4 (and P8 in its failed-local-write sub-case) holds no entry, no marker and no durable "success" — the output was zeroed on the refusal and never left the host — so voidable is the recommendation for that corner; whether any exception is ever acceptable (for instance a sealed, release-bound copy) is refused for v1 | Owner |
+| The secret-bearing operations (`release-secret`, `unwrap`, `key-agreement`): confirm the exclusion from the durable store, and the recovery partition that follows (the audited void where its invariant permits; none where a durable "success" exists — the client re-issues), **including the classification of their P4, the third check of P12, the after-verification sub-case of P13, and P8 in its failed-local-write sub-case as voidable, and of P8 in its durable-locally sub-case, P9, P14 and P15 as never voidable with no release** | Excluded, partition as stated — a durable copy of a secret is the one thing the store must not hold (FENCING.md:52, `handler.go:364`), and nothing is ever stored for them; P4, the third check of P12, the after-verification sub-case of P13, and P8 (in its failed-local-write sub-case) hold no entry, no marker and no durable "success" — the output was zeroed on the refusal and never left the host — so voidable is the recommendation for those corners, and P8 (in its durable-locally sub-case), P9, P14 and P15 hold a durable "success" and no entry — the void is refused and there is no release, so the client re-issues; whether any exception to the exclusion is ever acceptable (for instance a sealed, release-bound copy) is refused for v1 | Owner |
 | Void authority: one node — the operator's CLI, daemon stopped, the recovery's existing trust boundary (root/owner on the host, an unauthenticated actor field). Three nodes — what the void entry carries beyond the committing node's session-key signature, given that etcd is not Byzantine-tolerant (FENCING.md:156-159) and one node's session key signs an entry (`internal/opstate/verify.go:397-419`) | One node: as today's recovery. Three nodes: an approver-set threshold signature verified by every peer (`verify.go:420-458`), or an explicit owner approval recorded in the event — named here as open, to be decided with the three-node recovery's credential design | Owner (one node); the architecture review, together with the three-node recovery (three nodes) |
 | Releasing an (a) result while the collector is unreachable (P8 whose "success" was durable locally — the failed-local-write sub-case of P8 instead rides the requireRemote list above): the release event requires a fresh off-host acknowledgement, or is recorded locally and shipped with the backlog — the paths that never wrote a durable "success" at all require the fresh acknowledgement and have no such option | Recorded locally, shipped with the backlog — the release adds no new fact about the signature. **Stated cost:** this weakens the off-host guarantee that a signature leaving the host comes with an acknowledged "success" (the P8 success was never acknowledged, and the release does not require one either) — the client gets the signature it is owed while the off-host ledger still holds nothing. That weakening is the decision | Owner |
 | The collection margin of a stored entry's bytes: at `ExpiresAt`, or at `ExpiresAt + SkewS` as the nonce key is (`internal/opstate/reserve.go:108`) | The release is refused at the reservation's `ExpiresAt` itself — the match key's record, decided with the key — and bounded by it, never "no expiry" (the re-asked request's freshness, `policy.go:437-438`; the 900 s cap, `verify.go:31`); the margin between refusal and collection is the question | Owner |
@@ -531,23 +572,27 @@ state to the shared store.
    created marker — non-secret, the entry's key facts and nothing of the result, retained past
    the entry's collection (above); empty output writes no entry and no marker (P7); a failed
    write refuses the operation (P16). The secret-bearing operations write no entry or marker,
-   ever. **The write is a conditional commit on the reservation's state record**: it lands under
-   the journal's exclusive lock — the same lock the void takes with the daemon stopped
-   (`cmd/regalia-kms/sequence_recovery.go:7-9`) — and re-checks, under it, that no void stands
-   for the reservation, failing where one does (no entry, no marker, the output zeroed with the
-   refusal), so a sign whose timeout won (`executor.go:63-84`) cannot land a late write beside a
-   committed void, and slice 4's stopped-daemon premise is not the check's only ground. No
-   release path exists in this slice: the store is inert until slice 3.
+   ever. **The write is a conditional commit on the reservation's state record**: the journal's
+   `flock` is held by the daemon for the process lifetime from open
+   (`internal/policy/state.go:313-321`), which is what keeps the stopped-daemon void CLI out of
+   the journal (`cmd/regalia-kms/sequence_recovery.go:7-9, 285`); in-process, the write and any
+   void serialize on `FileState.mu` (`internal/policy/state.go:34`), and the write re-checks,
+   under it, that no void stands for the reservation, failing where one does (no entry, no
+   marker, the output zeroed — by the late goroutine's own buffer, in the callback, where the
+   executor's timeout won first), so a sign whose timeout won (`executor.go:63-84`) cannot land
+   a late write beside a committed void, and slice 4's stopped-daemon premise is not the check's
+   only ground. No release path exists in this slice: the store is inert until slice 3.
    Red: sign, withhold the answer (P9), restart the daemon, and the store still holds the entry
    — read it back under the reservation's key and verify it on disk. Today: nothing is stored,
    so the read-back finds no entry; the re-ask still gets 409, because the journal knows the
    spend, and the re-ask returning the stored bytes is slice 3's red. Twin red: the same drill
    for a `release-secret` writes no entry or marker. Third red: a failed store write after
    verification (P16) refuses the operation, zeroes the result, and leaves no entry, no marker
-   and no "success". Fourth red: a void committed while a sign is still running (its timeout
-   has won, its goroutine still holds its slot) — the late write is refused by the re-check
-   under the lock, no entry and no marker exist, nothing is released for the reservation, and
-   the voided reservation's retry signs fresh.
+   and no "success". Fourth red, scoped to this slice: a store write against a reservation
+   record that is already voided — a test fixture: the journal opened with a committed void, no
+   release and no re-sign — is refused by the conditional commit and leaves no entry and no
+   marker. The end-to-end late-write-versus-void red (a void while a sign is running; nothing
+   released; the retry signs fresh) moves to slice 4, which builds the void.
 3. **The release path: gate, audit and match in one slice.** The release lands only together
    with all of: the gate-Ready condition (`opstate/gate.go:90-133`); the entry's two epoch
    bindings — the reservation's fencing epoch (`policy.go:175-180`, `main.go:381-383`) and the
@@ -566,7 +611,8 @@ state to the shared store.
    collector-outage case being the open decision above; the full match key (object, operation,
    principal, nonce, payload digest, sequence, purpose, environment, content type, the
    reservation's `ExpiresAt`; the seal's nonce and ciphertext for `seal-envelope`,
-   `coordinator.go:684-696`; the request's envelope AAD for `wrap`, `provider.go:442`); and the
+   `coordinator.go:684-696`; the request's envelope AAD for `wrap`,
+   `internal/backend/nitrokey/provider.go:442` (and `internal/backend/yubikey/provider.go:351`)); and the
    freshness re-check (`policy.go:437-438`) — the re-asked request's own — beside the key's
    refusal of a release once the reservation's `ExpiresAt` has passed. Red: P9 with the gate still closed returns 503, not the
    signature, and changes nothing durable; the gate recovers (a fresh lease) and the same re-ask
@@ -592,9 +638,12 @@ state to the shared store.
    reservation; refused while any of the facts for it exists — a durable "success", a durable
    "release", an entry in the result store, or the entry's created marker (the entry may be
    collected; the marker stands) — the `.shipped` mark is not consulted (`shipper.go:159-162`);
-   the void takes the journal's exclusive lock, and the result store's write takes it too and
-   re-checks for a void under it (slice 2), so a late write after a committed void is refused
-   and the stopped-daemon premise stands beside that check, not on it alone; a sequence void is
+   the void takes the journal's `flock` with the daemon stopped — the same process-lifetime
+   lock (`internal/policy/state.go:313-321`) the daemon holds from open and the one the CLI
+   takes (`cmd/regalia-kms/sequence_recovery.go:7-9, 285`) — and the result store's write,
+   in-process, re-checks for a void under `FileState.mu` (`internal/policy/state.go:34`,
+   slice 2), so a late write after a committed void is refused and the stopped-daemon premise
+   stands beside that check, not on it alone; a sequence void is
    tail-only (no later sequence reserved) and re-arms the nonce bound to the reservation's
    payload digest (`policy.go:191`), retiring the re-armed nonce when a re-issue's new nonce
    takes the freed slot. Red: a P1-shaped refusal wedges the
@@ -602,7 +651,16 @@ state to the shared store.
    request id; the identical retry signs while the request is still fresh. Twin red, the
    exclusion's corner: a P4-shaped refusal for a `release-secret` — the check fails, the output
    is zeroed, no entry, no marker, no "success" — is voidable: no fact stands for it, and the
-   identical retry signs while the request is still fresh. Negative twins: a void for a
+   identical retry releases the secret while the request is still fresh. End-to-end red, the
+   late write versus the void (moved here from slice 2, which keeps only the write-scoped red):
+   a void committed while a sign is still running (its timeout has won, its goroutine still
+   holds its slot) — the late store write is refused by the conditional commit, no entry and no
+   marker land, nothing is released for the reservation, and the voided reservation's retry
+   signs fresh while the request is still fresh. The late goroutine zeroes its own buffer
+   inside the callback when the conditional commit fails: the executor's timeout arm
+   (`internal/executor/executor.go:82-85`) has already returned, and the coordinator's zeroing
+   (`internal/operations/coordinator.go:504`) ran while the output was still nil, so it is the
+   callback's buffer that must be zeroed. Negative twins: a void for a
    reservation with a durable "success" is refused; a void for one whose result store entry
    still exists (P4-shaped: the refusal happened, the entry is there) is refused; a void after
    the entry's "release" is refused (the "release" event stands even where the entry has
@@ -646,7 +704,7 @@ state to the shared store.
    one node is visible to all three before any of them signs the freed sequence — the freed
    sequence is signed exactly once; and a void committed while a sign is still running (its
    timeout has won, its goroutine still holds its slot) makes the late store write fail on the
-   conditional commit — no entry lands, nothing is released for the freed slot.
+   conditional commit — no entry and no marker land, nothing is released for the freed slot.
 7. **The alarm.** Count `sequence`-rule denials per account on the server side, from the
    policy's own decision (`policy.go:486-487`; the rule name is in the audit record, never in the
    API answer, `policy.go:525-528`; the symptom text, COSMOS-SUPPORT.md:242-246), and raise one
@@ -664,8 +722,13 @@ state to the shared store.
   verification did not pass (for Cosmos, the verification at `coordinator.go:488-501` precedes
   the store, and a mutated build that moves the store earlier is caught by the P5 test: an
   unverified signature is stored for no request); the secret-bearing operations write no store
-  entry or created marker on any path, including P9 and P4 — and P4 for them, holding no fact,
-  is voidable, the output having been zeroed and never left the host; a P16 refusal (a failed
+  entry or created marker on any path, and their partition is the one stated in (a) and (b)
+  above — P4, the third check of P12, the after-verification sub-case of P13, and P8 in its
+  failed-local-write sub-case (with the paths voidable for every operation) hold no durable
+  "success" and no output left the host, so they are voidable, the output having been zeroed
+  and never left the host; P8 in its durable-locally sub-case, P9, P14 and P15 hold a durable
+  "success" and no entry, so the void is refused and no release exists — the client re-issues;
+  a P16 refusal (a failed
   store write) stores nothing — no entry, no marker — records no "success" and zeroes the
   result; a release after the reservation's `ExpiresAt` is refused (the entry's own record, in
   the match key), and a release whose re-asked request fails its own freshness is refused
@@ -673,8 +736,10 @@ state to the shared store.
   (fencing epoch, state epoch) is refused; a release while the gate is closed changes nothing
   durable; the store write is a conditional commit on the reservation's state record — a void
   committed while the sign is still running refuses the late write (no entry, no marker), and
-  nothing is released for the reservation, on one node by the re-check under the journal's
-  lock, on three nodes by the failing transaction. `go test ./...` runs untagged and with the tagged backends, as
+  nothing is released for the reservation, on one node by the re-check under `FileState.mu`
+  (the journal's process-lifetime `flock`, `state.go:313-321`, keeping the offline void CLI out
+  of the journal standing beside it, not on it alone), on three nodes by the failing
+  transaction. `go test ./...` runs untagged and with the tagged backends, as
   TESTING.md requires of every change.
 - **The trail.** Every new event (release, void) is a hash-chained record (`internal/audit/audit.go:397-407`)
   with a bounded outcome (`internal/operations/coordinator.go:611-616`); the journal verification
