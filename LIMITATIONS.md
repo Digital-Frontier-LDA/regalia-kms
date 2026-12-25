@@ -144,7 +144,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     may be up to that old, except what a directive disabled.
   - The directives live on the survivor alone until the majority returns. If its disk is lost, they are lost there, so
     the owner keeps every directive file the tool wrote and gives them again to a rebuilt survivor and to the majority.
-- **etcd's configuration from the manifest: the renderer only** (#432, ADR-0002 D32; `deploy/baremetal/etcdconf.py`).
+- **etcd's configuration from the manifest: the renderer, and the render step under the multi-node profile** (#432, ADR-0002 D32; `deploy/baremetal/etcdconf.py`).
   Built:
   - who is a member (the manifest's ACTIVE, MAINTENANCE and DRAINING nodes);
   - each member's certificate bound once by the signing key the manifest pins for it (no CA). The latest binding that
@@ -163,14 +163,14 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
       the two returners as learners together, never a third (rejoin.admit). Their promotions are still two commands
       run by hand, so the window is as short as the operator makes the gap between them.
   - under the single-node profile, the files themselves: `enrol commit` makes the sealed peer key, its certificate and binding,
-    the bundle and the configuration (`enrol.enrol_etcd`, regalia-kms-2kmi), and the one-node test runs etcd on them.
+    the bundle and the configuration (`enrol.enrol_etcd`, regalia-kms-2kmi), and the one-node test runs etcd on them; under the
+    multi-node profile the render step (`enrol render`, regalia-kms-ykxg): the owner's file of the members' (certificate, binding) pairs
+    and the measured round trip, every pair verified under the node's own verified manifest, the bundle written, then the configuration last.
   Not built yet:
-  - the same for a multi-node member, at enrolment;
-  - the bindings travelling by sync;
+  - the bindings travelling by sync (the render step takes them from the owner's file today) and the renewal of a multi-node member (every other member re-renders the new certificate first, then the replaced node swaps: ETCD.md, Replacing the peer key);
   - defragmentation and the alerts on the backend's size and the corruption checks;
-  - a run of a multi-node configuration under the image's etcd (`e2e/etcd-unit-sandbox.sh` runs the single-node one);
-  - writing a multi-node member's files, and the reconciler that adds or removes a running member after a root-signed epoch;
-  - where the measured round trip comes from (an input today).
+  - a run of a multi-node configuration under the image's etcd (`e2e/etcd-unit-sandbox.sh` runs the single-node one),
+    the reconciler that adds or removes a running member after a root-signed epoch, and where the measured round trip comes from (an input today).
   **Accepted:** the peer certificate is valid for ten years, and nothing warns before it ends. A single member dials no peer,
   so the certificate protects no traffic there; `enrol etcd --renew` replaces it (ETCD.md, "Replacing the peer key"). A change
   of the Secure Boot keys makes the sealed key unreadable, as it does the PINs: etcd does not start, and the node stops
@@ -673,7 +673,54 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     procedure.
   - The first difference between two histories is named only if the collector gives receipts. This repository's collector
     gives them only when started with `-receipt-key`.
-  - The node's trail shippers (`regalia-audit-ship`) still catch up without a record with a collector that lost lines.
+  - The node's trail shippers (`regalia-audit-ship`) refuse a collector that is behind the trail's own mark and need
+    the same owner step ([`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md), 4.4); that mark is the shipper's
+    head file, and whoever can write the state directory can lower or remove it, so a collector that lost lines then
+    looks like one that is only behind. The head file is validated as the shipper's own for its trail and stream, and
+    a corrupt or foreign one stops the shipper with its bytes kept, beside a trail file that holds fewer complete
+    lines than its mark (host-side loss, an incident). The owner's signed step is checked against the owner's own copy
+    of the membership chain and pinned to the collector's certificate; nothing about the authorization is written to
+    the collector or the trail: the signed file is the operator's record, and the collector holds the re-shipped
+    lines and, when the shipper's report was admitted, the alarm it raised — the collector may hold no alarm record:
+    the report was refused (the collector answered, and wrote nothing), or it failed on the wire or lost its
+    answer, and a report without its 204 says nothing — the alarm may be in the collector's log even though the
+    shipper reports it unraised; the shipper's error and the collector's alarm log then say what was recorded.
+    A step stays good for its hour while the trail's mark is unchanged, so a second rollback to the same
+    position within the hour is covered by the same signed file, and leaves no further record than that; a recovery
+    that went on advanced the mark, and a step naming the older one is refused. The stop writes a prune hold
+    beside the head file (`<head>.held`), and the daily prune removes nothing while it stands, so it cannot take
+    the host's only copy of the lines a rolled-back collector no longer holds; the shipper's first successful
+    pass removes the hold, and the prune resumes. The hold's publication and the prune's removals stand under
+    one lock — the exclusive flock on the head file's parent directory (the shipper's state directory, `0755`),
+    opened read-only by both: the shipper takes it around the hold's write and sync, and the prune takes it
+    from its hold check through its last unlink and the marker install, re-checking the hold under it
+    (trails.py's `_prune_lock`) — so a hold published after a prune's first check either stands when that
+    prune re-checks, and the prune removes nothing, or the prune finished its removals before the hold stood.
+    A rollback the shipper has not yet seen (before its next pass) is not covered by the hold: a prune that
+    runs in that window still works from the receipts as they stand.
+    The hold's own writing can fail in its turn (the state directory's file system full or unwritable): the
+    stop then retries only the write, on the shipper's pass interval, the metric meanwhile saying the trail is
+    stopped, and a run that ends before the hold stands exits 1 — the exit the unit restarts — so a hold that
+    can never be written keeps the shipper restarting, stopping again and retrying the hold on every run; the
+    prune is not held in the window from the stop until the hold is written.
+  - The trail shippers' zero position is the same answer for two states, and no endpoint of the contract tells
+    them apart: a hand-over that has not happened (the collector knows nothing for the new certificate) and a
+    hand-over that has, with the collector's stream for the site empty (it lost everything, or an empty stream
+    file loaded: the collector accepts one). The shipper refuses the pending way in both — shipping would start
+    the new certificate's own stream, and a recovery request would have to name a position it cannot prove —
+    and raises a distinct alarm at the collector naming the state — once, after the state has been pending
+    for an hour, measured from the first time this shipper saw it, kept on disk beside the head file, so a
+    restart continues the same hour, and a restart after the alarm raises no second one — the shipper's word
+    for what it sent, not a count the collector's log is held to: a report that keeps failing can leave no
+    alarm there at all, and a recorded report whose response was lost, or a crash before the record is saved,
+    can give a second, so the operator checks both the shipper's error and the collector's alarm log. The
+    state: the stream is empty
+    at the collector while the head records another client certificate, and the way out needs no owner — if
+    the hand-over is pending, run `regalia-audit-ship handover`; if the stream was lost, restore it from the
+    collector's backup, or set the head file to this certificate with committed 0, as
+    [`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md) 4.4 says. The operator distinguishes the two on
+    the collector's host (handovers.jsonl and the alarm log). Closing the gap needs a new endpoint in the
+    collector's contract — one that reports the hand-over state — which the reference collector does not serve.
 
 ## Single-node deployments
 

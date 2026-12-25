@@ -574,10 +574,82 @@ def _receipt_signed(receipt, keys, identity, stream):
     return False
 
 
+def _prune_hold(head_path):
+    """The shipper's prune hold, beside the head file: <head>.held, the same name the shipper
+    writes (cmd/regalia-audit-ship main.go, trailHoldPath writes it on a stop, and a
+    successful pass removes it; this check is the prune's side of that one rule). It stands
+    while the shipper stands stopped, and while it stands nothing is pruned: the stop leaves
+    the head file's receipts unverified against the collector's present position, and a
+    collector rolled back behind them no longer holds the lines the receipts name. Returns
+    (path, reason) when the prune waits — the reason is the shipper's, from the file when it
+    reads, and this check's own words when the file cannot be read, is not a regular file, or
+    cannot be checked at all: a hold that cannot be made certain of waits, since removing an
+    archive is not undone. Returns None when the check is made and no hold stands. The check
+    and the read are one open of the path (O_NOFOLLOW, never through a link), and the type is
+    the descriptor's: a path swapped for a link or another file under the check is refused by
+    the open, and no later step reads a file the check did not make."""
+    hold_path = head_path + ".held"
+    try:
+        fd = os.open(hold_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as failure:
+        return hold_path, "the hold file %s cannot be checked: %s" % (hold_path, failure)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return hold_path, "the hold file %s is not a regular file" % hold_path
+        raw = b""
+        while len(raw) < 4096:                                           # the hold is small; 4096 is its bound
+            part = os.read(fd, 4096 - len(raw))
+            if not part:
+                break
+            raw += part
+        record = json.loads(raw)
+        reason = record.get("reason") if isinstance(record, dict) else None
+        if not isinstance(reason, str) or not reason:
+            return hold_path, "the hold file %s names no reason" % hold_path
+    except (OSError, ValueError) as failure:
+        return hold_path, "the hold file %s cannot be read: %s" % (hold_path, failure)
+    finally:
+        os.close(fd)
+    return hold_path, reason
+
+
+def _prune_lock(head_path):
+    """The lock a hold's publication and a prune's removals each stand under, one at a time: an
+    exclusive flock on the head file's parent directory, opened read-only. Both sides open it
+    read-only — it is the shipper's state directory (its unit's StateDirectory, 0755), and a
+    prune opens it as the trail's owner, or root — and a flock stands on a read-only descriptor.
+    The prune takes it from its hold check through its last unlink and the marker install,
+    re-checking the hold under it (prune); the shipper takes it around the hold's write and sync
+    (cmd/regalia-audit-ship, writeTrailHold). A hold published after a prune's first check either
+    stands when that prune re-checks under the lock, and the prune removes nothing, or the prune
+    finished its removals before the hold stood. Returns the open descriptor, holding the lock."""
+    directory = os.path.dirname(os.path.abspath(head_path))
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def prune(path, head_path, trail, site, identity, keys):
     """Remove the archives the collector holds, oldest first, and only those (#288). The shipper's head
     file (cmd/regalia-audit-ship -head) names, for each archive, the collector's SIGNED RECEIPT for its
-    last line; nothing else in it is trusted but the line's time. An archive is removed only if:
+    last line; nothing else in it is trusted but the line's time. A hold file beside it — the shipper's
+    <head>.held, written the moment the shipper stands stopped (cmd/regalia-audit-ship's trailHoldPath,
+    the same name; _prune_hold is this check) — waits the whole prune, and is reported: the stop leaves
+    the receipts unverified against the collector's present position, and a collector rolled back behind
+    them no longer holds the lines, so the archives they name are the host's only copy. A hold that is not
+    a regular file, that cannot be read, or whose check fails waits the same way — refusing to prune is
+    always safe, and removing an archive is not undone — and the successful pass that removes the hold is
+    what resumes the prune. The hold's publication and this run's removals stand under one lock (_prune_lock):
+    a hold published after the check above either stands when it is re-checked under the lock, and nothing
+    is removed, or the removals finished before it stood — a rollback the shipper has not yet seen, its
+    limit. An archive is removed only if:
       * the trail is the registry's `trail`, and the receipt is for this host's stream (`identity`, the
         SHA-256 of its client certificate, and <site>.<trail>), so another stream's receipt is useless;
       * the receipt verifies under one of `keys` (receipt_keys);
@@ -598,59 +670,85 @@ def prune(path, head_path, trail, site, identity, keys):
     stream = "%s.%s" % (site, trail)
     if not STREAM.fullmatch(stream) or not re.fullmatch(r"[0-9a-f]{64}", identity):
         raise Refused("the stream %r or the identity is not one the collector keys" % stream)
-    with open(head_path, "rb") as f:
-        head = json.loads(f.read(1 << 20))
-    if not isinstance(head, dict) or head.get("identity") != identity:
-        # Written under another client certificate (a rotation, #291): its receipts name that certificate.
-        # Not a forgery: wait for the shipper's next pass under this one (regalia-kms-51 on #296).
+    held = _prune_hold(head_path)
+    if held is not None:
+        # The shipper stands stopped (its reason is in the file): nothing is removed while the
+        # hold stands, and the report is what the daily run's journal shows in place of a count.
+        print("HELD: %s: %s (nothing pruned)" % held, file=sys.stderr)
         return 0
-    named = {entry.get("name"): entry for entry in head.get("archives", []) if isinstance(entry, dict)} if isinstance(head, dict) else {}
-    marker, archives, _ = segments(path)
-    left = _left_behind(path, marker)                     # covered by the marker, left by a prune that was cut
-    position = marker["sequence"] if marker else 0
-    chain = marker["line_chain"] if marker else LINE_CHAIN_START
-    covered = []
-    for archive in archives:
-        data = _read_whole(archive)
-        position += data.count(b"\n")
-        for line in data.splitlines(keepends=True):
-            chain = line_chain(chain, line)
-        entry = named.get(os.path.basename(archive))
-        receipt = entry.get("receipt") if isinstance(entry, dict) else None
-        if not isinstance(receipt, dict):
-            break                                         # not yet held at the collector, or not yet receipted
-        last = data[data.rstrip(b"\n").rfind(b"\n") + 1:]
-        fields = (receipt.get("sequence"), receipt.get("event_hash"), receipt.get("line_sha256"), receipt.get("signature"),
-                  receipt.get("line_chain"))
-        if not data.endswith(b"\n") or not isinstance(fields[0], int) or not all(isinstance(v, str) for v in fields[1:]) or \
-                not isinstance(entry.get("timestamp"), int) or fields[0] != position or \
-                fields[2] != hashlib.sha256(last).hexdigest() or fields[4] != chain or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[1]) or \
-                not _receipt_signed(receipt, keys, identity, stream):
-            raise Refused("%s: its receipt does not hold (position %d, its last line, the chain of every line before it, the "
-                          "stream %s, or the collector's signature): not pruned" % (archive, position, stream))
-        covered.append((archive, {"seq": int(ARCHIVE.fullmatch(archive[len(path):]).group(1)), "sequence": position,
-                                  "event_hash": fields[1], "line_sha256": fields[2], "timestamp": entry["timestamp"], "line_chain": chain}))
-    for archive in left:
-        os.unlink(archive)
-    if not covered:
-        if left:
-            _sync_directory(os.path.dirname(os.path.abspath(path)))
-        return len(left)
-    new = covered[-1][1]
-    staged = path + ".pruned.next"
-    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    # The removals of this run stand under the lock the shipper's hold write stands under too
+    # (writeTrailHold, cmd/regalia-audit-ship): a hold published after the check above would
+    # otherwise not stop them. Taken from here, the hold's re-check, through the last unlink and
+    # the marker install, closed when the run ends, whatever it found.
     try:
-        _write_whole(fd, canonical(new))
-        os.fsync(fd)
+        lock = _prune_lock(head_path)
+    except OSError as failure:
+        # The lock's directory cannot be opened, or the lock cannot be taken: the run waits —
+        # removes nothing (a hold written meanwhile would not stop it) — and the wait is what
+        # the daily run's journal shows in place of a count.
+        print("HELD: the prune lock on %s cannot be taken (%s): not pruned"
+              % (os.path.dirname(os.path.abspath(head_path)), failure), file=sys.stderr)
+        return 0
+    try:
+        held = _prune_hold(head_path)
+        if held is not None:
+            print("HELD: %s: %s (nothing pruned)" % held, file=sys.stderr)
+            return 0
+        with open(head_path, "rb") as f:
+            head = json.loads(f.read(1 << 20))
+        if not isinstance(head, dict) or head.get("identity") != identity:
+            # Written under another client certificate (a rotation, #291): its receipts name that certificate.
+            # Not a forgery: wait for the shipper's next pass under this one (regalia-kms-51 on #296).
+            return 0
+        named = {entry.get("name"): entry for entry in head.get("archives", []) if isinstance(entry, dict)} if isinstance(head, dict) else {}
+        marker, archives, _ = segments(path)
+        left = _left_behind(path, marker)                     # covered by the marker, left by a prune that was cut
+        position = marker["sequence"] if marker else 0
+        chain = marker["line_chain"] if marker else LINE_CHAIN_START
+        covered = []
+        for archive in archives:
+            data = _read_whole(archive)
+            position += data.count(b"\n")
+            for line in data.splitlines(keepends=True):
+                chain = line_chain(chain, line)
+            entry = named.get(os.path.basename(archive))
+            receipt = entry.get("receipt") if isinstance(entry, dict) else None
+            if not isinstance(receipt, dict):
+                break                                         # not yet held at the collector, or not yet receipted
+            last = data[data.rstrip(b"\n").rfind(b"\n") + 1:]
+            fields = (receipt.get("sequence"), receipt.get("event_hash"), receipt.get("line_sha256"), receipt.get("signature"),
+                      receipt.get("line_chain"))
+            if not data.endswith(b"\n") or not isinstance(fields[0], int) or not all(isinstance(v, str) for v in fields[1:]) or \
+                    not isinstance(entry.get("timestamp"), int) or fields[0] != position or \
+                    fields[2] != hashlib.sha256(last).hexdigest() or fields[4] != chain or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[1]) or \
+                    not _receipt_signed(receipt, keys, identity, stream):
+                raise Refused("%s: its receipt does not hold (position %d, its last line, the chain of every line before it, the "
+                              "stream %s, or the collector's signature): not pruned" % (archive, position, stream))
+            covered.append((archive, {"seq": int(ARCHIVE.fullmatch(archive[len(path):]).group(1)), "sequence": position,
+                                      "event_hash": fields[1], "line_sha256": fields[2], "timestamp": entry["timestamp"], "line_chain": chain}))
+        for archive in left:
+            os.unlink(archive)
+        if not covered:
+            if left:
+                _sync_directory(os.path.dirname(os.path.abspath(path)))
+            return len(left)
+        new = covered[-1][1]
+        staged = path + ".pruned.next"
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            _write_whole(fd, canonical(new))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _marker(staged)                                       # refuse to install a marker this module would not read
+        os.rename(staged, path + ".pruned")
+        _sync_directory(os.path.dirname(os.path.abspath(path)))
+        for archive, _ in covered:
+            os.unlink(archive)
+        _sync_directory(os.path.dirname(os.path.abspath(path)))
+        return len(left) + len(covered)
     finally:
-        os.close(fd)
-    _marker(staged)                                       # refuse to install a marker this module would not read
-    os.rename(staged, path + ".pruned")
-    _sync_directory(os.path.dirname(os.path.abspath(path)))
-    for archive, _ in covered:
-        os.unlink(archive)
-    _sync_directory(os.path.dirname(os.path.abspath(path)))
-    return len(left) + len(covered)
+        os.close(lock)
 
 
 def _left_behind(path, marker):

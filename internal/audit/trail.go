@@ -329,15 +329,17 @@ func trailValueSafe(value string) bool {
 
 // ShipTrail ships what the collector has not committed yet, after checking the file still holds
 // what it has. It returns how many lines are now committed and how many complete lines the file
-// holds. ErrTrailTampered (with an alarm raised at the collector) means stop; any other error is
-// the collector being unreachable or refusing, and the next pass tries again.
-func ShipTrail(ctx context.Context, sink TrailSink, site, name string, data []byte) (uint64, uint64, error) {
-	return ShipTrailFrom(ctx, sink, site, name, TrailStart{}, data)
+// holds. ErrTrailTampered (with an alarm raised at the collector) means stop; so does
+// ErrTrailCollectorBehind, a collector behind the trail's own mark: the owner's step is what goes
+// on (trail_recovery.go). Any other error is the collector being unreachable or refusing, and the
+// next pass tries again.
+func ShipTrail(ctx context.Context, sink TrailSink, site, name string, record TrailRecord, data []byte) (uint64, uint64, error) {
+	return ShipTrailFrom(ctx, sink, site, name, TrailStart{}, record, data)
 }
 
 // ShipTrailFrom is ShipTrail for a trail whose older files were pruned: data continues after start.
-func ShipTrailFrom(ctx context.Context, sink TrailSink, site, name string, start TrailStart, data []byte) (uint64, uint64, error) {
-	return ShipTrailLines(ctx, sink, site, name, start, func(walker *TrailWalker, each func(Event) error) error {
+func ShipTrailFrom(ctx context.Context, sink TrailSink, site, name string, start TrailStart, record TrailRecord, data []byte) (uint64, uint64, error) {
+	return ShipTrailLines(ctx, sink, site, name, start, record, func(walker *TrailWalker, each func(Event) error) error {
 		return walker.Feed(bytes.NewReader(data), false, each)
 	})
 }
@@ -346,8 +348,13 @@ func ShipTrailFrom(ctx context.Context, sink TrailSink, site, name string, start
 // trail's files in order. It asks the collector for its head first, checks the line at the head as
 // it passes it, and sends each line after it as it is read, so a trail of any size ships without
 // being held (#288). The collector must hold at least the pruned lines, and the line it holds at its
-// head must be the one walked there, or start itself.
-func ShipTrailLines(ctx context.Context, sink TrailSink, site, name string, start TrailStart, walk func(*TrailWalker, func(Event) error) error) (uint64, uint64, error) {
+// head must be the one walked there, or start itself. A collector that stands behind the trail's
+// own mark (record) has lost lines it confirmed, and is refused with an alarm unless the owner's
+// step, checked, names the position it stands at (trail_recovery.go). A file that holds fewer
+// complete lines than the mark records is refused with an alarm too: lines the mark names as
+// confirmed are gone from it, and the mark is not written down. On a step pass walk is called
+// twice (counting, then sending), so it must re-read the same lines from the start each call.
+func ShipTrailLines(ctx context.Context, sink TrailSink, site, name string, start TrailStart, record TrailRecord, walk func(*TrailWalker, func(Event) error) error) (uint64, uint64, error) {
 	walker, walkerErr := NewTrailWalker(name, start)
 	head, hash, err := sink.CommittedHead(ctx, site)
 	if err != nil {
@@ -362,6 +369,45 @@ func ShipTrailLines(ctx context.Context, sink TrailSink, site, name string, star
 		return head, start.Sequence, raiseTrailAlarm(ctx, sink, head, hash, fmt.Sprintf("the trail %s was pruned through line %d and the collector committed only %d: lines were removed before they shipped", name, start.Sequence, head))
 	case head == start.Sequence && head > 0 && start.EventHash != hash:
 		return head, start.Sequence, raiseTrailAlarm(ctx, sink, head, hash, fmt.Sprintf("the trail %s's prune marker names line %d as an event the collector did not commit there", name, head))
+	}
+	if record.Mark > 0 && head < record.Mark {
+		// The collector is behind the trail's own mark: it lost lines it confirmed (a rollback,
+		// or a replacement from an older copy), and re-shipping to it is the journal's owner-step
+		// case: refuse, alarm, and go on only from the position the owner named.
+		if record.Step == nil {
+			return head, start.Sequence, raiseCollectorBehindAlarm(ctx, sink, head, hash, fmt.Sprintf("the trail %s's shipper saw the collector confirm line %d, and the collector committed only %d: it lost lines it confirmed, and the owner's step is needed", name, record.Mark, head))
+		}
+		step := record.Step
+		switch {
+		case step.Site+"."+step.Trail != site:
+			return head, start.Sequence, fmt.Errorf("%w: the step names the stream %s.%s, not %s", ErrTrailCollectorBehind, step.Site, step.Trail, site)
+		case step.Acknowledged != record.Mark:
+			return head, start.Sequence, fmt.Errorf("%w: the step was signed under the trail's mark %d, which is now %d: make a new request", ErrTrailCollectorBehind, step.Acknowledged, record.Mark)
+		case !step.inForce(time.Now()):
+			return head, start.Sequence, fmt.Errorf("%w: the step is no longer in force: make a new request", ErrTrailCollectorBehind)
+		case head != step.CollectorSequence || hash != step.CollectorHash:
+			return head, start.Sequence, raiseCollectorBehindAlarm(ctx, sink, head, hash, fmt.Sprintf("the owner's step for the trail %s names the collector at line %d, and it committed %d: the collector moved, or it is not the one the owner spoke with", name, step.CollectorSequence, head))
+		}
+		// The owner named this collector at this position: go on from there. The pass is one-shot,
+		// so the walk runs once more first, without sending: the file must hold at least as many
+		// complete lines as the mark records, or lines the collector confirmed are gone from it,
+		// and that is refused before a line moves. walk is called again, over the same lines, to
+		// send.
+		countWalker, err := NewTrailWalker(name, start)
+		if err != nil {
+			return head, start.Sequence, err
+		}
+		var counted uint64
+		countErr := walk(countWalker, func(event Event) error { counted = event.Sequence; return nil })
+		if countErr != nil {
+			if errors.Is(countErr, ErrTrailTampered) {
+				return head, counted, raiseTrailAlarm(ctx, sink, head, hash, countErr.Error())
+			}
+			return head, counted, countErr
+		}
+		if record.Mark > counted {
+			return head, counted, raiseTrailAlarm(ctx, sink, head, hash, fmt.Sprintf("the trail %s's own mark records line %d as confirmed, but the file holds only %d complete lines: lines the collector confirmed are gone from the file", name, record.Mark, counted))
+		}
 	}
 	committed, total := head, start.Sequence
 	var sendErr, rewritten error
@@ -393,6 +439,13 @@ func ShipTrailLines(ctx context.Context, sink TrailSink, site, name string, star
 		return committed, total, raiseTrailAlarm(ctx, sink, head, hash, walkErr.Error())
 	case walkErr != nil:
 		return committed, total, walkErr
+	case record.Mark > total:
+		// The mark says the collector confirmed line Mark; the file holds fewer complete lines.
+		// That holds on an ordinary pass too (a file cut short below the mark, with the collector
+		// still level with the mark), and on a step pass that shrank between its two walks: either
+		// way lines the mark names are gone from the file, and the pass refuses instead of
+		// writing the mark down.
+		return head, total, raiseTrailAlarm(ctx, sink, head, hash, fmt.Sprintf("the trail %s's own mark records line %d as confirmed, but the file holds only %d complete lines: lines the collector confirmed are gone from the file", name, record.Mark, total))
 	case head > total:
 		return head, total, raiseTrailAlarm(ctx, sink, head, hash, fmt.Sprintf("the trail %s holds %d complete lines and the collector committed %d: the file was cut short or replaced", name, total, head))
 	}
@@ -407,6 +460,18 @@ func raiseTrailAlarm(ctx context.Context, sink TrailSink, head uint64, hash, rea
 		return fmt.Errorf("%w: %s (and the alarm could not be raised at the collector: %v)", ErrTrailTampered, reason, err)
 	}
 	return fmt.Errorf("%w: %s (alarm raised at the collector)", ErrTrailTampered, reason)
+}
+
+// raiseCollectorBehindAlarm is raiseTrailAlarm for a collector that lost confirmed lines: the
+// alarm reaches the collector's operator even while the shipper refuses.
+func raiseCollectorBehindAlarm(ctx context.Context, sink TrailSink, head uint64, hash, reason string) error {
+	if len(reason) > 512 {
+		reason = reason[:512]
+	}
+	if err := sink.ReportAlarm(ctx, head, hash, reason); err != nil {
+		return fmt.Errorf("%w: %s (and the alarm could not be raised at the collector: %v)", ErrTrailCollectorBehind, reason, err)
+	}
+	return fmt.Errorf("%w: %s (alarm raised at the collector)", ErrTrailCollectorBehind, reason)
 }
 
 // maxDetail bounds Event.Detail so a whole event stays inside the sink's and the collector's

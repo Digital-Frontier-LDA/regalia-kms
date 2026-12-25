@@ -238,6 +238,21 @@ class Format(unittest.TestCase):
         with self.assertRaises(m.Refused):
             etcdconf.cert_der("not a certificate")
 
+    def test_text_or_a_block_before_or_after_the_certificate_is_refused(self):
+        """The operator's file is untrusted text: only the one certificate (whitespace around it) is a certificate."""
+        key_block = "-----BEGIN PRIVATE KEY-----\nMIIBVAIBADANBg\n-----END PRIVATE KEY-----\n"
+        for label, pem in (("a private key block after it", CERTS["a"] + key_block),
+                           ("text before it", "operator's note\n" + CERTS["a"]),
+                           ("text after it", CERTS["a"] + "operator's note\n"),
+                           ("a block after it and text before it", "noise\n" + CERTS["a"] + key_block)):
+            with self.subTest(label):
+                with self.assertRaises(m.Refused) as caught:
+                    etcdconf.cert_der(pem)
+                self.assertIn("the one certificate and nothing else", str(caught.exception))
+
+    def test_whitespace_around_the_one_certificate_is_taken(self):
+        self.assertEqual(etcdconf.cert_der("  \n" + CERTS["a"] + "\n  " + "\n"), etcdconf.cert_der(CERTS["a"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,10 +83,20 @@ def cert_der(pem):
     """The DER of the one certificate in `pem` (text), or Refused."""
     require(isinstance(pem, str) and len(pem) <= MAX_PEM_BYTES and pem.count("-----BEGIN CERTIFICATE-----") == 1,
             "an etcd certificate is one PEM certificate of at most %d bytes" % MAX_PEM_BYTES)
+    # the shape before the parse: the library reads the file's blocks, so a certificate carried with a block or
+    # text around it could be refused for the parse ("not a certificate"), not for holding more than the one
+    # certificate; the re-encode below keeps the body canonical
+    text = pem.strip()
+    require(text.startswith("-----BEGIN CERTIFICATE-----") and text.endswith("-----END CERTIFICATE-----")
+            and text.count("-----BEGIN ") == 1,
+            "the etcd certificate is the one certificate and nothing else: no text or other block before or after it")
     try:
-        return x509.load_pem_x509_certificate(pem.encode()).public_bytes(serialization.Encoding.DER)
+        certificate = x509.load_pem_x509_certificate(pem.encode())
     except ValueError:
         raise Refused("the etcd certificate is not a certificate") from None
+    require(text == certificate.public_bytes(serialization.Encoding.PEM).decode().strip(),
+            "the etcd certificate is the one certificate and nothing else: no text or other block before or after it")
+    return certificate.public_bytes(serialization.Encoding.DER)
 
 
 def binding(node_id, pem, issued_at):
@@ -126,9 +136,11 @@ def members(manifest):
 
 
 def choose(manifest, offered, seen=None):
-    """{node_id: pem} for every member: the latest binding of each that verifies. `offered`: {node_id: [{"cert": pem,
-    "binding": envelope}, ...]}; `seen`: {node_id: issued_at} rendered before, never gone back on. Refused if a member
-    has none, or only bindings older than what was seen: etcd is not rendered with a member missing or rolled back."""
+    """{node_id: pem} for every member: the latest binding of each that verifies, the certificate as its canonical PEM
+    (the DER re-encoded: one block, nothing before or after it — the bundle is built from these). `offered`:
+    {node_id: [{"cert": pem, "binding": envelope}, ...]}; `seen`: {node_id: issued_at} rendered before, never gone
+    back on. Refused if a member has none, or only bindings older than what was seen: etcd is not rendered with a
+    member missing or rolled back."""
     seen = seen or {}
     out = {}
     for node_id in members(manifest):
@@ -146,7 +158,7 @@ def choose(manifest, offered, seen=None):
         if node_id in seen:
             require(at >= heartbeat.parse_time(seen[node_id], "seen"), "the newest binding of %s (%s) is older than the one rendered "
                     "before (%s): refused, never rolled back" % (node_id, stamp, seen[node_id]))
-        out[node_id] = pem
+        out[node_id] = x509.load_der_x509_certificate(cert_der(pem)).public_bytes(serialization.Encoding.PEM).decode()
     return out
 
 
