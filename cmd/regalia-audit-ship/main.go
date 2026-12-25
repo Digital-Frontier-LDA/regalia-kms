@@ -572,7 +572,13 @@ regalia_audit_trail_tampered{trail=%[1]q} %[5]d
 	return replaceFile(path, []byte(body))
 }
 
-// replaceFile writes path whole (write, fsync, rename), 0644, so no reader sees half of it.
+// replaceFile writes path whole (write, fsync, rename, and a sync of the parent directory),
+// 0644, so no reader sees half of it, and the rename's entry stands when the power fails: a
+// lost entry leaves the older file standing — the head's older mark, the pending record's older
+// state, and for the hold its absence, the one that lets the prune run over the receipts — so
+// the sync stands with the write for every file this keeps, and a failed sync fails the write
+// the way a failed rename does: the head and the record are re-written by the pass, and the
+// hold's stop retries its write until it stands (errHoldUnwritten).
 func replaceFile(path string, body []byte) error {
 	temporary, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
@@ -594,7 +600,23 @@ func replaceFile(path string, body []byte) error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return os.Rename(temporary.Name(), path)
+	if err := os.Rename(temporary.Name(), path); err != nil {
+		return err
+	}
+	return syncFileDirectory(path)
+}
+
+// syncFileDirectory fsyncs the directory holding path, so an entry a rename just installed
+// stands when the power fails: the directory's entry is the write's half that a power loss
+// otherwise takes. A variable, the way trailHoldWrite is one, so a test can fail it
+// deterministically: a failing sync is not a failure a test can make on its own.
+var syncFileDirectory = func(path string) error {
+	directory, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
 }
 
 // errHoldUnwritten: a stop that ended before its prune hold stood — the context of a running
@@ -611,10 +633,18 @@ var errHoldUnwritten = errors.New("the stop's prune hold is not yet written")
 func trailHoldPath(head string) string { return head + ".held" }
 
 // writeTrailHold stops the trail's prune for the duration of the shipper's stop, and keeps the
-// hold the way the head file and the pending record are kept (write, fsync, rename), so no
-// reader — the daily prune above all — sees half of it. The content names the reason (the
-// stop's error) and the time. It is cleared only by a successful pass, where the pending
-// record is removed: a stop writes it, a failure leaves it, and a success takes it.
+// hold the way the head file and the pending record are kept (write, fsync, rename, and the
+// directory's sync), so no reader — the daily prune above all — sees half of it, and its entry
+// stands when the power fails. The content names the reason (the stop's error) and the time. It
+// is cleared only by a successful pass, where the pending record is removed: a stop writes it,
+// a failure leaves it, and a success takes it.
+//
+// The write stands under the lock the prune's removals stand under too — the exclusive flock on
+// the head file's parent directory (deploy/baremetal/trails.py's prune takes it from its hold
+// check through its last unlink and the marker install, re-checking the hold under it): a hold
+// published after a prune's first check either stands when that prune re-checks, and the prune
+// removes nothing, or the prune finished its removals before the hold stood — the limit the
+// stop states, a rollback before the shipper's next pass.
 func writeTrailHold(path, reason string) error {
 	record := struct {
 		Reason string `json:"reason"`
@@ -624,6 +654,15 @@ func writeTrailHold(path, reason string) error {
 	if err != nil {
 		return err
 	}
+	directory, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	if err := syscall.Flock(int(directory.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(directory.Fd()), syscall.LOCK_UN)
 	return replaceFile(path, encoded)
 }
 

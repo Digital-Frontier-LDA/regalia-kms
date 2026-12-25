@@ -604,6 +604,59 @@ class Rotation(Case):
                 os.unlink(hold)
             os.unlink(head)
 
+    def test_a_hold_published_after_the_check_waits_the_prune(self):
+        """The shipper's hold write and the prune's removals stand under one lock (the flock on the
+        head file's parent directory, trails.py's _prune_lock): a hold published after a prune's
+        first check either stands when that prune re-checks under the lock, and the prune removes
+        nothing, or the prune finished its removals before the hold stood. The test publishes the
+        hold where the lock is reached — the point just after the first check, the way the
+        shipper's write reaches it having taken the lock first — and the prune removes nothing."""
+        for i in range(12):
+            trails.append(self.path, {"event": "e", "i": i})
+        before = self.archives()
+        self.assertGreaterEqual(len(before), 2)
+        first = open(os.path.join(self.d, before[0]), "rb").read().count(b"\n")
+        head, _ = self.head(first)
+        hold = head + ".held"
+        try:
+            real = trails._prune_lock
+            def lock_then_hold(head_path):
+                fd = real(head_path)
+                with open(hold, "w") as f:    # the shipper's write, under the lock it took first
+                    json.dump({"reason": "the shipper stands stopped", "time": "2026-02-11T00:00:00Z"}, f)
+                return fd
+            with unittest.mock.patch.object(trails, "_prune_lock", lock_then_hold):
+                with unittest.mock.patch("sys.stderr") as stderr:
+                    self.assertEqual(self.prune(head), 0)
+            self.assertEqual(self.archives(), before)
+            self.assertFalse(os.path.exists(self.path + ".pruned"))
+            self.assertIn("HELD", stderr.write.call_args_list[-1][0][0])
+            self.assertIn("the shipper stands stopped", stderr.write.call_args_list[-1][0][0])
+        finally:
+            if os.path.exists(hold):
+                os.unlink(hold)
+            os.unlink(head)
+
+    def test_a_prune_whose_lock_cannot_be_taken_waits_and_removes_nothing(self):
+        """The lock's directory cannot be opened, or the lock cannot be taken: the run waits —
+        removes nothing (a hold written meanwhile would not stop it) — and the wait is reported,
+        in place of a count."""
+        for i in range(12):
+            trails.append(self.path, {"event": "e", "i": i})
+        before = self.archives()
+        self.assertGreaterEqual(len(before), 2)
+        first = open(os.path.join(self.d, before[0]), "rb").read().count(b"\n")
+        head, _ = self.head(first)
+        try:
+            with unittest.mock.patch.object(trails, "_prune_lock", side_effect=OSError("the lock cannot be taken")):
+                with unittest.mock.patch("sys.stderr") as stderr:
+                    self.assertEqual(self.prune(head), 0)
+            self.assertEqual(self.archives(), before)
+            self.assertFalse(os.path.exists(self.path + ".pruned"))
+            self.assertIn("cannot be taken", stderr.write.call_args_list[0][0][0])
+        finally:
+            os.unlink(head)
+
     def test_the_receipt_key_can_rotate_with_an_overlap(self):
         """#288 (regalia-kms-24): the pinned keys are a set. With old and new pinned, receipts by either
         hold; once the old is dropped, a receipt it signed is refused."""

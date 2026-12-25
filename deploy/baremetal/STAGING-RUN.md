@@ -759,7 +759,7 @@ at a 30-second cadence), so none sits failed. What a good host shows: the nine f
 is retried inside the process, every 30 seconds (`cmd/regalia-audit-ship/main.go`, the loop; its journal
 lines say so) — and sync and admission are **activating (auto-restart)**: their `ExecStart`'s
 `trails.py exec-ship` exits 2 where the trail paths come from, the missing `/etc/regalia/node.json` of an
-unenrolled host (`trails.py:127-133`, `708-712`), and exit 2 is not the 3 the unit does not restart from.
+unenrolled host (`trails.py:127-133`, `745-751`), and exit 2 is not the 3 the unit does not restart from.
 Record each instance's state and its journal, not a STOP; any other failed unit is recorded with its
 journal. Then `systemctl is-active` for every
 `[enabled]` unit of `units-enabled.txt` (the file governs; today: regalia-mount-noexec, apparmor,

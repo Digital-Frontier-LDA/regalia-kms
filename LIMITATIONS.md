@@ -690,8 +690,14 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     that went on advanced the mark, and a step naming the older one is refused. The stop writes a prune hold
     beside the head file (`<head>.held`), and the daily prune removes nothing while it stands, so it cannot take
     the host's only copy of the lines a rolled-back collector no longer holds; the shipper's first successful
-    pass removes the hold, and the prune resumes. A rollback the shipper has not yet seen (before its next pass)
-    is not covered by the hold: a prune that runs in that window still works from the receipts as they stand.
+    pass removes the hold, and the prune resumes. The hold's publication and the prune's removals stand under
+    one lock — the exclusive flock on the head file's parent directory (the shipper's state directory, `0755`),
+    opened read-only by both: the shipper takes it around the hold's write and sync, and the prune takes it
+    from its hold check through its last unlink and the marker install, re-checking the hold under it
+    (trails.py's `_prune_lock`) — so a hold published after a prune's first check either stands when that
+    prune re-checks, and the prune removes nothing, or the prune finished its removals before the hold stood.
+    A rollback the shipper has not yet seen (before its next pass) is not covered by the hold: a prune that
+    runs in that window still works from the receipts as they stand.
     The hold's own writing can fail in its turn (the state directory's file system full or unwritable): the
     stop then retries only the write, on the shipper's pass interval, the metric meanwhile saying the trail is
     stopped, and a run that ends before the hold stands exits 1 — the exit the unit restarts — so a hold that

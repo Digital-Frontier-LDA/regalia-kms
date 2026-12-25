@@ -15,7 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -146,6 +148,84 @@ func TestAFailedHoldWriteIsRetriedUntilItStands(t *testing.T) {
 	}
 	if sink.sends != 0 || len(sink.alarms) != 1 {
 		t.Fatalf("%d sends, %d alarms: the retries are the hold's alone — one pass, one alarm", sink.sends, len(sink.alarms))
+	}
+}
+
+// TestAFailedDirectorySyncFailsTheHoldWriteUntilItStands: the hold's directory sync — the
+// rename's entry standing through a power loss — can fail in its turn, and a failed write is
+// the retry's: the stop does not exit until the hold stands, sync and all, the way a failed
+// write is (the state directory's file system full or unwritable is the same state).
+func TestAFailedDirectorySyncFailsTheHoldWriteUntilItStands(t *testing.T) {
+	o, sink, _, head := behindTrailHost(t)
+	o.once = false
+	o.interval = 10 * time.Millisecond
+	save := syncFileDirectory
+	attempts := 0
+	syncFileDirectory = func(path string) error {
+		attempts++
+		if attempts <= 2 {
+			return errors.New("the state directory's sync fails")
+		}
+		return save(path)
+	}
+	t.Cleanup(func() { syncFileDirectory = save })
+	var out bytes.Buffer
+	err := loop(context.Background(), sink, o, &out, audit.TrailRecord{})
+	if !errors.Is(err, audit.ErrTrailCollectorBehind) {
+		t.Fatalf("the stop after the hold stood: %v, want the stop's error (exit %d)", err, exitTampered)
+	}
+	if attempts != 3 {
+		t.Fatalf("the directory sync was tried %d times, want the two failures and the one that stood", attempts)
+	}
+	if raw, rerr := os.ReadFile(head + ".held"); rerr != nil {
+		t.Fatalf("the stop returned without the hold on disk: %v\n%s", rerr, out.String())
+	} else if !strings.Contains(string(raw), "lost lines it confirmed") {
+		t.Fatalf("the hold's reason is not the stop: %s", raw)
+	}
+	if sink.sends != 0 || len(sink.alarms) != 1 {
+		t.Fatalf("%d sends, %d alarms: the retries are the hold's alone — one pass, one alarm", sink.sends, len(sink.alarms))
+	}
+}
+
+// TestTheHoldWriteWaitsForThePrunesLock: the hold's publication and the prune's removals stand
+// under one lock, the flock on the head file's parent directory (deploy/baremetal/trails.py's
+// prune holds it through its removals). A prune that holds it stands the hold write in wait,
+// and the write goes on when the prune lets go — the stop's exit stands on the hold, and the
+// wait is part of the write, not a way past it.
+func TestTheHoldWriteWaitsForThePrunesLock(t *testing.T) {
+	_, _, _, head := behindTrailHost(t)
+	directory, err := os.Open(filepath.Dir(head))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	if err := syscall.Flock(int(directory.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- writeTrailHold(head+".held", "the collector stands behind the trail's own mark") }()
+	select {
+	case err := <-done:
+		t.Fatalf("the hold write went on while the prune's lock stood: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := syscall.Flock(int(directory.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the hold write after the lock let go: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hold write did not finish after the lock let go")
+	}
+	raw, rerr := os.ReadFile(head + ".held")
+	if rerr != nil {
+		t.Fatalf("the hold is not on disk: %v", rerr)
+	}
+	if !strings.Contains(string(raw), "the collector stands behind the trail's own mark") {
+		t.Fatalf("the hold names no reason: %s", raw)
 	}
 }
 
