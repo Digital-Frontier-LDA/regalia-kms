@@ -73,15 +73,16 @@ func TestANodeThatIsNotAdmittedRefusesBeforePolicyIsEvaluated(t *testing.T) {
 }
 
 func TestAnAdmittedNodeServes(t *testing.T) {
-	gate := &scriptedAdmission{answers: []bool{true, true, true, true}}
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
 	coordinator, _, recorder, hardware, _ := admissionFixture(t, gate)
 	result, err := coordinator.Execute(context.Background(), operationRequest())
 	if err != nil || string(result.Data) != "data-key" || hardware.calls != 1 {
 		t.Fatalf("Execute = %#v, %v; token used %d times", result, err, hardware.calls)
 	}
-	// once by the coordinator, three times by the runner: before, at the start of, and after the operation
-	if gate.calls != 4 {
-		t.Fatalf("admission was checked %d times, want 4", gate.calls)
+	// once by the coordinator before routing, three times by the runner: before, at the start of, and after the
+	// operation, and once by the coordinator after the success record is acknowledged
+	if gate.calls != 5 {
+		t.Fatalf("admission was checked %d times, want 5", gate.calls)
 	}
 	if len(recorder.drafts) != 2 || recorder.drafts[1].Outcome != "success" {
 		t.Fatalf("audit events = %#v", recorder.drafts)

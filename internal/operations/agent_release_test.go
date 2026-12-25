@@ -48,7 +48,7 @@ func TestTheAgentRuleRefusesNothingElse(t *testing.T) {
 		{"spiffe://regalia/agents/support-bot", "release-secret"}, // not under the agent prefix
 	} {
 		t.Run(c.principal+" "+c.operation, func(t *testing.T) {
-			coordinator, _, recorder, _, router := admissionFixture(t, &scriptedAdmission{answers: []bool{true, true, true, true}})
+			coordinator, _, recorder, _, router := admissionFixture(t, &scriptedAdmission{answers: []bool{true, true, true, true, true}})
 			request := operationRequest()
 			request.Principal, request.Operation = c.principal, c.operation
 			_, _ = coordinator.Execute(context.Background(), request)
