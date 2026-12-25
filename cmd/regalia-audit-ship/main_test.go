@@ -428,3 +428,38 @@ func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
 		t.Fatalf("the head file's own certificate: %v", err)
 	}
 }
+
+// TestTheHandOverPendingStateRaisesAnAlarm: the head file records the trail shipping under
+// another certificate, and the collector holds nothing for this one. The pass refuses to ship,
+// as before — a zero position is not proof the hand-over is pending: a hand-over that has
+// reached the collector, with the collector's stream for the site empty, reads the same, and no
+// endpoint of the contract reports the hand-over state (AUDIT-COLLECTOR.md 4.4). But the state
+// raises a distinct alarm on the same path the collector-behind check uses, so the operator sees
+// it in the collector's log and is not stuck on the shipper's error.
+func TestTheHandOverPendingStateRaisesAnAlarm(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sync-audit.jsonl")
+	if err := os.WriteFile(path, []byte(`{"at":1,"event":"e","prev":"","seq":1}`+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	head := filepath.Join(dir, "sync.head.json")
+	if err := os.WriteFile(head, []byte(`{"identity":"`+strings.Repeat("aa", 32)+`","trail":"sync","stream":"sitea.sync","committed":1,"archives":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
+	sink := &fakeSink{}
+	var out bytes.Buffer
+	err := loop(context.Background(), sink, o, &out, audit.TrailRecord{})
+	if !errors.Is(err, errHandoverPending) || sink.sends != 0 {
+		t.Fatalf("the empty stream after the head recorded a hand-over: %v, %d sends", err, sink.sends)
+	}
+	if len(sink.alarms) != 1 {
+		t.Fatalf("the state raised %d alarms, want 1", len(sink.alarms))
+	}
+	alarm := sink.alarms[0]
+	for _, phrase := range []string{strings.Repeat("aa", 32), "empty", "owner"} {
+		if !strings.Contains(alarm, phrase) {
+			t.Fatalf("the alarm does not name the case (%q): %q", phrase, alarm)
+		}
+	}
+}
