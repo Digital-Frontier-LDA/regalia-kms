@@ -630,8 +630,8 @@ class Rotation(Case):
                     self.assertEqual(self.prune(head), 0)
             self.assertEqual(self.archives(), before)
             self.assertFalse(os.path.exists(self.path + ".pruned"))
-            self.assertIn("HELD", stderr.write.call_args_list[-1][0][0])
-            self.assertIn("the shipper stands stopped", stderr.write.call_args_list[-1][0][0])
+            self.assertIn("HELD", stderr.write.call_args_list[0][0][0])
+            self.assertIn("the shipper stands stopped", stderr.write.call_args_list[0][0][0])
         finally:
             if os.path.exists(hold):
                 os.unlink(hold)

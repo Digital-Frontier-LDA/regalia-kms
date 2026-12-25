@@ -628,7 +628,11 @@ def _prune_lock(head_path):
     finished its removals before the hold stood. Returns the open descriptor, holding the lock."""
     directory = os.path.dirname(os.path.abspath(head_path))
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
 
 
