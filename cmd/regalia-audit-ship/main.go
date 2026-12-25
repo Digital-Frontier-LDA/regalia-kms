@@ -763,8 +763,15 @@ func readHandoverPendingRecord(path string) (handoverPendingRecord, error) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&body); err != nil || decoder.More() ||
-		body.Previous == nil || body.Mark == nil || body.Identity == nil || body.FirstSeen == nil || body.Alarm == nil ||
+	if err := decoder.Decode(&body); err != nil {
+		return handoverPendingRecord{}, fmt.Errorf("%w: %s", errPendingRecordCorrupt, path)
+	}
+	// A second value after the record — anything but trailing whitespace — is not one this shipper
+	// wrote. `More()` alone would miss a stray `]` or `}`, so the next decode must be io.EOF.
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return handoverPendingRecord{}, fmt.Errorf("%w: %s", errPendingRecordCorrupt, path)
+	}
+	if body.Previous == nil || body.Mark == nil || body.Identity == nil || body.FirstSeen == nil || body.Alarm == nil ||
 		*body.Previous == "" || *body.Identity == "" || *body.Mark == 0 || *body.FirstSeen <= 0 {
 		return handoverPendingRecord{}, fmt.Errorf("%w: %s", errPendingRecordCorrupt, path)
 	}

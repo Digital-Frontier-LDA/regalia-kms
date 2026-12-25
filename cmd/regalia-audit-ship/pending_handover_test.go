@@ -49,3 +49,36 @@ func TestAFIFOPendingRecordDoesNotHangTheLoop(t *testing.T) {
 		t.Fatalf("the loop did not stop: %s %v", m, merr)
 	}
 }
+
+// TestAPendingRecordWithTrailingDataIsCorrupt: a record with anything after its JSON — a stray
+// `]` or `}` — is not one this shipper wrote. `More()` alone misses them, so the reader requires
+// a second decode to be io.EOF: trailing whitespace is still fine, and the loop then stops (exit 3)
+// instead of returning the pending refusal.
+func TestAPendingRecordWithTrailingDataIsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rec.json")
+	base := `{"previous":"` + strings.Repeat("aa", 32) + `","mark":1,"identity":"` + strings.Repeat("bb", 32) + `","first_seen":1790000000,"alarm":false}`
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a valid record, with or without trailing whitespace, is one this shipper wrote
+	write(base)
+	rec, err := readHandoverPendingRecord(path)
+	if err != nil || rec.Mark != 1 || rec.Alarm || rec.Previous != strings.Repeat("aa", 32) {
+		t.Fatalf("a valid record: %v %+v", err, rec)
+	}
+	write(base + " \n\t")
+	if _, err := readHandoverPendingRecord(path); err != nil {
+		t.Fatalf("a valid record with trailing whitespace: %v", err)
+	}
+	// anything else after the record is corrupt
+	for _, suffix := range []string{"}", "]"} {
+		write(base + suffix)
+		if _, err := readHandoverPendingRecord(path); err == nil || !errors.Is(err, errPendingRecordCorrupt) {
+			t.Fatalf("a record with a trailing %q: %v, want errPendingRecordCorrupt", suffix, err)
+		}
+	}
+}
