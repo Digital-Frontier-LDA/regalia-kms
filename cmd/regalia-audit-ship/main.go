@@ -654,7 +654,8 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 }
 
 // errHeadFileCorrupt: the head file is present, but is not one this shipper wrote: unreadable,
-// not a regular file, larger than its bound, not its JSON, or naming another trail or stream.
+// not a regular file, larger than its bound, not its JSON, a committed that is not a value —
+// null, or the field absent — or naming another trail or stream.
 // The pass that finds it is refused and the shipper stops (exit 3), the way a tampered trail
 // does: the mark is the trail's own memory of what the collector confirmed, and a corrupt one
 // is not one to forget, and the pass that would have rewritten it over is the one that stops.
@@ -673,7 +674,9 @@ type headFile struct {
 // readHeadFile is the trail's own mark, from the head file. A missing file holds no mark (the
 // collector has never confirmed a line of the trail), and the check is off: the mark is the
 // shipper's own word, and whoever can write the state directory can lower or remove it
-// (LIMITATIONS.md). A file that is present but unreadable, not regular, not its JSON, or for
+// (LIMITATIONS.md). A file that is present but unreadable, not regular, not its JSON, without
+// an explicit committed — null and an absent field both decode to zero without an error, and a
+// zero like that is not a mark, while an explicit zero is the head's own first state — or for
 // another trail or stream is errHeadFileCorrupt: refused before anything moves, and kept,
 // not overwritten. handoverPending and the trail's mark take the file from one reading.
 func readHeadFile(path, trail, stream string) (headFile, error) {
@@ -687,11 +690,18 @@ func readHeadFile(path, trail, stream string) (headFile, error) {
 	if err != nil {
 		return headFile{}, fmt.Errorf("%w: %s: %v", errHeadFileCorrupt, path, err)
 	}
-	var head headFile
-	if err := json.Unmarshal(raw, &head); err != nil || head.Trail != trail || head.Stream != stream {
+	// The pointer is the test: a committed that is null, or absent, holds no value, and the
+	// plain field would decode either to zero without a word. writeHead always writes one.
+	var body struct {
+		Identity  string  `json:"identity"`
+		Trail     string  `json:"trail"`
+		Stream    string  `json:"stream"`
+		Committed *uint64 `json:"committed"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil || body.Committed == nil || body.Trail != trail || body.Stream != stream {
 		return headFile{}, fmt.Errorf("%w: %s", errHeadFileCorrupt, path)
 	}
-	return head, nil
+	return headFile{Identity: body.Identity, Trail: body.Trail, Stream: body.Stream, Committed: *body.Committed}, nil
 }
 
 // membershipManifest is the chain's last manifest, verified from the pinned root, for the owner's
