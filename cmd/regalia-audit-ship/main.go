@@ -636,6 +636,13 @@ var errHandoverPending = errors.New("hand-over pending: this trail shipped under
 // that is another certificate, with lines shipped, while the collector has nothing for this one, the
 // hand-over has not happened. Nothing is sent; the next pass asks again. (Without a head file there is
 // nothing to compare: the operator's `regalia-audit-collector handover -discard-new-streams` recovers.)
+//
+// A zero position is not proof the hand-over is pending: a hand-over that has reached the collector,
+// with the collector's stream for the site empty (it lost everything, or an empty stream file loaded),
+// reads the same, and no endpoint of the contract reports the hand-over state (AUDIT-COLLECTOR.md 4.4).
+// The refusal stands for both readings, but the state raises a distinct alarm on the same path the
+// collector-behind check uses, so the operator sees it in the collector's log and is not stuck on the
+// shipper's error.
 func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head headFile) error {
 	if o.identity == "" {
 		return nil
@@ -648,7 +655,14 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		return err
 	}
 	if position == 0 {
-		return errHandoverPending
+		reason := fmt.Sprintf("the trail %s shipped under client certificate %s (its head file records line %d confirmed), and the collector holds nothing for this shipper's certificate: the stream is empty at the collector after the head recorded a hand-over — the hand-over may be pending (run regalia-audit-ship handover), or the collector may have lost the stream: recovery needs the owner (AUDIT-COLLECTOR.md 4.4)", o.trail, head.Identity, head.Committed)
+		if len(reason) > 512 {
+			reason = reason[:512]
+		}
+		if err := sink.ReportAlarm(ctx, 0, "", reason); err != nil {
+			return fmt.Errorf("%w (and the alarm could not be raised at the collector: %v)", errHandoverPending, err)
+		}
+		return fmt.Errorf("%w (alarm raised at the collector)", errHandoverPending)
 	}
 	return nil
 }

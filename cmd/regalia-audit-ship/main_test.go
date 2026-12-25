@@ -411,8 +411,11 @@ func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
 	}
 	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
 	sink := &fakeSink{}
-	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 0 {
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 1 {
 		t.Fatalf("before the hand-over: %v, %d sends, %d alarms", err, sink.sends, len(sink.alarms))
+	}
+	if !strings.Contains(sink.alarms[0], strings.Repeat("aa", 32)) || !strings.Contains(sink.alarms[0], "empty") {
+		t.Fatalf("the alarm does not name the empty stream after the recorded hand-over: %q", sink.alarms[0])
 	}
 	events, _ := audit.TrailEvents("sync", []byte(`{"at":1,"event":"e","prev":"","seq":1}`+"\n"))
 	sink = &fakeSink{head: 1, hash: events[0].Hash} // after the hand-over the collector answers B with A's stream
