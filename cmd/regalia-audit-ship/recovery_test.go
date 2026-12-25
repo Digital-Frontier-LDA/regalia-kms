@@ -367,6 +367,39 @@ func TestTheRecoveryRequestGoesOnAfterACompletedHandOver(t *testing.T) {
 	}
 }
 
+// TestTheRecoveryRequestRefusesAUnreadablePruneMarker: a prune marker that is present but
+// readRegular refuses — not a regular file, unreadable, or past its 4 KiB bound — is not an
+// absent marker: the request is refused with the read error, before the owner's statement is
+// written. The shipping pass refuses the same marker as tampering when it opens the trail, so
+// an unreadable one must not produce a statement the owner would sign for a recovery the pass
+// cannot make.
+func TestTheRecoveryRequestRefusesAUnreadablePruneMarker(t *testing.T) {
+	o, sink, _, _ := behindTrailHost(t)
+	chainPath, rootPath, _ := verifiedChain(t, t.TempDir())
+	o.nodeID, o.membershipChain, o.membershipRoot = "a", chainPath, rootPath
+	previous := chainOwner
+	chainOwner = func(string) (uint32, error) { return uint32(os.Getuid()), nil }
+	defer func() { chainOwner = previous }()
+	// Past the 4096 the request reads: readRegular refuses it, and the refusal must stand.
+	if err := os.WriteFile(o.path+".pruned", bytes.Repeat([]byte("x"), 4096+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(t.TempDir(), "request.json")
+	o.recoveryRequest = outPath
+	head := headFile{Identity: o.identity, Trail: o.trail, Stream: o.site + "." + o.trail, Committed: 5}
+	var out bytes.Buffer
+	err := writeTrailRecoveryRequest(context.Background(), sink, o, head, sink.collectorCert, &out)
+	if err == nil || !strings.Contains(err.Error(), "prune marker") {
+		t.Fatalf("an oversized prune marker: %v, want the read error before the request", err)
+	}
+	if _, statErr := os.Stat(outPath); statErr == nil {
+		t.Fatalf("the request was written beside an unreadable prune marker: %s", out.String())
+	}
+	if sink.sends != 0 {
+		t.Fatalf("the request sent %d events", sink.sends)
+	}
+}
+
 // pinningTestTLS is a mutual-TLS pair of the collector's: one CA, two server certificates it
 // signs (A and B), and a client certificate. The test serves A and, after the swap, B.
 func pinningTestTLS(t *testing.T) (authority *x509.CertPool, certificateA, certificateB tls.Certificate, client tls.Certificate, clientCert *x509.Certificate) {
