@@ -274,11 +274,19 @@ line after the named position, in order.
 **What is recorded, and what is not.** The statement is not written to the trail and not sent to the collector:
 it is the signed file the operator carries between the steps, and its signature is checked against the owner's
 own copy of the membership chain. What the collector then holds is the re-shipped lines (the stream is unbroken
-from the named position on) and the alarm the shipper raised when it first refused, which is durable in the
-collector's alarm log and independent of the stream. The head file's mark never lowers: a pass that would write it
-below the mark is refused, so the re-ship is bounded by the lines the owner signed for. The same step stays
-valid until its hour runs out: a second rollback to that same position within the hour is covered by the same
-signed file, and leaves no further record than that.
+from the named position on) and, when the shipper's report was admitted, the alarm the shipper raised when it
+first refused, which is durable in the collector's alarm log and independent of the stream. The collector may
+hold no such alarm: the report failed on the wire, the collector refused it — a client past its share of
+reported alarms within its window is answered 429, its later reports with nothing written — or could not record
+it. The shipper stops either way, and its error says which: `the alarm could not be raised at the collector`
+means the collector holds no record of the refusal, so the operator checks both sides — the shipper's error,
+and the collector's alarm log — for what was recorded. The head file's mark never lowers: a pass that would
+write it below the mark is refused, so the re-ship is bounded by the lines the owner signed for. The same step
+stays valid until its hour runs out, while the trail's mark is unchanged: a second rollback to that same
+position within the hour is covered by the same signed file, and leaves no further record than that. The mark
+is what the step was signed under: a recovery that went on advances it (the pass writes the head file where the
+collector stands now), and a step that names the older mark is then refused, whatever the hour — `the step was
+signed under the trail's mark N, which is now M: make a new request`.
 
 | The refusal says | It means | What to do |
 |---|---|---|
@@ -331,7 +339,10 @@ membership chain. The statement is good for one hour, one trail and one position
    presented another certificate cannot answer the pass. It then ships every line the collector lacks, from the
    named position. It is one pass. If it stops part-way, the head file is unchanged and the collector stands where
    the sending reached: the same file no longer fits (the collector moved), and a new request (step 2) covers the
-   new position. The shipper stays stopped until then.
+   new position. The steps are repeated with fresh names: the request is written only where its name is not, and
+   `sign-trail-recovery` writes its `--out` the same way, so the files of a stopped send are refused, not
+   replaced — remove the old request and choose a new signed-file name, or take fresh names for both. The shipper
+   stays stopped until then.
 6. **Start the shipper:** `systemctl start regalia-audit-ship@sync`. Keep the signed file as the operator's record
    of the authorization, and remove the request.
 
