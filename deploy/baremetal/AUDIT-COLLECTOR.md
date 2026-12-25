@@ -325,8 +325,10 @@ alarm log for what was recorded.
   over): restore the collector's state from its backup first. An empty stream file is still a stream: the
   hand-over is accepted, and the next branch applies.
 - **The hand-over is recorded, and the stream for this site is empty or lost:** if a backup of the collector's
-  state holds the stream, restore it: the position returns to the mark or past it, and the shipper goes on its
-  own. If there is no backup, the collector truly holds nothing for this certificate: having verified that on
+  state holds the stream, restore it, and compare the restored position with the mark: at the mark or past
+  it the shipper goes on its own; nonzero and below it the shipper still refuses, the collector standing
+  behind the trail's own mark, so take the owner step below, provided the trail still holds the lines.
+  If there is no backup, the collector truly holds nothing for this certificate: having verified that on
   the collector's host, set the trail's head file to this certificate with `committed` 0 (the state the
   collector actually holds for it), and start the shipper. It re-ships the whole trail, the collector files
   the lines under the handed-over stream, and the head file advances again. That works only while the trail
