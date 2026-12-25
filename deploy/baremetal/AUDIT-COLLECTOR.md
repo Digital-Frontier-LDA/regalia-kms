@@ -367,8 +367,10 @@ membership chain. The statement is good for one hour, one trail and one position
    standing, the hour), and pins the collector to the certificate the step names: a collector that has since
    presented another certificate cannot answer the pass. It then ships every line the collector lacks, from the
    named position. It is one pass. If it stops part-way, the head file is unchanged and the collector stands where
-   the sending reached: the same file no longer fits (the collector moved), and a new request (step 2) covers the
-   new position. The steps are repeated with fresh names: the request is written only where its name is not, and
+   the sending reached: if the sending reached the trail's mark, the collector no longer stands behind it, and
+   starting the shipper (step 6) lets it continue on its own; if the collector remains behind the mark, the same
+   file no longer fits (the collector moved), and a new request (step 2) covers the new position. The steps are
+   repeated with fresh names: the request is written only where its name is not, and
    `sign-trail-recovery` writes its `--out` the same way, so the files of a stopped send are refused, not
    replaced — remove the old request and choose a new signed-file name, or take fresh names for both. The shipper
    stays stopped until then.
