@@ -296,6 +296,30 @@ signed under the trail's mark N, which is now M: make a new request`.
 | `its own mark records line N as confirmed, but the file holds only M complete lines` | the host's trail lost lines its mark records as confirmed | an incident: the owner step cannot cover host loss; find the lines |
 | `the trail's head file is corrupt` | the head file is not one the shipper wrote | an incident on the host: the shipper is stopped, and the file is kept for looking at |
 
+**An empty stream after a hand-over reads as a pending one, and the shipper says so out loud.** When the
+trail's head file still records another client certificate and the collector answers this one with position
+zero, the shipper cannot ship — its `hand-over pending` refusal — and it cannot write a recovery request
+either, which would have to name a position it cannot prove. It waits, and every pass raises a distinct
+alarm at the collector on the same path as the collector-behind alarm: the stream is empty at the collector
+after the head recorded a hand-over; the hand-over may be pending, or the collector may have lost the
+stream, and recovery in the latter case needs the owner. A zero position has those two readings because the
+contract (section 1) reports positions only — no endpoint reports the hand-over state — so the shipper
+refuses the pending way in both, and closing the gap needs a new endpoint in the collector's contract. The
+alarm reaches the collector's log even when nobody has looked at the shipper's error.
+- **The hand-over is not recorded** — on the collector's host, by another route than the node: `handovers.jsonl`
+  holds no line for this certificate, and the alarm log names no record for it. Make it: 4.3, "The
+  certificate changed." The shipper then reads the line's first identity's streams and goes on its own. If
+  the old stream is empty there too, the hand-over is refused (it has nothing to hand over): restore the
+  collector's state from its backup first, or set the head file as the next branch says.
+- **The hand-over is recorded, and the stream for this site is empty or lost:** if a backup of the collector's
+  state holds the stream, restore it: the position returns to the mark or past it, and the shipper goes on its
+  own. If there is no backup, the collector truly holds nothing for this certificate: having verified that on
+  the collector's host, set the trail's head file to this certificate with `committed` 0 (the state the
+  collector actually holds for it), and start the shipper. It re-ships the whole trail, the collector files
+  the lines under the handed-over stream, and the head file advances again. The owner's step cannot cover this
+  state today: the request path refuses the zero position it would have to name, and a step for a zero position
+  would not distinguish the state from a pending hand-over.
+
 **The owner step.** You need the owner, one of the owner's approval cards, its PIN, and the owner's own copy of the
 membership chain. The statement is good for one hour, one trail and one position.
 

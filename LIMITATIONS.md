@@ -686,6 +686,16 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     recorded. A step stays good for its hour while the trail's mark is unchanged, so a second rollback to the same
     position within the hour is covered by the same signed file, and leaves no further record than that; a recovery
     that went on advanced the mark, and a step naming the older one is refused.
+  - The trail shippers' zero position is the same answer for two states, and no endpoint of the contract tells
+    them apart: a hand-over that has not happened (the collector knows nothing for the new certificate) and a
+    hand-over that has, with the collector's stream for the site empty (it lost everything, or an empty stream
+    file loaded: the collector accepts one). The shipper refuses the pending way in both — shipping would start
+    the new certificate's own stream, and a recovery request would have to name a position it cannot prove —
+    and raises a distinct alarm at the collector naming the state: the stream is empty at the collector after
+    the head recorded a hand-over, and recovery needs the owner. The operator distinguishes the two on the
+    collector's host (handovers.jsonl and the alarm log) and acts as
+    [`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md) 4.4 says. Closing the gap needs a new endpoint in
+    the collector's contract — one that reports the hand-over state — which the reference collector does not serve.
 
 ## Single-node deployments
 
