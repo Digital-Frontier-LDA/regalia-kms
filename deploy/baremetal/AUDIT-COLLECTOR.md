@@ -306,8 +306,8 @@ either, which would have to name a position it cannot prove. It waits, refusing 
 state has been pending for an hour it raises a distinct alarm at the collector — once, on the same path as
 the collector-behind alarm. The hour runs from the first time this shipper saw the state, and that first
 seen is kept on disk beside the head file, so a shipper that restarts often continues the same hour; a
-restart after the alarm raises no second one, and a report that failed is raised again on later passes
-until it is recorded. The alarm names the state and the way out, and neither needs the owner: the stream is
+restart after the alarm raises no second one — the record on disk says the alarm went and was recorded —
+and a report that failed is raised again on later passes until it is recorded. The alarm names the state and the way out, and neither needs the owner: the stream is
 empty at the collector while the head records another client certificate, so if the hand-over is pending,
 run `regalia-audit-ship handover`; if the collector lost the stream, restore it from the collector's
 backup, or, having verified that on the collector's host, set the trail's head file to this certificate with
