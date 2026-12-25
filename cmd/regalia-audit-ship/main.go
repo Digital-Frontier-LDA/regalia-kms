@@ -62,7 +62,7 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "regalia-audit-ship: "+err.Error())
-		if errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt) {
+		if errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt) || errors.Is(err, errPendingRecordCorrupt) {
 			os.Exit(exitTampered)
 		}
 		os.Exit(1)
@@ -229,11 +229,19 @@ func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer, r
 			if headErr := writeHead(ctx, sink, o.head, o.identity, o.site+"."+o.trail, o.trail, boundaries, committed); headErr != nil {
 				fmt.Fprintf(out, "regalia-audit-ship: the head file could not be written: %v\n", headErr)
 			}
+			// A successful pass ends the pending state, if there was one: the head file is
+			// rewritten under this certificate, and the record goes with it.
+			if o.head != "" {
+				if removeErr := os.Remove(handoverPendingRecordPath(o.head)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					fmt.Fprintf(out, "regalia-audit-ship: the hand-over pending record could not be removed: %v\n", removeErr)
+				}
+			}
 		}
-		// A trail the file no longer holds, a collector behind the trail's own mark, and a head
-		// file that is not one this shipper wrote all stop the service (exit 3): the unit does
-		// not restart them, and the metric says the trail is stopped, whatever stopped it.
-		stopped := errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt)
+		// A trail the file no longer holds, a collector behind the trail's own mark, a head file
+		// that is not one this shipper wrote, and a pending record that is not, all stop the
+		// service (exit 3): the unit does not restart them, and the metric says the trail is
+		// stopped, whatever stopped it.
+		stopped := errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt) || errors.Is(err, errPendingRecordCorrupt)
 		if metricsErr := writeMetrics(o.metrics, o.trail, committed, total, stopped, err == nil); metricsErr != nil {
 			fmt.Fprintf(out, "regalia-audit-ship: the metrics file could not be written: %v\n", metricsErr)
 		}
@@ -640,9 +648,14 @@ var errHandoverPending = errors.New("hand-over pending: this trail shipped under
 // A zero position is not proof the hand-over is pending: a hand-over that has reached the collector,
 // with the collector's stream for the site empty (it lost everything, or an empty stream file loaded),
 // reads the same, and no endpoint of the contract reports the hand-over state (AUDIT-COLLECTOR.md 4.4).
-// The refusal stands for both readings, but the state raises a distinct alarm on the same path the
+// The refusal stands for both readings, and the state raises a distinct alarm on the same path the
 // collector-behind check uses, so the operator sees it in the collector's log and is not stuck on the
-// shipper's error.
+// shipper's error — but the alarm is not a refusal: while the state is young, re-raising it every pass
+// would alarm on every normal hand-over. It goes once, after the state has been pending for an hour,
+// and the hour runs from the first time this shipper saw the state, kept on disk beside the head file
+// (handoverPendingRecord), so a shipper that restarts often continues the same hour, and a restart
+// after the alarm raises no second one. A report that failed is raised again on later passes until it
+// is recorded.
 func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head headFile) error {
 	if o.identity == "" {
 		return nil
@@ -654,17 +667,114 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 	if err != nil {
 		return err
 	}
-	if position == 0 {
-		reason := fmt.Sprintf("the trail %s shipped under client certificate %s (its head file records line %d confirmed), and the collector holds nothing for this shipper's certificate: the stream is empty at the collector after the head recorded a hand-over — the hand-over may be pending (run regalia-audit-ship handover), or the collector may have lost the stream: recovery needs the owner (AUDIT-COLLECTOR.md 4.4)", o.trail, head.Identity, head.Committed)
+	if position != 0 {
+		return nil
+	}
+	recordPath := handoverPendingRecordPath(o.head)
+	rec, err := readHandoverPendingRecord(recordPath)
+	if err != nil {
+		return err
+	}
+	now := handoverPendingNow().Unix()
+	if rec.Previous != head.Identity || rec.Mark != head.Committed || rec.Identity != o.identity {
+		// A new state: the head was rewritten, or the certificate did. The hour starts now.
+		rec = handoverPendingRecord{Previous: head.Identity, Mark: head.Committed, Identity: o.identity, FirstSeen: now}
+		if err := writeHandoverPendingRecord(recordPath, rec); err != nil {
+			return fmt.Errorf("the hand-over pending record: %w", err)
+		}
+	}
+	elapsed := now - rec.FirstSeen
+	if elapsed < 0 {
+		elapsed = 0 // a clock that went back does not shorten the wait
+	}
+	if !rec.Alarm && elapsed >= int64(pendingAlarmAfter/time.Second) {
+		reason := fmt.Sprintf("the trail %s shipped under client certificate %s (its head file records line %d confirmed), and the collector knows nothing for this one: the stream is empty at the collector — the hand-over may be pending (run regalia-audit-ship handover), or the collector may have lost the stream: restore it from the collector's backup, or set the trail's head file to this certificate with committed 0 (AUDIT-COLLECTOR.md 4.4)", o.trail, head.Identity, head.Committed)
 		if len(reason) > 512 {
 			reason = reason[:512]
 		}
 		if err := sink.ReportAlarm(ctx, 0, "", reason); err != nil {
 			return fmt.Errorf("%w (and the alarm could not be raised at the collector: %v)", errHandoverPending, err)
 		}
+		rec.Alarm = true
+		if err := writeHandoverPendingRecord(recordPath, rec); err != nil {
+			return fmt.Errorf("the hand-over pending record: %w", err)
+		}
 		return fmt.Errorf("%w (alarm raised at the collector)", errHandoverPending)
 	}
-	return nil
+	return errHandoverPending
+}
+
+// handoverPendingNow is the clock the pending state's hour is measured on. A variable so a test
+// can move time without sleeping.
+var handoverPendingNow = time.Now
+
+// pendingAlarmAfter is how long the shipper waits in the pending state before its alarm goes.
+const pendingAlarmAfter = time.Hour
+
+// errPendingRecordCorrupt: the pending record is present, but is not one this shipper wrote:
+// unreadable, not a regular file, larger than its bound, not its JSON, or a field that is not
+// a value. The pass that finds it is refused and the shipper stops (exit 3), the way a corrupt
+// head file does: the record is the shipper's own memory of the state's hour and alarm, and a
+// corrupt one is not one to retry around, and not one to forget — forgetting would start the
+// hour again, and delay the alarm.
+var errPendingRecordCorrupt = errors.New("the hand-over pending record is corrupt: it is not one this shipper wrote")
+
+// handoverPendingRecord is the shipper's own memory of the pending state, kept on disk beside the
+// head file: the state it was written for (the head file's certificate and mark, and this
+// certificate), the first time this shipper saw it, and whether its alarm went and was recorded.
+// The state is the three-way tie: a record that names any other state is not this state's, and
+// the hour for this one starts again.
+type handoverPendingRecord struct {
+	Previous  string `json:"previous"`   // the certificate the head file recorded
+	Mark      uint64 `json:"mark"`       // the head file's committed line
+	Identity  string `json:"identity"`   // this shipper's certificate
+	FirstSeen int64  `json:"first_seen"` // unix seconds
+	Alarm     bool   `json:"alarm"`      // the alarm went, and was recorded here
+}
+
+// handoverPendingRecordPath is the record's place: beside the head file, in the shipper's own
+// state directory.
+func handoverPendingRecordPath(head string) string { return head + ".handover-pending.json" }
+
+// readHandoverPendingRecord is the record, or its absence (a new state, no error). A record that
+// is present but unreadable, not regular, larger than its bound, not its JSON, or with a field
+// that is not a value — null and an absent field both decode to nothing without an error, and
+// nothing like that is one this shipper wrote — is errPendingRecordCorrupt: refused before
+// anything moves, and kept, not overwritten.
+func readHandoverPendingRecord(path string) (handoverPendingRecord, error) {
+	raw, err := readRegular(path, 1<<20)
+	if errors.Is(err, os.ErrNotExist) {
+		return handoverPendingRecord{}, nil
+	}
+	if err != nil {
+		return handoverPendingRecord{}, fmt.Errorf("%w: %s: %v", errPendingRecordCorrupt, path, err)
+	}
+	var body struct {
+		Previous  *string `json:"previous"`
+		Mark      *uint64 `json:"mark"`
+		Identity  *string `json:"identity"`
+		FirstSeen *int64  `json:"first_seen"`
+		Alarm     *bool   `json:"alarm"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || decoder.More() ||
+		body.Previous == nil || body.Mark == nil || body.Identity == nil || body.FirstSeen == nil || body.Alarm == nil ||
+		*body.Previous == "" || *body.Identity == "" || *body.Mark == 0 || *body.FirstSeen <= 0 {
+		return handoverPendingRecord{}, fmt.Errorf("%w: %s", errPendingRecordCorrupt, path)
+	}
+	return handoverPendingRecord{Previous: *body.Previous, Mark: *body.Mark, Identity: *body.Identity, FirstSeen: *body.FirstSeen, Alarm: *body.Alarm}, nil
+}
+
+// writeHandoverPendingRecord keeps the record the way the head file is kept (write, fsync, rename,
+// the same owner and modes), so a reader never sees half of it, and a restart reads what a
+// crashed pass left behind.
+func writeHandoverPendingRecord(path string, rec handoverPendingRecord) error {
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return replaceFile(path, encoded)
 }
 
 // errHeadFileCorrupt: the head file is present, but is not one this shipper wrote: unreadable,
