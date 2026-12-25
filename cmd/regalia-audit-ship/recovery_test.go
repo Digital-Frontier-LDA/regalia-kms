@@ -321,6 +321,52 @@ func TestTheTrailRecoveryRequestNamesTheMarkAndThePosition(t *testing.T) {
 	}
 }
 
+// TestTheRecoveryRequestGoesOnAfterACompletedHandOver: the hand-over has reached the collector —
+// it holds the stream for this certificate, at a position it answers — but no pass has written
+// the head file under this certificate since: the collector-behind check stopped the pass first,
+// and the head still records the certificate the trail last shipped under. The request goes on,
+// and the statement binds both certificates: the one the shipper presents, and the one the head
+// records. A hand-over that has not reached the collector (it holds nothing for this certificate)
+// is still refused: the stream is handed over first.
+func TestTheRecoveryRequestGoesOnAfterACompletedHandOver(t *testing.T) {
+	o, sink, events, _ := behindTrailHost(t)
+	chainPath, rootPath, _ := verifiedChain(t, t.TempDir())
+	o.nodeID, o.membershipChain, o.membershipRoot = "a", chainPath, rootPath
+	previous := chainOwner
+	chainOwner = func(string) (uint32, error) { return uint32(os.Getuid()), nil }
+	defer func() { chainOwner = previous }()
+	previousCert := strings.Repeat("ee", 32)
+	head := headFile{Identity: previousCert, Trail: o.trail, Stream: o.site + "." + o.trail, Committed: 5}
+	outPath := filepath.Join(t.TempDir(), "request.json")
+	o.recoveryRequest = outPath
+	// The hand-over has reached the collector: behindTrailHost's collector holds the stream for
+	// this certificate at line 2, behind the head's line 5.
+	var out bytes.Buffer
+	if err := writeTrailRecoveryRequest(context.Background(), sink, o, head, sink.collectorCert, &out); err != nil {
+		t.Fatalf("the request after a completed hand-over: %v", err)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := membership.Load(raw, 32<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statement := document.(map[string]any)
+	if statement["previous_client_cert_sha256"] != previousCert || statement["client_cert_sha256"] != sink.ClientCertificateSHA256() ||
+		statement["acknowledged_sequence"] != json.Number("5") || statement["collector_sequence"] != json.Number("2") ||
+		statement["collector_hash"] != events[1].Hash {
+		t.Fatalf("the request does not bind both certificates, the mark and the position: %s", raw)
+	}
+	// A hand-over that has not reached the collector holds nothing for this certificate: refused.
+	behind := &recoveryCollector{fakeSink: &fakeSink{}, collectorCert: sink.collectorCert}
+	if err := writeTrailRecoveryRequest(context.Background(), behind, o, head, sink.collectorCert, &bytes.Buffer{}); err == nil ||
+		!strings.Contains(err.Error(), "hand the stream over") {
+		t.Fatalf("a pending hand-over requested a statement: %v", err)
+	}
+}
+
 // pinningTestTLS is a mutual-TLS pair of the collector's: one CA, two server certificates it
 // signs (A and B), and a client certificate. The test serves A and, after the swap, B.
 func pinningTestTLS(t *testing.T) (authority *x509.CertPool, certificateA, certificateB tls.Certificate, client tls.Certificate, clientCert *x509.Certificate) {
