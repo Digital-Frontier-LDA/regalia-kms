@@ -107,7 +107,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
       its first write, and the drop-in read back gone. It is tested on a scripted host and, in CI, against a real
       etcd 3.6.15 with systemctl played by the test. The daemon's cache verifies that entry (`opstate.VerifyStateEpoch`,
       #526): `applied.json` carries the verified state epoch, 0 while there is none, and an entry it cannot judge
-      publishes nothing, so the gate refuses. Not yet:
+      publishes nothing, so the state gate refuses. Not yet:
       - regalia-etcd.service (#484), so it has never run under systemd;
       - the take-over has never signed with a real TPM signing key;
       - the daemon's rule that a stateful operation in recovery needs the store at the authorization's own epoch;
@@ -438,26 +438,30 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
 - **Rotating the system-phase PCR key: not built.** The anchor's write policy names one key, and
   PolicyOR(old, new) is deferred (#242 follow-up). Rotating that key today makes every anchor
   Unusable until each node is re-anchored.
-- **The operational state (ADR-0002 D32, #432): watched by the daemon, not yet enforced.** When
+- **The operational state (ADR-0002 D32, #432): watched, judged and gated on, not yet written by the daemon.** When
   `operational_state_endpoint`, `operational_state_dir` and `session_key_dir` are configured, the daemon
   (`internal/opstate`):
   - watches the local etcd member through its unix socket;
   - publishes the revision it has applied (`/run/regalia-state/applied.json`);
-  - makes a session key at each start and publishes its public half (`/run/regalia-kms/session-key.json`).
+  - makes a session key at each start and publishes its public half (`/run/regalia-kms/session-key.json`);
+  - judges every entry it reads (`opstate.Judge`), the state epoch against the published membership chain;
+  - serves only while the state gate (`opstate.StateGate`) agrees with the lease: it names this daemon's session key,
+    cluster and state epoch, the cache has applied its `state_revision`, and the last confirmation is within one
+    lease. A refusal is audited as `not-admitted`, like a missing lease; the daemon's log says which it was, and for a
+    stale state epoch names both epochs.
 
-  Not done yet:
-  - The state gate (`opstate.StateGate`: the lease names this daemon's session key and cluster, the cache has
-    applied the lease's `state_revision`, the last confirmation is within one lease) is built and tested but
-    **not wired into the fence**. It joins once the serving lease (runtime lease v2, regalia-kms-95) carries
-    those fields.
-  - **Entries are verified in Go, and `EtcdState` exists, but neither is wired into the daemon.**
+  Limits, and what is not done yet:
+  - **This wiring has no end-to-end run of a restore yet.** The accepted restore entry is tested in Go over a store held
+    in memory. Against a real etcd, the test covers only an entry refused for naming another cluster.
+  - **The daemon reads the state epoch, but doesn't use `EtcdState` or the other entries yet.**
     - `VerifyValue`, `Transition`, `Batch`, `VerifySession`, `CheckApprovals`, `MaySign` and `Fresh` match
       `opstate.py` decision for decision on `tests/vectors/opstate-v1.json`.
     - The cache's `Judge` refuses a regression against the last good entry, and a key state deleted after it was
       seen.
     - `EtcdState` (one Reserve, one majority transaction before the HSM) is tested against a real etcd.
-    - Still missing: the daemon doesn't hand `Judge` to its cache, doesn't use `EtcdState` as its `policy.State`
-      (the journal is still `policy.FileState`), and doesn't check `MaySign` before the HSM.
+    - Still missing: the daemon doesn't use `EtcdState` as its `policy.State` (the journal is still
+      `policy.FileState`), and doesn't check `MaySign` before the HSM. Its `Judge` knows no sessions and no approver
+      sets, so it refuses every entry a node or an approver set signed. Nothing in the daemon reads those entries yet.
     - Those need the lease's digest and expiry from the admission file (#489), a sessions resolver that reads the
       verified `sessions/` entries from the cache, and the coordinator handing the Reservation the approver set's
       digest and the counted approvals' digest (`internal/approval` returns IDs only today).
@@ -469,9 +473,9 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     - **Every rule takes only the next Cosmos sequence, but the first value is unconstrained.** `FileState`,
       `EtcdState` (which also holds its own reservation to the opstate transition before it commits) and the opstate
       transition (`opstate.py` and its Go twin) refuse a repeat, a lower value and a gap (9 after 7). No server yet
-      judges another's entries: the daemon builds its watch cache without `opstate.Judge`, so peer-side enforcement is
-      planned, not running. A key's FIRST reservation, at first use or after a reset or migration, is taken at any
-      value: nothing yet ties it to the chain's account sequence.
+      holds another's entries to it: without a sessions resolver the daemon's `opstate.Judge` refuses every
+      reservation, good or bad, so peer-side enforcement is planned, not running. A key's FIRST reservation, at first
+      use or after a reset or migration, is taken at any value: nothing yet ties it to the chain's account sequence.
     - **An ambiguous commit burns the approval.** A Reserve whose transaction answers an error may still have
       committed. It isn't retried, the HSM never signs, and the request is approved again. That fails closed.
       For a Cosmos sequence it can also stop that key's signing: if the commit did store S, S is refused as a repeat,
@@ -480,16 +484,28 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   - The lone survivor's stateless serving under the owner's authorization (D32 item 6) has no gate path yet.
   - The session key's private half lives in the Go heap. It is never written, but it isn't locked against
     swap: the hosts are expected to run without swap, and nothing checks that.
-  - **The cache judges the state epoch, but the daemon doesn't give it its judge yet.** `opstate.Judge` verifies
+  - **The state epoch is judged against the published chain.** `opstate.Judge` verifies
     `/regalia/v1/state-epoch` with `VerifyStateEpoch`, against the membership chain and bound to where it was read (the
-    cluster and its mod_revision). It is never absent once seen, a rise only. The cache reports the verified epoch, 0
-    while the key has never been seen, and -1 (unusable) for an entry that does not verify, goes back or is deleted.
-    The publisher then writes nothing (readers refuse the stale file) and the state gate refuses by name. The daemon's
-    `watchOperationalState` doesn't pass `Judge` (nor the chain) yet: until the wiring PR, it reports 0 while no entry
-    exists and stops publishing if one appears. That fails closed, but a survivor's history isn't served on yet.
-  - **Production must set the three settings**, with `membership_chain_path`. Without them the daemon writes neither file, so
-    its node requests no lease and does not serve. The host probe's `kms_runtime_admission_required` fails a host without them,
-    one whose etcd is not configured or not active, and one whose running daemon is not in `regalia-etcd-client`.
+    cluster and its mod_revision). Once an entry has verified, the key may only rise and may not go absent. The cache
+    reports the verified epoch, 0 while the store holds no entry and none has verified since the daemon started, and -1
+    (unusable) for an entry that does not verify or goes back, and for a verified one that is deleted. At -1 the
+    publisher writes nothing (readers refuse the stale file) and the state gate refuses by name.
+    - An entry refused because the chain isn't published yet, or is behind the entry's manifest, is judged again every
+      5 s without a restart. One that goes back stays refused.
+    - What a deleted entry reads as depends on what this daemon has verified since it started:
+      - **An entry had verified:** the key is refused (-1) until that entry is put back or a higher one verifies.
+      - **None had verified** (the chain was not published yet, for example): the refusal goes with the entry, and the
+        key reads as 0, as at genesis.
+      - **After a restart:** what had verified is forgotten. With no entry in the store the daemon reports 0, and an
+        older entry that verifies is reported at its own epoch.
+    - In the last two cases only an issuer that has already seen the higher epoch refuses the lower one, and its floor is
+      in memory too. So an etcd put back by hand from an older snapshot, without `restore.py` (which writes the raised
+      epoch), can't be told from the live history by a restarted daemon.
+  - **Production must set the three settings, and `membership_chain_path` with them.** Without the three the daemon
+    writes neither file, so its node requests no lease and stops serving. With the three and no chain it refuses to
+    start: a state-epoch entry could never be judged. The host probe's `kms_runtime_admission_required` fails a host
+    without them, one whose etcd is not configured or not active, and one whose running daemon is not in
+    `regalia-etcd-client`.
   - **Restoring etcd from a snapshot moves its revision back.** The cache refuses a store that went backwards
     and publishes nothing, so the file goes stale. Every issuer's revision floor refuses too (#489). Both
     fail closed. The recovery step after a restore is to restart `regalia-kms` and `regalia-sync` on every

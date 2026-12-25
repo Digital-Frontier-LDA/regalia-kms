@@ -144,3 +144,60 @@ func TestAnAdmissionIsGoodOnlyForTheChainsTip(t *testing.T) {
 		t.Fatal("a chain path with no root was taken")
 	}
 }
+
+// THE CHAIN THE STATE EPOCH IS JUDGED AGAINST IS THE ONE THE ADMISSION IS (regalia-kms-gpg8): every manifest, epoch 1
+// first, from the same trusted read and the same verification, and an error that says why when there is none.
+func TestTheGateGivesTheWholeVerifiedChain(t *testing.T) {
+	genesis, next, root := twoEpochs(t)
+	w := newWorld(t)
+	gate, err := Open(Options{
+		Path: w.path("admission.json"), NodeID: "a", SessionPath: w.path("boot-session"), OwnerUID: uint32(os.Getuid()),
+		SessionOwnerUID: uint32(os.Getuid()), Boottime: func() (int64, error) { return w.now, nil },
+		BootID: func() (string, error) { return testBoot, nil }, ChainPath: w.path("chain.json"), ChainOwnerUID: uint32(os.Getuid()), Root: root,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	holds := func(envelopes ...any) {
+		t.Helper()
+		want, err := membership.ReadChain(envelopes, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 { // read, then from the cache
+			got, err := gate.Chain()
+			if err != nil || len(got) != len(want) {
+				t.Fatalf("a chain of %d manifests, %v; want %d", len(got), err, len(want))
+			}
+			for i := range want {
+				if membership.Digest(got[i]) != membership.Digest(want[i]) {
+					t.Fatalf("manifest %d is not the chain's", i+1)
+				}
+			}
+		}
+	}
+	refused := func(when, want string) {
+		t.Helper()
+		if got, err := gate.Chain(); err == nil || got != nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %d manifests, %v; want none and %q", when, len(got), err, want)
+		}
+	}
+	refused("not published yet", "it cannot be opened")
+	w.write("chain.json", membership.Canonical([]any{genesis}), 0o644)
+	holds(genesis)
+	w.write("chain.json", membership.Canonical([]any{genesis, next}), 0o644)
+	holds(genesis, next)
+	w.write("chain.json", membership.Canonical([]any{genesis, next}), 0o666)
+	refused("writable by others", "it is not a file only its owner or root can write")
+	w.write("chain.json", []byte("not JSON"), 0o644)
+	refused("not a chain", "it is not JSON")
+	w.write("chain.json", membership.Canonical([]any{genesis, next}), 0o644)
+	holds(genesis, next)
+	// a gate that judges no chain, and no gate at all
+	w.gate.options.ChainPath = ""
+	for name, none := range map[string]*Gate{"no chain configured": w.gate, "no gate": nil} {
+		if got, err := none.Chain(); err == nil || got != nil || !strings.Contains(err.Error(), "no membership chain is configured") {
+			t.Fatalf("%s: %v, %v", name, got, err)
+		}
+	}
+}

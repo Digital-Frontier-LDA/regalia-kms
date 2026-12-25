@@ -73,15 +73,16 @@ func TestANodeThatIsNotAdmittedRefusesBeforePolicyIsEvaluated(t *testing.T) {
 }
 
 func TestAnAdmittedNodeServes(t *testing.T) {
-	gate := &scriptedAdmission{answers: []bool{true, true, true, true}}
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
 	coordinator, _, recorder, hardware, _ := admissionFixture(t, gate)
 	result, err := coordinator.Execute(context.Background(), operationRequest())
 	if err != nil || string(result.Data) != "data-key" || hardware.calls != 1 {
 		t.Fatalf("Execute = %#v, %v; token used %d times", result, err, hardware.calls)
 	}
-	// once by the coordinator, three times by the runner: before, at the start of, and after the operation
-	if gate.calls != 4 {
-		t.Fatalf("admission was checked %d times, want 4", gate.calls)
+	// once by the coordinator before routing, three times by the runner: before, at the start of, and after the
+	// operation, and once by the coordinator after the success record is acknowledged
+	if gate.calls != 5 {
+		t.Fatalf("admission was checked %d times, want 5", gate.calls)
 	}
 	if len(recorder.drafts) != 2 || recorder.drafts[1].Outcome != "success" {
 		t.Fatalf("audit events = %#v", recorder.drafts)
@@ -117,6 +118,27 @@ func TestALeaseThatLapsesMidOperationYieldsNoOutputAndIsAuditedAsSuch(t *testing
 				}
 			}
 		})
+	}
+}
+
+// THE GATE IS ASKED AGAIN AFTER THE SUCCESS RECORD IS ACKNOWLEDGED. The lease can lapse, or the
+// state epoch can move, while Execute waits for the collector, and the token may already have
+// signed. What is prevented is handing the output back; the trail records the refusal the way it
+// records the other post-token refusals, after the success record that already stands.
+func TestARefusalAfterTheSuccessRecordIsAcknowledgedYieldsNoOutputAndIsAuditedAsSuch(t *testing.T) {
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, false}}
+	coordinator, _, recorder, hardware, _ := admissionFixture(t, gate)
+	result, err := coordinator.Execute(context.Background(), operationRequest())
+	wantNotAdmitted(t, result, err)
+	if hardware.calls != 1 {
+		t.Fatalf("token used %d times (want 1): the refusal is after the operation, not before it", hardware.calls)
+	}
+	if gate.calls != 5 {
+		t.Fatalf("admission was checked %d times (want 5): once before routing, three times by the runner, once after the success record", gate.calls)
+	}
+	if len(recorder.drafts) != 3 || recorder.drafts[1].Outcome != "success" ||
+		recorder.drafts[2].Decision != "deny" || recorder.drafts[2].Outcome != "not-admitted" {
+		t.Fatalf("audit events = %#v, want authorized, success, then deny/not-admitted", recorder.drafts)
 	}
 }
 

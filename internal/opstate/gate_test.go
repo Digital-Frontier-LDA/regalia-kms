@@ -83,3 +83,66 @@ func TestTheStateGateServesOnlyOnStateAsNewAsItsLease(t *testing.T) {
 		t.Fatal("empty options taken")
 	}
 }
+
+// The gate's transitions follow the KIND of refusal (regalia-kms-gpg8): its words carry ages and revisions, and a line
+// for each new number would be one a second for as long as a watch is stalled. A stale state epoch names both epochs.
+func TestTheStateGateReportsAKindOfRefusalOnce(t *testing.T) {
+	key, _ := NewSessionKey("0123abcd-0000-4000-8000-0123456789ab", 1)
+	lease := LeaseFacts{Admitted: true, StateRevision: 40, ClusterID: 0xc1, SessionKey: key.Hex()}
+	cache := &fixedCache{Snapshot{ClusterID: 0xc1, Revision: 40, ConfirmedAt: time.Hour, Live: true}}
+	now := time.Hour
+	var heard []string
+	gate, err := NewStateGate(StateGateOptions{
+		Lease: func(context.Context) LeaseFacts { return lease }, Cache: cache, Key: key,
+		Boottime: func() (time.Duration, error) { return now, nil }, MaxStale: 30 * time.Second,
+		OnTransition: func(ready bool, reason string) {
+			if ready {
+				reason = "READY"
+			}
+			heard = append(heard, reason)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect := func(when string, count int, want string) {
+		t.Helper()
+		if len(heard) != count || !strings.Contains(heard[count-1], want) {
+			t.Fatalf("%s: heard %q, want %d reports, the last with %q", when, heard, count, want)
+		}
+	}
+	ctx := context.Background()
+	gate.Ready(ctx)
+	expect("a current state", 1, "READY")
+	for age := 30; age < 60; age++ {
+		now = time.Hour + time.Duration(age)*time.Second
+		gate.Ready(ctx)
+	}
+	expect("a watch stalled for 30 s", 2, "the watch has stalled")
+	if !strings.Contains(gate.Reason(), "last confirmed 59s ago") {
+		t.Fatalf("the reason is not the current one: %s", gate.Reason())
+	}
+	now = time.Hour
+	for revision := int64(41); revision < 50; revision++ {
+		lease.StateRevision = revision
+		gate.Ready(ctx)
+	}
+	expect("a cache catching up", 3, "catching up")
+	lease.StateRevision, cache.s.StateEpoch = 40, 3
+	gate.Ready(ctx)
+	gate.Ready(ctx)
+	expect("a lease of the history before a restore", 4, "the lease names state epoch 0, this server holds 3: the lease is stale, state epoch 3 is expected")
+	cache.s.StateEpoch, lease.StateEpoch = 3, 5
+	gate.Ready(ctx)
+	expect("a store behind its lease", 5, "the lease names state epoch 5, this server holds 3: this server's state is stale, state epoch 5 is expected")
+	cache.s.StateEpoch, cache.s.StateEpochRefusal = -1, "the store holds state epoch 4; 2 is not above it"
+	gate.Ready(ctx)
+	expect("an entry that is refused", 6, "the store holds state epoch 4; 2 is not above it")
+	// a request that was cancelled says nothing about the state
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if gate.Ready(cancelled) {
+		t.Fatal("ready for a cancelled request")
+	}
+	expect("a cancelled request", 6, "the store holds state epoch 4")
+}

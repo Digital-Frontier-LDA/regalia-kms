@@ -101,7 +101,7 @@ func startJudged(t *testing.T, chain []map[string]any, seed map[string][]byte, m
 	}
 	r.source.revision, r.source.cluster, r.source.mods = revision, cluster, mods
 	cache, err := New(Options{Source: r.source, Prefix: Prefix, Boottime: r.clock.read, Tombstone: KeyStateTombstone,
-		Verify:        Judge(nil, func() map[string]ApproverSet { return nil }, func() []map[string]any { return chain }),
+		Verify:        Judge(nil, func() map[string]ApproverSet { return nil }, func() ([]map[string]any, error) { return chain, nil }),
 		ProgressEvery: 10 * time.Millisecond, Retry: 10 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 
 // An unconfigured daemon watches nothing and publishes nothing.
 func TestNoOperationalStateIsWatchedUnlessConfigured(t *testing.T) {
-	cache, key, stop, err := watchOperationalState(context.Background(), config.Config{})
+	cache, key, stop, err := watchOperationalState(context.Background(), config.Config{}, nil)
 	if err != nil || cache != nil || key != nil {
 		t.Fatalf("unconfigured: %v %v %v", cache, key, err)
 	}
@@ -52,7 +53,8 @@ func TestTheDaemonWatchesTheOperationalStateAndPublishesWhatItApplied(t *testing
 		}
 	}
 	settings := config.Config{OperationalStateEndpoint: filepath.Join(dir, "client.sock:0"), OperationalStateDir: stateDir, SessionKeyDir: keyDir}
-	cache, key, stop, err := watchOperationalState(context.Background(), settings)
+	restored, chain, _, _ := restoredEntry(t)
+	cache, key, stop, err := watchOperationalState(context.Background(), settings, func() ([]map[string]any, error) { return chain, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +97,26 @@ func TestTheDaemonWatchesTheOperationalStateAndPublishesWhatItApplied(t *testing
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("applied.json never reached revision %d: %s (%s)", put.Header.Revision, raw, cache.Reason())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// THE DAEMON'S CACHE IS JUDGED, AGAINST THE CHAIN IT WAS GIVEN (regalia-kms-gpg8). A true restore entry of another
+	// cluster is refused for its cluster: the last check of all, reached only once the chain, the owner's statement and
+	// the node's signature all held. (Nothing in Go signs an entry for this etcd's own cluster: the accepted case is
+	// TestARestoredHostPublishesItsRaisedStateEpoch, over a store of the vector's cluster.)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Put(ctx, opstate.StateEpochKey, string(restored)); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		_, held, refusal := cache.Entry(opstate.StateEpochKey)
+		if held && refusal != nil && strings.Contains(refusal.Error(), "names cluster 62ff5b5c1a2e3d4f; it is stored in cluster") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("another cluster's state-epoch entry: held %v, %v; want it refused for its cluster", held, refusal)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

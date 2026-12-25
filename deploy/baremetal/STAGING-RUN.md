@@ -236,7 +236,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   otherwise. Validate it off-box before the day: the check opens the paths the config names — the registry,
   the RBAC and the policy are loaded by the same preflight the daemon runs at start
   (`cmd/regalia-kms/preflight.go:77-97`, `cmd/regalia-kms/main.go:254-258`), and the TLS certificate, key and
-  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:593-603`) — so put the TEST files
+  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:579-589`) — so put the TEST files
   at those /etc names on the build machine first, a local `/etc/regalia-kms/` holding the very files that go
   on the host, the e2e's own order, install then check (`kms-hardened-serve.sh:157-158, 179`), and then build
   the daemon OUTSIDE the checkout (`go build -tags piv -trimpath -o ~/staging-build/regalia-kms

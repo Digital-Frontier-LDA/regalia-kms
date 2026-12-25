@@ -225,10 +225,11 @@ type Gate struct {
 	decided bool
 	last    Status
 
-	// the chain's verified tip, cached on the file's identity: read again only when the file changes
+	// the verified chain and its tip, cached on the file's identity: read again only when the file changes
 	chainMutex sync.Mutex
 	chainID    fileIdentity
 	chainKnown bool
+	manifests  []map[string]any
 	tipEpoch   uint64
 	tipDigest  string
 	tipProfile string
@@ -249,27 +250,50 @@ func identityOf(stat unix.Stat_t) fileIdentity {
 // MaxChainBytes is membership.MAX_CHAIN_BYTES.
 const MaxChainBytes = 64 << 20
 
-// chainTip is the published chain's tip, verified from the pinned root: read again only when the file is
-// another one or has changed.
-func (gate *Gate) chainTip() (uint64, string, string, error) {
-	gate.chainMutex.Lock()
-	defer gate.chainMutex.Unlock()
+// readChain brings the cached chain up to the published file, verified from the pinned root: read again only when
+// the file is another one or has changed. The caller holds chainMutex.
+func (gate *Gate) readChain() error {
 	var stat unix.Stat_t
 	if err := unix.Lstat(gate.options.ChainPath, &stat); err == nil && gate.chainKnown && identityOf(stat) == gate.chainID {
-		return gate.tipEpoch, gate.tipDigest, gate.tipProfile, gate.tipErr
+		return gate.tipErr
 	}
 	raw, opened, err := readTrustedStat(gate.options.ChainPath, gate.options.ChainOwnerUID, MaxChainBytes)
 	if err != nil {
-		gate.chainKnown = false
-		return 0, "", "", err
+		gate.chainKnown, gate.manifests = false, nil
+		return err
 	}
 	gate.chainID, gate.chainKnown = identityOf(opened), true
-	gate.tipEpoch, gate.tipDigest, gate.tipProfile, gate.tipErr = verifyChain(raw, gate.options.Root)
-	return gate.tipEpoch, gate.tipDigest, gate.tipProfile, gate.tipErr
+	gate.manifests, gate.tipEpoch, gate.tipDigest, gate.tipProfile, gate.tipErr = verifyChain(raw, gate.options.Root)
+	return gate.tipErr
 }
 
-// verifiedTip is the last manifest of a chain file's bytes, every envelope verified from the pinned root.
-func verifiedTip(raw []byte, root any) (map[string]any, error) {
+// chainTip is the published chain's tip.
+func (gate *Gate) chainTip() (uint64, string, string, error) {
+	gate.chainMutex.Lock()
+	defer gate.chainMutex.Unlock()
+	if err := gate.readChain(); err != nil {
+		return 0, "", "", err
+	}
+	return gate.tipEpoch, gate.tipDigest, gate.tipProfile, nil
+}
+
+// Chain is the published membership chain, verified from the pinned root, epoch 1 first: what the operational state's
+// entries are judged against (opstate.Judge), the same reading an admission is judged by. The manifests are shared:
+// the caller only reads them. An error says why there is none.
+func (gate *Gate) Chain() ([]map[string]any, error) {
+	if gate == nil || gate.options.ChainPath == "" {
+		return nil, errors.New("no membership chain is configured")
+	}
+	gate.chainMutex.Lock()
+	defer gate.chainMutex.Unlock()
+	if err := gate.readChain(); err != nil {
+		return nil, err
+	}
+	return append([]map[string]any(nil), gate.manifests...), nil
+}
+
+// verifiedChain is every manifest of a chain file's bytes, epoch 1 first, each envelope verified from the pinned root.
+func verifiedChain(raw []byte, root any) ([]map[string]any, error) {
 	document, err := membership.Load(raw, MaxChainBytes)
 	if err != nil {
 		return nil, fmt.Errorf("it is not JSON: %w", err)
@@ -278,28 +302,34 @@ func verifiedTip(raw []byte, root any) (map[string]any, error) {
 	if !ok {
 		return nil, errors.New("it is not a list of envelopes")
 	}
-	manifests, err := membership.ReadChain(envelopes, root)
+	return membership.ReadChain(envelopes, root)
+}
+
+// verifiedTip is the last manifest of a chain file's bytes, every envelope verified from the pinned root.
+func verifiedTip(raw []byte, root any) (map[string]any, error) {
+	manifests, err := verifiedChain(raw, root)
 	if err != nil {
 		return nil, err
 	}
 	return manifests[len(manifests)-1], nil
 }
 
-// verifyChain returns the verified tip's epoch, digest and topology profile (membership.Profile).
-func verifyChain(raw []byte, root any) (uint64, string, string, error) {
-	tip, err := verifiedTip(raw, root)
+// verifyChain returns the verified manifests, and their tip's epoch, digest and topology profile (membership.Profile).
+func verifyChain(raw []byte, root any) ([]map[string]any, uint64, string, string, error) {
+	manifests, err := verifiedChain(raw, root)
 	if err != nil {
-		return 0, "", "", err
+		return nil, 0, "", "", err
 	}
+	tip := manifests[len(manifests)-1]
 	epoch, err := strconv.ParseUint(fmt.Sprint(tip["epoch"]), 10, 64)
 	if err != nil {
-		return 0, "", "", errors.New("its tip has no epoch")
+		return nil, 0, "", "", errors.New("its tip has no epoch")
 	}
 	profile, err := membership.Profile(tip)
 	if err != nil {
-		return 0, "", "", fmt.Errorf("its tip's profile: %w", err)
+		return nil, 0, "", "", fmt.Errorf("its tip's profile: %w", err)
 	}
-	return epoch, membership.Digest(tip), profile, nil
+	return manifests, epoch, membership.Digest(tip), profile, nil
 }
 
 // ReadVerifiedTip is the last manifest of the chain file at path, verified from the pinned root, for a command that
