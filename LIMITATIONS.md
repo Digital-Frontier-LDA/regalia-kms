@@ -165,12 +165,12 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   - under the single-node profile, the files themselves: `enrol commit` makes the sealed peer key, its certificate and binding,
     the bundle and the configuration (`enrol.enrol_etcd`, regalia-kms-2kmi), and the one-node test runs etcd on them.
   Not built yet:
-  - the same for a multi-node member, at enrolment;
+  - the multi-node member's bundle and configuration at enrolment (the render step; enrolment makes its half now —
+    the sealed peer key, its certificate and the binding, `enrol.enrol_etcd`, regalia-kms-ykxg);
   - the bindings travelling by sync;
   - defragmentation and the alerts on the backend's size and the corruption checks;
-  - a run of a multi-node configuration under the image's etcd (`e2e/etcd-unit-sandbox.sh` runs the single-node one);
-  - writing a multi-node member's files, and the reconciler that adds or removes a running member after a root-signed epoch;
-  - where the measured round trip comes from (an input today).
+  - a run of a multi-node configuration under the image's etcd (`e2e/etcd-unit-sandbox.sh` runs the single-node one),
+    and the reconciler that adds or removes a running member after a root-signed epoch, and where the measured round trip comes from (an input today).
   **Accepted:** the peer certificate is valid for ten years, and nothing warns before it ends. A single member dials no peer,
   so the certificate protects no traffic there; `enrol etcd --renew` replaces it (ETCD.md, "Replacing the peer key"). A change
   of the Secure Boot keys makes the sealed key unreadable, as it does the PINs: etcd does not start, and the node stops

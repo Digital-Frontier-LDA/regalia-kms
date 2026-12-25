@@ -37,7 +37,7 @@ ADR-0002 D32 (regalia#571): every server serves, and the three servers keep thei
     - a client in the group served, and one outside it refused;
     - nothing in the data directory open to others.
 - **Keys:** one, the peer TLS key, `LoadCredentialEncrypted` (sealed to the host's TPM), read from `/run/credentials/regalia-etcd.service/`. Clients have no TLS: etcd ignores client TLS and `client-cert-auth` on a `unix://` URL (measured with v3.6.15, #491), so the socket's group is the client's admission. The renderer's `check()` refuses a client TLS block.
-- **Configuration:** `/etc/regalia/etcd.conf.yml`. Under the single-node profile, `enrol commit` renders and writes it (below). For a multi-node cluster nothing writes it yet, except a returning node's rejoin. It holds the member name, the initial cluster from the root-signed manifest, the certificate paths, and the heartbeat and election timeout from the measured round trip (D32 item 5). Until it exists the unit is **skipped**, not failed.
+- **Configuration:** `/etc/regalia/etcd.conf.yml`. Under the single-node profile, `enrol commit` renders and writes it (below). For a multi-node cluster `enrol commit` writes only the member's half of the files — its sealed peer key and its certificate, with the binding in the journal — and the bundle and the configuration are not written yet, except a returning node's rejoin, which rewrites the configuration. It holds the member name, the initial cluster from the root-signed manifest, the certificate paths, and the heartbeat and election timeout from the measured round trip (D32 item 5). Until it exists the unit is **skipped**, not failed.
 
 ## One member, under the single-node profile (regalia-kms-dx7.6)
 
@@ -181,6 +181,6 @@ cd / && rm -r /var/lib/regalia-etcd-fio
 - **Built and pinned, not yet run on a host.** No multi-node cluster has been formed. For one, the certificates and the configuration made at enrolment, member add/remove from the manifest and the netem scenario are #432's build (48 leads). The one-node test in CI runs etcd under this unit on the files enrolment made, with a software TPM.
 - **etcd tolerates crashes, not malicious members (D32).** Every entry carries its own authorization and is verified before it's applied.
 - **The TLS trust has no CA** (regalia-kms-ed on #484, agreed). Each member's certificate is self-signed at enrolment and pinned by its SHA-256 in the root-signed manifest. The trusted bundle each member loads is rendered from the manifest, so a member the root didn't approve can't join. The manifest field is to be agreed with 48 and 95 on #432.
-- **Not built yet, for a multi-node cluster:** what makes each member's key, certificate and configuration at enrolment, and what carries the certificates between the members.
+- **Not built yet, for a multi-node cluster:** the trusted bundle and the configuration (enrolment makes each member's key, certificate and binding now), and what carries the certificates between the members.
 - **The peer certificate lasts ten years, and nothing watches its end.** Replace the key before then (above).
 - **The disk measurement above hasn't been made.** It needs the DL360s.
