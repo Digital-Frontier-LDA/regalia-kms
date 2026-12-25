@@ -101,8 +101,10 @@ func TestAFailedPendingRecordSaveIsNotReReported(t *testing.T) {
 	if err := os.Chmod(dir, 0o555); err != nil { // the record's save fails: the directory will not take the rename
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Chmod(dir, 0o755) }) // an early failure leaves no unwritable directory behind
-	reported := &pendingAlarmReported{} // the process's memory, shared by both passes
+	// an early failure leaves no unwritable directory behind
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	// the process's memory, shared by both passes
+	reported := &pendingAlarmReported{}
 	if err := handoverPending(context.Background(), sink, o, head, reported); err == nil || !strings.Contains(err.Error(), "the hand-over pending record") {
 		t.Fatalf("the pass with a failed save: %v, want the record-save error", err)
 	}

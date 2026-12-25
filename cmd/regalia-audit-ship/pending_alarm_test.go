@@ -65,7 +65,7 @@ func TestARemovedPendingRecordIsReportedAgain(t *testing.T) {
 		t.Fatalf("the pass with a failed save: %v, want the record-save error", err)
 	}
 	if len(sink.alarms) != 1 {
-		t.Fatalf("the pass with a failed save raised %d alarms, want 1", len(sink.alarms)
+		t.Fatalf("the pass with a failed save raised %d alarms, want 1", len(sink.alarms))
 	}
 	var rec pendingRecordFile
 	if raw, rerr := os.ReadFile(pendingRecordPath(headPath)); rerr != nil {

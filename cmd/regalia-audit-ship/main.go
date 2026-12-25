@@ -670,11 +670,12 @@ var errHandoverPending = errors.New("hand-over pending: this trail shipped under
 // raised the alarm for: the state's tie (the head file's certificate and mark, and this
 // certificate) and the record's own first seen, so the memory is bound to the exact record on
 // disk it was raised for. It is cleared when the pending state ends (the head's own certificate,
-// a zero mark, or the collector holding the stream) and when the state re-creates the record
-// (the head or the certificate changed, or the record went away and is written again), so a new
-// record is reported again; only "save the record I already reported" is skipped. It lives for
-// the loop, which is the process, so a report that reached the collector but whose record save
-// failed is re-saved on the next pass, not re-raised. A restart is a new loop and a new memory,
+// a zero mark, or the collector holding the stream), when the state re-creates the record (the
+// head or the certificate changed, or the record went away and is written again), and when the
+// record is saved with the alarm recorded (the memory then exists only for a failed save), so a
+// new record is reported again; only "save the record I already reported" is skipped. It lives
+// for the loop, which is the process, so a report that reached the collector but whose record
+// save failed is re-saved on the next pass, not re-raised. A restart is a new loop and a new memory,
 // and a report whose response was lost may still reach the collector twice: collector-side
 // deduplication is what makes the alarm once-only across a restart (AUDIT-COLLECTOR.md 4.4).
 type pendingAlarmReported struct {
@@ -751,6 +752,7 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		if err := writeHandoverPendingRecord(recordPath, rec); err != nil {
 			return fmt.Errorf("the hand-over pending record: %w", err)
 		}
+		reported.clear() // the record is saved with the alarm: the memory exists only for a failed save
 		return fmt.Errorf("%w (alarm raised at the collector)", errHandoverPending)
 	}
 	return errHandoverPending
