@@ -130,7 +130,7 @@ once the envelope is sealed (`coordinator.go:469`); for the other operations onc
 hand (`coordinator.go:484`) — the result is persisted durably, keyed by the committed reservation,
 and the entry records the two epoch facts in force at the commit: the reservation's fencing epoch
 (`policy.go:175-180`, stamped from the site's lease at `main.go:381-383`) and the operational-state
-state epoch the serving lease names (`gate.go:27-33`). The write lands before the runner's third
+state epoch the serving lease names (`gate.go:25-31`). The write lands before the runner's third
 check (`admission.go:914-916`), before `Execute` records "success" (`coordinator.go:545`), before
 the response id draw (`coordinator.go:558`) and before the response write (`handler.go:242`). That
 is what makes P4, P8, P9, the third check of P12, the after-verification sub-case of P13, P14 and
@@ -138,9 +138,10 @@ P15 all hold an entry: each of them loses the output after that moment. Two fail
 itself are named now, because each is a new post-commit path: **only non-empty output is
 persisted** — an operation that reports success and produces nothing (P7, `coordinator.go:537-544`)
 leaves no entry, exactly as it leaves no deliverable result; and **the write is a required
-durability step** — if it fails, the operation is refused in the shape of P8, the result is
-zeroed with the refusal (`coordinator.go:504`) and nothing is stored (P16, in the table above):
-no entry, no "success", nothing handed back. Storing is not publishing: an entry is never served
+durability step** — if it fails, the operation is refused with a retryable 503
+`BACKEND_UNAVAILABLE` (`coordinator.go:534-535`, `735`), the result is zeroed with the refusal
+(`coordinator.go:504`) and nothing is stored (P16, in the table above): no entry, no
+"success", nothing handed back. Storing is not publishing: an entry is never served
 directly, every delivery is a fresh release through the checks below, and a release while the gate
 is closed changes nothing durable.
 
@@ -159,7 +160,7 @@ digest, so it takes no release path and is refused as a nonce replay by policy
 (`state.go:356-358`). The release is conditioned on the refusing condition having cleared and
 being re-checked: the same gate that refused (admission joined with the state gate,
 `opstate/gate.go:90-133`) must answer Ready again — but that check compares the **current**
-lease with the **current** store (`opstate/gate.go:112-120`), not with the epochs the reservation
+lease with the **current** store (`opstate/gate.go:112-121`), not with the epochs the reservation
 was committed under, so it is not enough on its own: the entry's two epoch bindings must also
 hold — the reservation's fencing epoch (`policy.go:175-180`) and the state epoch its lease named
 at commit, both matching what the node holds now; and when active/passive fencing is configured,
@@ -174,10 +175,13 @@ freshness: the re-asked request's own `ExpiresAt` must still hold (`policy.go:43
 release can never outlive the request it answers. The release is audited as its own event — a new
 request id, a new outcome, referencing the original request id and journal event — and on every
 path that never wrote a durable "success" (P4, the third check of P12, the after-verification
-sub-case of P13) the release record is written with the collector's acknowledgement required
-(`requireRemote`, the record's parameter at `coordinator.go:590`), so a signature leaving the
-host under such a path comes with an off-host "release" record; the P8 collector-outage case
-stays the open decision below.
+sub-case of P13, and P8 in the sub-case in which its "success" record's own local write failed,
+`audit.go:413-418`) the release record is written with the collector's acknowledgement required
+(`requireRemote`, the parameter of the error-returning record at `coordinator.go:636` — the
+release does not use `recordOrCount`, `coordinator.go:590`, which counts a failed write and
+goes on) so that a failed off-host acknowledgement refuses the release, and a signature leaving
+the host under such a path comes with an off-host "release" record; the remaining P8
+collector-outage case (its "success" was durable locally) stays the open decision below.
 
 **What it covers.** P4, P8, P9, the third check of P12, the after-verification sub-case of P13,
 P14, P15, and the case where the answer was lost in flight — P15 by mechanism: the KMS succeeded
@@ -213,8 +217,9 @@ unchanged ("authorized" → "success" / "not-admitted"), and the release is a ne
 referencing the original request id — "one intent, one signature, N deliveries" is visible and
 countable. A release event with no matching acknowledged-or-durable "success" **and no stored
 verified result** for its reservation is a contradiction the trail check flags: the escape
-clause is the P4/P12-third-check trail, which ends "not-admitted" with no success record at all,
-yet releases its stored result.
+clauses are the refusal trails that leave no success record — P4's ends "not-admitted", the
+P12-third-check and P13-after-verification trails end "backend-failed" (`coordinator.go:520`
+matches only `admission.ErrNotAdmitted`) — yet each releases its stored result.
 
 **Single node vs three nodes.** Single node: the store sits on the same disk as the policy
 journal, with the same durability discipline (an append-only, hash-chained or marked file opened
@@ -279,8 +284,12 @@ stopped under the journal's exclusive lock (the same guarantee as today's recove
 > was written and synced locally (`audit.go:413-418`).
 
 The invariant partitions the paths, and nothing in the partition rests on prose: a path is
-voidable exactly because none of the three refusal facts — a durable "success", a durable
-"release", a store entry — can exist for it, and never voidable exactly because one does.
+voidable because none of the three refusal facts — a durable "success", a durable
+"release", a store entry — can exist for it, and never voidable because one does. One corner
+runs conservative: the empty-output sub-case of P4 / P12-third-check / P13-after-verification
+persists no entry (only non-empty output is persisted, above) and never reaches the "success"
+record, so no fact exists for it, yet it is labelled never voidable — no deliverable result
+exists, (a) holds nothing to release for it, and the client's remedy is re-issue.
 **Voidable** — P1–P3, P5, P6, P7, P10, P11, P16, and the pre-verification sub-cases of P12 and
 P13: none of the three facts can exist for them (no "success" is recorded on any of them, the
 store entry is written only after verification, and no "release" can follow an entry that does
@@ -435,7 +444,7 @@ form, so a re-sign produces different bytes anyway.
 |---|---|---|
 | The secret-bearing operations (`release-secret`, `unwrap`, `key-agreement`): confirm the exclusion from the durable store, and the recovery partition that follows (the audited void where its invariant permits; none where a verified signature or a durable "success" exists — the client re-issues) | Excluded, partition as stated — a durable copy of a secret is the one thing the store must not hold (FENCING.md:52, `handler.go:364`); whether any exception is ever acceptable (for instance a sealed, release-bound copy) is refused for v1 | Owner |
 | Void authority: one node — the operator's CLI, daemon stopped, the recovery's existing trust boundary (root/owner on the host, an unauthenticated actor field). Three nodes — what the void entry carries beyond the committing node's session-key signature, given that etcd is not Byzantine-tolerant (FENCING.md:156-159) and one node's session key signs an entry (`internal/opstate/verify.go:397-419`) | One node: as today's recovery. Three nodes: an approver-set threshold signature verified by every peer (`verify.go:420-458`), or an explicit owner approval recorded in the event — named here as open, to be decided with the three-node recovery's credential design | Owner (one node); the architecture review, together with the three-node recovery (three nodes) |
-| Releasing an (a) result while the collector is unreachable (P8): the release event requires a fresh off-host acknowledgement, or is recorded locally and shipped with the backlog — the paths that never wrote a durable "success" at all require the fresh acknowledgement and have no such option | Recorded locally, shipped with the backlog — the release adds no new fact about the signature. **Stated cost:** this weakens the off-host guarantee that a signature leaving the host comes with an acknowledged "success" (the P8 success was never acknowledged, and the release does not require one either) — the client gets the signature it is owed while the off-host ledger still holds nothing. That weakening is the decision | Owner |
+| Releasing an (a) result while the collector is unreachable (P8 whose "success" was durable locally — the failed-local-write sub-case of P8 instead rides the requireRemote list above): the release event requires a fresh off-host acknowledgement, or is recorded locally and shipped with the backlog — the paths that never wrote a durable "success" at all require the fresh acknowledgement and have no such option | Recorded locally, shipped with the backlog — the release adds no new fact about the signature. **Stated cost:** this weakens the off-host guarantee that a signature leaving the host comes with an acknowledged "success" (the P8 success was never acknowledged, and the release does not require one either) — the client gets the signature it is owed while the off-host ledger still holds nothing. That weakening is the decision | Owner |
 | The exact expiry of a stored entry: refused at `ExpiresAt`, or collected at `ExpiresAt + SkewS` as the nonce key is (`internal/opstate/reserve.go:108`) | Bounded by the reservation's `ExpiresAt`, never "no expiry" (freshness, `policy.go:437-438`; the 900 s cap, `verify.go:31`); the margin is the question | Owner |
 
 ## Building it in slices
@@ -470,13 +479,18 @@ state to the shared store.
 3. **The release path: gate, audit and match in one slice.** The release lands only together
    with all of: the gate-Ready condition (`opstate/gate.go:90-133`); the entry's two epoch
    bindings — the reservation's fencing epoch (`policy.go:175-180`, `main.go:381-383`) and the
-   state epoch its lease named at commit (`gate.go:27-33`) — both matching what the node holds
+   state epoch its lease named at commit (`gate.go:25-31`) — both matching what the node holds
    now; the `fencing.Standby` Ready re-check when fencing is configured (`fencing/standby.go:47`,
    `fencing/runner.go:25-52`); the agent refusal and RBAC re-check (`coordinator.go:234-241`);
    the object admission re-check (`coordinator.go:290-300`); the audited release event (new
    request id, the original referenced, a bounded outcome, `coordinator.go:611-616`), written
-   with the collector's acknowledgement required on the paths that never wrote a durable
-   "success" (P4, P12-third-check, P13-after-verification; `coordinator.go:590`), the P8
+   through the error-returning record (`coordinator.go:636`) rather than `recordOrCount`
+   (`coordinator.go:590`), so that a failed off-host acknowledgement refuses the release, with
+   the gate and — when fencing is configured — the `Standby` re-checked after the "release"
+   acknowledgement, as P9 does after its "success" acknowledgement (`coordinator.go:549-557`),
+   and written with the collector's acknowledgement required on the paths that never wrote a
+   durable "success" (P4, P12-third-check, P13-after-verification, P8 in the sub-case in which
+   its "success" record's local write failed; `coordinator.go:636`), the remaining P8
    collector-outage case being the open decision above; the full match key (object, operation,
    principal, nonce, payload digest, sequence, purpose, environment, content type; the seal's
    nonce and ciphertext for `seal-envelope`, `coordinator.go:684-696`); and the freshness
@@ -488,7 +502,9 @@ state to the shared store.
    release that follows a "success" or that references a stored verified result (the P4 trail),
    and refuses a release with neither. Fourth red: with fencing configured, a site that has lost
    its lease cannot release (the `Standby` re-check refuses), and an entry whose stored epoch no
-   longer matches the serving lease's is refused, until both match again.
+   longer matches the serving lease's is refused — a lost lease renewed at the same epoch can
+   match again, but a state-epoch or fencing-epoch advance never does, and the entry stays
+   refused.
 4. **The void, single node.** The journal event that un-spends a named reservation, in the
    recovery's rule family (`internal/policy/sequence_recovery.go:11-14`): daemon stopped, audited
    before and after (`cmd/regalia-kms/sequence_recovery.go:11-18`), re-checked at every open.
