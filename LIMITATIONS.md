@@ -755,6 +755,32 @@ Still missing for the whole profile:
   state its lease names (regalia-kms-gpg8), but the sequence, a replacement's restore included, has never run;
 - operational state in etcd: the daemon records its spends in its own policy journal on the node's disk, not in etcd yet
   (see "The operational state" above);
+- the result store's recovery path: the store itself is built, and it is write-only (regalia-kms-uyps). A verified
+  non-secret result — the signatures of `sign` and `certificate-sign`, the ciphertext of `wrap`, the envelope of
+  `seal-envelope` — is persisted beside the policy journal the moment it is verified, keyed by the reservation's
+  match key (object, operation, principal, nonce, payload digest, sequence, purpose, environment, content type;
+  the seal's nonce and ciphertext for `seal-envelope`; the wrap's envelope AAD; and the reservation's `ExpiresAt`,
+  which is the entry's validity bound), with the reservation's fencing epoch and the state epoch its lease names,
+  under the journal's lock and the high-water sidecar's durability discipline (a temporary file, an fsync, a
+  rename, an fsync of the directory): the entry and its created marker — durable, non-secret, the entry's key
+  facts and nothing of the result, retained past the entry's collection so a result's existence does not end with
+  its bytes — survive the refusal that withholds the answer and a restart of the daemon. The operations whose
+  result is the secret (`release-secret`, `unwrap`, `key-agreement`) write no entry and no marker on any path —
+  the store's write refuses them by name, not by omission; an operation that produced nothing writes neither; and
+  a failure of the write refuses the operation (a retryable 503) with the result zeroed and no "success": a
+  known failure — nothing committed — leaves no entry and no marker, and an ambiguous one, a rename that
+  committed before the failure, may leave the entry standing, and it is the fact that stands. The write is a
+  conditional commit on the reservation's state record: it re-checks, under the
+  state's lock, that no void stands for the reservation, and refuses where one does — so a late write from a sign
+  whose timeout won (the executor's goroutine outlives its timeout,
+  `internal/executor/executor.go:63-84`) cannot land beside a committed void; the void itself — the journal event
+  that un-spends a refused reservation — is not built yet. What the store does not do yet: nothing reads it to
+  answer a request (no release path — an entry is never served directly, and nothing answers a request from the
+  store); no event un-spends a refused reservation (no void); nothing collects an entry once its `ExpiresAt` has
+  passed (the bound is written into the entry and its marker; collection comes with the shared-state form); and
+  it is single-node only (the three-node form sits in the shared state, next to the reservations). Until the
+  release and the void are built, a refused answer is recovered the old way: a fresh request, or the operator's
+  sequence re-anchor;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.

@@ -209,10 +209,16 @@ type readyState interface {
 }
 
 type Decision struct {
-	Allowed  bool
-	Code     Code
-	PolicyID string
-	Rule     string
+	Allowed     bool
+	Code        Code
+	PolicyID    string
+	Rule        string
+	// Reservation is the committed reservation an allow stands on: its identity, its
+	// fencing epoch, its sequence and its expiry. The result store persists a verified
+	// result beside the journal keyed by it (result_store.go), and the coordinator reads
+	// the two epoch facts the entry records from it. Zero on every refusal: a refusal
+	// commits nothing, and there is nothing to persist for one.
+	Reservation Reservation
 }
 
 type Engine struct {
@@ -462,7 +468,7 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	if request.Cosmos != nil {
 		sequenceKey = request.Cosmos.ChainID + "\x00" + strconv.FormatUint(request.Cosmos.AccountNumber, 10)
 	}
-	err := engine.state.Reserve(ctx, Reservation{
+	reservation := Reservation{
 		PolicyID: policy.policy.ID, ObjectID: request.ObjectID, Principal: request.Principal,
 		Nonce: request.Nonce, UTCDate: now.Format(utcDateLayout), Amounts: amounts,
 		Epoch:       engine.currentEpoch(),
@@ -471,8 +477,8 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 		DailyCaps:   cloneAmounts(policy.dailyCaps()),
 		Purpose:     request.Purpose, Environment: request.Environment, PayloadSHA256: request.PayloadSHA256,
 		Approvers: request.VerifiedApprovers, ExpiresAt: request.ExpiresAt,
-	})
-	if err != nil {
+	}
+	if err := engine.state.Reserve(ctx, reservation); err != nil {
 		switch {
 		case errors.Is(err, ErrReplay):
 			return Decision{Code: CodeReplay, PolicyID: policy.policy.ID, Rule: "replay"}
@@ -489,7 +495,7 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 			return Decision{Code: CodeStateUnavailable, PolicyID: policy.policy.ID, Rule: "durable-state"}
 		}
 	}
-	return Decision{Allowed: true, Code: CodeAllowed, PolicyID: policy.policy.ID, Rule: "allow"}
+	return Decision{Allowed: true, Code: CodeAllowed, PolicyID: policy.policy.ID, Rule: "allow", Reservation: reservation}
 }
 
 // SetEpochSource binds the fencing epoch the daemon stamps into every reservation. It is

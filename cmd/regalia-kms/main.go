@@ -468,6 +468,20 @@ func run() error {
 		}
 		if policyState != nil {
 			coordinator.SetPolicyHead(policyState.Head)
+			// THE VERIFIED RESULT GOES BESIDE THE SPEND IT STANDS ON: the store is the
+			// journal's own FileState, so an entry and the reservation it keys are on one
+			// disk, under one lock, and a lost disk loses them together. The write is a
+			// required durability step: a failure or an ambiguous one refuses the
+			// operation with the result zeroed (the design's P16).
+			coordinator.SetResultStore(policyState)
+		}
+		if admissionGate != nil {
+			// The entry records the state epoch the serving lease names, read live at the
+			// write — the same lease the state gate judges, so the entry's epoch fact is
+			// the gate's own answer at that moment.
+			coordinator.SetStateEpochSource(func(ctx context.Context) int64 {
+				return int64(admissionGate.Check(ctx).State.StateEpoch)
+			})
 		}
 		coordinator.SetNodeID(settings.NodeID) // the one signer approvals are verified for (#432 G3)
 		slog.Info("KMS hardware backend ready", "module", settings.PKCS11ModulePath)

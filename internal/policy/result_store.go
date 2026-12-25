@@ -1,0 +1,411 @@
+package policy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// resultStoreSuffix names the directory beside the journal that holds the stored
+// results: one file per entry, on the journal's disk, written under the journal's
+// lock with the high-water sidecar's durability discipline.
+const resultStoreSuffix = ".results"
+
+// resultStoreMarkerSuffix is the created marker's extension, beside the entry it
+// stands for. The entry is collected once its reservation's expiry passes; the
+// marker is the file that outlives the collection, so a result's existence does
+// not end with its bytes.
+const resultStoreMarkerSuffix = ".created"
+
+// storableResultOperations are the sign-side operations whose result is not a
+// secret: the signatures of sign and certificate-sign, the ciphertext of wrap,
+// and the envelope of seal-envelope, whose plaintext is elsewhere. They are the
+// store's whole content.
+var storableResultOperations = map[string]struct{}{
+	"sign":             {},
+	"certificate-sign": {},
+	"wrap":             {},
+	"seal-envelope":    {},
+}
+
+// secretBearingResultOperations are the operations whose result is the secret
+// itself. The store refuses them by name, not by the omission of a call site:
+// persisting their output would put a secret on the journal's disk, which is the
+// one thing this store must not do.
+var secretBearingResultOperations = map[string]struct{}{
+	"release-secret": {},
+	"unwrap":         {},
+	"key-agreement":  {},
+}
+
+// StorableResultOperation reports whether the operation's result is one the store
+// holds: a sign-side operation whose output is not a secret. It is false for the
+// operations whose result is the secret (the store refuses them, above) and for
+// every operation the daemon does not name here.
+func StorableResultOperation(operation string) bool {
+	if _, secret := secretBearingResultOperations[operation]; secret {
+		return false
+	}
+	_, storable := storableResultOperations[operation]
+	return storable
+}
+
+// ResultStoreMarker is the created marker the write records with the entry:
+// durable, non-secret, the entry's key facts and nothing of the result. It stands
+// under the entry's own key, beside the entry's file, and outlives the entry's
+// collection: the void guard and the trail check read it for a reservation whose
+// entry has been collected, so a result's existence does not end with its bytes.
+// No fact of the result is in it — not its bytes, not its content type, not the
+// epochs it was stored under: those are the entry's, and they go with the entry.
+type ResultStoreMarker struct {
+	ObjectID      string `json:"object_id"`
+	Operation     string `json:"operation"`
+	Principal     string `json:"principal"`
+	Nonce         string `json:"nonce"`
+	PayloadSHA256 string `json:"payload_sha256"`
+	// Sequence is nil for an operation that reserves no Cosmos sequence.
+	Sequence       *uint64 `json:"sequence,omitempty"`
+	Purpose        string  `json:"purpose"`
+	Environment    string  `json:"environment"`
+	ContentType    string  `json:"content_type"`
+	SealNonce      []byte  `json:"seal_nonce,omitempty"`
+	SealCiphertext []byte  `json:"seal_ciphertext,omitempty"`
+	// EnvelopeAAD is the wrap's binding context, empty for every other operation:
+	// the wrapped result opens only under it.
+	EnvelopeAAD []byte `json:"envelope_aad,omitempty"`
+	// The entry is a valid entry only while the reservation's expiry holds — see
+	// the match-key note on ResultStoreEntry below.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// ResultStoreEntry is what the store persists for one reservation: the verified,
+// non-secret result, keyed by the reservation it was verified under.
+//
+// The match-key fields are the full key a re-asked request is matched against
+// before policy is asked: a match is equality on every one of them, so nothing
+// the policy would have checked is skipped by the match. For seal-envelope, whose
+// request carries no Data, the seal's nonce and ciphertext are the payload — the
+// same length-framed pair the approval commits to — and are bound here too. For
+// wrap, the envelope AAD is bound as well: the result is wrapped under it, so a
+// retry with a changed AAD can never match. The reservation's ExpiresAt is part
+// of the key too, and is the entry's validity bound: an entry is a valid entry
+// only while the reservation's expiry holds, and a release refused by freshness
+// never outlives the request it answers. Collection of entries whose expiry has
+// passed is not this slice — the bound is written into the entry and its marker,
+// and nothing reads it yet.
+//
+// The key facts stand in the embedded marker, the one record that outlives the
+// entry's collection. Beside them, only in the entry, are the two epoch facts in
+// force at the commit and the result itself.
+type ResultStoreEntry struct {
+	ResultStoreMarker
+	// The two epoch facts in force at the commit: the fencing epoch the
+	// reservation carries, stamped from the site's lease, and the
+	// operational-state state epoch the serving lease names.
+	FencingEpoch uint64 `json:"fencing_epoch"`
+	StateEpoch   int64  `json:"state_epoch"`
+	// The verified result itself, and the content type it is served under.
+	Result            []byte `json:"result"`
+	ResultContentType string `json:"result_content_type"`
+}
+
+// resultStoreDocument is the on-disk shape: the entry beside the key it stands
+// under, so a file read back is checked against the name it was read from.
+type resultStoreDocument struct {
+	Entry ResultStoreEntry `json:"entry"`
+	Key   string           `json:"key"`
+}
+
+// resultStoreMarkerDocument is the marker's on-disk shape, checked the same way.
+type resultStoreMarkerDocument struct {
+	Marker ResultStoreMarker `json:"marker"`
+	Key    string            `json:"key"`
+}
+
+// resultStoreKey is the entry's name in the store, and the key an entry and its
+// marker are looked up under: the hash of the full match key, every part
+// length-framed so a boundary cannot shift one part's bytes into another's (the
+// framing the approval already uses for the seal's nonce and ciphertext).
+func resultStoreKey(facts ResultStoreMarker) string {
+	var key []byte
+	for _, part := range [][]byte{
+		[]byte(facts.ObjectID), []byte(facts.Operation), []byte(facts.Principal),
+		[]byte(facts.Nonce), []byte(facts.PayloadSHA256), []byte(facts.Purpose),
+		[]byte(facts.Environment), []byte(facts.ContentType),
+	} {
+		key = appendKeyPart(key, part)
+	}
+	var sequence [9]byte
+	if facts.Sequence != nil {
+		sequence[0] = 1
+		binary.BigEndian.PutUint64(sequence[1:], *facts.Sequence)
+	}
+	key = append(key, sequence[:]...)
+	key = appendKeyPart(key, facts.SealNonce)
+	key = appendKeyPart(key, facts.SealCiphertext)
+	key = appendKeyPart(key, facts.EnvelopeAAD)
+	key = appendKeyPart(key, []byte(facts.ExpiresAt.UTC().Format(time.RFC3339Nano)))
+	sum := sha256.Sum256(key)
+	return hex.EncodeToString(sum[:])
+}
+
+func appendKeyPart(key []byte, value []byte) []byte {
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+	key = append(key, length[:]...)
+	return append(key, value...)
+}
+
+// ErrVoidStands is the conditional commit's refusal: a committed void stands for
+// the reservation the entry keys, so the write lands nowhere — no entry, no
+// marker. The write and a void serialize on the state's lock, and the write
+// re-checks, under it, that no void stands for the reservation: the executor's
+// timeout does not end the operation's goroutine, so a sign whose timeout won
+// can still finish, reach the write, and try to land a stored result beside the
+// void — the double execution the void exists to prevent.
+var ErrVoidStands = errors.New("a committed void stands for this reservation: the result store's write is refused")
+
+// errStoreFileMayStand is the write's AMBIGUOUS outcome, beside its two others
+// (a known failure, and success): the file's rename committed before the
+// failure, so the file may stand on disk — a durable record of a verified
+// result whose operation was refused. It is not a known failure the caller may
+// clean up: deleting a file that may stand would lose the fact the void's
+// guard and the trail check read. The operation is refused and its result is
+// zeroed either way; what the outcome says is only what may be on the disk.
+var errStoreFileMayStand = errors.New("the result store file may stand: the rename committed before the failure")
+
+// syncResultStoreDirectory is the store file's directory sync as one swappable
+// function: a test replaces it to make the sync fail, restored with t.Cleanup.
+// A failure here is the write's ambiguous outcome (above): the rename has
+// committed by the time the directory is synced.
+var syncResultStoreDirectory = func(name string, file *os.File) error {
+	return file.Sync()
+}
+
+// standVoided records a committed void for a reservation in the record the
+// store's write re-checks, keyed by the reservation's nonce — the identity the
+// void names in the journal, and the one the entry carries. A void is a
+// journal event in the sequence-recovery family (not built yet): until it is,
+// nothing in the daemon stands a void, and this is the model the event's replay
+// fills at every open.
+func (state *FileState) standVoided(nonce string) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.voidedReservations == nil {
+		state.voidedReservations = make(map[string]struct{})
+	}
+	state.voidedReservations[nonce] = struct{}{}
+}
+
+// StoreResult persists one verified, non-secret result beside the journal, under
+// the journal's lock, with the high-water sidecar's durability discipline: a
+// temporary file, an fsync of it, a rename over the file's name, and an fsync of
+// the directory. It is a required durability step for the operation it belongs
+// to: the caller refuses the operation when this does not succeed, and the
+// refusal zeroes the result. The write has three outcomes: a known failure
+// (nothing was renamed — no entry, no marker), an ambiguous one (a rename
+// committed before the failure — the entry may stand, errStoreFileMayStand),
+// and success.
+//
+// THE WRITE IS A CONDITIONAL COMMIT ON THE RESERVATION'S STATE RECORD. The
+// journal's exclusive lock is held by the daemon for the process lifetime from
+// open, which keeps an offline void out of the journal while the daemon runs;
+// in-process, the write and any void serialize on the state's lock, and the
+// write re-checks, under it, that no void stands for the reservation, refusing
+// where one does (ErrVoidStands): no entry, no marker.
+func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry) error {
+	// THE STORE NEVER HOLDS A SECRET. The operations whose result is the secret
+	// are refused by name, not by the omission of a call site: the coordinator
+	// never asks for one, and a caller that did would get an error, not a file
+	// on the journal's disk.
+	if _, secret := secretBearingResultOperations[entry.Operation]; secret {
+		return fmt.Errorf("the result store never holds a secret-bearing result: %s", entry.Operation)
+	}
+	if _, storable := storableResultOperations[entry.Operation]; !storable {
+		return fmt.Errorf("the result store holds only sign-side results: %s", entry.Operation)
+	}
+	// ONLY A DELIVERED RESULT IS PERSISTED: an operation that reports success
+	// and produces nothing leaves no entry and no marker, exactly as it leaves
+	// no deliverable result.
+	if len(entry.Result) == 0 {
+		return errors.New("the result store holds no entry for an empty result")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed {
+		return errors.New("policy state unavailable")
+	}
+	if state.failed {
+		return errors.New("policy state unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// THE CONDITIONAL COMMIT, RE-CHECKED UNDER THE LOCK A VOID TAKES: no void
+	// stands for the reservation — the entry's nonce, the identity the void
+	// names in the journal. A refusal here writes nothing below, and the
+	// caller's result is zeroed with the refusal the write becomes.
+	if _, voided := state.voidedReservations[entry.Nonce]; voided {
+		return ErrVoidStands
+	}
+	key := resultStoreKey(entry.ResultStoreMarker)
+	encoded, err := json.Marshal(resultStoreDocument{Entry: entry, Key: key})
+	if err != nil {
+		return errors.New("encode result store entry")
+	}
+	markerEncoded, err := json.Marshal(resultStoreMarkerDocument{Marker: entry.ResultStoreMarker, Key: key})
+	if err != nil {
+		return errors.New("encode result store marker")
+	}
+	directory := state.path + resultStoreSuffix
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("create result store: %w", err)
+	}
+	// THE ENTRY COMMITS FIRST, THE MARKER WITH IT. The marker outlives the
+	// entry's collection, so it is a file of its own beside the entry's; and a
+	// write that cannot record both records neither — a KNOWN failure removes
+	// the entry it committed a moment ago, so the refusal leaves no fact the
+	// void's guard would see, and the re-sign is digest-bound like every
+	// other. An AMBIGUOUS marker failure (the marker's rename committed before
+	// its failure) removes nothing: the marker may stand, and an entry beside
+	// a marker that may stand is a stored result, not a torn one.
+	if err := writeResultStoreFile(directory, key, encoded); err != nil {
+		return err
+	}
+	if err := writeResultStoreFile(directory, key+resultStoreMarkerSuffix, markerEncoded); err != nil {
+		if !errors.Is(err, errStoreFileMayStand) {
+			// Best effort: a crash here, or a remove that fails, leaves the entry
+			// without its marker — a state that stands, because the entry is the
+			// fact the guard reads until collection, and the marker's job begins
+			// after it.
+			os.Remove(filepath.Join(directory, key))
+		}
+		return err
+	}
+	return nil
+}
+
+// writeResultStoreFile writes one store file durably: a temporary file in the
+// store's directory, fsynced, renamed over the file's name, and the directory
+// fsynced. The high-water sidecar's write order (temp, rename), made fully
+// durable: a crash at any point leaves either the old file or the new one,
+// never a torn file. Its failures have two faces: a known one (nothing was
+// renamed) and the ambiguous one (the rename committed, the directory did not
+// sync, errStoreFileMayStand), and the caller treats them differently — a
+// known failure may be cleaned up, and an ambiguous one may not.
+func writeResultStoreFile(directory, name string, encoded []byte) error {
+	temporary := filepath.Join(directory, name+".tmp")
+	if err := os.WriteFile(temporary, encoded, 0o600); err != nil {
+		return fmt.Errorf("write result store file: %w", err)
+	}
+	temporaryFile, err := os.Open(temporary)
+	if err != nil {
+		os.Remove(temporary)
+		return fmt.Errorf("open result store temporary: %w", err)
+	}
+	if err := temporaryFile.Sync(); err != nil {
+		temporaryFile.Close()
+		os.Remove(temporary)
+		return fmt.Errorf("sync result store file: %w", err)
+	}
+	if err := temporaryFile.Close(); err != nil {
+		os.Remove(temporary)
+		return fmt.Errorf("close result store file: %w", err)
+	}
+	if err := os.Rename(temporary, filepath.Join(directory, name)); err != nil {
+		os.Remove(temporary)
+		return fmt.Errorf("commit result store file: %w", err)
+	}
+	// FROM HERE THE FILE MAY STAND: the rename committed, and a failure from
+	// here on is the write's ambiguous outcome, named as such so the caller
+	// does not clean up a file that may be the only durable record it wrote.
+	directoryFile, err := os.Open(directory)
+	if err != nil {
+		return fmt.Errorf("%w: open result store directory: %v", errStoreFileMayStand, err)
+	}
+	defer directoryFile.Close()
+	if err := syncResultStoreDirectory(name, directoryFile); err != nil {
+		return fmt.Errorf("%w: sync result store directory: %v", errStoreFileMayStand, err)
+	}
+	return nil
+}
+
+// ReadResultStoreEntry returns the stored entry under the match key it is
+// given, or an error when none stands there. It is the store's only entry
+// reader: nothing reads the store to answer a request — the release of a
+// stored result is later work, and it will re-check the gate, the entry's
+// epochs and the full match key before anything leaves the host. It exists so
+// the write's durability can be proven: what a verified result was persisted
+// as is read back under the same key, after a reopen of the state the journal
+// stands on.
+func (state *FileState) ReadResultStoreEntry(match ResultStoreEntry) (ResultStoreEntry, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed {
+		return ResultStoreEntry{}, errors.New("policy state unavailable")
+	}
+	if state.failed {
+		return ResultStoreEntry{}, errors.New("policy state unavailable")
+	}
+	key := resultStoreKey(match.ResultStoreMarker)
+	contents, err := os.ReadFile(filepath.Join(state.path+resultStoreSuffix, key))
+	if errors.Is(err, os.ErrNotExist) {
+		return ResultStoreEntry{}, errors.New("no result store entry under this key")
+	}
+	if err != nil {
+		return ResultStoreEntry{}, fmt.Errorf("read result store entry: %w", err)
+	}
+	var document resultStoreDocument
+	if err := json.Unmarshal(contents, &document); err != nil {
+		return ResultStoreEntry{}, errors.New("result store entry is malformed")
+	}
+	// The file is checked against the name it was read from: an entry standing
+	// under a key that is not its own is a store as corrupted as a journal is.
+	if document.Key != key || resultStoreKey(document.Entry.ResultStoreMarker) != key {
+		return ResultStoreEntry{}, errors.New("result store entry does not stand under its own key")
+	}
+	return document.Entry, nil
+}
+
+// ReadResultStoreMarker returns the created marker standing under the match key
+// it is given, or an error when none stands there. It is how the void guard and
+// the trail check read a stored result for a reservation whose entry has been
+// collected: the marker is the fact that outlives the entry's bytes. Nothing
+// answers a request from it — the store is write-only until the release path,
+// and the release reads the entry, not the marker.
+func (state *FileState) ReadResultStoreMarker(match ResultStoreEntry) (ResultStoreMarker, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed {
+		return ResultStoreMarker{}, errors.New("policy state unavailable")
+	}
+	if state.failed {
+		return ResultStoreMarker{}, errors.New("policy state unavailable")
+	}
+	key := resultStoreKey(match.ResultStoreMarker)
+	contents, err := os.ReadFile(filepath.Join(state.path+resultStoreSuffix, key+resultStoreMarkerSuffix))
+	if errors.Is(err, os.ErrNotExist) {
+		return ResultStoreMarker{}, errors.New("no created marker under this key")
+	}
+	if err != nil {
+		return ResultStoreMarker{}, fmt.Errorf("read result store marker: %w", err)
+	}
+	var document resultStoreMarkerDocument
+	if err := json.Unmarshal(contents, &document); err != nil {
+		return ResultStoreMarker{}, errors.New("result store marker is malformed")
+	}
+	if document.Key != key || resultStoreKey(document.Marker) != key {
+		return ResultStoreMarker{}, errors.New("result store marker does not stand under its own key")
+	}
+	return document.Marker, nil
+}

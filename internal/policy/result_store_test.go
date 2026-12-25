@@ -1,0 +1,430 @@
+package policy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func storeEntryFixture() ResultStoreEntry {
+	sequence := uint64(41)
+	return ResultStoreEntry{
+		ResultStoreMarker: ResultStoreMarker{
+			ObjectID:          "production-sops",
+			Operation:         "sign",
+			Principal:         "spiffe://regalia/workload/sops-prod",
+			Nonce:             "nonce_0000000000000001",
+			PayloadSHA256:     "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+			Sequence:          &sequence,
+			Purpose:           "sops-data-key",
+			Environment:       "production",
+			ContentType:       "application/octet-stream",
+			ExpiresAt:         time.Date(2026, 9, 5, 13, 0, 0, 0, time.UTC),
+		},
+		FencingEpoch:      9,
+		StateEpoch:        42,
+		Result:            []byte("the verified signature"),
+		ResultContentType: "application/octet-stream",
+	}
+}
+
+// A STORED RESULT IS READ BACK UNDER ITS OWN KEY, FIELD FOR FIELD: the full match key,
+// both epoch facts, the reservation's expiry, and the result itself. And one field off
+// finds nothing — the key is the reservation, not a prefix of it.
+func TestAStoredResultIsReadBackUnderItsOwnKey(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatalf("StoreResult = %v", err)
+	}
+	stored, err := state.ReadResultStoreEntry(entry)
+	if err != nil {
+		t.Fatalf("ReadResultStoreEntry = %v", err)
+	}
+	if stored.ObjectID != entry.ObjectID || stored.Operation != entry.Operation || stored.Principal != entry.Principal ||
+		stored.Nonce != entry.Nonce || stored.PayloadSHA256 != entry.PayloadSHA256 ||
+		stored.Sequence == nil || *stored.Sequence != *entry.Sequence ||
+		stored.Purpose != entry.Purpose || stored.Environment != entry.Environment || stored.ContentType != entry.ContentType ||
+		!bytes.Equal(stored.SealNonce, entry.SealNonce) || !bytes.Equal(stored.SealCiphertext, entry.SealCiphertext) ||
+		!bytes.Equal(stored.EnvelopeAAD, entry.EnvelopeAAD) ||
+		stored.FencingEpoch != entry.FencingEpoch || stored.StateEpoch != entry.StateEpoch ||
+		!stored.ExpiresAt.Equal(entry.ExpiresAt) || !bytes.Equal(stored.Result, entry.Result) ||
+		stored.ResultContentType != entry.ResultContentType {
+		t.Fatalf("read back %#v, want the entry it stored — every field of the key, both epochs, the expiry and the result", stored)
+	}
+	// A wrap's entry carries its envelope AAD, and it survives the round trip.
+	wrap := storeEntryFixture()
+	wrap.Operation = "wrap"
+	wrap.Sequence = nil
+	wrap.EnvelopeAAD = []byte("the-envelope-context")
+	if err := state.StoreResult(context.Background(), wrap); err != nil {
+		t.Fatal(err)
+	}
+	wrapStored, err := state.ReadResultStoreEntry(wrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(wrapStored.EnvelopeAAD, wrap.EnvelopeAAD) {
+		t.Fatalf("read back AAD %q, want %q — the wrap's result opens only under it", wrapStored.EnvelopeAAD, wrap.EnvelopeAAD)
+	}
+	wrong := entry
+	wrong.Nonce = "nonce_0000000000000002"
+	if _, err := state.ReadResultStoreEntry(wrong); err == nil {
+		t.Fatal("an entry stood under a nonce the reservation does not carry")
+	}
+	wrong = entry
+	wrong.Sequence = nil
+	if _, err := state.ReadResultStoreEntry(wrong); err == nil {
+		t.Fatal("an entry stood under a key that names no sequence for a sequenced reservation")
+	}
+}
+
+// A STORED RESULT OUTLIVES A CLOSE AND A REOPEN OF THE STATE: the entry is on the
+// journal's disk beside the journal, and the daemon restart is a close and an open.
+func TestAStoredResultSurvivesACloseAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenFileState(path)
+	if err != nil {
+		t.Fatalf("the state did not reopen: %v", err)
+	}
+	defer reopened.Close()
+	stored, err := reopened.ReadResultStoreEntry(entry)
+	if err != nil {
+		t.Fatalf("the entry did not survive the reopen: %v", err)
+	}
+	if !bytes.Equal(stored.Result, entry.Result) {
+		t.Fatal("the stored result changed across the reopen")
+	}
+}
+
+// THE STORE REFUSES, BY NAME, EVERY OPERATION IT DOES NOT HOLD — the operations whose
+// result is the secret first, with their own refusal, and nothing else but the sign-side
+// four. A refusal writes nothing: no file, not even the store's directory.
+func TestTheStoreRefusesAnOperationItDoesNotHold(t *testing.T) {
+	state := openState(t)
+	for _, operation := range []string{"release-secret", "unwrap", "key-agreement", "an-operation-no-one-named"} {
+		entry := storeEntryFixture()
+		entry.Operation = operation
+		if err := state.StoreResult(context.Background(), entry); err == nil {
+			t.Fatalf("the store accepted a %q result: it holds only the sign-side operations whose result is not a secret", operation)
+		}
+	}
+	if _, err := os.Stat(state.path + resultStoreSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("refused entries left the store's directory behind")
+	}
+	for _, operation := range []string{"sign", "certificate-sign", "wrap", "seal-envelope"} {
+		if !StorableResultOperation(operation) {
+			t.Fatalf("StorableResultOperation(%q) = false: the sign-side operations are the store's whole content", operation)
+		}
+	}
+	for _, operation := range []string{"release-secret", "unwrap", "key-agreement"} {
+		if StorableResultOperation(operation) {
+			t.Fatalf("StorableResultOperation(%q) = true: the operations whose result is the secret are not storable", operation)
+		}
+	}
+}
+
+// AN EMPTY RESULT WRITES NO ENTRY AND NO MARKER: an operation that reports success and
+// produces nothing leaves no deliverable result, and no fact that one was attempted.
+func TestAnEmptyResultWritesNoEntry(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	entry.Result = nil
+	if err := state.StoreResult(context.Background(), entry); err == nil {
+		t.Fatal("the store held an entry for a result that does not exist")
+	}
+	if _, err := os.Stat(state.path + resultStoreSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("an empty result left the store's directory behind")
+	}
+}
+
+// A WRITE THAT CANNOT COMMIT LEAVES NO ENTRY: the rename is the commit, and a store
+// that half-wrote an entry would be a store that lies.
+func TestAFailedWriteLeavesNoEntry(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	key := resultStoreKey(entry.ResultStoreMarker)
+	if err := os.MkdirAll(filepath.Join(state.path+resultStoreSuffix, key), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.StoreResult(context.Background(), entry); err == nil {
+		t.Fatal("the write committed over a directory at the entry's name")
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err == nil {
+		t.Fatal("a failed write left an entry to be read back")
+	}
+	if _, err := state.ReadResultStoreMarker(entry); err == nil {
+		t.Fatal("a failed write left a marker to be read back")
+	}
+	names, err := os.ReadDir(state.path + resultStoreSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if name.Name() != key {
+			t.Fatalf("a failed write left %q in the store", name.Name())
+		}
+	}
+}
+
+// THE KEY SEPARATES EVERY PART OF THE MATCH KEY: a boundary cannot shift one part's
+// bytes into another's, and a zero sequence does not stand for the absence of one.
+func TestTheKeySeparatesEveryPartOfTheMatchKey(t *testing.T) {
+	base := storeEntryFixture()
+	a, b := base, base
+	a.ObjectID, a.Operation = "a", "b"
+	b.ObjectID, b.Operation = "ab", ""
+	if resultStoreKey(a.ResultStoreMarker) == resultStoreKey(b.ResultStoreMarker) {
+		t.Fatal("a boundary shift between the object and the operation left the key unchanged")
+	}
+	a, b = base, base
+	a.SealNonce, a.SealCiphertext = []byte("ab"), []byte("c")
+	b.SealNonce, b.SealCiphertext = []byte("a"), []byte("bc")
+	if resultStoreKey(a.ResultStoreMarker) == resultStoreKey(b.ResultStoreMarker) {
+		t.Fatal("a boundary shift between the seal's nonce and ciphertext left the key unchanged")
+	}
+	a, b = base, base
+	zero := uint64(0)
+	a.Sequence = &zero
+	b.Sequence = nil
+	if resultStoreKey(a.ResultStoreMarker) == resultStoreKey(b.ResultStoreMarker) {
+		t.Fatal("a zero sequence stood for the absence of one")
+	}
+	a, b = base, base
+	a.EnvelopeAAD = []byte("the-envelope-context")
+	b.EnvelopeAAD = []byte("a-changed-context")
+	if resultStoreKey(a.ResultStoreMarker) == resultStoreKey(b.ResultStoreMarker) {
+		t.Fatal("a changed envelope AAD left the key unchanged: the wrap's result opens only under its own")
+	}
+	a, b = base, base
+	a.ExpiresAt = base.ExpiresAt.Add(time.Hour)
+	if resultStoreKey(a.ResultStoreMarker) == resultStoreKey(b.ResultStoreMarker) {
+		t.Fatal("a changed expiry left the key unchanged: the entry's bound is part of its key")
+	}
+}
+
+// A FILE THAT IS NOT ITS OWN ENTRY IS REFUSED ON THE READ: a store as corrupted as a
+// journal is refused on the read, the way the journal is refused at the open.
+func TestAReadBackEntryIsCheckedAgainstItsKey(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	key := resultStoreKey(entry.ResultStoreMarker)
+	contents, err := os.ReadFile(filepath.Join(state.path+resultStoreSuffix, key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := state.path + resultStoreSuffix
+	if err := os.WriteFile(filepath.Join(directory, key), []byte("not a document"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err == nil {
+		t.Fatal("a corrupt entry read back")
+	}
+	other := entry
+	other.Nonce = "nonce_0000000000000002"
+	if err := os.WriteFile(filepath.Join(directory, resultStoreKey(other.ResultStoreMarker)), contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ReadResultStoreEntry(other); err == nil {
+		t.Fatal("an entry read back under a key that is not its own")
+	}
+}
+
+// THE WRITE RECORDS THE CREATED MARKER WITH THE ENTRY: durable, non-secret, the
+// entry's key facts and nothing of the result — read back under the entry's own
+// key, and its file on disk holds none of the result's bytes.
+func TestTheCreatedMarkerStandsBesideTheEntry(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := state.ReadResultStoreMarker(entry)
+	if err != nil {
+		t.Fatalf("the write recorded no created marker: %v", err)
+	}
+	if marker.ObjectID != entry.ObjectID || marker.Operation != entry.Operation || marker.Principal != entry.Principal ||
+		marker.Nonce != entry.Nonce || marker.PayloadSHA256 != entry.PayloadSHA256 ||
+		marker.Sequence == nil || *marker.Sequence != *entry.Sequence ||
+		marker.Purpose != entry.Purpose || marker.Environment != entry.Environment || marker.ContentType != entry.ContentType ||
+		!bytes.Equal(marker.SealNonce, entry.SealNonce) || !bytes.Equal(marker.SealCiphertext, entry.SealCiphertext) ||
+		!bytes.Equal(marker.EnvelopeAAD, entry.EnvelopeAAD) || !marker.ExpiresAt.Equal(entry.ExpiresAt) {
+		t.Fatalf("marker = %#v, want the entry's key facts — nothing more, nothing less", marker)
+	}
+	// NOTHING OF THE RESULT IS IN THE MARKER: its file on disk carries the key
+	// facts, and the result's bytes are not among them.
+	key := resultStoreKey(entry.ResultStoreMarker)
+	file, err := os.ReadFile(filepath.Join(state.path+resultStoreSuffix, key+resultStoreMarkerSuffix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(file, entry.Result) {
+		t.Fatal("the marker's file holds the result's bytes: the marker is the key facts and nothing of the result")
+	}
+}
+
+// THE MARKER OUTLIVES THE ENTRY'S COLLECTION: collection is later work, and it
+// removes the entry's file at the reservation's expiry — the marker is a file of
+// its own beside it, and it is what stands, read back under the same key, when
+// the entry is gone.
+func TestTheCreatedMarkerOutlivesTheEntry(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	key := resultStoreKey(entry.ResultStoreMarker)
+	if err := os.Remove(filepath.Join(state.path+resultStoreSuffix, key)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err == nil {
+		t.Fatal("the entry read back after its file was collected")
+	}
+	marker, err := state.ReadResultStoreMarker(entry)
+	if err != nil {
+		t.Fatalf("the marker did not outlive the entry: %v", err)
+	}
+	if marker.Nonce != entry.Nonce || marker.PayloadSHA256 != entry.PayloadSHA256 || !marker.ExpiresAt.Equal(entry.ExpiresAt) {
+		t.Fatalf("marker = %#v, want the collected entry's key facts", marker)
+	}
+}
+
+// THE WRITE IS A CONDITIONAL COMMIT ON THE RESERVATION'S STATE RECORD: a store
+// write against a reservation a committed void stands for is refused — no entry,
+// no marker — so a late write from a sign whose timeout won cannot land beside
+// the void. The fixture is the journal's own: a committed reservation, then the
+// void stood for it, no release and no re-sign (the void's journal event is
+// later work; standVoided is the model it fills).
+func TestAVoidedReservationRefusesTheStoreWrite(t *testing.T) {
+	state := openState(t)
+	// The reservation the void names: committed to the journal, the way the void
+	// finds it.
+	reservation := Reservation{
+		PolicyID: "wallet", ObjectID: "production-sops", Principal: "spiffe://regalia/workload/sops-prod",
+		Nonce: "nonce_0000000000000001", UTCDate: "2026-09-03",
+		Amounts:   map[string]uint64{"ureg": 1},
+		DailyCaps: map[string]uint64{"ureg": 100},
+	}
+	if err := state.Reserve(context.Background(), reservation); err != nil {
+		t.Fatalf("the fixture reservation did not commit: %v", err)
+	}
+	entry := storeEntryFixture()
+	// A reservation no void stands for writes, so the refusal below is the
+	// conditional commit's and nothing else's.
+	other := entry
+	other.Nonce = "nonce_0000000000000002"
+	if err := state.StoreResult(context.Background(), other); err != nil {
+		t.Fatalf("a write for a reservation no void stands for was refused: %v", err)
+	}
+	// The void stands for the reservation the late write names.
+	state.standVoided(reservation.Nonce)
+	if err := state.StoreResult(context.Background(), entry); !errors.Is(err, ErrVoidStands) {
+		t.Fatalf("StoreResult = %v, want the conditional commit's refusal for a voided reservation", err)
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err == nil {
+		t.Fatal("a voided reservation holds an entry the conditional commit was meant to refuse")
+	}
+	if _, err := state.ReadResultStoreMarker(entry); err == nil {
+		t.Fatal("a voided reservation holds a created marker the conditional commit was meant to refuse")
+	}
+	// The control's entry still stands: the refusal is for the voided reservation
+	// alone, and it wrote nothing of its own.
+	if _, err := state.ReadResultStoreEntry(other); err != nil {
+		t.Fatalf("the voided reservation's refusal took the other reservation's entry with it: %v", err)
+	}
+}
+
+// THE WRITE'S AMBIGUOUS OUTCOME: a failure after the rename committed is not a
+// known failure — the entry may stand on disk, and it is not cleaned up. The
+// operation the write belongs to is refused either way; this is only about what
+// may be on the journal's disk. The sync fails before any rename of the entry
+// can be undone, so the entry's file stands under its key.
+func TestAnAmbiguousFailureLeavesTheCommittedEntry(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	original := syncResultStoreDirectory
+	syncResultStoreDirectory = func(string, *os.File) error { return errors.New("the disk is full") }
+	t.Cleanup(func() { syncResultStoreDirectory = original })
+	err := state.StoreResult(context.Background(), entry)
+	if err == nil || !errors.Is(err, errStoreFileMayStand) {
+		t.Fatalf("StoreResult = %v, want the ambiguous outcome: the rename committed before the failure", err)
+	}
+	// THE COMMITTED ENTRY STANDS: the rename is the commit, and an ambiguous
+	// failure is not a known failure the write may clean up.
+	if _, err := state.ReadResultStoreEntry(entry); err != nil {
+		t.Fatalf("the committed entry was lost with the ambiguous failure: %v", err)
+	}
+	// The marker was never attempted: the refusal is the entry's own sync.
+	if _, err := state.ReadResultStoreMarker(entry); err == nil {
+		t.Fatal("a marker stood for an entry whose write failed before the marker was recorded")
+	}
+}
+
+// A KNOWN MARKER FAILURE LEAVES NEITHER: the entry committed, the marker's
+// rename cannot (a directory stands at its name — a known failure, no rename),
+// and the write removes the entry it committed a moment ago, so the refusal
+// records neither and the void's guard sees no fact.
+func TestAKnownMarkerFailureRemovesTheCommittedEntry(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	key := resultStoreKey(entry.ResultStoreMarker)
+	if err := os.MkdirAll(filepath.Join(state.path+resultStoreSuffix, key+resultStoreMarkerSuffix), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.StoreResult(context.Background(), entry); err == nil {
+		t.Fatal("the write committed its marker over a directory at the marker's name")
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err == nil {
+		t.Fatal("a known marker failure left the committed entry behind: a refused write records neither")
+	}
+	if _, err := state.ReadResultStoreMarker(entry); err == nil {
+		t.Fatal("a known marker failure left a marker to be read back")
+	}
+}
+
+// AN AMBIGUOUS MARKER FAILURE LEAVES THE ENTRY AND THE MARKER: the marker's
+// rename committed before its failure, so the marker may stand — the refusal
+// removes nothing, and an entry beside a marker that may stand is a stored
+// result, the fact that stands.
+func TestAnAmbiguousMarkerFailureLeavesTheEntryAndTheMarker(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	original := syncResultStoreDirectory
+	syncResultStoreDirectory = func(name string, file *os.File) error {
+		if strings.HasSuffix(name, resultStoreMarkerSuffix) {
+			return errors.New("the disk is full")
+		}
+		return file.Sync()
+	}
+	t.Cleanup(func() { syncResultStoreDirectory = original })
+	err := state.StoreResult(context.Background(), entry)
+	if err == nil || !errors.Is(err, errStoreFileMayStand) {
+		t.Fatalf("StoreResult = %v, want the ambiguous outcome at the marker's directory sync", err)
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err != nil {
+		t.Fatalf("the entry was removed with an ambiguous marker failure: %v", err)
+	}
+	if _, err := state.ReadResultStoreMarker(entry); err != nil {
+		t.Fatalf("the committed marker was lost with the ambiguous failure: %v", err)
+	}
+}

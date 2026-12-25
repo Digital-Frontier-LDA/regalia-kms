@@ -74,6 +74,12 @@ type Coordinator struct {
 	policyDigest string
 	// policyHead reports the policy spend journal's head for the authorized record; nil records none.
 	policyHead       func() (uint64, string)
+	// resultStore persists a verified non-secret result beside the policy journal the
+	// reservation was committed to (SetResultStore); nil writes no entry.
+	resultStore ResultStore
+	// stateEpochSource reports the state epoch the serving lease names (SetStateEpochSource);
+	// nil names no epoch.
+	stateEpochSource func(context.Context) int64
 	approvers        *approval.KeySet
 	authorizerDigest string
 	now              func() time.Time
@@ -467,7 +473,14 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	err = coordinator.runner.Run(ctx, func(operationCtx context.Context) error {
 		if request.Operation == "seal-envelope" {
 			output, outputType, err = coordinator.seal(operationCtx, route, request)
-			return err
+			if err != nil {
+				return err
+			}
+			// THE SEALED ENVELOPE IS THE RESULT, AND IT IS PERSISTED THE MOMENT IT IS SEALED:
+			// before the runner's check that the operation has finished, before the "success"
+			// record and before the response is written, so a refusal at any of those points
+			// finds the entry already durable.
+			return coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType)
 		}
 		var backendErr error
 		data := request.Data
@@ -482,8 +495,13 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			data = content.SigningBytes(data)
 		}
 		output, outputType, backendErr = coordinator.hardware.Execute(operationCtx, route, request.Operation, request.Format, contentType, data, request.EnvelopeAAD)
-		if backendErr != nil || !chain {
+		if backendErr != nil {
 			return backendErr
+		}
+		if !chain {
+			// THE OUTPUT IS IN HAND, AND IT IS PERSISTED NOW: before the runner's check that the
+			// operation has finished, as the seal's result is above.
+			return coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType)
 		}
 		// A CHAIN SIGNATURE WITH NO VERIFIER IS NEVER SUCCESS. Only Cosmos has one in this build, and
 		// every other chain is refused before policy; this is the second lock should that change.
@@ -498,7 +516,12 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		if keyErr != nil {
 			return keyErr
 		}
-		return verifyCosmosSignature(route.Algorithm, route.Binding.PublicKeySHA256, publicKey, policyRequest.Cosmos.SignerPublicKey, data, output)
+		// A COSMOS SIGNATURE IS VERIFIED BEFORE IT IS PERSISTED: the store holds only what the
+		// verification passed, so the write is the verifier's own last act, inside this run.
+		if err := verifyCosmosSignature(route.Algorithm, route.Binding.PublicKeySHA256, publicKey, policyRequest.Cosmos.SignerPublicKey, data, output); err != nil {
+			return err
+		}
+		return coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType)
 	})
 	if err != nil {
 		zero(output)
@@ -530,6 +553,16 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		if errors.Is(err, errCosmosSignatureUnverified) {
 			coordinator.recordOrCount(ctx, request, route, "allow", "signature-unverified", started, true, policyRequest.VerifiedApprovers)
 			return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
+		}
+		// THE VERIFIED RESULT COULD NOT BE PERSISTED (the design's P16): the operation is refused
+		// before the "success" record, the result is zeroed above, and nothing left the host —
+		// the write's known failure leaves no entry and no marker, and its ambiguous one (a
+		// rename committed before the failure) may leave the entry standing for it.
+		// A retryable 503, as the other post-verification refusals: the write is a durability
+		// step, and a durability failure is an availability answer.
+		if errors.Is(err, errResultStoreWriteFailed) {
+			coordinator.recordOrCount(ctx, request, route, "allow", "store-write-failed", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("BACKEND_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 		coordinator.recordOrCount(ctx, request, route, "allow", "backend-failed", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, classifyExecution(err)
@@ -609,7 +642,7 @@ func (coordinator *Coordinator) recordOrCount(ctx context.Context, request api.R
 // that was lost. Errors returned after the event became durable are excluded -- see audit.Durable.
 //
 // LABELLED BY OUTCOME, and the cardinality is bounded by construction rather than by hope: every
-// value is a compile-time literal. Nine are fixed strings at the call sites, four come from the
+// value is a compile-time literal. Ten are fixed strings at the call sites, four come from the
 // routing branch, and the policy reasons are `policy-<Code>:<Rule>` where Code is one of five
 // constants and Rule one of twelve, all of them literals in internal/policy. None derives from
 // request data, configuration, or anything a caller controls -- which is the property that makes an
@@ -631,6 +664,25 @@ func (coordinator *Coordinator) DroppedAuditRecords() map[string]uint64 {
 // before the card is touched, so the collector's copy says how far the journal had reached.
 func (coordinator *Coordinator) SetPolicyHead(head func() (uint64, string)) {
 	coordinator.policyHead = head
+}
+
+// SetResultStore binds the store a verified non-secret result is persisted to,
+// beside the policy journal the reservation was committed to (the daemon's
+// policy.FileState). It is set after construction, once the journal is opened;
+// a coordinator that never gets one writes no entry. The write is a required
+// durability step: a failure refuses the operation, zeroes the result, and
+// leaves no entry and no "success" (the design's P16).
+func (coordinator *Coordinator) SetResultStore(store ResultStore) {
+	coordinator.resultStore = store
+}
+
+// SetStateEpochSource binds the source of the state epoch a stored entry
+// records: the operational-state state epoch the serving lease names, read live
+// at the write, the same lease the state gate judges. Nil names no epoch: a
+// node without operational state stores zero, as an unfenced reservation stores
+// fencing epoch zero.
+func (coordinator *Coordinator) SetStateEpochSource(source func(context.Context) int64) {
+	coordinator.stateEpochSource = source
 }
 
 func (coordinator *Coordinator) record(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string) error {
