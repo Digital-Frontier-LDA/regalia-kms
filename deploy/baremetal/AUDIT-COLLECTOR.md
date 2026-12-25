@@ -276,11 +276,14 @@ it is the signed file the operator carries between the steps, and its signature 
 own copy of the membership chain. What the collector then holds is the re-shipped lines (the stream is unbroken
 from the named position on) and, when the shipper's report was admitted, the alarm the shipper raised when it
 first refused, which is durable in the collector's alarm log and independent of the stream. The collector may
-hold no such alarm: the report failed on the wire, the collector refused it — a client past its share of
-reported alarms within its window is answered 429, its later reports with nothing written — or could not record
-it. The shipper stops either way, and its error says which: `the alarm could not be raised at the collector`
-means the collector holds no record of the refusal, so the operator checks both sides — the shipper's error,
-and the collector's alarm log — for what was recorded. The head file's mark never lowers: a pass that would
+hold no such alarm: the collector refused it — a client past its share of reported alarms within its window
+is answered 429, its later reports with nothing written — and a refusal is an answer, so in that case it
+holds none. The report may also have failed on the wire, or the collector may have recorded it and lost the
+answer: a report without its 204 says nothing about what the collector wrote, and the alarm may be in its
+log even though the shipper reports it unraised. The shipper stops either way, and its error —
+`the alarm could not be raised at the collector` — names the outcome as unknown: the operator checks both
+sides, the shipper's error and the collector's alarm log, for what was recorded. The head file's mark never
+lowers: a pass that would
 write it below the mark is refused, so the re-ship is bounded by the lines the owner signed for. The same step
 stays valid until its hour runs out, while the trail's mark is unchanged: a second rollback to that same
 position within the hour is covered by the same signed file, and leaves no further record than that. The mark

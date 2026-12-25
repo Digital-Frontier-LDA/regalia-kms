@@ -681,9 +681,11 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     lines than its mark (host-side loss, an incident). The owner's signed step is checked against the owner's own copy
     of the membership chain and pinned to the collector's certificate; nothing about the authorization is written to
     the collector or the trail: the signed file is the operator's record, and the collector holds the re-shipped
-    lines and, when the shipper's report was admitted, the alarm it raised — the collector may hold no alarm record,
-    when the report was refused or failed, and the shipper's error and the collector's alarm log then say what was
-    recorded. A step stays good for its hour while the trail's mark is unchanged, so a second rollback to the same
+    lines and, when the shipper's report was admitted, the alarm it raised — the collector may hold no alarm record:
+    the report was refused (the collector answered, and wrote nothing), or it failed on the wire or lost its
+    answer, and a report without its 204 says nothing — the alarm may be in the collector's log even though the
+    shipper reports it unraised; the shipper's error and the collector's alarm log then say what was recorded.
+    A step stays good for its hour while the trail's mark is unchanged, so a second rollback to the same
     position within the hour is covered by the same signed file, and leaves no further record than that; a recovery
     that went on advanced the mark, and a step naming the older one is refused.
   - The trail shippers' zero position is the same answer for two states, and no endpoint of the contract tells
