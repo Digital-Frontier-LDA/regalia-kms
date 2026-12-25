@@ -1,8 +1,8 @@
 # Design: recovering a request that was refused after the policy reservation committed
 
-Status: proposed. Line numbers are those of main at 825ca180, the code at this branch's head (the
-commits above it on this branch are docs-only); origin/main is one commit ahead (04f91777) and
-changes none of the lines this page cites.
+Status: proposed. Line numbers are those of main at ca99ab68, merged into this branch (the other
+commits on this branch are docs-only). They were first taken at 825ca180; the code main has gained
+since changes none of the lines this page cites.
 
 ## The problem
 
