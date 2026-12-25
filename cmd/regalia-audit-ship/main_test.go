@@ -520,9 +520,12 @@ func TestTheHandOverPendingStateRaisesAnAlarm(t *testing.T) {
 		t.Fatalf("past the hour: %v, %d sends, %d alarms", err, sink.sends, len(sink.alarms))
 	}
 	alarm := sink.alarms[0]
-	for _, phrase := range []string{strings.Repeat("aa", 32), "empty", "handover", "committed 0"} {
+	if len(alarm) > 512 {
+		t.Fatalf("the alarm is %d bytes, over the 512 bound, and would be truncated: %q", len(alarm), alarm)
+	}
+	for _, phrase := range []string{strings.Repeat("aa", 32), "empty", "handover", "committed 0", "line 1", "4.4"} {
 		if !strings.Contains(alarm, phrase) {
-			t.Fatalf("the alarm does not name the state or the way out (%q): %q", phrase, alarm)
+			t.Fatalf("the alarm does not name the state, the way out, or the remedy's conditions (%q): %q", phrase, alarm)
 		}
 	}
 	if strings.Contains(alarm, "owner") {

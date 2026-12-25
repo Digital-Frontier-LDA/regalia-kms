@@ -720,7 +720,7 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		if !reported.is(head.Identity, head.Committed, o.identity) {
 			// Not raised yet by this shipper for this state: raise it. The record is written
 			// Alarm:true only once the report is made, so a report that failed is still raised again.
-			reason := fmt.Sprintf("the trail %s shipped under client certificate %s (its head file records line %d confirmed), and the collector knows nothing for this one: the stream is empty at the collector — the hand-over may be pending (run regalia-audit-ship handover), or the collector may have lost the stream: restore it from the collector's backup, or set the trail's head file to this certificate with committed 0 (AUDIT-COLLECTOR.md 4.4)", o.trail, head.Identity, head.Committed)
+			reason := fmt.Sprintf("the trail %s shipped under client certificate %s (its head file records line %d confirmed), and the collector knows nothing for this one: the stream is empty at the collector — the hand-over may be pending (run regalia-audit-ship handover), or the collector may have lost the stream: restore it from the collector's backup, or set the trail's head file to this certificate with committed 0 while the trail holds line 1 (4.4)", o.trail, head.Identity, head.Committed)
 			if len(reason) > 512 {
 				reason = reason[:512]
 			}
