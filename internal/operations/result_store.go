@@ -83,16 +83,16 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	reservation := decision.Reservation
 	entry := policy.ResultStoreEntry{
 		ResultStoreMarker: policy.ResultStoreMarker{
-			ObjectID:          request.ObjectID, Operation: request.Operation, Principal: request.Principal,
-			Nonce:             request.Context.Nonce, PayloadSHA256: policyRequest.PayloadSHA256,
-			Sequence:          reservation.Sequence,
-			Purpose:           request.Context.Purpose, Environment: request.Context.Environment,
-			ContentType:       contentType,
-			SealNonce:         request.SealNonce, SealCiphertext: request.SealCiphertext,
-			ExpiresAt:         request.Context.ExpiresAt,
+			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: policyRequest.PayloadSHA256,
+			Sequence: reservation.Sequence,
+			Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: contentType,
+			SealNonce:   request.SealNonce, SealCiphertext: request.SealCiphertext,
+			ExpiresAt: request.Context.ExpiresAt,
 		},
-		FencingEpoch:      reservation.Epoch,
-		Result:            output, ResultContentType: outputType,
+		FencingEpoch: reservation.Epoch,
+		Result:       output, ResultContentType: outputType,
 	}
 	// A wrap's result is wrapped under the request's envelope AAD: it opens only
 	// under it, so the key binds it and a retry with a changed AAD can never

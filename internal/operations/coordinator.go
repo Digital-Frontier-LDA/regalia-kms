@@ -73,7 +73,7 @@ type Coordinator struct {
 	hardware     Hardware
 	policyDigest string
 	// policyHead reports the policy spend journal's head for the authorized record; nil records none.
-	policyHead       func() (uint64, string)
+	policyHead func() (uint64, string)
 	// resultStore persists a verified non-secret result beside the policy journal the
 	// reservation was committed to (SetResultStore); nil writes no entry.
 	resultStore ResultStore

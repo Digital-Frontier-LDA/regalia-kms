@@ -209,10 +209,10 @@ type readyState interface {
 }
 
 type Decision struct {
-	Allowed     bool
-	Code        Code
-	PolicyID    string
-	Rule        string
+	Allowed  bool
+	Code     Code
+	PolicyID string
+	Rule     string
 	// Reservation is the committed reservation an allow stands on: its identity, its
 	// fencing epoch, its sequence and its expiry. The result store persists a verified
 	// result beside the journal keyed by it (result_store.go), and the coordinator reads

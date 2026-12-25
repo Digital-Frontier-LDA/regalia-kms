@@ -111,12 +111,12 @@ func TestAVerifiedResultIsStoredBesideTheJournalAndSurvivesAReopen(t *testing.T)
 	payloadDigest := sha256.Sum256(request.Data)
 	match := policy.ResultStoreEntry{
 		ResultStoreMarker: policy.ResultStoreMarker{
-			ObjectID:          request.ObjectID, Operation: request.Operation, Principal: request.Principal,
-			Nonce:             request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-			Sequence:          &transaction.Sequence,
-			Purpose:           request.Context.Purpose, Environment: request.Context.Environment,
-			ContentType:       cosmosContentType,
-			ExpiresAt:         request.Context.ExpiresAt,
+			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Sequence: &transaction.Sequence,
+			Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: cosmosContentType,
+			ExpiresAt:   request.Context.ExpiresAt,
 		},
 	}
 	entry, err := reopened.ReadResultStoreEntry(match)
@@ -251,11 +251,11 @@ func TestASecretBearingOperationWritesNoStoreEntry(t *testing.T) {
 	payloadDigest := sha256.Sum256(encoded)
 	match := policy.ResultStoreEntry{
 		ResultStoreMarker: policy.ResultStoreMarker{
-			ObjectID:          request.ObjectID, Operation: "release-secret", Principal: request.Principal,
-			Nonce:             request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-			Purpose:           request.Context.Purpose, Environment: request.Context.Environment,
-			ContentType:       DataKeyContentType,
-			ExpiresAt:         request.Context.ExpiresAt,
+			ObjectID: request.ObjectID, Operation: "release-secret", Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Purpose: request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: DataKeyContentType,
+			ExpiresAt:   request.Context.ExpiresAt,
 		},
 	}
 	if entry, err := reopened.ReadResultStoreEntry(match); err == nil {
@@ -354,12 +354,12 @@ func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 	// reads back under it, entry or marker.
 	match := policy.ResultStoreEntry{
 		ResultStoreMarker: policy.ResultStoreMarker{
-			ObjectID:          request.ObjectID, Operation: request.Operation, Principal: request.Principal,
-			Nonce:             request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-			Sequence:          &transaction.Sequence,
-			Purpose:           request.Context.Purpose, Environment: request.Context.Environment,
-			ContentType:       cosmosContentType,
-			ExpiresAt:         request.Context.ExpiresAt,
+			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Sequence: &transaction.Sequence,
+			Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: cosmosContentType,
+			ExpiresAt:   request.Context.ExpiresAt,
 		},
 	}
 	if _, err := reopened.ReadResultStoreEntry(match); err == nil {
@@ -408,12 +408,12 @@ func TestAWrapEntryIsBoundToItsEnvelopeAAD(t *testing.T) {
 	payloadDigest := sha256.Sum256(request.Data)
 	match := policy.ResultStoreEntry{
 		ResultStoreMarker: policy.ResultStoreMarker{
-			ObjectID:          request.ObjectID, Operation: "wrap", Principal: request.Principal,
-			Nonce:             request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-			Purpose:           request.Context.Purpose, Environment: request.Context.Environment,
-			ContentType:       DataKeyContentType,
-			EnvelopeAAD:       aad,
-			ExpiresAt:         request.Context.ExpiresAt,
+			ObjectID: request.ObjectID, Operation: "wrap", Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Purpose: request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: DataKeyContentType,
+			EnvelopeAAD: aad,
+			ExpiresAt:   request.Context.ExpiresAt,
 		},
 	}
 	entry, err := state.ReadResultStoreEntry(match)

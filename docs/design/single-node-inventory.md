@@ -169,7 +169,7 @@ Not counted (false positives checked and left out):
 | `LIMITATIONS.md:270` | b | "with one node dead … an unplanned reboot of a second node stops lease renewals". This is N=3 arithmetic. |
 | `LIMITATIONS.md:504` | b | "Production must set the three settings, and `membership_chain_path` with them. Without the three … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
 | `LIMITATIONS.md:510` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
-| `LIMITATIONS.md:856` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
+| `LIMITATIONS.md:882` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
 | `tests/test_baremetal_admission.py:104, 112` | c | issuer "c". |
 | `THREE-SITE-THREAT-MODEL.md:24` | a | "needs two signatures from {node a, node b, node c, the owner}, two of the three servers being the normal path". This should become a node-only quorum of floor(N/2)+1 of the nodes, so that any two node quorums intersect. The owner-assisted path stays the separate recovery step behind its conditions (LIMITATIONS.md:262), never a threshold over the nodes plus the owner, which would admit disjoint quorums such as {a, b} and {c, owner}. At N=1 the node quorum is the node itself (decisions Q2 and Q1: self-signed heartbeats and activation; the owner's card at boot). |
 | `THREE-SITE-THREAT-MODEL.md:46` | a | S4: "co-signed by two of the three servers". This should be "a majority of N". At N=1 the node signs its own lease. |
@@ -200,9 +200,9 @@ Not counted (false positives checked and left out):
 | Where | Cat | What it assumes, and what it becomes for N=1 (and odd N) |
 |---|---|---|
 | `e2e/three-node-recovery.py:164` | c | sorted(got["leases"]) == ["b","c"]: a's leases come from exactly b and c |
-| `internal/approval/approval.go:76-82` | b | `Binding.Signer` is "the ONE node that may spend this approval … Empty only where no node ID is configured (a single-node deployment)". This hook already exists; with N=1 approvals are not node-bound when NodeID is unset (`coordinator.go:401-408` fills it from the node's configuration). With one node the binding names that node; nothing changes. |
+| `internal/approval/approval.go:76-82` | b | `Binding.Signer` is "the ONE node that may spend this approval … Empty only where no node ID is configured (a single-node deployment)". This hook already exists; with N=1 approvals are not node-bound when NodeID is unset (`coordinator.go:407-414` fills it from the node's configuration). With one node the binding names that node; nothing changes. |
 | `internal/operations/approvals_test.go:208-246` | c | approvals for site-b refused on site-a. Assumes at least 2 nodes, but is harmless at N=1. |
-| `internal/operations/coordinator.go:286-288` | a | "re-enabling it is the majority's act". Assumes a majority of other nodes exists after a lone-survivor period. |
+| `internal/operations/coordinator.go:292-294` | a | "re-enabling it is the majority's act". Assumes a majority of other nodes exists after a lone-survivor period. |
 | `LIMITATIONS.md:201` | b | "An approval is for one node … a client's failover to another node needs fresh approvals". Node-pinning is harmless at N=1, but there is no failover. |
 | `LIMITATIONS.md:211` | b | "A lone survivor's full scope waits that long, plus 60 s". Survivor-only; n/a at N=1. |
 
@@ -445,7 +445,7 @@ Not counted (false positives checked and left out):
 | `e2e/wg-boot-netns.sh:84` | c | "the three site configs" |
 | `e2e/wg-boot-netns.sh:293` | c | `wg show wg-boot peers \| wc -l` = 2; becomes N-1 (0 at N=1: the boot mesh is empty) |
 | | | *2026-12-24 (6c1e6a12): at N=1 the boot mesh is not empty: its one peer is the owner.* |
-| `LIMITATIONS.md:850` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
+| `LIMITATIONS.md:876` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
 
 ## Site advance (10)
 
