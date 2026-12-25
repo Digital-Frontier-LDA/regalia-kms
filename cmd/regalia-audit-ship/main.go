@@ -181,8 +181,9 @@ func run(arguments []string, out io.Writer) error {
 func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer, record audit.TrailRecord) error {
 	stream := o.site + "." + o.trail
 	// This loop is the process: one running shipper. Its memory of the pending alarm it already
-	// raised is kept here, across the passes, so a failed record save is retried without re-raising
-	// (handoverPending). A restart starts a new loop and a new memory.
+	// raised is kept here, across the passes, so a failed record save is retried without
+	// re-raising, and cleared when the state ends or the record is re-created, so a new record is
+	// reported again (handoverPending). A restart starts a new loop and a new memory.
 	var reported pendingAlarmReported
 	for {
 		var committed, total uint64
@@ -665,24 +666,32 @@ var errHandoverPending = errors.New("hand-over pending: this trail shipped under
 // (handoverPendingRecord), so a shipper that restarts often continues the same hour, and a restart
 // after the alarm raises no second one. A report that failed is raised again on later passes until it
 // is recorded.
-// pendingAlarmReported is one running shipper's memory of the pending state it has already raised
-// the alarm for: the state's tie (the head file's certificate and mark, and this certificate). It
-// lives for the loop, which is the process, so a report that reached the collector but whose record
-// save failed is re-saved on the next pass, not re-raised. A restart is a new loop and a new
-// memory, and a report whose response was lost may still reach the collector twice: collector-side
+// pendingAlarmReported is one running shipper's memory of the pending record it has already
+// raised the alarm for: the state's tie (the head file's certificate and mark, and this
+// certificate) and the record's own first seen, so the memory is bound to the exact record on
+// disk it was raised for. It is cleared when the pending state ends (the head's own certificate,
+// a zero mark, or the collector holding the stream) and when the state re-creates the record
+// (the head or the certificate changed, or the record went away and is written again), so a new
+// record is reported again; only "save the record I already reported" is skipped. It lives for
+// the loop, which is the process, so a report that reached the collector but whose record save
+// failed is re-saved on the next pass, not re-raised. A restart is a new loop and a new memory,
+// and a report whose response was lost may still reach the collector twice: collector-side
 // deduplication is what makes the alarm once-only across a restart (AUDIT-COLLECTOR.md 4.4).
 type pendingAlarmReported struct {
-	previous string
-	mark     uint64
-	identity string
+	previous  string
+	mark      uint64
+	identity  string
+	firstSeen int64 // the record's first seen: the memory is bound to that exact record
 }
 
-func (r *pendingAlarmReported) is(previous string, mark uint64, identity string) bool {
-	return r.previous == previous && r.mark == mark && r.identity == identity
+func (r *pendingAlarmReported) clear() { *r = pendingAlarmReported{} }
+
+func (r *pendingAlarmReported) is(rec handoverPendingRecord) bool {
+	return r.previous == rec.Previous && r.mark == rec.Mark && r.identity == rec.Identity && r.firstSeen == rec.FirstSeen
 }
 
-func (r *pendingAlarmReported) set(previous string, mark uint64, identity string) {
-	r.previous, r.mark, r.identity = previous, mark, identity
+func (r *pendingAlarmReported) set(rec handoverPendingRecord) {
+	r.previous, r.mark, r.identity, r.firstSeen = rec.Previous, rec.Mark, rec.Identity, rec.FirstSeen
 }
 
 func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head headFile, reported *pendingAlarmReported) error {
@@ -690,6 +699,7 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		return nil
 	}
 	if head.Identity == "" || head.Identity == o.identity || head.Committed == 0 {
+		reported.clear() // the state is not pending: the alarm memory goes with it
 		return nil
 	}
 	position, _, err := sink.CommittedHead(ctx, o.site+"."+o.trail)
@@ -697,6 +707,7 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		return err
 	}
 	if position != 0 {
+		reported.clear() // the collector holds the stream: the state is not pending
 		return nil
 	}
 	recordPath := handoverPendingRecordPath(o.head)
@@ -706,7 +717,10 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 	}
 	now := handoverPendingNow().Unix()
 	if rec.Previous != head.Identity || rec.Mark != head.Committed || rec.Identity != o.identity {
-		// A new state: the head was rewritten, or the certificate did. The hour starts now.
+		// A new state: the head was rewritten, the certificate did, or the record went away and is
+		// written again. The hour starts now, and the old record's alarm memory goes with it: a new
+		// record is a new state, and is reported again.
+		reported.clear()
 		rec = handoverPendingRecord{Previous: head.Identity, Mark: head.Committed, Identity: o.identity, FirstSeen: now}
 		if err := writeHandoverPendingRecord(recordPath, rec); err != nil {
 			return fmt.Errorf("the hand-over pending record: %w", err)
@@ -717,9 +731,10 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 		elapsed = 0 // a clock that went back does not shorten the wait
 	}
 	if !rec.Alarm && elapsed >= int64(pendingAlarmAfter/time.Second) {
-		if !reported.is(head.Identity, head.Committed, o.identity) {
-			// Not raised yet by this shipper for this state: raise it. The record is written
-			// Alarm:true only once the report is made, so a report that failed is still raised again.
+		if !reported.is(rec) {
+			// Not raised yet by this shipper for this record: raise it. A report that failed sets
+			// no memory, so it is raised again on later passes. The record is written Alarm:true
+			// only once the report is made, so a failed report is not recorded.
 			reason := fmt.Sprintf("the trail %s shipped under client certificate %s (its head file records line %d confirmed), and the collector knows nothing for this one: the stream is empty at the collector — the hand-over may be pending (run regalia-audit-ship handover), or the collector may have lost the stream: restore it from the collector's backup, or set the trail's head file to this certificate with committed 0 while the trail holds line 1 (4.4)", o.trail, head.Identity, head.Committed)
 			if len(reason) > 512 {
 				reason = reason[:512]
@@ -727,7 +742,7 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head 
 			if err := sink.ReportAlarm(ctx, 0, "", reason); err != nil {
 				return fmt.Errorf("%w (and the alarm could not be raised at the collector: %v)", errHandoverPending, err)
 			}
-			reported.set(head.Identity, head.Committed, o.identity)
+			reported.set(rec)
 		}
 		// Whether the report went now or on an earlier pass, the record is written only after it:
 		// a failed save leaves Alarm:false on disk and is retried on the next pass, without the
