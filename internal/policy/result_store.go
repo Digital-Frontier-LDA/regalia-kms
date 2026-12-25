@@ -58,12 +58,15 @@ func StorableResultOperation(operation string) bool {
 }
 
 // ResultStoreMarker is the created marker the write records with the entry:
-// durable, non-secret, the entry's key facts and nothing of the result. It stands
-// under the entry's own key, beside the entry's file, and outlives the entry's
-// collection: the void guard and the trail check read it for a reservation whose
-// entry has been collected, so a result's existence does not end with its bytes.
-// No fact of the result is in it — not its bytes, not its content type, not the
-// epochs it was stored under: those are the entry's, and they go with the entry.
+// durable, non-secret, the entry's key facts and nothing of the result. It is
+// committed first — the entry's own write proceeds only once the marker is
+// durable — and it stands under the entry's own key, beside the entry's file,
+// and outlives the entry's collection: the void guard and the trail check read
+// it for a reservation whose entry has been collected, and a refused write's
+// leftover — a marker standing beside no entry — is read the same way, so a
+// result's existence does not end with its bytes. No fact of the result is in
+// it — not its bytes, not its content type, not the epochs it was stored
+// under: those are the entry's, and they go with the entry.
 type ResultStoreMarker struct {
 	ObjectID      string `json:"object_id"`
 	Operation     string `json:"operation"`
@@ -172,8 +175,8 @@ func appendKeyPart(key []byte, value []byte) []byte {
 // void — the double execution the void exists to prevent.
 var ErrVoidStands = errors.New("a committed void stands for this reservation: the result store's write is refused")
 
-// errStoreFileMayStand is the write's AMBIGUOUS outcome, beside its two others
-// (a known failure, and success): the file's rename committed before the
+// errStoreFileMayStand is the write's AMBIGUOUS outcome, on either file's
+// write: the file's (the marker's or the entry's) rename committed before the
 // failure, so the file may stand on disk — a durable record of a verified
 // result whose operation was refused. It is not a known failure the caller may
 // clean up: deleting a file that may stand would lose the fact the void's
@@ -207,12 +210,17 @@ func (state *FileState) standVoided(nonce string) {
 // StoreResult persists one verified, non-secret result beside the journal, under
 // the journal's lock, with the high-water sidecar's durability discipline: a
 // temporary file, an fsync of it, a rename over the file's name, and an fsync of
-// the directory. It is a required durability step for the operation it belongs
-// to: the caller refuses the operation when this does not succeed, and the
-// refusal zeroes the result. The write has three outcomes: a known failure
-// (nothing was renamed — no entry, no marker), an ambiguous one (a rename
-// committed before the failure — the entry may stand, errStoreFileMayStand),
-// and success.
+// the directory. The created marker commits first — the entry's own write
+// proceeds only once the marker is durable. It is a required durability step
+// for the operation it belongs to: the caller refuses the operation when this
+// does not succeed, and the refusal zeroes the result. The write's outcomes:
+// a known failure of the marker's write (nothing was renamed) records nothing;
+// an ambiguous one of it (the marker's rename committed before the failure)
+// may leave the marker standing, with no entry attempted; a known failure of
+// the entry's write (nothing was renamed) leaves the marker standing with no
+// entry, and nothing is removed; an ambiguous one of it (the entry's rename
+// committed before the failure, errStoreFileMayStand) may leave the marker
+// beside the entry; and success leaves both standing.
 //
 // THE WRITE IS A CONDITIONAL COMMIT ON THE RESERVATION'S STATE RECORD. The
 // journal's exclusive lock is held by the daemon for the process lifetime from
@@ -271,25 +279,32 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return fmt.Errorf("create result store: %w", err)
 	}
-	// THE ENTRY COMMITS FIRST, THE MARKER WITH IT. The marker outlives the
-	// entry's collection, so it is a file of its own beside the entry's; and a
-	// write that cannot record both records neither — a KNOWN failure removes
-	// the entry it committed a moment ago, so the refusal leaves no fact the
-	// void's guard would see, and the re-sign is digest-bound like every
-	// other. An AMBIGUOUS marker failure (the marker's rename committed before
-	// its failure) removes nothing: the marker may stand, and an entry beside
-	// a marker that may stand is a stored result, not a torn one.
-	if err := writeResultStoreFile(directory, key, encoded); err != nil {
+	// THE MARKER COMMITS FIRST, THE ENTRY ONLY ONCE THE MARKER IS DURABLE. The
+	// marker outlives the entry's collection, so it is a file of its own beside
+	// the entry's, and it commits with the write's full durability discipline —
+	// a temporary file, an fsync, a rename, a directory fsync — before the
+	// entry is attempted at all. The outcomes, in the order the writes happen:
+	// a KNOWN marker failure (nothing was renamed) records nothing, and the
+	// entry is never attempted; an AMBIGUOUS marker failure (the marker's
+	// rename committed before its failure) may leave the marker standing, and
+	// the entry is never attempted; a KNOWN entry failure (nothing was renamed)
+	// leaves the marker standing with no entry — the marker is not removed:
+	// a marker without an entry is a refused write's leftover, the fact the
+	// void's guard and the trail check read, fail-closed, and the re-sign is
+	// digest-bound like every other; an AMBIGUOUS entry failure (the entry's
+	// rename committed before its failure) may leave the marker beside the
+	// entry, and nothing is removed.
+	if err := writeResultStoreFile(directory, key+resultStoreMarkerSuffix, markerEncoded); err != nil {
+		// A failure of the marker's write stops the write here: the entry's own
+		// write is attempted only once the marker is durable, and this one is
+		// not — whatever the marker's face, the entry is never recorded.
 		return err
 	}
-	if err := writeResultStoreFile(directory, key+resultStoreMarkerSuffix, markerEncoded); err != nil {
-		if !errors.Is(err, errStoreFileMayStand) {
-			// Best effort: a crash here, or a remove that fails, leaves the entry
-			// without its marker — a state that stands, because the entry is the
-			// fact the guard reads until collection, and the marker's job begins
-			// after it.
-			os.Remove(filepath.Join(directory, key))
-		}
+	if err := writeResultStoreFile(directory, key, encoded); err != nil {
+		// THE MARKER STAYS, ON EVERY FAILURE OF THE ENTRY'S WRITE: a marker
+		// without an entry is a refused write's leftover — fail-closed, the
+		// fact that blocks a void — and removing it would be cleaning up a
+		// durable record the void's guard and the trail check read.
 		return err
 	}
 	return nil
@@ -301,8 +316,10 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 // durable: a crash at any point leaves either the old file or the new one,
 // never a torn file. Its failures have two faces: a known one (nothing was
 // renamed) and the ambiguous one (the rename committed, the directory did not
-// sync, errStoreFileMayStand), and the caller treats them differently — a
-// known failure may be cleaned up, and an ambiguous one may not.
+// sync, errStoreFileMayStand), and the caller treats them by which file's write
+// they are on: a failure of the marker's write stops the write before the
+// entry is attempted, and a failure of the entry's write leaves the marker
+// standing — on either face, nothing is removed.
 func writeResultStoreFile(directory, name string, encoded []byte) error {
 	temporary := filepath.Join(directory, name+".tmp")
 	if err := os.WriteFile(temporary, encoded, 0o600); err != nil {

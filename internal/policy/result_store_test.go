@@ -155,32 +155,46 @@ func TestAnEmptyResultWritesNoEntry(t *testing.T) {
 	}
 }
 
-// A WRITE THAT CANNOT COMMIT LEAVES NO ENTRY: the rename is the commit, and a store
-// that half-wrote an entry would be a store that lies.
-func TestAFailedWriteLeavesNoEntry(t *testing.T) {
+// A KNOWN FAILURE OF THE ENTRY'S WRITE LEAVES THE MARKER STANDING, WITH NO
+// ENTRY: the marker committed first, and the entry's rename cannot — a
+// directory stands at the entry's name, a known failure, nothing was renamed.
+// The marker is not removed: a marker without an entry is a refused write's
+// leftover, the fact the void's guard and the trail check read, fail-closed.
+// The operation is refused and its result zeroed either way; this is only
+// about what is on the journal's disk.
+func TestAKnownEntryFailureLeavesTheMarkerStanding(t *testing.T) {
 	state := openState(t)
 	entry := storeEntryFixture()
 	key := resultStoreKey(entry.ResultStoreMarker)
 	if err := os.MkdirAll(filepath.Join(state.path+resultStoreSuffix, key), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.StoreResult(context.Background(), entry); err == nil {
-		t.Fatal("the write committed over a directory at the entry's name")
+	err := state.StoreResult(context.Background(), entry)
+	if err == nil || errors.Is(err, errStoreFileMayStand) {
+		t.Fatalf("StoreResult = %v: the entry's rename cannot commit over a directory — a known failure", err)
 	}
+	// THE MARKER STANDS, BESIDE NO ENTRY: it committed before the entry's
+	// write was attempted, and a failure of the entry's write does not remove
+	// it — the leftover that blocks a void.
+	marker, err := state.ReadResultStoreMarker(entry)
+	if err != nil {
+		t.Fatalf("the marker did not stand beside no entry: %v", err)
+	}
+	if marker.Nonce != entry.Nonce || marker.PayloadSHA256 != entry.PayloadSHA256 || !marker.ExpiresAt.Equal(entry.ExpiresAt) {
+		t.Fatalf("marker = %#v, want the entry's key facts — the marker stands beside no entry", marker)
+	}
+	// No entry: nothing was renamed.
 	if _, err := state.ReadResultStoreEntry(entry); err == nil {
 		t.Fatal("a failed write left an entry to be read back")
 	}
-	if _, err := state.ReadResultStoreMarker(entry); err == nil {
-		t.Fatal("a failed write left a marker to be read back")
-	}
+	// The store holds exactly the obstructing directory and the marker that
+	// stands beside it: no torn file, no cleanup.
 	names, err := os.ReadDir(state.path + resultStoreSuffix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range names {
-		if name.Name() != key {
-			t.Fatalf("a failed write left %q in the store", name.Name())
-		}
+	if len(names) != 2 || !names[0].IsDir() || names[0].Name() != key || names[1].Name() != key+resultStoreMarkerSuffix {
+		t.Fatalf("the store holds %v, want the directory at the entry's name and the marker beside it", names)
 	}
 }
 
@@ -354,12 +368,15 @@ func TestAVoidedReservationRefusesTheStoreWrite(t *testing.T) {
 	}
 }
 
-// THE WRITE'S AMBIGUOUS OUTCOME: a failure after the rename committed is not a
-// known failure — the entry may stand on disk, and it is not cleaned up. The
-// operation the write belongs to is refused either way; this is only about what
-// may be on the journal's disk. The sync fails before any rename of the entry
-// can be undone, so the entry's file stands under its key.
-func TestAnAmbiguousFailureLeavesTheCommittedEntry(t *testing.T) {
+// THE WRITE'S AMBIGUOUS OUTCOME, ON THE MARKER'S OWN WRITE: a failure after
+// the rename committed is not a known failure — the marker may stand on disk,
+// and it is not cleaned up. The operation the write belongs to is refused
+// either way; this is only about what may be on the journal's disk. The sync
+// fails on the marker's own directory — its rename has committed, its write
+// failed — so the marker's file stands under its key, and the entry's own
+// write is never attempted: it proceeds only once the marker is durable, and
+// this one is not.
+func TestAnAmbiguousMarkerFailureLeavesTheMarker(t *testing.T) {
 	state := openState(t)
 	entry := storeEntryFixture()
 	original := syncResultStoreDirectory
@@ -367,64 +384,83 @@ func TestAnAmbiguousFailureLeavesTheCommittedEntry(t *testing.T) {
 	t.Cleanup(func() { syncResultStoreDirectory = original })
 	err := state.StoreResult(context.Background(), entry)
 	if err == nil || !errors.Is(err, errStoreFileMayStand) {
-		t.Fatalf("StoreResult = %v, want the ambiguous outcome: the rename committed before the failure", err)
+		t.Fatalf("StoreResult = %v, want the ambiguous outcome: the marker's rename committed before the failure", err)
 	}
-	// THE COMMITTED ENTRY STANDS: the rename is the commit, and an ambiguous
-	// failure is not a known failure the write may clean up.
-	if _, err := state.ReadResultStoreEntry(entry); err != nil {
-		t.Fatalf("the committed entry was lost with the ambiguous failure: %v", err)
+	// THE MARKER MAY STAND: the rename is the commit, and an ambiguous failure
+	// is not a known failure the write may clean up.
+	if _, err := state.ReadResultStoreMarker(entry); err != nil {
+		t.Fatalf("the committed marker was lost with the ambiguous failure: %v", err)
 	}
-	// The marker was never attempted: the refusal is the entry's own sync.
-	if _, err := state.ReadResultStoreMarker(entry); err == nil {
-		t.Fatal("a marker stood for an entry whose write failed before the marker was recorded")
+	// No entry: its write is attempted only once the marker is durable.
+	if _, err := state.ReadResultStoreEntry(entry); err == nil {
+		t.Fatal("an entry stood for a write whose marker failed: the entry's write is never attempted")
 	}
 }
 
-// A KNOWN MARKER FAILURE LEAVES NEITHER: the entry committed, the marker's
-// rename cannot (a directory stands at its name — a known failure, no rename),
-// and the write removes the entry it committed a moment ago, so the refusal
-// records neither and the void's guard sees no fact.
-func TestAKnownMarkerFailureRemovesTheCommittedEntry(t *testing.T) {
+// A KNOWN FAILURE OF THE MARKER'S WRITE LEAVES NOTHING: the marker's rename
+// cannot commit (a directory stands at the marker's name — a known failure,
+// nothing was renamed), and the entry's own write is never attempted — it
+// proceeds only once the marker is durable. The refusal records no fact the
+// void's guard would see, and the re-sign is digest-bound like every other.
+func TestAKnownMarkerFailureLeavesNothing(t *testing.T) {
 	state := openState(t)
 	entry := storeEntryFixture()
 	key := resultStoreKey(entry.ResultStoreMarker)
 	if err := os.MkdirAll(filepath.Join(state.path+resultStoreSuffix, key+resultStoreMarkerSuffix), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.StoreResult(context.Background(), entry); err == nil {
-		t.Fatal("the write committed its marker over a directory at the marker's name")
+	err := state.StoreResult(context.Background(), entry)
+	if err == nil || errors.Is(err, errStoreFileMayStand) {
+		t.Fatalf("StoreResult = %v: the marker's rename cannot commit over a directory — a known failure", err)
 	}
+	// NOTHING STANDS: the marker's rename failed, and the entry's write was
+	// never attempted.
 	if _, err := state.ReadResultStoreEntry(entry); err == nil {
-		t.Fatal("a known marker failure left the committed entry behind: a refused write records neither")
+		t.Fatal("a known marker failure left an entry to be read back: the entry's write is never attempted")
 	}
 	if _, err := state.ReadResultStoreMarker(entry); err == nil {
 		t.Fatal("a known marker failure left a marker to be read back")
 	}
+	// The store holds only the obstructing directory: no torn file, no cleanup.
+	names, err := os.ReadDir(state.path + resultStoreSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 1 || !names[0].IsDir() || names[0].Name() != key+resultStoreMarkerSuffix {
+		t.Fatalf("the store holds %v, want only the directory at the marker's name", names)
+	}
 }
 
-// AN AMBIGUOUS MARKER FAILURE LEAVES THE ENTRY AND THE MARKER: the marker's
-// rename committed before its failure, so the marker may stand — the refusal
-// removes nothing, and an entry beside a marker that may stand is a stored
-// result, the fact that stands.
-func TestAnAmbiguousMarkerFailureLeavesTheEntryAndTheMarker(t *testing.T) {
+// AN AMBIGUOUS FAILURE OF THE ENTRY'S WRITE LEAVES THE MARKER BESIDE THE
+// ENTRY THAT MAY STAND: the marker is durable, and the entry's rename
+// committed before its failure (the marker's directory sync stands, the
+// entry's does not) — so both may stand on disk, and nothing is cleaned up:
+// deleting a file that may stand would lose a durable record of a verified
+// result. The operation is refused and its result zeroed either way; this is
+// only about what may be on the journal's disk.
+func TestAnAmbiguousEntryFailureLeavesTheMarkerBesideTheEntry(t *testing.T) {
 	state := openState(t)
 	entry := storeEntryFixture()
 	original := syncResultStoreDirectory
 	syncResultStoreDirectory = func(name string, file *os.File) error {
 		if strings.HasSuffix(name, resultStoreMarkerSuffix) {
-			return errors.New("the disk is full")
+			return file.Sync()
 		}
-		return file.Sync()
+		return errors.New("the disk is full")
 	}
 	t.Cleanup(func() { syncResultStoreDirectory = original })
 	err := state.StoreResult(context.Background(), entry)
 	if err == nil || !errors.Is(err, errStoreFileMayStand) {
-		t.Fatalf("StoreResult = %v, want the ambiguous outcome at the marker's directory sync", err)
+		t.Fatalf("StoreResult = %v, want the ambiguous outcome at the entry's directory sync", err)
 	}
+	// THE ENTRY MAY STAND: the rename is the commit, and an ambiguous failure
+	// is not a known failure the write may clean up.
 	if _, err := state.ReadResultStoreEntry(entry); err != nil {
-		t.Fatalf("the entry was removed with an ambiguous marker failure: %v", err)
+		t.Fatalf("the committed entry was lost with the ambiguous failure: %v", err)
 	}
+	// THE MARKER STANDS WITH IT: its own write succeeded, and the entry's
+	// failure removes nothing.
 	if _, err := state.ReadResultStoreMarker(entry); err != nil {
-		t.Fatalf("the committed marker was lost with the ambiguous failure: %v", err)
+		t.Fatalf("the marker was removed with the entry's ambiguous failure: %v", err)
 	}
 }
