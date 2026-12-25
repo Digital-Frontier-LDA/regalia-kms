@@ -209,7 +209,10 @@ class Host:
                      "check_manifest": lambda *a, **k: self.man, "identity": lambda *a, **k: None,
                      "recheck_signing_key": lambda *a, **k: None, "signing_note": lambda *a, **k: None,
                      "approved_image": lambda *a, **k: (sealing.PEM, b"system key"),
-                     "enrol_etcd": mock.Mock(side_effect=AssertionError("a multi-node commit renders no etcd configuration"))}
+                     # the commit's last step, under the production schemas: a multi-node member ends with its own
+                     # half of etcd's files (enrol_etcd); the stand-in records the call and writes nothing of the
+                     # step's own (no TPM or systemd-creds here)
+                     "enrol_etcd": mock.Mock(name="enrol_etcd")}
         args = dict(run=self.run, out=io.StringIO(), first_beat=lambda config, bootstrap=False: (None, None),
                     as_sync=lambda config, chain: enrol.anchor_and_store(config, chain, run=self.run))
         boot = {"image": "image.efi", "record": "record.json", "initrd_pub": "initrd.pub", "system_pub": "system.pub",
@@ -297,8 +300,11 @@ class CutShort(Case):
 
     def test_after_every_single_change_and_the_same_commit_again(self):
         whole = Host(self)
-        whole.commit()
+        etcd = mock.Mock()
+        whole.commit(patches={"enrol_etcd": etcd})
         self.assertEqual(whole.names(), ALL)
+        self.assertEqual(etcd.call_count, 0, "a manifest before schema v4 carries no signing key for its members: its "
+                                           "commit makes no etcd files, as before the multi-node step")
         self.assertGreater(whole.changes, 15, "the changes are no longer seen")
         resumed = 0
         for n in range(1, whole.changes + 1):
@@ -365,6 +371,20 @@ class Order(Case):
                              "define_first_counter": lambda *a, **k: 0},
                     as_sync=lambda config, chain: (1, m.digest(host.man)), probe=lambda config: ([], []))
         self.assertEqual(seen, [ALL])
+
+    def test_under_v4_the_etcd_step_comes_after_the_anchor_the_heartbeat_and_the_boot_files(self):
+        """A whole multi-node commit ends with its member's etcd step: the stand-in sees the ESP as it stands when
+        it runs — every boot file is on it, and the anchor and the first heartbeat are done in the journal before it."""
+        host, at = Host(self), []
+        host.man = dict(host.man, schema=m.SCHEMA_V4)
+        host.commit(patches={"commit_owner_auth": lambda *a, **k: None, "_no_sync_process": lambda run: None,
+                             "define_anchors": lambda *a, **k: [],
+                             "define_first_counter": lambda *a, **k: 0,
+                             "enrol_etcd": mock.Mock(side_effect=lambda journal, *a, **k: at.append(
+                                 (host.names(), {s: journal.state(s) for s in ("anchor", "heartbeat_first")})))},
+                    as_sync=lambda config, chain: (1, m.digest(host.man)), probe=lambda config: ([], []))
+        self.assertEqual(at, [(ALL, dict.fromkeys(("anchor", "heartbeat_first"), "done"))],
+                         "the etcd step runs after the boot files, the anchor and the first heartbeat")
 
     def test_with_an_anchor_in_the_tpm_the_esp_waits_for_the_anchor_step(self):
         """A node in service: commit run again is refused by the anchor step before it touches the ESP the node boots from."""

@@ -263,10 +263,18 @@ class TheStep(Step):
         self.assertEqual(self.digests(), before)
         self.assertEqual((len(self.sealed), len(self.signed)), (1, 1))
 
-    def test_multi_node_is_refused_and_writes_nothing(self):
-        with self.assertRaisesRegex(enrol.Refused, "only under the single-node profile"):
-            self.step(manifest4(1, "", nodes4()))
-        self.assertEqual((self.there(), self.sealed, self.journal.state("etcd")), ([], [], None))
+    def test_a_multi_node_member_makes_its_half_of_the_files(self):
+        """Multi-node (docs/design/multi-node-etcd-enrolment.md): the sealed key and the certificate, the binding in the
+        journal; no bundle, no configuration (the whole of it: tests/test_baremetal_enrol_multinode_etcd.py)."""
+        man = manifest4(1, "", nodes4())
+        with self.replaces() as order:
+            self.step(man)
+        self.assertEqual(order, [CREDENTIAL, PEER])
+        self.assertEqual(self.there(), [CREDENTIAL, PEER])
+        done = self.journal.get("etcd")
+        self.assertEqual((done["state"], done["files"]), ("done", self.digests()))
+        self.assertEqual(set(done), {"state", "at", "files", "binding", "issued_at"}, "no bundle, no configuration, no render")
+        self.assertEqual(etcdconf.verify(man, done["binding"], self.read(PEER).decode())["node_id"], "a")
 
     def test_a_key_that_cannot_be_sealed_or_bound_leaves_nothing(self):
         def refuse(*a, **k):
@@ -370,6 +378,7 @@ class Renewed(Step):
             with self.assertRaisesRegex(membership.Refused, "older than the one rendered before"):
                 self.step(renew=True)
         self.assertEqual(self.digests(), before)
+        self.assertEqual(len(self.sealed), 1, "the render is refused before anything is sealed (the old order)")
 
 
 class TheCommand(Step):
