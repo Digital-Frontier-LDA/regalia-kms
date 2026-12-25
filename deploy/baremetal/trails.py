@@ -574,10 +574,49 @@ def _receipt_signed(receipt, keys, identity, stream):
     return False
 
 
+def _prune_hold(head_path):
+    """The shipper's prune hold, beside the head file: <head>.held, the same name the shipper
+    writes (cmd/regalia-audit-ship main.go, trailHoldPath writes it on a stop, and a
+    successful pass removes it; this check is the prune's side of that one rule). It stands
+    while the shipper stands stopped, and while it stands nothing is pruned: the stop leaves
+    the head file's receipts unverified against the collector's present position, and a
+    collector rolled back behind them no longer holds the lines the receipts name. Returns
+    (path, reason) when the prune waits — the reason is the shipper's, from the file when it
+    reads, and this check's own words when the file cannot be read, is not a regular file, or
+    cannot be checked at all: a hold that cannot be made certain of waits, since removing an
+    archive is not undone. Returns None when the check is made and no hold stands."""
+    hold_path = head_path + ".held"
+    try:
+        st = os.lstat(hold_path)
+    except FileNotFoundError:
+        return None
+    except OSError as failure:
+        return hold_path, "the hold file %s cannot be checked: %s" % (hold_path, failure)
+    if not stat.S_ISREG(st.st_mode):
+        return hold_path, "the hold file %s is not a regular file" % hold_path
+    try:
+        with open(hold_path, "rb") as f:
+            raw = f.read(4096)
+        record = json.loads(raw)
+        reason = record.get("reason") if isinstance(record, dict) else None
+        if not isinstance(reason, str) or not reason:
+            return hold_path, "the hold file %s names no reason" % hold_path
+    except (OSError, ValueError) as failure:
+        return hold_path, "the hold file %s cannot be read: %s" % (hold_path, failure)
+    return hold_path, reason
+
+
 def prune(path, head_path, trail, site, identity, keys):
     """Remove the archives the collector holds, oldest first, and only those (#288). The shipper's head
     file (cmd/regalia-audit-ship -head) names, for each archive, the collector's SIGNED RECEIPT for its
-    last line; nothing else in it is trusted but the line's time. An archive is removed only if:
+    last line; nothing else in it is trusted but the line's time. A hold file beside it — the shipper's
+    <head>.held, written the moment the shipper stands stopped (cmd/regalia-audit-ship's trailHoldPath,
+    the same name; _prune_hold is this check) — waits the whole prune, and is reported: the stop leaves
+    the receipts unverified against the collector's present position, and a collector rolled back behind
+    them no longer holds the lines, so the archives they name are the host's only copy. A hold that is not
+    a regular file, that cannot be read, or whose check fails waits the same way — refusing to prune is
+    always safe, and removing an archive is not undone — and the successful pass that removes the hold is
+    what resumes the prune. An archive is removed only if:
       * the trail is the registry's `trail`, and the receipt is for this host's stream (`identity`, the
         SHA-256 of its client certificate, and <site>.<trail>), so another stream's receipt is useless;
       * the receipt verifies under one of `keys` (receipt_keys);
@@ -598,6 +637,12 @@ def prune(path, head_path, trail, site, identity, keys):
     stream = "%s.%s" % (site, trail)
     if not STREAM.fullmatch(stream) or not re.fullmatch(r"[0-9a-f]{64}", identity):
         raise Refused("the stream %r or the identity is not one the collector keys" % stream)
+    held = _prune_hold(head_path)
+    if held is not None:
+        # The shipper stands stopped (its reason is in the file): nothing is removed while the
+        # hold stands, and the report is what the daily run's journal shows in place of a count.
+        print("HELD: %s: %s (nothing pruned)" % held, file=sys.stderr)
+        return 0
     with open(head_path, "rb") as f:
         head = json.loads(f.read(1 << 20))
     if not isinstance(head, dict) or head.get("identity") != identity:

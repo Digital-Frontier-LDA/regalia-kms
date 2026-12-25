@@ -9,8 +9,13 @@
 // exits 3, which the unit does not restart: the trail stays stopped until an operator acts, and a
 // manual start repeats the same check; a collector behind the mark goes on only from the position
 // the owner's signed step names (-owner-step, internal/audit/trail_recovery.go). A head file that
-// is present but not one this shipper wrote stops it the same way, and is kept, not healed. Any
-// other failure (the collector unreachable) is retried, and the backlog metric shows it.
+// is present but not one this shipper wrote stops it the same way, and is kept, not healed. A
+// stop writes a prune hold beside the head file (<head>.held, trailHoldPath), and the trail's
+// prune (deploy/baremetal/trails.py) removes nothing while it stands: the stop leaves the
+// head file's receipts unverified against the collector's present position, and a collector
+// rolled back behind them would leave the archives the host's only copy of the lines. A
+// successful pass removes the hold, and the prune resumes. Any other failure (the collector
+// unreachable) is retried, and the backlog metric shows it.
 package main
 
 import (
@@ -235,22 +240,35 @@ func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer, r
 				fmt.Fprintf(out, "regalia-audit-ship: the head file could not be written: %v\n", headErr)
 			}
 			// A successful pass ends the pending state, if there was one: the head file is
-			// rewritten under this certificate, and the record goes with it.
+			// rewritten under this certificate, and the record goes with it. It is also the pass
+			// the prune hold waited for: the hold goes with the record, and a failure never
+			// clears it, so the prune cannot run over a trail that is not shipping.
 			if o.head != "" {
 				if removeErr := os.Remove(handoverPendingRecordPath(o.head)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 					fmt.Fprintf(out, "regalia-audit-ship: the hand-over pending record could not be removed: %v\n", removeErr)
+				}
+				if removeErr := os.Remove(trailHoldPath(o.head)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					fmt.Fprintf(out, "regalia-audit-ship: the prune hold could not be removed: %v\n", removeErr)
 				}
 			}
 		}
 		// A trail the file no longer holds, a collector behind the trail's own mark, a head file
 		// that is not one this shipper wrote, and a pending record that is not, all stop the
 		// service (exit 3): the unit does not restart them, and the metric says the trail is
-		// stopped, whatever stopped it.
+		// stopped, whatever stopped it. Whatever stopped it, the stop writes the prune hold
+		// (trailHoldPath) before the exit: with the shipper stood down, the head file's
+		// receipts stand unverified against the collector's present position, and a collector
+		// rolled back behind them would leave the archives the host's only copy of the lines.
 		stopped := errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt) || errors.Is(err, errPendingRecordCorrupt)
 		if metricsErr := writeMetrics(o.metrics, o.trail, committed, total, stopped, err == nil); metricsErr != nil {
 			fmt.Fprintf(out, "regalia-audit-ship: the metrics file could not be written: %v\n", metricsErr)
 		}
 		if stopped {
+			if o.head != "" {
+				if holdErr := writeTrailHold(trailHoldPath(o.head), err.Error()); holdErr != nil {
+					fmt.Fprintf(out, "regalia-audit-ship: the prune hold could not be written: %v\n", holdErr)
+				}
+			}
 			return err
 		}
 		if err != nil {
@@ -553,6 +571,29 @@ func replaceFile(path string, body []byte) error {
 		return err
 	}
 	return os.Rename(temporary.Name(), path)
+}
+
+// trailHoldPath is the prune hold's place: beside the head file, in the shipper's own state
+// directory. The name is one rule, one place each side: deploy/baremetal/trails.py's prune
+// derives the same path (its _prune_hold is this hold's check), and removes nothing while the
+// file stands.
+func trailHoldPath(head string) string { return head + ".held" }
+
+// writeTrailHold stops the trail's prune for the duration of the shipper's stop, and keeps the
+// hold the way the head file and the pending record are kept (write, fsync, rename), so no
+// reader — the daily prune above all — sees half of it. The content names the reason (the
+// stop's error) and the time. It is cleared only by a successful pass, where the pending
+// record is removed: a stop writes it, a failure leaves it, and a success takes it.
+func writeTrailHold(path, reason string) error {
+	record := struct {
+		Reason string `json:"reason"`
+		Time   string `json:"time"`
+	}{Reason: reason, Time: time.Now().UTC().Format(time.RFC3339)}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	return replaceFile(path, encoded)
 }
 
 func saturatingBacklog(total, committed uint64) uint64 {

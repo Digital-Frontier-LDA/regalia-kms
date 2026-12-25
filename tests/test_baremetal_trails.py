@@ -520,6 +520,56 @@ class Rotation(Case):
         self.assertEqual(self.archives(), before)
         os.unlink(head)
 
+    def test_a_stopped_shippers_hold_waits_the_prune(self):
+        """The shipper's stop (a collector behind the trail's own mark, a file that no longer holds
+        what the collector committed, a head file it does not own, or a pending record it does not)
+        writes <head>.held beside the head file, and the daily prune removes nothing while it
+        stands: a collector rolled back behind the receipts no longer holds the lines, and the
+        archives they name are the host's only copy. The hold is reported, and the successful pass
+        that removes it resumes the prune. A hold the check cannot read waits the same way: refusing
+        to prune is always safe, and removing an archive is not undone."""
+        for i in range(12):
+            trails.append(self.path, {"event": "e", "i": i})
+        before = self.archives()
+        self.assertGreaterEqual(len(before), 2)
+        first = open(os.path.join(self.d, before[0]), "rb").read().count(b"\n")
+        head, _ = self.head(first)
+        hold = head + ".held"
+        try:
+            with open(hold, "w") as f:
+                json.dump({"reason": "the collector stands behind the trail's own mark",
+                           "time": "2026-02-11T00:00:00Z"}, f)
+            with unittest.mock.patch("sys.stderr") as stderr:
+                self.assertEqual(self.prune(head), 0)
+            self.assertEqual(self.archives(), before)
+            self.assertFalse(os.path.exists(self.path + ".pruned"))
+            self.assertIn("HELD", stderr.write.call_args_list[0][0][0])
+            self.assertIn("the collector stands behind the trail's own mark", stderr.write.call_args_list[0][0][0])
+            # a hold the check cannot make waits the same way: not a regular file, and not readable
+            os.unlink(hold)
+            os.mkdir(hold)
+            with unittest.mock.patch("sys.stderr") as stderr:
+                self.assertEqual(self.prune(head), 0)
+            self.assertEqual(self.archives(), before)
+            self.assertIn("not a regular file", stderr.write.call_args_list[0][0][0])
+            shutil.rmtree(hold)
+            with open(hold, "w") as f:
+                f.write("not a record")
+            with unittest.mock.patch("sys.stderr") as stderr:
+                self.assertEqual(self.prune(head), 0)
+            self.assertEqual(self.archives(), before)
+            self.assertIn("cannot be read", stderr.write.call_args_list[0][0][0])
+            os.unlink(hold)
+            # the hold gone: the prune goes on as before
+            self.assertEqual(self.prune(head), 1)
+            self.assertEqual(self.archives(), before[1:])
+        finally:
+            if os.path.isdir(hold):
+                shutil.rmtree(hold)
+            elif os.path.exists(hold):
+                os.unlink(hold)
+            os.unlink(head)
+
     def test_the_receipt_key_can_rotate_with_an_overlap(self):
         """#288 (regalia-kms-24): the pinned keys are a set. With old and new pinned, receipts by either
         hold; once the old is dropped, a receipt it signed is refused."""
