@@ -267,7 +267,10 @@ Each trail's shipper records, in its head file, the last line the collector conf
 marker says the same for the pruned lines). A collector that stands behind that record has lost lines it confirmed:
 it was rolled back, or replaced by an older copy. The shipper refuses to re-ship to it, raises an alarm at the
 collector, and stops: `regalia-audit-ship@<trail>` exits 3, which the unit does not restart, and a manual start
-repeats the same refusal. Only the owner lifts it, the way the daemon's journal does (4.3): one signed statement,
+repeats the same refusal. The stop also holds the trail's prune: the shipper writes a hold file beside its head
+file (`<head>.held`), and the daily prune (`regalia-audit-prune@<trail>.timer`, `trails.py prune`) removes
+nothing while the hold stands — the shipper's first successful pass removes the hold, and the prune resumes.
+Only the owner lifts it, the way the daemon's journal does (4.3): one signed statement,
 for one trail, one collector, one position and one hour. Nothing is dropped or rewritten: the re-ship sends every
 line after the named position, in order.
 
@@ -341,7 +344,9 @@ alarm log for what was recorded.
 membership chain. The statement is good for one hour, one trail and one position.
 
 1. **The shipper is already stopped** (it exits 3 and the unit does not restart it). Leave it stopped: starting it
-   again repeats the refusal.
+   again repeats the refusal. **Stop the trail's prune timer** (`systemctl stop regalia-audit-prune@<trail>.timer`)
+   while you act: the hold file covers the stops the shipper has seen, and a rollback before its next pass is not
+   among them (LIMITATIONS.md) — with the timer stopped, no prune runs while the recovery is open.
 2. **Write the request**, as the shipper's own user, through the trail's reader group. It sends no event:
 
        runuser -u regalia-audit-ship -g regalia-audit-ship -G regalia-audit-sync -- python3 -Es /usr/lib/regalia-kms/deploy/baremetal/trails.py exec-ship sync \
@@ -389,7 +394,8 @@ membership chain. The statement is good for one hour, one trail and one position
    replaced — remove the old request and choose a new signed-file name, or take fresh names for both. The shipper
    stays stopped until then.
 6. **Start the shipper:** `systemctl start regalia-audit-ship@sync`. Keep the signed file as the operator's record
-   of the authorization, and remove the request.
+   of the authorization, and remove the request. Its first successful pass removes the prune hold: **start the
+   prune timer again** (`systemctl start regalia-audit-prune@sync.timer`), and the prune resumes.
 
 ## 5. How to check a candidate service
 

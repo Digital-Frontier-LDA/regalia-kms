@@ -687,7 +687,11 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     shipper reports it unraised; the shipper's error and the collector's alarm log then say what was recorded.
     A step stays good for its hour while the trail's mark is unchanged, so a second rollback to the same
     position within the hour is covered by the same signed file, and leaves no further record than that; a recovery
-    that went on advanced the mark, and a step naming the older one is refused.
+    that went on advanced the mark, and a step naming the older one is refused. The stop writes a prune hold
+    beside the head file (`<head>.held`), and the daily prune removes nothing while it stands, so it cannot take
+    the host's only copy of the lines a rolled-back collector no longer holds; the shipper's first successful
+    pass removes the hold, and the prune resumes. A rollback the shipper has not yet seen (before its next pass)
+    is not covered by the hold: a prune that runs in that window still works from the receipts as they stand.
   - The trail shippers' zero position is the same answer for two states, and no endpoint of the contract tells
     them apart: a hand-over that has not happened (the collector knows nothing for the new certificate) and a
     hand-over that has, with the collector's stream for the site empty (it lost everything, or an empty stream
