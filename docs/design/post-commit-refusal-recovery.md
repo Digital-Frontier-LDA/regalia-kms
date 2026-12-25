@@ -39,7 +39,7 @@ But several refusal paths run **after** that commit, and none of them gives the 
 | P13 | the executor's timeout or cancel wins — waiting for a slot, or after the operation has run | `internal/executor/executor.go:50-52, 54-56, 73-77, 89-97` | same; the pre-operation checks win before the token is touched (no signature exists); if it wins after sign and verification both completed, a verified signature is zeroed (`coordinator.go:504`) | "allow"/"backend-failed" | 504 `DEADLINE_EXCEEDED` (retryable) or 504 `CANCELED` (not), `coordinator.go:730-733` |
 | P14 | the response id's random draw fails after the success is acknowledged and the final gate check has passed | `coordinator.go:558-562` | same, **plus a verified signature is zeroed** (`coordinator.go:560`) | "allow"/"authorized" + "allow"/"success" (acknowledged off-host); no refusal record | 500 `INTERNAL`, not retryable |
 | P15 | the HTTP response write fails after everything above has passed — the KMS considers the operation complete | `internal/api/handler.go:239-245` (the encode error is discarded; the result is zeroed at `handler.go:239`) | same, and nothing more | "allow"/"authorized" + "allow"/"success" (acknowledged off-host) | the caller sees a torn or empty response |
-| P16 | the result store's write fails after verification (a path (a) introduces, below) | inside the `runner.Run` callback, after the output is verified (chain: `coordinator.go:501`; `seal-envelope`: `coordinator.go:469`; the rest: `coordinator.go:484`) → `coordinator.go:504` | same, **plus the verified result is zeroed** (`coordinator.go:504`), and **the write's outcome decides what may stand** — the created marker is committed durably before the entry, so a known failure of the entry's write (nothing was renamed) leaves the marker standing with no entry, and an ambiguous one (the entry's rename committed before the failure, the directory could not be synced) always leaves the marker beside the entry that may stand: neither is cleaned up | "allow"/"authorized" + a bounded outcome of its own — no "success": the refusal precedes `coordinator.go:545` | 503 `BACKEND_UNAVAILABLE`, retryable (`coordinator.go:534-535, 735`) |
+| P16 | the result store's write fails after verification (a path (a) introduces, below) | inside the `runner.Run` callback, after the output is verified (chain: `coordinator.go:501`; `seal-envelope`: `coordinator.go:469`; the rest: `coordinator.go:484`) → `coordinator.go:504` | same, **plus the verified result is zeroed** (`coordinator.go:504`), and **the write's outcome decides what may stand** — the write is three durable steps (each a temp file, `fsync`, rename, directory sync): the marker in state "pending" (the key facts, nothing of the result), the entry, and the marker re-written in state "created"; a known failure of the "pending" write records neither, an ambiguous "pending" write may leave a "pending" marker standing, a known failure of the entry's write (nothing was renamed) leaves a "pending" standing with no entry, an ambiguous entry write leaves a "pending" beside the entry that may stand, and a failure of the "created" re-write is an ambiguous success with the entry standing: none is cleaned up (the states, and their release and void answers, are in the on-disk states table below) | "allow"/"authorized" + a bounded outcome of its own — no "success": the refusal precedes `coordinator.go:545` | 503 `BACKEND_UNAVAILABLE`, retryable (`coordinator.go:534-535, 735`) |
 
 P1 is the collector path: every allowed operation needs its "authorized" record acknowledged before
 the token is used (`coordinator.go:457-462`), and the record is written after the reservation, so a
@@ -150,13 +150,16 @@ hand (`coordinator.go:484`) — the result is persisted durably, keyed by the co
 and the entry records the two epoch facts in force at the commit: the reservation's fencing epoch
 (`policy.go:175-180`, stamped from the site's lease at `main.go:381-383`) and the operational-state
 state epoch the serving lease names (`gate.go:25-31`). The write records with the entry a
-**created marker** — durable, non-secret, the entry's key facts and nothing of the result — that
+**two-state marker** — durable, non-secret, the entry's key facts and nothing of the result. On
+one node the write is three durable steps, each a temp file, `fsync`, rename, directory sync:
+first the marker is written in state **"pending"**; the entry's own write proceeds only once
+the "pending" marker is durable; and only then is the marker re-written in state **"created"**
+— the write is a success only when the "created" marker is durable. The "created" marker
 outlives the entry's collection: the void guard (below) and the trail check read it for a
-reservation whose entry has been collected, so a result's existence does not end with its bytes.
-The marker is committed **first** — a temp file, `fsync`, rename, directory sync — and the
-entry's own write proceeds only once the marker is durable, so the entry and its created marker
-stand or fall together, and a marker standing with no entry is always a refused write's
-leftover, never a result in flight. The write lands before the runner's third
+reservation whose entry has been collected, so a result's existence does not end with its
+bytes. A "pending" marker with no entry is a refused or crashed write's leftover — its result
+was never durably stored, and it is never a result in flight — and it may be removed when the
+reservation is voided or expires. The write lands before the runner's third
 check (`admission.go:914-916`), before `Execute` records "success" (`coordinator.go:545`), before
 the response id draw (`coordinator.go:558`) and before the response write (`handler.go:242`). That
 is what makes P4, P8, P9, the third check of P12, the after-verification sub-case of P13, P14 and
@@ -166,19 +169,33 @@ itself are named now, because each is a new post-commit path: **only non-empty o
 persisted** — an operation that reports success and produces nothing (P7, `coordinator.go:537-544`)
 leaves no entry and no marker, exactly as it leaves no deliverable result; and **the write is a
 required durability step whose outcomes decide what may stand** — success leaves the entry and
-its marker standing; a **known failure of the entry's write** (nothing was renamed) leaves the
-marker standing with no entry — the refused write's leftover, which blocks a void (fail-closed:
-the client re-issues, the spend stays spent) and which the trail check reads as "result
-created"; and an **ambiguous one** (the entry's rename committed before the failure, the
-directory could not be synced) always leaves the marker beside the entry that may stand, and it
-is not cleaned up — the entry, where it stands, is the durable record of a verified result, and
-the marker is the fact the void's guard and the trail check read. A failure of the marker's own
-write is refused the same way, and in its known-failure form (nothing was renamed) records
-neither, because the entry's write is never attempted. Every failure or ambiguous outcome
-refuses the operation with a retryable 503
+its "created" marker standing; a **known failure of the "pending" write** (nothing was renamed)
+records neither, because the entry's write is never attempted; an **ambiguous "pending" write**
+(the marker's rename committed before the failure, the directory could not be synced) may leave
+a "pending" marker standing with no entry; a **known failure of the entry's write** (nothing was
+renamed) leaves a "pending" marker standing with no entry; an **ambiguous entry write** (the
+entry's rename committed before the failure, the directory could not be synced) leaves a
+"pending" marker beside the entry that may stand; and a **failure of the "created" re-write**
+is an ambiguous success — the entry stands, and a "pending" marker stands beside it. None is
+cleaned up, and the entry, where it stands, is the durable record of a verified result. Each
+failure or ambiguous outcome refuses the operation the same way — a retryable 503
 `BACKEND_UNAVAILABLE` (`coordinator.go:534-535`, `735`), zeroes the result with the refusal
 (`coordinator.go:504`) and stores no "success" (P16, in the table above); nothing is handed back
-in either. Storing is not publishing: an entry is never served
+in either.
+
+**The on-disk states, one node.** The write's steps leave exactly one of five states on disk,
+and each has fixed release and void answers (the void's check runs with the daemon stopped, so
+no write is in flight when it looks):
+
+| On-disk state | May it be released? | May it be voided, daemon stopped? | Recovery on the next open or retry |
+|---|---|---|---|
+| no marker, no entry | no — there is no entry | yes — nothing stands for the reservation (the voidable paths: P1–P3, P5, P6, P7, P10, P11, the empty-output sub-cases, P8's failed-local-write sub-case, P16's record-neither sub-cases) | nothing is stored; a void frees the spend and the identical retry signs fresh; without a void the client's remedy is the path's own (re-issue, re-anchor) |
+| "pending" marker, no entry | no — there is no entry | yes — the voidable leftover of a refused or crashed write, whose result was never durably stored; the void removes it | the void frees the nonce, the sequence slot and the quota, and the identical retry signs fresh — for a Cosmos sign the account is un-wedged, because the re-issue the former fail-closed answer gave — a fresh nonce at the same sequence — was refused as a sequence error (this page's lines 72-75: `state.go:372-374` → 403 `DENIED`, rule `sequence`), and a retry at the next sequence lands nothing (COSMOS-SUPPORT.md:225-232); the reservation's expiry may remove the leftover without a void |
+| "pending" marker, entry | yes, **only after a durability step succeeds** — the directory synced again and the marker re-written to "created" (durably the same way); a failure of the step refuses the release (a 503-like refusal), nothing durable changes, and the retry tries again | no — the standing entry blocks it | the release's durability step lands the state on the "created" + entry row and the release delivers; a failed step changes nothing, and the standing entry stays releasable |
+| "created" marker, entry | yes — the normal release (gate, epochs, match key, audited event, below) | no — the entry and the "created" marker block it | the re-ask returns the stored result |
+| "created" marker, no entry (the entry collected) | no — the entry's bytes are gone | no — the "created" marker stands | nothing is delivered; the trail check reads the marker as "result created" for the reservation, so a release beside it stands unflagged |
+
+Storing is not publishing: an entry is never served
 directly, every delivery is a fresh release through the checks below, and a release while the gate
 is closed changes nothing durable. **The write is a conditional commit on the reservation's state
 record.** The executor's timeout does not end the operation's goroutine (`executor.go:63-84`): a
@@ -187,9 +204,9 @@ void has committed for its reservation — a stored result beside a void is the 
 the void exists to prevent. So the write and the void are serialized on the record, and the write
 fails — no entry, no marker, the output zeroed with the refusal — where the record carries a
 void (on three nodes, or a state version above the write's). That refusal is the one guaranteed
-sub-case, beside the known failure of the marker's own write, in which the write records
-neither: the re-check that refuses it (below, under `FileState.mu`) runs before the marker is
-written, and the three-node transaction that fails commits nothing. The zeroing is the
+sub-case, beside the known failure of the marker's "pending" write, in which the write records
+neither: the re-check that refuses it (below, under `FileState.mu`) runs before the "pending"
+marker is written, and the three-node transaction that fails commits nothing. The zeroing is the
 coordinator's own (`coordinator.go:504`) where the refusal reached it;
 where the executor's timeout won before the operation's goroutine finished
 (`executor.go:82-85`), the coordinator's zeroing ran while `output` was still nil, and the late
@@ -251,8 +268,9 @@ result was committed under. The release is audited as its own event — a new
 request id, a new outcome, referencing the original request id and journal event — and on every
 path that never wrote a durable "success" (P4, the third check of P12, the after-verification
 sub-case of P13, and P8 in the sub-case in which its "success" record's own local write failed,
-`audit.go:413-418`; and P16 in the sub-case in which its write left the entry standing, whose
-refusal precedes `coordinator.go:545` and so never wrote a durable "success" either) the release
+`audit.go:413-418`; and P16 in the sub-cases in which its write left the entry standing — after
+the release's durability step, above — whose refusal precedes `coordinator.go:545` and so never
+wrote a durable "success" either) the release
 record is written with the collector's acknowledgement required
 (`requireRemote`, the parameter of the error-returning record at `coordinator.go:636` — the
 release does not use `recordOrCount`, `coordinator.go:590`, which counts a failed write and
@@ -265,7 +283,8 @@ their non-empty-output sub-cases (only non-empty output is persisted, above), P8
 P15 in the sub-cases in which the entry stands for them — which is every sub-case for each:
 empty output never reaches them, because P7 (`coordinator.go:537-544`) intercepts it as 500
 `INTERNAL` "empty-output" before the "success" record at `coordinator.go:545` — and P16 in the
-sub-case in which its write left the entry standing, and the case where the answer was lost in
+sub-cases in which its write left the entry standing (after the release's durability step,
+above), and the case where the answer was lost in
 flight — P15 by mechanism: the KMS succeeded
 and the client saw nothing, and the re-ask finds the stored result. It does **not** cover P1–P3,
 P5, P6, P7, P10, P11, P16 in the sub-cases in which its write left no entry standing, or the
@@ -294,8 +313,10 @@ a release is refused once the reservation's `ExpiresAt` has passed — the entry
 the match key — and once the re-asked request fails its own freshness (`policy.go:437-438`); the
 request's life itself is capped (`internal/opstate/verify.go:31`, 900 s); and in the shared-state
 form the entry's bytes are collected the way the nonce key already is — at `ExpiresAt` plus the
-skew (`internal/opstate/reserve.go:108`) — while the entry's created marker outlives the
-collection and stands until the reservation's audit trail ends. "No expiry" would let an expired request be replayed
+skew (`internal/opstate/reserve.go:108`) — while the entry's "created" marker outlives the
+collection and stands until the reservation's audit trail ends; a "pending" marker with no
+entry is a refused or crashed write's leftover, and it may be removed when the reservation is
+voided or expires — it never outlives either. "No expiry" would let an expired request be replayed
 indefinitely and would outlive etcd's garbage collection; a bounded window that ends *before*
 the client re-asks is the second failure mode, and it is what `ExpiresAt` itself already is —
 so the contract re-uses it rather than adding a second clock. The exact collection margin
@@ -304,16 +325,22 @@ so the contract re-uses it rather than adding a second clock. The exact collecti
 **What the auditor sees.** One token use per reservation, always. The original trail stands
 unchanged ("authorized" → "success" / "not-admitted"), and the release is a new, named event
 referencing the original request id — "one intent, one signature, N deliveries" is visible and
-countable. A release event with no matching acknowledged-or-durable "success" **and no stored
-verified result or created marker** for its reservation is a contradiction the trail check flags:
-the escape clauses are the refusal trails that leave no success record — P4's ends
+countable. A release needs a "success", or a "created" marker, or a stored entry — a release
+event with no matching acknowledged-or-durable "success", **no stored verified result, and no
+"created" marker** for its reservation is a contradiction the trail check flags, and a
+"pending" marker alone never justifies a release: the escape clauses are the refusal trails that
+leave no success record — P4's ends
 "not-admitted", the P12-third-check and P13-after-verification trails end "backend-failed"
 (`coordinator.go:520` matches only `admission.ErrNotAdmitted`), and P16's ambiguous-release
-trail ends in the write's own bounded outcome — yet each releases its stored result, and the
-created marker is what keeps a legitimate P4 release unflagged once its entry has been
-collected; and a marker standing with no entry, a refused write's leftover, the trail check
-reads as "result created" for the reservation — it blocks a void (the (b) guard) and can never
-be released (there is no entry), so nothing follows it that the trail would have to explain.
+trail ends in the write's own bounded outcome — yet each releases its stored result (its
+durability step re-writing the marker to "created" first, above), and the "created" marker is
+what keeps a legitimate P4 release unflagged once its entry has been collected; and a
+"created" marker standing with no entry, a collected entry's leftover, the trail check
+reads as "result created" for the reservation; a "pending" marker standing with no entry, a
+refused or crashed write's leftover, is the voidable form (the (b) guard, the table above):
+nothing can be released beside it (there is no entry, and a "pending" marker alone never
+justifies a release), so only a void — which removes it — or the reservation's expiry follows
+it, and nothing the trail would have to explain.
 
 **Single node vs three nodes.** Single node: the store sits on the same disk as the policy
 journal, with the same durability discipline (an append-only, hash-chained or marked file opened
@@ -327,7 +354,9 @@ the store must sit in the shared state, next to where the reservations live — 
 node's journal is its own (`main.go:317`, one file per host), a retry that reaches a node that
 never signed finds neither the reservation nor the result, and the answer would differ by node.
 The shared state holds operational state only and no secret (FENCING.md:52), which is exactly
-the exclusion above. The contract is only as correct as the shared-state wiring
+the exclusion above. On three nodes one transaction writes the entry and the "created" marker
+together — there is no "pending" state there (slice 6, below). The contract is only as correct
+as the shared-state wiring
 (`opstate/reserve.go:53`); the client re-sends the same bytes to any serving node, and every node
 must answer identically. That coupling is the reason this contract is decided together with the
 three-node recovery, below.
@@ -356,18 +385,21 @@ stands, so a late write from a sign whose timeout won (`executor.go:63-84`) cann
 the void — and the following invariants stand above the rest:
 
 > **A void is refused if any of these exists for the reservation: a durable "success" audit
-> event, a durable "release" audit event, an entry in the result store, or the entry's created
-> marker — which outlives the entry's collection and, in the (a) write order (marker committed
-> first), stands even where no entry was ever written.** On one node the local audit journal and
+> event, a durable "release" audit event, an entry in the result store, or a "created" marker —
+> which outlives the entry's collection.** The check runs with the daemon stopped, so no write
+> is in flight, and it **permits** the void when only a "pending" marker stands with no entry —
+> the (a) write's two-state marker (above): that is a refused or crashed write whose result was
+> never durably stored, so nothing can be released (there is no entry), and freeing the spend
+> cannot sign twice; the void removes the leftover. On one node the local audit journal and
 > the local store are the authority: if the "success" the coordinator attempted at
 > `coordinator.go:545` was written and synced (`internal/audit/audit.go:413-418`), the void is
 > refused, whatever the collector says; a durable "release" (the (a) event), a store entry, or
-> the created marker, refuses it the same way — the "release" guards the case where a
+> a "created" marker, refuses it the same way — the "release" guards the case where a
 > P4/P12-third-check/P13-after-verification result was released and its entry later collected,
-> and the created marker guards that same case where the result was never released (a P4 holds
-> no "success" and no "release", and once collection removes its entry the marker is the
-> fact that stands), and it stands beside no entry at all in a refused write's leftover, the
-> state the trail check reads as "result created"; and the store entry is what P4,
+> and the "created" marker guards that same case where the result was never released (a P4
+> holds no "success" and no "release", and once collection removes its entry the marker is the
+> fact that stands); a "pending" marker standing with no entry — a refused or crashed write's
+> leftover — is not a refusal fact; and the store entry is what P4,
 > P12-third-check and P13-after-verification
 > leave behind (they are refused before the "success" record is attempted), and what P8 leaves
 > behind when that record was never durable. The `.shipped` mark is not evidence in either direction:
@@ -380,25 +412,30 @@ the void — and the following invariants stand above the rest:
 > ledger by construction, not by accident. The rule also covers the store's own failure: when the
 > write fails, the operation is refused (P16) before the "success" record and before any
 > response, the result is zeroed with the refusal, and the outcome decides what the void sees.
-> The marker is committed first, so every outcome after the conditional-commit check carries it:
-> a known failure of the entry's write (nothing was renamed) leaves the marker standing with no
-> entry, and an ambiguous one (the entry's rename committed before the failure, the directory
-> could not be synced) leaves the marker beside the entry that may stand. Both refuse the void —
-> fail-closed: a void beside a stored result that may stand is the double-signature the void
-> exists to prevent, and a void beside a marker that stands beside no entry is refused on the
-> same ground — the marker is a refusal fact — and the standing entry, where it stands, stays
-> releasable, so the remedy there is the release, not a re-sign beside it; where no entry stands
-> there is no release either, and the client's remedy is re-issue, with the spend still spent.
-> That is the right answer, not a gap:
-> nothing left the host either way (the refusal precedes the response write, `handler.go:242`),
-> and in the no-entry form nothing was ever committed, so nothing can be signed twice. The P16
-> outcomes that store nothing — no "success", no "release", no store entry and no created
-> marker — are the conditional-commit refusal (the re-check that refuses the write runs before
-> the marker is written: on one node under `FileState.mu`, on three nodes the transaction that
-> fails commits nothing) and the known failure of the marker's own write (the entry's write is
-> never attempted); the void is not refused on either, and the re-sign is digest-bound like
-> every other — and where a void already stands for the reservation, the at-most-one-void rule
-> ends the story.
+> The write's three steps (the "pending" marker, the entry, the "created" re-write, above)
+> leave one of the five on-disk states in the table above: a standing entry — the ambiguous
+> entry write whose entry stood, or the "created" re-write's failure, an ambiguous success —
+> refuses the void in either form: a void beside a stored result that stands is the
+> double-signature the void exists to prevent, and the standing entry stays releasable, so the
+> remedy there is the release — which does the durability step first (the directory synced
+> again, the marker re-written to "created"), above — not a re-sign beside it; a "pending"
+> marker standing with no entry — the "pending" write's ambiguous failure, the entry's known
+> failure, or an ambiguous entry write whose entry did not stand — **permits** the void: the
+> result was never durably stored, nothing can be released (there is no entry), and freeing the
+> spend cannot sign twice; the void removes the leftover, frees the nonce, the sequence slot
+> and the quota, and the identical retry signs fresh — for a Cosmos sign that is what un-wedges
+> the account the former fail-closed answer left wedged, because a re-issue at the same
+> sequence is refused as a sequence error (the problem section above, lines 72-75) and a retry
+> at the next sequence lands nothing (COSMOS-SUPPORT.md:225-232). That is the right answer,
+> not a gap: nothing left the host either way (the refusal precedes the response write,
+> `handler.go:242`), and in the no-entry form nothing was ever committed, so nothing can be
+> signed twice. The P16 outcomes that store nothing — no "success", no "release", no store
+> entry and no "created" marker — are the conditional-commit refusal (the re-check that
+> refuses the write runs before the marker is written: on one node under `FileState.mu`, on
+> three nodes the transaction that fails commits nothing) and the known failure of the
+> marker's "pending" write (the entry's write is never attempted); the void is not refused on
+> either, and the re-sign is digest-bound like every other — and where a void already stands
+> for the reservation, the at-most-one-void rule ends the story.
 > Fail-closed either way: a signature that may have
 > left the host is always one a durable "success" covers — the "success" record at
 > `coordinator.go:545` precedes the response write, and a record that is acknowledged is one that
@@ -410,7 +447,7 @@ the void — and the following invariants stand above the rest:
 
 The invariant partitions the paths, and nothing in the partition rests on prose: a path is
 voidable because no refusal fact — a durable "success", a durable "release", a
-store entry or its created marker — exists for it, and never voidable because one does. The
+store entry or a "created" marker — exists for it, and never voidable because one does. The
 empty-output sub-cases of P4 / P12-third-check / P13-after-verification persist no entry and no
 marker (only non-empty output is persisted, above) and never reach the "success" record, so no
 fact exists for them: they are **voidable**, which the guard already permits — nothing was
@@ -418,15 +455,19 @@ produced, so nothing can be signed twice, and the void releases nothing that was
 delivered; (a) holds nothing to release for them, and the client's remedy is the identical
 retry under the void (digest-bound, tail-only, below), or re-issue where the request has
 outlived its expiry. P16's own sub-cases fall out of the same rule: the conditional-commit
-refusal and the known failure of the marker's own write record neither (the re-check, and the
-entry's precondition of a durable marker, precede any entry — so no entry and no marker stand
-for them, and where a void already stands for the reservation the at-most-one-void rule ends
-the story), and every other P16 outcome carries the marker that is committed first and is
-never voidable (below).
-**Voidable** — P1–P3, P5, P6, P7, P10, P11, P16 (in the sub-cases in which its write recorded
-neither — the conditional-commit refusal, and the known failure of the marker's own write: no
-entry and no marker stand, and where a void already stands for the reservation the
-at-most-one-void rule ends the story), the
+refusal and the known failure of the marker's "pending" write record neither (the re-check,
+and the entry's precondition of a durable "pending" marker, precede any entry — so no entry
+and no marker stand for them, and where a void already stands for the reservation the
+at-most-one-void rule ends the story); the "pending"-with-no-entry form (the "pending" write's
+ambiguous failure, the entry's known failure, or an ambiguous entry write whose entry did not
+stand) is voidable, daemon stopped, and the void removes the leftover; and every P16 outcome
+in which an entry stands is never voidable (below) — the void's check runs with the daemon
+stopped, so no write is in flight, and what stands on disk is what the guard sees.
+**Voidable** — P1–P3, P5, P6, P7, P10, P11, P16 (in the sub-cases in which no entry and no
+"created" marker stand — the conditional-commit refusal and the known failure of the marker's
+"pending" write record neither, and the "pending"-with-no-entry form stands a "pending" marker
+alone, voidable daemon stopped, the void removing the leftover — and where a void already
+stands for the reservation the at-most-one-void rule ends the story), the
 pre-verification sub-cases of P12 and P13, the empty-output sub-cases of P4, the third check of
 P12 and the after-verification sub-case of P13 (for the store-holding operations; for the
 secret-bearing operations those paths are voidable in every sub-case — the exclusion writes no
@@ -453,9 +494,12 @@ never reached a verified output — with whatever existed zeroed on the refusal
 store holds, and every member of this set holds a releasable entry: P4, the third check of P12
 and the after-verification sub-case of P13 in their
 non-empty-output sub-cases, P8 in all its sub-cases in which the entry stands, P9, P14 and
-P15, and P16 in the sub-case in which its write left the entry standing — the marker is
-committed first, so it stands beside the entry in every member of the set: one
-of the facts exists for each, and the only release is (a). P4, the
+P15, and P16 in the sub-cases in which its write left the entry standing (an ambiguous entry
+write whose entry stood, or the "created" re-write's failure — a "pending" marker stands
+beside the entry in both) — a standing entry, or a durable "success" for the rest, is one of
+the facts that exists for each, and the only release is (a) — for P16's entry beside a
+"pending" marker, after the release's durability step (the directory synced again, the marker
+re-written to "created"), whose failure refuses the release and the retry tries again. P4, the
 third check of P12, the
 after-verification sub-case of P13 and P8 hold the store entry — the write lands before the
 check or the record that fails on them, and the conditional commit (above) makes it land only
@@ -472,15 +516,13 @@ and its durable-locally sub-case, like P9, P14 and P15, is never voidable and ho
 (the client re-issues).
 
 **Never voidable, no release (the client re-issues)** — for the secret-bearing operations, P8
-in the sub-case in which its "success" was durable locally, P9, P14 and P15; and for the
-operations the store holds, P16 in the sub-cases in which its marker stands and no entry does —
-a known failure of the entry's write, an ambiguous entry write whose entry did not stand, or a
-marker write whose marker stands with the entry never attempted: a refusal fact (the durable
-"success", or the marker committed first) exists for each, the void is refused, and there is no
-entry to release — the exclusion writes none, and P16's no-entry outcomes commit no entry — so
-the client's remedy is re-issue, with the spend still spent (for `release-secret`, with the
-original envelope while its `rotation.envelope_max_age_days` bound still holds it — the
-exception, above in (a)). Nothing is ever stored for the
+in the sub-case in which its "success" was durable locally, P9, P14 and P15: a durable
+"success" exists for each, the void is refused, and there is no entry to release — the
+exclusion writes none — so the client's remedy is re-issue, with the spend still spent (for
+`release-secret`, with the original envelope while its `rotation.envelope_max_age_days` bound
+still holds it — the exception, above in (a)). P16 holds no member of this set: its no-entry
+outcomes stand a "pending" marker alone, which the void permits and removes (the table above),
+and its entry-bearing outcomes are release-only (above). Nothing is ever stored for the
 secret-bearing operations: the exclusion writes no entry and no marker on any path, so their
 partition is exactly the two sets stated for them in (a) above — the voidable set, and this
 never-voidable, no-release set.
@@ -552,8 +594,9 @@ not "the quorum":
 **What the auditor sees.** One new event: the voided journal event's number, the reason code
 (naming the refusal path), the failed request id, the operator. Checkable invariants in the
 journal itself: no void follows a durable "success" or a durable "release" for its
-reservation, and no void stands while a store entry for it exists or its created marker stands
-(an entry that has been collected — or never written, a refused write's leftover); at most one
+reservation, and no void stands while a store entry for it exists or its "created" marker
+stands (an entry that has been collected) — a void may stand where a "pending" marker stood
+alone with no entry, the voidable leftover it removes; at most one
 void per reservation; a sequence void is
 tail-only and digest-bound. The cross-check **against the audit
 trail and the collector** — a void whose reservation's success is later acknowledged off-host is
@@ -620,29 +663,38 @@ form, so a re-sign produces different bytes anyway.
 - (a) is the contract the client asked for — a lost answer costs nothing — and it is the only
   one that covers the post-acknowledgement veto (P9, the path FENCING.md:97-102 names) and its
   neighbours P4, P8, P12-third-check, P13-after-verification, P14 and P15, and P16 in the
-  sub-case in which its write left the entry standing, where a **verified** signature exists and
+  sub-cases in which its write left the entry standing (after the release's durability step,
+  above), where a **verified** signature exists and
   must never be signed twice — and where the operation never wrote a durable "success" (P4,
-  P12-third-check, P13-after-verification, P8's failed-local-write sub-case, P16 in that
-  sub-case), the release record is written with the collector's acknowledgement required
+  P12-third-check, P13-after-verification, P8's failed-local-write sub-case, P16 in those
+  sub-cases), the release record is written with the collector's acknowledgement required
   (`coordinator.go:636`), so a signature leaving the host under such a path comes with an
   off-host "release" record. It stores nothing that is a secret; it moves
   no journal state and weakens no rule.
 - (b) is the only way to free a spend that was made with no verified, deliverable signature
   (P1–P3, P5, P6 and P12/P13 before verification, P7, P10, P11, P16 in the sub-cases in which
-  its write recorded neither — the conditional-commit refusal, and the known failure of the
-  marker's own write, where the re-check and the entry's precondition of a durable marker
-  precede any entry — and the empty-output sub-cases of P4, P12-third-check and
+  no entry and no "created" marker stand — the conditional-commit refusal and the known
+  failure of the marker's "pending" write record neither, and the "pending"-with-no-entry form
+  (the "pending" write's ambiguous failure, the entry's known failure, or an ambiguous entry
+  write whose entry did not stand) is voidable, daemon stopped, the void removing the
+  leftover — and the empty-output sub-cases of P4, P12-third-check and
   P13-after-verification — and, for the
   secret-bearing operations, P4, the third check of P12, the after-verification sub-case of
   P13, and P8 in its failed-local-write sub-case, where the exclusion writes no entry and no
   marker and the output never left the host). It re-uses the recovery's proven rule family — back only, operator-acted,
   audited, re-checked at every open — plus the invariants above (no void past a durable
-  "success", a durable "release", a store entry or its created marker; tail-only and
+  "success", a durable "release", a store entry or a "created" marker; a "pending" marker
+  alone with no entry is the voidable form; tail-only and
   digest-bound sequences; at most one void per reservation), rather than inventing a new class
-  of state change.
-- Together they cover every path in the table: the voidable set by void; the
-  never-voidable set by re-release where an entry stands, and by re-issue where it does not
-  (P16's marker-only sub-cases); and the secret-bearing operations by void-where-permitted
+  of state change. For a Cosmos sign at a P16 no-entry outcome it is the un-wedge: the void
+  frees the sequence, and the identical retry signs fresh — the re-issue the former fail-closed
+  answer gave was refused as a sequence error (this page's lines 72-75).
+- Together they cover every path in the table: the voidable set by void (P16's
+  "pending"-with-no-entry sub-cases among them — the void's removal of the leftover un-wedges
+  a Cosmos account the former fail-closed answer left wedged); the never-voidable set by
+  re-release where an entry stands (P16's entry-bearing sub-cases after the release's
+  durability step) — there is no P16 no-release sub-case: every P16 outcome either stands an
+  entry (release) or a "pending" marker alone (void); and the secret-bearing operations by void-where-permitted
   (the set above) and by re-issue where a durable "success" stands (P8's durable-locally
   sub-case, P9, P14 and P15) — nothing is ever stored for them, so no release exists for them.
   (c) is what the client and the operator do in the meantime and forever.
@@ -652,7 +704,7 @@ form, so a re-sign produces different bytes anyway.
 |---|---|---|
 | The secret-bearing operations (`release-secret`, `unwrap`, `key-agreement`): confirm the exclusion from the durable store, and the recovery partition that follows (the audited void where its invariant permits; none where a durable "success" exists — the client re-issues), **including the classification of their P4, the third check of P12, the after-verification sub-case of P13, and P8 in its failed-local-write sub-case as voidable, and of P8 in its durable-locally sub-case, P9, P14 and P15 as never voidable with no release** | Excluded, partition as stated — a durable copy of a secret is the one thing the store must not hold (FENCING.md:52, `handler.go:364`), and nothing is ever stored for them; P4, the third check of P12, the after-verification sub-case of P13, and P8 (in its failed-local-write sub-case) hold no entry, no marker and no durable "success" — the output was zeroed on the refusal and never left the host — so voidable is the recommendation for those corners, and P8 (in its durable-locally sub-case), P9, P14 and P15 hold a durable "success" and no entry — the void is refused and there is no release, so the client re-issues; whether any exception to the exclusion is ever acceptable (for instance a sealed, release-bound copy) is refused for v1 | Owner |
 | Void authority: one node — the operator's CLI, daemon stopped, the recovery's existing trust boundary (root/owner on the host, an unauthenticated actor field). Three nodes — what the void entry carries beyond the committing node's session-key signature, given that etcd is not Byzantine-tolerant (FENCING.md:156-159) and one node's session key signs an entry (`internal/opstate/verify.go:397-419`) | One node: as today's recovery. Three nodes: an approver-set threshold signature verified by every peer (`verify.go:420-458`), or an explicit owner approval recorded in the event — named here as open, to be decided with the three-node recovery's credential design | Owner (one node); the architecture review, together with the three-node recovery (three nodes) |
-| Releasing an (a) result while the collector is unreachable (P8 whose "success" was durable locally — the failed-local-write sub-case of P8, and P16 in the sub-case in which its write left the entry standing, instead ride the requireRemote list above): the release event requires a fresh off-host acknowledgement, or is recorded locally and shipped with the backlog — the paths that never wrote a durable "success" at all require the fresh acknowledgement and have no such option | Recorded locally, shipped with the backlog — the release adds no new fact about the signature. **Stated cost:** this weakens the off-host guarantee that a signature leaving the host comes with an acknowledged "success" (the P8 success was never acknowledged, and the release does not require one either) — the client gets the signature it is owed while the off-host ledger still holds nothing. That weakening is the decision | Owner |
+| Releasing an (a) result while the collector is unreachable (P8 whose "success" was durable locally — the failed-local-write sub-case of P8, and P16 in the sub-cases in which its write left the entry standing, after its release's durability step, above — instead ride the requireRemote list above): the release event requires a fresh off-host acknowledgement, or is recorded locally and shipped with the backlog — the paths that never wrote a durable "success" at all require the fresh acknowledgement and have no such option | Recorded locally, shipped with the backlog — the release adds no new fact about the signature. **Stated cost:** this weakens the off-host guarantee that a signature leaving the host comes with an acknowledged "success" (the P8 success was never acknowledged, and the release does not require one either) — the client gets the signature it is owed while the off-host ledger still holds nothing. That weakening is the decision | Owner |
 | The collection margin of a stored entry's bytes: at `ExpiresAt`, or at `ExpiresAt + SkewS` as the nonce key is (`internal/opstate/reserve.go:108`) | The release is refused at the reservation's `ExpiresAt` itself — the match key's record, decided with the key — and bounded by it, never "no expiry" (the re-asked request's freshness, `policy.go:437-438`; the 900 s cap, `verify.go:31`); the margin between refusal and collection is the question | Owner |
 
 ## Building it in slices
@@ -675,17 +727,20 @@ state to the shared store.
    it is verified (chain: `coordinator.go:501`; `seal-envelope`: `coordinator.go:469`; other
    operations: after `coordinator.go:484`), on the journal's disk, under the same lock and
    durability discipline as the high-water sidecar (`state.go:67-113`). The entry records the
-   reservation's fencing epoch and the state epoch its lease names (above); the created marker
-   — non-secret, the entry's key facts and nothing of the result, retained past the entry's
-   collection — is committed durably **first** (a temp file, `fsync`, rename, directory sync),
-   and the entry's own write proceeds only once the marker is durable, so the two stand or fall
-   together (above); empty output writes no entry and no marker (P7); a failed
-   write refuses the operation (P16) — the entry's write has the outcomes stated above: a
-   known failure (nothing was renamed) leaves the marker standing with no entry, fail-closed —
-   the marker blocks a void, the client re-issues, the spend stays spent, and the trail check
-   reads it as "result created" — and an
-   ambiguous one, a rename committed before the failure, always leaves the marker beside the
-   entry that may stand, and is not
+   reservation's fencing epoch and the state epoch its lease names (above); the two-state
+   marker — non-secret, the entry's key facts and nothing of the result — is written in state
+   **"pending"** durably first (a temp file, `fsync`, rename, directory sync), the entry's own
+   write proceeds only once the "pending" marker is durable, and the marker is re-written in
+   state **"created"**, durably the same way, only then — the write is a success only when the
+   "created" marker stands (above); the "created" marker is retained past the entry's
+   collection, and a "pending" marker with no entry may be removed when the reservation is
+   voided or expires; empty output writes no entry and no marker (P7); a failed
+   write refuses the operation (P16) — the write has the outcomes stated above: a known
+   failure of the "pending" write records neither; an ambiguous "pending" write, the entry's
+   known failure (nothing was renamed), and an ambiguous entry write whose entry did not stand
+   each leave a "pending" marker standing with no entry — voidable, daemon stopped, the void
+   removing the leftover — and the ambiguous entry write whose entry stood, and the "created"
+   re-write's failure, leave a "pending" marker beside the entry that stands, and are not
    cleaned up. The secret-bearing operations write no entry or marker, ever, and a late output
    of one of their own is zeroed in the callback always (above). **The write is a conditional
    commit on the reservation's state record**: the journal's
@@ -704,18 +759,24 @@ state to the shared store.
    spend, and the re-ask returning the stored bytes is slice 3's red. Twin red: the same drill
    for a `release-secret` writes no entry or marker. Third red: a failed store write after
    verification (P16) refuses the operation with a retryable 503, zeroes the result, and stores
-   no "success" — the marker is committed first and stands; the entry's write fails through the
-   store's swappable function **before its own rename**, a known failure, and leaves the marker
-   standing with no entry: those assertions are the known failure's answer — a void of the
-   reservation is then refused (the marker stands), no release exists (no entry), and the
-   client's remedy is re-issue with the spend still spent. The
+   no "success" — the "pending" marker is committed durably first and stands; the entry's
+   write fails through the store's swappable function **before its own rename**, a known
+   failure, and leaves the "pending" marker standing with no entry: those assertions are the
+   known failure's answer — with the daemon stopped, a void of the reservation is then
+   **permitted** (only a "pending" marker with no entry stands), and it removes the leftover
+   and frees the nonce, the sequence slot and the quota — for a Cosmos sign the account is
+   un-wedged and the identical retry signs fresh, the re-issue the former fail-closed answer
+   having been refused as a sequence error (this page's lines 72-75) — and no release exists
+   (no entry). The
    write's ambiguous entry outcome (a rename committed before the failure, the entry may stand,
-   always with the marker beside it, and it is not cleaned up) is named above, and the red does
+   always with a "pending" marker beside it, and it is not cleaned up) is named above, and the
+   red does
    not assert it. Fourth red, scoped to
    this slice: a store write against a reservation
    record that is already voided — a test fixture: the journal opened with a committed void, no
    release and no re-sign — is refused by the conditional commit and records neither, because
-   the re-check precedes the marker's write: no entry and no marker. Fifth red, scoped to this
+   the re-check precedes the "pending" marker's write: no entry and no marker. Fifth red,
+   scoped to this
    slice: a secret-bearing backend that returns its secret after the executor's timeout
    (`internal/executor/executor.go:82-85`) — the late output is zeroed in the callback, on the
    buffer local to the callback, whenever the callback's own context has ended; the operation
@@ -736,8 +797,9 @@ state to the shared store.
    acknowledgement, as P9 does after its "success" acknowledgement (`coordinator.go:549-557`),
    and written with the collector's acknowledgement required on the paths that never wrote a
    durable "success" (P4, P12-third-check, P13-after-verification, P8 in the sub-case in which
-   its "success" record's local write failed, and P16 in the sub-case in which its write left
-   the entry standing — its refusal precedes `coordinator.go:545`, so it too holds an entry
+   its "success" record's local write failed, and P16 in the sub-cases in which its write left
+   the entry standing — after the release's durability step, above; its refusal precedes
+   `coordinator.go:545`, so it too holds an entry
    with no durable "success"; `coordinator.go:636`), the remaining P8
    collector-outage case being the open decision above; the full match key (object, operation,
    principal, nonce, payload digest, sequence, purpose, environment, content type, the
@@ -745,7 +807,12 @@ state to the shared store.
    `coordinator.go:684-696`; the request's envelope AAD for `wrap`,
    `internal/backend/nitrokey/provider.go:442` (and `internal/backend/yubikey/provider.go:351`)); and the
    freshness re-check (`policy.go:437-438`) — the re-asked request's own — beside the key's
-   refusal of a release once the reservation's `ExpiresAt` has passed. Red: P9 with the gate still closed returns 503, not the
+   refusal of a release once the reservation's `ExpiresAt` has passed. An entry that stands
+   beside a "pending" marker — the write's ambiguous outcomes (an ambiguous entry write whose
+   entry stood, or the "created" re-write's failure) — is released **only after a durability
+   step succeeds**: the directory is synced again and the marker is re-written to "created"
+   (durably the same way); a failure of that step refuses the release (a 503-like refusal),
+   changes nothing durable, and the retry tries again. Red: P9 with the gate still closed returns 503, not the
    signature, and changes nothing durable; the gate recovers (a fresh lease) and the same re-ask
    returns it. Twin red: a re-ask with the same nonce and changed bytes is refused — 409 by the
    nonce-replay rule (`state.go:356-358`), the changed request never matching the stored digest
@@ -753,23 +820,30 @@ state to the shared store.
    the envelope AAD is refused the same way, the changed AAD never matching the stored key — so
    no release is attempted and the trail shows none. Third red: the trail verifier accepts a
    release that follows a "success" or that references a stored verified result (the P4 trail)
-   — including a P4 release whose entry has been collected, which the created marker keeps
-   unflagged — and refuses a release with no "success", no stored result and no marker.
+   — including a P4 release whose entry has been collected, which the "created" marker keeps
+   unflagged — and refuses a release with no "success", no stored result and no "created"
+   marker; a "pending" marker alone never justifies a release.
    Fourth red: with fencing configured, a site that has lost its lease cannot release (the
    `Standby` re-check refuses), and an entry whose stored epoch no longer matches the serving
    lease's is refused — a lost lease renewed at the same epoch can match again, but a
    state-epoch or fencing-epoch advance never does, and the entry stays refused. Fifth red: a
    re-ask with the same nonce, digest and sequence but a later `ExpiresAt`, after the
    reservation's `ExpiresAt` has passed, is refused — the key's reservation-side `ExpiresAt`
-   has lapsed, whatever the re-asked request's own freshness says.
+   has lapsed, whatever the re-asked request's own freshness says. Sixth red, the crash after
+   the release: force the ambiguous entry outcome (the entry's rename committed, the directory
+   not synced, a "pending" marker standing), let the release's durability step succeed (the
+   directory synced again, the marker re-written to "created"), release, crash, restart — the
+   released result's entry and its "created" marker both survive, and the re-ask still returns
+   the stored bytes.
 4. **The void, single node.** The journal event that un-spends a named reservation, in the
    recovery's rule family (`internal/policy/sequence_recovery.go:11-14`): daemon stopped, audited
    before and after (`cmd/regalia-kms/sequence_recovery.go:11-18`), re-checked at every open.
    Rules: the reservation is currently spent and not already voided; at most one void per
    reservation; refused while any of the facts for it exists — a durable "success", a durable
-   "release", an entry in the result store, or the entry's created marker (the entry may be
-   collected, or never written — the (a) write commits the marker first, so it stands in both
-   cases) — the `.shipped` mark is not consulted (`shipper.go:159-162`);
+   "release", an entry in the result store, or a "created" marker (the entry may be
+   collected) — **permitted** when only a "pending" marker stands with no entry (the check
+   runs with the daemon stopped, so no write is in flight), the void removing the leftover —
+   the `.shipped` mark is not consulted (`shipper.go:159-162`);
    the void takes the journal's `flock` with the daemon stopped — the same process-lifetime
    lock (`internal/policy/state.go:313-321`) the daemon holds from open and the one the CLI
    takes (`cmd/regalia-kms/sequence_recovery.go:7-9, 285`) — and the result store's write,
@@ -799,44 +873,54 @@ state to the shared store.
    still exists (P4-shaped: the refusal happened, the entry is there) is refused; a void after
    the entry's "release" is refused (the "release" event stands even where the entry has
    been collected); a void for a P4-shaped reservation whose entry has been collected and whose
-   result was never released is refused (the created marker stands); a void for a P16-shaped
-   reservation whose marker stands beside no entry (a refused write's leftover) is refused the
-   same way (the created marker stands, and there is no entry to release — the client
-   re-issues); a second void of the same
+   result was never released is refused (the "created" marker stands); a void for a P16-shaped
+   reservation whose entry stands beside a "pending" marker (an ambiguous outcome) is refused
+   (the standing entry blocks it — the release does the durability step first); a void for
+   one whose "pending" marker stands with no entry (a refused or crashed write's leftover) is
+   **permitted**, removes the leftover, and frees the nonce, the sequence slot and the quota —
+   for a Cosmos sign the account is un-wedged and the identical retry signs fresh — and no
+   release exists for it (no entry); a second void of the same
    reservation is refused; a void with a broken chain is refused at open; a void whose account
    has a later reserved sequence is refused.
 5. **The open-time audit reconciliation (the detector, built).** At open, reconcile the audit
-   trail and the store against the voids: a void whose reservation's "success" was acknowledged
-   (or shipped) after the void, or which stands beside a store entry, its created marker, or a
-   "release" for the same reservation, is a named contradiction the daemon reports; and the
-   trail check reads the created marker as the stored result for a release whose entry has been
-   collected, so a legitimate P4 release is not flagged — and it reads a marker standing with
-   no entry, a refused write's leftover, as "result created" for the reservation: such a
-   marker blocks a void and can never be released (no entry), so a trail beside it is
-   consistent, while a void beside it is the named contradiction. This is a detector to build, not
+   trail and the store against the voids: a release needs a "success", or a "created" marker,
+   or a stored entry — a release beside none of them is a named contradiction, and a
+   "pending" marker alone never justifies a release — and a void whose reservation's "success"
+   was acknowledged (or shipped) after the void, or which stands beside a store entry, its
+   "created" marker, or a "release" for the same reservation, is a named contradiction the
+   daemon reports; a void beside a "pending" marker standing with no entry is **not** a
+   contradiction — the voidable leftover, which the void removes — and the
+   trail check reads the "created" marker as the stored result for a release whose entry has
+   been collected, so a legitimate P4 release is not flagged. This is a detector to build, not
    a property the void has: today nothing reads the audit trail at open for this
    (`internal/operations/policy_reconcile.go:19-28` requires only the head's acknowledgement),
    and the off-host spend audit is a library no daemon runs (docs/single-node-limits.md:29, 49).
    Red: a "success" acknowledged after a void is reported at the next open, and the daemon
-   refuses to serve on the contradiction; a void standing beside a created marker (its entry
-   collected, its result never released — or its entry never written, a refused write's
-   leftover) is reported the same way; a marker standing with no entry, beside no void, is
-   read as "result created" and flags nothing; and a legitimate P4 release
-   beside a created marker is not flagged — the marker is what the trail check reads for the
-   stored result.
+   refuses to serve on the contradiction; a void standing beside a "created" marker (its entry
+   collected, its result never released) is reported the same way; a "pending" marker
+   standing with no entry, beside no void, flags nothing (no release can follow it — a
+   "pending" marker alone never justifies one — and the void or the reservation's expiry may
+   remove it); and a legitimate P4 release
+   beside a "created" marker is not flagged — the marker is what the trail check reads for
+   the stored result.
 6. **Three nodes.** The result store and the void in the shared state (an extension of the
    transaction in `internal/opstate/reserve.go:22-42`, opened by `NewEtcdState`,
    `reserve.go:53`), decided together with the three-node recovery. The store write is a
    conditional commit on the reservation's record: the transaction fails where the record
    carries a void — or a state version above the write's — so a late write from a sign whose
    timeout won (`executor.go:63-84`) cannot land beside the void, and a void and a stored result
-   never coexist for one reservation; the created marker rides the same shared state, retained
-   past the entry's collection boundary (above). The transaction's error answers the write's
-   three outcomes (above): a known failure commits nothing, and an ambiguous commit — the
+   never coexist for one reservation; **one transaction writes the entry and the "created"
+   marker together — there is no "pending" state on three nodes** — and the marker rides the
+   same shared state, retained past the entry's collection boundary (above). The
+   transaction's error answers the write's
+   two outcomes (above): a known failure commits nothing, and an ambiguous commit — the
    transaction answered an error but may have committed, which the reservation path already
-   treats as its own ambiguity (`reserve.go:221-225`) — leaves the entry and marker possibly
+   treats as its own ambiguity (`reserve.go:221-225`) — leaves the entry and the "created"
+   marker possibly
    standing, not cleaned up, so the void's guard sees them and refuses, fail-closed, and the
-   standing entry stays releasable. Prerequisites, named as
+   standing entry stays releasable — and because there is no "pending" state, an ambiguous
+   commit is either the success state (entry and "created" marker standing, the void refused)
+   or nothing at all: there is no one-node no-entry "pending" form to void. Prerequisites, named as
    blockers because they are not built: the daemon does not use `EtcdState` as its `policy.State`
    and its `Judge` knows no sessions and no approver sets (LIMITATIONS.md:462-464); that needs
    the lease's digest and expiry from the admission file, a sessions resolver for the verified
@@ -853,7 +937,8 @@ state to the shared store.
    timeout has won, its goroutine still holds its slot) makes the late store write fail on the
    conditional commit — no entry and no marker land, nothing is released for the freed slot;
    and an ambiguous store-write commit (the transaction answered an error, the entry may stand)
-   is left standing, blocks a void of the same reservation, and its entry stays releasable.
+   is left standing, blocks a void of the same reservation, and its entry stays releasable
+   (the "created" marker standing beside it — the no-"pending" state of three nodes, above).
 7. **The alarm.** Count `sequence`-rule denials per account on the server side, from the
    policy's own decision (`policy.go:486-487`; the rule name is in the audit record, never in the
    API answer, `policy.go:525-528`; the symptom text, COSMOS-SUPPORT.md:242-246), and raise one
@@ -866,7 +951,7 @@ state to the shared store.
 - **Unit (Go, per slice).** Each slice's red test above, plus the invariants held under mutation:
   the release never returns a signature whose payload digest differs from the stored one — or,
   for a `wrap`, whose envelope AAD does, which the digest does not cover; the void never follows
-  a durable "success", a durable "release", a store entry or its created marker (the trail
+  a durable "success", a durable "release", a store entry or a "created" marker (the trail
   check and the open-time reconciliation flag it); the store never holds a signature the
   verification did not pass (for Cosmos, the verification at `coordinator.go:488-501` precedes
   the store, and a mutated build that moves the store earlier is caught by the P5 test: an
@@ -877,17 +962,29 @@ state to the shared store.
   "success" and no output left the host, so they are voidable, the output having been zeroed
   and never left the host; P8 in its durable-locally sub-case, P9, P14 and P15 hold a durable
   "success" and no entry, so the void is refused and no release exists — the client re-issues;
-  a P16 refusal's write commits the marker durably first (a temp file, `fsync`, rename,
-  directory sync), the entry's write proceeding only once the marker is durable — a known
-  failure of the entry's write (nothing was renamed) leaves the marker standing with no entry,
-  records no "success", zeroes the result, and the void is refused (fail-closed: the client
-  re-issues, the spend stays spent, and the trail check reads the marker as "result
-  created"), while an ambiguous one (the entry's rename committed before the
-  failure, the directory could not be synced) always leaves the marker beside the entry that
-  may stand, is not cleaned up, is refused by the void's guard, and the standing entry stays
-  releasable; the sub-cases that record neither are the conditional-commit refusal (the
+  a P16 refusal's write is the three-step write (above): the "pending" marker durably first
+  (a temp file, `fsync`, rename, directory sync), the entry's write proceeding only once the
+  "pending" marker is durable, and the marker re-written to "created" durably only then, the
+  write a success only when the "created" marker stands — a known failure of the "pending"
+  write records neither; an ambiguous "pending" write may leave a "pending" marker standing;
+  a known failure of the entry's write (nothing was renamed) leaves a "pending" marker
+  standing with no entry, records no "success", zeroes the result, and the void is
+  **permitted**, daemon stopped (the "pending"-with-no-entry form), the void removing the
+  leftover and freeing the sequence — for a Cosmos sign the account is un-wedged and the
+  identical retry signs fresh, and no release exists (no entry); an ambiguous entry write
+  (the entry's rename committed before the failure, the directory could not be synced) leaves
+  a "pending" marker beside the entry that may stand, is not cleaned up, and an entry
+  standing in either entry-bearing form is refused by the void's guard, the standing entry
+  staying releasable — the release only after its durability step (the directory synced again,
+  the marker re-written to "created"), whose failure refuses the release and the retry tries
+  again — and a failure of the "created" re-write is the ambiguous success (the entry stands,
+  the void is refused, the release does the durability step first), with a crash after a
+  release whose durability step succeeded leaving the entry and the "created" marker standing
+  (slice 3's sixth red); the sub-cases that record neither are the conditional-commit refusal
+  (the
   re-check precedes the marker's write — on one node under `FileState.mu`, on three nodes the
-  transaction that fails commits nothing) and the known failure of the marker's own write (the
+  transaction that fails commits nothing) and the known failure of the marker's "pending"
+  write (the
   entry's write never attempted); a late output of a secret-bearing
   operation is zeroed in the callback always, on the buffer local to the callback — it attempts
   no commit, so no conditional-commit failure is the trigger for it, and the slice 2 red
@@ -903,6 +1000,26 @@ state to the shared store.
   of the journal standing beside it, not on it alone), on three nodes by the failing
   transaction. `go test ./...` runs untagged and with the tagged backends, as
   TESTING.md requires of every change.
+- **The on-disk states table.** One test per row of the on-disk states table (above in (a)),
+  each asserting that row's release, void and recovery answers: (no marker, no entry) — a
+  P1-shaped path, or P7's empty output: the release is refused (no entry), the void is
+  permitted, and the identical retry signs fresh under the void; ("pending" marker, no entry)
+  — forced through the store's swappable function failing before the entry's rename: the
+  release is refused (no entry), the void is permitted with the daemon stopped and removes
+  the leftover, and the identical retry signs fresh (for a Cosmos sign, the account is
+  un-wedged); the reservation's expiry also removes the leftover without a void; ("pending"
+  marker, entry) — forced by an ambiguous entry outcome: the release is refused while the
+  durability step fails, and succeeds only after it (the directory synced again, the marker
+  re-written to "created"), and the void is refused (the standing entry); ("created" marker,
+  entry) — the success state: the release delivers the stored result, and the void is
+  refused; ("created" marker, no entry) — the entry collected: the release is refused (no
+  entry), the void is refused (the "created" marker stands), and the trail check reads the
+  marker as "result created", a legitimate release beside it unflagged. Plus the crash
+  matrix: a crash after each of the three durable writes — the "pending" marker, the entry,
+  the "created" marker — leaves exactly one of the table's rows (the "pending"-with-no-entry,
+  the "pending"-with-entry, and the "created"-with-entry rows; the no-marker-no-entry row is
+  the state before the first write), and the test asserts that row's release, void and
+  recovery answers.
 - **The trail.** Every new event (release, void) is a hash-chained record (`internal/audit/audit.go:397-407`)
   with a bounded outcome (`internal/operations/coordinator.go:611-616`); the journal verification
   (which re-applies every rule at open, `internal/policy/sequence_recovery.go:11-14`) refuses a
