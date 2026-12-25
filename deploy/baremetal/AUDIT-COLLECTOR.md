@@ -318,14 +318,17 @@ even when nobody has looked at the shipper's error.
 - **The hand-over is not recorded** — on the collector's host, by another route than the node: `handovers.jsonl`
   holds no line for this certificate, and the alarm log names no record for it. Make it: 4.3, "The
   certificate changed." The shipper then reads the line's first identity's streams and goes on its own. If
-  the old stream is empty there too, the hand-over is refused (it has nothing to hand over): restore the
-  collector's state from its backup first, or set the head file as the next branch says.
+  the old certificate has no stream file at all there, the hand-over is refused (it has nothing to hand
+  over): restore the collector's state from its backup first. An empty stream file is still a stream: the
+  hand-over is accepted, and the next branch applies.
 - **The hand-over is recorded, and the stream for this site is empty or lost:** if a backup of the collector's
   state holds the stream, restore it: the position returns to the mark or past it, and the shipper goes on its
   own. If there is no backup, the collector truly holds nothing for this certificate: having verified that on
   the collector's host, set the trail's head file to this certificate with `committed` 0 (the state the
   collector actually holds for it), and start the shipper. It re-ships the whole trail, the collector files
-  the lines under the handed-over stream, and the head file advances again. The owner's step cannot cover this
+  the lines under the handed-over stream, and the head file advances again. That works only while the trail
+  still holds its first line: a trail with a prune marker stops instead, with the alarm that lines were
+  removed before they shipped, and then only the collector's backup restores the stream. The owner's step cannot cover this
   state today: the request path refuses the zero position it would have to name, and a step for a zero position
   would not distinguish the state from a pending hand-over.
 
