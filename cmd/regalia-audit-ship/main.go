@@ -823,12 +823,20 @@ func writeTrailRecoveryRequest(ctx context.Context, sink recoverySink, o options
 	if head.Committed == 0 {
 		return errors.New("the shipper's head file holds no mark: the collector never confirmed a line of this trail, so there is no recovery to request")
 	}
-	if head.Identity != "" && head.Identity != o.identity {
-		return errors.New("the head file records this trail shipping under another client certificate than this shipper's: hand the stream over to this one first (AUDIT-COLLECTOR.md, 4.3) before a recovery is requested")
-	}
 	position, hash, err := sink.CommittedHead(ctx, o.site+"."+o.trail)
 	if err != nil {
 		return fmt.Errorf("collector position: %w: %w", audit.ErrCollectorUnreachable, err)
+	}
+	// The head records another certificate: the trail's client certificate turned over. A
+	// hand-over that has reached the collector keeps the stream under the line's first
+	// identity, and this certificate reads its position (handover.go), as handoverPending's
+	// test for the pass: the collector-behind check stopped the pass before writeHead wrote
+	// the head down under this one, so the head still says what the trail last shipped under,
+	// and the statement binds both — the certificate the shipper presents, and the one the
+	// head records. The collector holding nothing for this certificate is a hand-over that
+	// has not happened: refused, as before.
+	if head.Identity != "" && head.Identity != o.identity && position == 0 {
+		return errors.New("the head file records this trail shipping under another client certificate than this shipper's, and the collector holds nothing for this one: hand the stream over to this one first (AUDIT-COLLECTOR.md, 4.3) before a recovery is requested")
 	}
 	if position >= head.Committed {
 		return fmt.Errorf("the collector holds line %d and the mark records %d: it lost none it confirmed, so no statement is needed", position, head.Committed)
