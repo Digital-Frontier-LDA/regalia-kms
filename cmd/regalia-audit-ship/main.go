@@ -404,8 +404,13 @@ func openSegmentsOnce(path, state string) (openedTrail, error) {
 }
 
 // openRegular opens a file as trails.append does: never through a link, a regular file only.
+// The open is O_NONBLOCK so a FIFO at the path — a blocking open would wait on it forever for a
+// writer, and the loop could never stop or report — is refused at once: with no writer the open
+// fails, and with one the type check below rejects it. For a regular file the flag is a no-op, so
+// it is left in rather than cleared (clearing would only cost a second call); regular reads are
+// unchanged.
 func openRegular(path string) (*os.File, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
