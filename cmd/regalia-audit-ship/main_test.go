@@ -119,6 +119,55 @@ func TestTheStreamMustBeASiteTheCollectorAccepts(t *testing.T) {
 	}
 }
 
+// TestAHeadFileWithANullCommittedIsCorrupt: a committed that is null decodes to zero without an
+// error in a plain field, and is not a mark the shipper wrote: the file is refused and kept, the
+// way every other bad head is. An explicit zero is different: it is the head's own first state,
+// and a missing file holds no mark at all.
+func TestAHeadFileWithANullCommittedIsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sync.head.json")
+	body := fmt.Sprintf(`{"identity":%q,"trail":"sync","stream":"sitea.sync","committed":null,"archives":[]}`, strings.Repeat("aa", 32))
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHeadFile(path, "sync", "sitea.sync"); err == nil || !errors.Is(err, errHeadFileCorrupt) {
+		t.Fatalf("a head file whose committed is null: %v, want errHeadFileCorrupt", err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, []byte(body)) {
+		t.Fatalf("the refused head file was touched: %q %v", raw, err)
+	}
+	// An explicit zero is the head's own first state, and a missing file holds no mark.
+	if err := os.WriteFile(path, []byte(strings.Replace(body, ":null", ":0", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := readHeadFile(path, "sync", "sitea.sync"); err != nil || head.Committed != 0 {
+		t.Fatalf("an explicit committed of zero: %v %v, want the zero mark", head, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := readHeadFile(path, "sync", "sitea.sync"); err != nil || head.Committed != 0 {
+		t.Fatalf("a missing head file: %v %v, want no mark", head, err)
+	}
+}
+
+// TestAHeadFileWithNoCommittedFieldIsCorrupt: a head file that names no committed at all decodes
+// to zero without an error, and is not one the shipper wrote: refused, and kept.
+func TestAHeadFileWithNoCommittedFieldIsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sync.head.json")
+	body := fmt.Sprintf(`{"identity":%q,"trail":"sync","stream":"sitea.sync","archives":[]}`, strings.Repeat("aa", 32))
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readHeadFile(path, "sync", "sitea.sync"); err == nil || !errors.Is(err, errHeadFileCorrupt) {
+		t.Fatalf("a head file with no committed field: %v, want errHeadFileCorrupt", err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, []byte(body)) {
+		t.Fatalf("the refused head file was touched: %q %v", raw, err)
+	}
+}
+
 // TestARotatedAndPrunedTrailShipsTheSameEvents runs the real trails.py: it writes a trail that rotates,
 // and prunes it with the head file this shipper writes. At each stage the events read from the files
 // are the events of the whole trail, hash for hash (#278).
