@@ -328,9 +328,14 @@ alarm log for what was recorded.
   over): restore the collector's state from its backup first. An empty stream file is still a stream: the
   hand-over is accepted, and the next branch applies.
 - **The hand-over is recorded, and the stream for this site is empty or lost:** if a backup of the collector's
-  state holds the stream, restore it, and compare the restored position with the mark: at the mark or past
-  it the shipper goes on its own; nonzero and below it the shipper still refuses, the collector standing
-  behind the trail's own mark, so take the owner step below, provided the trail still holds the lines.
+  state holds the stream, restore it, and compare the restored position with the mark — and with the trail's
+  own complete lines, which the mark records but does not measure: at the mark or past it, with the trail
+  still holding the lines, the shipper goes on its own. A restored collector past the trail's actual length
+  (the trail holds five complete lines, the collector eight) is host-side loss, not a collector behind the
+  mark: the shipper stops with the alarm that the file holds fewer complete lines than the collector
+  committed (internal/audit/trail.go:449-450), and the missing lines are to be found, not shipped over.
+  Nonzero and below the mark, the shipper still refuses, the collector standing behind the trail's own mark,
+  so take the owner step below, provided the trail still holds the lines.
   If there is no backup, the collector truly holds nothing for this certificate: having verified that on
   the collector's host, set the trail's head file to this certificate with `committed` 0 (the state the
   collector actually holds for it), and start the shipper. It re-ships the whole trail, the collector files
