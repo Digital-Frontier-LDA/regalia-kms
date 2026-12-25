@@ -402,7 +402,7 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (6c1e6a12): no longer refused at N=1: under `single-node` the owner is the peer that authorizes.* |
 | `deploy/baremetal/bootnet.py:173` | b | same refusal for the initrd nftables ruleset. |
 | | | *2026-12-24 (6c1e6a12): no longer refused at N=1: under `single-node` the owner is the peer that authorizes.* |
-| `deploy/baremetal/etcdconf.py:273` | b | `check()` requires every peer URL on `fd72:6567:6c61:` (the service mesh). On N=1 there is no `wg-svc` (see `sitecfg` below), so the address does not exist and etcd cannot bind `listen-peer-urls`. It needs a loopback or local exception, or a `wg-svc` with a local address. Design 4.8: a loopback peer URL, accepted under `single-node` only. |
+| `deploy/baremetal/etcdconf.py:285` | b | `check()` requires every peer URL on `fd72:6567:6c61:` (the service mesh). On N=1 there is no `wg-svc` (see `sitecfg` below), so the address does not exist and etcd cannot bind `listen-peer-urls`. It needs a loopback or local exception, or a `wg-svc` with a local address. Design 4.8: a loopback peer URL, accepted under `single-node` only. |
 | | | *2026-12-24 (6c1e6a12): the loopback peer URL is built, and accepted under `single-node` only.* |
 | `deploy/baremetal/firewall.py:22` | a | "With a `boot_mesh` (three-site, #66)". |
 | `deploy/baremetal/firewall.py:72` | b | _set([...peers...])` (lines 72-73). An empty peers list would render `{ }`, which is invalid in nft. This is guarded only because `sitecfg` requires at least one peer. |
@@ -420,7 +420,7 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/sync.py:150` | a | The rate bucket `"lease": (18, 60)` is sized for "two asks a renewal ... at one peer when the other is down" (lines 150-153), i.e. exactly two peers. For N=5/7 the per-peer load differs. For N=1 there are no lease peers. |
 | `deploy/baremetal/units/regalia-admission.service:2` | b | "it asks the peers for a lease over the service tunnel". With N=1 there is no peer to issue a lease, so the daemon never serves. This needs a self-lease or owner-lease design (activation area). |
 | | | *2026-12-24 (36a36c62, 69ec44bb, 748e6f91): under `single-node` the node's own sync issues the lease, admission holds it, and the daemon serves under it; CI runs it. An installed node gets its lease once the steps after enrolment are done (README section 9a), and serves once an audit collector is configured (regalia-kms-2kmi). It has not run on production hardware.* |
-| `deploy/baremetal/units/regalia-etcd.service:52` | b | IPAddressAllow=fd72:6567:6c61::/48` only. Harmless for N=1 if peer URLs move to localhost, otherwise see `etcdconf.py:273`. |
+| `deploy/baremetal/units/regalia-etcd.service:52` | b | IPAddressAllow=fd72:6567:6c61::/48` only. Harmless for N=1 if peer URLs move to localhost, otherwise see `etcdconf.py:285`. |
 | `deploy/baremetal/units/regalia-sync.service:8` | a | Description "between the three sites"; line 1 says "three-site transport". |
 | `deploy/baremetal/units/regalia.sysusers.conf:2` | a | User description "Regalia KMS three-site transport". |
 | `deploy/baremetal/wgsvc.py:9` | b | conf()` gives "one peer for every other node". For N=1 that is zero peers. `conf()` and `verify()` (lines 220-230) appear to accept an empty set, but nothing tests it. |
@@ -633,10 +633,10 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/ETCD.md:177` | a | Timings come from "the round trip between every pair of sites". N=1 has no pair. |
 | `deploy/baremetal/etcdconf.py:69` | a | "THE TWO RETURNERS CATCH UP TOGETHER" (lines 69-74). Rationale for `MAX_LEARNERS`. |
 | `deploy/baremetal/etcdconf.py:75` | a | MAX_LEARNERS = 2` equals N-1 for N=3. Derive it as `max(1, N-1)`, or cap and document the window. For N=1 the value is irrelevant but harmless. |
-| `deploy/baremetal/etcdconf.py:155` | a | timings()` requires a measured p99 RTT `0 < rtt <= 500`. N=1 has no peer RTT, so it needs a default (etcd's 100 ms/1000 ms). |
+| `deploy/baremetal/etcdconf.py:167` | a | timings()` requires a measured p99 RTT `0 < rtt <= 500`. N=1 has no peer RTT, so it needs a default (etcd's 100 ms/1000 ms). |
 | | | *2026-12-24 (6c1e6a12): the default is built: under `single-node` the timings are `DEFAULT_TIMINGS` (100 ms/1000 ms), and `timings()` is not called.* |
-| `deploy/baremetal/etcdconf.py:212` | b | initial-cluster` is built from the manifest's members. N-generic, but N=1 gives a single-member cluster where a quorum of 1 equals the node itself. etcd then gives no replication and no protection against a crashed or bad disk. |
-| `deploy/baremetal/etcdconf.py:284` | a | check()` requires `max-learners == MAX_LEARNERS`, "both returning servers". The check must follow the parameter. |
+| `deploy/baremetal/etcdconf.py:224` | b | initial-cluster` is built from the manifest's members. N-generic, but N=1 gives a single-member cluster where a quorum of 1 equals the node itself. etcd then gives no replication and no protection against a crashed or bad disk. |
+| `deploy/baremetal/etcdconf.py:296` | a | check()` requires `max-learners == MAX_LEARNERS`, "both returning servers". The check must follow the parameter. |
 | `deploy/baremetal/lease.py:37` | a | "a tail the other two committed without the survivor": the 3-node etcd survivor story → "the majority". |
 | `deploy/baremetal/opstate.py:2` | a | "The operational state the three servers share through etcd". |
 | `deploy/baremetal/rejoin.py:5` | a | "a voting member added to a cluster of one would make the quorum two" (lines 5-6). Correct reasoning, but it assumes the survivor is the only voter. |
