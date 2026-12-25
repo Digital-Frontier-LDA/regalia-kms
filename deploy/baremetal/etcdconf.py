@@ -83,11 +83,18 @@ def cert_der(pem):
     """The DER of the one certificate in `pem` (text), or Refused."""
     require(isinstance(pem, str) and len(pem) <= MAX_PEM_BYTES and pem.count("-----BEGIN CERTIFICATE-----") == 1,
             "an etcd certificate is one PEM certificate of at most %d bytes" % MAX_PEM_BYTES)
+    # the shape before the parse: the library reads the file's blocks, so a certificate carried with a block or
+    # text around it could be refused for the parse ("not a certificate"), not for holding more than the one
+    # certificate; the re-encode below keeps the body canonical
+    text = pem.strip()
+    require(text.startswith("-----BEGIN CERTIFICATE-----") and text.endswith("-----END CERTIFICATE-----")
+            and text.count("-----BEGIN ") == 1,
+            "the etcd certificate is the one certificate and nothing else: no text or other block before or after it")
     try:
         certificate = x509.load_pem_x509_certificate(pem.encode())
     except ValueError:
         raise Refused("the etcd certificate is not a certificate") from None
-    require(pem.strip() == certificate.public_bytes(serialization.Encoding.PEM).decode().strip(),
+    require(text == certificate.public_bytes(serialization.Encoding.PEM).decode().strip(),
             "the etcd certificate is the one certificate and nothing else: no text or other block before or after it")
     return certificate.public_bytes(serialization.Encoding.DER)
 

@@ -29,16 +29,16 @@ exchanged, in what order, and what stays with the owner.
   the credential's type back, and opens it once, on the boot it was sealed on, before writing.
 - `_etcd_certificate` (`deploy/baremetal/enrol.py:2646`): the ten-year self-signed certificate; nothing trusts
   it for its signature or its name — the binding is the trust. `etcd_again` (`deploy/baremetal/enrol.py:2769`) is `enrol etcd [--renew]`.
-- The binding (`deploy/baremetal/etcdconf.py:95-111`): `{"schema", "node_id", cert_sha256, issued_at}`
+- The binding (`deploy/baremetal/etcdconf.py:102-118`): `{"schema", "node_id", cert_sha256, issued_at}`
   signed once under the key the root signed into the manifest — `signkey.sign` signs it
   (`deploy/baremetal/signkey.py:309`), `etcdconf.verify` checks it.
-- `etcdconf.choose` (`deploy/baremetal/etcdconf.py:131`): for every member, the latest binding that
+- `etcdconf.choose` (`deploy/baremetal/etcdconf.py:138`): for every member, the latest binding that
   verifies under the current manifest; refuses a member with none; never goes back to an older one
   than it rendered before (`seen`).
-- `etcdconf.timings` (`deploy/baremetal/etcdconf.py:158`): the p99 (99th percentile) round trip
+- `etcdconf.timings` (`deploy/baremetal/etcdconf.py:165`): the p99 (99th percentile) round trip
   becomes the heartbeat and the election timeout; above `MAX_RTT_MS` (500 ms,
   `deploy/baremetal/etcdconf.py:64`) it is a commissioning failure, refused, not tuned around.
-- `etcdconf.render` / `etcdconf.check` (`deploy/baremetal/etcdconf.py:185,248`): the configuration
+- `etcdconf.render` / `etcdconf.check` (`deploy/baremetal/etcdconf.py:192,255`): the configuration
   and the bundle from the manifest, the members' certificates, the round trip, and a profile. The
   multi-node shape is already there — every member on the mesh over TLS, timings measured. What is
   missing is only the enrolment around the renderer.
@@ -70,7 +70,7 @@ They go where the single-node ones go: the "etcd" step's facts in the journal (t
 the binding envelope, the `issued_at`); a second run finds the digests held and makes no TPM call.
 
 What the member does **not** make at `commit`: `peers.pem` and `etcd.conf.yml`. The bundle is exactly the
-bound certificates of every member (`deploy/baremetal/etcdconf.py:131-155`), and the configuration is
+bound certificates of every member (`deploy/baremetal/etcdconf.py:138-162`), and the configuration is
 rendered from the bundle and the round trip. Neither can exist before the other two members have
 enrolled. The unit stays skipped until `etcd.conf.yml` is there, as today.
 
@@ -90,7 +90,7 @@ delay a node — the same rule sync already lives by (`deploy/baremetal/sync.py`
 The one thing that is not self-authenticating is the **round trip**. The owner measures p99 between
 every pair of sites over the mesh (`deploy/baremetal/ETCD.md:177`), takes the worst p99, and hands
 the number to each node. `etcdconf.timings` turns it into the heartbeat and the election timeout,
-and refuses it above `MAX_RTT_MS` (`deploy/baremetal/etcdconf.py:158,64`).
+and refuses it above `MAX_RTT_MS` (`deploy/baremetal/etcdconf.py:165,64`).
 
 ## 4. The order
 
@@ -123,11 +123,11 @@ is a read, not a guess.
   or correct the manifest). A member in a non-member state is never asked for (`deploy/baremetal/etcdconf.py:49`).
 - **A node on an old manifest.** Old bindings still pass (the signing key did not move), and
   `choose` under the old manifest misses nothing: it loops only over the members of the manifest it
-  was given (`deploy/baremetal/etcdconf.py:139`) and refuses only a member of that manifest missing
-  from the offer (`deploy/baremetal/etcdconf.py:148`). The refusal that catches the case is the
+  was given (`deploy/baremetal/etcdconf.py:146`) and refuses only a member of that manifest missing
+  from the offer (`deploy/baremetal/etcdconf.py:155`). The refusal that catches the case is the
   render step's verify of every pair under the node's own manifest: a pair for a node the manifest
   does not name is refused by `etcdconf.verify` ("has no signing key in the manifest",
-  `deploy/baremetal/etcdconf.py:119`), and the owner's comparison of the recorded render epochs
+  `deploy/baremetal/etcdconf.py:126`), and the owner's comparison of the recorded render epochs
   (step 4) names a node that rendered from an old one. The node must take the new epoch first.
 - **The round trip is too big.** `timings` refuses above 500 ms: fix the network, or record the
   waiver on #432; never tune around it (`deploy/baremetal/ETCD.md:177`).
