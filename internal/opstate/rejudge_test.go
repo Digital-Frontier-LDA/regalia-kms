@@ -53,6 +53,31 @@ func (h *heardSnapshots) last() Snapshot {
 	return h.list[len(h.list)-1]
 }
 
+func (h *heardSnapshots) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.list)
+}
+
+// first is the first confirmation matching ok; it waits for one, as the cache's own state can lead its publish.
+func (h *heardSnapshots) first(t *testing.T, ok func(Snapshot) bool) Snapshot {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		for _, s := range h.list {
+			if ok(s) {
+				h.mu.Unlock()
+				return s
+			}
+		}
+		h.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("the publisher never heard the wanted confirmation")
+	return Snapshot{}
+}
+
 // startOnChain is a cache over a store holding `value` as its state-epoch entry, judged against `chain`.
 func startOnChain(t *testing.T, chain *movingChain, value []byte) (*running, *heardSnapshots) {
 	t.Helper()
@@ -119,14 +144,21 @@ func TestARefusedStateEpochIsJudgedAgainWhenTheChainCatchesUp(t *testing.T) {
 			if why := r.cache.Snapshot().StateEpochRefusal; !strings.Contains(why, c.want) {
 				t.Errorf("refused for %q, not %q", why, c.want)
 			}
-			r.clock.advance(7 * time.Second)
 			published.set(chain, nil)
 			waitEpoch(t, r, 2)
-			// the publisher hears of it at once, with the confirmation the store really gave: nothing new was confirmed
+			// the publisher hears of the epoch at once, with the confirmation the store really gave last: re-judging
+			// confirms nothing new, so the flip carries the time of the last answer (the list, at 1 h)
+			flip := heard.first(t, func(s Snapshot) bool { return s.StateEpoch == 2 })
+			if flip.ConfirmedAt != time.Hour || flip.Revision != 4800 || flip.StateEpochRefusal != "" {
+				t.Fatalf("the re-judgement published %+v: want state epoch 2 at revision 4800, confirmed when the store was last heard", flip)
+			}
+			// a progress answer from the store since the advance confirms the same revision, restamped at the store's
+			// own time: quiet is heard, not invented
+			r.clock.advance(7 * time.Second)
 			r.waitTicks(t, 2)
 			got := heard.last()
-			if got.StateEpoch != 2 || got.StateEpochRefusal != "" || got.ConfirmedAt != time.Hour || got.Revision != 4800 {
-				t.Fatalf("published %+v: want state epoch 2 at revision 4800, confirmed when the store was last heard", got)
+			if got.StateEpoch != 2 || got.StateEpochRefusal != "" || got.ConfirmedAt != time.Hour+7*time.Second || got.Revision != 4800 {
+				t.Fatalf("published %+v: want the store's progress answer since the advance: state epoch 2 at revision 4800, confirmed at the store's own time", got)
 			}
 			r.source.mu.Lock()
 			defer r.source.mu.Unlock()
@@ -134,6 +166,52 @@ func TestARefusedStateEpochIsJudgedAgainWhenTheChainCatchesUp(t *testing.T) {
 				t.Fatalf("the store was listed %d times: the entry is judged again in place", r.source.listCalls)
 			}
 		})
+	}
+}
+
+// Re-judging publishes the confirmation the store really gave last: it reads no clock and moves no confirmation's
+// time, so the publisher never hears a confirmation the store did not give (a judgement is not an answer). The clock
+// moves before the verdict, so a restamped confirmation would say 1 h 7 s; the store's last answer is the list, at 1 h.
+func TestRejudgingPublishesTheConfirmationTheStoreLastGave(t *testing.T) {
+	value, chain := stateEpochCase(t, "a's take-over at its quarantine epoch, signed by the key a holds since that epoch")
+	published := &movingChain{}
+	published.set(nil, errors.New("it cannot be opened"))
+	heard := &heardSnapshots{}
+	source := newFakeSource()
+	clock := &clock{now: time.Hour}
+	cache, err := New(Options{Source: source, Prefix: Prefix, Boottime: clock.read, Tombstone: KeyStateTombstone,
+		Verify:        Judge(nil, func() map[string]ApproverSet { return nil }, published.read),
+		ProgressEvery: 10 * time.Millisecond, Retry: 10 * time.Millisecond, OnApplied: heard.add})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the initial list: the store confirms revision 4800 at 1 h; the entry is refused for its chain
+	entries := map[string]Stored{StateEpochKey: {Value: value, ModRevision: 4712}}
+	if err := cache.replace(entries, vectorCluster, 4800); err != nil {
+		t.Fatal(err)
+	}
+	if s := cache.Snapshot(); !s.Live || s.StateEpoch != -1 {
+		t.Fatalf("the entry listed at revision 4800: want it refused for its chain, got %+v", s)
+	}
+	clock.advance(7 * time.Second)
+	published.set(chain, nil)
+
+	cache.rejudge()
+
+	if got := heard.count(); got != 1 {
+		t.Fatalf("re-judging published %d confirmations, want 1", got)
+	}
+	got := heard.last()
+	if got.StateEpoch != 2 || got.StateEpochRefusal != "" || got.ConfirmedAt != time.Hour || got.Revision != 4800 {
+		t.Fatalf("re-judging published %+v: want state epoch 2 at revision 4800 with the confirmation the store last gave (1 h), never a new one", got)
+	}
+	if _, at, ok := cache.Applied(); !ok || at != time.Hour {
+		t.Fatalf("re-judging moved the confirmation's time to %s: the store confirmed nothing new", at)
+	}
+	// the verdict is in: a later re-judgement says nothing, and the store is still the source of confirmations
+	cache.rejudge()
+	if got := heard.count(); got != 1 {
+		t.Fatalf("a re-judgement of an accepted entry published %d confirmations, want none more", got)
 	}
 }
 
