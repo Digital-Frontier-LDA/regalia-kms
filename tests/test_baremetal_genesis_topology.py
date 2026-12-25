@@ -43,7 +43,7 @@ class ShippedText(unittest.TestCase):
         data = LIMITS_FILE.read_bytes()
         self.assertEqual(tool.SINGLE_NODE_LIMITS_SHA256, hashlib.sha256(data).hexdigest())
         self.assertEqual(pathlib.Path(tool.SINGLE_NODE_LIMITS).resolve(), LIMITS_FILE)
-        self.assertIn(b"\nVersion: regalia.single-node-limits/v2\n", data)
+        self.assertIn(b"\nVersion: regalia.single-node-limits/v3\n", data)
         self.assertEqual(tool.single_node_limits(), data.decode("ascii"))
 
     def test_a_changed_text_is_refused(self):
