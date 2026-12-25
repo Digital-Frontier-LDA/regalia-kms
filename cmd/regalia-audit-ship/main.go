@@ -3,11 +3,14 @@
 // are internal/audit/trail.go's; this is the loop around them.
 //
 // It keeps no state of its own: every pass rebuilds the events from the file and checks them against
-// the collector's committed head. A file that no longer holds what the collector committed (cut
-// short, rewritten, removed) raises an alarm at the collector and the process exits 3, which the unit
-// does not restart: the trail stays stopped until an operator acts, and a manual start repeats the
-// same check. Any other failure (the collector unreachable) is retried, and the backlog metric shows
-// it.
+// the collector's committed head, beside the mark of what the head file last saw the collector
+// confirm. A file that no longer holds what the collector committed (cut short, rewritten,
+// removed), or a collector behind that mark, raises an alarm at the collector and the process
+// exits 3, which the unit does not restart: the trail stays stopped until an operator acts, and a
+// manual start repeats the same check; a collector behind the mark goes on only from the position
+// the owner's signed step names (-owner-step, internal/audit/trail_recovery.go). A head file that
+// is present but not one this shipper wrote stops it the same way, and is kept, not healed. Any
+// other failure (the collector unreachable) is retried, and the backlog metric shows it.
 package main
 
 import (
@@ -29,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -37,6 +41,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Digital-Frontier-LDA/regalia-kms/cmd/regalia-unlock/membership"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/admission"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 )
 
@@ -56,7 +62,7 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "regalia-audit-ship: "+err.Error())
-		if errors.Is(err, audit.ErrTrailTampered) {
+		if errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt) {
 			os.Exit(exitTampered)
 		}
 		os.Exit(1)
@@ -65,6 +71,12 @@ func main() {
 
 type options struct {
 	trail, path, collector, site, metrics, head string
+	ownerStep                                   string // the owner's signed step: one recovery pass, then exit
+	recoveryRequest                             string // write the statement the owner is to sign, and exit
+	nodeID                                      string
+	membershipChain                             string
+	membershipRoot                              string
+	chainOwner                                  string
 	identity                                    string // this host's client certificate: SHA-256 of its DER, hex
 	interval                                    time.Duration
 	once                                        bool
@@ -92,6 +104,12 @@ func run(arguments []string, out io.Writer) error {
 	serverCA := flags.String("server-ca", "", "PEM CA bundle the collector's certificate is verified against")
 	flags.StringVar(&o.metrics, "metrics", "", "Prometheus textfile to write after every pass (optional)")
 	flags.StringVar(&o.head, "head", "", "where to record the committed line and the archives wholly behind it, for trails.py prune (optional)")
+	flags.StringVar(&o.ownerStep, "owner-step", "", "the owner's signed step for a collector behind the trail's own mark: checked, and one recovery pass ships from where it names (then exit)")
+	flags.StringVar(&o.recoveryRequest, "trail-recovery-request", "", "write the statement the owner is to sign for a collector behind the trail's own mark, and exit: nothing is sent")
+	flags.StringVar(&o.nodeID, "node-id", "", "this host's node ID, as the membership manifest spells it (for -owner-step and -trail-recovery-request)")
+	flags.StringVar(&o.membershipChain, "membership-chain", "", "the signed membership chain, as chain.json (for -owner-step and -trail-recovery-request)")
+	flags.StringVar(&o.membershipRoot, "membership-root", "", "the pinned root key (default "+membership.RootKeyPath+")")
+	flags.StringVar(&o.chainOwner, "membership-chain-owner", "regalia-sync", "the user the chain file belongs to")
 	flags.DurationVar(&o.interval, "interval", 30*time.Second, "time between passes")
 	flags.BoolVar(&o.once, "once", false, "one pass, then exit")
 	if err := flags.Parse(arguments); err != nil {
@@ -106,6 +124,9 @@ func run(arguments []string, out io.Writer) error {
 	if o.interval < time.Second {
 		return errors.New("-interval must be at least a second")
 	}
+	if o.recoveryRequest != "" && o.ownerStep != "" {
+		return errors.New("-trail-recovery-request and -owner-step are one pass each, in opposite directions: give exactly one")
+	}
 	var err error
 	if o.identity, err = certificateIdentity(*tlsCert); err != nil {
 		return err
@@ -116,31 +137,92 @@ func run(arguments []string, out io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	return loop(ctx, sink, o, out)
+	if o.recoveryRequest != "" {
+		head, err := readHeadFile(o.head, o.trail, o.site+"."+o.trail)
+		if err != nil {
+			return err
+		}
+		// The request's position is read on a connection pinned to the certificate the
+		// statement will name, the way the pass that acts on it will be.
+		collectorCert, err := sink.CollectorCertificateSHA256(ctx)
+		if err != nil {
+			return fmt.Errorf("collector certificate: %w: %w", audit.ErrCollectorUnreachable, err)
+		}
+		pinned, err := sink.PinnedTo(collectorCert)
+		if err != nil {
+			return fmt.Errorf("pin the collector to its own certificate: %w", err)
+		}
+		return writeTrailRecoveryRequest(ctx, pinned, o, head, collectorCert, out)
+	}
+	var record audit.TrailRecord
+	if o.ownerStep != "" {
+		head, err := readHeadFile(o.head, o.trail, o.site+"."+o.trail)
+		if err != nil {
+			return err
+		}
+		step, collectorCert, err := checkTrailRecovery(ctx, sink, o, head)
+		if err != nil {
+			return err
+		}
+		// The statement is bound to the certificate the collector presented; every connection
+		// of the pass pins to it, so a collector that swaps to another CA-trusted certificate
+		// between the check and the sending cannot answer as this one.
+		pinned, err := sink.PinnedTo(collectorCert)
+		if err != nil {
+			return fmt.Errorf("pin the collector to the step's certificate: %w", err)
+		}
+		sink = pinned
+		record = audit.TrailRecord{Mark: head.Committed, Step: step}
+		o.once = true // the step is one recovery pass, then the service ships again on its own
+	}
+	return loop(ctx, sink, o, out, record)
 }
 
-func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer) error {
+func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer, record audit.TrailRecord) error {
 	stream := o.site + "." + o.trail
 	for {
 		var committed, total uint64
 		var boundaries []boundary
-		trail, err := openSegments(o.path)
+		var trail openedTrail
+		hasTrail := false
+		head, err := readHeadFile(o.head, o.trail, stream)
 		if err == nil {
-			err = handoverPending(ctx, sink, o)
-		}
-		if err == nil {
-			committed, total, err = audit.ShipTrailLines(ctx, sink, stream, o.trail, trail.start, func(walker *audit.TrailWalker, each func(audit.Event) error) error {
-				for _, archive := range trail.archives {
-					if err := walker.Feed(archive.file, true, each); err != nil {
-						return err
+			trail, err = openSegments(o.path)
+			hasTrail = err == nil
+			if err == nil {
+				err = handoverPending(ctx, sink, o, head)
+			}
+			if err == nil {
+				if record.Step == nil {
+					record.Mark = head.Committed // the trail's own mark, for the pass
+				}
+				// The owner-step pass reads the trail twice (counting, then sending):
+				pass := 0
+				committed, total, err = audit.ShipTrailLines(ctx, sink, stream, o.trail, trail.start, record, func(walker *audit.TrailWalker, each func(audit.Event) error) error {
+					pass++
+					if pass > 1 {
+						boundaries = boundaries[:0] // the count pass's boundaries are the send pass's: keep one set
 					}
-					boundaries = append(boundaries, boundary{archive.name, archive.seq, walker.Last()})
-				}
-				if trail.current == nil {
-					return nil
-				}
-				return walker.Feed(trail.current, false, each)
-			})
+					for _, archive := range trail.archives {
+						if _, seekErr := archive.file.Seek(0, 0); seekErr != nil {
+							return seekErr
+						}
+						if err := walker.Feed(archive.file, true, each); err != nil {
+							return err
+						}
+						boundaries = append(boundaries, boundary{archive.name, archive.seq, walker.Last()})
+					}
+					if trail.current == nil {
+						return nil
+					}
+					if _, seekErr := trail.current.Seek(0, 0); seekErr != nil {
+						return seekErr
+					}
+					return walker.Feed(trail.current, false, each)
+				})
+			}
+		}
+		if hasTrail {
 			trail.close()
 		}
 		if err == nil {
@@ -148,11 +230,14 @@ func loop(ctx context.Context, sink audit.TrailSink, o options, out io.Writer) e
 				fmt.Fprintf(out, "regalia-audit-ship: the head file could not be written: %v\n", headErr)
 			}
 		}
-		tampered := errors.Is(err, audit.ErrTrailTampered)
-		if metricsErr := writeMetrics(o.metrics, o.trail, committed, total, tampered, err == nil); metricsErr != nil {
+		// A trail the file no longer holds, a collector behind the trail's own mark, and a head
+		// file that is not one this shipper wrote all stop the service (exit 3): the unit does
+		// not restart them, and the metric says the trail is stopped, whatever stopped it.
+		stopped := errors.Is(err, audit.ErrTrailTampered) || errors.Is(err, audit.ErrTrailCollectorBehind) || errors.Is(err, errHeadFileCorrupt)
+		if metricsErr := writeMetrics(o.metrics, o.trail, committed, total, stopped, err == nil); metricsErr != nil {
 			fmt.Fprintf(out, "regalia-audit-ship: the metrics file could not be written: %v\n", metricsErr)
 		}
-		if tampered {
+		if stopped {
 			return err
 		}
 		if err != nil {
@@ -551,22 +636,11 @@ var errHandoverPending = errors.New("hand-over pending: this trail shipped under
 // that is another certificate, with lines shipped, while the collector has nothing for this one, the
 // hand-over has not happened. Nothing is sent; the next pass asks again. (Without a head file there is
 // nothing to compare: the operator's `regalia-audit-collector handover -discard-new-streams` recovers.)
-func handoverPending(ctx context.Context, sink audit.TrailSink, o options) error {
-	if o.head == "" || o.identity == "" {
+func handoverPending(ctx context.Context, sink audit.TrailSink, o options, head headFile) error {
+	if o.identity == "" {
 		return nil
 	}
-	raw, err := readRegular(o.head, 1<<20)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var head struct {
-		Identity  string `json:"identity"`
-		Committed uint64 `json:"committed"`
-	}
-	if json.Unmarshal(raw, &head) != nil || head.Identity == "" || head.Identity == o.identity || head.Committed == 0 {
+	if head.Identity == "" || head.Identity == o.identity || head.Committed == 0 {
 		return nil
 	}
 	position, _, err := sink.CommittedHead(ctx, o.site+"."+o.trail)
@@ -576,6 +650,205 @@ func handoverPending(ctx context.Context, sink audit.TrailSink, o options) error
 	if position == 0 {
 		return errHandoverPending
 	}
+	return nil
+}
+
+// errHeadFileCorrupt: the head file is present, but is not one this shipper wrote: unreadable,
+// not a regular file, larger than its bound, not its JSON, or naming another trail or stream.
+// The pass that finds it is refused and the shipper stops (exit 3), the way a tampered trail
+// does: the mark is the trail's own memory of what the collector confirmed, and a corrupt one
+// is not one to forget, and the pass that would have rewritten it over is the one that stops.
+var errHeadFileCorrupt = errors.New("the trail's head file is corrupt: it is not one this shipper wrote")
+
+// headFile is the shipper's own record of a trail's shipping: the client certificate it last
+// shipped under, the trail and stream it is for, and the line the collector confirmed then
+// (the trail's own mark, for the collector-behind check in internal/audit/trail_recovery.go).
+type headFile struct {
+	Identity  string `json:"identity"`
+	Trail     string `json:"trail"`
+	Stream    string `json:"stream"`
+	Committed uint64 `json:"committed"`
+}
+
+// readHeadFile is the trail's own mark, from the head file. A missing file holds no mark (the
+// collector has never confirmed a line of the trail), and the check is off: the mark is the
+// shipper's own word, and whoever can write the state directory can lower or remove it
+// (LIMITATIONS.md). A file that is present but unreadable, not regular, not its JSON, or for
+// another trail or stream is errHeadFileCorrupt: refused before anything moves, and kept,
+// not overwritten. handoverPending and the trail's mark take the file from one reading.
+func readHeadFile(path, trail, stream string) (headFile, error) {
+	if path == "" {
+		return headFile{}, nil
+	}
+	raw, err := readRegular(path, 1<<20)
+	if errors.Is(err, os.ErrNotExist) {
+		return headFile{}, nil
+	}
+	if err != nil {
+		return headFile{}, fmt.Errorf("%w: %s: %v", errHeadFileCorrupt, path, err)
+	}
+	var head headFile
+	if err := json.Unmarshal(raw, &head); err != nil || head.Trail != trail || head.Stream != stream {
+		return headFile{}, fmt.Errorf("%w: %s", errHeadFileCorrupt, path)
+	}
+	return head, nil
+}
+
+// membershipManifest is the chain's last manifest, verified from the pinned root, for the owner's
+// step: no gate, no boot session, and the file held to what the gate holds it to
+// (admission.ReadVerifiedTip), as the daemon's collector recovery takes it. A node that no longer
+// counts in the membership recovers nothing: its trails are evidence, not a stream to continue.
+func membershipManifest(o options) (map[string]any, error) {
+	if o.nodeID == "" {
+		return nil, errors.New("-node-id is needed for the owner's step")
+	}
+	if o.membershipChain == "" {
+		return nil, errors.New("-membership-chain is needed for the owner's step")
+	}
+	rootPath := o.membershipRoot
+	if rootPath == "" {
+		rootPath = membership.RootKeyPath
+	}
+	root, _, err := membership.LoadRoot(os.ReadFile, rootPath)
+	if err != nil {
+		return nil, fmt.Errorf("membership root: %w", err)
+	}
+	owner, err := chainOwner(o.chainOwner)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := admission.ReadVerifiedTip(o.membershipChain, owner, root)
+	if err != nil {
+		return nil, fmt.Errorf("membership chain: %w", err)
+	}
+	nodes, err := membership.Validate(manifest)
+	if err != nil {
+		return nil, fmt.Errorf("membership manifest: %w", err)
+	}
+	node, has := nodes[o.nodeID]
+	if !has || membership.NotCounting(fmt.Sprint(node["state"])) {
+		return nil, fmt.Errorf("%s does not count under membership epoch %v: it recovers nothing", o.nodeID, manifest["epoch"])
+	}
+	return manifest, nil
+}
+
+// chainOwner resolves the chain file's owner name to a uid. A variable so a test can resolve a
+// name without the host's user database.
+var chainOwner = func(name string) (uint32, error) {
+	account, err := user.Lookup(name)
+	if err != nil {
+		return 0, fmt.Errorf("the membership chain's owner %q is not a user on this host", name)
+	}
+	uid, err := strconv.ParseUint(account.Uid, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("the membership chain's owner %q has no numeric uid", name)
+	}
+	return uint32(uid), nil
+}
+
+// recoverySink is what the owner's step and its request read of the collector: its position,
+// the certificate it presents, and this host's own client certificate.
+type recoverySink interface {
+	audit.TrailSink
+	CollectorCertificateSHA256(context.Context) (string, error)
+	ClientCertificateSHA256() string
+}
+
+// trailStanding is the host's own reading beside the collector: the step's fields that do not
+// depend on how far the two sides reach. The previous client certificate is the one the head
+// file shipped under ("unknown" when it names none): the statement binds it, so a rotation
+// without a hand-over shows in what the owner signs.
+func trailStanding(sink recoverySink, o options, collectorCert string, head headFile) audit.TrailStanding {
+	previous := "unknown"
+	if head.Identity != "" {
+		previous = head.Identity
+	}
+	return audit.TrailStanding{
+		NodeID:                   o.nodeID,
+		Site:                     o.site,
+		Trail:                    o.trail,
+		CollectorOrigin:          strings.TrimSuffix(o.collector, "/"),
+		CollectorCertSHA256:      collectorCert,
+		ClientCertSHA256:         sink.ClientCertificateSHA256(),
+		PreviousClientCertSHA256: previous,
+	}
+}
+
+// checkTrailRecovery checks the owner's signed step against what this host reads: the manifest,
+// the collector's origin and certificate, this host's client certificate, the certificate the
+// trail's mark was written under, and the hour. It returns the step and the collector
+// certificate it bound to, which the pass then pins to (PinnedTo): the statement named that
+// certificate, and no other may answer the pass.
+func checkTrailRecovery(ctx context.Context, sink recoverySink, o options, head headFile) (*audit.TrailRecovery, string, error) {
+	manifest, err := membershipManifest(o)
+	if err != nil {
+		return nil, "", err
+	}
+	collectorCert, err := sink.CollectorCertificateSHA256(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("collector certificate: %w: %w", audit.ErrCollectorUnreachable, err)
+	}
+	raw, err := readRegular(o.ownerStep, 32<<10)
+	if err != nil {
+		return nil, "", fmt.Errorf("the signed step: %w", err)
+	}
+	step, err := audit.CheckTrailRecovery(manifest, raw, trailStanding(sink, o, collectorCert, head), time.Now())
+	if err != nil {
+		return nil, "", err
+	}
+	return step, collectorCert, nil
+}
+
+// writeTrailRecoveryRequest writes what the owner is to sign for a collector behind the trail's
+// own mark: the statement's every field but the two times, which are the owner's machine's. It
+// sends no event and changes neither side, and it reads the collector on a connection already
+// pinned to the certificate the statement names (run). The owner signs it off the nodes
+// (owner.py sign-trail-recovery), and the node checks it and re-ships from where it names
+// (-owner-step).
+func writeTrailRecoveryRequest(ctx context.Context, sink recoverySink, o options, head headFile, collectorCert string, out io.Writer) error {
+	manifest, err := membershipManifest(o)
+	if err != nil {
+		return err
+	}
+	if head.Committed == 0 {
+		return errors.New("the shipper's head file holds no mark: the collector never confirmed a line of this trail, so there is no recovery to request")
+	}
+	if head.Identity != "" && head.Identity != o.identity {
+		return errors.New("the head file records this trail shipping under another client certificate than this shipper's: hand the stream over to this one first (AUDIT-COLLECTOR.md, 4.3) before a recovery is requested")
+	}
+	position, hash, err := sink.CommittedHead(ctx, o.site+"."+o.trail)
+	if err != nil {
+		return fmt.Errorf("collector position: %w: %w", audit.ErrCollectorUnreachable, err)
+	}
+	if position >= head.Committed {
+		return fmt.Errorf("the collector holds line %d and the mark records %d: it lost none it confirmed, so no statement is needed", position, head.Committed)
+	}
+	// A collector that stands behind the prune marker lost lines the host no longer holds: no
+	// statement can cover them, and the pass will refuse them as tampering. Say so now, where
+	// the owner can still act on the collector.
+	if marker, err := readRegular(o.path+".pruned", 4096); err == nil {
+		decoder := json.NewDecoder(bytes.NewReader(marker))
+		decoder.DisallowUnknownFields()
+		var start audit.TrailStart
+		if err := decoder.Decode(&start); err != nil || start == (audit.TrailStart{}) {
+			return fmt.Errorf("%w: %s.pruned is not a prune marker", audit.ErrTrailTampered, o.path)
+		}
+		if start.Sequence > 0 && position < start.Sequence {
+			return fmt.Errorf("the collector holds line %d and the trail was pruned through line %d: the lost lines are gone from the host, and no statement covers them: that is an incident, not a recovery", position, start.Sequence)
+		}
+	}
+	statement := audit.TrailRecoveryStatement(trailStanding(sink, o, collectorCert, head), manifest, head.Committed, position, hash)
+	file, err := os.OpenFile(o.recoveryRequest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("the request: %w", err)
+	}
+	_, writeErr := file.Write(append(membership.Canonical(statement), '\n'))
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return fmt.Errorf("the request: %w", err)
+	}
+	fmt.Fprintf(out, "the trail's own mark records line %d acknowledged; the collector holds line %d\n", head.Committed, position)
+	fmt.Fprintf(out, "collector certificate: %s\n", collectorCert)
+	fmt.Fprintf(out, "WRITTEN: %s. Nothing was sent. The owner signs it off the nodes: owner.py sign-trail-recovery\n", o.recoveryRequest)
 	return nil
 }
 

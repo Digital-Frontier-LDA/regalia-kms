@@ -111,7 +111,7 @@ func TestARotatedCertificateContinuesItsStreams(t *testing.T) {
 		}
 	}
 	sink := &handlerSink{t: t, collector: collector, certificate: pki.new, site: "sitea.sync"}
-	committed, _, err := ShipTrailFrom(context.Background(), sink, "sitea.sync", "sync", walker.Last(), bytes.Join(lines[3:], nil))
+	committed, _, err := ShipTrailFrom(context.Background(), sink, "sitea.sync", "sync", walker.Last(), TrailRecord{}, bytes.Join(lines[3:], nil))
 	if err != nil || committed != 7 || len(sink.alarms) != 0 {
 		t.Fatalf("the pruned trail after a rotation: committed %d, %v, alarms %q", committed, err, sink.alarms)
 	}

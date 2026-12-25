@@ -55,7 +55,7 @@ func TestATamperedTrailStopsTheLoopAndSaysSoInTheMetrics(t *testing.T) {
 	o := options{trail: "sync", path: filepath.Join(dir, "missing.jsonl"), site: "sitea", metrics: filepath.Join(dir, "sync.prom"), interval: time.Hour}
 	sink := &fakeSink{head: 4, hash: "sha256:" + strings.Repeat("ab", 32)}
 	done := make(chan error, 1)
-	go func() { done <- loop(context.Background(), sink, o, &bytes.Buffer{}) }()
+	go func() { done <- loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, audit.ErrTrailTampered) {
@@ -79,7 +79,7 @@ func TestAnUnreachableCollectorIsRetriedNotStopped(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
 	var out bytes.Buffer
-	if err := loop(ctx, &fakeSink{unreachable: true}, o, &out); err != nil {
+	if err := loop(ctx, &fakeSink{unreachable: true}, o, &out, audit.TrailRecord{}); err != nil {
 		t.Fatalf("the loop stopped on an unreachable collector: %v", err)
 	}
 	if strings.Count(out.String(), "retrying") < 2 {
@@ -179,14 +179,14 @@ func TestARotatedAndPrunedTrailShipsTheSameEvents(t *testing.T) {
 	sink := &receiptSink{fakeSink: fakeSink{head: committed, hash: events[committed-1].Hash}, key: private, identity: identity,
 		stream: "sitea.sync", events: events, refuseSends: true}
 	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: identity, interval: time.Hour, once: true}
-	if err := loop(context.Background(), sink, o, &bytes.Buffer{}); err == nil {
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); err == nil {
 		t.Fatal("a pass whose sends all fail reported success")
 	}
 	if _, err := os.Stat(head); err == nil {
 		t.Fatal("a failed pass wrote a head file")
 	}
 	sink.refuseSends = false
-	if err := loop(context.Background(), sink, o, &bytes.Buffer{}); err != nil {
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); err != nil {
 		t.Fatal(err)
 	}
 	if want := events[committed:]; len(sink.sent) != len(want) || sink.sent[0] != want[0].Hash || sink.sent[len(want)-1] != want[len(want)-1].Hash {
@@ -213,7 +213,7 @@ func TestARotatedAndPrunedTrailShipsTheSameEvents(t *testing.T) {
 
 	// From the marker: the same events, hash for hash, as from the first line.
 	again := &fakeSink{head: committed, hash: events[committed-1].Hash}
-	if err := loop(context.Background(), again, options{trail: "sync", path: path, site: "sitea", interval: time.Hour, once: true}, &bytes.Buffer{}); err != nil {
+	if err := loop(context.Background(), again, options{trail: "sync", path: path, site: "sitea", interval: time.Hour, once: true}, &bytes.Buffer{}, audit.TrailRecord{}); err != nil {
 		t.Fatal(err)
 	}
 	if len(again.sent) != len(events)-int(committed) {
@@ -328,7 +328,7 @@ func TestAPruneAheadOfTheCollectorIsTampering(t *testing.T) {
 	}
 	o := options{trail: "sync", path: path, site: "sitea", interval: time.Hour}
 	sink := &fakeSink{head: 4, hash: "sha256:" + strings.Repeat("ef", 32)}
-	if err := loop(context.Background(), sink, o, &bytes.Buffer{}); !errors.Is(err, audit.ErrTrailTampered) || len(sink.alarms) != 1 || !strings.Contains(sink.alarms[0], "removed before they shipped") {
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, audit.ErrTrailTampered) || len(sink.alarms) != 1 || !strings.Contains(sink.alarms[0], "removed before they shipped") {
 		t.Fatalf("a marker past the collector's head: %v, alarms %q", err, sink.alarms)
 	}
 }
@@ -340,14 +340,14 @@ func TestAMarkerThatIsNotOneRaisesTheAlarm(t *testing.T) {
 		t.Fatal(err)
 	}
 	sink := &fakeSink{head: 10, hash: "sha256:" + strings.Repeat("ef", 32)}
-	err := loop(context.Background(), sink, options{trail: "sync", path: path, site: "sitea", interval: time.Hour}, &bytes.Buffer{})
+	err := loop(context.Background(), sink, options{trail: "sync", path: path, site: "sitea", interval: time.Hour}, &bytes.Buffer{}, audit.TrailRecord{})
 	if !errors.Is(err, audit.ErrTrailTampered) || len(sink.alarms) != 1 || sink.sends != 0 {
 		t.Fatalf("a forged marker: %v, %d alarms, %d sends", err, len(sink.alarms), sink.sends)
 	}
 }
 
 // TestShippingAsANewCertificateWaitsForTheHandover: #296 (regalia-kms-51). The head file says the trail
-// shipped 5 lines under certificate A; this shipper is B, and the collector knows nothing for B. Shipping
+// shipped its one line under certificate A; this shipper is B, and the collector knows nothing for B. Shipping
 // would start B's own stream, and the collector would then refuse every hand-over to B: so nothing is
 // sent until the hand-over is made (the collector then answers B with A's head).
 func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
@@ -357,17 +357,17 @@ func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 	head := filepath.Join(dir, "sync.head.json")
-	if err := os.WriteFile(head, []byte(`{"identity":"`+strings.Repeat("aa", 32)+`","trail":"sync","stream":"sitea.sync","committed":5,"archives":[]}`), 0o644); err != nil {
+	if err := os.WriteFile(head, []byte(`{"identity":"`+strings.Repeat("aa", 32)+`","trail":"sync","stream":"sitea.sync","committed":1,"archives":[]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
 	sink := &fakeSink{}
-	if err := loop(context.Background(), sink, o, &bytes.Buffer{}); !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 0 {
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 0 {
 		t.Fatalf("before the hand-over: %v, %d sends, %d alarms", err, sink.sends, len(sink.alarms))
 	}
 	events, _ := audit.TrailEvents("sync", []byte(`{"at":1,"event":"e","prev":"","seq":1}`+"\n"))
 	sink = &fakeSink{head: 1, hash: events[0].Hash} // after the hand-over the collector answers B with A's stream
-	if err := loop(context.Background(), sink, o, &bytes.Buffer{}); err != nil {
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); err != nil {
 		t.Fatalf("after the hand-over: %v", err)
 	}
 	var written struct{ Identity string }
@@ -375,7 +375,7 @@ func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
 		t.Fatalf("the pass under B did not write B's head file: %+v", written)
 	}
 	o.identity = written.Identity // the same certificate as the head file: never in the way
-	if err := loop(context.Background(), &fakeSink{head: 1, hash: events[0].Hash}, o, &bytes.Buffer{}); err != nil {
+	if err := loop(context.Background(), &fakeSink{head: 1, hash: events[0].Hash}, o, &bytes.Buffer{}, audit.TrailRecord{}); err != nil {
 		t.Fatalf("the head file's own certificate: %v", err)
 	}
 }

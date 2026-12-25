@@ -673,7 +673,16 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     procedure.
   - The first difference between two histories is named only if the collector gives receipts. This repository's collector
     gives them only when started with `-receipt-key`.
-  - The node's trail shippers (`regalia-audit-ship`) still catch up without a record with a collector that lost lines.
+  - The node's trail shippers (`regalia-audit-ship`) refuse a collector that is behind the trail's own mark and need
+    the same owner step ([`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md), 4.4); that mark is the shipper's
+    head file, and whoever can write the state directory can lower or remove it, so a collector that lost lines then
+    looks like one that is only behind. The head file is validated as the shipper's own for its trail and stream, and
+    a corrupt or foreign one stops the shipper with its bytes kept, beside a trail file that holds fewer complete
+    lines than its mark (host-side loss, an incident). The owner's signed step is checked against the owner's own copy
+    of the membership chain and pinned to the collector's certificate; nothing about the authorization is written to
+    the collector or the trail: the signed file is the operator's record, and the collector holds the re-shipped lines
+    and the alarm the shipper raised. A step stays good for its hour, so a second rollback to the same position
+    within the hour is covered by the same signed file, and leaves no further record than that.
 
 ## Single-node deployments
 

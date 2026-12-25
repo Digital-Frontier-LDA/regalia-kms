@@ -106,8 +106,9 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
 
 ## 4. Failure behaviour and alerts
 
-This section has three parts. An outage does two different things: the KMS daemon refuses to work (4.1), and the
-node's trails wait (4.2). A collector that lost events, or never had them, needs the owner (4.3).
+This section has four parts. An outage does two different things: the KMS daemon refuses to work (4.1), and the
+node's trails wait (4.2). A collector that lost events, or never had them, needs the owner: the daemon's, at its
+start (4.3), and the trail shippers', whenever they run (4.4).
 
 ### 4.1 The KMS daemon: no acknowledgement, no operation
 
@@ -151,6 +152,11 @@ unwrap, certificate-sign) included, with one node or with several. There is no s
 
 - **Unreachable.** The shipper retries each pass. The trail's writer is never slowed or blocked: the shipper only
   reads the trail file, and a trail rotates into archives (bounded) that are pruned only with a receipt.
+- **Behind its own mark.** The shipper records the last line the collector confirmed (its head file, beside the
+  prune marker of a pruned trail). A collector that stands behind that record has lost lines it confirmed: it was
+  rolled back, or replaced by an older copy. The shipper refuses to re-ship to it, raises an alarm at the
+  collector, and exits 3, which the unit does not restart. Only the owner's signed step, naming the position the
+  collector stands at, lets it go on (4.4).
 - **Alerts** (`deploy/monitoring/regalia-node.rules.yml`), from the shipper's metrics:
   - `RegaliaAuditTrailBehind`: lines not committed for 15 minutes.
   - `RegaliaAuditTrailNeverShipped`: a backlog that has never shipped.
@@ -254,6 +260,80 @@ chain. The statement is good for one hour, one collector and one position.
 
 No event is dropped or rewritten in any of this. The collector's own copy then holds the owner's statement and signature, so
 an auditor can check them against the membership chain.
+
+### 4.4 The trail's shipper stops: a collector behind the trail's own mark
+
+Each trail's shipper records, in its head file, the last line the collector confirmed (a pruned trail's prune
+marker says the same for the pruned lines). A collector that stands behind that record has lost lines it confirmed:
+it was rolled back, or replaced by an older copy. The shipper refuses to re-ship to it, raises an alarm at the
+collector, and stops: `regalia-audit-ship@<trail>` exits 3, which the unit does not restart, and a manual start
+repeats the same refusal. Only the owner lifts it, the way the daemon's journal does (4.3): one signed statement,
+for one trail, one collector, one position and one hour. Nothing is dropped or rewritten: the re-ship sends every
+line after the named position, in order.
+
+**What is recorded, and what is not.** The statement is not written to the trail and not sent to the collector:
+it is the signed file the operator carries between the steps, and its signature is checked against the owner's
+own copy of the membership chain. What the collector then holds is the re-shipped lines (the stream is unbroken
+from the named position on) and the alarm the shipper raised when it first refused, which is durable in the
+collector's alarm log and independent of the stream. The head file's mark never lowers: a pass that would write it
+below the mark is refused, so the re-ship is bounded by the lines the owner signed for. The same step stays
+valid until its hour runs out: a second rollback to that same position within the hour is covered by the same
+signed file, and leaves no further record than that.
+
+| The refusal says | It means | What to do |
+|---|---|---|
+| `it lost lines it confirmed, and the owner's step is needed` | the collector stands behind the trail's own mark | the owner step, below |
+| `names the collector at line N, and it committed M` | the collector does not stand where the owner said it did | ask the operator what moved; the owner step again, from step 2 |
+| `the step names the stream …` / `signed under the trail's mark …` / `no longer in force` | the file is for another trail, or is stale | the right file, or a new request (step 2) |
+| `its own mark records line N as confirmed, but the file holds only M complete lines` | the host's trail lost lines its mark records as confirmed | an incident: the owner step cannot cover host loss; find the lines |
+| `the trail's head file is corrupt` | the head file is not one the shipper wrote | an incident on the host: the shipper is stopped, and the file is kept for looking at |
+
+**The owner step.** You need the owner, one of the owner's approval cards, its PIN, and the owner's own copy of the
+membership chain. The statement is good for one hour, one trail and one position.
+
+1. **The shipper is already stopped** (it exits 3 and the unit does not restart it). Leave it stopped: starting it
+   again repeats the refusal.
+2. **Write the request**, as the shipper's own user, through the trail's reader group. It sends no event:
+
+       runuser -u regalia-audit-ship -G regalia-audit-sync -- python3 -Es /usr/lib/regalia-kms/deploy/baremetal/trails.py exec-ship sync \
+           -- -collector https://collector.example:8443 -site sitea \
+           -tls-cert /etc/regalia/audit-ship/client.crt -tls-key /etc/regalia/audit-ship/client.key \
+           -server-ca /etc/regalia/audit-ship/collector-ca.pem -head /var/lib/regalia-audit-ship/sync.head.json \
+           -node-id <this host's node ID> -membership-chain /var/lib/regalia-sync/chain.json \
+           -trail-recovery-request /var/lib/regalia-audit-ship/sync-request.json
+
+   `trails.py exec-ship` resolves the trail's path from its registry, as the unit does; the collector and the site
+   are the unit's own, in `/etc/regalia/audit-ship.env`. The group is the trail's reader group, the unit's own
+   (`regalia-audit-ship@sync.service.d/reader.conf`): `regalia-audit-sync` for sync, `regalia-audit` for the
+   operator tools' trails. The trails are 0640, and the shipper's user reads them through that group. If the
+   collector is not behind the mark, it writes nothing and says so.
+3. **The owner asks the collector's operator**, by another route than the node:
+   - What is the fingerprint of the collector's certificate? It must be the request's `collector_cert_sha256`.
+   - Which streams does it hold for this site, **under any certificate**, and what is the last sequence and hash of
+     each?
+   - What was lost, or restored from which backup?
+   - What is in its alarm log?
+
+   **If this trail's stream reaches a higher sequence than the request's mark, stop.** This host's record is then
+   the one that was rolled back.
+4. **On the owner's machine, never on a node, the owner signs:**
+
+       python3 -Es -m deploy.baremetal.owner sign-trail-recovery --chain CHAIN.json --root-key ROOT \
+           --request sync-request.json --out sync-signed.json --module … --serial … --key-id …
+
+   It checks the request against the owner's chain and shows the mark and the position side by side. The owner types
+   the line it prints, which names the site, the node, the trail and the position. It then refuses a card whose key
+   is not one of the manifest's `owner_keys`, before it asks for the PIN.
+5. **Back on the node, within the hour**, with the signed file where `regalia-audit-ship` can read it: the same
+   command as step 2, with `-owner-step /var/lib/regalia-audit-ship/sync-signed.json` in place of
+   `-trail-recovery-request …`. It checks the statement again (the signature under the manifest's owner keys, the
+   standing, the hour), and pins the collector to the certificate the step names: a collector that has since
+   presented another certificate cannot answer the pass. It then ships every line the collector lacks, from the
+   named position. It is one pass. If it stops part-way, the head file is unchanged and the collector stands where
+   the sending reached: the same file no longer fits (the collector moved), and a new request (step 2) covers the
+   new position. The shipper stays stopped until then.
+6. **Start the shipper:** `systemctl start regalia-audit-ship@sync`. Keep the signed file as the operator's record
+   of the authorization, and remove the request.
 
 ## 5. How to check a candidate service
 

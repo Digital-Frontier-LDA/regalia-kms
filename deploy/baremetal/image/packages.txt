@@ -105,6 +105,7 @@ activation | the activation lease (#440): no unit imports it yet; issuance over 
 anchorpolicy | the anchor-policy authority's arithmetic (#361 A, #437): nothing on the host imports it yet; enrol init does from #361 C1 (#462), which removes this line
 cardrecord | the card-ceremony record, verified on the laptop (manifest propose --genesis)
 collectorrecovery | the owner's statement for an audit collector that lost events (regalia-kms-l7kx): signed by owner.py, off the nodes
+trailrecovery | the owner's statement for a trail whose collector is behind the trail's own mark: signed by owner.py, off the nodes
 imagevariant | the production/staging image check (regalia-kms-dx7.14): run by build-rootfs.sh on the builder and by e2e/rootfs-reproducible.sh in CI
 elfclosure | every dynamic ELF file of an unpacked initrd with its loader and libraries: run by build-initrd.sh on the builder
 ekchain | the EK certificates against the pinned Infineon roots at intake (regalia-kms-x6x): run from the operator's checkout on the captured certificates, before the host runs this software
