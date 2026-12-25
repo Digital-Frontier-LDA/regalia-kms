@@ -13,7 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CANONICAL = ROOT / "docs" / "single-node-limits.md"
 COPIES = {"README.md": "## 1 node or 3 nodes?", "LIMITATIONS.md": "## Single-node deployments"}
 WORDS = ("supported", "degraded", "not supported")
-VERSION = "Version: regalia.single-node-limits/v2"     # v2: the activation-after-a-crash row (dx7.3, #736)
+VERSION = "Version: regalia.single-node-limits/v3"     # v3: every row states what is built and marks what is not
 
 # The rows the bead's acceptance criteria name, each by the start of its feature cell.
 REQUIRED = (
