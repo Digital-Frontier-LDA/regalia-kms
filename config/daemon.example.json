@@ -33,6 +33,9 @@
   "boot_session_path": "/run/regalia/boot-session",
   "membership_chain_path": "/var/lib/regalia-sync/chain.json",
   "membership_chain_owner": "regalia-sync",
+  "operational_state_endpoint": "/run/regalia-etcd/client.sock:0",
+  "operational_state_dir": "/run/regalia-state",
+  "session_key_dir": "/run/regalia-kms",
   "metrics_reader_principals": [
     "spiffe://regalia/operator/monitoring"
   ]

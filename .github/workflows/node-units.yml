@@ -4,7 +4,7 @@
 name: node units
 
 on:
-  # #694: the paths below skip these jobs when only a Go package outside them changes (22 internal/ packages, by
+  # #694: the paths below skip these jobs when only a Go package outside them changes (21 internal/ packages, by
   # GA ruling: a full run per PR costs too much). The nightly runs every job unfiltered, as the backstop: GitHub
   # applies `paths` to push and pull_request only. Hosted for now; owned runners once regalia-kms has a profile (#691).
   schedule:
@@ -35,11 +35,15 @@ on:
       - cmd/regalia-unlock/**
       - e2e/lib/threenode.py
       - e2e/lib/lease_watch.py
+      - e2e/lib/product_files.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
       - tests/swtpm_socket.py
       - deploy/systemd/regalia-kms.sysusers.conf
+      - deploy/systemd/regalia-kms.service
+      - config/daemon.example.json
+      - internal/opstate/**
   push:
     branches: [main]
     paths:
@@ -67,11 +71,15 @@ on:
       - cmd/regalia-unlock/**
       - e2e/lib/threenode.py
       - e2e/lib/lease_watch.py
+      - e2e/lib/product_files.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
       - tests/test_baremetal_heartbeat.py
       - tests/swtpm_socket.py
       - deploy/systemd/regalia-kms.sysusers.conf
+      - deploy/systemd/regalia-kms.service
+      - config/daemon.example.json
+      - internal/opstate/**
 
 permissions:
   contents: read
@@ -213,8 +221,9 @@ jobs:
 
   # regalia-kms-dx7.10 (docs/design/single-node.md 8): ONE node as a supported topology, on the three-node fixture under
   # Cluster(topology="single-node"): the genesis with its typed acknowledgement, the owner-assisted unlock (swtpm, LUKS2, the
-  # real pre-root client, the owner's machine on SoftHSM), self-lease serving under the REAL daemon (a signature, a spend held
-  # across a restart), a refused survivor authorization, a planned-outage update (dx7.8: refused without --planned-outage,
+  # real pre-root client, the owner's machine on SoftHSM), etcd's files made by enrolment's own step and etcd run on them by the
+  # shipped unit (regalia-kms-2kmi: no file only the product writes is the test's), self-lease serving under the REAL daemon (a
+  # signature, a spend held across a restart), a refused survivor authorization, a planned-outage update (dx7.8: refused without --planned-outage,
   # the owner unlocking the next image, attest-booted the retire evidence), the owner-chain re-anchor (dx7.7: recover and
   # recount from the owner's statement, the collector its witness), and the owner's revocation stopping the node within one
   # lease (dx7.10.2 runs the last two of dx7.10's steps).
@@ -243,16 +252,30 @@ jobs:
           go build -tags piv -o "$RUNNER_TEMP/regalia-kms" ./cmd/regalia-kms
           mkdir -p "$RUNNER_TEMP/audit"
           for name in regalia-audit-ship regalia-audit-collector; do go build -o "$RUNNER_TEMP/audit/$name" "./cmd/$name"; done
+      - name: Install checksum-pinned etcd v3.6.15, the version the image builds (image/etcd.pin)
+        timeout-minutes: 5  # fetch-pinned-asset.sh gives up by itself within 4 (regalia-kms-dq7)
+        env:
+          GH_TOKEN: ${{ github.token }}  # the REST asset API fallback (regalia-kms-dq7); read-only
+          ETCD_SHA256: b51d86e6bff2168de5ba8cd631c0fe6c785c7a1b32b083079f5677d6b7e2772c
+        run: |
+          .github/scripts/fetch-pinned-asset.sh \
+            https://github.com/etcd-io/etcd/releases/download/v3.6.15/etcd-v3.6.15-linux-amd64.tar.gz \
+            https://api.github.com/repos/etcd-io/etcd/releases/assets/582243404 \
+            "$ETCD_SHA256" "$RUNNER_TEMP/etcd.tar.gz"
+          tar --extract --gzip --file "$RUNNER_TEMP/etcd.tar.gz" --directory "$RUNNER_TEMP" --strip-components=1 \
+            etcd-v3.6.15-linux-amd64/etcd etcd-v3.6.15-linux-amd64/etcdctl
+          chmod 0755 "$RUNNER_TEMP/etcd" "$RUNNER_TEMP/etcdctl"
       - name: One node, genesis to revocation, the owner its one unlock peer, the real daemon serving under its own lease
         run: |
           set -o pipefail
           REGALIA_UNLOCK_BIN="$RUNNER_TEMP/regalia-unlock" REGALIA_AUDIT_BIN="$RUNNER_TEMP/audit" REGALIA_KMS_BIN="$RUNNER_TEMP/regalia-kms" \
-            sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_STEP_SUMMARY,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN,REGALIA_KMS_BIN \
+          REGALIA_ETCD_BIN="$RUNNER_TEMP/etcd" REGALIA_ETCDCTL_BIN="$RUNNER_TEMP/etcdctl" \
+            sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_STEP_SUMMARY,REGALIA_UNLOCK_BIN,REGALIA_AUDIT_BIN,REGALIA_KMS_BIN,REGALIA_ETCD_BIN,REGALIA_ETCDCTL_BIN \
             python3 -Es e2e/one-node.py | tee "$RUNNER_TEMP/one.log"
           grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/one.log" || {
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
-          grep -q '^one-node: 41 passed, 0 failed$' "$RUNNER_TEMP/one.log" || {
-            echo "::error::the one-node test did not pass all 41 checks" >&2; exit 1; }
+          grep -q '^one-node: 59 passed, 0 failed$' "$RUNNER_TEMP/one.log" || {
+            echo "::error::the one-node test did not pass all 59 checks" >&2; exit 1; }
           # dx7.10.2: no step is said as TODO any more (dx7.7's and dx7.8's run): a TODO line, counted neither way, fails the job
           prefix="$(printf '  \033[33mTODO\033[0m ')"
           [ "$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {count++} END {print count+0}' "$RUNNER_TEMP/one.log")" = 0 ] || {

@@ -92,17 +92,17 @@ Regalia KMS is designed for three nodes at three sites. One node is a supported 
 the membership manifest; it is never inferred from how many nodes answer. Some guarantees do not exist on one node,
 and the operator acknowledges them at genesis.
 
-**Status on `main`: the parts of a one-node deployment are built, but an installed node does not serve yet, and it has
-not run on production hardware.** Nothing sets up etcd or the daemon's connection to it at install, so an installed node
-gets no runtime lease (regalia-kms-2kmi). CI runs one node from genesis to revocation on a software TPM and a software
-token ([`e2e/one-node.py`](e2e/one-node.py)). It gets its lease there only because the test writes the daemon's two
-state files itself. What is built:
+**Status on `main`: a one-node deployment is built, and an enrolled node can serve, but it has not run on production
+hardware.** Enrolment writes etcd's files, and the daemon watches etcd and writes the state files that the runtime lease
+needs (regalia-kms-2kmi). CI runs one node from genesis to revocation on a software TPM and a software token
+([`e2e/one-node.py`](e2e/one-node.py)), and the test writes none of those files itself. What is built:
 
 - **Genesis:** `manifest propose --genesis` takes a required `--topology single-node|multi-node`. For one node it
   prints the limits text and records its digest after the operator types the acknowledgement.
 - **Boot:** the owner's machine unlocks the disk at every boot, in the place of a peer.
-- **Serving:** the node can issue its own 30 s runtime lease, and the daemon can serve under it. This works in CI only:
-  an installed node gets no lease yet, so it does not serve.
+- **Serving:** the node issues its own 30 s runtime lease, and the daemon serves under it. An installed node needs the
+  steps after enrolment ([section 9a](deploy/baremetal/README.md#9a-after-enrolment-on-a-single-node-etcd-the-operational-state-and-the-first-lease))
+  and an audit collector: without a collector it refuses every operation.
 - **Update:** each reboot is a planned outage, with the owner present ([`KERNEL-UPDATE.md`](KERNEL-UPDATE.md)).
 - **Recovery:** from the owner's copy of the chain, checked against the audit collector
   ([`MEMBERSHIP-RECOVERY.md`](deploy/baremetal/MEMBERSHIP-RECOVERY.md)).

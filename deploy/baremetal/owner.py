@@ -43,6 +43,14 @@ wrapped to the node's one-time key. unlock answers every boot: the envelope decr
 the signing key typed once before anything is served, and one touch for each response. It answers until the operator
 stops it (Ctrl-C) or for --serve-for seconds: the exchange has no acknowledgement, so a response sent ends nothing.
 
+THE OWNER'S STATEMENT FOR AN AUDIT COLLECTOR THAT IS EMPTY OR LOST EVENTS (regalia-kms-l7kx; collectorrecovery.py), off the nodes:
+
+    python3 -Es -m deploy.baremetal.owner sign-collector-recovery --chain CHAIN.json --root-key ROOT --request request.json \\
+         --out signed.json --module ... --serial ... --key-id ...
+
+It shows every field of the node's request and what to ask the collector's operator, and signs for one hour. The procedure
+is AUDIT-COLLECTOR.md, 4.3.
+
 --pin-env exists for tests only and is refused unless REGALIA_OWNER_TEST=1 is also set, as manifest.py's.
 """
 import argparse
@@ -535,7 +543,13 @@ def main(argv=None):
     d.add_argument("--object-id", required=True)
     d.add_argument("--reason", required=True)
     d.add_argument("--out", required=True)
-    for parser_ in (w, d):
+    cr = sub.add_parser("sign-collector-recovery", help="(off the nodes) the owner's statement for an audit collector that is empty or "
+                        "lost events it had confirmed (AUDIT-COLLECTOR.md, 4.3)")
+    cr.add_argument("--chain", required=True, help="the signed chain this machine holds (a JSON list of envelopes)")
+    cr.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
+    cr.add_argument("--request", required=True, help="what the node wrote: regalia-kms -collector-recovery-request")
+    cr.add_argument("--out", required=True)
+    for parser_ in (w, d, cr):
         for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                          ("--opensc-conf", {}), ("--pin-env", {})):
             parser_.add_argument(flag, **kw)
@@ -794,6 +808,21 @@ def main(argv=None):
             with os.fdopen(fd, "w") as f:
                 json.dump(signed, f, sort_keys=True)
             print("WRITTEN: %s, %s" % (args.out, note))
+            return 0
+        if args.op == "sign-collector-recovery":
+            off_the_nodes()
+            from deploy.baremetal import collectorrecovery, manifest as manifest_tool
+
+            def confirm_line(text):
+                print(text)
+                return keyfd.tty_line("> ")                 # the console's terminal, never standard input
+            tip = manifest_tool.verify_chain(manifest_tool.read_json(args.chain, 4 * 1024 * 1024), manifest_tool.root_key(args.root_key))
+            signed = collectorrecovery.make(tip, manifest_tool.read_json(args.request, 32768), int(time.time()), confirm_line, open_signer)
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "w") as f:
+                json.dump(signed, f, sort_keys=True)
+            print("WRITTEN: %s, valid until %s; give it to %s (regalia-kms -recover-collector)"
+                  % (args.out, signed["recovery"]["expires_at"], signed["recovery"]["node_id"]))
             return 0
         beat_by_hand(args.config, open_signer, confirm)
     except (Refused, OSError, ValueError, KeyError) as refusal:

@@ -7,7 +7,8 @@ package config
 //
 // A FIXTURE THAT SETS EVERY FIELD CANNOT FIND A DROPPED-FIELD DEFECT. Decode() applies
 // Default() and then overwrites each field only when the document carries it. The shipped
-// example (daemon.example.json) sets 24 of the 27 document fields, and the three it does
+// example (daemon.example.json) set 24 of the 27 document fields there were at that sweep
+// (it sets 34 of 39 since #432 and regalia-kms-2kmi), and the three it does
 // NOT set -- approver_keys_path, commissioning_record_path, revoked_serials_path -- are
 // exactly the three whose `if input.X != nil` guard nothing detected. Replacing any of
 // those three with a constant false passed the entire kms module: the operator's value is

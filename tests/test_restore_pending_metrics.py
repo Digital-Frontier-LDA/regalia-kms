@@ -72,8 +72,8 @@ class RestorePendingMetric(unittest.TestCase):
         self.assertIn("restore_pending_metrics()", source)
 
     def test_the_node_reads_the_same_path_etcdconf_names(self):
-        """node.py computes the marker's /var name from hostpaths (a host module), not by importing etcdconf
-        ([not-on-host]). The two must agree: a path that drifts in etcdconf would leave the gauge reading the
+        """node.py computes the marker's /var name from hostpaths, not by importing etcdconf
+        (enrolment's module). The two must agree: a path that drifts in etcdconf would leave the gauge reading the
         wrong file, and this test is the pin."""
         from deploy.baremetal import etcdconf
         self.assertEqual(hostpaths.persistent("/etc/regalia/restore-pending"), etcdconf.STORED_RESTORE_PENDING)

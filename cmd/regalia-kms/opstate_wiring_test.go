@@ -122,6 +122,32 @@ func TestTheDaemonWatchesTheOperationalStateAndPublishesWhatItApplied(t *testing
 	}
 }
 
+// EVERY CONFIRMATION OF A QUIET STORE IS WRITTEN, one that comes a little early too. A skipped one leaves applied.json
+// to age for two intervals, which is the 10 s after which admission refuses it (deploy/baremetal/lease.py, read_applied).
+func TestAnEarlyConfirmationOfAQuietStoreIsStillPublished(t *testing.T) {
+	dir := t.TempDir()
+	publisher, err := opstate.NewPublisher(dir, "0123abcd-0000-4000-8000-0123456789ab", statePublishEvery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher.Err = func(err error) { t.Error(err) }
+	at := time.Hour
+	for i, gap := range []time.Duration{0, stateProgressEvery + 20*time.Millisecond, stateProgressEvery - 20*time.Millisecond, stateProgressEvery} {
+		at += gap
+		publisher.Applied(opstate.Snapshot{ClusterID: 1, Revision: 1, ConfirmedAt: at, Live: true})
+		var written struct {
+			BoottimeNs int64 `json:"boottime_ns"`
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, opstate.AppliedFile))
+		if err != nil || json.Unmarshal(raw, &written) != nil {
+			t.Fatalf("applied.json %q: %v", raw, err)
+		}
+		if time.Duration(written.BoottimeNs) != at {
+			t.Fatalf("confirmation %d, %s after the one before it, was not written: applied.json still says %s", i, gap, time.Duration(written.BoottimeNs))
+		}
+	}
+}
+
 // etcdInDir links the etcd binary ETCD_BIN names into dir as "etcd", so the test runs a constant command
 // ("./etcd", resolved against Dir) and never a path taken from the environment. ETCD_BIN must be an absolute
 // path to an executable regular file: CI sets it to the checksum-pinned release it installed.

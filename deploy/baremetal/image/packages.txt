@@ -104,13 +104,13 @@ pkcheck | os_probe only looks for polkit, which the image does not ship (absence
 activation | the activation lease (#440): no unit imports it yet; issuance over sync follows (#432, rewritten by D32)
 anchorpolicy | the anchor-policy authority's arithmetic (#361 A, #437): nothing on the host imports it yet; enrol init does from #361 C1 (#462), which removes this line
 cardrecord | the card-ceremony record, verified on the laptop (manifest propose --genesis)
+collectorrecovery | the owner's statement for an audit collector that lost events (regalia-kms-l7kx): signed by owner.py, off the nodes
 imagevariant | the production/staging image check (regalia-kms-dx7.14): run by build-rootfs.sh on the builder and by e2e/rootfs-reproducible.sh in CI
 elfclosure | every dynamic ELF file of an unpacked initrd with its loader and libraries: run by build-initrd.sh on the builder
 ekchain | the EK certificates against the pinned Infineon roots at intake (regalia-kms-x6x): run from the operator's checkout on the captured certificates, before the host runs this software
 drill | the fault-injection drill runner (#495): run from the operator workstation against staging hosts only, over SSH (refused without --staging)
 redfish | the servers' iLOs over Redfish (power off/on, readback), from the operator workstation: drills (#495), D32's G1 fence
 fence | the owner's iLO fence (#432, G1): run by owner.py from the management network, never on a node
-etcdconf | the etcd configuration renderer (#432, D32): nothing renders it on a host yet; enrolment does, next
 initrd_drift | the scheduled initrd drift report (CI)
 manifest | regalia-manifest: propose, sign and verify membership manifests, on the laptop
 testgenesis | the staging TEST genesis material from a named TEST root (regalia-kms-223): run from the operator's checkout for a staging box, never on a node

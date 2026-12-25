@@ -37,9 +37,9 @@ called. The marker is the set's own word on itself — what the set is, said pos
 installer reads it (what each check reads, below). What the production path itself refuses:
 
 - **An image the root did not approve.** Enrolment seals nothing to an image whose PCR 11 and three signing keys are
-  not in the root-signed measurements (`enrol.py:2178-2188`); a peer gives no disk share for a quote outside the
+  not in the root-signed measurements (`enrol.py:2185-2195`); a peer gives no disk share for a quote outside the
   approved sets (`attest.py:614-626`); an update stops on a host running an unapproved image (`update.py:89-92`);
-  and the host probe fails an unapproved usrhash (`os_probe.py:1437-1439`).
+  and the host probe fails an unapproved usrhash (`os_probe.py:1497-1499`).
 - **The TEST initrd, in a production signing.** It pins the TEST membership root, and `uki.py` refuses an initrd that
   pins another root than the `--root-key` given (`uki.py:1124-1125`, `1399-1400`). Booted, it accepts only a chain
   signed by its own root (`cmd/regalia-unlock/render.go:219`, `250`), so a production chain is refused.
@@ -47,7 +47,7 @@ installer reads it (what each check reads, below). What the production path itse
   the firmware's check, not this repository's. The probe requires the recorded certificate in db
   (`host_probe.py:514-517`), but does not flag an extra one: never append the TEST certificate on a production host.
 - **Staging content.** A production build that holds any of it is refused (`imagevariant.py:112-123`, run by
-  `build-rootfs.sh:631-632`), and a host that runs it fails `sshd_absent` (`os_probe.py:1627-1653`).
+  `build-rootfs.sh:631-632`), and a host that runs it fails `sshd_absent` (`os_probe.py:1687-1713`).
 
 **`install-host.sh` refuses this set, on three independent grounds, before anything is written.** Its first
 input is the set's marker, the manifest given as `--manifest`: a marker that says `"test_only": true` installs
@@ -220,17 +220,23 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   certificate and key, and the TEST client CA, under the /etc names of the same directory (the e2e's own
   names, `kms-hardened-serve.sh:149-151`), and `"runtime_admission": "disabled-for-lab"` — and the
   example's fields beyond the e2e's come out: `issuer_*`, `fencing_*`, the `runtime_admission_path` and
-  `runtime_admission_owner` pair, `node_id`, `boot_session_path`, `membership_chain_*`, `audit_sink_url` (no
-  collector runs on this day: a host with no sink is a journal-only host, `internal/audit/reconcile.go:33-35`,
+  `runtime_admission_owner` pair, `node_id`, `boot_session_path`, `membership_chain_*`, the three operational-state
+  settings (`operational_state_endpoint`, `operational_state_dir`, `session_key_dir`: refused unless runtime admission is
+  `"required"`, `internal/config/config.go:563-565`; section 5 puts them back), `audit_sink_url` (no
+  collector runs on this day: a host with no sink is a journal-only host, `internal/audit/reconcile.go:64-66`,
   and with a bench token a configured sink would be asked and fail the start) and
-  `metrics_reader_principals`. The hardware
+  `metrics_reader_principals`.
+  This run expects day 1 to have no collector, so **send the daemon no operation request on day 1**, bench token or not. A daemon
+  whose audit journal already holds events refuses to start against a collector that holds none of them
+  (`AUDIT-COLLECTOR.md:139-144`, section 4.1), and section 5.1 adds the collector. With a bench token staged, every request
+  writes an event, a refused one too; the health endpoints write none. The hardware
   fields are all or nothing: the configuration refuses `pkcs11_module_path` without `pin_paths`,
   `secure_channel_evidence_path` and `audit_journal_path` (`internal/config/config.go:463-473`), so the four
   go in together, only if a bench token and its sealed TEST PIN are staged (section 2.9), and out together
   otherwise. Validate it off-box before the day: the check opens the paths the config names — the registry,
   the RBAC and the policy are loaded by the same preflight the daemon runs at start
-  (`cmd/regalia-kms/preflight.go:77-97`, `cmd/regalia-kms/main.go:239-243`), and the TLS certificate, key and
-  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:584-594`) — so put the TEST files
+  (`cmd/regalia-kms/preflight.go:77-97`, `cmd/regalia-kms/main.go:254-258`), and the TLS certificate, key and
+  client CA are loaded when the listener comes up (`cmd/regalia-kms/main.go:579-589`) — so put the TEST files
   at those /etc names on the build machine first, a local `/etc/regalia-kms/` holding the very files that go
   on the host, the e2e's own order, install then check (`kms-hardened-serve.sh:157-158, 179`), and then build
   the daemon OUTSIDE the checkout (`go build -tags piv -trimpath -o ~/staging-build/regalia-kms
@@ -279,7 +285,7 @@ into a file only the owner reads, outside the checkout and outside the set.
 
 **The value's file is never carried to the machine**, whichever way it was made. Leave a `testgenesis.py` one where it
 was made, out of whatever is copied from that directory: the README's own procedure lists `TEST-lockout.value` among
-the inputs copied to the node (README:1893) and feeds it to --set from there (README:1906); this run does not, 2.7a
+the inputs copied to the node (README:1897) and feeds it to --set from there (README:1910); this run does not, 2.7a
 types the value from the escrow. From `~/staging-build`, carry the set and the files of 1.6 by name, never the whole
 directory.
 
@@ -650,7 +656,7 @@ https://<the TEST config's listen_address>/v1/health/live` answers 200 over the 
 the site.json's `client_cidrs` (section 1.6; no answer at all: check that list first)
 (no token, no client certificate: `internal/auth/auth.go:148`) — not the ready endpoint: without a bench
 token the daemon's token probe stays nil, so `/v1/health/ready` answers 503 by design
-(`cmd/regalia-kms/main.go:330-336`, `internal/server/health.go:247-253`).
+(`cmd/regalia-kms/main.go:345-351`, `internal/server/health.go:247-253`).
 *Duration:* 10 min. *STOP:* `regalia-kms` fails to start — `journalctl -u regalia-kms --no-pager -n 40` names
 the cause: the ruleset assert (`units/regalia-kms.service.d/firewall.conf`, `AssertPathExists=` and the
 `ExecStartPre` that lists the table), the apparmor assert (`units/regalia-kms.service.d/apparmor.conf`), or
@@ -679,9 +685,10 @@ apparmor_parser -r -C /etc/apparmor.d/usr.sbin.regalia-kms   # complain: logs, r
 systemctl restart regalia-kms
 ```
 
-Exercise the daemon while it is in complain (the live endpoint, `/v1/health/live`; a sign operation if a
-bench token and its sealed TEST PIN are staged — the PIN path is `deploy/seal-hsm-pin.sh`,
-PIN-CUSTODY.md:69,215), then collect the events:
+Exercise the daemon while it is in complain: the restart above, which opens the bench token if one and its sealed TEST PIN
+are staged (the PIN path is `deploy/seal-hsm-pin.sh`, PIN-CUSTODY.md:69,215), and the live endpoint, `/v1/health/live`. Send no
+sign or other operation (section 1.6): with no collector it would be refused before the token is used, and its audit
+event would block section 5.1. Then collect the events:
 
 ```sh
 journalctl -k -g 'apparmor=.*profile="regalia-kms"'
@@ -978,3 +985,105 @@ of the networkd file and the sshd drop-in (1.6: per-host, not in the repository)
 which are the operating system's, not this repository's: `journalctl --directory` (3.8), `nft` (1.6),
 `ssh-keygen` (1.6), the two Python lines of 1.8, `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
 tools), `tpm2_pcrread` (3.7), `date -u -s` (2.2).
+
+## 5. After enrolment: etcd, the operational state and the first lease
+
+Not part of day 1: sections 0 to 4 run on a host that is not enrolled. Do this section once the staging host's
+`enrol commit --bootstrap` has succeeded and its epoch-2 measurements are delivered (README, section 9), before the first
+owner-assisted boot. The configuration of 5.1 is written before that boot, and the reboot of 5.2 is that boot, as in the
+README, section 9a, which also says why each step is needed. Everything in this section is TEST material.
+
+**5.1 The TEST config of an enrolled host.** Compose it off-box from the config of section 1.6, whose TEST files stay as
+they are. These fields go in, with the values of `config/daemon.example.json` unless said otherwise:
+
+- `runtime_admission`: `"required"`, in place of `"disabled-for-lab"`.
+- `runtime_admission_path`, `runtime_admission_owner` and `boot_session_path`.
+- `node_id`: this host's, the `NODE` given to `enrol init`.
+- `membership_chain_path` and `membership_chain_owner`, always with the next three: never one group without the other.
+- `operational_state_endpoint`, `operational_state_dir` and `session_key_dir` (all three or none,
+  `internal/config/config.go:560-565`).
+- `audit_sink_url`: the TEST collector's, if one runs. Without it the host gets its lease but refuses every operation: each
+  allowed one waits for the collector to confirm it (`internal/operations/coordinator.go:462`, `internal/audit/audit.go:429-431`).
+  With a bench token staged, set it before the daemon's first start on this config, and have the collector running and
+  reachable from the host. If it does not answer, the daemon does not start, and it tries again every 5 seconds. Do not take
+  the field out to get past that: the first operation request writes an event to the daemon's audit journal, and so can the
+  first `/v1/health/ready` check, which records the node's admission. The daemon would then refuse to start against the collector until the owner lifts that refusal (`AUDIT-COLLECTOR.md` section 4.3).
+
+With a bench token staged, first check on the host that the audit journal is still empty (the path is the config's
+`audit_journal_path`):
+
+```sh
+stat -c '%s %n' /var/lib/regalia-kms/audit.jsonl
+```
+
+It must print size 0, or say that there is no such file. A daemon whose journal already holds events refuses to start against a
+collector that holds none of them: `collector holds nothing for this stream` (`AUDIT-COLLECTOR.md:139-144`, section 4.1). This
+run expects an empty journal here, because day 1 sends no operation request (section 1.6).
+
+All three `fencing_*` fields stay out: nothing on a single node writes the site lease, and with them the daemon is never
+ready (`internal/fencing/standby.go:45-49`). Check the file with `-check-config` as in section 1.6, then put it on the host at
+its /var name, `/var/lib/regalia-etc/regalia-kms/config.json`. **[NOT ON MAIN: no repository command writes the TEST config;
+section 1.6 says what stands in]**
+*Expected:* the journal is empty or absent, and `-check-config` passes on the build machine. *Duration:* 10 min. *STOP:*
+
+- `-check-config` fails: fix the file off-box.
+- The journal is not empty, or the daemon later refuses to start with `collector holds nothing for this stream`
+  (`journalctl -u regalia-kms`): stop the run. The way out is the owner's step in `AUDIT-COLLECTOR.md` section 4.3, which this run does not exercise: raise it with the maintainers. Do not
+  delete, move or edit the journal, and do not take `audit_sink_url` out.
+
+**5.2 Start on enrolment's files.** First confirm that the commit made all four, on the host:
+
+```sh
+ls -l /etc/credstore.encrypted/regalia-etcd-peer.key /etc/regalia/etcd/peer.crt /etc/regalia/etcd/peers.pem /etc/regalia/etcd.conf.yml
+```
+
+If the host was enrolled by an older image, whose commit made none of them, make them now:
+
+```sh
+(cd /usr/lib/regalia-kms && python3 -Es -m deploy.baremetal.enrol etcd)
+```
+
+Then reboot, with the owner's listener ready (README, section 9, "Bring up the owner's boot tunnel and listener"). The reboot is
+needed: systemd reads a unit's conditions only when it starts the unit, so the etcd and node units that were skipped at the last
+boot stay skipped, and restarting the daemon alone starts none of them.
+*Expected:* the four files, the key 0600 and the others 0644, all root's; then a boot that the owner unlocks.
+*Duration:* 10 min. *STOP:* a file is missing after `enrol etcd`, or it refuses: record its message, and write none of the
+files by hand.
+
+**5.3 etcd, the daemon's group, the applied revision and the lease.** Allow a minute after the boot, then:
+
+```sh
+systemctl is-active regalia-etcd.service regalia-sync.service regalia-admission.service regalia-kms.service
+getent group regalia-etcd-client
+grep '^Groups:' "/proc/$(systemctl show regalia-kms.service -p MainPID --value)/status"
+date; stat -c '%y %U %n' /run/regalia-state/applied.json /run/regalia-kms/session-key.json
+(cd /usr/lib/regalia-kms && python3 -Es -m deploy.baremetal.admission)
+```
+
+*Expected:*
+
+- `active` four times.
+- The group's number is among the daemon's `Groups:` (`units/regalia-kms.service.d/etcd.conf`).
+- Both files are `regalia-kms`'s, and `applied.json` is at most 10 s old: the daemon writes it again every 5 s
+  (`cmd/regalia-kms/main.go:932`), and a lease request refuses an older one (`lease.py:226-228`).
+- The admission has `"mode": "single"` and ends with `admitted for … more seconds (single-node, under its own lease)`.
+- Run the last command again after a minute: it is still admitted, so the lease renews.
+
+With a bench token staged and the TEST collector set, `/v1/health/ready` answers 200 from the owner's machine (section 2.8
+says how to ask).
+*Duration:* 5 min. *STOP:* any of these is not so. Record `journalctl -b --no-pager -n 60` of `regalia-etcd`, `regalia-kms`
+and `regalia-admission` (`-u` for each). What the usual failures mean:
+
+- `regalia-etcd` is `inactive`: it was skipped. `systemctl status regalia-etcd` names the condition that was not met.
+- `regalia-etcd` fails with `243/CREDENTIALS`: the sealed peer key does not open on this boot. Go to 5.4.
+- `NOT ADMITTED`: the reason it prints says what the node lacks.
+
+**5.4 The peer key, only when it no longer opens or must be replaced.** The key is sealed to PCR 7, so enrolling other Secure Boot
+keys makes it unreadable, as it does a sealed PIN (`PIN-CUSTODY.md:118-119`). On the host, booted on the approved image:
+
+```sh
+(cd /usr/lib/regalia-kms && python3 -Es -m deploy.baremetal.enrol etcd --renew) && systemctl restart regalia-etcd.service
+```
+
+*Expected:* the `ETCD:` line, then 5.3's results again. *Duration:* 5 min. *STOP:* the command refuses, or etcd still does not
+start: record both messages. ETCD.md, "Replacing the peer key", says when else to do this.

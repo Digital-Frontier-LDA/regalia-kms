@@ -33,13 +33,14 @@ var binaries = []struct{ pkg, tags string }{
 	{"./cmd/regalia-unlock", ""},
 }
 
-// The packages in the build graph that the filter leaves to the nightly (#694, measured at main bb3d90c5).
+// The packages in the build graph that the filter leaves to the nightly (#694, measured at main bb3d90c5; less
+// internal/opstate, which joined the filter when the one-node job began to run the daemon on a real etcd).
 var nightlyOnly = map[string]bool{
 	"internal/api": true, "internal/approval": true, "internal/auth": true, "internal/backend": true,
 	"internal/backend/nitrokey": true, "internal/backend/pcscwatch": true, "internal/backend/reauth": true,
 	"internal/backend/yubikey": true, "internal/certs": true, "internal/controlplane": true, "internal/envelope": true,
 	"internal/executor": true, "internal/fencing": true, "internal/keywrap": true, "internal/operations": true,
-	"internal/opstate": true, "internal/pin": true, "internal/policy": true, "internal/registry": true,
+	"internal/pin": true, "internal/policy": true, "internal/registry": true,
 	"internal/secrets": true, "internal/server": true, "internal/telemetry": true,
 }
 

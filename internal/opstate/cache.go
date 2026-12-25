@@ -6,7 +6,7 @@
 // call: the cache must have applied at least the revision the server's lease carries, and its last
 // confirmation (a watch response or a progress notification) must be younger than the lease. A stalled
 // watch is stale state, never quiet state: RequestProgress is asked every ProgressEvery, so a live stream
-// confirms itself even when nothing changes.
+// confirms itself even when nothing changes, and one that has not answered by the next is dropped and listed again.
 package opstate
 
 import (
@@ -63,7 +63,8 @@ type Source interface {
 	// Watch streams the changes under prefix from fromRevision on, with progress notifications. The channel
 	// is closed when ctx ends or the stream fails.
 	Watch(ctx context.Context, prefix string, fromRevision int64) <-chan Update
-	// RequestProgress asks the store to send a progress notification on the open watch streams.
+	// RequestProgress asks the store to send a progress notification on the open watch streams. The answer comes on
+	// the channel Watch returned; a store may also send none (the Cache then lists again).
 	RequestProgress(ctx context.Context) error
 }
 
@@ -88,7 +89,8 @@ type Options struct {
 	Fresh func(key string, parsed any) error
 	// Boottime is CLOCK_BOOTTIME; confirmations are stamped with it.
 	Boottime func() (time.Duration, error)
-	// ProgressEvery is how often the cache asks for a progress notification: a fraction of the lease.
+	// ProgressEvery is how often the cache asks for a progress notification, and how long the watch has to answer
+	// one before the cache lists again: a fraction of the lease.
 	ProgressEvery time.Duration
 	// Retry is the wait before listing again after the stream fails.
 	Retry time.Duration
@@ -244,29 +246,50 @@ func (c *Cache) cycle(ctx context.Context) error {
 	updates := c.options.Source.Watch(watch, c.options.Prefix, revision+1)
 	ticker := time.NewTicker(c.options.ProgressEvery)
 	defer ticker.Stop()
+	asked := false // progress was asked for, and the watch has said nothing since
+	take := func(update Update, open bool) error {
+		if !open {
+			return errors.New("the watch stream ended")
+		}
+		if update.Err != nil {
+			return fmt.Errorf("the watch failed: %w", update.Err)
+		}
+		if update.Compacted {
+			return errors.New("the watch fell behind a compaction: listing again")
+		}
+		if err := c.apply(update); err != nil {
+			return err
+		}
+		asked = false
+		c.confirmed()
+		return nil
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
 			c.rejudge()
+			if asked {
+				select {
+				case update, open := <-updates: // the answer came together with this tick
+					if err := take(update, open); err != nil {
+						return err
+					}
+				default:
+					return fmt.Errorf("the watch did not answer a progress request within %s: listing again", c.options.ProgressEvery)
+				}
+			}
 			if err := c.options.Source.RequestProgress(watch); err != nil {
 				return fmt.Errorf("no progress could be asked of the store: %w", err)
 			}
+			asked = true
+			// asking waits while the client reconnects: the answer has a whole ProgressEvery from here
+			ticker.Reset(c.options.ProgressEvery)
 		case update, open := <-updates:
-			if !open {
-				return errors.New("the watch stream ended")
-			}
-			if update.Err != nil {
-				return fmt.Errorf("the watch failed: %w", update.Err)
-			}
-			if update.Compacted {
-				return errors.New("the watch fell behind a compaction: listing again")
-			}
-			if err := c.apply(update); err != nil {
+			if err := take(update, open); err != nil {
 				return err
 			}
-			c.confirmed()
 		}
 	}
 }

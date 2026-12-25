@@ -21,7 +21,7 @@ class OneNodeTodos(unittest.TestCase):
                                   env=dict(os.environ, RUNNER_TEMP=directory)).returncode
 
     def test_a_run_with_no_todo_passes(self):
-        self.assertEqual(self.gate("  \033[32mPASS\033[0m a step that ran", "one-node: 41 passed, 0 failed"), 0)
+        self.assertEqual(self.gate("  \033[32mPASS\033[0m a step that ran", "one-node: 59 passed, 0 failed"), 0)
 
     def test_any_todo_line_fails(self):
         for suffix in ("regalia-kms-dx7.7: re-anchor (not run)", "regalia-kms-dx7.8: planned outage (not run)", "anything else"):

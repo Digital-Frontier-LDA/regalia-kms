@@ -1,13 +1,13 @@
-# The node's side of the three-site transport (deploy/baremetal/sync.py, unlock.py): it answers peers on
-# the service tunnel and booting nodes on the unlock tunnel, pulls manifests and heartbeats from the
-# peers, keeps the membership store, and runs the heartbeat watch.
-# It is the one process that parses what other machines send, so it is not root and holds NO
-# capability. The TPM through the tss group (the store's anchor, the heartbeat counter, the lease
-# signatures). It publishes the verified chain, 0644, for the root services to verify for themselves.
+# The node's side of the three-site transport (deploy/baremetal/sync.py, unlock.py): it answers peers on the service
+# tunnel and booting nodes on the unlock tunnel, pulls manifests and heartbeats from the peers, keeps the membership
+# store, and runs the heartbeat watch. It is the one process that parses what other machines send, so it is not root and
+# holds NO capability. The TPM through the tss group (the store's anchor, the heartbeat counter, the lease signatures).
+# After=systemd-pcrphase.service: its heartbeat key and counters open only in the system phase, which that unit extends
+# last (regalia-kms-5fr7). It publishes the verified chain, 0644, for the root services to verify for themselves.
 [Unit]
 Description=Regalia KMS: membership, heartbeats and leases between the three sites
 Documentation=https://github.com/Digital-Frontier-LDA/regalia-kms/blob/main/deploy/baremetal/README.md
-After=regalia-wg-apply.service regalia-authtime.service
+After=regalia-wg-apply.service regalia-authtime.service systemd-pcrphase.service
 Wants=regalia-wg-apply.service regalia-authtime.service
 
 [Service]

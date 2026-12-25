@@ -292,17 +292,31 @@ func (gate *Gate) Chain() ([]map[string]any, error) {
 	return append([]map[string]any(nil), gate.manifests...), nil
 }
 
-// verifyChain returns the verified manifests, and their tip's epoch, digest and topology profile (membership.Profile).
-func verifyChain(raw []byte, root any) ([]map[string]any, uint64, string, string, error) {
+// verifiedChain is every manifest of a chain file's bytes, epoch 1 first, each envelope verified from the pinned root.
+func verifiedChain(raw []byte, root any) ([]map[string]any, error) {
 	document, err := membership.Load(raw, MaxChainBytes)
 	if err != nil {
-		return nil, 0, "", "", fmt.Errorf("it is not JSON: %w", err)
+		return nil, fmt.Errorf("it is not JSON: %w", err)
 	}
 	envelopes, ok := document.([]any)
 	if !ok {
-		return nil, 0, "", "", errors.New("it is not a list of envelopes")
+		return nil, errors.New("it is not a list of envelopes")
 	}
-	manifests, err := membership.ReadChain(envelopes, root)
+	return membership.ReadChain(envelopes, root)
+}
+
+// verifiedTip is the last manifest of a chain file's bytes, every envelope verified from the pinned root.
+func verifiedTip(raw []byte, root any) (map[string]any, error) {
+	manifests, err := verifiedChain(raw, root)
+	if err != nil {
+		return nil, err
+	}
+	return manifests[len(manifests)-1], nil
+}
+
+// verifyChain returns the verified manifests, and their tip's epoch, digest and topology profile (membership.Profile).
+func verifyChain(raw []byte, root any) ([]map[string]any, uint64, string, string, error) {
+	manifests, err := verifiedChain(raw, root)
 	if err != nil {
 		return nil, 0, "", "", err
 	}
@@ -316,6 +330,16 @@ func verifyChain(raw []byte, root any) ([]map[string]any, uint64, string, string
 		return nil, 0, "", "", fmt.Errorf("its tip's profile: %w", err)
 	}
 	return manifests, epoch, membership.Digest(tip), profile, nil
+}
+
+// ReadVerifiedTip is the last manifest of the chain file at path, verified from the pinned root, for a command that
+// runs with the daemon stopped: no gate, no boot session, and the file held to what the gate holds it to.
+func ReadVerifiedTip(path string, ownerUID uint32, root any) (map[string]any, error) {
+	raw, _, err := readTrustedStat(path, ownerUID, MaxChainBytes)
+	if err != nil {
+		return nil, err
+	}
+	return verifiedTip(raw, root)
 }
 
 // Open prepares a gate. It does not need the admission file to exist: until the lease service

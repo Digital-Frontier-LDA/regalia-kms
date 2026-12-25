@@ -37,7 +37,12 @@ STARTED, STARTED_NS = "Sat 2025-11-29 07:06:41.250000 UTC", 1764400001250000000
 CONFIG = "/etc/regalia-kms/config.json"
 ADMISSION = {"listen_address": "0.0.0.0:8443", "runtime_admission": "required", "runtime_admission_path": "/run/regalia/admission/admission.json",
              "runtime_admission_owner": "regalia-admission", "node_id": "site-a", "boot_session_path": "/run/regalia/boot-session",
-             "membership_chain_path": "/var/lib/regalia-sync/chain.json", "membership_chain_owner": "regalia-sync"}
+             "membership_chain_path": "/var/lib/regalia-sync/chain.json", "membership_chain_owner": "regalia-sync",
+             "operational_state_endpoint": "/run/regalia-etcd/client.sock:0", "operational_state_dir": "/run/regalia-state",
+             "session_key_dir": "/run/regalia-kms"}
+# etcd, whose socket admits one group (regalia-kms-2kmi)
+ETCD_SHOW = ("systemctl", "show", "regalia-etcd.service", "-p", "ActiveState,LoadState")
+ETCD_GROUP = ("getent", "group", "regalia-etcd-client")
 # What the lease service's unit and process look like when it runs as its own user (#191; systemd 257)
 LEASE_SHOW = ("systemctl", "show", os_probe.ADMISSION_SERVICE, "-p", "User,NoNewPrivileges,CapabilityBoundingSet,MainPID,LoadState")
 LEASE_USER = ("getent", "passwd", "regalia-admission")
@@ -97,7 +102,7 @@ def proc_status(**changed):
     caps = dict(CapInh="0000000000000000", CapPrm="0000000000000000", CapEff="0000000000000000",
                 CapBnd="0000000000000000", CapAmb="0000000000000000")
     caps.update(changed)
-    return ("Name:\tregalia-kms\nUid:\t995\t995\t995\t995\nGid:\t995\t995\t995\t995\nGroups:\t\n"
+    return ("Name:\tregalia-kms\nUid:\t995\t995\t995\t995\nGid:\t995\t995\t995\t995\nGroups:\t994 \n"
             + "".join(f"{k}:\t{v}\n" for k, v in caps.items()))
 
 
@@ -276,6 +281,8 @@ class FakeHost:
             LEASE_SHOW: show(User="regalia-admission", NoNewPrivileges="yes", CapabilityBoundingSet="", MainPID="30", LoadState="loaded"),
             LEASE_USER: "regalia-admission:x:991:991:Regalia KMS runtime admission:/var/lib/regalia-admission:/usr/sbin/nologin\n",
             KMS_IDENTITY: show(User="regalia-kms", MainPID="20", LoadState="loaded"),
+            ETCD_SHOW: show(ActiveState="active", LoadState="loaded"),
+            ETCD_GROUP: "regalia-etcd-client:x:994:\n",
             SYNC_IDENTITY: show(User="regalia-sync", MainPID="40", LoadState="loaded"),
             KMS_USER: "regalia-kms:x:995:995:Regalia KMS daemon:/var/lib/regalia-kms:/usr/sbin/nologin\n",
             SYNC_USER: "regalia-sync:x:990:990:Regalia KMS three-site transport:/var/lib/regalia-sync:/usr/sbin/nologin\n",
@@ -304,6 +311,8 @@ class FakeHost:
                            "/proc/1/ns/mnt": ROOT_MNTNS, "/proc/self/ns/mnt": ROOT_MNTNS}
         # what the ceremony approved, or the exception its verification raises (the real one: tests/test_baremetal_approved_usrhash.py)
         self.approved = (APPROVED, {USR_HASH})
+        # the anchored manifest's profile, etcd's configuration passing under it, or the exception (tests/test_baremetal_approved_usrhash.py)
+        self.etcd_profile = "single-node"
         # When the configuration was last modified and last changed: long before the daemon started. And where each path
         # leads: to itself, unless a test makes it a link.
         self.config_times = [1763990000 * 10**9, 1763990000 * 10**9]
@@ -412,6 +421,12 @@ class FakeHost:
             raise self.approved
         return self.approved
 
+    def etcd_configured(self, config):
+        assert config == "/etc/regalia/node.json", config
+        if isinstance(self.etcd_profile, Exception):
+            raise self.etcd_profile
+        return self.etcd_profile
+
     def realpath(self, path):
         return self.realpaths.get(path, path)
 
@@ -516,7 +531,7 @@ class OSProbeTests(unittest.TestCase):
                 # one primary group for both
                 lambda g: g.commands.__setitem__(SYNC_USER, "regalia-sync:x:990:995::/:/usr/sbin/nologin\n"),
                 # each process holding the other's group
-                lambda g: g.files.__setitem__("/proc/20/status", proc_status().replace("Groups:\t\n", "Groups:\t990\n")),
+                lambda g: g.files.__setitem__("/proc/20/status", proc_status().replace("Groups:\t994 \n", "Groups:\t990 994 \n")),
                 lambda g: g.files.__setitem__("/proc/40/status", sync_status(groups="106 995")),
                 # either one as root, or with no user, or a user the host does not know
                 unit(SYNC_IDENTITY, User=""), unit(SYNC_IDENTITY, User="root"), unit(KMS_IDENTITY, User="root"),
@@ -659,8 +674,8 @@ class OSProbeTests(unittest.TestCase):
                     others = {k: v["value"] for k, v in results.items() if k != control}
                     self.assertTrue(all(others.values()), others)
                     # And nothing here touches the host-role controls measured beside them, except that a KMS
-                    # process status the kernel does not give also hides the daemon's user.
-                    shared = {"bootstrap_and_kms_users_separate"} if "/proc/20/status" not in host.files else set()
+                    # process status the kernel does not give also hides the daemon's user and its groups.
+                    shared = {"bootstrap_and_kms_users_separate", "kms_runtime_admission_required"} if "/proc/20/status" not in host.files else set()
                     self.assertTrue(all(v["value"] for k, v in measure(host).items() if k not in set(SANDBOX) | shared))
 
     def test_the_daemon_s_own_configuration_must_require_a_runtime_lease(self):
@@ -669,6 +684,8 @@ class OSProbeTests(unittest.TestCase):
         self.assertTrue(results["kms_runtime_admission_required"]["value"])
         self.assertIn("runtime_admission required, node site-a, admission file /run/regalia/admission/admission.json; "
                       "the lease service runs as regalia-admission (uid 991, pid 30)", results["kms_runtime_admission_required"]["why"])
+        self.assertIn("the operational state watched through regalia-etcd.service, active on this host's single-node configuration; "
+                      "the daemon (pid 20) is in regalia-etcd-client", results["kms_runtime_admission_required"]["why"])
 
         def config(**changed):
             document = dict(ADMISSION)
@@ -694,6 +711,26 @@ class OSProbeTests(unittest.TestCase):
             ("another chain", "does not judge admissions against the membership chain", config(membership_chain_path="/tmp/chain.json")),
             ("no chain owner", "does not judge admissions against the membership chain", config(membership_chain_owner=None)),
             ("another chain owner", "does not judge admissions against the membership chain", config(membership_chain_owner="root")),
+            # regalia-kms-2kmi: with no operational state the daemon publishes no session key and no applied revision, so the
+            # lease service never issues a lease: the settings, and what they rest on, on every host
+            *(("no " + key, "does not set the operational state as this host has it: %s must be %s" % (key, ADMISSION[key]), config(**{key: None}))
+              for key in ("operational_state_endpoint", "operational_state_dir", "session_key_dir")),
+            ("a socket etcd does not make", "operational_state_endpoint must be /run/regalia-etcd/client.sock:0",
+             config(operational_state_endpoint="/run/regalia-etcd/client.sock")),
+            ("a state directory nobody reads", "operational_state_dir must be /run/regalia-state", config(operational_state_dir="/run/other")),
+            ("etcd never configured", "etcd's configuration is not this host's: cannot read /etc/regalia/etcd.conf.yml",
+             lambda g: setattr(g, "etcd_profile", ValueError("cannot read /etc/regalia/etcd.conf.yml"))),
+            ("etcd not started", "regalia-etcd.service is not active (it is 'inactive')",
+             lambda g: g.commands.__setitem__(ETCD_SHOW, show(ActiveState="inactive", LoadState="loaded"))),
+            ("etcd still starting", "regalia-etcd.service is not active (it is 'activating')",
+             lambda g: g.commands.__setitem__(ETCD_SHOW, show(ActiveState="activating", LoadState="loaded"))),
+            ("no etcd unit", "regalia-etcd.service is not loaded",
+             lambda g: g.commands.__setitem__(ETCD_SHOW, show(ActiveState="inactive", LoadState="not-found"))),
+            ("no client group", "there is no group regalia-etcd-client on this host", lambda g: g.commands.pop(ETCD_GROUP)),
+            ("a daemon outside the client group", "the running daemon (pid 20) is not in regalia-etcd-client (gid 994)",
+             lambda g: g.files.__setitem__("/proc/20/status", proc_status().replace("Groups:\t994 \n", "Groups:\t\n"))),
+            ("a daemon in another group", "the running daemon (pid 20) is not in regalia-etcd-client (gid 994)",
+             lambda g: g.files.__setitem__("/proc/20/status", proc_status().replace("Groups:\t994 \n", "Groups:\t99 1994 \n"))),
             # #191: the lease service is its own user, as the unit says and as the kernel reports
             ("no lease service user", "requires runtime admission but lacks runtime_admission_owner", config(runtime_admission_owner=None)),
             ("the lease service as root", "runtime_admission_owner is root", config(runtime_admission_owner="root")),

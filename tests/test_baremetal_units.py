@@ -228,6 +228,22 @@ class Units(unittest.TestCase):
         self.assertIn("u regalia-sync - ", users)
         self.assertIn("u regalia-admission - ", users)
 
+    def test_sync_starts_once_its_heartbeat_key_can_sign(self):
+        """regalia-kms-5fr7: the TPM signing key's policy, and the counters' a signature is reserved on, open only while PCR 11
+        holds the system phase the image was signed for (signkey.policy_session, uki.PHASE_PATHS), which
+        systemd-pcrphase.service extends last ("ready"). A sync that proposes a heartbeat before that is refused
+        and backs off (beat.Proposer), and a single node with no live heartbeat has no lease until the next try.
+
+        After= alone: systemd's own sysinit.target.wants pulls that unit into every boot. A stronger tie would stop sync with
+        it, or keep sync from starting on a host that has none."""
+        text = (UNITS / "regalia-sync.service").read_text()
+        # the [Unit]-section reader: systemd honours After= there alone, and an empty After= resets the list
+        self.assertIn("systemd-pcrphase.service", SealedCredentialsOpenInTheirPhase.ordered_after(text),
+                      "sync can propose a heartbeat before its key can sign")
+        named = lambda key: [u for line in re.findall(r"(?m)^%s=(.*)$" % key, text) for u in line.split()]
+        for tie in ("Wants", "Requires", "Requisite", "BindsTo", "PartOf", "Upholds"):
+            self.assertNotIn("systemd-pcrphase.service", named(tie), tie)
+
     def test_the_esp_advance_writes_the_esp_and_the_anchor_only(self):
         """#66 B3: root with no capability, its own command; it writes the ESP and nothing else on disk, reaches no
         network, and runs on every new published chain."""
@@ -316,6 +332,21 @@ class EtcdUnit(unittest.TestCase):
         with open(UNITS / "regalia-etcd.service") as f:
             self.assertEqual([line for line in f.read().splitlines() if line.startswith("LoadCredentialEncrypted=")],
                              ["LoadCredentialEncrypted=etcd-peer.key:/etc/credstore.encrypted/regalia-etcd-peer.key"])
+
+    def test_it_starts_once_its_sealed_key_can_open(self):
+        """regalia-kms-2kmi: the peer key's credential opens only under PCR 11 as signed for the system phase, which
+        systemd-pcrphase.service extends at the end of the boot (the "ready" phase). A start before that fails on the
+        credential (243/CREDENTIALS)."""
+        self.assertIn("systemd-pcrphase.service", unit("regalia-etcd.service")["Unit"]["After"].split())
+
+    def test_the_daemon_joins_the_socket_s_group_and_waits_for_nothing(self):
+        """regalia-kms-2kmi: outside this group the daemon cannot connect to etcd's socket, so it never publishes an applied
+        revision and the host never gets a lease. No After= and no Requires=: with etcd down the daemon runs and is refused
+        its lease, by name, and it connects when etcd is back."""
+        dropin = unit("regalia-kms.service.d/etcd.conf")
+        self.assertEqual({section: dict(dropin[section]) for section in dropin.sections()},
+                         {"Service": {"SupplementaryGroups": "regalia-etcd-client"}})
+        self.assertNotIn("no member yet", (UNITS / "regalia.sysusers.conf").read_text())
 
     def test_the_image_builds_the_etcd_it_runs(self):
         packages = (UNITS.parent / "image" / "packages.txt").read_text()

@@ -162,14 +162,19 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
       etcd reads the key from the config file, and admits a second learner only with it. The rejoin admits
       the two returners as learners together, never a third (rejoin.admit). Their promotions are still two commands
       run by hand, so the window is as short as the operator makes the gap between them.
+  - under the single-node profile, the files themselves: `enrol commit` makes the sealed peer key, its certificate and binding,
+    the bundle and the configuration (`enrol.enrol_etcd`, regalia-kms-2kmi), and the one-node test runs etcd on them.
   Not built yet:
-  - enrolment making the peer and server keys (into `systemd-creds`), the self-signed certificates and the binding;
+  - the same for a multi-node member, at enrolment;
   - the bindings travelling by sync;
   - defragmentation and the alerts on the backend's size and the corruption checks;
-  - a run of the rendered configuration under the image's etcd. The feature-gate names are v3.6's and are to be
-    confirmed there (d9's `e2e/etcd-unit-sandbox.sh`);
-  - writing the files, and the reconciler that adds or removes a running member after a root-signed epoch;
+  - a run of a multi-node configuration under the image's etcd (`e2e/etcd-unit-sandbox.sh` runs the single-node one);
+  - writing a multi-node member's files, and the reconciler that adds or removes a running member after a root-signed epoch;
   - where the measured round trip comes from (an input today).
+  **Accepted:** the peer certificate is valid for ten years, and nothing warns before it ends. A single member dials no peer,
+  so the certificate protects no traffic there; `enrol etcd --renew` replaces it (ETCD.md, "Replacing the peer key"). A change
+  of the Secure Boot keys makes the sealed key unreadable, as it does the PINs: etcd does not start, and the node stops
+  serving until that command is run.
   **Accepted:** a member re-enrolled on the same TPM keeps its signing key, so an older binding still verifies. Renderers
   that have seen the newer one refuse to go back, but a renderer starting fresh takes the newest binding it is shown.
 - **The shared operational state, `opstate/v1`: format only** (#432, ADR-0002 D32; `deploy/baremetal/opstate.py`,
@@ -177,7 +182,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   - the entries (spend, sequence, quota, key-state), the etcd key each lives under, their verification, each kind's
     transition rule, and one Reserve's transaction rule, as a library with a vector for the Go side.
   Not built yet:
-  - nothing writes or reads etcd: the daemon's transactions and watch cache are regalia-kms-ed's;
+  - the daemon's transactions: it watches etcd, but nothing writes these entries there yet (regalia-kms-ed);
   - nothing yet writes the session entries (`sessions/<node>/<boot_id>/<key>`, signed by the node's signing key at each
     daemon start), nor the spend's approvals into the signer's audit line, which the collector re-verifies against
     `approvals_sha256` (`check_approvals`); the daemon calls `may_sign` at sign (ed);
@@ -241,7 +246,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   moved, or a record lost while the node runs, has that node sign no activation for the same wait, counted from its last
   attempted grant: neither its own nor a co-signature, the same site's renewal included (regalia-kms-5df). With 3 nodes it
   signs again by itself once the wait is over and the record can be written: repair the disk; a restart only starts the
-  wait again. One node alone stays stopped (see Single-node deployments). **The runtime lease (`lease.py`) is the one serving lease under D32: 30 s, renewed at a third (every 10 s)**, issued by **one** peer over the subject's re-attested TPM. A node cut off from both peers stops within 30 s, less the 5 s admission margin. Each renewal is a re-attestation and a quote on two TPMs (no NV write), so a node's TPM does one or two quotes every 10 s. While renewals fail they back off 2 s doubling to 10 s, so a healed node is serving again within about 10 s. Each connection of a renewal may take `admission.RENEW_TIMEOUT` (3 s), so a round with both peers silent ends within 12 s, before the margin (3e's #473 finding: about 110 s at sync's 10 s deadline). Serving stops at `serve_until` on the daemon's own clock whatever the lease service is doing. A lapse watcher beside the rounds writes "not serving" to the file and the trail within half a second of the bound, even while a round waits on a peer (#486). A peer that needs more than 3 s per ask (a slow TPM, a congested link) is treated as silent. A peer whose authenticated time is more than 5 s fast issues leases the others refuse (`FUTURE_SKEW`). **Runtime-lease v2 carries the subject's etcd state and session key** (95's part of D32, with 48, d9 and ed): the request states `{cluster_id, state_epoch, state_revision, session_key}`, the subject's re-attestation quote binds them (`lease.request_binding`), the issuer refuses a revision below what it had applied one lease ago (`lease.RevisionFloor`, failing closed for one lease after the issuer starts), and the lease names all four. Revisions are compared only within one **state epoch** (`/regalia/v1/state-epoch`, #432 item (e)): etcd's `--force-new-cluster` keeps the cluster ID and the revision (measured on v3.6.15), so the epoch, not `cluster_id`, tells a survivor's new history from a lost tail. A subject of another epoch is refused, an epoch never goes back, and a rise of the issuer's own epoch drops its floor's history and fails closed for one lease. Limits of v2: (a) **The two inputs come from the daemon**, so a node whose daemon doesn't run asks for no lease. regalia-kms's etcd watch writes `/run/regalia-state/applied.json` and its session key `/run/regalia-kms/session-key.json`, as user `regalia-kms`, mode 0644 (ed's #490, `internal/opstate`). The e2e fixture runs no daemon and writes both as that user would, so a real daemon writing them is shown by ed's Go tests, not by an e2e run yet. (b) The Gate's checks (the lease's `state_epoch` its own watch's, its watch at least `state_revision`, the lease's `session_key` its own) are the Go side's: ed's state gate in #490, stated in FENCING.md (#482). (c) The issuer pins the first `cluster_id` it reads (trust on first use) until the manifest or the enrolment record names the cluster (d9). (d) A node whose daemon is down has no floor and issues no lease to its peers, which then renew through the third node (48, accepted). (e) The floor is in memory: an issuer restart refuses leases for one lease (30 s). It issues again at most **serving + one lease + one sample interval (5 s)** after it is back: the floor is sampled every 5 s between pull rounds (`Sync.FLOOR_SAMPLE_S`, #525), each sample a local read of `applied.json` (no peer request, no lease budget), and that file is fresh before the node serves, since its own lease request carries it. (f) An etcd restored from a snapshot goes back in revision: every issuer's floor then refuses ("went back") until its `regalia-sync` restarts, so a restore must restart `regalia-sync` on every node (fail closed by design). (g) The daemon writes both files only with `operational_state_endpoint` set (#490): a node without it requests no lease. (h) A cold cluster's first leases come at least one lease (30 s) after `regalia-sync` starts on the issuers, by the floor's fail-closed start. (i) No host issues a lease until etcd is formed from the manifest and the daemon writes both files (#484, #490; regalia-kms-48). (j) **Nothing writes a non-zero state epoch yet.** ed's #490 reports `state_epoch` in `applied.json`, 0 until its cache verifies the signed `/regalia/v1/state-epoch` entry (a signed opstate entry that only rises). 48's survivor take-over is to write it as its first write after `--force-new-cluster`, and genesis writes 0. Until the take-over exists, every node is at epoch 0. Refusing a lower or deleted epoch as a fault (d9) is the watch's; checking that a non-zero epoch matches a full-scope survivor authorization (d9) is survivor.py's and the daemon's. The lease layer trusts the epoch the subject's TPM binds and the issuer's own watch reports. Runtime leases are issued by **one** active peer, and `regalia-fence` is still
+  wait again. One node alone stays stopped (see Single-node deployments). **The runtime lease (`lease.py`) is the one serving lease under D32: 30 s, renewed at a third (every 10 s)**, issued by **one** peer over the subject's re-attested TPM. A node cut off from both peers stops within 30 s, less the 5 s admission margin. Each renewal is a re-attestation and a quote on two TPMs (no NV write), so a node's TPM does one or two quotes every 10 s. While renewals fail they back off 2 s doubling to 10 s, so a healed node is serving again within about 10 s. Each connection of a renewal may take `admission.RENEW_TIMEOUT` (3 s), so a round with both peers silent ends within 12 s, before the margin (3e's #473 finding: about 110 s at sync's 10 s deadline). Serving stops at `serve_until` on the daemon's own clock whatever the lease service is doing. A lapse watcher beside the rounds writes "not serving" to the file and the trail within half a second of the bound, even while a round waits on a peer (#486). A peer that needs more than 3 s per ask (a slow TPM, a congested link) is treated as silent. A peer whose authenticated time is more than 5 s fast issues leases the others refuse (`FUTURE_SKEW`). **Runtime-lease v2 carries the subject's etcd state and session key** (95's part of D32, with 48, d9 and ed): the request states `{cluster_id, state_epoch, state_revision, session_key}`, the subject's re-attestation quote binds them (`lease.request_binding`), the issuer refuses a revision below what it had applied one lease ago (`lease.RevisionFloor`, failing closed for one lease after the issuer starts), and the lease names all four. Revisions are compared only within one **state epoch** (`/regalia/v1/state-epoch`, #432 item (e)): etcd's `--force-new-cluster` keeps the cluster ID and the revision (measured on v3.6.15), so the epoch, not `cluster_id`, tells a survivor's new history from a lost tail. A subject of another epoch is refused, an epoch never goes back, and a rise of the issuer's own epoch drops its floor's history and fails closed for one lease. Limits of v2: (a) **The two inputs come from the daemon**, so a node whose daemon doesn't run asks for no lease. regalia-kms's etcd watch writes `/run/regalia-state/applied.json` and its session key `/run/regalia-kms/session-key.json`, as user `regalia-kms`, mode 0644 (ed's #490, `internal/opstate`). The multi-node e2e fixture runs no daemon and writes both as that user would. The one-node test runs the real daemon, which writes them itself from etcd (regalia-kms-2kmi). (b) The Gate's checks (the lease's `state_epoch` its own watch's, its watch at least `state_revision`, the lease's `session_key` its own) are the Go side's: ed's state gate in #490, stated in FENCING.md (#482). (c) The issuer pins the first `cluster_id` it reads (trust on first use) until the manifest or the enrolment record names the cluster (d9). (d) A node whose daemon is down has no floor and issues no lease to its peers, which then renew through the third node (48, accepted). (e) The floor is in memory: an issuer restart refuses leases for one lease (30 s). It issues again at most **serving + one lease + one sample interval (5 s)** after it is back: the floor is sampled every 5 s between pull rounds (`Sync.FLOOR_SAMPLE_S`, #525), each sample a local read of `applied.json` (no peer request, no lease budget), and that file is fresh before the node serves, since its own lease request carries it. (f) An etcd restored from a snapshot goes back in revision: every issuer's floor then refuses ("went back") until its `regalia-sync` restarts, so a restore must restart `regalia-sync` on every node (fail closed by design). (g) The daemon writes both files only with `operational_state_endpoint` set (#490): a node without it requests no lease. (h) A cold cluster's first leases come at least one lease (30 s) after `regalia-sync` starts on the issuers, by the floor's fail-closed start. (i) No host issues a lease until etcd is formed from the manifest and the daemon writes both files (#484, #490; regalia-kms-48). Enrolment does the first for a single node only. (j) **Nothing writes a non-zero state epoch yet.** ed's #490 reports `state_epoch` in `applied.json`, 0 until its cache verifies the signed `/regalia/v1/state-epoch` entry (a signed opstate entry that only rises). 48's survivor take-over is to write it as its first write after `--force-new-cluster`, and genesis writes 0. Until the take-over exists, every node is at epoch 0. Refusing a lower or deleted epoch as a fault (d9) is the watch's; checking that a non-zero epoch matches a full-scope survivor authorization (d9) is survivor.py's and the daemon's. The lease layer trusts the epoch the subject's TPM binds and the issuer's own watch reports. Runtime leases are issued by **one** active peer, and `regalia-fence` is still
   the authority for which site signs ([`FENCING.md`](FENCING.md)). **Since 2026-10-05 (ADR-0002 D32)
   every server serves**, decided but not yet built. Until #432's rework lands, the single-active rules in this entry
   (the grant record, the busy window, the 12-minute first activation) still describe the activation library's
@@ -476,8 +481,6 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
       For a Cosmos sequence it can also stop that key's signing: if the commit did store S, S is refused as a repeat,
       and S+1 is refused by the chain, which still wants S. The only way out is a re-seed, the unconstrained first
       value above, so the two are decided together. (The earlier any-higher rule stopped there the same way.)
-  - The daemon's unit doesn't yet join `regalia-etcd-client`, the group that may open etcd's socket. That
-    group arrives with #484's sysusers, and naming it before then would stop the unit from starting.
   - The lone survivor's stateless serving under the owner's authorization (D32 item 6) has no gate path yet.
   - The session key's private half lives in the Go heap. It is never written, but it isn't locked against
     swap: the hosts are expected to run without swap, and nothing checks that.
@@ -500,7 +503,9 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
       epoch), can't be told from the live history by a restarted daemon.
   - **Production must set the three settings, and `membership_chain_path` with them.** Without the three the daemon
     writes neither file, so its node requests no lease and stops serving. With the three and no chain it refuses to
-    start: a state-epoch entry could never be judged.
+    start: a state-epoch entry could never be judged. The host probe's `kms_runtime_admission_required` fails a host
+    without them, one whose etcd is not configured or not active, and one whose running daemon is not in
+    `regalia-etcd-client`.
   - **Restoring etcd from a snapshot moves its revision back.** The cache refuses a store that went backwards
     and publishes nothing, so the file goes stale. Every issuer's revision floor refuses too (#489). Both
     fail closed. The recovery step after a restore is to restart `regalia-kms` and `regalia-sync` on every
@@ -652,27 +657,55 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   node doesn't take an epoch (#469).
 - **Collector receipts carry no signed time** (#398), so a stale receipt still verifies. This matters
   for the one-peer recovery witness (#387).
+- **A collector that is empty, or lost events it had confirmed, needs the owner**
+  ([`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md), 4.3; regalia-kms-l7kx). What that step does not cover:
+  - It decides from this host's `.shipped` mark. Whoever can write the state directory can lower or remove the mark, and
+    a collector that lost events then looks like one that is only behind.
+  - If the daemon fails to write that mark, it neither logs nor counts the failure (regalia-kms-fcu9). Until a later write
+    succeeds, the mark says less than the collector confirmed, and a collector that loses just those events also looks like
+    one that is only behind.
+  - Root on the node holds the client key, so it can send events to an empty collector without the owner.
+  - The statement's hour is the node's clock. A host and a collector put back to exactly the signed positions within that
+    hour could use it again.
+  - Someone who restores the host and the collector to matching points is not detected (POLICY-ANCHOR.md, "Residuals").
+  - A host with no membership chain (a lab host) has no such step: configure its collector before its first start.
+  - If the client certificate changed, the old one is gone and the collector lost the old stream too, there is no
+    procedure.
+  - The first difference between two histories is named only if the collector gives receipts. This repository's collector
+    gives them only when started with `-receipt-key`.
+  - The node's trail shippers (`regalia-audit-ship`) still catch up without a record with a collector that lost lines.
 
 ## Single-node deployments
 
 One node is a supported topology beside three nodes (regalia-kms-dx7,
 [`docs/design/single-node.md`](docs/design/single-node.md)). Some guarantees do not exist on one node, on purpose.
 
-**Status on `main`: the parts of a one-node deployment are built, but an installed node does not serve yet, and nothing
-is measured on production hardware.** CI runs one node on a software TPM and a software token (`e2e/one-node.py`): the
-genesis with its typed acknowledgement, the owner's boot unlock, serving under a self-issued lease, a planned-outage
-update, recovery from the owner's chain, and the owner's revocation. Still missing for the whole profile:
+**Status on `main`: a one-node deployment is built. A newly enrolled node gets its runtime lease once the steps after
+enrolment are done, and serves once an audit collector is configured. A replacement does neither yet: it is held until a
+restore, and a restored node gets no lease (below). None of this has run on production hardware.** CI runs one node on a
+software TPM and a software token (`e2e/one-node.py`): the genesis with its typed acknowledgement, the owner's boot unlock,
+serving under a self-issued lease, a planned-outage update, recovery from the owner's chain, and the owner's revocation.
 
-- **serving on an installed node (regalia-kms-2kmi).** A host installed with today's units and enrolment gets no runtime
-  lease, so it does not serve. A lease request needs two state files that the daemon writes from its etcd watch, and
-  that watch does not run on an installed node:
-  - nothing writes etcd's configuration, so `regalia-etcd.service` is skipped;
-  - nothing sets the daemon's `operational_state_endpoint` and its two companion settings, so the daemon does not watch
-    etcd and does not write the two files;
-  - the daemon's unit is not in `regalia-etcd-client`, so it could not open etcd's socket.
+How an installed node comes to serve (regalia-kms-2kmi; the steps are in
+[the bare-metal README](deploy/baremetal/README.md#9a-after-enrolment-on-a-single-node-etcd-the-operational-state-and-the-first-lease), section 9a):
 
-  CI does not show this gap: its test fixture writes the two files in the daemon's place;
+- `enrol commit` writes the files etcd starts on: its configuration, the sealed peer key, the certificate and the peer
+  bundle. `regalia-etcd.service` starts on them at the next boot;
+- the operator writes the daemon's configuration, with `operational_state_endpoint` and its two companion settings. The
+  daemon's unit is in `regalia-etcd-client`, so the daemon can open etcd's socket. It watches etcd and writes the two state
+  files that a lease request needs;
+- with an audit collector configured, the node requests its lease and serves. Without one, it still gets its lease, but
+  the daemon is never ready and refuses every operation.
+
+The one-node test runs this chain with the shipped etcd unit and the real daemon, and it fails if one of its steps writes a
+file that only the product writes. It is not a whole host: it calls enrolment's etcd step instead of `enrol commit`, and the
+top of the test lists what else stands in for a host.
+
+Still missing for the whole profile:
+
 - the run on production hardware, with a real owner card and a timed restore (dx7.13);
+- a restored node's lease: the daemon has no judge of the state epoch, so a node whose store was restored, a replacement
+  included, gets no lease and does not serve (regalia-kms-gpg8);
 - operational state in etcd: the daemon records its spends in its own policy journal on the node's disk, not in etcd yet
   (see "The operational state" above);
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
@@ -716,10 +749,10 @@ stateless ones included, is refused unless a reachable audit collector acknowled
 
 Each row marked not supported or degraded is an accepted risk of the one-node profile:
 
-- **Stateful operations (approval spend-once, Cosmos sequence, key state)** (degraded): **accepted** (regalia-kms-dx7), because one disk holds the state, and a restore that raises the state epoch plus detection by the collector is the accepted bound (Q4). Built (dx7.6): single-member etcd on loopback (`etcdconf`, under the single-node profile only) and the epoch-raising restore (`restore.py`: the owner's signed statement names a state epoch above the collector's and its own ledger's, and the daemon starts only once the restored store holds it). Built (dx7.9): the daemon refuses a stateful operation while no audit collector is configured. Not built: the daemon does not commit its spends to that etcd yet; they are in its own policy journal on the node's disk.
+- **Stateful operations (approval spend-once, Cosmos sequence, key state)** (degraded): **accepted** (regalia-kms-dx7), because one disk holds the state, and a restore that raises the state epoch plus detection by the collector is the accepted bound (Q4). Built (dx7.6): single-member etcd on loopback (`etcdconf`, under the single-node profile only) and the epoch-raising restore (`restore.py`: the owner's signed statement names a state epoch above the collector's and its own ledger's, and the daemon starts only once the restored store holds it). Built (dx7.9): the daemon refuses a stateful operation while no audit collector is configured. Enrolment makes etcd's files (regalia-kms-2kmi). Not built: the daemon does not commit its spends to that etcd yet (they are in its own policy journal on the node's disk), and it has no judge of the state epoch, without which a restored node gets no lease (regalia-kms-gpg8).
 - **Activation after a crash during a grant** (degraded): **accepted** (regalia-kms-dx7), because a grant record that does not stand cannot prove the last activation epoch on one node (an activation is not bound to its genesis, and no co-signer can name the last grant), so the node fails closed rather than risk granting an epoch twice or overlapping a live lease (#736; the owner's decision of 2026-11-18). Built in dx7.3. Not built: the owner's floor restore (regalia-kms-dx7.24); until it is, a node in that state does not activate again on that TPM, and no tool (recount.py redefines the heartbeat counter, not the activation one) brings it back.
 - **Activation (who may serve)** (degraded): **accepted** (regalia-kms-dx7), because with one node there is no second signer to ask. 1-of-1 activation is built in dx7.3 (#736), and `activation.py` collects threshold - 1 co-signatures from the manifest's rule (none here) in dx7.4.
-- **Runtime lease (a revoked or cut-off node stops within 30 s)** (degraded): **accepted** (regalia-kms-dx7), because the self-issued lease keeps every binding but the outside vouch. Built (dx7.3): the node issues its own lease (`issue_self` in `lease.py`), under the single-node profile only, and the daemon serves under it in admission mode `single`. The other two modes, `lease` and `recovery`, are refused under this profile. Not built: the setup that lets an installed node get this lease, so it does not serve yet (regalia-kms-2kmi, above).
+- **Runtime lease (a revoked or cut-off node stops within 30 s)** (degraded): **accepted** (regalia-kms-dx7), because the self-issued lease keeps every binding but the outside vouch. Built (dx7.3): the node issues its own lease (`issue_self` in `lease.py`), under the single-node profile only, and the daemon serves under it in admission mode `single`. The other two modes, `lease` and `recovery`, are refused under this profile. Built (regalia-kms-2kmi, above): enrolment makes etcd's files and the daemon writes the two state files, so an installed node gets this lease. Not run on production hardware (dx7.13).
 - **Survives the loss of a node** (not supported): **accepted** (regalia-kms-dx7), because inherent to one node: nothing to build.
 - **Survives a site, provider or network-path outage** (not supported): **accepted** (regalia-kms-dx7), because inherent to one site: nothing to build.
 - **Unattended reboot** (not supported): **accepted** (regalia-kms-dx7), because the price of keeping theft resistance and image retirement (Q1). The owner unlock is built (dx7.5): the owner's machine is the one unlock peer (`owner.py unlock`, the response signed by an owner key the single-node boot configuration holds), and enrolment makes one owner path beside the recovery keyslot. The boot mesh with the owner as its only WireGuard peer is built too (dx7.6, `bootnet.py`). Not measured: the run with a real owner card (dx7.13).

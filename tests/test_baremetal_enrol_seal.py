@@ -238,13 +238,13 @@ class ApprovedImage(unittest.TestCase):
             return enrol.approved_image("image.efi", self.paths["record"], self.paths["initrd"], self.paths["system"],
                                         "sb.crt", document, "a")
 
-    def test_an_image_the_measurements_accept_gives_its_initrd_key(self):
+    def test_an_image_the_measurements_accept_gives_both_its_keys(self):
         seen = {}
 
         def verify(image, record, keys, cert, run):
             seen.update(image=image, record=record, keys=keys, cert=cert)
             return dict(self.pcr11)
-        self.assertEqual(self.approve(self.document(self.pcr11), verify), PEM)
+        self.assertEqual(self.approve(self.document(self.pcr11), verify), (PEM, b"system key"))
         self.assertEqual(seen["keys"], {"initrd": PEM, "system": b"system key"})
         self.assertEqual((seen["image"], seen["cert"], seen["record"]), ("image.efi", "sb.crt", self.record))
 
