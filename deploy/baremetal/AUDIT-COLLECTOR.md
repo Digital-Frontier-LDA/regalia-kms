@@ -106,8 +106,9 @@ All of it lives under `/etc/regalia/audit-ship/` and `/etc/regalia/audit-ship.en
 
 ## 4. Failure behaviour and alerts
 
-This section has three parts. An outage does two different things: the KMS daemon refuses to work (4.1), and the
-node's trails wait (4.2). A collector that lost events, or never had them, needs the owner (4.3).
+This section has four parts. An outage does two different things: the KMS daemon refuses to work (4.1), and the
+node's trails wait (4.2). A collector that lost events, or never had them, needs the owner: the daemon's, at its
+start (4.3), and the trail shippers', whenever they run (4.4).
 
 ### 4.1 The KMS daemon: no acknowledgement, no operation
 
@@ -151,6 +152,11 @@ unwrap, certificate-sign) included, with one node or with several. There is no s
 
 - **Unreachable.** The shipper retries each pass. The trail's writer is never slowed or blocked: the shipper only
   reads the trail file, and a trail rotates into archives (bounded) that are pruned only with a receipt.
+- **Behind its own mark.** The shipper records the last line the collector confirmed (its head file, beside the
+  prune marker of a pruned trail). A collector that stands behind that record has lost lines it confirmed: it was
+  rolled back, or replaced by an older copy. The shipper refuses to re-ship to it, raises an alarm at the
+  collector, and exits 3, which the unit does not restart. Only the owner's signed step, naming the position the
+  collector stands at, lets it go on (4.4).
 - **Alerts** (`deploy/monitoring/regalia-node.rules.yml`), from the shipper's metrics:
   - `RegaliaAuditTrailBehind`: lines not committed for 15 minutes.
   - `RegaliaAuditTrailNeverShipped`: a backlog that has never shipped.
@@ -254,6 +260,160 @@ chain. The statement is good for one hour, one collector and one position.
 
 No event is dropped or rewritten in any of this. The collector's own copy then holds the owner's statement and signature, so
 an auditor can check them against the membership chain.
+
+### 4.4 The trail's shipper stops: a collector behind the trail's own mark
+
+Each trail's shipper records, in its head file, the last line the collector confirmed (a pruned trail's prune
+marker says the same for the pruned lines). A collector that stands behind that record has lost lines it confirmed:
+it was rolled back, or replaced by an older copy. The shipper refuses to re-ship to it, raises an alarm at the
+collector, and stops: `regalia-audit-ship@<trail>` exits 3, which the unit does not restart, and a manual start
+repeats the same refusal. The stop also holds the trail's prune: the shipper writes a hold file beside its head
+file (`<head>.held`), and the daily prune (`regalia-audit-prune@<trail>.timer`, `trails.py prune`) removes
+nothing while the hold stands — the shipper's first successful pass removes the hold, and the prune resumes.
+The hold's publication and the prune's removals stand under one lock — the exclusive `flock` on the head
+file's parent directory (the shipper's state directory, `0755`), opened read-only by both: the shipper takes
+it around the hold's write and sync, and the prune takes it from its hold check through its last unlink and
+the marker install, re-checking the hold under it (`trails.py`'s `_prune_lock`) — so a hold published after a
+prune's first check either stands when that prune re-checks, and the prune removes nothing, or the prune
+finished its removals before the hold stood.
+Only the owner lifts it, the way the daemon's journal does (4.3): one signed statement,
+for one trail, one collector, one position and one hour. Nothing is dropped or rewritten: the re-ship sends every
+line after the named position, in order.
+
+**What is recorded, and what is not.** The statement is not written to the trail and not sent to the collector:
+it is the signed file the operator carries between the steps, and its signature is checked against the owner's
+own copy of the membership chain. What the collector then holds is the re-shipped lines (the stream is unbroken
+from the named position on) and, when the shipper's report was admitted, the alarm the shipper raised when it
+first refused, which is durable in the collector's alarm log and independent of the stream. The collector may
+hold no such alarm: the collector refused it — a client past its share of reported alarms within its window
+is answered 429, its later reports with nothing written — and a refusal is an answer, so in that case it
+holds none. The report may also have failed on the wire, or the collector may have recorded it and lost the
+answer: a report without its 204 says nothing about what the collector wrote, and the alarm may be in its
+log even though the shipper reports it unraised. The shipper stops either way, and its error —
+`the alarm could not be raised at the collector` — names the outcome as unknown: the operator checks both
+sides, the shipper's error and the collector's alarm log, for what was recorded. The head file's mark never
+lowers: a pass that would
+write it below the mark is refused, so the re-ship is bounded by the lines the owner signed for. The same step
+stays valid until its hour runs out, while the trail's mark is unchanged: a second rollback to that same
+position within the hour is covered by the same signed file, and leaves no further record than that. The mark
+is what the step was signed under: a recovery that went on advances it (the pass writes the head file where the
+collector stands now), and a step that names the older mark is then refused, whatever the hour — `the step was
+signed under the trail's mark N, which is now M: make a new request`.
+
+| The refusal says | It means | What to do |
+|---|---|---|
+| `it lost lines it confirmed, and the owner's step is needed` | the collector stands behind the trail's own mark | the owner step, below |
+| `names the collector at line N, and it committed M` | the collector does not stand where the owner said it did | ask the operator what moved; the owner step again, from step 2 |
+| `the step names the stream …` / `signed under the trail's mark …` / `no longer in force` | the file is for another trail, or is stale | the right file, or a new request (step 2) |
+| `its own mark records line N as confirmed, but the file holds only M complete lines` | the host's trail lost lines its mark records as confirmed | an incident: the owner step cannot cover host loss; find the lines |
+| `the trail's head file is corrupt` | the head file is not one the shipper wrote | an incident on the host: the shipper is stopped, and the file is kept for looking at |
+
+**An empty stream after a hand-over reads as a pending one, and the shipper says so out loud.** When the
+trail's head file still records another client certificate and the collector answers this one with position
+zero, the shipper cannot ship — its `hand-over pending` refusal — and it cannot write a recovery request
+either, which would have to name a position it cannot prove. It waits, refusing on every pass, and after the
+state has been pending for an hour it raises a distinct alarm at the collector — once, on the same path as
+the collector-behind alarm. The hour runs from the first time this shipper saw the state, and that first
+seen is kept on disk beside the head file, so a shipper that restarts often continues the same hour; a
+restart after the alarm raises no second one — the record on disk says the alarm went and was recorded —
+and a report that failed is raised again on later passes until it is recorded. The alarm names the state and the way out, and neither needs the owner: the stream is
+empty at the collector while the head records another client certificate, so if the hand-over is pending,
+run `regalia-audit-ship handover`; if the collector lost the stream, restore it from the collector's
+backup, or, having verified that on the collector's host, set the trail's head file to this certificate with
+`committed` 0. A zero position has those two readings because the contract (section 1) reports positions
+only — no endpoint reports the hand-over state — so the shipper refuses the pending way in both, and
+closing the gap needs a new endpoint in the collector's contract. The alarm is meant to reach the
+collector's log even when nobody has looked at the shipper's error, but a report that keeps failing can
+leave no alarm in that log at all, and a recorded report whose response was lost — or a crash before the
+record is saved — can give a second one: the operator checks both the shipper's error and the collector's
+alarm log for what was recorded.
+- **The hand-over is not recorded** — on the collector's host, by another route than the node: `handovers.jsonl`
+  holds no line for this certificate, and the alarm log names no record for it. Make it: 4.3, "The
+  certificate changed." The shipper then reads the line's first identity's streams and goes on its own. If
+  the old certificate has no stream file at all there, the hand-over is refused (it has nothing to hand
+  over): restore the collector's state from its backup first. An empty stream file is still a stream: the
+  hand-over is accepted, and the next branch applies.
+- **The hand-over is recorded, and the stream for this site is empty or lost:** if a backup of the collector's
+  state holds the stream, restore it, and compare the restored position with the mark — and with the trail's
+  own complete lines, which the mark records but does not measure: at the mark or past it, with the trail
+  still holding the lines, the shipper goes on its own. A restored collector past the trail's actual length
+  (the trail holds five complete lines, the collector eight) is host-side loss, not a collector behind the
+  mark: the shipper stops with the alarm that the file holds fewer complete lines than the collector
+  committed (internal/audit/trail.go:449-450), and the missing lines are to be found, not shipped over.
+  Nonzero and below the mark, the shipper still refuses, the collector standing behind the trail's own mark,
+  so take the owner step below, provided the trail still holds the lines.
+  If there is no backup, the collector truly holds nothing for this certificate: having verified that on
+  the collector's host, set the trail's head file to this certificate with `committed` 0 (the state the
+  collector actually holds for it), and start the shipper. It re-ships the whole trail, the collector files
+  the lines under the handed-over stream, and the head file advances again. That works only while the trail
+  still holds its first line: a trail with a prune marker stops instead, with the alarm that lines were
+  removed before they shipped, and then only the collector's backup restores the stream. The owner's step cannot cover this
+  state today: the request path refuses the zero position it would have to name, and a step for a zero position
+  would not distinguish the state from a pending hand-over.
+
+**The owner step.** You need the owner, one of the owner's approval cards, its PIN, and the owner's own copy of the
+membership chain. The statement is good for one hour, one trail and one position.
+
+1. **The shipper is already stopped** (it exits 3 and the unit does not restart it). Leave it stopped: starting it
+   again repeats the refusal. **Stop the trail's prune timer and a run of the prune already going**
+   (`systemctl stop regalia-audit-prune@<trail>.timer regalia-audit-prune@<trail>.service`) while you act: the
+   hold file covers the stops the shipper has seen, and a rollback before its next pass is not among them
+   (LIMITATIONS.md) — the timer stopped, no prune starts while the recovery is open, and the one that was
+   running is stood down with it: `systemctl is-active regalia-audit-prune@<trail>.timer regalia-audit-prune@<trail>.service`
+   says `inactive` for both, and no prune runs while the recovery is open.
+2. **Write the request**, as the shipper's own user, through the trail's reader group. It sends no event.
+   The trail in the commands below is `sync`, the example: substitute the affected trail wherever `sync`
+   stands — its reader group in `-G`, its head path in `-head` (and in the request's and signed file's
+   names), and its unit instances in step 6's starts.
+
+       runuser -u regalia-audit-ship -g regalia-audit-ship -G regalia-audit-sync -- python3 -Es /usr/lib/regalia-kms/deploy/baremetal/trails.py exec-ship sync \
+           -- -collector https://collector.example:8443 -site sitea \
+           -tls-cert /etc/regalia/audit-ship/client.crt -tls-key /etc/regalia/audit-ship/client.key \
+           -server-ca /etc/regalia/audit-ship/collector-ca.pem -head /var/lib/regalia-audit-ship/sync.head.json \
+           -node-id <this host's node ID> -membership-chain /var/lib/regalia-sync/chain.json \
+           -trail-recovery-request /var/lib/regalia-audit-ship/sync-request.json
+
+   `trails.py exec-ship` resolves the trail's path from its registry, as the unit does; the collector and the site
+   are the unit's own, in `/etc/regalia/audit-ship.env`. The group is the trail's reader group, the unit's own
+   (`regalia-audit-ship@sync.service.d/reader.conf`): `regalia-audit-sync` for sync, `regalia-audit` for the
+   operator tools' trails. The trails are 0640, and the shipper's user reads them through that group. `-g`
+   keeps the shipper's own primary group: with only `-G`, `runuser` takes the first supplementary group as the
+   primary, and the user cannot read its `client.key` (0640 root:regalia-audit-ship), and fails before writing
+   the request. If the collector is not behind the mark, it writes nothing and says so.
+3. **The owner asks the collector's operator**, by another route than the node:
+   - What is the fingerprint of the collector's certificate? It must be the request's `collector_cert_sha256`.
+   - Which streams does it hold for this site, **under any certificate**, and what is the last sequence and hash of
+     each?
+   - What was lost, or restored from which backup?
+   - What is in its alarm log?
+
+   **If this trail's stream reaches a higher sequence than the request's mark, stop.** This host's record is then
+   the one that was rolled back.
+4. **On the owner's machine, never on a node, the owner signs:**
+
+       python3 -Es -m deploy.baremetal.owner sign-trail-recovery --chain CHAIN.json --root-key ROOT \
+           --request sync-request.json --out sync-signed.json --module … --serial … --key-id …
+
+   It checks the request against the owner's chain and shows the mark and the position side by side. The owner types
+   the line it prints, which names the site, the node, the trail and the position. It then refuses a card whose key
+   is not one of the manifest's `owner_keys`, before it asks for the PIN.
+5. **Back on the node, within the hour**, with the signed file where `regalia-audit-ship` can read it: the same
+   command as step 2, with `-owner-step /var/lib/regalia-audit-ship/sync-signed.json` in place of
+   `-trail-recovery-request …`. It checks the statement again (the signature under the manifest's owner keys, the
+   standing, the hour), and pins the collector to the certificate the step names: a collector that has since
+   presented another certificate cannot answer the pass. It then ships every line the collector lacks, from the
+   named position. It is one pass. If it stops part-way, the head file is unchanged and the collector stands where
+   the sending reached: if the sending reached the trail's mark, the collector no longer stands behind it, and
+   starting the shipper (step 6) lets it continue on its own; if the collector remains behind the mark, the same
+   file no longer fits (the collector moved), and a new request (step 2) covers the new position. The steps are
+   repeated with fresh names: the request is written only where its name is not, and
+   `sign-trail-recovery` writes its `--out` the same way, so the files of a stopped send are refused, not
+   replaced — remove the old request and choose a new signed-file name, or take fresh names for both. The shipper
+   stays stopped until then.
+6. **Start the shipper:** `systemctl start regalia-audit-ship@sync` — the trail's own instance, `sync` as the
+   example names it. Keep the signed file as the operator's record of the authorization, and remove the
+   request. Its first successful pass removes the prune hold: **start the prune timer again**
+   (`systemctl start regalia-audit-prune@sync.timer`), and the prune resumes.
 
 ## 5. How to check a candidate service
 

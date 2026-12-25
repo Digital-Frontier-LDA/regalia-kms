@@ -759,7 +759,7 @@ at a 30-second cadence), so none sits failed. What a good host shows: the nine f
 is retried inside the process, every 30 seconds (`cmd/regalia-audit-ship/main.go`, the loop; its journal
 lines say so) — and sync and admission are **activating (auto-restart)**: their `ExecStart`'s
 `trails.py exec-ship` exits 2 where the trail paths come from, the missing `/etc/regalia/node.json` of an
-unenrolled host (`trails.py:127-133`, `708-712`), and exit 2 is not the 3 the unit does not restart from.
+unenrolled host (`trails.py:127-133`, `806-810`), and exit 2 is not the 3 the unit does not restart from.
 Record each instance's state and its journal, not a STOP; any other failed unit is recorded with its
 journal. Then `systemctl is-active` for every
 `[enabled]` unit of `units-enabled.txt` (the file governs; today: regalia-mount-noexec, apparmor,
@@ -797,7 +797,7 @@ recorded as such, not papered over).
 the expected result, recorded for its instance:*
 - the nine trails with a fixed path (enrol, time, esp-advances, reanchor, recount, update, recovery-key,
   recovery-reconcile, survivor; `trails.py`'s registry): prune opens the shipper's head file
-  `/var/lib/regalia-audit-ship/<trail>.head.json` (`trails.py:601`, the unit's `ExecStart`), which only a
+  `/var/lib/regalia-audit-ship/<trail>.head.json` (`trails.py:697`, the unit's `ExecStart`), which only a
   collector's shipper writes — no collector has run here, so each of the nine is refused on the missing head
   file;
 - **sync and admission**: refused before that — their trail paths come from `/etc/regalia/node.json`

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -240,7 +241,9 @@ func TestShipTrailAgainstARealCollector(t *testing.T) {
 	}
 	sink := &countingSink{HTTPSink: httpSink}
 	ctx := context.Background()
-	ship := func(data []byte) (uint64, uint64, error) { return ShipTrail(ctx, sink, "sitea.sync", "sync", data) }
+	ship := func(data []byte) (uint64, uint64, error) {
+		return ShipTrail(ctx, sink, "sitea.sync", "sync", TrailRecord{}, data)
+	}
 
 	three := trailLines(nil, 3, "sync-pull")
 	if committed, total, err := ship(three); err != nil || committed != 3 || total != 3 {
@@ -289,6 +292,68 @@ func TestShipTrailAgainstARealCollector(t *testing.T) {
 	events, _ := TrailEvents("sync", seven)
 	if head, hash := getCollectorPosition(t, reopened.Handler(), clientCertificate, "sitea.sync"); head != 7 || hash != events[6].Hash {
 		t.Fatalf("the reloaded head is %d %s, not the shipper's event 7", head, hash)
+	}
+}
+
+// TestShipTrailRefusesACollectorBehindTheTrailsOwnMark pins the journal's rule (the daemon's
+// recovery, AUDIT-COLLECTOR.md 4.3) for a trail: a collector that is behind the trail's own
+// acknowledged mark has lost lines it confirmed (it was rolled back, or replaced by an older
+// copy), and the shipper refuses, raises an alarm and does not re-ship. Only the owner's signed
+// step, naming the collector's position, lets it go on from there (the tests below).
+func TestShipTrailRefusesACollectorBehindTheTrailsOwnMark(t *testing.T) {
+	authority, clientCertificate, clientKey, serverTLS := collectorTestTLS(t)
+	ctx := context.Background()
+	// newSink is a collector of its own, beside a counting sink for it.
+	newSink := func(stateDir string) (*countingSink, http.Handler, string) {
+		collector, err := OpenCollector(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { collector.Close() })
+		server := httptest.NewUnstartedServer(collector.Handler())
+		server.TLS = serverTLS
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		client, err := NewMTLSHTTPClient(tls.Certificate{Certificate: [][]byte{clientCertificate.Raw}, PrivateKey: clientKey}, authority, "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		httpSink, err := NewHTTPSink(server.URL, client, 5*time.Second, "sitea.sync")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &countingSink{HTTPSink: httpSink}, collector.Handler(), stateDir
+	}
+	confirmed, _, _ := newSink(t.TempDir())
+	rolledBack, rolledBackHandler, rolledBackDir := newSink(t.TempDir())
+
+	// A trail of five lines, every one confirmed by the collector: the trail's own mark is five.
+	five := trailLines(nil, 5, "sync-pull")
+	if committed, total, err := ShipTrail(ctx, confirmed, "sitea.sync", "sync", TrailRecord{}, five); err != nil || committed != 5 || total != 5 {
+		t.Fatalf("first pass: %d of %d, %v", committed, total, err)
+	}
+	// The collector is replaced by one that holds only the first line (a rollback, or an old copy).
+	firstLine := five[:bytes.IndexByte(five, '\n')+1]
+	if committed, _, err := ShipTrail(ctx, rolledBack, "sitea.sync", "sync", TrailRecord{}, firstLine); err != nil || committed != 1 {
+		t.Fatalf("the replaced collector takes the trail's first line: %d, %v", committed, err)
+	}
+
+	// It now stands behind the trail's own mark: the shipper refuses, alarms, and re-ships nothing.
+	rolledBack.sends = 0
+	alarmsBefore := len(collectorAlarmReasons(t, rolledBackDir))
+	committed, total, err := ShipTrail(ctx, rolledBack, "sitea.sync", "sync", TrailRecord{Mark: 5}, five)
+	if err == nil {
+		t.Fatalf("a collector behind the trail's own mark was re-shipped (%d of %d), not refused", committed, total)
+	}
+	if rolledBack.sends != 0 {
+		t.Fatalf("the refusal re-shipped %d lines", rolledBack.sends)
+	}
+	reasons := collectorAlarmReasons(t, rolledBackDir)
+	if len(reasons) != alarmsBefore+1 || !strings.Contains(reasons[len(reasons)-1], "lost lines it confirmed") {
+		t.Fatalf("the refusal raised no alarm at the collector: %q", reasons[alarmsBefore:])
+	}
+	if head, _ := getCollectorPosition(t, rolledBackHandler, clientCertificate, "sitea.sync"); head != 1 {
+		t.Fatalf("the refusal moved the collector's head to %d", head)
 	}
 }
 

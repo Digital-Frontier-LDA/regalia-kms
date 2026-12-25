@@ -99,7 +99,7 @@ func CheckConformance(ctx context.Context, target ConformanceTarget) ([]Conforma
 	if err != nil {
 		return nil, err
 	}
-	committed, total, err := ShipTrail(ctx, sink, stream, name, data)
+	committed, total, err := ShipTrail(ctx, sink, stream, name, TrailRecord{}, data)
 	check("POST /v1/events: three chained events committed, each acknowledged by X-Regalia-Audit-Hash", err == nil && committed == 3 && total == 3,
 		"%d of %d, %v", committed, total, err)
 	head, hash, err := sink.CommittedHead(ctx, stream)

@@ -51,6 +51,15 @@ THE OWNER'S STATEMENT FOR AN AUDIT COLLECTOR THAT IS EMPTY OR LOST EVENTS (regal
 It shows every field of the node's request and what to ask the collector's operator, and signs for one hour. The procedure
 is AUDIT-COLLECTOR.md, 4.3.
 
+THE OWNER'S STATEMENT FOR A TRAIL WHOSE COLLECTOR IS BEHIND THE TRAIL'S OWN MARK (trailrecovery.py), off the
+nodes:
+
+    python3 -Es -m deploy.baremetal.owner sign-trail-recovery --chain CHAIN.json --root-key ROOT --request request.json \\
+         --out signed.json --module ... --serial ... --key-id ...
+
+The same, for a trail: it shows the trail's own mark and the collector's position side by side, and signs for one hour. The
+procedure is AUDIT-COLLECTOR.md, 4.4.
+
 --pin-env exists for tests only and is refused unless REGALIA_OWNER_TEST=1 is also set, as manifest.py's.
 """
 import argparse
@@ -549,7 +558,13 @@ def main(argv=None):
     cr.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
     cr.add_argument("--request", required=True, help="what the node wrote: regalia-kms -collector-recovery-request")
     cr.add_argument("--out", required=True)
-    for parser_ in (w, d, cr):
+    tr = sub.add_parser("sign-trail-recovery", help="(off the nodes) the owner's statement for a trail whose collector is behind "
+                       "the trail's own mark (AUDIT-COLLECTOR.md, 4.4)")
+    tr.add_argument("--chain", required=True, help="the signed chain this machine holds (a JSON list of envelopes)")
+    tr.add_argument("--root-key", required=True, help="the pinned root, as manifest.py takes it")
+    tr.add_argument("--request", required=True, help="what the node wrote: regalia-audit-ship -trail-recovery-request")
+    tr.add_argument("--out", required=True)
+    for parser_ in (w, d, cr, tr):
         for flag, kw in (("--module", {"required": True}), ("--serial", {"required": True}), ("--key-id", {}), ("--key-label", {}),
                          ("--opensc-conf", {}), ("--pin-env", {})):
             parser_.add_argument(flag, **kw)
@@ -822,6 +837,21 @@ def main(argv=None):
             with os.fdopen(fd, "w") as f:
                 json.dump(signed, f, sort_keys=True)
             print("WRITTEN: %s, valid until %s; give it to %s (regalia-kms -recover-collector)"
+                  % (args.out, signed["recovery"]["expires_at"], signed["recovery"]["node_id"]))
+            return 0
+        if args.op == "sign-trail-recovery":
+            off_the_nodes()
+            from deploy.baremetal import manifest as manifest_tool, trailrecovery
+
+            def confirm_line(text):
+                print(text)
+                return keyfd.tty_line("> ")                 # the console's terminal, never standard input
+            tip = manifest_tool.verify_chain(manifest_tool.read_json(args.chain, 4 * 1024 * 1024), manifest_tool.root_key(args.root_key))
+            signed = trailrecovery.make(tip, manifest_tool.read_json(args.request, 32768), int(time.time()), confirm_line, open_signer)
+            fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "w") as f:
+                json.dump(signed, f, sort_keys=True)
+            print("WRITTEN: %s, valid until %s; give it to %s (regalia-audit-ship -owner-step)"
                   % (args.out, signed["recovery"]["expires_at"], signed["recovery"]["node_id"]))
             return 0
         beat_by_hand(args.config, open_signer, confirm)

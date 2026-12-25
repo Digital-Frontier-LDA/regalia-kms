@@ -673,7 +673,54 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     procedure.
   - The first difference between two histories is named only if the collector gives receipts. This repository's collector
     gives them only when started with `-receipt-key`.
-  - The node's trail shippers (`regalia-audit-ship`) still catch up without a record with a collector that lost lines.
+  - The node's trail shippers (`regalia-audit-ship`) refuse a collector that is behind the trail's own mark and need
+    the same owner step ([`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md), 4.4); that mark is the shipper's
+    head file, and whoever can write the state directory can lower or remove it, so a collector that lost lines then
+    looks like one that is only behind. The head file is validated as the shipper's own for its trail and stream, and
+    a corrupt or foreign one stops the shipper with its bytes kept, beside a trail file that holds fewer complete
+    lines than its mark (host-side loss, an incident). The owner's signed step is checked against the owner's own copy
+    of the membership chain and pinned to the collector's certificate; nothing about the authorization is written to
+    the collector or the trail: the signed file is the operator's record, and the collector holds the re-shipped
+    lines and, when the shipper's report was admitted, the alarm it raised — the collector may hold no alarm record:
+    the report was refused (the collector answered, and wrote nothing), or it failed on the wire or lost its
+    answer, and a report without its 204 says nothing — the alarm may be in the collector's log even though the
+    shipper reports it unraised; the shipper's error and the collector's alarm log then say what was recorded.
+    A step stays good for its hour while the trail's mark is unchanged, so a second rollback to the same
+    position within the hour is covered by the same signed file, and leaves no further record than that; a recovery
+    that went on advanced the mark, and a step naming the older one is refused. The stop writes a prune hold
+    beside the head file (`<head>.held`), and the daily prune removes nothing while it stands, so it cannot take
+    the host's only copy of the lines a rolled-back collector no longer holds; the shipper's first successful
+    pass removes the hold, and the prune resumes. The hold's publication and the prune's removals stand under
+    one lock — the exclusive flock on the head file's parent directory (the shipper's state directory, `0755`),
+    opened read-only by both: the shipper takes it around the hold's write and sync, and the prune takes it
+    from its hold check through its last unlink and the marker install, re-checking the hold under it
+    (trails.py's `_prune_lock`) — so a hold published after a prune's first check either stands when that
+    prune re-checks, and the prune removes nothing, or the prune finished its removals before the hold stood.
+    A rollback the shipper has not yet seen (before its next pass) is not covered by the hold: a prune that
+    runs in that window still works from the receipts as they stand.
+    The hold's own writing can fail in its turn (the state directory's file system full or unwritable): the
+    stop then retries only the write, on the shipper's pass interval, the metric meanwhile saying the trail is
+    stopped, and a run that ends before the hold stands exits 1 — the exit the unit restarts — so a hold that
+    can never be written keeps the shipper restarting, stopping again and retrying the hold on every run; the
+    prune is not held in the window from the stop until the hold is written.
+  - The trail shippers' zero position is the same answer for two states, and no endpoint of the contract tells
+    them apart: a hand-over that has not happened (the collector knows nothing for the new certificate) and a
+    hand-over that has, with the collector's stream for the site empty (it lost everything, or an empty stream
+    file loaded: the collector accepts one). The shipper refuses the pending way in both — shipping would start
+    the new certificate's own stream, and a recovery request would have to name a position it cannot prove —
+    and raises a distinct alarm at the collector naming the state — once, after the state has been pending
+    for an hour, measured from the first time this shipper saw it, kept on disk beside the head file, so a
+    restart continues the same hour, and a restart after the alarm raises no second one — the shipper's word
+    for what it sent, not a count the collector's log is held to: a report that keeps failing can leave no
+    alarm there at all, and a recorded report whose response was lost, or a crash before the record is saved,
+    can give a second, so the operator checks both the shipper's error and the collector's alarm log. The
+    state: the stream is empty
+    at the collector while the head records another client certificate, and the way out needs no owner — if
+    the hand-over is pending, run `regalia-audit-ship handover`; if the stream was lost, restore it from the
+    collector's backup, or set the head file to this certificate with committed 0, as
+    [`AUDIT-COLLECTOR.md`](deploy/baremetal/AUDIT-COLLECTOR.md) 4.4 says. The operator distinguishes the two on
+    the collector's host (handovers.jsonl and the alarm log). Closing the gap needs a new endpoint in the
+    collector's contract — one that reports the hand-over state — which the reference collector does not serve.
 
 ## Single-node deployments
 
