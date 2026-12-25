@@ -1242,11 +1242,12 @@ class Cluster:
         # the services' users and groups, from the shipped file (regalia-sync, regalia-admission, their trails' groups)
         sh("systemd-sysusers", str(ROOT / "deploy" / "baremetal" / "units" / "regalia.sysusers.conf"))
         # D32 (#432): the daemon's user, which writes /run/regalia-state/applied.json and /run/regalia-kms/session-key.json
-        # on a host (deploy/systemd/regalia-kms.service). No daemon runs here: the fixture writes both as that user would
-        (self.work / "regalia-kms.sysusers.conf").write_text('u regalia-kms - "Regalia KMS daemon e2e" - -\n')
-        sh("systemd-sysusers", str(self.work / "regalia-kms.sysusers.conf"))
-        for mount_point in (os.path.dirname(lease.APPLIED_PATH), os.path.dirname(lease.SESSION_KEY_PATH)):
-            os.makedirs(mount_point, exist_ok=True)   # where each node's own directory is bound in its units
+        # on a host (deploy/systemd/regalia-kms.service), from the shipped file. Under multi-node no daemon runs here: the
+        # fixture writes both as that user would
+        sh("systemd-sysusers", str(ROOT / "deploy" / "systemd" / "regalia-kms.sysusers.conf"))
+        if not self.single:                           # regalia-kms-2kmi: a single node's are the real ones, made by its daemon's unit
+            for mount_point in (os.path.dirname(lease.APPLIED_PATH), os.path.dirname(lease.SESSION_KEY_PATH)):
+                os.makedirs(mount_point, exist_ok=True)   # where each node's own directory is bound in its units
         os.chmod(self.work, 0o711)                    # 0711: the nodes' service users and audit shippers pass through to their node's directory, no listing
         # the checkout may sit where the services' users cannot go (a runner's home is 0750): they run a root-owned copy
         shutil.copytree(ROOT / "deploy", self.code / "deploy", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -1280,11 +1281,12 @@ class Cluster:
             sh("chown", "-R", "regalia-admission:regalia-admission", str(n.admission))
             os.chmod(n.admission, ADMISSION_DIR_MODE)
             self._admission_log_dir(n)
-        for n in self.nodes.values():
-            self._state_files(n)
-        writer = threading.Thread(target=self._state_writer, daemon=True)     # stopped by close() (stop_threads)
-        writer.start()
-        self.threads.append(writer)
+        if not self.single:                           # regalia-kms-2kmi: under single-node the real daemon writes them, or no one
+            for n in self.nodes.values():
+                self._state_files(n)
+            writer = threading.Thread(target=self._state_writer, daemon=True)     # stopped by close() (stop_threads)
+            writer.start()
+            self.threads.append(writer)
         if self.audit:
             self._audit_start()
 
@@ -2410,8 +2412,16 @@ class Cluster:
 
     STATE_CLUSTER = "e2e3e2e3e2e3e2e3"
 
+    def _multi_node_only(self):
+        """regalia-kms-2kmi: these four stand in for the daemon under multi-node only. Under single-node they hid that no
+        host's daemon wrote either file, so there they refuse, whoever calls them (tests/test_one_node_product_files.py)."""
+        if self.single:
+            raise RuntimeError("the fixture writes no operational-state file and no session key under the single-node topology: "
+                               "only the KMS daemon does (regalia-kms-2kmi)")
+
     def _write_as_daemon(self, path, doc):
         """`doc` at `path` as the daemon writes it: a temporary file renamed over, the daemon's user's, mode 0644."""
+        self._multi_node_only()
         import pwd
         user = pwd.getpwnam(lease.DAEMON_USER)
         # serialized, each write its own temporary file: _state_writer's thread and the main thread (build, replace)
@@ -2426,6 +2436,7 @@ class Cluster:
     def _state_files(self, n):
         """The node's stand-ins for /run/regalia-state and /run/regalia-kms (bound in its units: properties, as_root),
         the daemon's user's: its session key (one per node, as one daemon start) and its applied etcd revision."""
+        self._multi_node_only()
         import pwd
         user = pwd.getpwnam(lease.DAEMON_USER)
         for d in (n.dir / "run-state", n.dir / "run-kms"):
@@ -2442,6 +2453,7 @@ class Cluster:
         self._write_applied(n)
 
     def _write_applied(self, n):
+        self._multi_node_only()
         self._write_as_daemon(n.dir / "run-state" / os.path.basename(lease.APPLIED_PATH),
                               {"cluster_id": self.STATE_CLUSTER, "state_epoch": 0, "revision": self.state_revision, "boot_id": lease.this_boot(),
                                "boottime_ns": time.clock_gettime_ns(time.CLOCK_BOOTTIME)})
@@ -2449,6 +2461,7 @@ class Cluster:
     def _state_writer(self):
         """The daemon's etcd watch stand-in: every node's applied.json rewritten every 3 s, so it is never older than a
         renewal interval (lease.read_applied refuses past 10 s). A node whose stand-ins are not made yet is skipped."""
+        self._multi_node_only()
         while not self.stop_threads:
             for n in list(self.nodes.values()):
                 if (n.dir / "run-state").is_dir():
@@ -2603,11 +2616,18 @@ class Cluster:
         # where a booted host's systemd-stub puts the image's PCR signatures and its system-phase key: the node's own
         pcr = n.dir / "pcr"
         props += ["BindReadOnlyPaths=%s:%s" % (pcr / "tpm2-pcr-signature.json", "/run/systemd/tpm2-pcr-signature.json"),
-                  "BindReadOnlyPaths=%s:%s" % (pcr / "tpm2-pcr-public-key.pem", RUN_PCR_KEY),
-                  # D32: the daemon's etcd state and session key, as the node's own (the fixture writes them: _state_files)
-                  "BindReadOnlyPaths=%s:%s" % (n.dir / "run-state", os.path.dirname(lease.APPLIED_PATH)),
-                  "BindReadOnlyPaths=%s:%s" % (n.dir / "run-kms", os.path.dirname(lease.SESSION_KEY_PATH))]
+                  "BindReadOnlyPaths=%s:%s" % (pcr / "tpm2-pcr-public-key.pem", RUN_PCR_KEY)]
+        props += self._state_binds(n)
         return props
+
+    def _state_binds(self, n):
+        """D32: the daemon's etcd state and session key as a unit of the node sees them: under multi-node the node's own
+        directories (the fixture writes them: _state_files) bound where a host has them. Under single-node nothing is bound:
+        the one node's daemon runs as regalia-kms.service, and systemd makes the real ones for it (regalia-kms-2kmi)."""
+        if self.single:
+            return []
+        return ["BindReadOnlyPaths=%s:%s" % (n.dir / "run-state", os.path.dirname(lease.APPLIED_PATH)),
+                "BindReadOnlyPaths=%s:%s" % (n.dir / "run-kms", os.path.dirname(lease.SESSION_KEY_PATH))]
 
     def start(self, name, services=("sync", "wg-apply")):
         """The node's services, each a transient unit in its namespace, as a host runs them: sync first (it
@@ -2899,7 +2919,8 @@ class Cluster:
         # enrolment ran on the booted system (PCR 11 in its system phase, _leave_initrd); the host reboots before its
         # initrd asks for the disk, so its quote shows the initrd phase the peers admit
         self.power_cycle(new)
-        self._state_files(n)                            # D32: its daemon's stand-in files, as every node's
+        if not self.single:                             # never single-node here (refuse_replacement); said where the writer is called
+            self._state_files(n)                        # D32: its daemon's stand-in files, as every node's
         sh("chown", "-R", "regalia-sync:regalia-sync", str(n.state))
         os.chmod(n.state, 0o755)                        # 0755 as regalia-sync.service's StateDirectoryMode=0755 makes it: the root services read the 0644 chain it publishes
         sh("chown", "-R", "regalia-admission:regalia-admission", str(n.admission))
@@ -3592,10 +3613,8 @@ class Cluster:
         pcr = n.dir / "pcr"
         props = ["WorkingDirectory=" + str(self.code), "Environment=PYTHONDONTWRITEBYTECODE=1", SIMULATOR_ENV,
                  "BindReadOnlyPaths=%s:%s" % (pcr / "tpm2-pcr-signature.json", "/run/systemd/tpm2-pcr-signature.json"),
-                 "BindReadOnlyPaths=%s:%s" % (pcr / "tpm2-pcr-public-key.pem", RUN_PCR_KEY),
-                  # D32: the daemon's etcd state and session key, as the node's own (the fixture writes them: _state_files)
-                  "BindReadOnlyPaths=%s:%s" % (n.dir / "run-state", os.path.dirname(lease.APPLIED_PATH)),
-                  "BindReadOnlyPaths=%s:%s" % (n.dir / "run-kms", os.path.dirname(lease.SESSION_KEY_PATH))]
+                 "BindReadOnlyPaths=%s:%s" % (pcr / "tpm2-pcr-public-key.pem", RUN_PCR_KEY)]
+        props += self._state_binds(n)
         props += ["NetworkNamespacePath=/run/netns/" + n.ns] if in_ns else []
         props += ["InaccessiblePaths=" + str(o.dir) for o in self.members() if o is not n]
         props += unit_tpm_properties(n)

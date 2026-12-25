@@ -19,6 +19,7 @@ type fakeSource struct {
 	revision  int64
 	listErr   error
 	streams   chan chan Update
+	current   chan Update // the open watch, which answers progress requests
 	from      []int64
 	progress  int
 	progErr   error
@@ -57,6 +58,7 @@ func (f *fakeSource) Watch(ctx context.Context, prefix string, from int64) <-cha
 	stream := make(chan Update, 8)
 	f.mu.Lock()
 	f.from = append(f.from, from)
+	f.current = stream
 	f.mu.Unlock()
 	f.streams <- stream
 	return stream
@@ -66,7 +68,21 @@ func (f *fakeSource) RequestProgress(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.progress++
+	if f.progErr == nil && f.current != nil {
+		select {
+		case f.current <- Update{Progress: true, Revision: f.revision}:
+		default: // updates the cache has not read yet are waiting
+		}
+	}
 	return f.progErr
+}
+
+// end closes a watch from the store's side.
+func (f *fakeSource) end(stream chan Update) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.current = nil
+	close(stream)
 }
 
 type clock struct {
@@ -219,7 +235,7 @@ func TestAFailedStreamIsNotLiveUntilListedAgain(t *testing.T) {
 			r.source.listErr = errors.New("the store is unreachable")
 			r.source.mu.Unlock()
 			if c.close {
-				close(s)
+				r.source.end(s)
 			} else {
 				s <- c.update
 			}

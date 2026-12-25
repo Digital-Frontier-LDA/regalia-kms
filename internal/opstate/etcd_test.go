@@ -17,6 +17,13 @@ import (
 // ETCD_BIN names the binary; CI installs the pinned release and sets it. Without it the test says so and skips.
 func realEtcd(t *testing.T) *clientv3.Client {
 	t.Helper()
+	client, _ := restartableEtcd(t)
+	return client
+}
+
+// restartableEtcd is realEtcd with a function that kills etcd and starts it again on the same data and sockets.
+func restartableEtcd(t *testing.T) (*clientv3.Client, func()) {
+	t.Helper()
 	binary := os.Getenv("ETCD_BIN")
 	if binary == "" {
 		// CI installs the checksum-pinned upstream release and sets both: there a missing etcd fails
@@ -29,15 +36,22 @@ func realEtcd(t *testing.T) *clientv3.Client {
 	// etcd takes a unix URL's host as the socket's file name, relative to its working directory
 	client, peer := "unix://client.sock:0", "unix://peer.sock:0"
 	etcdInDir(t, binary, dir)
-	process := exec.Command("./etcd", "--name", "a", "--data-dir", filepath.Join(dir, "data"),
-		"--listen-client-urls", client, "--advertise-client-urls", client,
-		"--listen-peer-urls", peer, "--initial-advertise-peer-urls", peer, "--initial-cluster", "a="+peer,
-		"--log-level", "error")
-	process.Dir, process.Stdout, process.Stderr = dir, os.Stderr, os.Stderr
-	if err := process.Start(); err != nil {
-		t.Fatal(err)
+	var process *exec.Cmd
+	launch := func() {
+		t.Helper()
+		started := exec.Command("./etcd", "--name", "a", "--data-dir", filepath.Join(dir, "data"),
+			"--listen-client-urls", client, "--advertise-client-urls", client,
+			"--listen-peer-urls", peer, "--initial-advertise-peer-urls", peer, "--initial-cluster", "a="+peer,
+			"--log-level", "error")
+		started.Dir, started.Stdout, started.Stderr = dir, os.Stderr, os.Stderr
+		if err := started.Start(); err != nil {
+			t.Fatal(err)
+		}
+		process = started
 	}
-	t.Cleanup(func() { _ = process.Process.Kill(); _ = process.Wait() })
+	kill := func() { _ = process.Process.Kill(); _ = process.Wait() }
+	launch()
+	t.Cleanup(func() { kill() }) // the etcd running then, not the first
 	c, err := clientv3.New(clientv3.Config{Endpoints: []string{"unix://" + filepath.Join(dir, "client.sock:0")}, DialTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -49,13 +63,52 @@ func realEtcd(t *testing.T) *clientv3.Client {
 		_, err := c.Get(ctx, "/")
 		cancel()
 		if err == nil {
-			return c
+			return c, func() { t.Helper(); kill(); launch() }
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("etcd did not answer: %v", err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// A real etcd nothing writes to, as on a one-node host after its first start: the cache is confirmed all the same, and
+// again after etcd restarts under it.
+func TestAQuietRealEtcdIsConfirmed(t *testing.T) {
+	client, restart := restartableEtcd(t)
+	source, err := NewEtcdSource(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := &clock{now: time.Hour}
+	cache, err := New(Options{Source: source, Prefix: Prefix, Boottime: clk.read, ProgressEvery: 500 * time.Millisecond, Retry: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { cache.Run(run); close(done) }()
+	defer func() { stop(); <-done }()
+	confirmed := func(what string, want time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			revision, at, live := cache.Applied()
+			if live && at >= want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: revision %d, confirmed %s, live %v (%s)", what, revision, at, live, cache.Reason())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	confirmed("the first list", time.Hour)
+	clk.advance(time.Minute)
+	confirmed("a store nothing was written to", time.Hour+time.Minute)
+	restart()
+	clk.advance(time.Minute)
+	confirmed("after etcd restarted", time.Hour+2*time.Minute)
 }
 
 func TestTheCacheOverARealEtcd(t *testing.T) {
@@ -72,7 +125,7 @@ func TestTheCacheOverARealEtcd(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := &clock{now: time.Hour}
-	cache, err := New(Options{Source: source, Prefix: "/regalia/v1/", Boottime: clk.read, ProgressEvery: 50 * time.Millisecond, Retry: 50 * time.Millisecond})
+	cache, err := New(Options{Source: source, Prefix: "/regalia/v1/", Boottime: clk.read, ProgressEvery: 500 * time.Millisecond, Retry: 50 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}

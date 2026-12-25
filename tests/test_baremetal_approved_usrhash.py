@@ -1,4 +1,5 @@
-"""os_probe.Host.approved_usrhashes (q-20, regalia-kms-r1s.12): which /usr images the ceremony approved for this node, read
+"""os_probe.Host.approved_usrhashes (q-20, regalia-kms-r1s.12): which /usr images the ceremony approved for this node, and
+os_probe.Host.etcd_configured (regalia-kms-2kmi): under which topology profile etcd's configuration is judged. Both read
 from files root can write and believed only through the root's signature and the TPM's record. No TPM and no root needed:
 the TPM is the membership tests' fake. Apart from tests/test_baremetal_os_probe.py, which imports nothing third-party."""
 import json
@@ -7,11 +8,13 @@ import pathlib
 import unittest
 from unittest import mock
 
-from deploy.baremetal import measurements, node, os_probe, rollout
+from deploy.baremetal import etcdconf, measurements, node, os_probe, rollout
 from deploy.baremetal import membership as m
 import tests.test_baremetal_heartbeat as hbt
 import tests.test_baremetal_image_policy as ipt
 import tests.test_baremetal_rollout as rt
+from tests.test_baremetal_etcdconf import GENESIS, certificate
+from tests.test_baremetal_membership_v5 import single5
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -40,16 +43,16 @@ class TheApprovedUsrhashIsAnchored(rt.Case):
     def publish(self, *envelopes):
         pathlib.Path(self.d, node.PUBLISHED).write_text(json.dumps(list(envelopes)), encoding="utf-8")
 
-    def ask(self):
+    def ask(self, method="approved_usrhashes"):
         path = os.path.join(self.d, "node.json")
         pathlib.Path(path).write_text(json.dumps(self.config), encoding="utf-8")
         with mock.patch.dict(os.environ), mock.patch.object(rollout.membership, "HighWater", return_value=self.anchor):
             os.environ.pop("TPM2TOOLS_TCTI", None)
-            return os_probe.Host().approved_usrhashes(path)
+            return getattr(os_probe.Host(), method)(path)
 
-    def refuses(self, reason):
+    def refuses(self, reason, method="approved_usrhashes"):
         with self.assertRaises((m.Refused, ValueError)) as caught:
-            self.ask()
+            self.ask(method)
         self.assertIn(reason, str(caught.exception))
 
     def rival(self):
@@ -62,6 +65,20 @@ class TheApprovedUsrhashIsAnchored(rt.Case):
 
     def test_the_tip_the_tpm_records_approves_its_images(self):
         self.assertEqual(self.ask(), (measurements.version(self.doc), {self.USRHASH}))
+
+    def test_etcd_s_configuration_is_judged_under_the_profile_of_the_manifest_the_tpm_records(self):
+        """Root on the host can write both the configuration and the chain file; the profile is the anchored manifest's."""
+        at = pathlib.Path(self.d, "etcd.conf.yml")
+        with mock.patch.object(etcdconf, "CONFIG_PATH", str(at)):
+            self.refuses("cannot read", "etcd_configured")
+            single = etcdconf.render(single5(1, ""), "a", GENESIS, {"a": certificate("etcd-a", 0)}, None)[0]
+            at.write_text(single, encoding="utf-8")
+            self.refuses("is not on the service mesh", "etcd_configured")
+            mesh = single.replace(etcdconf.LOOPBACK_PEER_URL, "https://[fd72:6567:6c61::1]:2380")
+            at.write_text(mesh, encoding="utf-8")
+            self.assertEqual(self.ask("etcd_configured"), m.MULTI_NODE)
+            self.publish(dict(rt.sign(self.m1), manifest=self.rival()))
+            self.refuses("signature", "etcd_configured")
 
     def test_a_replaced_tip_with_no_valid_signature_approves_nothing(self):
         """The chain file and the measurements replaced together: every digest agrees, and only the signature does not."""

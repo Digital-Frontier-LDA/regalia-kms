@@ -37,7 +37,12 @@ and that the daemon needs a runtime lease to serve (#74):
                               admissions against regalia-sync's chain (membership_chain_path, #432) and
                               states "runtime_admission": "required" with its admission file, the lease
                               service's user, this node's ID and the boot session file. "disabled-for-lab"
-                              is a lab setting: a host carrying it is not commissioned. And the lease
+                              is a lab setting: a host carrying it is not commissioned. It sets the
+                              operational state (OPERATIONAL_STATE), without which the daemon publishes
+                              nothing a lease can be issued on, and what those settings rest on holds: etcd's
+                              configuration passes etcdconf.check under the topology profile of the manifest
+                              this host's TPM records, regalia-etcd.service is active, and the running
+                              daemon is in the one group etcd's socket admits (regalia-kms-2kmi). And the lease
                               service is not root (#191): regalia-admission.service runs as that user
                               (User=, NoNewPrivileges=yes, an empty capability bounding set), and the
                               kernel reports its running main process's real, effective, saved and
@@ -112,7 +117,7 @@ regalia-kms-r1s.12). Administration goes through the console or the iLO and the 
                               STAGING image variant carries a key-only operator sshd (image/staging/): it fails this
                               control by design and names the variant in its reason
 
-Standard library only, but for the membership chain's verification (Host.approved_usrhashes), which needs cryptography.
+Standard library only, but for the membership chain's verification (Host.anchored_manifest), which needs cryptography.
 """
 import collections
 import datetime
@@ -267,16 +272,33 @@ class Host:
             return None
         return st.st_dev, st.st_ino
 
-    def approved_usrhashes(self, config):
-        """(policy_version, {usr_roothash, ...}) approved for the node of `config` (node.json). The chain file proves
-        nothing by itself: root on the host can replace it, and the measurements with it. So its tip counts only as
-        rollout.anchored_manifest accepts it: signed from the pinned root, and the manifest this host's TPM records. Raises."""
-        from deploy.baremetal import attest, measurements, node, rollout    # here: no other control needs a third-party module
+    def anchored_manifest(self, config):
+        """(node.json, the current manifest) of the node of `config` (node.json). The chain file proves nothing by itself: root
+        on the host can replace it. So its tip counts only as rollout.anchored_manifest accepts it: signed from the pinned
+        root, and the manifest this host's TPM records. Raises."""
+        from deploy.baremetal import node, rollout                          # here: few controls need a third-party module
         cfg = node.load(config)
         # the anchor the host boots by, in the host's own TPM: node.json may not send this check to another index or a simulator
         if int(cfg["nv_epoch"], 16) != ANCHOR_INDEX or not cfg["tcti"].startswith("device:"):
             raise ValueError("%s names the anchor %s on %s, not index 0x%x of the host's TPM" % (config, cfg["nv_epoch"], cfg["tcti"], ANCHOR_INDEX))
-        manifest = rollout.anchored_manifest(os.path.join(cfg["state_dir"], node.PUBLISHED), cfg["root_key"], cfg["nv_epoch"], cfg["tcti"], config)
+        return cfg, rollout.anchored_manifest(os.path.join(cfg["state_dir"], node.PUBLISHED), cfg["root_key"], cfg["nv_epoch"], cfg["tcti"], config)
+
+    def etcd_configured(self, config):
+        """The topology profile of the anchored manifest, once etcd's configuration on this host passes etcdconf.check under it:
+        the profile is never read from the configuration it judges. Raises."""
+        from deploy.baremetal import etcdconf, membership
+        profile = membership.profile(self.anchored_manifest(config)[1])
+        text = self.read(etcdconf.CONFIG_PATH)
+        if text is None:
+            raise ValueError("cannot read %s (enrolment writes it: ETCD.md)" % etcdconf.CONFIG_PATH)
+        etcdconf.check(text, profile)
+        return profile
+
+    def approved_usrhashes(self, config):
+        """(policy_version, {usr_roothash, ...}) approved for the node of `config` (node.json), by the measurements the anchored
+        manifest commits to: root on the host can replace that document as well as the chain. Raises."""
+        from deploy.baremetal import attest, measurements
+        cfg, manifest = self.anchored_manifest(config)
         document = measurements.held(os.path.join(cfg["state_dir"], measurements.STORE_DIR), manifest)
         accepted = measurements.validate(document).get(cfg["node_id"], [])
         return manifest["policy_version"], {entry[attest.USR_KEY] for entry in accepted if attest.USR_KEY in entry}
@@ -713,6 +735,41 @@ def daemon_config(host):
 
 MEMBERSHIP_CHAIN = "/var/lib/regalia-sync/chain.json"     # node.PUBLISHED in regalia-sync's state directory
 SYNC_USER = "regalia-sync"
+# The daemon's operational state on a host: etcd's client socket (etcdconf.client_endpoint), and where the daemon publishes
+# what the lease service reads (lease.APPLIED_PATH, lease.SESSION_KEY_PATH), in its unit's runtime directories
+OPERATIONAL_STATE = {"operational_state_endpoint": "/run/regalia-etcd/client.sock:0", "operational_state_dir": "/run/regalia-state",
+                     "session_key_dir": "/run/regalia-kms"}
+ETCD_SERVICE, ETCD_CLIENT_GROUP = "regalia-etcd.service", "regalia-etcd-client"
+
+
+def operational_state(host, config, path):
+    """(True, what was found) when the daemon's configuration sets the operational state and everything it rests on holds, or
+    (False, why). The settings alone are not enough (regalia-kms-2kmi): with no etcd to watch, or outside its socket's group,
+    the daemon runs, publishes no applied revision, and the host never gets a lease."""
+    wrong = [f"{key} must be {want} (it says {config.get(key)!r})" for key, want in OPERATIONAL_STATE.items() if config.get(key) != want]
+    if wrong:
+        return False, f"{path} does not set the operational state as this host has it: {'; '.join(wrong)}"
+    try:
+        profile = host.etcd_configured(NODE_CONFIG)
+    except Exception as error:      # a refusal, a file or a TPM that does not answer: whatever it is, it is not shown to be right
+        return False, f"etcd's configuration is not this host's: {error}"
+    _, props = unit_properties(host, "ActiveState", "LoadState", service=ETCD_SERVICE)
+    if props.get("LoadState") != "loaded":
+        return False, f"{ETCD_SERVICE} is not loaded"
+    if props.get("ActiveState") != "active":
+        return False, f"{ETCD_SERVICE} is not active (it is {props.get('ActiveState')!r}), so the daemon has no operational state to watch"
+    rc, entry = host.run(["getent", "group", ETCD_CLIENT_GROUP])
+    fields = entry.strip().split(":") if rc == 0 else []
+    if len(fields) < 3 or not fields[2].isdigit():
+        return False, f"there is no group {ETCD_CLIENT_GROUP} on this host"
+    _, props = unit_properties(host, "MainPID")
+    pid = props.get("MainPID", "")
+    groups = re.search(r"^Groups:[ \t]*([\d \t]*)$", host.read(f"/proc/{pid}/status") or "", re.M)
+    if not groups or fields[2] not in groups.group(1).split():
+        return False, (f"the running daemon (pid {pid}) is not in {ETCD_CLIENT_GROUP} (gid {fields[2]}), the one group etcd's socket admits: "
+                       f"its unit's drop-in gives it (regalia-kms.service.d/etcd.conf), from the next start on")
+    return True, (f"the operational state watched through {ETCD_SERVICE}, active on this host's {profile} configuration; "
+                  f"the daemon (pid {pid}) is in {ETCD_CLIENT_GROUP}")
 
 
 def runtime_admission(host):
@@ -736,11 +793,14 @@ def runtime_admission(host):
     if config.get("membership_chain_path") != MEMBERSHIP_CHAIN or config.get("membership_chain_owner") != SYNC_USER:
         return False, (f"{paths[0]} does not judge admissions against the membership chain: membership_chain_path must be "
                        f"{MEMBERSHIP_CHAIN} and membership_chain_owner {SYNC_USER}")
+    state_ok, state = operational_state(host, config, paths[0])
+    if not state_ok:
+        return False, state
     ok, why = lease_service_unprivileged(host, config["runtime_admission_owner"])
     if not ok:
         return False, why
     return True, (f"{paths[0]}: runtime_admission required, node {config['node_id']}, "
-                  f"admission file {config['runtime_admission_path']}; {why}")
+                  f"admission file {config['runtime_admission_path']}; {why}; {state}")
 
 
 ADMISSION_SERVICE = "regalia-admission.service"

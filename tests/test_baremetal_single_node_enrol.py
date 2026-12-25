@@ -6,6 +6,7 @@ fixtures; challenge/activation, proposal validation, policy writes and the TPM a
 import base64
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -17,7 +18,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from deploy.baremetal import beat, bootnet, enrol, heartbeat, manifest, measurements, membership, node, ownerauth, signkey
+from deploy.baremetal import beat, bootnet, enrol, etcdconf, heartbeat, manifest, measurements, membership, node, ownerauth, signkey
 from tests import test_baremetal_enrol as existing
 from tests import test_baremetal_membership as tm
 from tests import test_baremetal_node as nt
@@ -69,6 +70,63 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
     def test_mutant_later_single_node_enrolment_without_a_heartbeat_is_refused_before_any_write(self):
         self.replacement("gap")
 
+    def test_a_commit_cut_in_its_etcd_step_is_finished_by_the_next(self):
+        """regalia-kms-2kmi: etcd's files are commit's last step, so a commit cut there has anchored and counted. The same
+        commit again makes them; nothing of a half-made set was there meanwhile for etcd to start on."""
+        p = self.prepare()
+        self.assertEqual(p.status, 0, p.stderr.getvalue())
+        with open(p.candidate_path) as f:
+            man = json.load(f)
+        site, etc, example = self.site()
+
+        def cut(name, plaintext, system_pub, run):
+            raise KeyboardInterrupt()
+
+        def commit(bootstrap, seal):
+            return enrol.commit(self.dir, [tm.sign(man, tm.ROOT)], p.root, enrol.fingerprint(p.root), p.document, site, example,
+                                as_sync=enrol.anchor_and_store, out=io.StringIO(), bootstrap=bootstrap, ownerauth_given=p.given,
+                                probe=lambda config: ([], []), seal=seal)
+
+        with self.installed(etc, p.public, p.signature_path):
+            with self.assertRaises(KeyboardInterrupt):
+                commit(True, cut)
+            self.assertEqual(enrol.Journal(self.dir, "a").state("heartbeat_first"), "done")
+            self.assertEqual(self.etcd_files(), {})
+            self.assertEqual(commit(False, self.seal_peer_key), (1, membership.digest(man)))
+            self.assert_etcd_s_files(man)
+
+    def seal_peer_key(self, name, plaintext, system_pub, run):
+        """enrol.seal_to_host's place: no systemd-creds on this software TPM (its recipe: tests/test_baremetal_enrol_etcd.py)."""
+        self.assertEqual(enrol.Journal(self.dir, "a").state("heartbeat_first"), "done", "etcd's step comes after the first heartbeat")
+        with open(signkey.PCR_PUBLIC_KEY_PATH, "rb") as f:
+            self.assertEqual((name, system_pub), ("etcd-peer.key", f.read()))
+        return b"sealed " + hashlib.sha256(plaintext).hexdigest().encode() + b"\n"
+
+    def etcd_files(self):
+        """{path: SHA-256} of the files regalia-etcd.service starts on, those that are there; inside installed()."""
+        found = {}
+        for path in (enrol.ETCD_PEER_CREDENTIAL, etcdconf.CERT_DIR + "/peer.crt", etcdconf.CERT_DIR + "/peers.pem", etcdconf.CONFIG_PATH):
+            if os.path.lexists(path):
+                with open(path, "rb") as f:
+                    found[path] = hashlib.sha256(f.read()).hexdigest()
+        return found
+
+    def assert_etcd_s_files(self, man, genesis=None):
+        """regalia-kms-2kmi: commit itself made all four, the configuration last, the certificate bound by this TPM's own
+        signing key as `man` names it. Until it did, nothing wrote them and no single-node host ever issued itself a lease."""
+        files = self.etcd_files()
+        self.assertEqual(len(files), 4, files)
+        step = enrol.Journal(self.dir, "a").get("etcd")
+        self.assertEqual((step.get("state"), step.get("files")), ("done", files))
+        changed = {path: os.stat(path).st_ctime_ns for path in files}          # their order in full: test_baremetal_enrol_etcd
+        self.assertEqual(changed[etcdconf.CONFIG_PATH], max(changed.values()))
+        with open(etcdconf.CONFIG_PATH) as f:
+            config = etcdconf.check(f.read(), membership.SINGLE_NODE)
+        self.assertEqual(config["initial-cluster-token"], "regalia-" + membership.digest(genesis or man)[:32])
+        with open(etcdconf.CERT_DIR + "/peer.crt") as f:
+            self.assertEqual(etcdconf.verify(man, step["binding"], f.read())["node_id"], "a")
+        return files
+
     def test_epoch_one_lost_disk_with_an_advanced_counter_refuses_before_writes(self):
         self.epoch_one_resume(lost_disk=True, sequence=1)
 
@@ -89,6 +147,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
         state = example["state_dir"]
         chrony = self.d + "/etc-chrony"
         resolv = self.d + "/etc-resolv"                  # regalia-kms-r1s.14: enrol.RESOLV_CONF's directory here
+        credstore = self.d + "/etc-credstore"            # regalia-kms-2kmi: enrol.ETCD_PEER_CREDENTIAL's
         # Preserve only valid pre-commit identity material. A bare replacement disk cannot regenerate the
         # original identities against this TPM and chain. The test exercises commit even if it is given them.
         before_commit = self.d + "/before-commit"
@@ -102,10 +161,11 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
 
             return enrol.commit(self.dir, chain, p.root, enrol.fingerprint(p.root), p.document, site, example,
                                 as_sync=as_sync, out=io.StringIO(), bootstrap=bootstrap, ownerauth_given=p.given,
-                                probe=lambda config: ([], []), run=run)
+                                probe=lambda config: ([], []), run=run, seal=self.seal_peer_key)
 
         with self.installed(etc, p.public, p.signature_path):
             self.assertEqual(commit(True, subprocess.run), expected)
+            etcd_files = self.assert_etcd_s_files(man)
             here = node.Node(node.load(etc + "node.json"))
             counter = node.heartbeat_counter(here.cfg)
             if sequence:
@@ -115,11 +175,11 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             self.assertTrue(os.path.isfile(here.path("membership.json")))
             sync_calls.clear()
             if lost_disk:
-                for directory in (self.dir, etc, state, chrony, resolv):
+                for directory in (self.dir, etc, state, chrony, resolv, credstore):
                     shutil.rmtree(directory)
                 shutil.copytree(before_commit, self.dir)
                 self.assertIsNone(enrol.Journal(self.dir, "a", create=False).state("heartbeat_first"))
-                before = self.config_inventory(self.dir, etc, state, chrony, resolv)
+                before = self.config_inventory(self.dir, etc, state, chrony, resolv, credstore)
                 nv_before = self.nv_indices()
                 run = unittest.mock.Mock(wraps=subprocess.run)
                 with self.assertRaises((enrol.Refused, membership.Refused)) as refused:
@@ -128,7 +188,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                     self.assertFalse(os.path.lexists(etc + "restore-pending"))
                     self.assertFalse(os.path.lexists(etc + "node.json"))
                     self.assertFalse(os.path.lexists(state))
-                    self.assertEqual(self.config_inventory(self.dir, etc, state, chrony, resolv), before)
+                    self.assertEqual(self.config_inventory(self.dir, etc, state, chrony, resolv, credstore), before)
                 with self.subTest(check="only read-only TPM probes"):
                     self.assertEqual([call.args[0][0] for call in run.call_args_list], ["tpm2_nvreadpublic"] * 2)
                     self.assertEqual(self.nv_indices(), nv_before)
@@ -146,6 +206,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                 self.assertEqual(first.state("heartbeat_first"), "done")
                 self.assertIsNone(first.get("heartbeat_first")["sequence"])
                 self.assertEqual(counter.value(), 0)
+                self.assertEqual(self.etcd_files(), etcd_files, "a commit run again keeps etcd's key")
 
     def nv_indices(self):
         result = subprocess.run(["tpm2_getcap", "handles-nv-index"], check=True, capture_output=True, text=True)
@@ -263,6 +324,8 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                 patch.object(enrol, "RESTORE_PENDING", etc + "restore-pending"), \
                 patch.object(enrol, "CHRONY_CONF", self.d + "/etc-chrony/regalia.conf"), \
                 patch.object(enrol, "RESOLV_CONF", self.d + "/etc-resolv/resolv.conf"), \
+                patch.object(enrol, "ETCD_PEER_CREDENTIAL", self.d + "/etc-credstore/regalia-etcd-peer.key"), \
+                patch.object(etcdconf, "CERT_DIR", etc + "etcd"), patch.object(etcdconf, "CONFIG_PATH", etc + "etcd.conf.yml"), \
                 patch.object(signkey, "PCR_PUBLIC_KEY_PATH", public), patch.object(signkey, "PCR_SIGNATURE_PATHS", (signature_path,)):
             yield
 
@@ -297,12 +360,12 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             def commit(chain=envelope, authorization=given):
                 return enrol.commit(self.dir, chain, root, enrol.fingerprint(root), document, site, example,
                                     as_sync=in_process, out=io.StringIO(), bootstrap=True, ownerauth_given=authorization,
-                                    probe=lambda config: ([], ["no other node exists"]))
+                                    probe=lambda config: ([], ["no other node exists"]), seal=self.seal_peer_key)
 
             if mutant == "without-owner-auth":
                 before_nv = self.nv_indices()
                 self.assertEqual(before_nv, set(), "the fixture starts with no NV indices")
-                config_roots = (etc, self.d + "/etc-chrony", self.d + "/etc-resolv", example["state_dir"])
+                config_roots = (etc, self.d + "/etc-chrony", self.d + "/etc-resolv", self.d + "/etc-credstore", example["state_dir"])
                 before_config = self.config_inventory(*config_roots)
                 with self.assertRaises((enrol.Refused, membership.Refused)) as refused:
                     commit(authorization=None)
@@ -337,6 +400,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
                 with self.subTest(assertion="no committed manifest chain after lower-guard refusal"):
                     self.assertFalse(os.path.exists(os.path.join(example["state_dir"], "membership.json")))
                 self.assertEqual(handed, [])
+                self.assertEqual(self.etcd_files(), {}, "a refused commit leaves etcd nothing to start on")
                 return
             epoch, digest = commit()
             self.assertEqual((epoch, digest), (1, membership.digest(man)))
@@ -359,6 +423,7 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             self.assertTrue(enrol.Journal(self.dir, "a").get("heartbeat_first")["bootstrap"])
             # regalia-kms-dx7.26: genesis (--bootstrap) holds nothing back: etcd and the daemon start at the first boot
             self.assertFalse(os.path.lexists(etc + "restore-pending"))
+            self.assert_etcd_s_files(man)
             self.assertEqual(bootnet.unlock_endpoints(site, man), {"owner": "10.89.0.9:7443"})
             wg = bootnet.boot_wg_conf(site, man)
             self.assertEqual(wg.count("[Peer]"), 1)
@@ -416,12 +481,13 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
 
         def commit(replace):
             return enrol.commit(self.dir, chain, p.root, enrol.fingerprint(p.root), p.document, site, example, as_sync=in_process,
-                                out=out, replace=replace, ownerauth_given=p.given, probe=lambda config: ([], ["no other node exists"]))
+                                out=out, replace=replace, ownerauth_given=p.given, probe=lambda config: ([], ["no other node exists"]),
+                                seal=self.seal_peer_key)
 
         with self.installed(etc, p.public, p.signature_path):
             if mutant:
                 self.assertEqual(self.nv_indices(), set(), "the fixture starts with no NV indices")
-                config_roots = (etc, self.d + "/etc-chrony", self.d + "/etc-resolv", example["state_dir"])
+                config_roots = (etc, self.d + "/etc-chrony", self.d + "/etc-resolv", self.d + "/etc-credstore", example["state_dir"])
                 before_config, before_journal = self.config_inventory(*config_roots), enrol.Journal(self.dir, "a").doc
                 replace, reason = (("z", "does not replace z \\(it replaces b after its revocation\\): not the replacement typed")
                                    if mutant == "another-id" else
@@ -447,6 +513,8 @@ class SingleNodeGenesisOnSwtpm(unittest.TestCase):
             with open(etc + "restore-pending") as f:
                 self.assertEqual(json.load(f)["schema"], "regalia.restore-pending/v1")
             self.assertIn("RESTORE-PENDING:", out.getvalue())
+            # restore.py reads this configuration to start etcd on its staging store: it is there, and the marker holds the unit
+            self.assert_etcd_s_files(tip, genesis=first)
             self.assertEqual(handed, [None], "the policy-writing sync step receives no owner authorization")
             here = node.Node(node.load(etc + "node.json"))
             self.assertEqual(here.store().load(), tip)
@@ -694,7 +762,7 @@ class BootstrapRefusal(unittest.TestCase):
 
     def test_a_node_no_manifest_names_refuses_before_any_write(self):
         """No manifest in the verified chain names this node (first_epoch is None). check_manifest refuses that earlier
-        (enrol.py:951); the guard's None arm is defence in depth and fails closed, because a signing KMS never treats
+        (enrol.py:954); the guard's None arm is defence in depth and fails closed, because a signing KMS never treats
         "unknown" as genesis."""
         result = self.run_commit({"schema": membership.SCHEMA_V5, "epoch": 1,
                                   "topology": {"profile": membership.SINGLE_NODE}}, counter=None)
@@ -721,7 +789,7 @@ class BootstrapRefusal(unittest.TestCase):
 
         def install_config(journal, node_id, root_key, example, site, prefix=""):
             writes.append("install_config")
-            return {"state_dir": self.d + "/state"}
+            return {"state_dir": self.d + "/state", "tcti": "device:/dev/tpmrm1"}
 
         def _hand_over(state_dir, sync):
             writes.append("hand_over")
@@ -747,6 +815,10 @@ class BootstrapRefusal(unittest.TestCase):
             writes.append("anchor")
             return 1, membership.digest(manifest)
 
+        def enrol_etcd(journal, manifest_, genesis_digest, tcti, system_pub, run, **kwargs):
+            self.assertEqual((manifest_, genesis_digest, tcti), (manifest, membership.digest(manifest), "device:/dev/tpmrm1"))
+            writes.append("etcd")
+
         result = {"epoch": None, "error": None}
         with patch.object(enrol, "identity", identity), \
                 patch.object(enrol, "recheck_signing_key", recheck_signing_key), \
@@ -764,10 +836,11 @@ class BootstrapRefusal(unittest.TestCase):
                 patch.object(enrol, "define_first_counter",
                              lambda config, manifest, probed, directory, owner_auth, bootstrap, run, sole_replacement: 0), \
                 patch.object(enrol, "Journal", lambda directory, node_id, **kwargs: Doc()), \
+                patch.object(enrol, "enrol_etcd", enrol_etcd), \
                 patch.object(enrol, "_bundle", lambda directory: {"node_id": "a"}), \
                 patch.object(enrol, "_no_sync_process", lambda run: None):
             try:
-                result["epoch"] = enrol.commit(self.d, [object()], "root_key", "typed", None, nt.SITE, None,
+                result["epoch"] = enrol.commit(self.d, [{"manifest": manifest}], "root_key", "typed", None, nt.SITE, None,
                                                bootstrap=True, out=io.StringIO(), as_sync=anchor)
             except (enrol.Refused, membership.Refused) as error:
                 result["error"] = str(error)
@@ -775,5 +848,5 @@ class BootstrapRefusal(unittest.TestCase):
         self.assertEqual(result["epoch"], (1, membership.digest(manifest)))
         # the guard ran (nothing written between check_manifest and install_config), and the steps did
         self.assertListEqual(writes, ["check_manifest", "identity", "signing_key", "install_config",
-                                      "hand_over", "store_documents", "define_anchors", "anchor"])
+                                      "hand_over", "store_documents", "define_anchors", "anchor", "etcd"])
         self.assertFalse(os.path.lexists(self.d + "/restore-pending"))

@@ -1332,9 +1332,9 @@ removing only what it can prove it made.
     `loader/credentials/` and `EFI/regalia/`, replaced when there already; a file it names as None is removed;
   - `regalia.unlock-local` and `regalia.wg-boot-key`, sealed to this TPM (PCR 7, and PCR 11 through the initrd key), in
     `loader/credentials`; then the `espcreds` record of every credential there: the PCR 12 the peers must expect;
-  - the TPM anchor, the store and the signing counter, then the heartbeat counter (who defines them: #419, above).
-  Each ESP file is synced before the next write or definition. On a TPM that already holds an anchor index the ESP comes
-  last instead, from the anchored chain (`bootcreds.esp_files`).
+  - the TPM anchor, the store and the signing counter, then the heartbeat counter (who defines them: #419, above);
+    under single-node, last, the four files etcd starts on (section 9a). `enrol etcd` makes them on a host enrolled earlier.
+  Each ESP file is synced before the next write or definition. On a TPM that already holds an anchor index the ESP comes last instead, from the anchored chain (`bootcreds.esp_files`).
   No directory on the way is followed through a link or is writable by others, and no sealed file is replaced.
   The initrd key is taken only from the root's chain: the approved set must name the image's signing
   keys (`"signing"`, #267), so a re-signed copy of an approved image is refused.
@@ -2193,6 +2193,50 @@ node into the approved staging UKI. In a second owner terminal, check for a rece
 `sudo wg show wg-test-owner latest-handshakes`. The node's first owner-assisted quote must match the
 full enrolled ESP. Epoch 2 refuses the site-only PCR 12. Once the console shows the disk opened and the
 boot is complete, stop the owner listener and remove the dedicated TEST interface.
+
+## 9a. After enrolment on a single node: etcd, the operational state and the first lease
+
+A single node issues its own runtime lease, and only while its daemon watches etcd. `enrol commit` makes the files etcd
+starts on (ETCD.md, "One member"), but it starts nothing, and it does not write the daemon's configuration. Do these
+steps once, after the commit. Write step 1's configuration before the owner-assisted boot that ends section 9: that boot is
+then the reboot of step 2. STAGING-RUN.md, section 5, has these steps, in the same order, for the staging host.
+
+**1. The daemon's configuration** is `/var/lib/regalia-etc/regalia-kms/config.json`. Take these fields from
+`config/daemon.example.json`, with its values (`node_id` aside, which is this node's, as in `node.json`):
+
+- `runtime_admission` (`"required"`), `runtime_admission_path`, `runtime_admission_owner`, `node_id` and `boot_session_path`.
+- `membership_chain_path` and `membership_chain_owner`, always together with the next three. They name the chain that
+  admissions, and the state epoch once the daemon judges it (regalia-kms-gpg8), are checked against.
+- `operational_state_endpoint`, `operational_state_dir` and `session_key_dir`. The daemon refuses to start with only some of
+  them, or with `runtime_admission` not `"required"`.
+- **Leave out `fencing_lease_path`, `fencing_state_path` and `fencing_public_key_path`.** Nothing on a single node writes the
+  site lease they wait for, so the daemon would hold its runtime lease and still never be ready.
+- **Set `audit_sink_url` to the audit collector.** The daemon waits for the collector to confirm each allowed operation, so
+  without one the node gets its lease and still refuses every operation. With one it cannot reach, the daemon does not start.
+
+**2. Start everything.** systemd reads a unit's conditions only when it starts the unit, so what the last boot skipped stays
+skipped until it is started again.
+
+- **After a first commit:** reboot. etcd, the node units and the daemon then start by themselves.
+- **On a host whose node units already run** (it was enrolled before `commit` made etcd's files):
+
+```bash
+(cd /usr/lib/regalia-kms && sudo python3 -Es -m deploy.baremetal.enrol etcd) &&
+    sudo systemctl start regalia-etcd.service &&
+    sudo systemctl restart regalia-kms.service
+```
+
+**3. Check the lease.** This prints the admission, and must end with `(single-node, under its own lease)`:
+
+```bash
+(cd /usr/lib/regalia-kms && sudo python3 -Es -m deploy.baremetal.admission)
+```
+
+The host probe's `kms_runtime_admission_required` measures the same chain: the settings, etcd's configuration against the
+manifest, `regalia-etcd` active, and the running daemon in the group `regalia-etcd-client`.
+
+**Replacing etcd's peer key** (lost, exposed, or unreadable after a change of the Secure Boot keys): ETCD.md, "Replacing the
+peer key".
 
 ## 10. A production install set and its marker
 

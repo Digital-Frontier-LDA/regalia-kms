@@ -208,7 +208,8 @@ class Host:
                      "CHRONY_CONF": self.d + "/etc-chrony/regalia.conf", "RESOLV_CONF": self.d + "/etc-resolv/resolv.conf",
                      "check_manifest": lambda *a, **k: self.man, "identity": lambda *a, **k: None,
                      "recheck_signing_key": lambda *a, **k: None, "signing_note": lambda *a, **k: None,
-                     "approved_image": lambda *a, **k: sealing.PEM}
+                     "approved_image": lambda *a, **k: (sealing.PEM, b"system key"),
+                     "enrol_etcd": mock.Mock(side_effect=AssertionError("a multi-node commit renders no etcd configuration"))}
         args = dict(run=self.run, out=io.StringIO(), first_beat=lambda config, bootstrap=False: (None, None),
                     as_sync=lambda config, chain: enrol.anchor_and_store(config, chain, run=self.run))
         boot = {"image": "image.efi", "record": "record.json", "initrd_pub": "initrd.pub", "system_pub": "system.pub",
@@ -311,6 +312,7 @@ class CutShort(Case):
                     journal = enrol.Journal(host.dir, "a")
                     self.assertEqual({s: journal.state(s) for s in ("anchor",) + enrol.COMMITTED},
                                      dict.fromkeys(("anchor",) + enrol.COMMITTED, "done"))
+                    self.assertIsNone(journal.state("etcd"))
                 else:                                   # an index cut mid-definition is refused, as before; the host still boots
                     with contextlib.suppress(enrol.Refused, m.Refused):
                         host.commit()

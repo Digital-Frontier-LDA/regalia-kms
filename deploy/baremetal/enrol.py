@@ -7,6 +7,7 @@ manifest ceremony needs to name it (#190).
     python3 -Es -m deploy.baremetal.enrol entry --bundle bundle.json --system-pub SYSTEM-PCR-KEY.pem --keep KEEP.json --activation ACTIVATION.json
     gpg --decrypt ownerauth-a.yk.gpg | sudo python3 -Es -m deploy.baremetal.enrol ownerauth --node-id a --root-key ROOT \
         --record ownerauth.record.json [--check]    (after `init`, before `commit`: the TPM owner authorization, #242)
+    sudo python3 -Es -m deploy.baremetal.enrol etcd [--renew]    (after `commit`, single-node: etcd's files, or a new peer key)
 
 WHAT IT MAKES, each on the host and never imported (ADR-0002 D5's rule, applied to node keys):
   * the EK and a restricted signing AK, persistent in the TPM (attest.node_init, 0x81010001/0x81010002);
@@ -28,7 +29,9 @@ certificate, and its PCR 11 among the sets the measurements accept for this node
 boot files, the site document FIRST (write_boot_files: from then on the host boots by asking for the recovery key,
 wherever commit stops), with regalia.unlock-local and regalia.wg-boot-key sealed to this TPM (PCR 7, and PCR 11 through
 the initrd key), never replacing a file, journalled for PCR 12 (espcreds.record); then the anchor, the store and the
-heartbeat counter as regalia-sync. The WG-BOOT private key file is removed once its sealed copy is published.
+heartbeat counter as regalia-sync. The WG-BOOT private key file is removed once its sealed copy is published. Last, under the
+single-node profile, the four files its etcd starts on (enrol_etcd): without them the daemon has no operational state and the
+host never issues itself a runtime lease. A multi-node host's are not made here yet (ETCD.md).
 
 WHAT IT PRINTS: the identity bundle (bundle.json in the enrolment directory), public values only: the EK
 and AK public areas and Names, the EK certificate when the TPM carries one (checked here to certify THIS
@@ -1190,8 +1193,12 @@ def _replace_config(path, data, prefix="", chown=None):
     """Atomically write `data` to `path` (0644, root:root when run as root), replacing any existing regular file.
     `path` is the file's /var name (stored, #61), confined to CONFIG_DIR, CHRONY_CONF or RESOLV_CONF."""
     _check_config_path(path)
-    target = prefix + path
-    _require_regular_if_present(target, path)
+    _require_regular_if_present(prefix + path, path)
+    _replace_file(prefix + path, data, 0o644, chown)
+
+
+def _replace_file(target, data, mode, chown=None):
+    """`data` at `target`, `mode`, root:root when run as root: whole or not at all, and on the disk when this returns."""
     directory = os.path.dirname(target)
     _ensure_trusted_dir(directory)
     do_chown = (os.geteuid() == 0) if chown is None else chown
@@ -1199,7 +1206,7 @@ def _replace_config(path, data, prefix="", chown=None):
     try:
         try:
             _write_all(fd, data)
-            os.fchmod(fd, 0o644)
+            os.fchmod(fd, mode)
             if do_chown:
                 os.fchown(fd, 0, 0)
             os.fsync(fd)
@@ -1303,7 +1310,7 @@ def is_genesis_member(envelopes, root_key, node_id):
     """Whether `node_id` is exactly a GENESIS member: first named at epoch 1 of the verified chain. `--bootstrap`
     is refused UNLESS this holds (a commit under --bootstrap whose verified chain proves otherwise is not the
     network's first bring-up). first_epoch > 1 is a node that joined after heartbeats ran. None is a node no
-    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:951,
+    manifest in the verified chain names, which check_manifest already refuses earlier (enrol.py:954,
     `require(node_id in nodes, ...)`); this None arm is kept as defence in depth and fails closed, because a
     signing KMS never treats "unknown" as genesis."""
     epoch = first_epoch(envelopes, root_key, node_id)
@@ -2160,7 +2167,7 @@ def approved_image(image, record_path, initrd_pub, system_pub, secure_boot_cert,
     document accepts for this node (the document the root-signed manifest commits to, measurements.bind) must
     match the image's PCR 11 per phase AND name, under "signing", the very keys verified here: both PCR keys'
     pkfp and the Secure Boot certificate's SHA-256 (#267). A set without "signing" is refused: there is no
-    second, typed path to trust a key. Returns the initrd-phase public key (PEM bytes) to seal to."""
+    second, typed path to trust a key. Returns (initrd, system): the two phases' public keys (PEM bytes) to seal to."""
     from deploy.baremetal import uki
     with open(record_path, "rb") as f:
         record = membership.load(f.read(membership.MAX_BYTES + 1))
@@ -2186,7 +2193,7 @@ def approved_image(image, record_path, initrd_pub, system_pub, secure_boot_cert,
             "the image is signed with keys the approved set does not name (initrd %s, system %s, Secure Boot %s): a re-signed "
             "copy of an approved image is not an approved image. Nothing was sealed" % (
                 verified["initrd"][:16], verified["system"][:16], verified["secure_boot_cert"][:16]))
-    return keys["initrd"]
+    return keys["initrd"], keys["system"]
 
 
 LOCAL_FILE = "local.bin"
@@ -2598,14 +2605,169 @@ def commit_owner_auth(manifest, given, root_key, node_id, run=subprocess.run, di
     return owner_auth
 
 
+ETCD_PEER_CREDENTIAL = "/etc/credstore.encrypted/regalia-etcd-peer.key"    # regalia-etcd.service's LoadCredentialEncrypted=
+ETCD_PEER_NAME = "etcd-peer.key"          # its name there, sealed inside: systemd opens the credential under no other
+ETCD_CERT_DAYS = 3650                     # the peer certificate's life: ten years, replaced by `enrol etcd --renew` (LIMITATIONS.md)
+
+
+def seal_to_host(name, plaintext, system_pub, run=subprocess.run):
+    """`plaintext` as a systemd credential named `name` that a service of this host opens once it has booted: sealed to the host
+    key AND the TPM, PCR 7 directly and PCR 11 through the system-phase signature (seal-hsm-pin.sh's binding for the PINs).
+    systemd-creds seals to less without failing when it is not root or finds no TPM, so the credential's type is read back; and
+    it is opened once here, on the boot it was sealed on, since a credential that does not open is found only when its service
+    fails to start. The plaintext is on pipes alone, never in an argument or a file."""
+    from deploy.baremetal import host_probe
+    _run(["systemd-creds", "setup"], run)           # makes the host key where there is none; one already there is kept
+    try:
+        st = os.lstat(host_probe.HOST_KEY)
+    except FileNotFoundError:
+        raise Refused("systemd-creds setup made no host key at %s: nothing was sealed" % host_probe.HOST_KEY)
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o400,
+            "the host key %s must be a regular file, root's, mode 0400: nothing was sealed" % host_probe.HOST_KEY)
+    with tempfile.NamedTemporaryFile(prefix="system-pub.", suffix=".pem") as key:
+        key.write(system_pub)
+        key.flush()
+        done = run(["systemd-creds", "encrypt", "--name=" + name, "--with-key=host+tpm2-with-public-key", "--tpm2-pcrs=7",
+                    "--tpm2-public-key=" + key.name, "--tpm2-public-key-pcrs=11", "-", "-"], input=plaintext, capture_output=True)
+    require(done.returncode == 0, "systemd-creds could not seal %s to the host key and the TPM (exit %d)" % (name, done.returncode))
+    try:
+        kind = base64.b64decode(b"".join(done.stdout.split()), validate=True)[:16].hex()
+    except ValueError:
+        kind = None
+    require(kind == host_probe.CRED_HOST_TPM2_PK, "systemd-creds did not seal %s to the host key and the TPM under the system-phase "
+            "key (it does that silently when it is not root): nothing was written" % name)
+    opened = run(["systemd-creds", "decrypt", "--name=" + name, "-", "-"], input=done.stdout, capture_output=True)
+    require(opened.returncode == 0 and opened.stdout == plaintext, "%s does not open on this boot (exit %d), so its service could not "
+            "load it: is this the approved image, booted with Secure Boot, and past systemd-pcrphase.service? Nothing was written"
+            % (name, opened.returncode))
+    return done.stdout
+
+
+def _etcd_certificate(key, node_id):
+    """`key`'s self-signed certificate (PEM text), etcd's as server and as client. Nothing trusts it for its signature or its
+    name: a peer is trusted because the node's TPM key bound this certificate (etcdconf)."""
+    import datetime
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "regalia-etcd-" + node_id)])
+    begins = datetime.datetime.fromtimestamp(int(time.time()), datetime.timezone.utc) - datetime.timedelta(days=1)
+    usage = dict.fromkeys(("content_commitment", "key_encipherment", "data_encipherment", "key_agreement", "key_cert_sign", "crl_sign",
+                           "encipher_only", "decipher_only"), False)
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                   .serial_number(x509.random_serial_number())
+                   .not_valid_before(begins).not_valid_after(begins + datetime.timedelta(days=ETCD_CERT_DAYS))
+                   .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                   .add_extension(x509.KeyUsage(digital_signature=True, **usage), critical=True)
+                   .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+                   .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+                   .sign(key, hashes.SHA256()))
+    return certificate.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _held_digest(target, path):
+    """The SHA-256 of the file at `target` (`path`'s), or None where there is none."""
+    _require_regular_if_present(target, path)
+    if not os.path.lexists(target):
+        return None
+    with open(target, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def enrol_etcd(journal, manifest, genesis_digest, tcti, system_pub=None, run=subprocess.run, seal=None, renew=False, prefix="",
+               out=sys.stdout):
+    """The four files a single-node host's etcd starts on (regalia-kms-2kmi, ETCD.md): a P-256 peer key made in memory and
+    written only sealed (`seal`, default seal_to_host; tests alone give another), its certificate, bound once by this node's
+    TPM signing key, the trusted bundle, and etcd.conf.yml, LAST: regalia-etcd.service is skipped until that one is there, so
+    etcd never starts on a part of a set. `manifest` is verified by the caller; `genesis_digest` is its epoch-1 manifest's;
+    `system_pub` the system-phase PCR key (PEM), default the running image's: signkey.sign proves it is the one this node's
+    signing key obeys before anything is sealed to it.
+
+    A CRASH: the four digests are journalled before the first file is written, so a later run knows its own files. A whole set
+    is kept as it is, with no TPM call; a part of one is made again, a new key with it; a file whose digest this step never
+    recorded is refused and left. Once done, a file missing or changed is refused: `renew` (`enrol etcd --renew`) makes a new
+    set. It takes the old configuration away first, then does the same."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from deploy.baremetal import etcdconf
+    require(membership.profile(manifest) == membership.SINGLE_NODE, "enrolment makes etcd's files only under the single-node profile: "
+            "a multi-node cluster's configuration needs every member's certificate and the measured round trip (ETCD.md)")
+    me, last = journal.doc["node_id"], etcdconf.CONFIG_PATH
+    paths = (ETCD_PEER_CREDENTIAL, etcdconf.CERT_DIR + "/peer.crt", etcdconf.CERT_DIR + "/peers.pem", last)
+    step, state = {k: v for k, v in journal.get("etcd").items() if k not in ("state", "at")}, journal.state("etcd")
+    files, previous = step.get("files", {}), step.pop("previous", {})
+    held = {path: _held_digest(prefix + stored(path), path) for path in paths}
+    if files and held == files and not renew:
+        if state != "done":                         # cut between the last file and this line
+            step.pop("seen", None)
+            journal.done("etcd", **step)
+        return files
+    for path in paths:
+        require(held[path] is None or held[path] in (files.get(path), previous.get(path)),
+                "%s is there and this enrolment did not write it. Enrolment replaces no file but its own; if it is a leftover, remove "
+                "it by hand, then run `enrol etcd --renew`: rm %s" % (path, stored(path)))
+    require(renew or state != "done", "%s is gone since enrolment made it: `enrol etcd --renew` makes a new peer key and its files"
+            % ", ".join(path for path in paths if held[path] != files.get(path)))
+
+    if system_pub is None:
+        with open(signkey.PCR_PUBLIC_KEY_PATH, "rb") as f:
+            system_pub = f.read(65537)
+    # the binding rendered last is never gone back on (etcdconf.choose); one a cut run made and never rendered does not count
+    seen = step.get("issued_at") if state == "done" else step.get("seen")
+    key = ec.generate_private_key(ec.SECP256R1())
+    certificate, issued_at = _etcd_certificate(key, me), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))
+    binding = etcdconf.sign(etcdconf.binding(me, certificate, issued_at), lambda raw: signkey.sign(raw, system_pub, tcti, run))
+    certs = etcdconf.choose(manifest, {me: [{"cert": certificate, "binding": binding}]}, {me: seen} if seen else None)
+    config, bundle = etcdconf.render(manifest, me, genesis_digest, certs, None)
+    etcdconf.check(config, membership.SINGLE_NODE)
+    sealed = (seal or seal_to_host)(ETCD_PEER_NAME, key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()), system_pub, run)
+
+    new = dict(zip(paths, ((sealed, 0o600), (certificate.encode(), 0o644), (bundle.encode(), 0o644), (config.encode(), 0o644))))
+    step = {"files": {path: hashlib.sha256(data).hexdigest() for path, (data, _) in new.items()}, "binding": binding, "issued_at": issued_at}
+    _journal_facts(journal, "etcd", dict(step, previous={path: digest for path, digest in held.items() if digest},
+                                         **({"seen": seen} if seen else {})))
+    if held[last]:
+        os.unlink(prefix + stored(last))
+        _sync_directory(os.path.dirname(prefix + stored(last)))
+    credstore = os.path.dirname(prefix + stored(ETCD_PEER_CREDENTIAL))
+    _ensure_trusted_dir(os.path.dirname(credstore))
+    _ensure_trusted_dir(credstore, 0o700)           # the image's tmpfiles make it so at every boot
+    for path, (data, mode) in new.items():
+        _replace_file(prefix + stored(path), data, mode)
+    journal.done("etcd", **step)
+    print("ETCD: %s, its certificate and %s written; regalia-etcd.service starts on them at the next boot (README.md, After enrolment)"
+          % (ETCD_PEER_CREDENTIAL, last), file=out)
+    return step["files"]
+
+
+def etcd_again(directory, renew=False, run=subprocess.run, seal=None, prefix="", out=sys.stdout):
+    """`enrol etcd`: enrol_etcd on a host whose commit has finished its trust anchors, from this node's own store (verified, and
+    the manifest its TPM records). Without `renew`, for a host enrolled before commit made these files, or cut in that step.
+    With it, a new peer key: the old one lost, exposed or near its certificate's end, or unreadable since a change of the Secure
+    Boot keys (PCR 7). A running etcd keeps the key it loaded until it is restarted; the daemon reads none of these files."""
+    from deploy.baremetal import node as node_module
+    journal = Journal(directory, _bundle(directory)["node_id"], create=False)
+    require(journal.state("heartbeat_first") == "done", "this host's trust anchors are not finished: run `enrol commit` first, which makes "
+            "etcd's files itself")
+    here = node_module.Node(node_module.load(prefix + stored(NODE_JSON)), run)
+    store = here.store()
+    manifest = store.load()
+    return enrol_etcd(journal, manifest, membership.digest(store.envelopes()[0]["manifest"]), here.tcti, run=run, seal=seal, renew=renew,
+                      prefix=prefix, out=out)
+
+
 def commit(directory, chain, root_key, typed, document, site, example, boot=None, run=subprocess.run, prefix="", as_sync=None,
-           out=sys.stdout, replace=None, first_beat=None, bootstrap=False, ownerauth_given=None, probe=None):
+           out=sys.stdout, replace=None, first_beat=None, bootstrap=False, ownerauth_given=None, probe=None, seal=None):
     """Phase 2 (#190): this host's TPM identity re-checked by Name, the manifest chain checked again (never trusted
     from an earlier `check`), the boot image checked (approved_image), the configuration installed, the state
     directory made regalia-sync's, the ESP's boot files written, the two sealed credentials among them (write_boot_files),
     and the anchor, the store and the heartbeat counter set up AS regalia-sync. `boot` = {"image", "record", "initrd_pub",
     "system_pub", "secure_boot_cert", "esp"}; the CLI always gives it, and only tests of the other steps leave it out,
-    which write no ESP. The peers' paths and the enrolment record follow in later steps.
+    which write no ESP. Last, under the single-node profile, etcd's files (enrol_etcd; `seal` is its argument, a test's only:
+    no option of the command line gives it), sealed to the image's system-phase key approved_image verified, or without
+    `boot` to the running image's. The peers' paths and the enrolment record follow in later steps.
     A CRASH OR A REFUSAL leaves a host that boots (regalia-kms-u3zp): the pre-genesis boot until the site document is on the
     ESP, then the attach of the disk it names, asking for the recovery key. Nothing more is written there or defined in the
     TPM until that document is on the disk; only a power cut between its rename and the sync right after it can leave it
@@ -2659,10 +2821,10 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
     note = signing_note(directory, manifest)
     if note:
         print(note, file=out)
-    initrd_pub, boot_device = None, None
+    initrd_pub, system_pub, boot_device = None, None, None
     if boot is not None:                                            # checked before anything is written
-        initrd_pub = approved_image(boot["image"], boot["record"], boot["initrd_pub"], boot["system_pub"],
-                                    boot["secure_boot_cert"], document, journal.doc["node_id"], run)
+        initrd_pub, system_pub = approved_image(boot["image"], boot["record"], boot["initrd_pub"], boot["system_pub"],
+                                                boot["secure_boot_cert"], document, journal.doc["node_id"], run)
         boot_device = resolve_root_device(boot.get("device"), run=run)
     # regalia-kms-r1s.14: a site whose NTS names cannot be resolved is refused here, before the first write below
     enrollable_site(site)
@@ -2721,6 +2883,10 @@ def commit(directory, chain, root_key, typed, document, site, example, boot=None
             from deploy.baremetal import node as node_module
             anchor = node_module.Node(node_module.load(prefix + stored(NODE_JSON)), run).anchor()
             write_boot_files(journal, directory, boot["esp"], site, chain, root_key, anchor, initrd_pub, boot_device, run, out)
+    if membership.profile(manifest) == membership.SINGLE_NODE:      # last: etcd starts only on a host whose anchors stand
+        genesis = (chain if isinstance(chain, list) else [chain])[0]["manifest"]
+        enrol_etcd(journal, manifest, membership.digest(genesis), config["tcti"], system_pub, run, seal=seal, prefix=prefix, out=out)
+    if boot is not None:
         print("NOT FINISHED: the local contribution stays in %s until the peers' LUKS paths are enrolled: run "
               "`enrol paths` next; the host cannot unlock unattended before then" % os.path.join(directory, LOCAL_FILE), file=out)
     return epoch, digest
@@ -2931,6 +3097,9 @@ def main(argv=None):
     v.add_argument("--root-key", required=True, help="the membership root's public key, 64 hex")
     r = sub.add_parser("rerender-site", help="re-render node.json time_servers, chrony.conf and resolv.conf from a new site file")
     r.add_argument("--site", required=True, help="this host's new site configuration")
+    t = sub.add_parser("etcd", help="(single-node, root, after commit) the files etcd starts on, where commit did not make them")
+    t.add_argument("--renew", action="store_true", help="make a new peer key, certificate and configuration in place of this enrolment's")
+    t.add_argument("--enrol-dir", default=ENROL_DIR)
     x = sub.add_parser("_aks", help=argparse.SUPPRESS)
     x.add_argument("--config", required=True)
     a = sub.add_parser("_anchor", help=argparse.SUPPRESS)
@@ -2952,6 +3121,16 @@ def main(argv=None):
         resolv_status = "removed" if result["resolv"] is None else "written"
         print("RERENDERED from site %s: %s, %s, %s (%s)" % (
             result["site"], stored(NODE_JSON), stored(CHRONY_CONF), stored(RESOLV_CONF), resolv_status))
+        return 0
+    if args.command == "etcd":
+        if os.geteuid() != 0:
+            print("REFUSED: enrolment runs as root, at the host's console", file=sys.stderr)
+            return 2
+        try:
+            etcd_again(args.enrol_dir, renew=args.renew)
+        except (Refused, membership.Refused, attest.Refused, OSError, ValueError, KeyError, TypeError) as error:
+            print("REFUSED: %s" % error, file=sys.stderr)
+            return 1
         return 0
     if args.command == "ownerauth":
         try:

@@ -333,6 +333,21 @@ class EtcdUnit(unittest.TestCase):
             self.assertEqual([line for line in f.read().splitlines() if line.startswith("LoadCredentialEncrypted=")],
                              ["LoadCredentialEncrypted=etcd-peer.key:/etc/credstore.encrypted/regalia-etcd-peer.key"])
 
+    def test_it_starts_once_its_sealed_key_can_open(self):
+        """regalia-kms-2kmi: the peer key's credential opens only under PCR 11 as signed for the system phase, which
+        systemd-pcrphase.service extends at the end of the boot (the "ready" phase). A start before that fails on the
+        credential (243/CREDENTIALS)."""
+        self.assertIn("systemd-pcrphase.service", unit("regalia-etcd.service")["Unit"]["After"].split())
+
+    def test_the_daemon_joins_the_socket_s_group_and_waits_for_nothing(self):
+        """regalia-kms-2kmi: outside this group the daemon cannot connect to etcd's socket, so it never publishes an applied
+        revision and the host never gets a lease. No After= and no Requires=: with etcd down the daemon runs and is refused
+        its lease, by name, and it connects when etcd is back."""
+        dropin = unit("regalia-kms.service.d/etcd.conf")
+        self.assertEqual({section: dict(dropin[section]) for section in dropin.sections()},
+                         {"Service": {"SupplementaryGroups": "regalia-etcd-client"}})
+        self.assertNotIn("no member yet", (UNITS / "regalia.sysusers.conf").read_text())
+
     def test_the_image_builds_the_etcd_it_runs(self):
         packages = (UNITS.parent / "image" / "packages.txt").read_text()
         self.assertRegex(packages, r"(?m)^etcd \| /usr/bin/etcd ")

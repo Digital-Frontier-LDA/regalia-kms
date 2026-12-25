@@ -109,7 +109,7 @@ class StrictUUIDDeviceC1(unittest.TestCase):
             mock.patch.object(enrol, "recheck_signing_key"),
             mock.patch.object(enrol, "commit_owner_auth", return_value=None),
             mock.patch.object(enrol, "signing_note", return_value=None),
-            mock.patch.object(enrol, "approved_image", return_value="initrd-pub"),
+            mock.patch.object(enrol, "approved_image", return_value=("initrd-pub", "system-pub")),
             mock.patch.object(enrol, "enrollable_site") as mock_enrollable,
             mock.patch.object(enrol, "hold_restore_pending") as mock_hold,
             mock.patch.object(enrol, "install_config") as mock_install,

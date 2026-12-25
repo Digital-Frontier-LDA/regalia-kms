@@ -169,7 +169,7 @@ class Controls(unittest.TestCase):
         self.assertIn(said % at, "".join(text for _, text in result.failures), "%s passes with %r" % (test, new))
 
     def test_a_changed_count_is_refused(self):
-        self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :536", "count 24 at :536")
+        self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :559", "count 24 at :559")
 
     def test_a_changed_quoted_total_is_refused(self):
         for new in ("three-node-netns: 45 passed", "three-node-wan: 44 passed", "45 passed", "three-node-wan:  44 passed",
@@ -181,7 +181,7 @@ class Controls(unittest.TestCase):
     def test_a_changed_count_is_refused_however_it_is_spaced(self):
         for new in ("count  24 at :536", "count\t24 at :536", "count: 24 at :536", "Count 24 at :536"):
             with self.subTest(new):
-                self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :536", new)
+                self.refused("test_each_count_is_the_one_the_workflow_checks", "count 23 at :559", new)
 
     def test_a_total_that_does_not_name_its_job_is_refused(self):
         for new in ("three-node-wan: foo 44 passed", "three-node-netns: foo 44 passed", "44 passed"):
@@ -191,7 +191,7 @@ class Controls(unittest.TestCase):
     def test_a_malformed_line_spec_is_refused(self):
         # rows() asserts in setUp, and unittest reports an AssertionError raised there as a failure of the test, not an error
         workflow, gone = "`.github/workflows/node-units.yml%s`", "v4.go` (text gone; was line %s at ccb32377)"
-        for old, new in ([(workflow % ":171", workflow % spec) for spec in (":-", ":,", ":-171", ":171-", ":171,")] +
+        for old, new in ([(workflow % ":179", workflow % spec) for spec in (":-", ":,", ":-171", ":171-", ":171,")] +
                          [(gone % "25", gone % spec) for spec in ("-25", "25-")]):
             with self.subTest(new):
                 self.refused("test_each_cited_line_holds_its_phrase", old, new, "line %d of the inventory is not a row this test reads:")
