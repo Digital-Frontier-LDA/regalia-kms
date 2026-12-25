@@ -187,13 +187,13 @@ BENCH_SERIALS = membership.BENCH_TOKENS
 # The designed size of each profile a genesis may name: chosen by the operator (--topology, required), never inferred
 # from how many --node are given; each --node count other than the profile's is refused.
 TOPOLOGY_NODES = {membership.SINGLE_NODE: 1, membership.MULTI_NODE: 3}
-# The single-node limits text the operator acknowledges, as this tool ships it (dx7.11; regalia.single-node-limits/v2,
+# The single-node limits text the operator acknowledges, as this tool ships it (dx7.11; regalia.single-node-limits/v3,
 # #736). Its SHA-256 goes into topology.single_node_limits_sha256: `propose --genesis` refuses a file on disk with any
 # other digest, and `sign --genesis` a proposal naming any other. tests/test_baremetal_genesis_topology.py holds this
 # constant equal to the file's bytes: a new version of the text changes both, in one commit.
 SINGLE_NODE_LIMITS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                   "docs", "single-node-limits.md")
-SINGLE_NODE_LIMITS_SHA256 = "5a496c71c57747ff86fa3596244a581fc401d6f0caf30a3cc31ae43a64885f54"
+SINGLE_NODE_LIMITS_SHA256 = "696f304f0c909affdf161817920eaf079cb3ffa0242248ce2d8009c5dbf25418"
 SINGLE_NODE_LIMITS_MAX = 64 * 1024
 # What the operator types at the console (never an argument): the first 8 hex of the text's digest bind the phrase to
 # the text printed above it.
