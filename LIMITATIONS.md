@@ -144,7 +144,7 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
     may be up to that old, except what a directive disabled.
   - The directives live on the survivor alone until the majority returns. If its disk is lost, they are lost there, so
     the owner keeps every directive file the tool wrote and gives them again to a rebuilt survivor and to the majority.
-- **etcd's configuration from the manifest: the renderer only** (#432, ADR-0002 D32; `deploy/baremetal/etcdconf.py`).
+- **etcd's configuration from the manifest: the renderer, and the render step under the multi-node profile** (#432, ADR-0002 D32; `deploy/baremetal/etcdconf.py`).
   Built:
   - who is a member (the manifest's ACTIVE, MAINTENANCE and DRAINING nodes);
   - each member's certificate bound once by the signing key the manifest pins for it (no CA). The latest binding that
@@ -163,14 +163,14 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
       the two returners as learners together, never a third (rejoin.admit). Their promotions are still two commands
       run by hand, so the window is as short as the operator makes the gap between them.
   - under the single-node profile, the files themselves: `enrol commit` makes the sealed peer key, its certificate and binding,
-    the bundle and the configuration (`enrol.enrol_etcd`, regalia-kms-2kmi), and the one-node test runs etcd on them.
+    the bundle and the configuration (`enrol.enrol_etcd`, regalia-kms-2kmi), and the one-node test runs etcd on them; under the
+    multi-node profile the render step (`enrol render`, regalia-kms-ykxg): the owner's file of the members' (certificate, binding) pairs
+    and the measured round trip, every pair verified under the node's own verified manifest, the bundle written, then the configuration last.
   Not built yet:
-  - the multi-node member's bundle and configuration at enrolment (the render step; enrolment makes its half now —
-    the sealed peer key, its certificate and the binding, `enrol.enrol_etcd`, regalia-kms-ykxg);
-  - the bindings travelling by sync;
+  - the bindings travelling by sync (the render step takes them from the owner's file today) and the renewal of a multi-node member (every other member re-renders the new certificate first, then the replaced node swaps: ETCD.md, Replacing the peer key);
   - defragmentation and the alerts on the backend's size and the corruption checks;
   - a run of a multi-node configuration under the image's etcd (`e2e/etcd-unit-sandbox.sh` runs the single-node one),
-    and the reconciler that adds or removes a running member after a root-signed epoch, and where the measured round trip comes from (an input today).
+    the reconciler that adds or removes a running member after a root-signed epoch, and where the measured round trip comes from (an input today).
   **Accepted:** the peer certificate is valid for ten years, and nothing warns before it ends. A single member dials no peer,
   so the certificate protects no traffic there; `enrol etcd --renew` replaces it (ETCD.md, "Replacing the peer key"). A change
   of the Secure Boot keys makes the sealed key unreadable, as it does the PINs: etcd does not start, and the node stops

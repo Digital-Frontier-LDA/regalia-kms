@@ -1,6 +1,6 @@
 # Multi-node etcd enrolment
 
-**Status: slice 1 is built (enrolment's half of the files, §9); slices 2–5 are not.** The bead is regalia-kms-ykxg.
+**Status: slices 1–2 are built (enrolment's half of the files, §9; the render step, `enrol render`); slices 3–5 are not.** The bead is regalia-kms-ykxg.
 
 Production runs on three nodes, and in the end state every node keeps its operational state in etcd
 (ADR-0002 D32). That is the design, not today: after this bead's slices the three-member etcd cluster
@@ -11,8 +11,8 @@ forms and runs, but the daemon still serves on `FileState` (`cmd/regalia-kms/mai
 Today `enrol commit` ends with `enrol_etcd` under the production schemas (v4 and later, slice 1, §9): under the
 single-node profile the four files its etcd starts on, for a multi-node member its half — the sealed peer key,
 its certificate and the binding in the journal. A manifest before v4 carries no signing key for its members,
-and its commit makes no etcd files, as before slice 1. The bundle and the configuration are not written yet:
-they wait on the render step (§9 slice 2). The rejoin of a returning node still rewrites
+and its commit makes no etcd files, as before slice 1. The bundle and the configuration are the render
+step's (`enrol render`, §9 slice 2), from the owner's pairs and the measured round trip. The rejoin of a returning node still rewrites
 `etcd.conf.yml` (`deploy/baremetal/rejoin.py:210`). This page designs what each member makes, what is
 exchanged, in what order, and what stays with the owner.
 
@@ -29,16 +29,16 @@ exchanged, in what order, and what stays with the owner.
   the credential's type back, and opens it once, on the boot it was sealed on, before writing.
 - `_etcd_certificate` (`deploy/baremetal/enrol.py:2646`): the ten-year self-signed certificate; nothing trusts
   it for its signature or its name — the binding is the trust. `etcd_again` (`deploy/baremetal/enrol.py:2769`) is `enrol etcd [--renew]`.
-- The binding (`deploy/baremetal/etcdconf.py:92-108`): `{"schema", "node_id", cert_sha256, issued_at}`
+- The binding (`deploy/baremetal/etcdconf.py:95-111`): `{"schema", "node_id", cert_sha256, issued_at}`
   signed once under the key the root signed into the manifest — `signkey.sign` signs it
   (`deploy/baremetal/signkey.py:309`), `etcdconf.verify` checks it.
-- `etcdconf.choose` (`deploy/baremetal/etcdconf.py:128`): for every member, the latest binding that
+- `etcdconf.choose` (`deploy/baremetal/etcdconf.py:131`): for every member, the latest binding that
   verifies under the current manifest; refuses a member with none; never goes back to an older one
   than it rendered before (`seen`).
-- `etcdconf.timings` (`deploy/baremetal/etcdconf.py:153`): the p99 (99th percentile) round trip
+- `etcdconf.timings` (`deploy/baremetal/etcdconf.py:158`): the p99 (99th percentile) round trip
   becomes the heartbeat and the election timeout; above `MAX_RTT_MS` (500 ms,
   `deploy/baremetal/etcdconf.py:64`) it is a commissioning failure, refused, not tuned around.
-- `etcdconf.render` / `etcdconf.check` (`deploy/baremetal/etcdconf.py:180,243`): the configuration
+- `etcdconf.render` / `etcdconf.check` (`deploy/baremetal/etcdconf.py:185,248`): the configuration
   and the bundle from the manifest, the members' certificates, the round trip, and a profile. The
   multi-node shape is already there — every member on the mesh over TLS, timings measured. What is
   missing is only the enrolment around the renderer.
@@ -50,9 +50,9 @@ exchanged, in what order, and what stays with the owner.
 - The three-node e2e (`e2e/lib/threenode.py:1171`): three nodes on the mesh, software TPMs, real
   sync. The daemon's etcd state is a stand-in file rewritten every 3 s
   (`e2e/lib/threenode.py:2461`); no etcd process runs there.
-- The gap on record: `LIMITATIONS.md:167-173` and `deploy/baremetal/ETCD.md:184` — "the multi-node member's bundle and
-  configuration at enrolment (the render step)", "the bindings travelling by sync", "where the measured round trip
-  comes from (an input today)".
+- The gap on record: `LIMITATIONS.md:169-173` and `deploy/baremetal/ETCD.md:184` — "the bindings travelling by sync",
+  "the renewal of a multi-node member", and "where the measured round trip comes from (an input today)" (the render
+  step itself is built now: `LIMITATIONS.md:165-168`).
 
 ## 2. What each member makes and seals
 
@@ -69,8 +69,8 @@ At `enrol commit`, as today's last step, every multi-node member:
 They go where the single-node ones go: the "etcd" step's facts in the journal (the files' digests,
 the binding envelope, the `issued_at`); a second run finds the digests held and makes no TPM call.
 
-What the member does **not** make yet: `peers.pem` and `etcd.conf.yml`. The bundle is exactly the
-bound certificates of every member (`deploy/baremetal/etcdconf.py:128-151`), and the configuration is
+What the member does **not** make at `commit`: `peers.pem` and `etcd.conf.yml`. The bundle is exactly the
+bound certificates of every member (`deploy/baremetal/etcdconf.py:131-155`), and the configuration is
 rendered from the bundle and the round trip. Neither can exist before the other two members have
 enrolled. The unit stays skipped until `etcd.conf.yml` is there, as today.
 
@@ -90,7 +90,7 @@ delay a node — the same rule sync already lives by (`deploy/baremetal/sync.py`
 The one thing that is not self-authenticating is the **round trip**. The owner measures p99 between
 every pair of sites over the mesh (`deploy/baremetal/ETCD.md:177`), takes the worst p99, and hands
 the number to each node. `etcdconf.timings` turns it into the heartbeat and the election timeout,
-and refuses it above `MAX_RTT_MS` (`deploy/baremetal/etcdconf.py:153,64`).
+and refuses it above `MAX_RTT_MS` (`deploy/baremetal/etcdconf.py:158,64`).
 
 ## 4. The order
 
@@ -123,11 +123,11 @@ is a read, not a guess.
   or correct the manifest). A member in a non-member state is never asked for (`deploy/baremetal/etcdconf.py:49`).
 - **A node on an old manifest.** Old bindings still pass (the signing key did not move), and
   `choose` under the old manifest misses nothing: it loops only over the members of the manifest it
-  was given (`deploy/baremetal/etcdconf.py:134`) and refuses only a member of that manifest missing
-  from the offer (`deploy/baremetal/etcdconf.py:143`). The refusal that catches the case is the
+  was given (`deploy/baremetal/etcdconf.py:139`) and refuses only a member of that manifest missing
+  from the offer (`deploy/baremetal/etcdconf.py:148`). The refusal that catches the case is the
   render step's verify of every pair under the node's own manifest: a pair for a node the manifest
   does not name is refused by `etcdconf.verify` ("has no signing key in the manifest",
-  `deploy/baremetal/etcdconf.py:116`), and the owner's comparison of the recorded render epochs
+  `deploy/baremetal/etcdconf.py:119`), and the owner's comparison of the recorded render epochs
   (step 4) names a node that rendered from an old one. The node must take the new epoch first.
 - **The round trip is too big.** `timings` refuses above 500 ms: fix the network, or record the
   waiver on #432; never tune around it (`deploy/baremetal/ETCD.md:177`).
@@ -155,8 +155,8 @@ The order, with the owner at the consoles:
    `enrol etcd --swap` (step 3).
 2. **On the other two members:** the owner carries the new (certificate, binding) to each and runs
    the slice-2 render step at each console. Each verifies the pair, re-renders its bundle from
-   `choose` (which takes the new one, the latest that verifies), and writes the new `peers.pem`. Its
-   configuration is untouched: it names the bundle's path, not its content.
+   `choose` (which takes the new one, the latest that verifies), and writes the new `peers.pem`, its
+   configuration re-written with its content unchanged: it names the bundle's path, not its content.
 3. **On the replaced node:** `enrol etcd --swap` takes its old configuration away first, then writes its
    journaled set: the new key, the new certificate, a bundle that includes its own new certificate, the
    configuration.
@@ -196,8 +196,8 @@ as it takes to reach the other consoles. This order bounds it to the last two re
   the step did not write, a cut run finished on re-run.
 - **Unit, slice 4:** `enrol etcd --renew` under multi-node journals the new set and touches no
   running file; the other members' bundles re-render with the new certificate, their configurations
-  untouched; `enrol etcd --swap` on the replaced node writes the new set with its old configuration
-  gone first.
+  re-written with their content unchanged; `enrol etcd --swap` on the replaced node writes the new set
+  with its old configuration gone first.
 - **e2e, slice 5:** the three-node harness renders three member configurations from one manifest and
   runs three etcd processes under the image's binaries and unit — peer TLS on the mesh, the socket's
   group, the data directory — to a leader; stopping one holds the quorum at two of three; a rejoin
@@ -209,8 +209,8 @@ as it takes to reach the other consoles. This order bounds it to the last two re
 1. **Enrolment's half of the files.** The red test goes green: `enrol_etcd` under the multi-node
    profile makes and seals the key, makes the certificate, signs and journals the binding; writes
    the credential and the certificate, no bundle, no configuration; a node that is not a member is refused.
-   `enrol commit`'s single-node-only guard (`deploy/baremetal/enrol.py:2886-2888`) becomes a guard on the
-   production schemas (`deploy/baremetal/enrol.py:2918-2919`): v4 and later, where the members carry a signing
+   `enrol commit`'s single-node-only guard (pre-slice-1, `deploy/baremetal/enrol.py:2886-2888` at a26fa558) becomes a
+   guard on the production schemas (`deploy/baremetal/enrol.py:3036-3037`): v4 and later, where the members carry a signing
    key — a multi-node member ends its commit with the etcd step, a manifest before v4 makes no etcd files, as
    before slice 1, and `enrol etcd --renew` under the multi-node profile is refused until slice 4. The old refusal test
    (`tests/test_baremetal_enrol_etcd.py`, `test_multi_node_is_refused_and_writes_nothing`) is replaced; the
