@@ -395,32 +395,98 @@ func TestAMarkerThatIsNotOneRaisesTheAlarm(t *testing.T) {
 	}
 }
 
-// TestShippingAsANewCertificateWaitsForTheHandover: #296 (regalia-kms-51). The head file says the trail
-// shipped its one line under certificate A; this shipper is B, and the collector knows nothing for B. Shipping
-// would start B's own stream, and the collector would then refuse every hand-over to B: so nothing is
-// sent until the hand-over is made (the collector then answers B with A's head).
-func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "sync-audit.jsonl")
+// pendingStateScenario is the rotated-certificate state: the trail holds one line, the head file
+// records that line shipped under certificate A, and this shipper is B, for which the collector
+// knows nothing (position zero). The state is the same answer for two readings — a hand-over that
+// has not happened, and one that has, with the collector's stream empty — and no endpoint of the
+// contract tells them apart (AUDIT-COLLECTOR.md 4.4).
+func pendingStateScenario(t *testing.T) (dir, path, head string, sink *fakeSink) {
+	t.Helper()
+	dir = t.TempDir()
+	path = filepath.Join(dir, "sync-audit.jsonl")
 	if err := os.WriteFile(path, []byte(`{"at":1,"event":"e","prev":"","seq":1}`+"\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	head := filepath.Join(dir, "sync.head.json")
+	head = filepath.Join(dir, "sync.head.json")
 	if err := os.WriteFile(head, []byte(`{"identity":"`+strings.Repeat("aa", 32)+`","trail":"sync","stream":"sitea.sync","committed":1,"archives":[]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return dir, path, head, &fakeSink{}
+}
+
+// pendingRecordPath is where the shipper keeps the pending state's first seen, beside the head
+// file in its own state directory, and the test's way of moving time is through that record: the
+// hour runs from what is on disk, not from when the process started.
+func pendingRecordPath(head string) string { return head + ".handover-pending.json" }
+
+type pendingRecordFile struct {
+	Previous  string `json:"previous"`
+	Mark      uint64 `json:"mark"`
+	Identity  string `json:"identity"`
+	FirstSeen int64  `json:"first_seen"`
+	Alarm     bool   `json:"alarm"`
+}
+
+// movePendingRecordFirstSeen sets the record's first seen to when. A missing record (on a build
+// with no record at all) is written with the state's tie, so the call is uniform either way.
+func movePendingRecordFirstSeen(t *testing.T, head string, when time.Time) {
+	t.Helper()
+	path := pendingRecordPath(head)
+	var rec pendingRecordFile
+	if raw, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatalf("the pending record: %v: %s", err, raw)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if rec.Previous == "" {
+		rec = pendingRecordFile{Previous: strings.Repeat("aa", 32), Mark: 1, Identity: strings.Repeat("bb", 32)}
+	}
+	rec.FirstSeen = when.Unix()
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestShippingAsANewCertificateWaitsForTheHandover: #296 (regalia-kms-51). The head file says the
+// trail shipped its one line under certificate A; this shipper is B, and the collector knows
+// nothing for B. Shipping would start B's own stream, and the collector would then refuse every
+// hand-over to B: so nothing is sent until the hand-over is made. A normal hand-over is silent —
+// the state is under an hour old, no alarm is raised, and when the hand-over completes the pass
+// goes on and the record is cleared.
+func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
+	_, path, head, sink := pendingStateScenario(t)
 	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
-	sink := &fakeSink{}
-	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 1 {
+	// pending under an hour: refused, nothing sent, and no alarm
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 0 {
 		t.Fatalf("before the hand-over: %v, %d sends, %d alarms", err, sink.sends, len(sink.alarms))
 	}
-	if !strings.Contains(sink.alarms[0], strings.Repeat("aa", 32)) || !strings.Contains(sink.alarms[0], "empty") {
-		t.Fatalf("the alarm does not name the empty stream after the recorded hand-over: %q", sink.alarms[0])
+	// the first seen is on disk beside the head file, tied to the state
+	raw, err := os.ReadFile(pendingRecordPath(head))
+	if err != nil {
+		t.Fatalf("the first seen was not kept on disk: %v", err)
 	}
+	var rec pendingRecordFile
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Previous != strings.Repeat("aa", 32) || rec.Mark != 1 || rec.Identity != o.identity || rec.FirstSeen <= 0 || rec.Alarm {
+		t.Fatalf("the pending record is not tied to the state: %s %v", raw, err)
+	}
+	// the hand-over completes: the collector answers B with the stream's head
 	events, _ := audit.TrailEvents("sync", []byte(`{"at":1,"event":"e","prev":"","seq":1}`+"\n"))
-	sink = &fakeSink{head: 1, hash: events[0].Hash} // after the hand-over the collector answers B with A's stream
+	sink.head, sink.hash = 1, events[0].Hash // after the hand-over the collector answers B with A's stream
 	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); err != nil {
 		t.Fatalf("after the hand-over: %v", err)
+	}
+	// no alarm at all, and the record is cleared when the state ends
+	if len(sink.alarms) != 0 {
+		t.Fatalf("a normal hand-over raised %d alarms, want none: %q", len(sink.alarms), sink.alarms)
+	}
+	if _, err := os.Stat(pendingRecordPath(head)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the pending record was not cleared when the hand-over completed: %v", err)
 	}
 	var written struct{ Identity string }
 	if raw, _ := os.ReadFile(head); json.Unmarshal(raw, &written) != nil || written.Identity != o.identity {
@@ -436,33 +502,109 @@ func TestShippingAsANewCertificateWaitsForTheHandover(t *testing.T) {
 // another certificate, and the collector holds nothing for this one. The pass refuses to ship,
 // as before — a zero position is not proof the hand-over is pending: a hand-over that has
 // reached the collector, with the collector's stream for the site empty, reads the same, and no
-// endpoint of the contract reports the hand-over state (AUDIT-COLLECTOR.md 4.4). But the state
-// raises a distinct alarm on the same path the collector-behind check uses, so the operator sees
-// it in the collector's log and is not stuck on the shipper's error.
+// endpoint of the contract reports the hand-over state (AUDIT-COLLECTOR.md 4.4). Under an hour
+// the pass is silent; past the hour the state raises its distinct alarm once — naming the state
+// and the way out, which needs no owner — and later passes raise none.
 func TestTheHandOverPendingStateRaisesAnAlarm(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "sync-audit.jsonl")
-	if err := os.WriteFile(path, []byte(`{"at":1,"event":"e","prev":"","seq":1}`+"\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	head := filepath.Join(dir, "sync.head.json")
-	if err := os.WriteFile(head, []byte(`{"identity":"`+strings.Repeat("aa", 32)+`","trail":"sync","stream":"sitea.sync","committed":1,"archives":[]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	_, path, head, sink := pendingStateScenario(t)
 	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
-	sink := &fakeSink{}
+	// under an hour: refused, and silent
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 0 {
+		t.Fatalf("under an hour: %v, %d sends, %d alarms", err, sink.sends, len(sink.alarms))
+	}
+	// the shipper saw the state past the hour: the record on disk says so
+	movePendingRecordFirstSeen(t, head, time.Now().Add(-time.Hour-30*time.Minute))
 	var out bytes.Buffer
 	err := loop(context.Background(), sink, o, &out, audit.TrailRecord{})
-	if !errors.Is(err, errHandoverPending) || sink.sends != 0 {
-		t.Fatalf("the empty stream after the head recorded a hand-over: %v, %d sends", err, sink.sends)
-	}
-	if len(sink.alarms) != 1 {
-		t.Fatalf("the state raised %d alarms, want 1", len(sink.alarms))
+	if !errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 1 {
+		t.Fatalf("past the hour: %v, %d sends, %d alarms", err, sink.sends, len(sink.alarms))
 	}
 	alarm := sink.alarms[0]
-	for _, phrase := range []string{strings.Repeat("aa", 32), "empty", "owner"} {
+	for _, phrase := range []string{strings.Repeat("aa", 32), "empty", "handover", "committed 0"} {
 		if !strings.Contains(alarm, phrase) {
-			t.Fatalf("the alarm does not name the case (%q): %q", phrase, alarm)
+			t.Fatalf("the alarm does not name the state or the way out (%q): %q", phrase, alarm)
 		}
+	}
+	if strings.Contains(alarm, "owner") {
+		t.Fatalf("the alarm says the owner is needed: %q", alarm)
+	}
+	// later passes raise none
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || len(sink.alarms) != 1 {
+		t.Fatalf("a later pass: %v, %d alarms", err, len(sink.alarms))
+	}
+	if err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{}); !errors.Is(err, errHandoverPending) || len(sink.alarms) != 1 {
+		t.Fatalf("still pending: %v, %d alarms", err, len(sink.alarms))
+	}
+}
+
+// TestARestartDoesNotResetThePendingHour: the first seen is on disk, so a shipper that restarts
+// often continues the same hour instead of starting one, and a restart after the alarm raises no
+// second one.
+func TestARestartDoesNotResetThePendingHour(t *testing.T) {
+	_, path, head, sink := pendingStateScenario(t)
+	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), interval: time.Hour, once: true}
+	pass := func() {
+		t.Helper()
+		err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{})
+		if !errors.Is(err, errHandoverPending) || sink.sends != 0 {
+			t.Fatalf("the pass: %v, %d sends", err, sink.sends)
+		}
+	}
+	pass() // the first process sees the state
+	if len(sink.alarms) != 0 {
+		t.Fatalf("the first pass raised %d alarms, want 0", len(sink.alarms))
+	}
+	// fifty minutes in, the shipper restarted: the hour continues from the record on disk
+	movePendingRecordFirstSeen(t, head, time.Now().Add(-50*time.Minute))
+	pass()
+	if len(sink.alarms) != 0 {
+		t.Fatalf("under the hour, the restart raised %d alarms, want 0", len(sink.alarms))
+	}
+	raw, err := os.ReadFile(pendingRecordPath(head))
+	if err != nil {
+		t.Fatalf("the record is gone after the restart: %v", err)
+	}
+	var rec pendingRecordFile
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Alarm {
+		t.Fatalf("the restart touched the record's alarm: %s %v", raw, err)
+	}
+	if rec.FirstSeen > time.Now().Unix()-49*60 {
+		t.Fatalf("the restart reset the first seen: %d", rec.FirstSeen)
+	}
+	// past the hour, the alarm goes, once
+	movePendingRecordFirstSeen(t, head, time.Now().Add(-70*time.Minute))
+	pass()
+	if len(sink.alarms) != 1 {
+		t.Fatalf("past the hour: %d alarms, want 1", len(sink.alarms))
+	}
+	// and a restart after the alarm raises no second one
+	pass()
+	if len(sink.alarms) != 1 {
+		t.Fatalf("a restart after the alarm raised %d alarms, want 1", len(sink.alarms))
+	}
+}
+
+// TestACorruptPendingRecordFailsClosed: a pending record that is not one this shipper wrote is
+// refused before anything is sent or alarmed, and the shipper stops (exit 3), the way a corrupt
+// head file does: the record is the shipper's own memory of the state's hour and alarm, and a
+// corrupt one is not one to retry around, and not one to forget — forgetting would start the
+// hour again, and delay the alarm forever.
+func TestACorruptPendingRecordFailsClosed(t *testing.T) {
+	dir, path, head, sink := pendingStateScenario(t)
+	corrupt := `{"previous": "aa`
+	if err := os.WriteFile(pendingRecordPath(head), []byte(corrupt), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o := options{trail: "sync", path: path, site: "sitea", head: head, identity: strings.Repeat("bb", 32), metrics: filepath.Join(dir, "sync.prom"), interval: time.Hour, once: true}
+	err := loop(context.Background(), sink, o, &bytes.Buffer{}, audit.TrailRecord{})
+	if err == nil || errors.Is(err, errHandoverPending) || sink.sends != 0 || len(sink.alarms) != 0 {
+		t.Fatalf("a corrupt record: %v, %d sends, %d alarms", err, sink.sends, len(sink.alarms))
+	}
+	metrics, merr := os.ReadFile(o.metrics)
+	if merr != nil || !strings.Contains(string(metrics), `regalia_audit_trail_tampered{trail="sync"} 1`) {
+		t.Fatalf("the shipper did not stop: %s %v", metrics, merr)
+	}
+	if raw, rerr := os.ReadFile(pendingRecordPath(head)); rerr != nil || string(raw) != corrupt {
+		t.Fatalf("the corrupt record was touched: %q %v", raw, rerr)
 	}
 }
