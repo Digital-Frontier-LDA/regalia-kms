@@ -177,20 +177,20 @@ type Reservation struct {
 	// bytes, so epoch-0 (unfenced) reservations must marshal exactly as pre-epoch
 	// journals did or every existing journal stops verifying at the next open — the
 	// RBACDigest lesson, applied at the field's birth rather than after the breakage.
-	Epoch     uint64            `json:"epoch,omitempty"`
+	Epoch uint64 `json:"epoch,omitempty"`
 	// StateEpoch is the operational-state state epoch the serving lease named when this
 	// reservation committed: the state fact beside the fencing Epoch above, stamped from
 	// the same per-reservation read (SetStateEpochSource) — never read at the result
 	// store's write, which runs after the token and must not stamp the lease's epoch at
 	// the wrong moment. A node without operational state, or an unadmitted lease, stamps
 	// 0, and omitempty keeps its events marshalling exactly as they did before the field.
-	StateEpoch int64 `json:"state_epoch,omitempty"`
-	Principal string            `json:"principal"`
-	Nonce     string            `json:"nonce"`
-	UTCDate   string            `json:"utc_date"`
-	Amounts   map[string]uint64 `json:"amounts"`
-	DailyCaps map[string]uint64 `json:"daily_caps"`
-	Sequence  *uint64           `json:"sequence,omitempty"`
+	StateEpoch int64             `json:"state_epoch,omitempty"`
+	Principal  string            `json:"principal"`
+	Nonce      string            `json:"nonce"`
+	UTCDate    string            `json:"utc_date"`
+	Amounts    map[string]uint64 `json:"amounts"`
+	DailyCaps  map[string]uint64 `json:"daily_caps"`
+	Sequence   *uint64           `json:"sequence,omitempty"`
 	// D25's facts the operational state's spend binds (D32, #432). omitempty: a FileState journal's events
 	// marshal as they did before (the RBACDigest lesson, as Epoch's).
 	Purpose       string   `json:"purpose,omitempty"`

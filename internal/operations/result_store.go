@@ -144,8 +144,8 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 		// that lapsed mid-run would stamp zero and one that renewed would stamp the new
 		// epoch, both at the wrong moment for an entry that records the facts of the
 		// commit.
-		StateEpoch:      reservation.StateEpoch,
-		Result:          append([]byte(nil), output...), ResultContentType: outputType,
+		StateEpoch: reservation.StateEpoch,
+		Result:     append([]byte(nil), output...), ResultContentType: outputType,
 	}
 	// A wrap's result is wrapped under the request's envelope AAD: it opens only
 	// under it, so the key binds it and a retry with a changed AAD can never
