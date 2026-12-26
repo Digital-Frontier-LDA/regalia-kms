@@ -760,9 +760,9 @@ Still missing for the whole profile:
   `seal-envelope` — is persisted beside the policy journal the moment it is verified, keyed by the reservation's
   match key (object, operation, principal, nonce, payload digest, sequence, purpose, environment, content type;
   the seal's nonce and ciphertext for `seal-envelope`; the wrap's envelope AAD; and the reservation's `ExpiresAt`,
-  which is the entry's validity bound), with the reservation's fencing epoch and the state epoch its lease names,
-  under the journal's lock and the high-water sidecar's durability discipline (a temporary file, an fsync, a
-  rename, an fsync of the directory): the created marker — durable, non-secret, the entry's key facts,
+  which is the entry's validity bound), with the reservation's fencing epoch and the state epoch its lease named
+  at the commit, under the journal's lock and the high-water sidecar's durability discipline (a temporary file, an
+  fsync, a rename, an fsync of the directory): the created marker — durable, non-secret, the entry's key facts,
   nothing of the result, retained past the entry's collection: the entry's own write proceeds only once
   the marker stands, and both survive the refusal that withholds the answer and the daemon's restart.
   The operations whose result is the secret (`release-secret`, `unwrap`, `key-agreement`) write no entry
@@ -770,8 +770,8 @@ Still missing for the whole profile:
   produced nothing writes neither; a failure of the write refuses the operation (a retryable 503) with the
   result zeroed and no "success": a known failure of the marker's write records nothing, an ambiguous one
   may leave the marker with no entry, a known failure of the entry's write leaves the marker standing with
-  no entry — the marker is not removed — and an ambiguous one leaves the marker beside the entry that
-  stands. The write is a conditional commit on the reservation's state record: under the state's lock it
+  no entry — the marker is not removed — and an ambiguous one leaves the marker beside the entry that may
+  stand. The write is a conditional commit on the reservation's state record: under the state's lock it
   re-checks that no void stands for the reservation, and refuses where one does — so a late write from a
   sign whose timeout won (the executor's goroutine outlives its timeout,
   `internal/executor/executor.go:63-84`) cannot land beside a committed void; the void itself — the

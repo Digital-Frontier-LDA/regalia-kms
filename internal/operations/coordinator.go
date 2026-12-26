@@ -77,9 +77,6 @@ type Coordinator struct {
 	// resultStore persists a verified non-secret result beside the policy journal the
 	// reservation was committed to (SetResultStore); nil writes no entry.
 	resultStore ResultStore
-	// stateEpochSource reports the state epoch the serving lease names (SetStateEpochSource);
-	// nil names no epoch.
-	stateEpochSource func(context.Context) int64
 	approvers        *approval.KeySet
 	authorizerDigest string
 	now              func() time.Time
@@ -468,19 +465,43 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	if err := coordinator.record(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers); err != nil {
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
-	var output []byte
-	var outputType string
+	// THE HANDOFF. The callback owns the output buffer from the token to its own last
+	// act, and the executor's timeout does not end its goroutine: a late run still
+	// writes its result, and Execute — which has already answered the caller — must
+	// never touch a buffer the late callback still owns. The handoff is the one
+	// transfer between the two, locked (verifiedResultHandoff, result_store.go): the
+	// late goroutine's fill and Execute's drain are the only two actors that ever meet
+	// the buffer, so neither reads or zeroes a byte the other still holds.
+	handoff := &verifiedResultHandoff{}
 	err = coordinator.runner.Run(ctx, func(operationCtx context.Context) error {
+		// THE CALLBACK'S OWN BUFFERS: output, outputType and every error are local to
+		// this closure. The shared outer variables the callback used to write are the
+		// race: the timeout's return read them while the late callback's goroutine was
+		// still writing them.
+		var output []byte
+		var outputType string
 		if request.Operation == "seal-envelope" {
-			output, outputType, err = coordinator.seal(operationCtx, route, request)
-			if err != nil {
-				return err
+			var sealErr error
+			output, outputType, sealErr = coordinator.seal(operationCtx, route, request)
+			if sealErr != nil {
+				// A REFUSED SEAL: the buffer is the callback's, and it dies here, in the
+				// goroutine that owns it — Execute never holds it, so nothing else zeroes it.
+				zero(output)
+				return sealErr
 			}
 			// THE SEALED ENVELOPE IS THE RESULT, AND IT IS PERSISTED THE MOMENT IT IS SEALED:
 			// before the runner's check that the operation has finished, before the "success"
 			// record and before the response is written, so a refusal at any of those points
 			// finds the entry already durable.
-			return coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType)
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType); err != nil {
+				// A REFUSED COMMIT: the buffer is zeroed here, on the callback's own slice,
+				// in the goroutine that owns it — the write's own goroutine, where a zeroing
+				// from Execute would race it on the late run.
+				zero(output)
+				return err
+			}
+			handOffVerifiedResult(operationCtx, handoff, output, outputType)
+			return nil
 		}
 		var backendErr error
 		data := request.Data
@@ -496,16 +517,26 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		}
 		output, outputType, backendErr = coordinator.hardware.Execute(operationCtx, route, request.Operation, request.Format, contentType, data, request.EnvelopeAAD)
 		if backendErr != nil {
+			// THE BACKEND'S FAILURE: any buffer it returned is the callback's, and it dies
+			// here, in the goroutine that owns it.
+			zero(output)
 			return backendErr
 		}
 		if !chain {
 			// THE OUTPUT IS IN HAND, AND IT IS PERSISTED NOW: before the runner's check that the
 			// operation has finished, as the seal's result is above.
-			return coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType)
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType); err != nil {
+				zero(output)
+				return err
+			}
+			handOffVerifiedResult(operationCtx, handoff, output, outputType)
+			return nil
 		}
 		// A CHAIN SIGNATURE WITH NO VERIFIER IS NEVER SUCCESS. Only Cosmos has one in this build, and
 		// every other chain is refused before policy; this is the second lock should that change.
 		if content.Chain != policy.ChainCosmos || policyRequest.Cosmos == nil {
+			// AN UNVERIFIED CHAIN SIGNATURE IS NEVER SUCCESS, NEVER STORED, AND IT DIES HERE.
+			zero(output)
 			return errCosmosSignatureUnverified
 		}
 		// A COSMOS SIGNATURE IS VERIFIED BEFORE IT COUNTS (regalia-kms-35b): see verifyCosmosSignature.
@@ -514,16 +545,36 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		// A failed read is the token's outage, returned as such (retryable), not a bad signature.
 		publicKey, _, keyErr := coordinator.hardware.Execute(operationCtx, route, "public-key", "", "", nil, nil)
 		if keyErr != nil {
+			zero(output)
 			return keyErr
 		}
 		// A COSMOS SIGNATURE IS VERIFIED BEFORE IT IS PERSISTED: the store holds only what the
 		// verification passed, so the write is the verifier's own last act, inside this run.
 		if err := verifyCosmosSignature(route.Algorithm, route.Binding.PublicKeySHA256, publicKey, policyRequest.Cosmos.SignerPublicKey, data, output); err != nil {
+			// AN UNVERIFIED SIGNATURE IS NEVER STORED (the design's P5), AND IT DIES HERE: the
+			// verifier's refusal is the buffer's zeroing, in the goroutine that owns it.
+			zero(output)
 			return err
 		}
-		return coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType)
+		if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType); err != nil {
+			zero(output)
+			return err
+		}
+		handOffVerifiedResult(operationCtx, handoff, output, outputType)
+		return nil
 	})
+	// THE DRAIN: the handoff is the only place the buffer stands outside the callback, and
+	// this read takes the same lock as the callback's fill — on a timeout the late
+	// goroutine may still be filling the slot when Execute reaches this, and neither may
+	// meet the other's bytes without it.
+	handoff.mu.Lock()
+	output, outputType := handoff.output, handoff.outputType
+	handoff.mu.Unlock()
 	if err != nil {
+		// THE REFUSAL PATH ZEROES WHAT THE DRAIN GAVE IT: a callback error handed nothing
+		// over (its own zeroing ran before it returned), so this is a no-op there; a
+		// timeout may collect a late handoff — the buffer the late callback handed over
+		// rather than kept — which dies here.
 		zero(output)
 		// An integrity failure is the caller's bytes failing the AEAD proof — a 400, not a
 		// backend fault; the distinction is what tells tampering apart from an outage.
@@ -555,11 +606,13 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
 		}
 		// THE VERIFIED RESULT COULD NOT BE PERSISTED (the design's P16): the operation is refused
-		// before the "success" record, the result is zeroed above, and nothing left the host —
-		// the write's known failure leaves no entry and no marker, and its ambiguous one (a
-		// rename committed before the failure) may leave the entry standing for it.
-		// A retryable 503, as the other post-verification refusals: the write is a durability
-		// step, and a durability failure is an availability answer.
+		// before the "success" record, and nothing left the host — the result the callback made
+		// is zeroed there, on its own buffer, in its own goroutine. The write's known failures
+		// leave the store's two states — the marker's, no entry and no marker, the entry's, the
+		// marker standing with no entry — and its ambiguous one (a rename committed before the
+		// failure) may leave the entry standing beside it. A retryable 503, as the other
+		// post-verification refusals: the write is a durability step, and a durability failure
+		// is an availability answer.
 		if errors.Is(err, errResultStoreWriteFailed) {
 			coordinator.recordOrCount(ctx, request, route, "allow", "store-write-failed", started, true, policyRequest.VerifiedApprovers)
 			return api.Result{}, failure("BACKEND_UNAVAILABLE", http.StatusServiceUnavailable, true)
@@ -670,19 +723,11 @@ func (coordinator *Coordinator) SetPolicyHead(head func() (uint64, string)) {
 // beside the policy journal the reservation was committed to (the daemon's
 // policy.FileState). It is set after construction, once the journal is opened;
 // a coordinator that never gets one writes no entry. The write is a required
-// durability step: a failure refuses the operation, zeroes the result, and
-// leaves no entry and no "success" (the design's P16).
+// durability step: a failure refuses the operation with the result zeroed — in
+// the callback, on the callback's own buffer — and no "success" (the design's
+// P16).
 func (coordinator *Coordinator) SetResultStore(store ResultStore) {
 	coordinator.resultStore = store
-}
-
-// SetStateEpochSource binds the source of the state epoch a stored entry
-// records: the operational-state state epoch the serving lease names, read live
-// at the write, the same lease the state gate judges. Nil names no epoch: a
-// node without operational state stores zero, as an unfenced reservation stores
-// fencing epoch zero.
-func (coordinator *Coordinator) SetStateEpochSource(source func(context.Context) int64) {
-	coordinator.stateEpochSource = source
 }
 
 func (coordinator *Coordinator) record(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string) error {

@@ -9,20 +9,30 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/admission"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/executor"
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/envelope"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
 )
+
+// drillStateEpoch is the state epoch the drill's engine stamps into a reservation
+// at its commit: the source answers it once — the engine's read — and a
+// different epoch after, the one a read at the store's write would take.
+const drillStateEpoch = int64(42)
 
 // storeDrillEngine is a real policy engine over a real FileState journal, admitting
 // exactly the reference Cosmos transaction, the way realEngineCoordinator's policy
 // does: the reservation the drill signs is a committed one, with the journal's
 // sequence behind it. The engine stamps the fencing epoch from a fixed source, as
-// the daemon's does from the site's lease.
+// the daemon's does from the site's lease — and the state epoch from a source it
+// reads once, at the reservation, the way the daemon's reads it from the lease
+// facts the state gate judges.
 func storeDrillEngine(t *testing.T, state *policy.FileState, now time.Time) *policy.Engine {
 	t.Helper()
 	transaction, err := policy.ParseCosmosSignDoc(cosmosFixture(t))
@@ -45,6 +55,19 @@ func storeDrillEngine(t *testing.T, state *policy.FileState, now time.Time) *pol
 	}
 	const fencingEpoch = uint64(9)
 	engine.SetEpochSource(func() uint64 { return fencingEpoch })
+	// THE STATE EPOCH IS CAPTURED AT THE RESERVATION, NOT AT THE WRITE: the source
+	// answers the commit's epoch once — the engine's read, at the reservation — and
+	// a different epoch after, the one a read at the store's write would take. An
+	// entry that holds the commit's epoch holds it because the engine captured it
+	// there.
+	var stateEpochReads int
+	engine.SetStateEpochSource(func(context.Context) int64 {
+		stateEpochReads++
+		if stateEpochReads == 1 {
+			return drillStateEpoch
+		}
+		return drillStateEpoch + 1
+	})
 	return engine
 }
 
@@ -83,8 +106,6 @@ func TestAVerifiedResultIsStoredBesideTheJournalAndSurvivesAReopen(t *testing.T)
 	}
 	coordinator.RequireAdmission(gate)
 	coordinator.SetResultStore(state)
-	const stateEpoch = int64(42)
-	coordinator.SetStateEpochSource(func(context.Context) int64 { return stateEpoch })
 
 	request := cosmosRequest(cosmosFixture(t))
 	request.Context.ExpiresAt = now.Add(30 * time.Second)
@@ -129,7 +150,7 @@ func TestAVerifiedResultIsStoredBesideTheJournalAndSurvivesAReopen(t *testing.T)
 		entry.Purpose != request.Context.Purpose || entry.Environment != request.Context.Environment ||
 		entry.ContentType != cosmosContentType ||
 		len(entry.SealNonce) != 0 || len(entry.SealCiphertext) != 0 ||
-		entry.FencingEpoch != 9 || entry.StateEpoch != stateEpoch {
+		entry.FencingEpoch != 9 || entry.StateEpoch != drillStateEpoch {
 		t.Fatalf("stored entry = %#v — every field of the match key, both epoch facts, must stand", entry)
 	}
 	if !entry.ExpiresAt.Equal(request.Context.ExpiresAt) {
@@ -223,7 +244,6 @@ func TestASecretBearingOperationWritesNoStoreEntry(t *testing.T) {
 	}
 	coordinator.RequireAdmission(gate)
 	coordinator.SetResultStore(state)
-	coordinator.SetStateEpochSource(func(context.Context) int64 { return 42 })
 
 	request := operationRequest()
 	request.Operation = "release-secret"
@@ -282,11 +302,10 @@ func TestASecretBearingOperationWritesNoStoreEntry(t *testing.T) {
 // A FAILED STORE WRITE AFTER VERIFICATION REFUSES THE OPERATION (the design's P16):
 // the signature is verified, the write fails, and the operation is refused — the
 // result is zeroed with the refusal, the trail records its own bounded outcome, no
-// "success" is written, and nothing is stored: no entry, no marker. The write fails
-// through the swappable function, restored with t.Cleanup — a KNOWN failure, before
-// any rename: nothing is committed, so the drill's assertions about the disk are the
-// known failure's answer. The write's ambiguous outcome (a rename committed before
-// the failure, where the entry may stand) is the store's own, held by its own tests.
+// "success" is written. The failure is the entry's own: a directory stands at the
+// entry's name, so its rename cannot commit — a known failure, nothing renamed —
+// while the marker has committed first and stands beside no entry: the marker-
+// first order's third red, held here the way the store's own tests hold it.
 func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy-state.jsonl")
@@ -314,16 +333,53 @@ func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 	}
 	coordinator.RequireAdmission(gate)
 	coordinator.SetResultStore(state)
-	coordinator.SetStateEpochSource(func(context.Context) int64 { return 42 })
-
-	original := persistVerifiedResult
-	persistVerifiedResult = func(context.Context, ResultStore, policy.ResultStoreEntry) error {
-		return errors.New("the journal's disk is full")
-	}
-	t.Cleanup(func() { persistVerifiedResult = original })
 
 	request := cosmosRequest(cosmosFixture(t))
 	request.Context.ExpiresAt = now.Add(30 * time.Second)
+
+	// THE ENTRY'S WRITE FAILS AT ITS OWN RENAME: a directory stands at the entry's
+	// name, so the rename cannot commit — a known failure, nothing renamed — while
+	// the marker commits first and stands beside it. The entry's name is the
+	// reservation's key: stand a control entry under it to learn the name, collect
+	// the control, and stand the directory where the entry must go.
+	payloadDigest := sha256.Sum256(request.Data)
+	match := policy.ResultStoreEntry{
+		ResultStoreMarker: policy.ResultStoreMarker{
+			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Sequence: &transaction.Sequence,
+			Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: cosmosContentType,
+			ExpiresAt:   request.Context.ExpiresAt,
+		},
+		Result: []byte("the control entry"),
+	}
+	if err := state.StoreResult(context.Background(), match); err != nil {
+		t.Fatal(err)
+	}
+	key := ""
+	names, err := os.ReadDir(path + ".results")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if !strings.HasSuffix(name.Name(), ".created") {
+			key = name.Name()
+		}
+	}
+	if key == "" {
+		t.Fatal("the control entry left no entry name to learn")
+	}
+	if err := os.Remove(path + ".results/" + key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + ".results/" + key + ".created"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path + ".results/" + key, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	result, err := coordinator.Execute(context.Background(), request)
 	var failure *api.Failure
 	if !errors.As(err, &failure) || failure.Code != "BACKEND_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
@@ -335,12 +391,6 @@ func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "store-write-failed" {
 		t.Fatalf("audit outcomes = %v, want authorized then store-write-failed — no success for a result that is not stored", got)
 	}
-	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
-		names, readErr := os.ReadDir(path + ".results")
-		if readErr == nil && len(names) != 0 {
-			t.Fatalf("a failed write left %v in the store", names)
-		}
-	}
 	if err := state.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -349,24 +399,23 @@ func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	payloadDigest := sha256.Sum256(request.Data)
-	// The reservation's own key, the one the write would have stood under: nothing
-	// reads back under it, entry or marker.
-	match := policy.ResultStoreEntry{
-		ResultStoreMarker: policy.ResultStoreMarker{
-			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
-			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-			Sequence: &transaction.Sequence,
-			Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
-			ContentType: cosmosContentType,
-			ExpiresAt:   request.Context.ExpiresAt,
-		},
+	// THE MARKER STANDS, BESIDE NO ENTRY: it committed before the entry's write was
+	// attempted, and the entry's failure does not remove it — the leftover that
+	// blocks a void, read back after the daemon restart.
+	if _, err := reopened.ReadResultStoreMarker(match); err != nil {
+		t.Fatalf("the marker did not stand beside no entry: %v", err)
 	}
 	if _, err := reopened.ReadResultStoreEntry(match); err == nil {
 		t.Fatal("a failed write left an entry to be read back")
 	}
-	if _, err := reopened.ReadResultStoreMarker(match); err == nil {
-		t.Fatal("a failed write left a marker to be read back")
+	// The store holds exactly the obstructing directory and the marker beside it:
+	// no torn file, no cleanup.
+	names, err = os.ReadDir(path + ".results")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 2 || !names[0].IsDir() || names[0].Name() != key || names[1].Name() != key+".created" {
+		t.Fatalf("the store holds %v, want the directory at the entry's name and the marker beside it", names)
 	}
 }
 
@@ -392,7 +441,6 @@ func TestAWrapEntryIsBoundToItsEnvelopeAAD(t *testing.T) {
 		t.Fatal(err)
 	}
 	coordinator.SetResultStore(state)
-	coordinator.SetStateEpochSource(func(context.Context) int64 { return 42 })
 
 	aad := []byte("the-envelope-context")
 	request := operationRequest()
@@ -429,5 +477,425 @@ func TestAWrapEntryIsBoundToItsEnvelopeAAD(t *testing.T) {
 	wrong.EnvelopeAAD = changed
 	if _, err := state.ReadResultStoreEntry(wrong); err == nil {
 		t.Fatal("an entry matched a changed envelope AAD: the stored result cannot open under one")
+	}
+}
+
+// lateHardware is a token that blocks its first answer on a channel the test
+// holds: the operation that signs after the deadline. It returns the exact
+// slice the test names — answer, not a copy — because the assertion is on
+// those bytes: zeroed or not, after the run.
+type lateHardware struct {
+	hold   chan struct{}
+	answer []byte
+}
+
+func (h *lateHardware) Execute(_ context.Context, _ registry.Route, _ string, _ string, _ string, _ []byte, _ []byte) ([]byte, string, error) {
+	<-h.hold
+	return h.answer, "application/octet-stream", nil
+}
+
+// capturedCall is one hardware answer the test holds the reference to: the
+// exact slice the token returned, as it stands after the run — the zeroing a
+// test cannot prove on a slice it never saw.
+type capturedCall struct {
+	operation string
+	output    []byte
+}
+
+// captureHardware runs the inner hardware and keeps each answer's exact slice,
+// so a test can assert on the bytes the token made after the run.
+type captureHardware struct {
+	inner Hardware
+	calls []capturedCall
+}
+
+func (h captureHardware) Execute(ctx context.Context, route registry.Route, operation, format, contentType string, data, aad []byte) ([]byte, string, error) {
+	output, outputType, err := h.inner.Execute(ctx, route, operation, format, contentType, data, aad)
+	if err == nil && output != nil {
+		h.calls = append(h.calls, capturedCall{operation: operation, output: output})
+	}
+	return output, outputType, err
+}
+
+func bytesAreZero(value []byte) bool {
+	for _, b := range value {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// waitUntilZero blocks — bounded — until the late callback's own zeroing has
+// reached the slice: the callback's remaining work after the token's answer is
+// a store's skip or refusal and the zero itself, microseconds, not a guess.
+func waitUntilZero(t *testing.T, value []byte) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !bytesAreZero(value) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the buffer was not zeroed in the callback: %v", value)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// THE LATE SECRET IS ZEROED IN THE CALLBACK'S OWN GOROUTINE, ON THE EXACT SLICE
+// THE BACKEND RETURNED: the executor's timeout does not end the operation's
+// goroutine — a release-secret whose token answers after the deadline still
+// runs, and its secret is zeroed where it is owned: nothing hands it back
+// (Execute has given up), nothing else will zero it, and nothing is stored for
+// an operation the store never holds. The runner is the daemon's own — a real
+// executor under a short timeout — so this is the race the handoff fixes:
+// without it the late callback writes the shared outer variables Execute
+// already read, and -race names both.
+func TestALateSecretBearingOutputIsZeroedInTheCallback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := policy.OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	route := sealRoute()
+	ciphertext, nonce, dataKey := assembleSealInputs(t, route, []byte("the secret"))
+	sealed, err := envelope.SealAssembled(context.Background(), copyWrapper{backend: "nitrokey-pkcs11"},
+		envelope.KeyRef{Backend: "nitrokey-pkcs11", ID: route.ObjectID, Version: "k1"},
+		route.ObjectID, envelope.ReleaseContext(route.ObjectID, route.Purpose, route.Environment),
+		ciphertext, nonce, dataKey, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := sealed.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secret := []byte("the secret the token made")
+	hold := make(chan struct{})
+	hardware := &lateHardware{hold: hold, answer: secret}
+	recorder := &fakeAudit{}
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true, true, true, true}}
+	executor := executor.New(1, 30*time.Millisecond)
+	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route},
+		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+		recorder, admission.NewRunner(gate, executor), hardware, "sha256:policy", nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.SetResultStore(state)
+
+	request := operationRequest()
+	request.Operation = "release-secret"
+	request.Data = encoded
+	result, err := coordinator.Execute(context.Background(), request)
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "DEADLINE_EXCEEDED" || failure.Status != http.StatusGatewayTimeout || !failure.Retryable {
+		t.Fatalf("Execute = %#v, %v; want the timeout: a retryable 504 DEADLINE_EXCEEDED", result, err)
+	}
+	if result.Data != nil {
+		t.Fatal("a timed-out operation returned the secret")
+	}
+	// THE LATE RUN HAS ANSWERED: release the token, and wait — bounded — for the
+	// callback's own zeroing of the slice it just handed back.
+	close(hold)
+	waitUntilZero(t, secret)
+	// NOTHING IS STORED FOR AN OPERATION THE STORE NEVER HOLDS — not even the
+	// store's directory, which a late write that refused itself does not create.
+	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
+		names, readErr := os.ReadDir(path + ".results")
+		if readErr == nil && len(names) != 0 {
+			t.Fatalf("the store's directory holds %v after a late release-secret", names)
+		}
+	}
+	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
+		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success, no release", got)
+	}
+}
+
+// A STORED OPERATION'S LATE RUN STORES NOTHING THE RESPONSE ZERED, AND ZEROES
+// ITS OWN BUFFER: the sign whose timeout won still finishes in its goroutine,
+// and the store's write — a conditional commit on a live run — refuses it,
+// because the run's context ended: the result lands neither zeroed nor partial,
+// it simply does not land, and the buffer the token made dies in the callback,
+// on the exact slice the backend returned. Under -race this is the race the
+// handoff fixes: without it the late goroutine's write of the outer output
+// races the timeout's read of it, and the detector names both.
+func TestALateStoredResultIsStoredIntactOrNotAtAll(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := policy.OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	signature := []byte("the verified signature the late token made")
+	hold := make(chan struct{})
+	hardware := &lateHardware{hold: hold, answer: signature}
+	recorder := &fakeAudit{}
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true, true, true, true}}
+	executor := executor.New(1, 30*time.Millisecond)
+	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
+		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+		recorder, admission.NewRunner(gate, executor), hardware, "sha256:policy", nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.SetResultStore(state)
+
+	request := operationRequest()
+	request.Operation = "sign"
+	result, err := coordinator.Execute(context.Background(), request)
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "DEADLINE_EXCEEDED" || failure.Status != http.StatusGatewayTimeout || !failure.Retryable {
+		t.Fatalf("Execute = %#v, %v; want the timeout: a retryable 504 DEADLINE_EXCEEDED", result, err)
+	}
+	if result.Data != nil {
+		t.Fatal("a timed-out operation returned the signature")
+	}
+	// THE LATE RUN HAS ANSWERED: release the token, and wait — bounded — for the
+	// callback's own zeroing of the slice it just handed back.
+	close(hold)
+	waitUntilZero(t, signature)
+	// NOTHING LANDED: the late write refused itself on the run's ended context,
+	// so there is no entry to be zeroed or partial, and no marker — not even the
+	// store's directory.
+	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
+		names, readErr := os.ReadDir(path + ".results")
+		if readErr == nil && len(names) != 0 {
+			t.Fatalf("a late run left %v in the store: the late write refuses itself, it does not land partial", names)
+		}
+	}
+	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
+		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success, no stored result", got)
+	}
+}
+
+// AN UNVERIFIED COSMOS SIGNATURE IS NEVER STORED (the design's P5, named in the
+// design's test plan): the verifier's refusal is the write's refusal — the
+// store's whole content is what the verification passed — no entry, no marker,
+// no "success", the reservation standing behind it and nothing beside it. A
+// build that moved the store before the verification is caught here: the
+// signature would stand. And the signature the card made dies with the
+// refusal, zeroed on the exact slice the card returned.
+func TestAnUnverifiedCosmosSignatureIsNeverStored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := policy.OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
+	engine := storeDrillEngine(t, state, now)
+
+	card := newCosmosCard(t)
+	card.corrupt = true // the card's own answer fails the verification
+	route := cosmosRoute(spkiPin(secp256k1SPKI(card.signer.PubKey())))
+	hardware := captureHardware{inner: card}
+	recorder := &fakeAudit{}
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
+	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route}, engine, recorder,
+		admission.NewRunner(gate, directRunner{}), hardware, "sha256:policy", nil, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.RequireAdmission(gate)
+	coordinator.SetResultStore(state)
+
+	request := cosmosRequest(cosmosFixture(t))
+	request.Context.ExpiresAt = now.Add(30 * time.Second)
+	result, err := coordinator.Execute(context.Background(), request)
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "INTERNAL" || failure.Status != http.StatusInternalServerError || failure.Retryable {
+		t.Fatalf("Execute = %#v, %v; want the unverified signature's own refusal: a 500, not retryable", result, err)
+	}
+	if result.Data != nil {
+		t.Fatal("a refused operation returned the signature it refused")
+	}
+	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "signature-unverified" {
+		t.Fatalf("audit outcomes = %v, want authorized then signature-unverified — no success for a signature the verifier refused", got)
+	}
+	// NOTHING STANDS: the store holds no entry, no marker — not even the
+	// store's directory — for a signature the verification did not pass.
+	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
+		names, readErr := os.ReadDir(path + ".results")
+		if readErr == nil && len(names) != 0 {
+			t.Fatalf("the store's directory holds %v for an unverified signature", names)
+		}
+	}
+	// AND THE SIGNATURE DIES WITH THE REFUSAL: the card's exact answer slice is
+	// zeroed — the verifier's refusal is the buffer's zeroing, in the goroutine
+	// that owns it.
+	var signature *capturedCall
+	for i := range hardware.calls {
+		if hardware.calls[i].operation == "sign" {
+			signature = &hardware.calls[i]
+		}
+	}
+	if signature == nil {
+		t.Fatal("the card signed nothing: the drill did not reach the token")
+	}
+	if !bytesAreZero(signature.output) {
+		t.Fatalf("the unverified signature was not zeroed with the refusal: %v", signature.output)
+	}
+}
+
+// AN EMPTY OUTPUT STORES NOTHING (the design's P7, through Execute): an
+// operation that reports success and produces nothing is refused as the
+// empty-output refusal, and the store stands empty — no entry, no marker, not
+// even the store's directory: an operation that produced nothing leaves no
+// fact that one was attempted.
+func TestAnEmptyOutputStoresNothing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := policy.OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	hardware := &fakeHardware{output: nil}
+	recorder := &fakeAudit{}
+	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
+		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+		recorder, directRunner{}, hardware, "sha256:policy", nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.SetResultStore(state)
+
+	request := operationRequest()
+	request.Operation = "sign"
+	result, err := coordinator.Execute(context.Background(), request)
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "INTERNAL" || failure.Status != http.StatusInternalServerError || failure.Retryable {
+		t.Fatalf("Execute = %#v, %v; want the empty-output refusal: a 500, not retryable", result, err)
+	}
+	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "empty-output" {
+		t.Fatalf("audit outcomes = %v, want authorized then empty-output", got)
+	}
+	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
+		names, readErr := os.ReadDir(path + ".results")
+		if readErr == nil && len(names) != 0 {
+			t.Fatalf("the store's directory holds %v for an operation that produced nothing", names)
+		}
+	}
+}
+
+// A SEALED ENVELOPE'S ENTRY COPIES ITS SEAL, AND HOLDS NO DATA KEY: the entry
+// stores the seal's nonce and ciphertext — the payload the approval committed
+// to — and the result it opens, and it copies them, not aliases them: the
+// handler zeroes the request's buffers after the response, and the stored
+// entry must read intact after that zeroing, which it does because it stands
+// on its own bytes. The data key is zeroed at the seal's assembly and never
+// read again: it is checked out of the stored files' bytes, not assumed out
+// of them. A build that stored the caller's slices is caught here: zero the
+// buffers, read the entry back, and the entry that aliased them reads zero.
+func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := policy.OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	route := sealRoute()
+	ciphertext, nonce, dataKey := assembleSealInputs(t, route, []byte("the secret itself"))
+	// THE HANDLER ZEROES THE REQUEST'S BUFFERS AFTER THE RESPONSE: retain the
+	// bytes before anything runs, and before the seal's assembly zeroes the
+	// data key.
+	retainedCiphertext := append([]byte(nil), ciphertext...)
+	retainedNonce := append([]byte(nil), nonce...)
+	retainedDataKey := append([]byte(nil), dataKey...)
+
+	var captured *policy.ResultStoreEntry
+	original := persistVerifiedResult
+	persistVerifiedResult = func(ctx context.Context, store ResultStore, entry policy.ResultStoreEntry) error {
+		captured = &entry
+		return original(ctx, store, entry)
+	}
+	t.Cleanup(func() { persistVerifiedResult = original })
+
+	recorder := &fakeAudit{}
+	hardware := &fakeHardware{output: []byte("wrapped-by-the-card")}
+	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route},
+		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+		recorder, directRunner{}, hardware, "sha256:policy", nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.SetResultStore(state)
+
+	request := sealRequest(route, ciphertext, nonce, dataKey)
+	result, err := coordinator.Execute(context.Background(), request)
+	if err != nil {
+		t.Fatalf("seal-envelope = %v: the operation succeeds and the store is asked", err)
+	}
+	if captured == nil {
+		t.Fatal("the store was never asked: the seal's result is the store's content")
+	}
+	retainedResult := append([]byte(nil), result.Data...)
+
+	// THE HANDLER ZEROES THE REQUEST'S BUFFERS AND THE RESPONSE'S, AFTER THE
+	// WRITE: zero them now, the way handler.go does in its defers — and the
+	// stored entry must not have followed them to zero.
+	zero(request.SealNonce)
+	zero(request.SealCiphertext)
+	zero(request.SealDataKey)
+	zero(result.Data)
+
+	if !bytes.Equal(captured.SealNonce, retainedNonce) {
+		t.Fatal("the stored entry's seal nonce read zeroed: it aliased the request's buffer the handler zeroes")
+	}
+	if !bytes.Equal(captured.SealCiphertext, retainedCiphertext) {
+		t.Fatal("the stored entry's seal ciphertext read zeroed: it aliased the request's buffer the handler zeroes")
+	}
+	if !bytes.Equal(captured.Result, retainedResult) {
+		t.Fatal("the stored entry's result read zeroed: it aliased the response's buffer the handler zeroes")
+	}
+
+	// THE ENTRY READS BACK UNDER ITS OWN KEY, INTACT, AFTER THE ZEROINGS: the
+	// file stands on its own bytes. The marker's content type is the request's
+	// context (the match key's fact), not the served output type — the seal
+	// request carries none, so it stands as the data key's.
+	payloadDigest := sha256.Sum256(approvalPayload(request))
+	match := policy.ResultStoreEntry{
+		ResultStoreMarker: policy.ResultStoreMarker{
+			ObjectID: request.ObjectID, Operation: "seal-envelope", Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Purpose: request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: DataKeyContentType,
+			SealNonce:   retainedNonce, SealCiphertext: retainedCiphertext,
+			ExpiresAt:   request.Context.ExpiresAt,
+		},
+	}
+	entry, err := state.ReadResultStoreEntry(match)
+	if err != nil {
+		t.Fatalf("the store does not hold the sealed envelope under its key: %v", err)
+	}
+	if !bytes.Equal(entry.SealNonce, retainedNonce) || !bytes.Equal(entry.SealCiphertext, retainedCiphertext) ||
+		!bytes.Equal(entry.Result, retainedResult) {
+		t.Fatal("the entry read back zeroed after the handler's zeroings: it stood on the request's slices")
+	}
+
+	// NO DATA KEY IN ANY STORED FILE: the key is zeroed at the seal's assembly
+	// and never read again; the store's two files are checked for its bytes, not
+	// assumed clean.
+	names, err := os.ReadDir(path + ".results")
+	if err != nil || len(names) != 2 {
+		t.Fatalf("the store holds %v, want the entry and its marker", names)
+	}
+	for _, name := range names {
+		file, err := os.ReadFile(filepath.Join(path, ".results", name.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(file, retainedDataKey) {
+			t.Fatalf("the stored file %q holds the data key's bytes: the store holds the binding facts, never a key", name.Name())
+		}
 	}
 }

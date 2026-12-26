@@ -290,3 +290,58 @@ func TestAStaleLeaderIsDeniedUnderTheEpochRule(t *testing.T) {
 		t.Fatalf("the stale leader's decision = %+v, want DENIED under the epoch rule", decision)
 	}
 }
+
+// THE STATE EPOCH IS STAMPED AT THE RESERVATION, FROM THE SAME PER-RESERVATION
+// READ AS THE FENCING EPOCH: the result store's entry records the commit's
+// state epoch from the reservation, never read at the store's write — where a
+// lease that lapsed mid-run would stamp zero and one that renewed would stamp
+// the new epoch, both at the wrong moment for an entry that records the facts
+// of the commit. The source's first answer is the commit's; a later answer is
+// what a read at the store's write would take, and the reservation must not
+// hold it. A node without operational state stamps 0, the way an unheld lease
+// stamps fencing epoch 0.
+func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
+	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	// A non-Cosmos policy keeps these tests on the epoch rule alone: no amounts are
+	// reserved, so quota cannot mask the classification under test.
+	base := Policy{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Algorithm: "ecdsa", Operation: "sign", ID: "wallet-sign", ContentTypes: []string{"application/octet-stream"}, MaxPayloadBytes: 4096, MaxFuture: time.Minute}
+	engine, err := New([]Policy{base}, state, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	engine.SetStateEpochSource(func(context.Context) int64 {
+		reads++
+		if reads == 1 {
+			return 42
+		}
+		return 43
+	})
+	request := Request{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Operation: "sign", Principal: "spiffe://regalia/workload/tx-signer",
+		RequestID: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", Nonce: "nonce_000000000001",
+		ContentType: "application/octet-stream", Algorithm: "ecdsa", PayloadBytes: 1,
+		ExpiresAt: time.Now().Add(30 * time.Second)}
+	decision := engine.Evaluate(context.Background(), request)
+	if !decision.Allowed {
+		t.Fatalf("the fixture reservation was refused: %+v", decision)
+	}
+	if decision.Reservation.StateEpoch != 42 {
+		t.Fatalf("the reservation's state epoch = %d, want the source's answer at the commit (42) — a read at the store's write would take the later answer (43)", decision.Reservation.StateEpoch)
+	}
+	if reads != 1 {
+		t.Fatalf("the source was read %d times, want once — at the reservation; the store's write has no read of its own", reads)
+	}
+	// A node without operational state stamps 0, the way an unheld lease stamps fencing epoch 0.
+	plain, err := New([]Policy{base}, state, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Nonce = "nonce_000000000002"
+	if decision := plain.Evaluate(context.Background(), request); !decision.Allowed || decision.Reservation.StateEpoch != 0 {
+		t.Fatalf("a node without operational state stamped state epoch %d, want 0: %+v", decision.Reservation.StateEpoch, decision)
+	}
+}

@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // resultStoreSuffix names the directory beside the journal that holds the stored
@@ -105,10 +108,18 @@ type ResultStoreMarker struct {
 // and nothing reads it yet.
 //
 // The key facts stand in the embedded marker, the one record that outlives the
-// entry's collection. Beside them, only in the entry, are the two epoch facts in
-// force at the commit and the result itself.
+// entry's collection. Beside them, only in the entry, are the policy the
+// reservation committed under, the two epoch facts in force at the commit and
+// the result itself.
 type ResultStoreEntry struct {
 	ResultStoreMarker
+	// PolicyID is the policy the reservation was committed under: part of the
+	// journal's nonceKey — the identity a void names — and not part of the
+	// marker's match key (a retry is the same policy, and the key's parts are
+	// the request's facts). It stands in the entry only: the void's re-check
+	// builds the nonceKey from it, so a void for one policy's reservation
+	// cannot refuse another's that reuses the nonce string.
+	PolicyID string `json:"policy_id"`
 	// The two epoch facts in force at the commit: the fencing epoch the
 	// reservation carries, stamped from the site's lease, and the
 	// operational-state state epoch the serving lease names.
@@ -193,18 +204,20 @@ var syncResultStoreDirectory = func(name string, file *os.File) error {
 }
 
 // standVoided records a committed void for a reservation in the record the
-// store's write re-checks, keyed by the reservation's nonce — the identity the
-// void names in the journal, and the one the entry carries. A void is a
-// journal event in the sequence-recovery family (not built yet): until it is,
-// nothing in the daemon stands a void, and this is the model the event's replay
-// fills at every open.
-func (state *FileState) standVoided(nonce string) {
+// store's write re-checks, keyed by the same nonceKey the journal's own nonces
+// map uses — policy, object, principal and nonce (state.go): a void names the
+// reservation it un-spent, and a nonce string alone is not that identity, so
+// one principal's void must not refuse another principal's write that reuses
+// the nonce. A void is a journal event in the sequence-recovery family (not
+// built yet): until it is, nothing in the daemon stands a void, and this is
+// the model the event's replay fills at every open.
+func (state *FileState) standVoided(reservation Reservation) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.voidedReservations == nil {
 		state.voidedReservations = make(map[string]struct{})
 	}
-	state.voidedReservations[nonce] = struct{}{}
+	state.voidedReservations[nonceKey(reservation)] = struct{}{}
 }
 
 // StoreResult persists one verified, non-secret result beside the journal, under
@@ -260,10 +273,13 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 		return err
 	}
 	// THE CONDITIONAL COMMIT, RE-CHECKED UNDER THE LOCK A VOID TAKES: no void
-	// stands for the reservation — the entry's nonce, the identity the void
-	// names in the journal. A refusal here writes nothing below, and the
-	// caller's result is zeroed with the refusal the write becomes.
-	if _, voided := state.voidedReservations[entry.Nonce]; voided {
+	// stands for the reservation — under the journal's own nonceKey, the entry's
+	// policy, object, principal and nonce, the identity the void names in the
+	// journal. A refusal here writes nothing below, and the caller's result is
+	// zeroed with the refusal the write becomes.
+	if _, voided := state.voidedReservations[nonceKey(Reservation{
+		PolicyID: entry.PolicyID, ObjectID: entry.ObjectID, Principal: entry.Principal, Nonce: entry.Nonce,
+	})]; voided {
 		return ErrVoidStands
 	}
 	key := resultStoreKey(entry.ResultStoreMarker)
@@ -275,10 +291,11 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	if err != nil {
 		return errors.New("encode result store marker")
 	}
-	directory := state.path + resultStoreSuffix
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("create result store: %w", err)
+	directoryFile, err := state.openResultStoreDirectory()
+	if err != nil {
+		return err
 	}
+	defer directoryFile.Close()
 	// THE MARKER COMMITS FIRST, THE ENTRY ONLY ONCE THE MARKER IS DURABLE. The
 	// marker outlives the entry's collection, so it is a file of its own beside
 	// the entry's, and it commits with the write's full durability discipline —
@@ -294,13 +311,13 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	// digest-bound like every other; an AMBIGUOUS entry failure (the entry's
 	// rename committed before its failure) may leave the marker beside the
 	// entry, and nothing is removed.
-	if err := writeResultStoreFile(directory, key+resultStoreMarkerSuffix, markerEncoded); err != nil {
+	if err := writeResultStoreFile(directoryFile, key+resultStoreMarkerSuffix, markerEncoded); err != nil {
 		// A failure of the marker's write stops the write here: the entry's own
 		// write is attempted only once the marker is durable, and this one is
 		// not — whatever the marker's face, the entry is never recorded.
 		return err
 	}
-	if err := writeResultStoreFile(directory, key, encoded); err != nil {
+	if err := writeResultStoreFile(directoryFile, key, encoded); err != nil {
 		// THE MARKER STAYS, ON EVERY FAILURE OF THE ENTRY'S WRITE: a marker
 		// without an entry is a refused write's leftover — fail-closed, the
 		// fact that blocks a void — and removing it would be cleaning up a
@@ -308,6 +325,64 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 		return err
 	}
 	return nil
+}
+
+// openResultStoreDirectory returns an open descriptor on the store's directory,
+// creating it on first write with the journal's own discipline: 0700, refused
+// if it stands as a symlink or with group or other bits, and its parent synced
+// on creation, so the directory's own entry is durable — a store lost with the
+// journal it stands beside is the single-node limit, a store lost while the
+// journal stands is not. It is the directory's one open for the write: the
+// temporary's write, the rename and the sync all run on what this returned, and
+// nothing re-opens the path after the rename, where a different directory could
+// stand under it.
+func (state *FileState) openResultStoreDirectory() (*os.File, error) {
+	directory := state.path + resultStoreSuffix
+	if err := os.Mkdir(directory, 0o700); !errors.Is(err, os.ErrExist) {
+		if err != nil {
+			return nil, fmt.Errorf("create result store: %w", err)
+		}
+		// THE PARENT IS SYNCED ON CREATION: the directory's entry is in the
+		// parent, and a crash between the mkdir and the parent's sync could lose
+		// it — the store gone while the journal that stands beside it remains.
+		if err := syncDirectory(filepath.Dir(directory)); err != nil {
+			return nil, fmt.Errorf("sync result store parent: %w", err)
+		}
+	}
+	descriptor, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open result store: %w", err)
+	}
+	file := os.NewFile(uintptr(descriptor), directory)
+	// THE GUARD IS ON THE MODE BITS, AS THE JOURNAL'S IS: O_NOFOLLOW refused a
+	// symlink at the open, and group or other bits on the directory are the same
+	// corruption as on the journal file — a store anyone else can write is a
+	// store anyone else can corrupt.
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, fmt.Errorf("stat result store: %w", err)
+	}
+	if !info.Mode().IsDir() || info.Mode().Perm()&0o077 != 0 {
+		file.Close()
+		return nil, errors.New("the result store must be a directory with group and other permission bits clear")
+	}
+	return file, nil
+}
+
+// syncDirectory fsyncs a directory through an open made for the sync and
+// nothing else: O_DIRECTORY, so a file cannot stand in for it, and
+// O_NOFOLLOW, so a symlink cannot be followed into it.
+func syncDirectory(name string) error {
+	descriptor, err := unix.Open(name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	err = unix.Fsync(descriptor)
+	if closeErr := unix.Close(descriptor); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 // writeResultStoreFile writes one store file durably: a temporary file in the
@@ -320,38 +395,50 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 // they are on: a failure of the marker's write stops the write before the
 // entry is attempted, and a failure of the entry's write leaves the marker
 // standing — on either face, nothing is removed.
-func writeResultStoreFile(directory, name string, encoded []byte) error {
-	temporary := filepath.Join(directory, name+".tmp")
-	if err := os.WriteFile(temporary, encoded, 0o600); err != nil {
+func writeResultStoreFile(directory *os.File, name string, encoded []byte) error {
+	temporary := filepath.Join(directory.Name(), name+".tmp")
+	// THE TEMPORARY IS OPENED, NOT WRITTEN BY PATH. os.WriteFile would follow a
+	// symlink at the name and fill whatever it points at; O_NOFOLLOW refuses a
+	// symlink there. O_EXCL refuses a name that already stands — a leftover .tmp
+	// is not this write's to overwrite — and the refusal leaves whatever stands
+	// untouched: cleaning up a file this write did not create is not cleanup. 0600
+	// is set at the open, so the file never stands wider than its owner between
+	// the create and a chmod that never comes. One descriptor carries the write,
+	// the fsync and the close: no re-open by path, and no window in which another
+	// file stands under the name that is being synced.
+	descriptor, err := unix.Open(temporary, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
 		return fmt.Errorf("write result store file: %w", err)
 	}
-	temporaryFile, err := os.Open(temporary)
-	if err != nil {
-		os.Remove(temporary)
-		return fmt.Errorf("open result store temporary: %w", err)
+	remaining := encoded
+	for len(remaining) > 0 {
+		written, writeErr := unix.Write(descriptor, remaining)
+		if writeErr != nil {
+			unix.Close(descriptor)
+			os.Remove(temporary)
+			return fmt.Errorf("write result store file: %w", writeErr)
+		}
+		remaining = remaining[written:]
 	}
-	if err := temporaryFile.Sync(); err != nil {
-		temporaryFile.Close()
+	if err := unix.Fsync(descriptor); err != nil {
+		unix.Close(descriptor)
 		os.Remove(temporary)
 		return fmt.Errorf("sync result store file: %w", err)
 	}
-	if err := temporaryFile.Close(); err != nil {
+	if err := unix.Close(descriptor); err != nil {
 		os.Remove(temporary)
 		return fmt.Errorf("close result store file: %w", err)
 	}
-	if err := os.Rename(temporary, filepath.Join(directory, name)); err != nil {
+	if err := os.Rename(temporary, filepath.Join(directory.Name(), name)); err != nil {
 		os.Remove(temporary)
 		return fmt.Errorf("commit result store file: %w", err)
 	}
 	// FROM HERE THE FILE MAY STAND: the rename committed, and a failure from
 	// here on is the write's ambiguous outcome, named as such so the caller
 	// does not clean up a file that may be the only durable record it wrote.
-	directoryFile, err := os.Open(directory)
-	if err != nil {
-		return fmt.Errorf("%w: open result store directory: %v", errStoreFileMayStand, err)
-	}
-	defer directoryFile.Close()
-	if err := syncResultStoreDirectory(name, directoryFile); err != nil {
+	// The directory is the one already open, not re-opened by path after the
+	// rename.
+	if err := syncResultStoreDirectory(name, directory); err != nil {
 		return fmt.Errorf("%w: sync result store directory: %v", errStoreFileMayStand, err)
 	}
 	return nil
@@ -375,7 +462,7 @@ func (state *FileState) ReadResultStoreEntry(match ResultStoreEntry) (ResultStor
 		return ResultStoreEntry{}, errors.New("policy state unavailable")
 	}
 	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := os.ReadFile(filepath.Join(state.path+resultStoreSuffix, key))
+	contents, err := readResultStoreFile(filepath.Join(state.path+resultStoreSuffix, key))
 	if errors.Is(err, os.ErrNotExist) {
 		return ResultStoreEntry{}, errors.New("no result store entry under this key")
 	}
@@ -410,7 +497,7 @@ func (state *FileState) ReadResultStoreMarker(match ResultStoreEntry) (ResultSto
 		return ResultStoreMarker{}, errors.New("policy state unavailable")
 	}
 	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := os.ReadFile(filepath.Join(state.path+resultStoreSuffix, key+resultStoreMarkerSuffix))
+	contents, err := readResultStoreFile(filepath.Join(state.path+resultStoreSuffix, key+resultStoreMarkerSuffix))
 	if errors.Is(err, os.ErrNotExist) {
 		return ResultStoreMarker{}, errors.New("no created marker under this key")
 	}
@@ -425,4 +512,26 @@ func (state *FileState) ReadResultStoreMarker(match ResultStoreEntry) (ResultSto
 		return ResultStoreMarker{}, errors.New("result store marker does not stand under its own key")
 	}
 	return document.Marker, nil
+}
+
+// readResultStoreFile reads one store file for what it is: O_NOFOLLOW refuses a
+// symlink at the name, and the open is checked to be a regular file with no
+// group or other bits — the journal's own guard, on the store's files. A store
+// file anyone else can read is a result anyone else can read, and the store
+// stands on the journal's disk for no one else.
+func readResultStoreFile(path string) ([]byte, error) {
+	descriptor, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(descriptor), path)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return nil, errors.New("the result store file must be a regular file with group and other permission bits clear")
+	}
+	return io.ReadAll(file)
 }

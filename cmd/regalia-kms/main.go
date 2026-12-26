@@ -475,12 +475,21 @@ func run() error {
 			// operation with the result zeroed (the design's P16).
 			coordinator.SetResultStore(policyState)
 		}
-		if admissionGate != nil {
-			// The entry records the state epoch the serving lease names, read live at the
-			// write — the same lease the state gate judges, so the entry's epoch fact is
-			// the gate's own answer at that moment.
-			coordinator.SetStateEpochSource(func(ctx context.Context) int64 {
-				return int64(admissionGate.Check(ctx).State.StateEpoch)
+		if admissionGate != nil && policyEngine != nil {
+			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
+			// engine captures it at the reservation's commit, beside the fencing epoch,
+			// from this source — never read at the store's write, where a lease that
+			// lapsed mid-run would stamp zero and one that renewed would stamp the new
+			// epoch, both at the wrong moment for an entry that records the facts of the
+			// commit. The source reads the same lease facts the state gate judges —
+			// leaseFacts, the gate's own Check — and an unadmitted status carries no
+			// lease state: zero, the way a node without operational state stamps.
+			policyEngine.SetStateEpochSource(func(ctx context.Context) int64 {
+				facts := leaseFacts(admissionGate.Check(ctx))
+				if !facts.Admitted {
+					return 0
+				}
+				return facts.StateEpoch
 			})
 		}
 		coordinator.SetNodeID(settings.NodeID) // the one signer approvals are verified for (#432 G3)

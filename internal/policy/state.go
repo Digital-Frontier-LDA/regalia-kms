@@ -53,11 +53,11 @@ type FileState struct {
 	sequenceRecoveries uint64
 	orphanedSlots      map[string]OrphanedSlotRange
 	// voidedReservations stands a committed void for the reservation it un-spent, keyed by the
-	// reservation's nonce (result_store.go): the identity the void names in the journal, and the
-	// one the store's entry carries. A void is a journal event in the sequence-recovery family,
-	// replayed at every open (not built yet); until it is, nothing in the daemon stands a void,
-	// and the store's write re-checks the record anyway, so the replay has one line to stand a
-	// void where it belongs.
+	// journal's own nonceKey — policy, object, principal, nonce (result_store.go): the
+	// identity the void names in the journal, and the one the store's entry carries. A void
+	// is a journal event in the sequence-recovery family, replayed at every open (not built
+	// yet); until it is, nothing in the daemon stands a void, and the store's write re-checks
+	// the record anyway, so the replay has one line to stand a void where it belongs.
 	voidedReservations map[string]struct{}
 	closed             bool
 	failed             bool

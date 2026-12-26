@@ -26,6 +26,7 @@ func storeEntryFixture() ResultStoreEntry {
 			ContentType:   "application/octet-stream",
 			ExpiresAt:     time.Date(2026, 9, 5, 13, 0, 0, 0, time.UTC),
 		},
+		PolicyID:          "wallet",
 		FencingEpoch:      9,
 		StateEpoch:        42,
 		Result:            []byte("the verified signature"),
@@ -351,7 +352,7 @@ func TestAVoidedReservationRefusesTheStoreWrite(t *testing.T) {
 		t.Fatalf("a write for a reservation no void stands for was refused: %v", err)
 	}
 	// The void stands for the reservation the late write names.
-	state.standVoided(reservation.Nonce)
+	state.standVoided(reservation)
 	if err := state.StoreResult(context.Background(), entry); !errors.Is(err, ErrVoidStands) {
 		t.Fatalf("StoreResult = %v, want the conditional commit's refusal for a voided reservation", err)
 	}
@@ -366,6 +367,131 @@ func TestAVoidedReservationRefusesTheStoreWrite(t *testing.T) {
 	if _, err := state.ReadResultStoreEntry(other); err != nil {
 		t.Fatalf("the voided reservation's refusal took the other reservation's entry with it: %v", err)
 	}
+}
+
+// A VOID STANDS FOR ITS OWN RESERVATION ONLY: the void's key is the journal's
+// own nonceKey — policy, object, principal, nonce — the identity the void
+// un-spent, and a nonce string alone is not that identity. A reservation of
+// ANOTHER principal that reuses the nonce string must still write: keyed the
+// way the void used to stand, on the raw nonce, this write would be refused
+// for a reservation no void names. And the void's own reservation is still
+// refused — the control in the other direction, the one the key change must
+// not break.
+func TestAVoidStandsForItsOwnReservationOnly(t *testing.T) {
+	state := openState(t)
+	// The reservation the void names: committed to the journal, the way the
+	// void finds it.
+	reservation := Reservation{
+		PolicyID: "wallet", ObjectID: "production-sops", Principal: "spiffe://regalia/workload/sops-prod",
+		Nonce: "nonce_0000000000000001", UTCDate: "2026-09-03",
+		Amounts:   map[string]uint64{"ureg": 1},
+		DailyCaps: map[string]uint64{"ureg": 100},
+	}
+	if err := state.Reserve(context.Background(), reservation); err != nil {
+		t.Fatalf("the fixture reservation did not commit: %v", err)
+	}
+	state.standVoided(reservation)
+	// ANOTHER PRINCIPAL REUSES THE NONCE STRING: a different reservation, and
+	// no void stands for it — its write must stand.
+	other := storeEntryFixture()
+	other.Principal = "spiffe://regalia/workload/other"
+	if err := state.StoreResult(context.Background(), other); err != nil {
+		t.Fatalf("a write for a reservation no void stands for was refused: %v", err)
+	}
+	if _, err := state.ReadResultStoreEntry(other); err != nil {
+		t.Fatalf("the un-voided principal's entry did not stand: %v", err)
+	}
+	// THE VOID'S OWN RESERVATION IS STILL REFUSED: the void's key is the
+	// reservation's identity, not the nonce string.
+	if err := state.StoreResult(context.Background(), storeEntryFixture()); !errors.Is(err, ErrVoidStands) {
+		t.Fatalf("StoreResult = %v, want the conditional commit's refusal for the voided reservation", err)
+	}
+}
+
+// THE STORE REFUSES THE FILES IT DOES NOT TRUST, THE WAY THE JOURNAL DOES (the
+// journal's own discipline, state.go: a directory 0700 and refused where it
+// stands as a symlink or with group or other bits; a file opened, not written
+// by path, 0600 at the open and refused where it stands as a symlink or with
+// group or other bits): a store anyone else can write is a store anyone else
+// can corrupt, and a store file anyone else can read is a result anyone else
+// can read.
+func TestTheStoreRefusesTheFilesItDoesNotTrust(t *testing.T) {
+	t.Run("a symlink at the store's directory", func(t *testing.T) {
+		state := openState(t)
+		target := filepath.Dir(state.path) + resultStoreSuffix + ".target"
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, state.path+resultStoreSuffix); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.StoreResult(context.Background(), storeEntryFixture()); err == nil {
+			t.Fatal("a store that stands as a symlink was written: the directory's open refuses to follow it")
+		}
+		// Nothing followed the link: the target stands empty.
+		names, err := os.ReadDir(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(names) != 0 {
+			t.Fatalf("the symlink's target holds %v: the store's write followed the link", names)
+		}
+	})
+	t.Run("group or other bits on the store's directory", func(t *testing.T) {
+		state := openState(t)
+		entry := storeEntryFixture()
+		if err := state.StoreResult(context.Background(), entry); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(state.path+resultStoreSuffix, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.StoreResult(context.Background(), entry); err == nil {
+			t.Fatal("a store anyone else can write was written into: group or other bits refuse it, as on the journal file")
+		}
+	})
+	t.Run("a symlink at the temporary's name", func(t *testing.T) {
+		state := openState(t)
+		entry := storeEntryFixture()
+		key := resultStoreKey(entry.ResultStoreMarker)
+		directory := state.path + resultStoreSuffix
+		if err := os.MkdirAll(directory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(filepath.Dir(state.path), "outside-the-store")
+		if err := os.WriteFile(target, []byte("the target"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(directory, key+".tmp")); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.StoreResult(context.Background(), entry); err == nil {
+			t.Fatal("a write stood at a temporary that is a symlink: the temporary's open refuses to follow it")
+		}
+		// The target stands as it did: a write through the link is the
+		// corruption the open exists to refuse.
+		contents, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(contents) != "the target" {
+			t.Fatalf("the symlink's target changed to %q: the write followed the link", contents)
+		}
+	})
+	t.Run("a stored file with other-readable bits", func(t *testing.T) {
+		state := openState(t)
+		entry := storeEntryFixture()
+		if err := state.StoreResult(context.Background(), entry); err != nil {
+			t.Fatal(err)
+		}
+		key := resultStoreKey(entry.ResultStoreMarker)
+		if err := os.Chmod(filepath.Join(state.path+resultStoreSuffix, key), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := state.ReadResultStoreEntry(entry); err == nil {
+			t.Fatal("a result anyone else can read read back: group or other bits refuse the read, as on the journal file")
+		}
+	})
 }
 
 // THE WRITE'S AMBIGUOUS OUTCOME, ON THE MARKER'S OWN WRITE: a failure after
