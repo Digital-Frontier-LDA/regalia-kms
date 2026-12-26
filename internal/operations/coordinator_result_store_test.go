@@ -1128,7 +1128,7 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 		}
 		// A []byte field marshals base64 in the entry's JSON: a key stored in
 		// one stands encoded, not raw, so the check runs on the encoding too.
-		if bytes.Contains(file, base64.StdEncoding.EncodeToString(retainedDataKey)) {
+		if bytes.Contains(file, []byte(base64.StdEncoding.EncodeToString(retainedDataKey))) {
 			t.Fatalf("the stored file %q holds the data key, base64: the store holds the binding facts, never a key", name.Name())
 		}
 	}
