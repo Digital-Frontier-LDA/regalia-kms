@@ -897,7 +897,7 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 		t.Fatalf("the store holds %v, want the entry and its marker", names)
 	}
 	for _, name := range names {
-		file, err := os.ReadFile(filepath.Join(path, ".results", name.Name()))
+		file, err := os.ReadFile(filepath.Join(path+".results", name.Name()))
 		if err != nil {
 			t.Fatal(err)
 		}
