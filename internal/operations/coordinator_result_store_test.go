@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/admission"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/executor"
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/envelope"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/executor"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
 )
@@ -376,7 +376,7 @@ func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 	if err := os.Remove(path + ".results/" + key + ".created"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(path + ".results/" + key, 0o700); err != nil {
+	if err := os.Mkdir(path+".results/"+key, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -877,7 +877,7 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 			Purpose: request.Context.Purpose, Environment: request.Context.Environment,
 			ContentType: DataKeyContentType,
 			SealNonce:   retainedNonce, SealCiphertext: retainedCiphertext,
-			ExpiresAt:   request.Context.ExpiresAt,
+			ExpiresAt: request.Context.ExpiresAt,
 		},
 	}
 	entry, err := state.ReadResultStoreEntry(match)

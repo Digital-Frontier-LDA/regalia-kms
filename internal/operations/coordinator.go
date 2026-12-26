@@ -76,7 +76,7 @@ type Coordinator struct {
 	policyHead func() (uint64, string)
 	// resultStore persists a verified non-secret result beside the policy journal the
 	// reservation was committed to (SetResultStore); nil writes no entry.
-	resultStore ResultStore
+	resultStore      ResultStore
 	approvers        *approval.KeySet
 	authorizerDigest string
 	now              func() time.Time
