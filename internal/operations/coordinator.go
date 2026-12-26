@@ -472,6 +472,23 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// transfer between the two, locked (verifiedResultHandoff, result_store.go): the
 	// late goroutine's fill and Execute's drain are the only two actors that ever meet
 	// the buffer, so neither reads or zeroes a byte the other still holds.
+	//
+	// THE SEAL FACTS THE STORE BINDS ARE CLONED HERE, BEFORE THE RUN: the
+	// handler zeroes the request's seal buffers after the response — on a
+	// timeout, in the request's own goroutine, while the late callback is still
+	// running — so the entry takes clones made now, and the callback never reads
+	// the request's buffers after the token's answer: a stored binding must not
+	// read zeroed because the response went home, and a copy in the late
+	// goroutine races the zeroing it reads. EnvelopeAAD stands for the wrap
+	// alone: it is the binding context the wrap's result opens under, and no
+	// other operation's entry records one.
+	sealFacts := resultSealFacts{
+		SealNonce:      append([]byte(nil), request.SealNonce...),
+		SealCiphertext: append([]byte(nil), request.SealCiphertext...),
+	}
+	if request.Operation == "wrap" {
+		sealFacts.EnvelopeAAD = append([]byte(nil), request.EnvelopeAAD...)
+	}
 	handoff := &verifiedResultHandoff{}
 	err = coordinator.runner.Run(ctx, func(operationCtx context.Context) error {
 		// THE CALLBACK'S OWN BUFFERS: output, outputType and every error are local to
@@ -493,7 +510,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			// before the runner's check that the operation has finished, before the "success"
 			// record and before the response is written, so a refusal at any of those points
 			// finds the entry already durable.
-			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType); err != nil {
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
 				// A REFUSED COMMIT: the buffer is zeroed here, on the callback's own slice,
 				// in the goroutine that owns it — the write's own goroutine, where a zeroing
 				// from Execute would race it on the late run.
@@ -525,7 +542,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		if !chain {
 			// THE OUTPUT IS IN HAND, AND IT IS PERSISTED NOW: before the runner's check that the
 			// operation has finished, as the seal's result is above.
-			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType); err != nil {
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
 				zero(output)
 				return err
 			}
@@ -556,19 +573,24 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			zero(output)
 			return err
 		}
-		if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType); err != nil {
+		if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
 			zero(output)
 			return err
 		}
 		handOffVerifiedResult(operationCtx, handoff, output, outputType)
 		return nil
 	})
-	// THE DRAIN: the handoff is the only place the buffer stands outside the callback, and
-	// this read takes the same lock as the callback's fill — on a timeout the late
-	// goroutine may still be filling the slot when Execute reaches this, and neither may
-	// meet the other's bytes without it.
+	// THE DRAIN: the handoff is the only place the buffer stands outside the
+	// callback, and this read takes the same lock as the callback's fill — on
+	// a timeout the late goroutine may still be filling the slot when Execute
+	// reaches this, and neither may meet the other's bytes without it. drained
+	// stands under the same lock, so a fill that arrives after this drain sees
+	// it and zeroes its own buffer: the late result the drain cannot collect is
+	// zeroed by the goroutine that made it, not left standing.
 	handoff.mu.Lock()
 	output, outputType := handoff.output, handoff.outputType
+	handoff.output, handoff.outputType = nil, ""
+	handoff.drained = true
 	handoff.mu.Unlock()
 	if err != nil {
 		// THE REFUSAL PATH ZEROES WHAT THE DRAIN GAVE IT: a callback error handed nothing

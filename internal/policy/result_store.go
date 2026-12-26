@@ -307,10 +307,12 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	// the entry is never attempted; a KNOWN entry failure (nothing was renamed)
 	// leaves the marker standing with no entry — the marker is not removed:
 	// a marker without an entry is a refused write's leftover, the fact the
-	// void's guard and the trail check read, fail-closed, and the re-sign is
-	// digest-bound like every other; an AMBIGUOUS entry failure (the entry's
-	// rename committed before its failure) may leave the marker beside the
-	// entry, and nothing is removed.
+	// void's guard and the trail check read, fail-closed — a void for the
+	// reservation is refused while the marker stands, so there is no void and
+	// no re-sign to digest-bind: the spend stays spent, and the retry is a
+	// fresh request; an AMBIGUOUS entry failure (the entry's rename committed
+	// before its failure) may leave the marker beside the entry, and nothing
+	// is removed.
 	if err := writeResultStoreFile(directoryFile, key+resultStoreMarkerSuffix, markerEncoded); err != nil {
 		// A failure of the marker's write stops the write here: the entry's own
 		// write is attempted only once the marker is durable, and this one is

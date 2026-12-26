@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -94,13 +96,18 @@ func TestAVerifiedResultIsStoredBesideTheJournalAndSurvivesAReopen(t *testing.T)
 
 	card := newCosmosCard(t)
 	route := cosmosRoute(spkiPin(secp256k1SPKI(card.signer.PubKey())))
+	// THE ZEROING THE REFUSAL OWNS IS PROVEN ON THE CARD'S OWN SLICE: the
+	// capture keeps the exact answer the card made, and the refusal's zeroing
+	// runs on it — a build that dropped the zeroing leaves the signature
+	// standing, and this assertion is the one that goes red.
+	hardware := &captureHardware{inner: card}
 	recorder := &fakeAudit{}
 	// P9: admitted at every check the daemon makes, refused at the last — the gate
 	// asked after the "success" record is acknowledged, before the output is handed
 	// back.
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, false}}
 	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route}, engine, recorder,
-		admission.NewRunner(gate, directRunner{}), card, "sha256:policy", nil, func() time.Time { return now })
+		admission.NewRunner(gate, directRunner{}), hardware, "sha256:policy", nil, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +123,21 @@ func TestAVerifiedResultIsStoredBesideTheJournalAndSurvivesAReopen(t *testing.T)
 	}
 	if result.Data != nil {
 		t.Fatal("a refused operation returned the signature it withheld")
+	}
+	// THE REFUSAL ZEROES WHAT IT WITHHOLDS: the card's exact answer slice — the
+	// signature the gate's last check refused to hand back — is zeroed with the
+	// refusal, in the goroutine that owns it.
+	var signature *capturedCall
+	for i := range hardware.calls {
+		if hardware.calls[i].operation == "sign" {
+			signature = &hardware.calls[i]
+		}
+	}
+	if signature == nil {
+		t.Fatal("the card signed nothing: the drill did not reach the token")
+	}
+	if !bytesAreZero(signature.output) {
+		t.Fatalf("the P9 refusal did not zero the signature it withheld: %v", signature.output)
 	}
 	if got := outcomes(recorder); len(got) != 3 || got[0] != "authorized" || got[1] != "success" || got[2] != "not-admitted" {
 		t.Fatalf("audit outcomes = %v, want authorized, success, not-admitted", got)
@@ -234,7 +256,11 @@ func TestASecretBearingOperationWritesNoStoreEntry(t *testing.T) {
 	}
 
 	recorder := &fakeAudit{}
-	hardware := &fakeHardware{output: []byte("the-secret-plaintext")}
+	// THE ZEROING THE REFUSAL OWNS IS PROVEN ON THE TOKEN'S OWN SLICE: the
+	// capture keeps the exact answer the token made, and the refusal's zeroing
+	// runs on it — a build that dropped the zeroing leaves the secret standing,
+	// and this assertion is the one that goes red.
+	hardware := &captureHardware{inner: &fakeHardware{output: []byte("the-secret-plaintext")}}
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, false}}
 	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route},
 		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
@@ -255,6 +281,20 @@ func TestASecretBearingOperationWritesNoStoreEntry(t *testing.T) {
 	}
 	if result.Data != nil {
 		t.Fatal("a refused release returned the secret it withheld")
+	}
+	// THE REFUSAL ZEROES THE SECRET IT WITHHOLDS: the exact slice the token
+	// handed back is zeroed with the refusal, in the goroutine that owns it.
+	var secret *capturedCall
+	for i := range hardware.calls {
+		if hardware.calls[i].operation == "release-secret" {
+			secret = &hardware.calls[i]
+		}
+	}
+	if secret == nil {
+		t.Fatal("the token answered nothing: the drill did not reach it")
+	}
+	if !bytesAreZero(secret.output) {
+		t.Fatalf("the P9 refusal did not zero the secret it withheld: %v", secret.output)
 	}
 	if got := outcomes(recorder); len(got) != 3 || got[0] != "authorized" || got[1] != "success" || got[2] != "not-admitted" {
 		t.Fatalf("audit outcomes = %v, want authorized, success, not-admitted", got)
@@ -322,12 +362,17 @@ func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 
 	card := newCosmosCard(t)
 	route := cosmosRoute(spkiPin(secp256k1SPKI(card.signer.PubKey())))
+	// THE ZEROING THE REFUSAL OWNS IS PROVEN ON THE CARD'S OWN SLICE: the
+	// capture keeps the exact answer the card made, and the refusal's zeroing
+	// runs on it — a build that dropped the zeroing leaves the verified
+	// signature standing, and this assertion is the one that goes red.
+	hardware := &captureHardware{inner: card}
 	recorder := &fakeAudit{}
 	// Admitted at every check: the refusal must come from the write itself, not from
 	// the gate.
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
 	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route}, engine, recorder,
-		admission.NewRunner(gate, directRunner{}), card, "sha256:policy", nil, func() time.Time { return now })
+		admission.NewRunner(gate, directRunner{}), hardware, "sha256:policy", nil, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,6 +432,20 @@ func TestAFailedResultStoreWriteRefusesTheOperation(t *testing.T) {
 	}
 	if result.Data != nil {
 		t.Fatal("a refused operation returned the verified signature")
+	}
+	// THE REFUSED WRITE ZEROES THE VERIFIED SIGNATURE: the card's exact answer
+	// slice dies with the refusal, in the callback that owns it.
+	var signature *capturedCall
+	for i := range hardware.calls {
+		if hardware.calls[i].operation == "sign" {
+			signature = &hardware.calls[i]
+		}
+	}
+	if signature == nil {
+		t.Fatal("the card signed nothing: the drill did not reach the token")
+	}
+	if !bytesAreZero(signature.output) {
+		t.Fatalf("the refused store write did not zero the verified signature it withheld: %v", signature.output)
 	}
 	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "store-write-failed" {
 		t.Fatalf("audit outcomes = %v, want authorized then store-write-failed — no success for a result that is not stored", got)
@@ -480,6 +539,92 @@ func TestAWrapEntryIsBoundToItsEnvelopeAAD(t *testing.T) {
 	}
 }
 
+// THE TIMED-OUT WRAP READS NO REQUEST BUFFER THE HANDLER ZEROES: the wrap
+// whose timeout won still runs in its goroutine after the response, and the
+// handler zeroes the request's buffers right after Execute returns — on the
+// code that copied the seal facts from the request's own slices inside the
+// late callback, that copy read the bytes the handler's zero was writing, and
+// the race detector names the pair. The fix is the clone in Execute, before
+// the run: the entry binds the copy the request is made from, and the
+// callback never reads the request's buffers after the token's answer. The
+// zero runs in the test's own goroutine, the way handler.go's defers run after
+// the response, and the token is released in the other: the copy the old code
+// made in the late callback is unordered with the zero, and the detector needs
+// no more than that — and the wait on the zero's own completion at the end is
+// what makes the pair certain, not a guess at the scheduler.
+func TestATimedOutWrapReadsNoRequestBufferTheHandlerZeroes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := policy.OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	wrapped := []byte("the wrapped key the late token made")
+	hold := make(chan struct{})
+	var holdOnce sync.Once
+	release := func() { holdOnce.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+	hardware := &lateHardware{hold: hold, answer: wrapped}
+	recorder := &fakeAudit{}
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true, true, true, true}}
+	done := make(chan struct{})
+	executor := executor.New(1, 30*time.Millisecond)
+	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
+		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+		recorder, &doneWatcher{inner: admission.NewRunner(gate, executor), done: done}, hardware, "sha256:policy", nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.SetResultStore(state)
+
+	aad := []byte("the envelope context the wrap binds to")
+	request := operationRequest()
+	request.Operation = "wrap"
+	request.Data = []byte("the plaintext key the wrap wraps")
+	request.EnvelopeAAD = aad
+	result, err := coordinator.Execute(context.Background(), request)
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "DEADLINE_EXCEEDED" || failure.Status != http.StatusGatewayTimeout || !failure.Retryable {
+		t.Fatalf("Execute = %#v, %v; want the timeout: a retryable 504 DEADLINE_EXCEEDED", result, err)
+	}
+	if result.Data != nil {
+		t.Fatal("a timed-out operation returned the result")
+	}
+	// THE HANDLER ZEROES THE REQUEST'S BUFFERS RIGHT AFTER THE RESPONSE: zero
+	// them now in the test's own goroutine, the way handler.go's defers run —
+	// and release the token in the other, so the late callback's own acts run
+	// against the buffers as they are being zeroed.
+	zeroed := make(chan struct{})
+	go func() {
+		zero(request.Data)
+		zero(request.EnvelopeAAD)
+		zero(request.SealDataKey)
+		zero(request.SealNonce)
+		zero(request.SealCiphertext)
+		close(zeroed)
+	}()
+	release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the late callback never returned")
+	}
+	<-zeroed
+	// NOTHING LANDED: the late write refused itself on the run's ended context,
+	// so there is no entry and no marker — not even the store's directory.
+	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
+		names, readErr := os.ReadDir(path + ".results")
+		if readErr == nil && len(names) != 0 {
+			t.Fatalf("a late run left %v in the store: the late write refuses itself, it does not land partial", names)
+		}
+	}
+	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
+		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success, no stored result", got)
+	}
+}
+
 // lateHardware is a token that blocks its first answer on a channel the test
 // holds: the operation that signs after the deadline. It returns the exact
 // slice the test names — answer, not a copy — because the assertion is on
@@ -529,18 +674,25 @@ func bytesAreZero(value []byte) bool {
 	return true
 }
 
-// waitUntilZero blocks — bounded — until the late callback's own zeroing has
-// reached the slice: the callback's remaining work after the token's answer is
-// a store's skip or refusal and the zero itself, microseconds, not a guess.
-func waitUntilZero(t *testing.T, value []byte) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !bytesAreZero(value) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the buffer was not zeroed in the callback: %v", value)
-		}
-		time.Sleep(time.Millisecond)
-	}
+// doneWatcher is the test's own runner: it runs the runner the coordinator is
+// built with — the daemon's own admission runner over a real executor — and
+// closes done when the operation's callback returns, after the callback's own
+// last act with its buffer (the late zeroing, or the handoff's transfer under
+// the lock). The executor's timeout returns before the callback does, so done
+// is the callback's completion, not the runner's, and the test's wait on it
+// is the happens-before edge a poll of the buffer's bytes never had: the
+// zeroing the test asserts ran before done closed, in the callback's goroutine.
+type doneWatcher struct {
+	inner Runner
+	done  chan struct{}
+}
+
+func (w *doneWatcher) Run(ctx context.Context, operation func(context.Context) error) error {
+	return w.inner.Run(ctx, func(ctx context.Context) error {
+		err := operation(ctx)
+		close(w.done)
+		return err
+	})
 }
 
 // THE LATE SECRET IS ZEROED IN THE CALLBACK'S OWN GOROUTINE, ON THE EXACT SLICE
@@ -577,13 +729,17 @@ func TestALateSecretBearingOutputIsZeroedInTheCallback(t *testing.T) {
 
 	secret := []byte("the secret the token made")
 	hold := make(chan struct{})
+	var holdOnce sync.Once
+	release := func() { holdOnce.Do(func() { close(hold) }) }
+	t.Cleanup(release)
 	hardware := &lateHardware{hold: hold, answer: secret}
 	recorder := &fakeAudit{}
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true, true, true, true}}
+	done := make(chan struct{})
 	executor := executor.New(1, 30*time.Millisecond)
 	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route},
 		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
-		recorder, admission.NewRunner(gate, executor), hardware, "sha256:policy", nil, time.Now)
+		recorder, &doneWatcher{inner: admission.NewRunner(gate, executor), done: done}, hardware, "sha256:policy", nil, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,10 +756,20 @@ func TestALateSecretBearingOutputIsZeroedInTheCallback(t *testing.T) {
 	if result.Data != nil {
 		t.Fatal("a timed-out operation returned the secret")
 	}
-	// THE LATE RUN HAS ANSWERED: release the token, and wait — bounded — for the
-	// callback's own zeroing of the slice it just handed back.
-	close(hold)
-	waitUntilZero(t, secret)
+	// THE LATE RUN HAS ANSWERED: release the token, and wait for the callback's
+	// own completion — done closes after the callback's last act with its
+	// buffer, the zeroing this test asserts — so the assertion reads the slice
+	// it zeroed with a happens-before edge, not a poll of bytes the other
+	// goroutine is still writing.
+	release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the late callback never returned: its zeroing is its last act")
+	}
+	if !bytesAreZero(secret) {
+		t.Fatalf("the late secret was not zeroed in the callback, on the slice the token handed back: %v", secret)
+	}
 	// NOTHING IS STORED FOR AN OPERATION THE STORE NEVER HOLDS — not even the
 	// store's directory, which a late write that refused itself does not create.
 	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
@@ -636,13 +802,17 @@ func TestALateStoredResultIsStoredIntactOrNotAtAll(t *testing.T) {
 
 	signature := []byte("the verified signature the late token made")
 	hold := make(chan struct{})
+	var holdOnce sync.Once
+	release := func() { holdOnce.Do(func() { close(hold) }) }
+	t.Cleanup(release)
 	hardware := &lateHardware{hold: hold, answer: signature}
 	recorder := &fakeAudit{}
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true, true, true, true}}
+	done := make(chan struct{})
 	executor := executor.New(1, 30*time.Millisecond)
 	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
 		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
-		recorder, admission.NewRunner(gate, executor), hardware, "sha256:policy", nil, time.Now)
+		recorder, &doneWatcher{inner: admission.NewRunner(gate, executor), done: done}, hardware, "sha256:policy", nil, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,10 +828,20 @@ func TestALateStoredResultIsStoredIntactOrNotAtAll(t *testing.T) {
 	if result.Data != nil {
 		t.Fatal("a timed-out operation returned the signature")
 	}
-	// THE LATE RUN HAS ANSWERED: release the token, and wait — bounded — for the
-	// callback's own zeroing of the slice it just handed back.
-	close(hold)
-	waitUntilZero(t, signature)
+	// THE LATE RUN HAS ANSWERED: release the token, and wait for the callback's
+	// own completion — done closes after the callback's last act with its
+	// buffer, the zeroing this test asserts — so the assertion reads the slice
+	// it zeroed with a happens-before edge, not a poll of bytes the other
+	// goroutine is still writing.
+	release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the late callback never returned: its zeroing is its last act")
+	}
+	if !bytesAreZero(signature) {
+		t.Fatalf("the late signature was not zeroed in the callback, on the slice the token handed back: %v", signature)
+	}
 	// NOTHING LANDED: the late write refused itself on the run's ended context,
 	// so there is no entry to be zeroed or partial, and no marker — not even the
 	// store's directory.
@@ -673,6 +853,48 @@ func TestALateStoredResultIsStoredIntactOrNotAtAll(t *testing.T) {
 	}
 	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
 		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success, no stored result", got)
+	}
+}
+
+// THE LATE HANDOFF THAT FINDS THE DRAIN ALREADY RUN LEAVES ITS BUFFER ZEROED,
+// AND THE SLOT EMPTY: the timeout won — Execute drained the slot and answered
+// the caller — and the callback's last act runs after it, with its context
+// still live at its own check: the deadline had not fired when the callback
+// read it, and the lock it takes next is the one the drain already ran. The
+// drain leaves drained standing under that same lock, so the late transfer
+// finds it, hands nothing over, and zeroes the buffer it holds: for a
+// secret-bearing operation the buffer is stored nowhere, and this is its only
+// zeroing. Without the fact the drain leaves, the check the callback ran
+// outside the lock was answered by a drain that had already run, the fill
+// landed in the slot the drain had drained, and the buffer it held — a secret
+// a refused caller never received — stood unzeroed for the slot's life.
+func TestALateHandoffFindsTheDrainAndZeroesItsOwnBuffer(t *testing.T) {
+	handoff := &verifiedResultHandoff{}
+	secret := []byte("the secret the late callback still holds")
+	// THE DRAIN, AS EXECUTE RUNS IT ON THE TIMEOUT: the slot is still empty —
+	// the late callback has not reached its transfer — and the drain stands
+	// drained under the lock: the fact the late transfer is answered by.
+	handoff.mu.Lock()
+	output, _ := handoff.output, handoff.outputType
+	handoff.output, handoff.outputType = nil, ""
+	handoff.drained = true
+	handoff.mu.Unlock()
+	zero(output)
+
+	// THE LATE CALLBACK'S LAST ACT: its context was live at its own check,
+	// before the deadline — the transfer it runs now finds the drain.
+	handOffVerifiedResult(context.Background(), handoff, secret, "application/octet-stream")
+
+	// THE BUFFER DIES WITH THE RUN: zeroed by the callback that owns it, and
+	// the slot holds nothing the drain did not already take.
+	if !bytesAreZero(secret) {
+		t.Fatalf("the late buffer was not zeroed by the callback that found the drain: %v", secret)
+	}
+	handoff.mu.Lock()
+	leaked, leakedType := handoff.output, handoff.outputType
+	handoff.mu.Unlock()
+	if leaked != nil || leakedType != "" {
+		t.Fatalf("the late handoff filled the slot the drain had already drained: %q", leakedType)
 	}
 }
 
@@ -903,6 +1125,11 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 		}
 		if bytes.Contains(file, retainedDataKey) {
 			t.Fatalf("the stored file %q holds the data key's bytes: the store holds the binding facts, never a key", name.Name())
+		}
+		// A []byte field marshals base64 in the entry's JSON: a key stored in
+		// one stands encoded, not raw, so the check runs on the encoding too.
+		if bytes.Contains(file, base64.StdEncoding.EncodeToString(retainedDataKey)) {
+			t.Fatalf("the stored file %q holds the data key, base64: the store holds the binding facts, never a key", name.Name())
 		}
 	}
 }
