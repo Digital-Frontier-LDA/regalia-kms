@@ -503,13 +503,16 @@ type capturedCall struct {
 }
 
 // captureHardware runs the inner hardware and keeps each answer's exact slice,
-// so a test can assert on the bytes the token made after the run.
+// so a test can assert on the bytes the token made after the run. The receiver
+// is a pointer: the coordinator boxes the value it is given in its Hardware
+// field, and a value receiver's appends would stand in the box's copy, never
+// in the variable the test reads.
 type captureHardware struct {
 	inner Hardware
 	calls []capturedCall
 }
 
-func (h captureHardware) Execute(ctx context.Context, route registry.Route, operation, format, contentType string, data, aad []byte) ([]byte, string, error) {
+func (h *captureHardware) Execute(ctx context.Context, route registry.Route, operation, format, contentType string, data, aad []byte) ([]byte, string, error) {
 	output, outputType, err := h.inner.Execute(ctx, route, operation, format, contentType, data, aad)
 	if err == nil && output != nil {
 		h.calls = append(h.calls, capturedCall{operation: operation, output: output})
@@ -694,7 +697,7 @@ func TestAnUnverifiedCosmosSignatureIsNeverStored(t *testing.T) {
 	card := newCosmosCard(t)
 	card.corrupt = true // the card's own answer fails the verification
 	route := cosmosRoute(spkiPin(secp256k1SPKI(card.signer.PubKey())))
-	hardware := captureHardware{inner: card}
+	hardware := &captureHardware{inner: card}
 	recorder := &fakeAudit{}
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
 	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: route}, engine, recorder,
@@ -839,6 +842,11 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 		t.Fatal("the store was never asked: the seal's result is the store's content")
 	}
 	retainedResult := append([]byte(nil), result.Data...)
+	// THE PAYLOAD DIGEST STANDS IN THE MATCH KEY, AND IT IS FRAMED FROM THE
+	// SEAL BUFFERS THE HANDLER ZEROES: retain it before the zeroing, the way
+	// the write retained it — a digest computed after the zeroing would key
+	// a different entry.
+	payloadDigest := sha256.Sum256(approvalPayload(request))
 
 	// THE HANDLER ZEROES THE REQUEST'S BUFFERS AND THE RESPONSE'S, AFTER THE
 	// WRITE: zero them now, the way handler.go does in its defers — and the
@@ -862,7 +870,6 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 	// file stands on its own bytes. The marker's content type is the request's
 	// context (the match key's fact), not the served output type — the seal
 	// request carries none, so it stands as the data key's.
-	payloadDigest := sha256.Sum256(approvalPayload(request))
 	match := policy.ResultStoreEntry{
 		ResultStoreMarker: policy.ResultStoreMarker{
 			ObjectID: request.ObjectID, Operation: "seal-envelope", Principal: request.Principal,
