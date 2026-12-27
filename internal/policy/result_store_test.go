@@ -1004,3 +1004,38 @@ func TestTheReadRefusesAJournalWithASecondLink(t *testing.T) {
 		t.Fatalf("the read beside a journal with a second link was not refused: %v", err)
 	}
 }
+
+// A JOURNAL CREATED HERE IS NEVER ADOPTED AFTER ANOTHER STATE WROTE IT: between
+// the creation and the creator's lock, a second state opens the new journal as
+// an existing one, reserves and closes. The creator must not return with the
+// empty history it holds — its maps would grant the nonce the other state
+// spent and its next append would repeat the sequence. It opens again through
+// the locked replay, and the spent nonce is refused.
+func TestACreatedJournalWrittenBeforeItsLockIsReplayed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	spent := reservation("nonce_000000000001", "2026-09-03", 600, 1_000)
+	original := afterJournalCreated
+	afterJournalCreated = func() {
+		afterJournalCreated = func() {}
+		other, err := OpenFileState(path)
+		if err != nil {
+			t.Errorf("the second state could not open the new journal: %v", err)
+			return
+		}
+		if err := other.Reserve(context.Background(), spent); err != nil {
+			t.Errorf("the second state could not reserve: %v", err)
+		}
+		if err := other.Close(); err != nil {
+			t.Errorf("the second state could not close: %v", err)
+		}
+	}
+	t.Cleanup(func() { afterJournalCreated = original })
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	if err := state.Reserve(context.Background(), spent); !errors.Is(err, ErrReplay) {
+		t.Fatalf("the creator granted a nonce another state spent before its lock: %v", err)
+	}
+}

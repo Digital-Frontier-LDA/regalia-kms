@@ -254,6 +254,12 @@ func VerifyState(path string) (StateSummary, error) {
 }
 
 func OpenFileState(path string) (*FileState, error) {
+	return openFileState(path, true)
+}
+
+// openFileState is OpenFileState; retry allows one more open through the locked replay when a
+// journal this open created was written by another state before this one could lock it.
+func openFileState(path string, retry bool) (*FileState, error) {
 	state := &FileState{lastHash: stateGenesisHash, nonces: make(map[string]struct{}), totals: make(map[string]uint64), sequences: make(map[string]uint64)}
 	// FAULT INJECTION CLASS (#334) [state.OpenFileState/read-state]: `err != nil` is covered --
 	// without it a journal that is not a hash chain OPENS FOR WRITING, every nonce it recorded
@@ -347,6 +353,32 @@ func OpenFileState(path string) (*FileState, error) {
 		return nil, fmt.Errorf("open policy state: %w", err)
 	}
 	file := os.NewFile(uintptr(descriptor), path)
+	if lock == nil {
+		afterJournalCreated()
+	}
+	// A JOURNAL THIS OPEN CREATED IS LOCKED AT ONCE, AND MUST STILL BE EMPTY. O_EXCL proves the
+	// file was new when it was made, not that this open is its first writer: another state that
+	// opened it as an existing journal may have locked it, reserved and closed in between. Its
+	// history was never read here, so a journal that is no longer empty is opened again through
+	// the locked replay, once; never adopted with the empty maps this open holds.
+	if lock == nil {
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("policy state is already open by another process: %w", err)
+		}
+		var created unix.Stat_t
+		if err := unix.Fstat(int(file.Fd()), &created); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("stat policy state: %w", err)
+		}
+		if created.Size != 0 {
+			file.Close()
+			if !retry {
+				return nil, errors.New("policy state journal was written by another state while this one created it")
+			}
+			return openFileState(path, false)
+		}
+	}
 	// FAULT INJECTION CLASS (#334) [state.OpenFileState/stat-journal]: §17 unreachable -- fstat
 	// on a descriptor OpenFile just returned does not fail portably. Unlike the load.go twin,
 	// this branch is already SPLIT from the mode refusal below, so the reachable half has its
@@ -370,16 +402,13 @@ func OpenFileState(path string) (*FileState, error) {
 	// instead of a silent double-spend. The active/passive lease governs SITES; this governs one
 	// journal, which is a different question and needs its own answer.
 	// The lock was taken before the read when the journal stood; the descriptor written to must
-	// then be the very file that was locked and read. A journal created above is locked here,
-	// before anything is written to it.
+	// then be the very file that was locked and read. A journal created above was locked when it
+	// was created, and proved still empty.
 	if lock != nil {
 		if err := sameFile(lock, file); err != nil {
 			file.Close()
 			return nil, err
 		}
-	} else if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("policy state is already open by another process: %w", err)
 	}
 
 	state.path = path
@@ -766,3 +795,8 @@ func (state *FileState) readJournal() ([]stateEvent, error) {
 	}
 	return readStateFile(file)
 }
+
+// afterJournalCreated runs between a journal's creation and its lock. Production runs nothing
+// there; a test replaces it, restored with t.Cleanup, to let another state open the new journal,
+// reserve and close in that window.
+var afterJournalCreated = func() {}
