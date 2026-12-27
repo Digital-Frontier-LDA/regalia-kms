@@ -66,7 +66,8 @@ type FileState struct {
 	path               string
 	// directory is the journal's own directory, opened once at OpenFileState and held for the
 	// state's life: the journal is opened relative to it, and the result store works only
-	// through it — the journal's name is never resolved again, so a directory moved, replaced
+	// through it — nothing is placed or read through the journal's name again (the store's path
+	// rule still reads the name, and can refuse on it, never redirect), so a directory moved, replaced
 	// or shown elsewhere after the open does not move the store. lock is the descriptor the
 	// exclusive lock was taken on before the first read, when the journal already stood.
 	directory *os.File
@@ -777,7 +778,7 @@ func (state *FileState) RequireAcknowledged(sequence uint64, hash string) error 
 }
 
 // readJournal reads the journal this state holds, through its held directory and without
-// following a link: the name is not resolved again while the state runs. A state built without
+// following a link: nothing is read through the name while the state runs. A state built without
 // a directory (a white-box fixture) reads by its path.
 func (state *FileState) readJournal() ([]stateEvent, error) {
 	if state.directory == nil {

@@ -1039,3 +1039,35 @@ func TestACreatedJournalWrittenBeforeItsLockIsReplayed(t *testing.T) {
 		t.Fatalf("the creator granted a nonce another state spent before its lock: %v", err)
 	}
 }
+
+// A STORE PATH THE WRITE WOULD REFUSE IS REFUSED BEFORE THE STORE IS ENABLED: a
+// journal reached through a symlinked directory opens (the journal itself is
+// not a link), but every store write would refuse it after its spend had
+// committed. The daemon asks first, and stops its start on the answer.
+func TestTheStorePathIsCheckedBeforeTheStoreIsEnabled(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"B", "B/sub"} {
+		if err := os.Mkdir(base+"/"+name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(base+"/B/sub", base+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	linked, err := OpenFileState(base + "/link/policy-state.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = linked.Close() })
+	if err := linked.CheckResultStorePath(); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("a journal path through a symlinked directory passed the store's startup check: %v", err)
+	}
+	plain, err := OpenFileState(base + "/B/policy-state.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = plain.Close() })
+	if err := plain.CheckResultStorePath(); err != nil {
+		t.Fatalf("a plain journal path failed the store's startup check: %v", err)
+	}
+}

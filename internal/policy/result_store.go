@@ -420,11 +420,9 @@ func (state *FileState) openResultStoreDirectoryAt(create bool) (*os.File, *os.F
 		return nil, nil, fmt.Errorf("open result store parent: %w", err)
 	}
 	parent := os.NewFile(uintptr(parentDescriptor), parentName)
-	// THE OPENED PARENT HOLDS THE JOURNAL THIS STATE HAS LOCKED: the name the
-	// journal stands under in the opened parent, read without following a
-	// link, must be the very file this state opened — same device, same inode.
-	// A path changed between the check above and the open lands on a parent
-	// that does not hold the locked journal, and the store is refused there.
+	// THE HELD DIRECTORY STILL HOLDS THE JOURNAL THIS STATE HAS LOCKED, AS ITS ONLY LINK: its
+	// entry for the journal's name, read without following a link, must be the very file this
+	// state opened — same device, same inode — or the store is refused.
 	if err := holdsJournal(parent, base, state.file); err != nil {
 		parent.Close()
 		return nil, nil, err
@@ -736,4 +734,12 @@ func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
 		return nil, errors.New("the result store file must be a regular file with group and other permission bits clear")
 	}
 	return io.ReadAll(file)
+}
+
+// CheckResultStorePath refuses, before the store is enabled, a journal path the store's write
+// would refuse at every write: not absolute, not clean, or with a symlink in any part. The
+// daemon calls it at startup, so a configuration the store does not serve stops the start
+// instead of letting each verified result commit its spend and then be refused.
+func (state *FileState) CheckResultStorePath() error {
+	return checkResultStoreJournalPath(state.path)
 }

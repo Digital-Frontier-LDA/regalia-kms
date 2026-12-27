@@ -473,6 +473,11 @@ func run() error {
 			// disk, under one lock, and a lost disk loses them together. The write is a
 			// required durability step: a failure or an ambiguous one refuses the
 			// operation with the result zeroed (the design's P16).
+			// A PATH THE STORE WOULD REFUSE IS REFUSED HERE, AT STARTUP: otherwise every
+			// verified result would commit its spend and then be refused at its write.
+			if err := policyState.CheckResultStorePath(); err != nil {
+				return fmt.Errorf("policy_state_path: %w", err)
+			}
 			coordinator.SetResultStore(policyState)
 		}
 		if admissionGate != nil && policyEngine != nil {

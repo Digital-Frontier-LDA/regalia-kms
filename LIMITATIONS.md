@@ -761,7 +761,7 @@ Still missing for the whole profile:
   match key (object, operation, principal, nonce, payload digest, sequence, purpose, environment, content type;
   the seal's nonce and ciphertext for `seal-envelope`; the wrap's envelope AAD; and the reservation's `ExpiresAt`,
   which is the entry's validity bound), with the reservation's fencing epoch and the state epoch its lease named
-  at the commit, under the journal's lock and the high-water sidecar's durability discipline (a temporary file, an
+  at the commit, under the journal's lock and with its own durability discipline (a temporary file, an
   fsync, a rename, an fsync of the directory): the created marker — durable, non-secret, the entry's key facts,
   nothing of the result, retained past the entry's collection: the entry's own write proceeds only once
   the marker stands, and both survive the refusal that withholds the answer and the daemon's restart.
@@ -781,7 +781,15 @@ Still missing for the whole profile:
   its marker; collection comes with the shared-state form); and it is single-node only (the three-node
   form sits in the shared state, next to the reservations). Until the release and the void are built,
   a refused answer is recovered the old way: a fresh request, or the operator's
-  sequence re-anchor;
+  sequence re-anchor. Where the store stands: the policy journal's own directory, opened once at startup
+  and held for the process's life — the journal is opened in it without following a link, locked before
+  its first read, and every store write and read goes through that held directory, never through the
+  journal's name. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
+  clean, or has a symlink in any part, and the store refuses a journal with more than one link. Not
+  covered, all of them needing the host's root: a mount or bind mount laid over the state directory while
+  the daemon runs, or a second view of it (the lock on the journal's inode still refuses a second
+  writer); a state directory moved between two starts (a later start finds the store by the name again);
+  and the high-water sidecar, which is still opened by its name;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.
