@@ -24,8 +24,9 @@ import (
 )
 
 // drillStateEpoch is the state epoch the drill's engine stamps into a reservation
-// at its commit: the source answers it once — the engine's read — and a
-// different epoch after, the one a read at the store's write would take.
+// at the read immediately before its commit: the source answers it once — the
+// engine's read — and a different epoch after, the one a read at the store's
+// write would take.
 const drillStateEpoch = int64(42)
 
 // storeDrillEngine is a real policy engine over a real FileState journal, admitting

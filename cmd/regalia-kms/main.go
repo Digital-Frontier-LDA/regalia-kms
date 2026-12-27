@@ -482,13 +482,14 @@ func run() error {
 		}
 		if admissionGate != nil && policyEngine != nil {
 			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
-			// engine captures it at the reservation's commit, beside the fencing epoch,
-			// from this source — never read at the store's write, where a lease that
-			// lapsed mid-run would stamp zero and one that renewed would stamp the new
-			// epoch, both at the wrong moment for an entry that records the facts of the
-			// commit. The source reads the same lease facts the state gate judges —
-			// leaseFacts, the gate's own Check — and an unadmitted status carries no
-			// lease state: zero, the way a node without operational state stamps.
+			// engine captures it at the read immediately before the reservation's
+			// commit, beside the fencing epoch, from this source — never read at the
+			// store's write, where a lease that lapsed mid-run would stamp zero and
+			// one that renewed would stamp the new epoch, both at the wrong moment
+			// for an entry that records the facts of the commit. The source reads
+			// the same lease facts the state gate judges — leaseFacts, the gate's
+			// own Check — and an unadmitted status carries no lease state: zero,
+			// the way a node without operational state stamps.
 			policyEngine.SetStateEpochSource(func(ctx context.Context) int64 {
 				facts := leaseFacts(admissionGate.Check(ctx))
 				if !facts.Admitted {

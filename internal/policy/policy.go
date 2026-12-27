@@ -178,14 +178,16 @@ type Reservation struct {
 	// journals did or every existing journal stops verifying at the next open — the
 	// RBACDigest lesson, applied at the field's birth rather than after the breakage.
 	Epoch uint64 `json:"epoch,omitempty"`
-	// StateEpoch is the operational-state state epoch the serving lease named when this
-	// reservation committed: the state fact beside the fencing Epoch above, sampled from
-	// the per-reservation read (SetStateEpochSource) under the state's commit lock — a
-	// lease can advance while the reservation waits for that lock, and the lease's
-	// answer at the commit is the one the event records — never read at the result
-	// store's write, which runs after the token and must not stamp the lease's epoch at
-	// the wrong moment. A node without operational state, or an unadmitted lease, stamps
-	// 0, and omitempty keeps its events marshalling exactly as they did before the field.
+	// StateEpoch is the operational-state state epoch the serving lease named when read
+	// immediately before this reservation's commit: the state fact beside the fencing
+	// Epoch above, taken from the engine's per-reservation read (SetStateEpochSource) —
+	// never read at the result store's write, which runs after the token and must not
+	// stamp the lease's epoch at the wrong moment. A lease that advances while the
+	// reservation waits for the state's lock leaves the entry with the older epoch, and
+	// it fails closed: a release requires the entry's epochs to equal the node's live
+	// ones, so such an entry is never released and recovers by the void. A node without
+	// operational state, or an unadmitted lease, stamps 0, and omitempty keeps its
+	// events marshalling exactly as they did before the field.
 	StateEpoch int64             `json:"state_epoch,omitempty"`
 	Principal  string            `json:"principal"`
 	Nonce      string            `json:"nonce"`
@@ -211,17 +213,6 @@ type State interface {
 	// Reserve atomically consumes the nonce and quota before hardware use. It
 	// must durably commit before returning nil.
 	Reserve(context.Context, Reservation) error
-}
-
-// stateEpochState is a State whose commit is behind its own lock, and which can
-// therefore sample the serving lease's state epoch under that lock, at the
-// commit: the epoch the committed event carries is the one the lease names at
-// the commit, returned beside it (ReserveWithStateEpoch). A lease can advance
-// while a reservation waits for the lock, and the read before the call would
-// commit the older one. A state without this capability keeps that earlier
-// read: once, before its Reserve, as close to its commit as its own API allows.
-type stateEpochState interface {
-	ReserveWithStateEpoch(context.Context, Reservation, func(context.Context) int64) (int64, error)
 }
 
 type readyState interface {
@@ -255,10 +246,7 @@ type Engine struct {
 	// the same lease facts the state gate judges (cmd/regalia-kms), and a value read at
 	// the result store's write would stamp the lease's epoch at the wrong moment — zero
 	// where the lease lapsed mid-run (the refusal the store exists to recover) and the
-	// new one where it renewed under a higher epoch. When the state's commit is behind
-	// its own lock (stateEpochState), the read runs under that lock, at the commit;
-	// otherwise it runs once, just before the state's Reserve. Nil means no
-	// operational state.
+	// new one where it renewed under a higher epoch. Nil means no operational state.
 	stateEpochSource func(context.Context) int64
 	// quotaRejections counts limit-exceeded decisions only: it is the operator's
 	// "a workload hit its cap" signal, and counting any other denial class would
@@ -502,27 +490,14 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 		PolicyID: policy.policy.ID, ObjectID: request.ObjectID, Principal: request.Principal,
 		Nonce: request.Nonce, UTCDate: now.Format(utcDateLayout), Amounts: amounts,
 		Epoch:       engine.currentEpoch(),
+		StateEpoch:  engine.currentStateEpoch(ctx),
 		Sequence:    sequence,
 		SequenceKey: sequenceKey,
 		DailyCaps:   cloneAmounts(policy.dailyCaps()),
 		Purpose:     request.Purpose, Environment: request.Environment, PayloadSHA256: request.PayloadSHA256,
 		Approvers: request.VerifiedApprovers, ExpiresAt: request.ExpiresAt,
 	}
-	var err error
-	if sampler, ok := engine.state.(stateEpochState); ok {
-		// THE COMMIT IS BEHIND THE STATE'S OWN LOCK: the source is sampled under it, at
-		// the commit, and the fact the event carries is returned to stand in the
-		// decision — the reservation the allow stands on carries the committed epoch.
-		var stamped int64
-		stamped, err = sampler.ReserveWithStateEpoch(ctx, reservation, engine.currentStateEpoch)
-		reservation.StateEpoch = stamped
-	} else {
-		// A state whose commit is not behind an in-process lock keeps the read from just
-		// before its commit: once, here, as close to it as that state's API allows.
-		reservation.StateEpoch = engine.currentStateEpoch(ctx)
-		err = engine.state.Reserve(ctx, reservation)
-	}
-	if err != nil {
+	if err := engine.state.Reserve(ctx, reservation); err != nil {
 		switch {
 		case errors.Is(err, ErrReplay):
 			return Decision{Code: CodeReplay, PolicyID: policy.policy.ID, Rule: "replay"}
@@ -552,9 +527,9 @@ func (engine *Engine) SetEpochSource(source func() uint64) {
 
 // SetStateEpochSource binds the source of the state epoch the engine stamps into every
 // reservation beside its fencing epoch (the design's state-epoch fact, captured at the
-// reservation's commit, not at the result store's write). It is set after construction,
-// as the fencing epoch's source is, and an unadmitted lease stamps 0, the way an
-// unheld lease stamps fencing epoch 0.
+// read immediately before the reservation's commit, not at the result store's write).
+// It is set after construction, as the fencing epoch's source is, and an unadmitted
+// lease stamps 0, the way an unheld lease stamps fencing epoch 0.
 func (engine *Engine) SetStateEpochSource(source func(context.Context) int64) {
 	engine.stateEpochSource = source
 }

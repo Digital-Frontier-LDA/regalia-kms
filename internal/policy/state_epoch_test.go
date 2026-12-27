@@ -331,7 +331,7 @@ func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
 		t.Fatalf("the fixture reservation was refused: %+v", decision)
 	}
 	if decision.Reservation.StateEpoch != 42 {
-		t.Fatalf("the reservation's state epoch = %d, want the source's answer at the commit (42) — a read at the store's write would take the later answer (43)", decision.Reservation.StateEpoch)
+		t.Fatalf("the reservation's state epoch = %d, want the source's answer at the read before the commit (42) — a read at the store's write would take the later answer (43)", decision.Reservation.StateEpoch)
 	}
 	if reads != 1 {
 		t.Fatalf("the source was read %d times, want once — at the reservation; the store's write has no read of its own", reads)
@@ -347,13 +347,19 @@ func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
 	}
 }
 
-// THE STATE EPOCH IS THE LEASE'S AT THE COMMIT, NOT AT THE READ BEFORE THE LOCK: the
-// serving lease can advance while a reservation waits for the state's lock, and an epoch
-// read before the lock would commit the older one — the journal event, the decision's
-// reservation and the stored entry would all record a fact the lease no longer names. The
-// state samples its source under the lock, at the commit, and the fact it commits is the
-// one every record carries.
-func TestTheStateEpochIsSampledAtTheCommit(t *testing.T) {
+// THE STATE EPOCH IS THE LEASE'S AT THE READ IMMEDIATELY BEFORE THE COMMIT, NOT UNDER
+// THE COMMIT'S LOCK: the source answers 42 at the read, and moves to 43 while the
+// reservation waits for the state's lock. 42 — the read's fact — is what the committed
+// journal event, the decision's reservation and the stored entry all carry: the same
+// value everywhere, never a mix with the lease's later answer. The source is asked
+// exactly once per reservation, and the hook — which fires between the reservation's
+// checks and the lock — pins where that call runs: a source still to be asked by the
+// time the hook fires would be asked under the lock the very next line takes, and the
+// read before the lock is the one the reservation commits. A lease that advances in
+// the wait leaves the entry with the older epoch, and it fails closed — a release
+// requires the entry's epochs to equal the node's live ones, so such an entry is never
+// released and recovers by the void.
+func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -366,22 +372,28 @@ func TestTheStateEpochIsSampledAtTheCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// THE LEASE: its state epoch, as the serving lease names it. 42 while the
-	// reservation stands before the state's lock, 43 by the time the commit runs.
+	// THE LEASE: its state epoch, as the serving lease names it. 42 at the read, 43 by
+	// the time the reservation waits for the commit's lock.
 	var sourceMu sync.Mutex
+	sourceCalls := 0
 	epoch := int64(42)
 	engine.SetStateEpochSource(func(context.Context) int64 {
 		sourceMu.Lock()
 		defer sourceMu.Unlock()
+		sourceCalls++
 		return epoch
 	})
-	// The hook stands between the reservation's checks and the lock, so by the time it
-	// answers, a read before the lock (if one ran) is done, and the source can move to
-	// the newer epoch with the commit still waiting for the lock.
+	// The hook fires between the reservation's checks and the state's lock. By the time
+	// it answers, a read before the lock (if one ran) is done — a source still to be
+	// asked here would be asked under the lock the very next line takes.
+	sourceAskedBeforeHook := false
 	reached := make(chan struct{})
 	reachedOnce := false
 	original := beforeReserveLock
 	beforeReserveLock = func() {
+		sourceMu.Lock()
+		sourceAskedBeforeHook = sourceCalls > 0
+		sourceMu.Unlock()
 		if !reachedOnce {
 			reachedOnce = true
 			close(reached)
@@ -402,7 +414,7 @@ func TestTheStateEpochIsSampledAtTheCommit(t *testing.T) {
 		state.mu.Unlock()
 		t.Fatal("the reservation never reached the state's lock")
 	}
-	// The lease advances while the commit waits for the lock.
+	// The lease advances while the reservation waits for the lock.
 	sourceMu.Lock()
 	epoch = 43
 	sourceMu.Unlock()
@@ -411,18 +423,26 @@ func TestTheStateEpochIsSampledAtTheCommit(t *testing.T) {
 	if !decision.Allowed {
 		t.Fatalf("the reservation was refused while the lease admitted it: %+v", decision)
 	}
-	if decision.Reservation.StateEpoch != 43 {
-		t.Fatalf("the decision's reservation carries state epoch %d, want the lease's at the commit (43) — 42 is the read before the lock", decision.Reservation.StateEpoch)
+	sourceMu.Lock()
+	if sourceCalls != 1 {
+		t.Fatalf("the source was read %d times, want once — at the read before the commit, never at the store's write", sourceCalls)
+	}
+	if !sourceAskedBeforeHook {
+		t.Fatal("the source was read after the reservation reached the state's lock — the read runs before the commit's lock is asked, so nothing the source does runs under it")
+	}
+	sourceMu.Unlock()
+	if decision.Reservation.StateEpoch != 42 {
+		t.Fatalf("the decision's reservation carries state epoch %d, want the read's fact (42) — the lease moved to 43 while the reservation waited for the lock", decision.Reservation.StateEpoch)
 	}
 	events, err := readState(state.path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || events[0].Reservation.StateEpoch != 43 {
-		t.Fatalf("the committed journal event carries state epoch %v, want the lease's at the commit (43) — 42 is the read before the lock", events)
+	if len(events) != 1 || events[0].Reservation.StateEpoch != 42 {
+		t.Fatalf("the committed journal event carries state epoch %v, want the read's fact (42) — the same value everywhere, never a mix", events)
 	}
 	// And the entry that stands beside it: the store takes the epoch from the
-	// decision's reservation, so it carries the commit's fact too.
+	// decision's reservation, so it carries the read's fact too.
 	entry := storeEntryFixture()
 	entry.StateEpoch = decision.Reservation.StateEpoch
 	if err := state.StoreResult(context.Background(), entry); err != nil {
@@ -432,7 +452,19 @@ func TestTheStateEpochIsSampledAtTheCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.StateEpoch != 43 {
-		t.Fatalf("the stored entry carries state epoch %d, want the lease's at the commit (43) — 42 is the read before the lock", stored.StateEpoch)
+	if stored.StateEpoch != 42 {
+		t.Fatalf("the stored entry carries state epoch %d, want the read's fact (42) — the same value everywhere, never a mix", stored.StateEpoch)
+	}
+	// Once PER reservation: the next reservation asks again, and carries the lease's
+	// fact at its own read — 43, the value the lease has since the wait.
+	request.Nonce = "nonce_000000000002"
+	if decision := engine.Evaluate(context.Background(), request); !decision.Allowed || decision.Reservation.StateEpoch != 43 {
+		t.Fatalf("the second reservation carried state epoch %d, want the lease's fact at its read (43): %+v", decision.Reservation.StateEpoch, decision)
+	}
+	sourceMu.Lock()
+	callsForTwo := sourceCalls
+	sourceMu.Unlock()
+	if callsForTwo != 2 {
+		t.Fatalf("the source was read %d times for two reservations, want one read each", callsForTwo)
 	}
 }

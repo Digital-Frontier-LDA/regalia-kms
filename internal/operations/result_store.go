@@ -128,8 +128,9 @@ type resultSealFacts struct {
 // the entry already durable, and that is what makes the recovery of a refused
 // answer possible. The entry records the two epoch facts in force at the
 // commit — the reservation's fencing epoch, and the state epoch the serving
-// lease named at that same commit, stamped into the reservation beside it by
-// the policy engine at the reservation — beside the reservation's match key
+// lease named at the read immediately before the commit, stamped into the
+// reservation beside it by the policy engine at the reservation — beside the
+// reservation's match key
 // and its expiry, and with it the created marker, which outlives the entry's
 // collection.
 //
@@ -200,12 +201,12 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 			ExpiresAt: request.Context.ExpiresAt,
 		},
 		FencingEpoch: reservation.Epoch,
-		// THE STATE EPOCH IS THE RESERVATION'S, CAPTURED AT ITS COMMIT: the engine
-		// stamped it into the reservation beside the fencing epoch, from the same lease
-		// facts the state gate judges — never read here, at the write, where a lease
-		// that lapsed mid-run would stamp zero and one that renewed would stamp the new
-		// epoch, both at the wrong moment for an entry that records the facts of the
-		// commit.
+		// THE STATE EPOCH IS THE RESERVATION'S, CAPTURED AT THE READ IMMEDIATELY BEFORE
+		// ITS COMMIT: the engine stamped it into the reservation beside the fencing
+		// epoch, from the same lease facts the state gate judges — never read here,
+		// at the write, where a lease that lapsed mid-run would stamp zero and one
+		// that renewed would stamp the new epoch, both at the wrong moment for an
+		// entry that records the facts of the commit.
 		StateEpoch: reservation.StateEpoch,
 		Result:     append([]byte(nil), output...), ResultContentType: outputType,
 	}

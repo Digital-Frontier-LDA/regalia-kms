@@ -425,25 +425,7 @@ func openFileState(path string, retry bool) (*FileState, error) {
 // after the engine's read of the reservation's epochs, before the commit the lock guards.
 var beforeReserveLock = func() {}
 
-// ReserveWithStateEpoch is Reserve with the reservation's state epoch sampled under the
-// state's lock: the source is asked while the lock is held, at the commit, and its answer
-// — the fact the committed journal event carries — is returned beside the outcome, so the
-// caller's decision can stand on exactly the facts that were committed. A lease can
-// advance while a reservation waits for the lock, and an epoch read before the lock would
-// commit the older one.
-func (state *FileState) ReserveWithStateEpoch(ctx context.Context, reservation Reservation, stateEpoch func(context.Context) int64) (int64, error) {
-	var stamped int64
-	if err := state.reserve(ctx, reservation, stateEpoch, &stamped); err != nil {
-		return 0, err
-	}
-	return stamped, nil
-}
-
 func (state *FileState) Reserve(ctx context.Context, reservation Reservation) error {
-	return state.reserve(ctx, reservation, nil, nil)
-}
-
-func (state *FileState) reserve(ctx context.Context, reservation Reservation, stateEpoch func(context.Context) int64, stamped *int64) error {
 	if err := validateReservation(reservation); err != nil {
 		return err
 	}
@@ -496,15 +478,6 @@ func (state *FileState) reserve(ctx context.Context, reservation Reservation, st
 		cap := reservation.DailyCaps[denom]
 		if cap == 0 || amount > cap || current > cap-amount {
 			return ErrLimit
-		}
-	}
-	// THE STATE EPOCH IS THE LEASE'S AT THE COMMIT: sampled under the lock, as close to
-	// the commit as the state allows — a lease that advanced while this reservation
-	// waited for the lock is named here, not at the read before the lock.
-	if stateEpoch != nil {
-		reservation.StateEpoch = stateEpoch(ctx)
-		if stamped != nil {
-			*stamped = reservation.StateEpoch
 		}
 	}
 	event := stateEvent{Sequence: state.sequence + 1, Reservation: reservation, PreviousHash: state.lastHash}
