@@ -495,50 +495,77 @@ func TestASwappedParentIsNotTheParentTheWriteSyncs(t *testing.T) {
 	}
 }
 
-// THE STORE STANDS BESIDE THE JOURNAL THE FILESYSTEM OPENS, NOT BESIDE A
-// LEXICALLY CLEANED NAME: a journal path whose symlink precedes a ".." resolves
-// through the symlink first, so A/link/../journal with A/link pointing to
-// B/sub is B/journal. A writer that cleaned the path to A/journal would write
-// the store under A, where the journal's own reader never looks. The path is
-// built by string, never by filepath.Join, which would clean the ".." away.
-func TestTheStoreStandsBesideTheJournalTheFilesystemOpens(t *testing.T) {
+// THE STORE WRITES ONLY BESIDE A JOURNAL WHOSE PATH IT CAN PIN: a path that is
+// relative, not clean, or has a symlink in any part could name one file to the
+// journal and another place to the store — a lexically cleaned parent, a final
+// symlink to a journal on another disk. Each case is refused with a plain
+// error, before anything is created.
+func TestTheStoreRefusesAJournalPathItCannotPin(t *testing.T) {
 	base := t.TempDir()
 	for _, name := range []string{"A", "B", "B/sub"} {
 		if err := os.Mkdir(base+"/"+name, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(base+"/B/policy-state.jsonl", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(base+"/B/sub", base+"/A/link"); err != nil {
 		t.Fatal(err)
 	}
-	journal := base + "/A/link/../policy-state.jsonl"
-	state, err := OpenFileState(journal)
+	if err := os.Symlink(base+"/B/policy-state.jsonl", base+"/A/policy-state.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, path, want string
+	}{
+		{"relative", "A/policy-state.jsonl", "not absolute"},
+		{"not clean", base + "/B/sub/../policy-state.jsonl", "not clean"},
+		{"a symlink before a dot-dot", base + "/A/link/../policy-state.jsonl", "not clean"},
+		{"a symlinked directory", base + "/A/link/policy-state.jsonl", "symlink"},
+		{"a symlinked journal", base + "/A/policy-state.jsonl", "symlink"},
+	} {
+		err := checkResultStoreJournalPath(test.path)
+		if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: %q was not refused as %q: %v", test.name, test.path, test.want, err)
+		}
+	}
+	if err := checkResultStoreJournalPath(base + "/B/policy-state.jsonl"); err != nil {
+		t.Fatalf("a plain absolute journal path was refused: %v", err)
+	}
+}
+
+// A JOURNAL REACHED THROUGH A FINAL SYMLINK WRITES NOTHING: the journal opens
+// the file on B, and a store written beside the link would stand on A — on
+// another disk, where losing A alone would leave a committed spend on B with
+// no recovery file. The write is refused, and no store directory is made on
+// either side.
+func TestASymlinkedJournalWritesNoStore(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"A", "B"} {
+		if err := os.Mkdir(base+"/"+name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(base+"/B/policy-state.jsonl", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base+"/B/policy-state.jsonl", base+"/A/policy-state.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := OpenFileState(base + "/A/policy-state.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := storeEntryFixture()
-	if err := state.StoreResult(context.Background(), entry); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { _ = state.Close() })
+	err = state.StoreResult(context.Background(), storeEntryFixture())
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("the write beside a symlinked journal was not refused: %v", err)
 	}
-	if _, err := state.ReadResultStoreEntry(entry); err != nil {
-		t.Fatalf("the write's entry is not where the journal's reader looks: %v", err)
-	}
-	if _, err := os.Stat(base + "/B/policy-state.jsonl.results"); err != nil {
-		t.Fatalf("the store is not beside the journal the filesystem opened (B): %v", err)
-	}
-	if _, err := os.Stat(base + "/A/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the store stands under the lexically cleaned parent (A), where no reader looks: %v", err)
-	}
-	if err := state.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := OpenFileState(journal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = reopened.Close() })
-	if _, err := reopened.ReadResultStoreEntry(entry); err != nil {
-		t.Fatalf("the entry is not found after a reopen of the journal: %v", err)
+	for _, side := range []string{"A", "B"} {
+		if _, err := os.Stat(base + "/" + side + "/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the refused write left a store directory under %s: %v", side, err)
+		}
 	}
 }
 

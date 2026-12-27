@@ -394,6 +394,9 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 // cleaned parent could name a different directory from the one the journal
 // stands in. The split keeps the prefix byte for byte.
 func (state *FileState) openResultStoreDirectory() (*os.File, *os.File, error) {
+	if err := checkResultStoreJournalPath(state.path); err != nil {
+		return nil, nil, err
+	}
 	parentName, base := splitJournalPath(state.path)
 	name := base + resultStoreSuffix
 	parentDescriptor, err := unix.Open(parentName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -415,7 +418,56 @@ func (state *FileState) openResultStoreDirectory() (*os.File, *os.File, error) {
 		parent.Close()
 		return nil, nil, err
 	}
+	// THE STORE IS ON THE JOURNAL'S DISK: the directory's device must be the
+	// journal file's own, so losing one disk never loses the store while the
+	// spend it recovers stands (a store directory that is a mount point of
+	// another filesystem is refused here).
+	if err := sameDevice(directory, state.file); err != nil {
+		directory.Close()
+		parent.Close()
+		return nil, nil, err
+	}
 	return directory, parent, nil
+}
+
+// checkResultStoreJournalPath takes the path cases away instead of resolving
+// them: the store writes only beside a journal whose path is absolute,
+// already clean, and has no symlink in any part, so the name the journal was
+// opened by, the name the store is written under and the file the filesystem
+// opens are one and the same. Anything else is refused with a plain error,
+// and the write is a known failure: nothing written.
+func checkResultStoreJournalPath(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("the result store refuses a journal path that is not absolute: %q", path)
+	}
+	if filepath.Clean(path) != path {
+		return fmt.Errorf("the result store refuses a journal path that is not clean: %q", path)
+	}
+	for prefix := path; prefix != "/"; prefix = filepath.Dir(prefix) {
+		info, err := os.Lstat(prefix)
+		if err != nil {
+			return fmt.Errorf("the result store cannot check the journal path %q: %w", prefix, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("the result store refuses a journal path with a symlink in it: %q", prefix)
+		}
+	}
+	return nil
+}
+
+// sameDevice refuses two open files on different devices.
+func sameDevice(first, second *os.File) error {
+	var firstStat, secondStat unix.Stat_t
+	if err := unix.Fstat(int(first.Fd()), &firstStat); err != nil {
+		return fmt.Errorf("stat result store: %w", err)
+	}
+	if err := unix.Fstat(int(second.Fd()), &secondStat); err != nil {
+		return fmt.Errorf("stat policy journal: %w", err)
+	}
+	if firstStat.Dev != secondStat.Dev {
+		return errors.New("the result store must be on the policy journal's own disk")
+	}
+	return nil
 }
 
 // openResultStoreDirectoryForRead returns an open, validated descriptor on the
