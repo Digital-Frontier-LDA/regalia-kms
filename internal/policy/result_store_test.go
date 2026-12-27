@@ -495,6 +495,53 @@ func TestASwappedParentIsNotTheParentTheWriteSyncs(t *testing.T) {
 	}
 }
 
+// THE STORE STANDS BESIDE THE JOURNAL THE FILESYSTEM OPENS, NOT BESIDE A
+// LEXICALLY CLEANED NAME: a journal path whose symlink precedes a ".." resolves
+// through the symlink first, so A/link/../journal with A/link pointing to
+// B/sub is B/journal. A writer that cleaned the path to A/journal would write
+// the store under A, where the journal's own reader never looks. The path is
+// built by string, never by filepath.Join, which would clean the ".." away.
+func TestTheStoreStandsBesideTheJournalTheFilesystemOpens(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"A", "B", "B/sub"} {
+		if err := os.Mkdir(base+"/"+name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(base+"/B/sub", base+"/A/link"); err != nil {
+		t.Fatal(err)
+	}
+	journal := base + "/A/link/../policy-state.jsonl"
+	state, err := OpenFileState(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err != nil {
+		t.Fatalf("the write's entry is not where the journal's reader looks: %v", err)
+	}
+	if _, err := os.Stat(base + "/B/policy-state.jsonl.results"); err != nil {
+		t.Fatalf("the store is not beside the journal the filesystem opened (B): %v", err)
+	}
+	if _, err := os.Stat(base + "/A/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the store stands under the lexically cleaned parent (A), where no reader looks: %v", err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenFileState(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if _, err := reopened.ReadResultStoreEntry(entry); err != nil {
+		t.Fatalf("the entry is not found after a reopen of the journal: %v", err)
+	}
+}
+
 // THE MARKER OUTLIVES THE ENTRY'S COLLECTION: collection is later work, and it
 // removes the entry's file at the reservation's expiry — the marker is a file of
 // its own beside it, and it is what stands, read back under the same key, when

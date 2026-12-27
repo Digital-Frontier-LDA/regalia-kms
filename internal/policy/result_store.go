@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -386,9 +387,15 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 // opened RELATIVE TO IT: the parent the write later syncs is the parent that
 // holds the directory the write uses, whatever happens to the names around
 // them in between. Both descriptors are the caller's to close.
+//
+// THE PARENT IS THE JOURNAL'S OWN PATH PREFIX, NOT A CLEANED ONE: the journal
+// and the store's reader open the path as supplied, and the filesystem
+// resolves a symlink before a "..", where a lexical clean drops both — so a
+// cleaned parent could name a different directory from the one the journal
+// stands in. The split keeps the prefix byte for byte.
 func (state *FileState) openResultStoreDirectory() (*os.File, *os.File, error) {
-	parentName := filepath.Dir(state.path)
-	name := filepath.Base(state.path) + resultStoreSuffix
+	parentName, base := splitJournalPath(state.path)
+	name := base + resultStoreSuffix
 	parentDescriptor, err := unix.Open(parentName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open result store parent: %w", err)
@@ -430,6 +437,22 @@ func openValidatedResultStoreDirectory(directory string) (*os.File, error) {
 		return nil, fmt.Errorf("open result store: %w", err)
 	}
 	return validateResultStoreDirectory(os.NewFile(uintptr(descriptor), directory))
+}
+
+// splitJournalPath splits the journal's path at its last separator without
+// cleaning it: the prefix is the journal's parent as the filesystem will
+// resolve it ("." for a bare name, "/" for a name at the root), and the rest is
+// the journal's own name.
+func splitJournalPath(path string) (string, string) {
+	index := strings.LastIndexByte(path, '/')
+	switch {
+	case index < 0:
+		return ".", path
+	case index == 0:
+		return "/", path[1:]
+	default:
+		return path[:index], path[index+1:]
+	}
 }
 
 // validateResultStoreDirectory checks an open descriptor for what the store's
