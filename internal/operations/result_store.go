@@ -26,14 +26,15 @@ type ResultStore interface {
 	StoreResult(context.Context, policy.ResultStoreEntry) error
 }
 
-// resultStoreWriteTimeout bounds the store write's own lifetime (below): the
-// write takes the operation's context without its cancellation or deadline,
-// and this is its own. It is long enough for the two files' fsyncs on the
+// resultStoreWriteTimeout is the store's budget as one swappable variable: the
+// caller's bound on the wait for the write's outcome (below), and a test
+// replaces it with a short budget, restored with t.Cleanup, so its waits stay
+// bounded. In production it is long enough for the two files' fsyncs on the
 // journal's disk — the write is a local durability step, not a hardware call
 // — and short enough that a wedged write is the write's own refusal (the
-// operation's 503, the result zeroed with it), not a goroutine that stands
-// for the process's life.
-const resultStoreWriteTimeout = 10 * time.Second
+// operation's 503, the result zeroed with it), not a caller that waits for the
+// process's life.
+var resultStoreWriteTimeout = 10 * time.Second
 
 // persistVerifiedResult is the store's write as one swappable function: a test
 // replaces it with a failing write, restored with t.Cleanup, to prove that a
@@ -126,16 +127,22 @@ type resultSealFacts struct {
 // and its expiry, and with it the created marker, which outlives the entry's
 // collection.
 //
-// THE WRITE'S OWN LIFETIME. The store write does not take the operation's
-// context as its lifetime: the executor's timeout ends the delivery, not the
-// durability. A verified, storable result whose caller timed out is either
-// stored — the marker, then the entry — or refused by the write's own failure
-// (a standing void, the disk), never dropped by a deadline the write does not
-// belong to. The write runs under the operation's context without its
-// cancellation or deadline, under resultStoreWriteTimeout. Delivery still
-// honours the original deadline: the timeout refuses the response and zeroes
-// its buffer exactly as before the write had its own lifetime, and a void
-// still refuses the write under the state's lock, exactly as before.
+// THE WRITE'S OWN LIFETIME AND ITS BOUNDED WAIT. The store write does not
+// take the operation's context as its lifetime: the executor's timeout ends
+// the delivery, not the durability. A verified, storable result whose caller
+// timed out is either stored — the marker, then the entry — or refused by the
+// write's own failure (a standing void, the disk), never dropped by a
+// deadline the write does not belong to. And the wait for its outcome is
+// bounded even though its context is not: a context deadline cannot wake a
+// waiter on the state's lock or interrupt a sync that stands in it, so the
+// locked write (the lock, the void's re-check, the parent's sync, the marker,
+// the entry) runs in its own goroutine, and the caller waits for the outcome
+// on a buffered channel, timed by resultStoreWriteTimeout. On the budget the
+// caller returns the write's own refusal and never delivers; the goroutine
+// still finishes, releases the lock, and its result drops into the buffered
+// channel. A write that completes after the caller gave up is the design's
+// ambiguous outcome: the entry may stand beside a refused operation, and the
+// void's guard and the trail read the files, not the answer.
 //
 // WHAT IT NEVER PERSISTS. The operations whose result is the secret
 // (release-secret, unwrap, key-agreement) write no entry and no marker on any
@@ -204,23 +211,42 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	if request.Operation == "wrap" {
 		entry.EnvelopeAAD = seal.EnvelopeAAD
 	}
-	// THE WRITE'S OWN LIFETIME: the executor's timeout ends the delivery, not
-	// the durability — a verified, storable result whose caller timed out is
-	// still a verified result, and it is either stored (the marker, then the
-	// entry) or refused by the write's own failure — a standing void, the
-	// disk — never dropped by a deadline the write does not belong to. The
-	// write takes the operation's context without its cancellation or
-	// deadline, under its own bound; the void's re-check under the state's
-	// lock is the store's own, and delivery still honours the original
-	// deadline.
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resultStoreWriteTimeout)
-	defer cancel()
-	if err := persistVerifiedResult(writeCtx, coordinator.resultStore, entry); err != nil {
-		// THE WRITE FAILED: the error goes back, and the callback — the buffer's owner —
-		// zeroes it on this path, in its own goroutine, before the error returns. No
-		// zeroing in this function: the shared-buffer zeroing it used to do would race
-		// the write's goroutine on the late run.
-		return fmt.Errorf("%w: %v", errResultStoreWriteFailed, err)
+	// THE WRITE'S OWN LIFETIME AND ITS BOUNDED WAIT: a context deadline cannot
+	// wake a waiter on the state's lock or interrupt a sync that stands in it,
+	// so the locked write runs in its own goroutine, which owns this entry —
+	// the private copy the store writes, the result already copied out of the
+	// callback's buffer — and the lock it takes inside, until it finishes. The
+	// caller waits for the outcome on a buffered channel, timed by the store's
+	// budget: on the budget it returns the write's own refusal (the trail's
+	// "store-write-failed", the caller's retryable 503, the result zeroed with
+	// the refusal) and never delivers; the goroutine still finishes, releases
+	// the lock, zeroes the copy it owned, and its result drops into the
+	// buffered channel, where no one reads it. A write that completes after
+	// the caller gave up is the design's ambiguous outcome: the entry may
+	// stand beside a refused operation, and the void's guard and the trail
+	// read the files, not the answer.
+	writeCtx := context.WithoutCancel(ctx)
+	result := make(chan error, 1)
+	go func() {
+		defer zero(entry.Result)
+		result <- persistVerifiedResult(writeCtx, coordinator.resultStore, entry)
+	}()
+	select {
+	case err := <-result:
+		// THE WRITE FAILED: the error goes back, and the callback — the
+		// buffer's owner — zeroes it on this path, in its own goroutine, before
+		// the error returns. No zeroing in this function: the shared-buffer
+		// zeroing it used to do would race the write's goroutine on the late
+		// run.
+		if err != nil {
+			return fmt.Errorf("%w: %v", errResultStoreWriteFailed, err)
+		}
+		return nil
+	case <-time.After(resultStoreWriteTimeout):
+		// THE BUDGET RAN OUT BEFORE THE WRITE ANSWERED: a refusal with the
+		// write's own identity — the write may still be running in its
+		// goroutine, and it will finish, but the operation does not wait for
+		// it, and nothing is delivered on this path.
+		return fmt.Errorf("%w: the store's write did not answer within its budget", errResultStoreWriteFailed)
 	}
-	return nil
 }

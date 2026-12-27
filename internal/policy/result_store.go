@@ -205,10 +205,11 @@ var syncResultStoreDirectory = func(name string, file *os.File) error {
 
 // syncResultStoreParent is the store's parent directory sync as one swappable
 // function: a test replaces it to make the parent's record of the store's
-// directory fail, restored with t.Cleanup. A failure is a refusal of the
-// write, and the sync stays owed: it is retried at the next write, because a
-// directory that already exists is not one whose entry in the parent is
-// durable.
+// directory fail, restored with t.Cleanup. It runs on every write, against
+// the directory the write just validated — the proof is for the directory
+// that is used, not a fact cached from an earlier write, which may have
+// belonged to a directory that has since been recreated or replaced — and a
+// failure is a refusal of the write: a known failure, nothing written.
 var syncResultStoreParent = func(name string) error {
 	return syncDirectory(name)
 }
@@ -241,7 +242,11 @@ func (state *FileState) StandVoided(reservation Reservation) {
 // StoreResult persists one verified, non-secret result beside the journal, under
 // the journal's lock, with the high-water sidecar's durability discipline: a
 // temporary file, an fsync of it, a rename over the file's name, and an fsync of
-// the directory. The created marker commits first — the entry's own write
+// the directory. The parent of the directory is synced on every write as well —
+// after the child directory is validated, before the marker is written: the
+// proof that the parent durably records the directory that is used is the
+// write's own, not a fact cached from an earlier write. The created marker
+// commits first — the entry's own write
 // proceeds only once the marker is durable. It is a required durability step
 // for the operation it belongs to: the caller refuses the operation when this
 // does not succeed, and the refusal zeroes the result. The write's outcomes:
@@ -320,6 +325,18 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	// the descriptor it validated, never the path re-resolved. Production
 	// runs nothing in the window.
 	swapResultStoreDirectory()
+	// THE PARENT'S RECORD OF THE DIRECTORY THAT IS USED IS PROVEN ON EVERY
+	// WRITE: the directory's entry stands in the parent, and a crash between
+	// the mkdir and the parent's sync could lose it — the store gone while the
+	// journal that stands beside it remains. The proof is for the directory
+	// this write just validated: a directory that is recreated or replaced
+	// owes the proof of its own write, and a proof cached from an earlier
+	// write may belong to a directory that no longer stands. It is the
+	// write's last step before the marker, and a failure of it is a refusal —
+	// a known failure, nothing written.
+	if err := syncResultStoreParent(filepath.Dir(directoryFile.Name())); err != nil {
+		return fmt.Errorf("sync result store parent: %w", err)
+	}
 	// THE MARKER COMMITS FIRST, THE ENTRY ONLY ONCE THE MARKER IS DURABLE. The
 	// marker outlives the entry's collection, so it is a file of its own beside
 	// the entry's, and it commits with the write's full durability discipline —
@@ -356,35 +373,20 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 // openResultStoreDirectory returns an open descriptor on the store's directory,
 // creating it on first write with the journal's own discipline: 0700, refused
 // if it stands as a symlink or with group or other bits. The parent's record
-// of the directory is proven durable before the descriptor is relied on: the
-// parent is synced on every open until the sync has stood — the first write
-// after the daemon starts, and the write after any failure of it. A failure
-// is a refusal, retried at the next write, and it is never forgotten because
-// the directory already exists: an existing directory is not an entry the
-// parent durably records, and after a restart the proof is owed again. It is
-// the directory's one open for the write: the temporary's create, the
-// removes, the rename and the sync all run relative to what this returned,
-// and nothing re-resolves the path after the open, where a different
-// directory could stand under it.
+// of the directory is not proved here: it is the write's own step, run on
+// every write against the directory this validated (StoreResult) — the proof
+// is for the directory that is used, not a fact cached across writes, where
+// the directory may have been recreated or replaced. It is the directory's
+// one open for the write: the temporary's create, the removes, the rename
+// and the sync all run relative to what this returned, and nothing
+// re-resolves the path after the open, where a different directory could
+// stand under it.
 func (state *FileState) openResultStoreDirectory() (*os.File, error) {
 	directory := state.path + resultStoreSuffix
 	if err := os.Mkdir(directory, 0o700); !errors.Is(err, os.ErrExist) {
 		if err != nil {
 			return nil, fmt.Errorf("create result store: %w", err)
 		}
-	}
-	// THE PARENT'S RECORD OF THE DIRECTORY IS PROVEN DURABLE BEFORE IT IS
-	// RELIED ON: the directory's entry stands in the parent, and a crash
-	// between the mkdir and the parent's sync could lose it — the store gone
-	// while the journal that stands beside it remains. The proof is owed on
-	// every open until it stands: the mkdir saying the directory exists is
-	// not the proof — after a failure of the sync, or a restart, the existing
-	// directory's entry is re-proven, not skipped.
-	if !state.resultStoreParentSynced {
-		if err := syncResultStoreParent(filepath.Dir(directory)); err != nil {
-			return nil, fmt.Errorf("sync result store parent: %w", err)
-		}
-		state.resultStoreParentSynced = true
 	}
 	return openValidatedResultStoreDirectory(directory)
 }

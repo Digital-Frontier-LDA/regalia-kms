@@ -322,18 +322,24 @@ func TestTheCreatedMarkerStandsBesideTheEntry(t *testing.T) {
 	}
 }
 
-// THE PARENT'S RECORD OF THE STORE'S DIRECTORY IS PROVEN DURABLE BEFORE IT IS
-// RELIED ON: the first write owes the parent's sync — the directory's own
-// entry stands in the parent, and a crash between the mkdir and the sync
-// could lose it — and its failure is a refusal, with nothing written. The
-// NEXT write owes the same sync: a directory that already exists is not one
-// whose entry the parent durably records, and the owed sync is retried, not
-// forgotten because the mkdir says it exists — the way a restart would forget
-// it, with the flag down again. Once the sync has stood, it stands: the proof
-// is owed until it succeeds, and then it does not run for the process's life.
-func TestAFailedParentSyncIsOwedAgainOnTheNextWrite(t *testing.T) {
+// THE PARENT'S RECORD OF THE DIRECTORY THAT IS USED IS PROVEN BY THE WRITE
+// THAT USES IT: the parent is synced on every write, against the directory
+// the write just validated — the proof is not a fact cached from an earlier
+// write, which may have belonged to a directory that has since been
+// recreated or replaced. A failure is a refusal, a known failure: nothing
+// written.
+func TestARecreatedDirectoryWritesNothingOnAFailedParentSync(t *testing.T) {
 	state := openState(t)
+	// A FIRST WRITE STANDS, WITH ITS PARENT'S SYNC: the proof the cached-sync
+	// build kept, and the one the recreated directory below must not borrow.
 	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	// THE DIRECTORY GOES: the next write recreates it.
+	if err := os.Remove(state.path + resultStoreSuffix); err != nil {
+		t.Fatal(err)
+	}
 	original := syncResultStoreParent
 	attempts := 0
 	syncResultStoreParent = func(string) error {
@@ -341,36 +347,33 @@ func TestAFailedParentSyncIsOwedAgainOnTheNextWrite(t *testing.T) {
 		return errors.New("the parent's record is not durable")
 	}
 	t.Cleanup(func() { syncResultStoreParent = original })
-	// THE FIRST WRITE OWES THE PARENT'S SYNC, AND ITS FAILURE IS A REFUSAL:
-	// the directory stands, and nothing is written into it.
-	if err := state.StoreResult(context.Background(), entry); err == nil {
-		t.Fatal("the first write succeeded on a parent whose record it never proved durable")
+	// THE RECREATION OWES ITS OWN PARENT'S SYNC: the first write's proof
+	// belonged to a directory that no longer stands, and the write that
+	// recreates the directory is the one that must prove the parent's record
+	// of it. A failure is a refusal — a known failure, nothing written.
+	second := storeEntryFixture()
+	second.Nonce = "nonce_0000000000000002"
+	if err := state.StoreResult(context.Background(), second); err == nil {
+		t.Fatal("the recreated directory stood on the first write's cached parent sync: the write that recreated it never proved the parent's record of it")
 	}
-	// THE SECOND WRITE OWES IT AGAIN: without the owed proof, the directory
-	// already exists, the sync is skipped, and the write stands on an entry
-	// the parent never durably recorded.
-	if err := state.StoreResult(context.Background(), entry); err == nil {
-		t.Fatal("the second write skipped the parent's sync: the directory exists, so the owed sync was forgotten")
+	if attempts != 1 {
+		t.Fatalf("the parent's sync was attempted %d times on the recreated write, want once — against the directory the write validated", attempts)
 	}
-	if attempts != 2 {
-		t.Fatalf("the parent's sync was attempted %d times, want once per write until it stands", attempts)
-	}
-	// THE REFUSED WRITES WROTE NOTHING: the directory stands empty.
+	// NOTHING WAS WRITTEN: the recreated directory stands empty.
 	names, err := os.ReadDir(state.path + resultStoreSuffix)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(names) != 0 {
-		t.Fatalf("the refused writes left %v in the store: a write that never proved its parent's record wrote nothing", names)
+		t.Fatalf("the refused recreation left %v in the store: a failed parent sync is a known failure, nothing written", names)
 	}
-	// ONCE THE SYNC STANDS, THE WRITE STANDS: the proof is owed until it
-	// succeeds, and then it stands.
+	// ONCE THE SYNC STANDS, THE RECREATED WRITE STANDS.
 	syncResultStoreParent = original
-	if err := state.StoreResult(context.Background(), entry); err != nil {
-		t.Fatalf("the write refused after the parent's sync stood: %v", err)
+	if err := state.StoreResult(context.Background(), second); err != nil {
+		t.Fatalf("the recreated write refused after the parent's sync stood: %v", err)
 	}
-	if attempts != 2 {
-		t.Fatalf("the parent's sync was attempted %d times after it stood: it is owed until it stands, and then it stands", attempts)
+	if _, err := state.ReadResultStoreEntry(second); err != nil {
+		t.Fatalf("the recreated write's entry did not stand: %v", err)
 	}
 }
 

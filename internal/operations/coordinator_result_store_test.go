@@ -1138,7 +1138,13 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 	var captured *policy.ResultStoreEntry
 	original := persistVerifiedResult
 	persistVerifiedResult = func(ctx context.Context, store ResultStore, entry policy.ResultStoreEntry) error {
-		captured = &entry
+		// THE CAPTURE DEEP-COPIES THE RESULT: the write runs in its own
+		// goroutine, which owns the entry it is given and zeroes the result it
+		// carries once the write has run — the capture reads its own bytes,
+		// not the goroutine's.
+		capture := entry
+		capture.Result = append([]byte(nil), entry.Result...)
+		captured = &capture
 		return original(ctx, store, entry)
 	}
 	t.Cleanup(func() { persistVerifiedResult = original })
@@ -1229,5 +1235,140 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 		if bytes.Contains(file, []byte(base64.StdEncoding.EncodeToString(retainedDataKey))) {
 			t.Fatalf("the stored file %q holds the data key, base64: the store holds the binding facts, never a key", name.Name())
 		}
+	}
+}
+
+// THE STORE'S BUDGET BOUNDS THE CALLER'S WAIT, NOT THE WRITE: a write whose
+// sync blocks while it holds the state's lock runs in its own goroutine —
+// the context the write takes cannot wake that waiter, and no deadline can
+// interrupt the sync that stands in the lock — and the caller waits for the
+// outcome on a buffered channel, timed by the store's budget. On the budget
+// the caller returns the write's own refusal: a retryable 503, the result
+// zeroed, nothing delivered. The goroutine still finishes once the block
+// clears: it owns the entry's private copy and the lock until it does, it
+// writes the entry the refusal withheld from the caller — the design's
+// ambiguous outcome, a stored result beside a refused operation — releases
+// the lock, and its result drops into the buffered channel, where no one
+// reads it. The lock is free for the next write.
+func TestAWedgedStoreWriteRefusesWithinItsBudget(t *testing.T) {
+	// EVERY WAIT IN THIS TEST IS BOUNDED: the test's own deadline stands
+	// behind them all, so a build that waits for the wedged write without the
+	// budget fails here, it does not hang.
+	t.Deadline(time.Now().Add(30 * time.Second))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy-state.jsonl")
+	state, err := policy.OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	// THE BUDGET, SHORT FOR THE TEST: the caller's wait is bounded by it.
+	originalBudget := resultStoreWriteTimeout
+	resultStoreWriteTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { resultStoreWriteTimeout = originalBudget })
+
+	// THE WEDGED WRITE: the store's call blocks on a channel the test holds —
+	// a sync that does not answer, in the middle of the locked write — and
+	// stands in for any I/O the write runs while it holds the state's lock.
+	original := persistVerifiedResult
+	block := make(chan struct{})
+	var blockOnce sync.Once
+	release := func() { blockOnce.Do(func() { close(block) }) }
+	t.Cleanup(release)
+	persistVerifiedResult = func(ctx context.Context, store ResultStore, entry policy.ResultStoreEntry) error {
+		<-block
+		return original(ctx, store, entry)
+	}
+	t.Cleanup(func() { persistVerifiedResult = original })
+
+	hardware := &captureHardware{inner: &fakeHardware{output: []byte("the verified signature the wedged write carried")}}
+	recorder := &fakeAudit{}
+	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
+		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+		recorder, directRunner{}, hardware, "sha256:policy", nil, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.SetResultStore(state)
+
+	request := operationRequest()
+	request.Operation = "sign"
+	started := time.Now()
+	result, err := coordinator.Execute(context.Background(), request)
+	elapsed := time.Since(started)
+	// THE CALLER CAME BACK WITH THE REFUSAL, WHILE THE WRITE IS STILL WEDGED:
+	// the release stands below, after this check, so a wait that ran to the
+	// write's finish cannot have produced this refusal.
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "BACKEND_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
+		t.Fatalf("Execute = %#v, %v; want the wedged write's own refusal: a retryable 503 BACKEND_UNAVAILABLE", result, err)
+	}
+	if result.Data != nil {
+		t.Fatal("a refused operation returned the signature it withheld")
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("the caller waited %v for the wedged write's outcome: the budget bounds the wait, and it is %v", elapsed, resultStoreWriteTimeout)
+	}
+	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "store-write-failed" {
+		t.Fatalf("audit outcomes = %v, want authorized then store-write-failed — no success for a result the budget refused", got)
+	}
+	// THE REFUSAL ZEROES WHAT IT WITHHOLDS: the callback's own slice, in its
+	// own goroutine.
+	var signed *capturedCall
+	for i := range hardware.calls {
+		if hardware.calls[i].operation == "sign" {
+			signed = &hardware.calls[i]
+		}
+	}
+	if signed == nil {
+		t.Fatal("the token signed nothing: the drill did not reach it")
+	}
+	if !bytesAreZero(signed.output) {
+		t.Fatalf("the refused write did not zero the signature it withheld: %v", signed.output)
+	}
+
+	// THE WEDGED WRITE STILL FINISHES ONCE ITS BLOCK CLEARS: the goroutine
+	// owns the entry's private copy and the lock until it does, and its
+	// result drops into the buffered channel no one reads — so the entry it
+	// withheld from the caller stands beside the refusal (the design's
+	// ambiguous outcome), and the lock is free.
+	payloadDigest := sha256.Sum256(request.Data)
+	match := policy.ResultStoreEntry{
+		ResultStoreMarker: policy.ResultStoreMarker{
+			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Purpose: request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: DataKeyContentType,
+			ExpiresAt:   request.Context.ExpiresAt,
+		},
+	}
+	release()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := state.ReadResultStoreEntry(match); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the wedged write never finished after its block cleared: the goroutine owns the write until it does")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// THE LOCK IS FREE: a second write takes it and stands, promptly — the
+	// poll above read the store's lock after the first write released it, so
+	// this one cannot wait on the goroutine that finished.
+	second := policy.ResultStoreEntry{
+		ResultStoreMarker: policy.ResultStoreMarker{
+			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+			Nonce: "nonce-the-second-write-names", PayloadSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+			Purpose: request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: DataKeyContentType,
+			ExpiresAt:   request.Context.ExpiresAt,
+		},
+		PolicyID: "sops",
+		Result:   []byte("the second signature the free lock wrote"),
+	}
+	if err := state.StoreResult(context.Background(), second); err != nil {
+		t.Fatalf("the second write could not take the state's lock after the wedged write finished: %v", err)
 	}
 }
