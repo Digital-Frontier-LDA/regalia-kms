@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
@@ -24,6 +25,15 @@ import (
 type ResultStore interface {
 	StoreResult(context.Context, policy.ResultStoreEntry) error
 }
+
+// resultStoreWriteTimeout bounds the store write's own lifetime (below): the
+// write takes the operation's context without its cancellation or deadline,
+// and this is its own. It is long enough for the two files' fsyncs on the
+// journal's disk — the write is a local durability step, not a hardware call
+// — and short enough that a wedged write is the write's own refusal (the
+// operation's 503, the result zeroed with it), not a goroutine that stands
+// for the process's life.
+const resultStoreWriteTimeout = 10 * time.Second
 
 // persistVerifiedResult is the store's write as one swappable function: a test
 // replaces it with a failing write, restored with t.Cleanup, to prove that a
@@ -116,6 +126,17 @@ type resultSealFacts struct {
 // and its expiry, and with it the created marker, which outlives the entry's
 // collection.
 //
+// THE WRITE'S OWN LIFETIME. The store write does not take the operation's
+// context as its lifetime: the executor's timeout ends the delivery, not the
+// durability. A verified, storable result whose caller timed out is either
+// stored — the marker, then the entry — or refused by the write's own failure
+// (a standing void, the disk), never dropped by a deadline the write does not
+// belong to. The write runs under the operation's context without its
+// cancellation or deadline, under resultStoreWriteTimeout. Delivery still
+// honours the original deadline: the timeout refuses the response and zeroes
+// its buffer exactly as before the write had its own lifetime, and a void
+// still refuses the write under the state's lock, exactly as before.
+//
 // WHAT IT NEVER PERSISTS. The operations whose result is the secret
 // (release-secret, unwrap, key-agreement) write no entry and no marker on any
 // path: the store refuses them by name inside itself, and this skips them so a
@@ -183,7 +204,18 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	if request.Operation == "wrap" {
 		entry.EnvelopeAAD = seal.EnvelopeAAD
 	}
-	if err := persistVerifiedResult(ctx, coordinator.resultStore, entry); err != nil {
+	// THE WRITE'S OWN LIFETIME: the executor's timeout ends the delivery, not
+	// the durability — a verified, storable result whose caller timed out is
+	// still a verified result, and it is either stored (the marker, then the
+	// entry) or refused by the write's own failure — a standing void, the
+	// disk — never dropped by a deadline the write does not belong to. The
+	// write takes the operation's context without its cancellation or
+	// deadline, under its own bound; the void's re-check under the state's
+	// lock is the store's own, and delivery still honours the original
+	// deadline.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resultStoreWriteTimeout)
+	defer cancel()
+	if err := persistVerifiedResult(writeCtx, coordinator.resultStore, entry); err != nil {
 		// THE WRITE FAILED: the error goes back, and the callback — the buffer's owner —
 		// zeroes it on this path, in its own goroutine, before the error returns. No
 		// zeroing in this function: the shared-buffer zeroing it used to do would race

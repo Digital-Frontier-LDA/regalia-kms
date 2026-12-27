@@ -562,6 +562,7 @@ func TestATimedOutWrapReadsNoRequestBufferTheHandlerZeroes(t *testing.T) {
 	defer state.Close()
 
 	wrapped := []byte("the wrapped key the late token made")
+	retainedWrapped := append([]byte(nil), wrapped...)
 	hold := make(chan struct{})
 	var holdOnce sync.Once
 	release := func() { holdOnce.Do(func() { close(hold) }) }
@@ -584,6 +585,10 @@ func TestATimedOutWrapReadsNoRequestBufferTheHandlerZeroes(t *testing.T) {
 	request.Operation = "wrap"
 	request.Data = []byte("the plaintext key the wrap wraps")
 	request.EnvelopeAAD = aad
+	// THE HANDLER ZEROES THESE BUFFERS AFTER THE RESPONSE: retain them before
+	// the run, the way the entry retained its own copies.
+	retainedData := append([]byte(nil), request.Data...)
+	retainedAAD := append([]byte(nil), aad...)
 	result, err := coordinator.Execute(context.Background(), request)
 	var failure *api.Failure
 	if !errors.As(err, &failure) || failure.Code != "DEADLINE_EXCEEDED" || failure.Status != http.StatusGatewayTimeout || !failure.Retryable {
@@ -612,16 +617,37 @@ func TestATimedOutWrapReadsNoRequestBufferTheHandlerZeroes(t *testing.T) {
 		t.Fatal("the late callback never returned")
 	}
 	<-zeroed
-	// NOTHING LANDED: the late write refused itself on the run's ended context,
-	// so there is no entry and no marker — not even the store's directory.
-	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
-		names, readErr := os.ReadDir(path + ".results")
-		if readErr == nil && len(names) != 0 {
-			t.Fatalf("a late run left %v in the store: the late write refuses itself, it does not land partial", names)
-		}
+	// THE LATE WRITE STORES THE VERIFIED RESULT ANYWAY: the timeout refused
+	// the delivery, not the durability — the wrap's result is storable, and
+	// the write takes the operation's context without its deadline, under its
+	// own. The entry stands intact beside the journal — on its own copies of
+	// the buffers the handler zeroed — and the marker beside it.
+	payloadDigest := sha256.Sum256(retainedData)
+	match := policy.ResultStoreEntry{
+		ResultStoreMarker: policy.ResultStoreMarker{
+			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+			Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+			ContentType: DataKeyContentType,
+			EnvelopeAAD: retainedAAD,
+			ExpiresAt:   request.Context.ExpiresAt,
+		},
+	}
+	entry, err := state.ReadResultStoreEntry(match)
+	if err != nil {
+		t.Fatalf("the verified result was lost to the caller's deadline: %v", err)
+	}
+	if !bytes.Equal(entry.Result, retainedWrapped) {
+		t.Fatalf("the stored result = %q, want the wrap's answer — stored intact, not zeroed nor partial", entry.Result)
+	}
+	if !bytes.Equal(entry.EnvelopeAAD, retainedAAD) {
+		t.Fatalf("the stored entry's AAD read zeroed after the handler's zeroing: it stood on the request's slices")
+	}
+	if _, err := state.ReadResultStoreMarker(match); err != nil {
+		t.Fatalf("the marker did not stand beside the entry: %v", err)
 	}
 	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
-		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success, no stored result", got)
+		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success for a delivery the deadline refused", got)
 	}
 }
 
@@ -771,89 +797,163 @@ func TestALateSecretBearingOutputIsZeroedInTheCallback(t *testing.T) {
 		t.Fatalf("the late secret was not zeroed in the callback, on the slice the token handed back: %v", secret)
 	}
 	// NOTHING IS STORED FOR AN OPERATION THE STORE NEVER HOLDS — not even the
-	// store's directory, which a late write that refused itself does not create.
+	// store's directory: the write is skipped for the operation's name, before
+	// the directory is owed anything, and the late run owes it nothing.
 	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
-		names, readErr := os.ReadDir(path + ".results")
-		if readErr == nil && len(names) != 0 {
-			t.Fatalf("the store's directory holds %v after a late release-secret", names)
-		}
+		t.Fatalf("the store's directory stands after a late release-secret: the store never holds a secret, and it owes the directory nothing for one")
 	}
 	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
 		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success, no release", got)
 	}
 }
 
-// A STORED OPERATION'S LATE RUN STORES NOTHING THE RESPONSE ZERED, AND ZEROES
-// ITS OWN BUFFER: the sign whose timeout won still finishes in its goroutine,
-// and the store's write — a conditional commit on a live run — refuses it,
-// because the run's context ended: the result lands neither zeroed nor partial,
-// it simply does not land, and the buffer the token made dies in the callback,
-// on the exact slice the backend returned. Under -race this is the race the
-// handoff fixes: without it the late goroutine's write of the outer output
-// races the timeout's read of it, and the detector names both.
-func TestALateStoredResultIsStoredIntactOrNotAtAll(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "policy-state.jsonl")
-	state, err := policy.OpenFileState(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer state.Close()
-
-	signature := []byte("the verified signature the late token made")
-	hold := make(chan struct{})
-	var holdOnce sync.Once
-	release := func() { holdOnce.Do(func() { close(hold) }) }
-	t.Cleanup(release)
-	hardware := &lateHardware{hold: hold, answer: signature}
-	recorder := &fakeAudit{}
-	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true, true, true, true}}
-	done := make(chan struct{})
-	executor := executor.New(1, 30*time.Millisecond)
-	coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
-		&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
-		recorder, &doneWatcher{inner: admission.NewRunner(gate, executor), done: done}, hardware, "sha256:policy", nil, time.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	coordinator.SetResultStore(state)
-
-	request := operationRequest()
-	request.Operation = "sign"
-	result, err := coordinator.Execute(context.Background(), request)
-	var failure *api.Failure
-	if !errors.As(err, &failure) || failure.Code != "DEADLINE_EXCEEDED" || failure.Status != http.StatusGatewayTimeout || !failure.Retryable {
-		t.Fatalf("Execute = %#v, %v; want the timeout: a retryable 504 DEADLINE_EXCEEDED", result, err)
-	}
-	if result.Data != nil {
-		t.Fatal("a timed-out operation returned the signature")
-	}
-	// THE LATE RUN HAS ANSWERED: release the token, and wait for the callback's
-	// own completion — done closes after the callback's last act with its
-	// buffer, the zeroing this test asserts — so the assertion reads the slice
-	// it zeroed with a happens-before edge, not a poll of bytes the other
-	// goroutine is still writing.
-	release()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the late callback never returned: its zeroing is its last act")
-	}
-	if !bytesAreZero(signature) {
-		t.Fatalf("the late signature was not zeroed in the callback, on the slice the token handed back: %v", signature)
-	}
-	// NOTHING LANDED: the late write refused itself on the run's ended context,
-	// so there is no entry to be zeroed or partial, and no marker — not even the
-	// store's directory.
-	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
-		names, readErr := os.ReadDir(path + ".results")
-		if readErr == nil && len(names) != 0 {
-			t.Fatalf("a late run left %v in the store: the late write refuses itself, it does not land partial", names)
+// A VERIFIED RESULT IS NOT LOST TO THE CALLER'S DEADLINE (the design's P13,
+// after verification): the sign whose timeout won still finishes in its
+// goroutine, and the store's write does not take the run's ended context as
+// its lifetime — it takes the operation's context without its cancellation
+// or deadline, under its own bound. So the verified, storable result is
+// either stored, no void standing for the reservation — the entry and its
+// marker, intact, beside the journal — or refused by the void that does: the
+// conditional commit's refusal, under the state's lock, not the deadline's.
+// It is never dropped by a timeout the write does not belong to. The
+// delivery still honours the original deadline: the 504 stands, the response
+// carries nothing, and the buffer the token made dies in the callback. Under
+// -race this is the race the handoff fixes: without it the late goroutine's
+// write of the outer output races the timeout's read of it, and the detector
+// names both.
+func TestALateVerifiedResultIsStoredIntactOrRefusedByAStandingVoid(t *testing.T) {
+	// lateSign runs the drill and returns its facts: a sign whose token
+	// answers after the deadline, the void stood for its reservation where
+	// named, the callback's own completion waited on, and the exact slice the
+	// token made retained beside the one it zeroed.
+	lateSign := func(t *testing.T, voidStands bool) (*policy.FileState, string, []byte, []byte, api.Request, *fakeAudit) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "policy-state.jsonl")
+		state, err := policy.OpenFileState(path)
+		if err != nil {
+			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = state.Close() })
+
+		signature := []byte("the verified signature the late token made")
+		retained := append([]byte(nil), signature...)
+		hold := make(chan struct{})
+		var holdOnce sync.Once
+		release := func() { holdOnce.Do(func() { close(hold) }) }
+		t.Cleanup(release)
+		hardware := &lateHardware{hold: hold, answer: signature}
+		recorder := &fakeAudit{}
+		gate := &scriptedAdmission{answers: []bool{true, true, true, true, true, true, true, true}}
+		done := make(chan struct{})
+		executor := executor.New(1, 30*time.Millisecond)
+		coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
+			&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+			recorder, &doneWatcher{inner: admission.NewRunner(gate, executor), done: done}, hardware, "sha256:policy", nil, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coordinator.SetResultStore(state)
+
+		request := operationRequest()
+		request.Operation = "sign"
+		result, err := coordinator.Execute(context.Background(), request)
+		var failure *api.Failure
+		if !errors.As(err, &failure) || failure.Code != "DEADLINE_EXCEEDED" || failure.Status != http.StatusGatewayTimeout || !failure.Retryable {
+			t.Fatalf("Execute = %#v, %v; want the timeout: a retryable 504 DEADLINE_EXCEEDED", result, err)
+		}
+		if result.Data != nil {
+			t.Fatal("a timed-out operation returned the signature")
+		}
+		// THE VOID STANDS BEFORE THE LATE WRITE REACHES IT: the reservation the
+		// late write would land beside, voided — the conditional commit's own
+		// ground, re-checked under the state's lock at the write.
+		if voidStands {
+			state.StandVoided(policy.Reservation{
+				PolicyID: "sops", ObjectID: request.ObjectID, Principal: request.Principal, Nonce: request.Context.Nonce,
+			})
+		}
+		// THE TOKEN ANSWERS AFTER THE DEADLINE: the operation's context is
+		// ended, and the verified result meets the store's write — under the
+		// write's own lifetime, not the run's ended context.
+		release()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the late callback never returned")
+		}
+		return state, path, retained, signature, request, recorder
 	}
-	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
-		t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success, no stored result", got)
-	}
+	t.Run("no void stands: the result is stored intact", func(t *testing.T) {
+		state, _, retained, signature, request, recorder := lateSign(t, false)
+		payloadDigest := sha256.Sum256(request.Data)
+		match := policy.ResultStoreEntry{
+			ResultStoreMarker: policy.ResultStoreMarker{
+				ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+				Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+				Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+				ContentType: DataKeyContentType,
+				ExpiresAt:   request.Context.ExpiresAt,
+			},
+		}
+		// THE VERIFIED RESULT LANDED: the write's lifetime is not the
+		// run's ended context, so the deadline refused the delivery, not the
+		// durability — the entry stands beside the journal, intact, and the
+		// marker beside it.
+		entry, err := state.ReadResultStoreEntry(match)
+		if err != nil {
+			t.Fatalf("the verified result was lost to the caller's deadline: %v", err)
+		}
+		if !bytes.Equal(entry.Result, retained) {
+			t.Fatalf("the stored result = %q, want the signature it verified — stored intact, not zeroed nor partial", entry.Result)
+		}
+		if entry.Nonce != request.Context.Nonce || entry.PolicyID != "sops" || entry.ResultContentType != "application/octet-stream" {
+			t.Fatalf("the stored entry = %#v, want the reservation it was verified under", entry)
+		}
+		if _, err := state.ReadResultStoreMarker(match); err != nil {
+			t.Fatalf("the marker did not stand beside the entry: %v", err)
+		}
+		// THE DELIVERY STILL HONOURS THE DEADLINE: the response carried
+		// nothing, and the buffer the token made died in the callback.
+		if !bytesAreZero(signature) {
+			t.Fatalf("the late signature was not zeroed in the callback, on the slice the token handed back: %v", signature)
+		}
+		if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
+			t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success for a delivery the deadline refused", got)
+		}
+	})
+	t.Run("a void stands: the write is refused, nothing lands", func(t *testing.T) {
+		state, path, _, signature, request, recorder := lateSign(t, true)
+		payloadDigest := sha256.Sum256(request.Data)
+		match := policy.ResultStoreEntry{
+			ResultStoreMarker: policy.ResultStoreMarker{
+				ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
+				Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
+				Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+				ContentType: DataKeyContentType,
+				ExpiresAt:   request.Context.ExpiresAt,
+			},
+		}
+		// THE CONDITIONAL COMMIT REFUSES IT: a stored result beside a void is
+		// the double execution the void exists to prevent — and the refusal
+		// is the void's, under the state's lock, not the deadline's: the
+		// write must still be refused where the void stands, once it no longer
+		// dies on the run's ended context.
+		if _, err := state.ReadResultStoreEntry(match); err == nil {
+			t.Fatal("a verified result landed beside a standing void: the conditional commit was meant to refuse it")
+		}
+		if _, err := state.ReadResultStoreMarker(match); err == nil {
+			t.Fatal("a marker landed beside a standing void")
+		}
+		if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the store's directory stands beside a standing void: the refusal writes nothing, not even the directory")
+		}
+		if !bytesAreZero(signature) {
+			t.Fatalf("the late signature was not zeroed with the refusal, on the slice the token handed back: %v", signature)
+		}
+		if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "backend-failed" {
+			t.Fatalf("audit outcomes = %v, want authorized then the timeout's own record — no success for a result the void refused", got)
+		}
+	})
 }
 
 // THE LATE HANDOFF THAT FINDS THE DRAIN ALREADY RUN LEAVES ITS BUFFER ZEROED,
@@ -944,12 +1044,10 @@ func TestAnUnverifiedCosmosSignatureIsNeverStored(t *testing.T) {
 		t.Fatalf("audit outcomes = %v, want authorized then signature-unverified — no success for a signature the verifier refused", got)
 	}
 	// NOTHING STANDS: the store holds no entry, no marker — not even the
-	// store's directory — for a signature the verification did not pass.
+	// store's directory — for a signature the verification did not pass: the
+	// write is never attempted, so the directory is never owed.
 	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
-		names, readErr := os.ReadDir(path + ".results")
-		if readErr == nil && len(names) != 0 {
-			t.Fatalf("the store's directory holds %v for an unverified signature", names)
-		}
+		t.Fatalf("the store's directory stands for an unverified signature: the write is never attempted, and it owes the directory nothing")
 	}
 	// AND THE SIGNATURE DIES WITH THE REFUSAL: the card's exact answer slice is
 	// zeroed — the verifier's refusal is the buffer's zeroing, in the goroutine
@@ -1002,11 +1100,11 @@ func TestAnEmptyOutputStoresNothing(t *testing.T) {
 	if got := outcomes(recorder); len(got) != 2 || got[0] != "authorized" || got[1] != "empty-output" {
 		t.Fatalf("audit outcomes = %v, want authorized then empty-output", got)
 	}
+	// AN OPERATION THAT PRODUCED NOTHING OWES THE STORE NOTHING: the write is
+	// skipped for the empty result, before the directory is owed anything —
+	// not even the store's directory stands.
 	if _, err := os.Stat(path + ".results"); !errors.Is(err, os.ErrNotExist) {
-		names, readErr := os.ReadDir(path + ".results")
-		if readErr == nil && len(names) != 0 {
-			t.Fatalf("the store's directory holds %v for an operation that produced nothing", names)
-		}
+		t.Fatalf("the store's directory stands for an operation that produced nothing: the write is never attempted, and it owes the directory nothing")
 	}
 }
 

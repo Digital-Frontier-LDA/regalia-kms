@@ -3,6 +3,7 @@ package policy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -296,6 +297,135 @@ func TestTheCreatedMarkerStandsBesideTheEntry(t *testing.T) {
 	if bytes.Contains(file, entry.Result) {
 		t.Fatal("the marker's file holds the result's bytes: the marker is the key facts and nothing of the result")
 	}
+	// THE FIELD SET IS EXACT: the reader of a stored file ignores fields the
+	// shape does not name, so a marker with a result field in it would read
+	// back clean — the on-disk shape is checked against the marker's own
+	// fields, no more and no less, and a serialized []byte field would stand
+	// base64, not raw: the set check is the one that catches either face.
+	var document struct {
+		Marker map[string]json.RawMessage `json:"marker"`
+	}
+	if err := json.Unmarshal(file, &document); err != nil {
+		t.Fatalf("the marker's file is not its own document: %v", err)
+	}
+	wantFields := map[string]struct{}{
+		"object_id": {}, "operation": {}, "principal": {}, "nonce": {}, "payload_sha256": {},
+		"sequence": {}, "purpose": {}, "environment": {}, "content_type": {}, "expires_at": {},
+	}
+	if len(document.Marker) != len(wantFields) {
+		t.Fatalf("the marker's file holds %d fields, want the key facts' %d — nothing more, nothing less", len(document.Marker), len(wantFields))
+	}
+	for name := range document.Marker {
+		if _, want := wantFields[name]; !want {
+			t.Fatalf("the marker's file holds a field the marker does not have: %q — the key facts and nothing else", name)
+		}
+	}
+}
+
+// THE PARENT'S RECORD OF THE STORE'S DIRECTORY IS PROVEN DURABLE BEFORE IT IS
+// RELIED ON: the first write owes the parent's sync — the directory's own
+// entry stands in the parent, and a crash between the mkdir and the sync
+// could lose it — and its failure is a refusal, with nothing written. The
+// NEXT write owes the same sync: a directory that already exists is not one
+// whose entry the parent durably records, and the owed sync is retried, not
+// forgotten because the mkdir says it exists — the way a restart would forget
+// it, with the flag down again. Once the sync has stood, it stands: the proof
+// is owed until it succeeds, and then it does not run for the process's life.
+func TestAFailedParentSyncIsOwedAgainOnTheNextWrite(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	original := syncResultStoreParent
+	attempts := 0
+	syncResultStoreParent = func(string) error {
+		attempts++
+		return errors.New("the parent's record is not durable")
+	}
+	t.Cleanup(func() { syncResultStoreParent = original })
+	// THE FIRST WRITE OWES THE PARENT'S SYNC, AND ITS FAILURE IS A REFUSAL:
+	// the directory stands, and nothing is written into it.
+	if err := state.StoreResult(context.Background(), entry); err == nil {
+		t.Fatal("the first write succeeded on a parent whose record it never proved durable")
+	}
+	// THE SECOND WRITE OWES IT AGAIN: without the owed proof, the directory
+	// already exists, the sync is skipped, and the write stands on an entry
+	// the parent never durably recorded.
+	if err := state.StoreResult(context.Background(), entry); err == nil {
+		t.Fatal("the second write skipped the parent's sync: the directory exists, so the owed sync was forgotten")
+	}
+	if attempts != 2 {
+		t.Fatalf("the parent's sync was attempted %d times, want once per write until it stands", attempts)
+	}
+	// THE REFUSED WRITES WROTE NOTHING: the directory stands empty.
+	names, err := os.ReadDir(state.path + resultStoreSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 0 {
+		t.Fatalf("the refused writes left %v in the store: a write that never proved its parent's record wrote nothing", names)
+	}
+	// ONCE THE SYNC STANDS, THE WRITE STANDS: the proof is owed until it
+	// succeeds, and then it stands.
+	syncResultStoreParent = original
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatalf("the write refused after the parent's sync stood: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("the parent's sync was attempted %d times after it stood: it is owed until it stands, and then it stands", attempts)
+	}
+}
+
+// THE VALIDATED DIRECTORY IS THE WRITTEN DIRECTORY: a swap of the store's
+// path between the validation and the write — the validated directory moved
+// away, another stood in its place — must not move the write. The write
+// holds the validated directory's descriptor, and every file operation runs
+// relative to it: the files stand in the directory the write checked, not in
+// the one its name points at by the time the files are written. A write that
+// re-resolved the path would land in the replacement, and the sync would
+// acknowledge a directory other than the one it changed.
+func TestASwappedDirectoryDoesNotStandForTheValidatedOne(t *testing.T) {
+	state := openState(t)
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	moved := state.path + resultStoreSuffix + ".moved"
+	// THE SWAP, INSIDE THE WINDOW: between the directory's validation and
+	// the write's first file operation, the validated directory is moved
+	// away, and another stands under its name.
+	original := swapResultStoreDirectory
+	swapResultStoreDirectory = func() {
+		if err := os.Rename(state.path+resultStoreSuffix, moved); err != nil {
+			t.Errorf("the swap could not move the validated directory: %v", err)
+		}
+		if err := os.Mkdir(state.path+resultStoreSuffix, 0o700); err != nil {
+			t.Errorf("the swap could not stand the replacement directory: %v", err)
+		}
+	}
+	t.Cleanup(func() { swapResultStoreDirectory = original })
+
+	second := storeEntryFixture()
+	second.Nonce = "nonce_0000000000000002"
+	if err := state.StoreResult(context.Background(), second); err != nil {
+		t.Fatalf("the write into the validated directory was refused after the swap: %v", err)
+	}
+	// THE REPLACEMENT HOLDS NOTHING: the write did not resolve the path
+	// again, and nothing landed in a directory that was never validated.
+	names, err := os.ReadDir(state.path + resultStoreSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 0 {
+		t.Fatalf("the write landed in the directory that replaced the validated one: %v — the checked directory must be the written one", names)
+	}
+	// THE VALIDATED DIRECTORY HOLDS BOTH WRITES: the first, and the second's
+	// entry and marker, written through the descriptor the swap left holding.
+	names, err = os.ReadDir(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 4 {
+		t.Fatalf("the validated directory holds %v, want the two writes' entries and their markers", names)
+	}
 }
 
 // THE MARKER OUTLIVES THE ENTRY'S COLLECTION: collection is later work, and it
@@ -329,7 +459,7 @@ func TestTheCreatedMarkerOutlivesTheEntry(t *testing.T) {
 // no marker — so a late write from a sign whose timeout won cannot land beside
 // the void. The fixture is the journal's own: a committed reservation, then the
 // void stood for it, no release and no re-sign (the void's journal event is
-// later work; standVoided is the model it fills).
+// later work; StandVoided is the model it fills).
 func TestAVoidedReservationRefusesTheStoreWrite(t *testing.T) {
 	state := openState(t)
 	// The reservation the void names: committed to the journal, the way the void
@@ -352,7 +482,7 @@ func TestAVoidedReservationRefusesTheStoreWrite(t *testing.T) {
 		t.Fatalf("a write for a reservation no void stands for was refused: %v", err)
 	}
 	// The void stands for the reservation the late write names.
-	state.standVoided(reservation)
+	state.StandVoided(reservation)
 	if err := state.StoreResult(context.Background(), entry); !errors.Is(err, ErrVoidStands) {
 		t.Fatalf("StoreResult = %v, want the conditional commit's refusal for a voided reservation", err)
 	}
@@ -390,7 +520,7 @@ func TestAVoidStandsForItsOwnReservationOnly(t *testing.T) {
 	if err := state.Reserve(context.Background(), reservation); err != nil {
 		t.Fatalf("the fixture reservation did not commit: %v", err)
 	}
-	state.standVoided(reservation)
+	state.StandVoided(reservation)
 	// ANOTHER PRINCIPAL REUSES THE NONCE STRING: a different reservation, and
 	// no void stands for it — its write must stand.
 	other := storeEntryFixture()

@@ -62,6 +62,14 @@ type FileState struct {
 	closed             bool
 	failed             bool
 	path               string
+	// resultStoreParentSynced stands once a sync of the store's parent
+	// directory has succeeded: the parent's record of the store's directory —
+	// the directory's own entry — is proven durable (result_store.go). The
+	// proof is owed on every open of the store until it stands, and it is down
+	// again at every open of the state, so after a restart an existing
+	// directory's entry is re-proven, not forgotten because the mkdir says it
+	// exists.
+	resultStoreParentSynced bool
 }
 
 // highWaterSuffix names the sidecar recording the furthest this journal has ever reached.

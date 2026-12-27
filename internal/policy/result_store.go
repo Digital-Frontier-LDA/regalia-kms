@@ -200,18 +200,36 @@ var errStoreFileMayStand = errors.New("the result store file may stand: the rena
 // A failure here is the write's ambiguous outcome (above): the rename has
 // committed by the time the directory is synced.
 var syncResultStoreDirectory = func(name string, file *os.File) error {
-	return file.Sync()
+	return unix.Fsync(file.Fd())
 }
 
-// standVoided records a committed void for a reservation in the record the
+// syncResultStoreParent is the store's parent directory sync as one swappable
+// function: a test replaces it to make the parent's record of the store's
+// directory fail, restored with t.Cleanup. A failure is a refusal of the
+// write, and the sync stays owed: it is retried at the next write, because a
+// directory that already exists is not one whose entry in the parent is
+// durable.
+var syncResultStoreParent = func(name string) error {
+	return syncDirectory(name)
+}
+
+// swapResultStoreDirectory is the hook the window between the store's
+// directory's validation and the write's first file operation stands on: a
+// test replaces it to move the store's path away and stand another directory
+// in its place, and the write must keep writing the descriptor it validated —
+// never the path re-resolved. Production runs nothing in the window.
+var swapResultStoreDirectory = func() {}
+
+// StandVoided records a committed void for a reservation in the record the
 // store's write re-checks, keyed by the same nonceKey the journal's own nonces
 // map uses — policy, object, principal and nonce (state.go): a void names the
 // reservation it un-spent, and a nonce string alone is not that identity, so
 // one principal's void must not refuse another principal's write that reuses
 // the nonce. A void is a journal event in the sequence-recovery family (not
 // built yet): until it is, nothing in the daemon stands a void, and this is
-// the model the event's replay fills at every open.
-func (state *FileState) standVoided(reservation Reservation) {
+// the model the event's replay fills at every open — the seam the replay and
+// the tests stand a void through.
+func (state *FileState) StandVoided(reservation Reservation) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.voidedReservations == nil {
@@ -296,6 +314,12 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 		return err
 	}
 	defer directoryFile.Close()
+	// THE WINDOW: between the directory's validation and the write's first
+	// file operation, a test may stand here to move the store's path away and
+	// swap another directory into its place — and the write must keep writing
+	// the descriptor it validated, never the path re-resolved. Production
+	// runs nothing in the window.
+	swapResultStoreDirectory()
 	// THE MARKER COMMITS FIRST, THE ENTRY ONLY ONCE THE MARKER IS DURABLE. The
 	// marker outlives the entry's collection, so it is a file of its own beside
 	// the entry's, and it commits with the write's full durability discipline —
@@ -331,35 +355,59 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 
 // openResultStoreDirectory returns an open descriptor on the store's directory,
 // creating it on first write with the journal's own discipline: 0700, refused
-// if it stands as a symlink or with group or other bits, and its parent synced
-// on creation, so the directory's own entry is durable — a store lost with the
-// journal it stands beside is the single-node limit, a store lost while the
-// journal stands is not. It is the directory's one open for the write: the
-// temporary's write, the rename and the sync all run on what this returned, and
-// nothing re-opens the path after the rename, where a different directory could
-// stand under it.
+// if it stands as a symlink or with group or other bits. The parent's record
+// of the directory is proven durable before the descriptor is relied on: the
+// parent is synced on every open until the sync has stood — the first write
+// after the daemon starts, and the write after any failure of it. A failure
+// is a refusal, retried at the next write, and it is never forgotten because
+// the directory already exists: an existing directory is not an entry the
+// parent durably records, and after a restart the proof is owed again. It is
+// the directory's one open for the write: the temporary's create, the
+// removes, the rename and the sync all run relative to what this returned,
+// and nothing re-resolves the path after the open, where a different
+// directory could stand under it.
 func (state *FileState) openResultStoreDirectory() (*os.File, error) {
 	directory := state.path + resultStoreSuffix
 	if err := os.Mkdir(directory, 0o700); !errors.Is(err, os.ErrExist) {
 		if err != nil {
 			return nil, fmt.Errorf("create result store: %w", err)
 		}
-		// THE PARENT IS SYNCED ON CREATION: the directory's entry is in the
-		// parent, and a crash between the mkdir and the parent's sync could lose
-		// it — the store gone while the journal that stands beside it remains.
-		if err := syncDirectory(filepath.Dir(directory)); err != nil {
+	}
+	// THE PARENT'S RECORD OF THE DIRECTORY IS PROVEN DURABLE BEFORE IT IS
+	// RELIED ON: the directory's entry stands in the parent, and a crash
+	// between the mkdir and the parent's sync could lose it — the store gone
+	// while the journal that stands beside it remains. The proof is owed on
+	// every open until it stands: the mkdir saying the directory exists is
+	// not the proof — after a failure of the sync, or a restart, the existing
+	// directory's entry is re-proven, not skipped.
+	if !state.resultStoreParentSynced {
+		if err := syncResultStoreParent(filepath.Dir(directory)); err != nil {
 			return nil, fmt.Errorf("sync result store parent: %w", err)
 		}
+		state.resultStoreParentSynced = true
 	}
+	return openValidatedResultStoreDirectory(directory)
+}
+
+// openResultStoreDirectoryForRead returns an open, validated descriptor on the
+// store's directory for the read path: it opens what the write made — no
+// mkdir, no parent sync, the write's — and it is the descriptor the read's own
+// file opens take: a file read through the validated directory, not through
+// the path re-resolved, where a different directory could stand under it.
+func (state *FileState) openResultStoreDirectoryForRead() (*os.File, error) {
+	return openValidatedResultStoreDirectory(state.path + resultStoreSuffix)
+}
+
+// openValidatedResultStoreDirectory opens the store's directory and checks it
+// for what it is: O_NOFOLLOW refuses a symlink at it, and group or other bits
+// on the directory are the same corruption as on the journal file — a store
+// anyone else can write is a store anyone else can corrupt.
+func openValidatedResultStoreDirectory(directory string) (*os.File, error) {
 	descriptor, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open result store: %w", err)
 	}
 	file := os.NewFile(uintptr(descriptor), directory)
-	// THE GUARD IS ON THE MODE BITS, AS THE JOURNAL'S IS: O_NOFOLLOW refused a
-	// symlink at the open, and group or other bits on the directory are the same
-	// corruption as on the journal file — a store anyone else can write is a
-	// store anyone else can corrupt.
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
@@ -397,8 +445,17 @@ func syncDirectory(name string) error {
 // they are on: a failure of the marker's write stops the write before the
 // entry is attempted, and a failure of the entry's write leaves the marker
 // standing — on either face, nothing is removed.
+//
+// EVERY OPERATION RUNS RELATIVE TO THE VALIDATED DIRECTORY'S DESCRIPTOR: the
+// create, the removes, the rename and the sync all take the directory's fd —
+// unix.Openat, unix.Unlinkat, unix.Renameat and unix.Fsync on it — never the
+// path built from its name. A swap of the directory's path after the
+// validation (the directory moved, another stood in its place) cannot move
+// the write: the files stand in the directory the write checked, the sync
+// acknowledges the directory the write changed, and the marker and the entry
+// cannot land in different directories.
 func writeResultStoreFile(directory *os.File, name string, encoded []byte) error {
-	temporary := filepath.Join(directory.Name(), name+".tmp")
+	temporary := name + ".tmp"
 	// THE TEMPORARY IS OPENED, NOT WRITTEN BY PATH. os.WriteFile would follow a
 	// symlink at the name and fill whatever it points at; O_NOFOLLOW refuses a
 	// symlink there. O_EXCL refuses a name that already stands — a leftover .tmp
@@ -408,7 +465,7 @@ func writeResultStoreFile(directory *os.File, name string, encoded []byte) error
 	// the create and a chmod that never comes. One descriptor carries the write,
 	// the fsync and the close: no re-open by path, and no window in which another
 	// file stands under the name that is being synced.
-	descriptor, err := unix.Open(temporary, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	descriptor, err := unix.Openat(directory.Fd(), temporary, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return fmt.Errorf("write result store file: %w", err)
 	}
@@ -417,22 +474,22 @@ func writeResultStoreFile(directory *os.File, name string, encoded []byte) error
 		written, writeErr := unix.Write(descriptor, remaining)
 		if writeErr != nil {
 			unix.Close(descriptor)
-			os.Remove(temporary)
+			unix.Unlinkat(directory.Fd(), temporary, 0)
 			return fmt.Errorf("write result store file: %w", writeErr)
 		}
 		remaining = remaining[written:]
 	}
 	if err := unix.Fsync(descriptor); err != nil {
 		unix.Close(descriptor)
-		os.Remove(temporary)
+		unix.Unlinkat(directory.Fd(), temporary, 0)
 		return fmt.Errorf("sync result store file: %w", err)
 	}
 	if err := unix.Close(descriptor); err != nil {
-		os.Remove(temporary)
+		unix.Unlinkat(directory.Fd(), temporary, 0)
 		return fmt.Errorf("close result store file: %w", err)
 	}
-	if err := os.Rename(temporary, filepath.Join(directory.Name(), name)); err != nil {
-		os.Remove(temporary)
+	if err := unix.Renameat(directory.Fd(), temporary, directory.Fd(), name); err != nil {
+		unix.Unlinkat(directory.Fd(), temporary, 0)
 		return fmt.Errorf("commit result store file: %w", err)
 	}
 	// FROM HERE THE FILE MAY STAND: the rename committed, and a failure from
@@ -464,7 +521,7 @@ func (state *FileState) ReadResultStoreEntry(match ResultStoreEntry) (ResultStor
 		return ResultStoreEntry{}, errors.New("policy state unavailable")
 	}
 	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := readResultStoreFile(filepath.Join(state.path+resultStoreSuffix, key))
+	contents, err := state.readResultStoreFile(key)
 	if errors.Is(err, os.ErrNotExist) {
 		return ResultStoreEntry{}, errors.New("no result store entry under this key")
 	}
@@ -499,7 +556,7 @@ func (state *FileState) ReadResultStoreMarker(match ResultStoreEntry) (ResultSto
 		return ResultStoreMarker{}, errors.New("policy state unavailable")
 	}
 	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := readResultStoreFile(filepath.Join(state.path+resultStoreSuffix, key+resultStoreMarkerSuffix))
+	contents, err := state.readResultStoreFile(key + resultStoreMarkerSuffix)
 	if errors.Is(err, os.ErrNotExist) {
 		return ResultStoreMarker{}, errors.New("no created marker under this key")
 	}
@@ -516,17 +573,26 @@ func (state *FileState) ReadResultStoreMarker(match ResultStoreEntry) (ResultSto
 	return document.Marker, nil
 }
 
-// readResultStoreFile reads one store file for what it is: O_NOFOLLOW refuses a
-// symlink at the name, and the open is checked to be a regular file with no
-// group or other bits — the journal's own guard, on the store's files. A store
-// file anyone else can read is a result anyone else can read, and the store
-// stands on the journal's disk for no one else.
-func readResultStoreFile(path string) ([]byte, error) {
-	descriptor, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+// readResultStoreFile reads one store file for what it is, THROUGH THE
+// DIRECTORY'S VALIDATED DESCRIPTOR: the directory is opened with the write's
+// own guards — O_NOFOLLOW at it, group and other bits refused — and the file
+// is opened relative to it, O_NOFOLLOW at its name, so a symlink at the name
+// is refused and a swap of the directory's path cannot move the read into
+// another directory. The open is checked to be a regular file with no group
+// or other bits — the journal's own guard, on the store's files: a store file
+// anyone else can read is a result anyone else can read, and the store stands
+// on the journal's disk for no one else.
+func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
+	directory, err := state.openResultStoreDirectoryForRead()
 	if err != nil {
 		return nil, err
 	}
-	file := os.NewFile(uintptr(descriptor), path)
+	defer directory.Close()
+	descriptor, err := unix.Openat(directory.Fd(), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(descriptor), filepath.Join(directory.Name(), name))
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
