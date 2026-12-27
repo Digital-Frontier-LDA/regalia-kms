@@ -394,19 +394,43 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 // cleaned parent could name a different directory from the one the journal
 // stands in. The split keeps the prefix byte for byte.
 func (state *FileState) openResultStoreDirectory() (*os.File, *os.File, error) {
+	return state.openResultStoreDirectoryAt(true)
+}
+
+// beforeResultStoreParentOpen runs between the journal path's check and the
+// parent's open. Production runs nothing there; a test replaces it, restored
+// with t.Cleanup, to change the path in that window.
+var beforeResultStoreParentOpen = func() {}
+
+// openResultStoreDirectoryAt opens the store's parent and directory for the
+// write (create: the directory is made on first write) or for the read (it is
+// not), and pins both to the journal this state holds.
+func (state *FileState) openResultStoreDirectoryAt(create bool) (*os.File, *os.File, error) {
 	if err := checkResultStoreJournalPath(state.path); err != nil {
 		return nil, nil, err
 	}
 	parentName, base := splitJournalPath(state.path)
 	name := base + resultStoreSuffix
+	beforeResultStoreParentOpen()
 	parentDescriptor, err := unix.Open(parentName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open result store parent: %w", err)
 	}
 	parent := os.NewFile(uintptr(parentDescriptor), parentName)
-	if err := unix.Mkdirat(int(parent.Fd()), name, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+	// THE OPENED PARENT HOLDS THE JOURNAL THIS STATE HAS LOCKED: the name the
+	// journal stands under in the opened parent, read without following a
+	// link, must be the very file this state opened — same device, same inode.
+	// A path changed between the check above and the open lands on a parent
+	// that does not hold the locked journal, and the store is refused there.
+	if err := holdsJournal(parent, base, state.file); err != nil {
 		parent.Close()
-		return nil, nil, fmt.Errorf("create result store: %w", err)
+		return nil, nil, err
+	}
+	if create {
+		if err := unix.Mkdirat(int(parent.Fd()), name, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+			parent.Close()
+			return nil, nil, fmt.Errorf("create result store: %w", err)
+		}
 	}
 	descriptor, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -428,6 +452,22 @@ func (state *FileState) openResultStoreDirectory() (*os.File, *os.File, error) {
 		return nil, nil, err
 	}
 	return directory, parent, nil
+}
+
+// holdsJournal refuses a parent whose entry for the journal's name is not the
+// journal file this state holds open.
+func holdsJournal(parent *os.File, base string, journal *os.File) error {
+	var entry, held unix.Stat_t
+	if err := unix.Fstatat(int(parent.Fd()), base, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("the result store's parent does not hold the policy journal: %w", err)
+	}
+	if err := unix.Fstat(int(journal.Fd()), &held); err != nil {
+		return fmt.Errorf("stat policy journal: %w", err)
+	}
+	if entry.Dev != held.Dev || entry.Ino != held.Ino {
+		return errors.New("the result store's parent does not hold the policy journal this state has open")
+	}
+	return nil
 }
 
 // checkResultStoreJournalPath takes the path cases away instead of resolving
@@ -476,19 +516,12 @@ func sameDevice(first, second *os.File) error {
 // file opens take: a file read through the validated directory, not through
 // the path re-resolved, where a different directory could stand under it.
 func (state *FileState) openResultStoreDirectoryForRead() (*os.File, error) {
-	return openValidatedResultStoreDirectory(state.path + resultStoreSuffix)
-}
-
-// openValidatedResultStoreDirectory opens the store's directory and checks it
-// for what it is: O_NOFOLLOW refuses a symlink at it, and group or other bits
-// on the directory are the same corruption as on the journal file — a store
-// anyone else can write is a store anyone else can corrupt.
-func openValidatedResultStoreDirectory(directory string) (*os.File, error) {
-	descriptor, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	directory, parent, err := state.openResultStoreDirectoryAt(false)
 	if err != nil {
-		return nil, fmt.Errorf("open result store: %w", err)
+		return nil, err
 	}
-	return validateResultStoreDirectory(os.NewFile(uintptr(descriptor), directory))
+	parent.Close()
+	return directory, nil
 }
 
 // splitJournalPath splits the journal's path at its last separator without

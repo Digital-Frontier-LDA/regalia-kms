@@ -572,6 +572,60 @@ func TestASymlinkedJournalWritesNoStore(t *testing.T) {
 	}
 }
 
+// A PATH CHANGED BEFORE THE PARENT IS OPENED DOES NOT MOVE THE STORE: between
+// the journal path's check and the parent's open, the journal's directory is
+// moved away and another stands under its name — a plain directory holding a
+// different journal on the same disk, or a symlink to one. The opened parent
+// must hold the very journal this state has locked; neither replacement does,
+// so the write is refused and no store directory is made anywhere.
+func TestAParentChangedBeforeItsOpenWritesNoStore(t *testing.T) {
+	for _, replacement := range []string{"directory", "symlink"} {
+		t.Run(replacement, func(t *testing.T) {
+			base := t.TempDir()
+			parentName := base + "/state"
+			if err := os.Mkdir(parentName, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			state, err := OpenFileState(parentName + "/policy-state.jsonl")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = state.Close() })
+			other := base + "/other"
+			if err := os.Mkdir(other, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(other+"/policy-state.jsonl", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			original := beforeResultStoreParentOpen
+			beforeResultStoreParentOpen = func() {
+				if err := os.Rename(parentName, base+"/moved"); err != nil {
+					t.Errorf("the change could not move the parent: %v", err)
+				}
+				if replacement == "directory" {
+					err = os.Rename(other, parentName)
+				} else {
+					err = os.Symlink(other, parentName)
+				}
+				if err != nil {
+					t.Errorf("the change could not stand the replacement: %v", err)
+				}
+			}
+			t.Cleanup(func() { beforeResultStoreParentOpen = original })
+			err = state.StoreResult(context.Background(), storeEntryFixture())
+			if err == nil || !strings.Contains(err.Error(), "does not hold the policy journal") {
+				t.Fatalf("the write through a parent that does not hold the locked journal was not refused: %v", err)
+			}
+			for _, side := range []string{base + "/moved", parentName, other} {
+				if _, err := os.Stat(side + "/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("the refused write left a store directory in %s: %v", side, err)
+				}
+			}
+		})
+	}
+}
+
 // THE MARKER OUTLIVES THE ENTRY'S COLLECTION: collection is later work, and it
 // removes the entry's file at the reservation's expiry — the marker is a file of
 // its own beside it, and it is what stands, read back under the same key, when
