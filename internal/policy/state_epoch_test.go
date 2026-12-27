@@ -356,9 +356,9 @@ func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
 // checks and the lock — pins where that call runs: a source still to be asked by the
 // time the hook fires would be asked under the lock the very next line takes, and the
 // read before the lock is the one the reservation commits. A lease that advances in
-// the wait leaves the entry with the older epoch, and it fails closed — a release
-// requires the entry's epochs to equal the node's live ones, so such an entry is never
-// released and recovers by the void.
+// the wait leaves the entry's epochs unequal to the node's live ones, and the release
+// this design plans refuses such an entry; how such an entry is recovered is not
+// decided yet.
 func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
 	if err != nil {
@@ -389,6 +389,9 @@ func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	sourceAskedBeforeHook := false
 	reached := make(chan struct{})
 	reachedOnce := false
+	// Install the hook before the worker starts, and restore it only after the worker
+	// has been joined: restoring while the worker may still read it would be a write
+	// racing that read.
 	original := beforeReserveLock
 	beforeReserveLock = func() {
 		sourceMu.Lock()
@@ -399,7 +402,6 @@ func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 			close(reached)
 		}
 	}
-	t.Cleanup(func() { beforeReserveLock = original })
 	// HOLD THE STATE'S LOCK: the reservation's commit waits for it.
 	state.mu.Lock()
 	request := Request{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Operation: "sign", Principal: "spiffe://regalia/workload/tx-signer",
@@ -407,11 +409,26 @@ func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 		ContentType: "application/octet-stream", Algorithm: "ecdsa", PayloadBytes: 1,
 		ExpiresAt: time.Now().Add(30 * time.Second)}
 	decisions := make(chan Decision, 1)
-	go func() { decisions <- engine.Evaluate(context.Background(), request) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		decisions <- engine.Evaluate(context.Background(), request)
+	}()
+	// EVERY WAIT IS BOUNDED, AND EVERY TIMEOUT JOINS BEFORE IT FAILS: release what the
+	// test holds, join the worker, and restore the hook, so the failure path never
+	// races the worker on the hook or blocks on the state's mutex in Close.
+	joinAndRestore := func() {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+		beforeReserveLock = original
+	}
 	select {
 	case <-reached:
 	case <-time.After(5 * time.Second):
 		state.mu.Unlock()
+		joinAndRestore()
 		t.Fatal("the reservation never reached the state's lock")
 	}
 	// The lease advances while the reservation waits for the lock.
@@ -419,7 +436,13 @@ func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	epoch = 43
 	sourceMu.Unlock()
 	state.mu.Unlock()
-	decision := <-decisions
+	var decision Decision
+	select {
+	case decision = <-decisions:
+	case <-time.After(5 * time.Second):
+		joinAndRestore()
+		t.Fatal("the reservation never delivered its decision")
+	}
 	if !decision.Allowed {
 		t.Fatalf("the reservation was refused while the lease admitted it: %+v", decision)
 	}
@@ -467,4 +490,8 @@ func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	if callsForTwo != 2 {
 		t.Fatalf("the source was read %d times for two reservations, want one read each", callsForTwo)
 	}
+	// The decision came through a buffered channel, so the worker has finished or is
+	// one write away: join it (bounded) and restore the hook before the test ends, so
+	// the restore never races a read of the hook.
+	joinAndRestore()
 }

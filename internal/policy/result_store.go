@@ -110,8 +110,8 @@ type ResultStoreMarker struct {
 //
 // The key facts stand in the embedded marker, the one record that outlives the
 // entry's collection. Beside them, only in the entry, are the policy the
-// reservation committed under, the two epoch facts in force at the commit and
-// the result itself.
+// reservation committed under, the two epoch facts read immediately before
+// the commit, and the result itself.
 type ResultStoreEntry struct {
 	ResultStoreMarker
 	// PolicyID is the policy the reservation was committed under: part of the
@@ -121,9 +121,9 @@ type ResultStoreEntry struct {
 	// builds the nonceKey from it, so a void for one policy's reservation
 	// cannot refuse another's that reuses the nonce string.
 	PolicyID string `json:"policy_id"`
-	// The two epoch facts in force at the commit: the fencing epoch the
-	// reservation carries, stamped from the site's lease, and the
-	// operational-state state epoch the serving lease names.
+	// The two epoch facts read immediately before the commit: the fencing
+	// epoch the reservation carries, stamped from the site's lease, and the
+	// operational-state state epoch the serving lease named at that read.
 	FencingEpoch uint64 `json:"fencing_epoch"`
 	StateEpoch   int64  `json:"state_epoch"`
 	// The verified result itself, and the content type it is served under.

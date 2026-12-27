@@ -126,13 +126,12 @@ type resultSealFacts struct {
 // runner's check that the operation has finished, before the "success" record
 // and before the response is written: a refusal at any of those points finds
 // the entry already durable, and that is what makes the recovery of a refused
-// answer possible. The entry records the two epoch facts in force at the
-// commit — the reservation's fencing epoch, and the state epoch the serving
-// lease named at the read immediately before the commit, stamped into the
-// reservation beside it by the policy engine at the reservation — beside the
-// reservation's match key
-// and its expiry, and with it the created marker, which outlives the entry's
-// collection.
+// answer possible. The entry records the two epoch facts read immediately
+// before the commit — the reservation's fencing epoch, and the state epoch
+// the serving lease named at that read, stamped into the reservation beside
+// it by the policy engine at the reservation — beside the reservation's match
+// key and its expiry, and with it the created marker, which outlives the
+// entry's collection.
 //
 // THE WRITE'S OWN LIFETIME AND ITS BOUNDED WAIT. The store write does not
 // take the operation's context as its lifetime: the executor's timeout ends

@@ -761,7 +761,7 @@ Still missing for the whole profile:
   match key (object, operation, principal, nonce, payload digest, sequence, purpose, environment, content type;
   the seal's nonce and ciphertext for `seal-envelope`; the wrap's envelope AAD; and the reservation's `ExpiresAt`,
   which is the entry's validity bound), with the reservation's fencing epoch and the state epoch its lease named
-  at the commit, under the journal's lock and with its own durability discipline (a temporary file, an
+  at the read before the commit, under the journal's lock and with its own durability discipline (a temporary file, an
   fsync, a rename, an fsync of the directory): the created marker — durable, non-secret, the entry's key facts,
   nothing of the result, retained past the entry's collection: the entry's own write proceeds only once
   the marker stands, and both survive the refusal that withholds the answer and the daemon's restart.
@@ -790,6 +790,7 @@ Still missing for the whole profile:
   assumes a stable host filesystem layout: a mount over the state directory or another view of it is outside
   it; moving `.results` during a run can hide earlier writes; each start opens the configured directory anew,
   so moving it between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
+- an entry whose epochs no longer match the live lease has, today, no release and no void;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.

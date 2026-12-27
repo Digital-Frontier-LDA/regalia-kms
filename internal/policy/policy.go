@@ -182,12 +182,12 @@ type Reservation struct {
 	// immediately before this reservation's commit: the state fact beside the fencing
 	// Epoch above, taken from the engine's per-reservation read (SetStateEpochSource) —
 	// never read at the result store's write, which runs after the token and must not
-	// stamp the lease's epoch at the wrong moment. A lease that advances while the
-	// reservation waits for the state's lock leaves the entry with the older epoch, and
-	// it fails closed: a release requires the entry's epochs to equal the node's live
-	// ones, so such an entry is never released and recovers by the void. A node without
-	// operational state, or an unadmitted lease, stamps 0, and omitempty keeps its
-	// events marshalling exactly as they did before the field.
+	// stamp the lease's epoch at the wrong moment. An epoch change after that read —
+	// while the reservation waits for the state's lock, or later — leaves the entry's
+	// epochs unequal to the node's live ones, and the release this design plans
+	// refuses such an entry; how such an entry is recovered is not decided yet. A node
+	// without operational state, or an unadmitted lease, stamps 0, and omitempty keeps
+	// its events marshalling exactly as they did before the field.
 	StateEpoch int64             `json:"state_epoch,omitempty"`
 	Principal  string            `json:"principal"`
 	Nonce      string            `json:"nonce"`
