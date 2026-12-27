@@ -474,7 +474,7 @@ func run() error {
 			// required durability step: a failure or an ambiguous one refuses the
 			// operation with the result zeroed (the design's P16).
 			// A PATH THE STORE WOULD REFUSE IS REFUSED HERE, AT STARTUP: otherwise every
-			// verified result would commit its spend and then be refused at its write.
+			// verified result eligible for storage would commit its spend and then be refused at its write.
 			if err := policyState.CheckResultStorePath(); err != nil {
 				return fmt.Errorf("policy_state_path: %w", err)
 			}

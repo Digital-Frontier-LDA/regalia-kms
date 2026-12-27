@@ -739,7 +739,7 @@ func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
 // CheckResultStorePath refuses, before the store is enabled, a journal path the store's write
 // would refuse at every write: not absolute, not clean, or with a symlink in any part. The
 // daemon calls it at startup, so a configuration the store does not serve stops the start
-// instead of letting each verified result commit its spend and then be refused.
+// instead of letting each verified result eligible for storage commit its spend and then be refused.
 func (state *FileState) CheckResultStorePath() error {
 	return checkResultStoreJournalPath(state.path)
 }

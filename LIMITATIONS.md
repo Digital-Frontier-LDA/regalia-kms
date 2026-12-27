@@ -781,15 +781,15 @@ Still missing for the whole profile:
   its marker; collection comes with the shared-state form); and it is single-node only (the three-node
   form sits in the shared state, next to the reservations). Until the release and the void are built,
   a refused answer is recovered the old way: a fresh request, or the operator's
-  sequence re-anchor. Where the store stands: the policy journal's own directory, opened once at startup
-  and held for the process's life — the journal is opened in it without following a link, locked before
-  its first read, and every store write and read goes through that held directory, never through the
-  journal's name. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
-  clean, or has a symlink in any part, and the store refuses a journal with more than one link. Not
-  covered, all of them needing the host's root: a mount or bind mount laid over the state directory while
-  the daemon runs, or a second view of it (the lock on the journal's inode still refuses a second
-  writer); a state directory moved between two starts (a later start finds the store by the name again);
-  and the high-water sidecar, which is still opened by its name;
+  sequence re-anchor. Where the store stands: preflight verifies an existing journal by its path, unlocked;
+  the writer then opens the journal relative to its directory without following a final symlink, locks it
+  before its replay, and keeps the directory of its successful open for the life of the state. Store reads
+  and writes go through that directory; a later check of the configured path can refuse access, never
+  redirect it. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
+  clean, or has a symlink in any part, and the store refuses a journal with more than one link. Not covered,
+  each needing write access to the state directory (the host's root or the service account): a mount laid
+  over it, or a second view of it; the store's `.results` directory moved within a run, or the state
+  directory between two starts (the store is then found empty); and the high-water sidecar, opened by name;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.

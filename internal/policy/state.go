@@ -66,7 +66,7 @@ type FileState struct {
 	path               string
 	// directory is the journal's own directory, opened once at OpenFileState and held for the
 	// state's life: the journal is opened relative to it, and the result store works only
-	// through it — nothing is placed or read through the journal's name again (the store's path
+	// through it — nothing is placed or read through the journal's configured path again (the store's path
 	// rule still reads the name, and can refuse on it, never redirect), so a directory moved, replaced
 	// or shown elsewhere after the open does not move the store. lock is the descriptor the
 	// exclusive lock was taken on before the first read, when the journal already stood.
