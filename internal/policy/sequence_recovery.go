@@ -465,7 +465,7 @@ func (state *FileState) OrphanedReservations(chainID string, accountNumber, obse
 	if state.closed || state.file == nil {
 		return nil, errors.New("policy state unavailable")
 	}
-	events, err := readState(state.path)
+	events, err := state.readJournal()
 	if err != nil {
 		return nil, fmt.Errorf("policy state journal: %w", err)
 	}

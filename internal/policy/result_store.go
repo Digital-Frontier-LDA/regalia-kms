@@ -412,7 +412,10 @@ func (state *FileState) openResultStoreDirectoryAt(create bool) (*os.File, *os.F
 	parentName, base := splitJournalPath(state.path)
 	name := base + resultStoreSuffix
 	beforeResultStoreParentOpen()
-	parentDescriptor, err := unix.Open(parentName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// THE PARENT IS THE JOURNAL'S HELD DIRECTORY, never its name resolved again: a copy of the
+	// descriptor OpenFileState opened once, so a directory moved, replaced or shown elsewhere since
+	// the open does not move the store.
+	parentDescriptor, err := unix.FcntlInt(state.directory.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open result store parent: %w", err)
 	}

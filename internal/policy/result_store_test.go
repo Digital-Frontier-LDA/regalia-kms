@@ -538,12 +538,12 @@ func TestTheStoreRefusesAJournalPathItCannotPin(t *testing.T) {
 	}
 }
 
-// A JOURNAL REACHED THROUGH A FINAL SYMLINK WRITES NOTHING: the journal opens
-// the file on B, and a store written beside the link would stand on A — on
-// another disk, where losing A alone would leave a committed spend on B with
-// no recovery file. The write is refused, and no store directory is made on
-// either side.
-func TestASymlinkedJournalWritesNoStore(t *testing.T) {
+// A JOURNAL REACHED THROUGH A FINAL SYMLINK IS REFUSED AT ITS OPEN: the journal
+// is opened relative to its directory without following a link, so a link at
+// the journal's name never opens — the state that would hold a journal on B
+// while its name and its store stand on A never starts, and no store
+// directory is made on either side.
+func TestASymlinkedJournalIsRefusedAtItsOpen(t *testing.T) {
 	base := t.TempDir()
 	for _, name := range []string{"A", "B"} {
 		if err := os.Mkdir(base+"/"+name, 0o700); err != nil {
@@ -557,28 +557,28 @@ func TestASymlinkedJournalWritesNoStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := OpenFileState(base + "/A/policy-state.jsonl")
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		_ = state.Close()
+		t.Fatal("a journal reached through a final symlink opened")
 	}
-	t.Cleanup(func() { _ = state.Close() })
-	err = state.StoreResult(context.Background(), storeEntryFixture())
-	if err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("the write beside a symlinked journal was not refused: %v", err)
+	if !strings.Contains(err.Error(), "open policy state") {
+		t.Fatalf("the symlinked journal was refused as %q, want the journal's open", err)
 	}
 	for _, side := range []string{"A", "B"} {
 		if _, err := os.Stat(base + "/" + side + "/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("the refused write left a store directory under %s: %v", side, err)
+			t.Fatalf("the refused open left a store directory under %s: %v", side, err)
 		}
 	}
 }
 
-// A PATH CHANGED BEFORE THE PARENT IS OPENED DOES NOT MOVE THE STORE: between
-// the journal path's check and the parent's open, the journal's directory is
-// moved away and another stands under its name — a plain directory holding a
-// different journal on the same disk, or a symlink to one. The opened parent
-// must hold the very journal this state has locked; neither replacement does,
-// so the write is refused and no store directory is made anywhere.
-func TestAParentChangedBeforeItsOpenWritesNoStore(t *testing.T) {
+// THE STORE FOLLOWS THE DIRECTORY THE JOURNAL WAS OPENED IN, NOT ITS NAME: the
+// journal's directory is moved away after the open and another stands under
+// its name — a plain directory holding a different journal, a symlink to one,
+// or a directory holding a second link of the very same journal. The store is
+// never written beside the replacement: the moved directory, the one the
+// journal was opened in, holds the write and the read finds it there; a
+// symlink at the name is refused by the path rule; a second link is refused.
+func TestTheStoreFollowsTheDirectoryTheJournalWasOpenedIn(t *testing.T) {
 	for _, replacement := range []string{"directory", "symlink", "hard link"} {
 		t.Run(replacement, func(t *testing.T) {
 			base := t.TempDir()
@@ -618,22 +618,69 @@ func TestAParentChangedBeforeItsOpenWritesNoStore(t *testing.T) {
 				if err != nil {
 					t.Errorf("the change could not stand the replacement: %v", err)
 				}
+				beforeResultStoreParentOpen = func() {}
 			}
 			t.Cleanup(func() { beforeResultStoreParentOpen = original })
-			err = state.StoreResult(context.Background(), storeEntryFixture())
-			want := "does not hold the policy journal"
-			if replacement == "hard link" {
-				want = "links"
+			entry := storeEntryFixture()
+			err = state.StoreResult(context.Background(), entry)
+			switch replacement {
+			case "directory":
+				if err != nil {
+					t.Fatalf("the write into the directory the journal was opened in was refused: %v", err)
+				}
+				if _, err := os.Stat(base + "/moved/policy-state.jsonl.results"); err != nil {
+					t.Fatalf("the store is not beside the journal, in the directory it was opened in: %v", err)
+				}
+				if _, err := state.ReadResultStoreEntry(entry); err != nil {
+					t.Fatalf("the read did not find the entry the write made: %v", err)
+				}
+			case "symlink":
+				if err == nil || !strings.Contains(err.Error(), "symlink") {
+					t.Fatalf("a symlink at the journal's directory name was not refused: %v", err)
+				}
+			case "hard link":
+				if err == nil || !strings.Contains(err.Error(), "links") {
+					t.Fatalf("a journal with a second link was not refused: %v", err)
+				}
 			}
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("the write through a parent that does not hold the locked journal was not refused: %v", err)
+			if _, err := os.Stat(parentName + "/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a store directory stands beside the replacement, where the journal was never opened: %v", err)
 			}
-			for _, side := range []string{base + "/moved", parentName, other} {
-				if _, err := os.Stat(side + "/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("the refused write left a store directory in %s: %v", side, err)
+			if replacement != "directory" {
+				if _, err := os.Stat(base + "/moved/policy-state.jsonl.results"); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("the refused write left a store directory: %v", err)
 				}
 			}
 		})
+	}
+}
+
+// THE LOCK COMES BEFORE THE FIRST READ: a second state on a journal another
+// state holds is refused for the lock, before it reads a byte — proven with a
+// journal the first state's holder has made unreadable since, which a second
+// state that read first would refuse for its content instead.
+func TestASecondStateIsRefusedBeforeItReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy-state.jsonl")
+	first, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = first.Close() })
+	journal, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := journal.WriteString("not a journal line\n"); err != nil {
+		t.Fatal(err)
+	}
+	journal.Close()
+	second, err := OpenFileState(path)
+	if err == nil {
+		_ = second.Close()
+		t.Fatal("a second state opened a journal another state holds")
+	}
+	if !strings.Contains(err.Error(), "already open by another process") {
+		t.Fatalf("the second state was refused as %q: it read the journal before it asked for the lock", err)
 	}
 }
 
