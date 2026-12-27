@@ -200,7 +200,7 @@ var errStoreFileMayStand = errors.New("the result store file may stand: the rena
 // A failure here is the write's ambiguous outcome (above): the rename has
 // committed by the time the directory is synced.
 var syncResultStoreDirectory = func(name string, file *os.File) error {
-	return unix.Fsync(file.Fd())
+	return unix.Fsync(int(file.Fd()))
 }
 
 // syncResultStoreParent is the store's parent directory sync as one swappable
@@ -465,7 +465,7 @@ func writeResultStoreFile(directory *os.File, name string, encoded []byte) error
 	// the create and a chmod that never comes. One descriptor carries the write,
 	// the fsync and the close: no re-open by path, and no window in which another
 	// file stands under the name that is being synced.
-	descriptor, err := unix.Openat(directory.Fd(), temporary, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	descriptor, err := unix.Openat(int(directory.Fd()), temporary, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return fmt.Errorf("write result store file: %w", err)
 	}
@@ -474,22 +474,22 @@ func writeResultStoreFile(directory *os.File, name string, encoded []byte) error
 		written, writeErr := unix.Write(descriptor, remaining)
 		if writeErr != nil {
 			unix.Close(descriptor)
-			unix.Unlinkat(directory.Fd(), temporary, 0)
+			unix.Unlinkat(int(directory.Fd()), temporary, 0)
 			return fmt.Errorf("write result store file: %w", writeErr)
 		}
 		remaining = remaining[written:]
 	}
 	if err := unix.Fsync(descriptor); err != nil {
 		unix.Close(descriptor)
-		unix.Unlinkat(directory.Fd(), temporary, 0)
+		unix.Unlinkat(int(directory.Fd()), temporary, 0)
 		return fmt.Errorf("sync result store file: %w", err)
 	}
 	if err := unix.Close(descriptor); err != nil {
-		unix.Unlinkat(directory.Fd(), temporary, 0)
+		unix.Unlinkat(int(directory.Fd()), temporary, 0)
 		return fmt.Errorf("close result store file: %w", err)
 	}
-	if err := unix.Renameat(directory.Fd(), temporary, directory.Fd(), name); err != nil {
-		unix.Unlinkat(directory.Fd(), temporary, 0)
+	if err := unix.Renameat(int(directory.Fd()), temporary, int(directory.Fd()), name); err != nil {
+		unix.Unlinkat(int(directory.Fd()), temporary, 0)
 		return fmt.Errorf("commit result store file: %w", err)
 	}
 	// FROM HERE THE FILE MAY STAND: the rename committed, and a failure from
@@ -588,7 +588,7 @@ func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
 		return nil, err
 	}
 	defer directory.Close()
-	descriptor, err := unix.Openat(directory.Fd(), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	descriptor, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
