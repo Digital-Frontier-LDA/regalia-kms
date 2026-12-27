@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -343,5 +344,95 @@ func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
 	request.Nonce = "nonce_000000000002"
 	if decision := plain.Evaluate(context.Background(), request); !decision.Allowed || decision.Reservation.StateEpoch != 0 {
 		t.Fatalf("a node without operational state stamped state epoch %d, want 0: %+v", decision.Reservation.StateEpoch, decision)
+	}
+}
+
+// THE STATE EPOCH IS THE LEASE'S AT THE COMMIT, NOT AT THE READ BEFORE THE LOCK: the
+// serving lease can advance while a reservation waits for the state's lock, and an epoch
+// read before the lock would commit the older one — the journal event, the decision's
+// reservation and the stored entry would all record a fact the lease no longer names. The
+// state samples its source under the lock, at the commit, and the fact it commits is the
+// one every record carries.
+func TestTheStateEpochIsSampledAtTheCommit(t *testing.T) {
+	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	// A non-Cosmos policy keeps this test on the epoch rule alone: no amounts are
+	// reserved, so quota cannot mask the classification under test.
+	base := Policy{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Algorithm: "ecdsa", Operation: "sign", ID: "wallet-sign", ContentTypes: []string{"application/octet-stream"}, MaxPayloadBytes: 4096, MaxFuture: time.Minute}
+	engine, err := New([]Policy{base}, state, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// THE LEASE: its state epoch, as the serving lease names it. 42 while the
+	// reservation stands before the state's lock, 43 by the time the commit runs.
+	var sourceMu sync.Mutex
+	epoch := int64(42)
+	engine.SetStateEpochSource(func(context.Context) int64 {
+		sourceMu.Lock()
+		defer sourceMu.Unlock()
+		return epoch
+	})
+	// The hook stands between the reservation's checks and the lock, so by the time it
+	// answers, a read before the lock (if one ran) is done, and the source can move to
+	// the newer epoch with the commit still waiting for the lock.
+	reached := make(chan struct{})
+	reachedOnce := false
+	original := beforeReserveLock
+	beforeReserveLock = func() {
+		if !reachedOnce {
+			reachedOnce = true
+			close(reached)
+		}
+	}
+	t.Cleanup(func() { beforeReserveLock = original })
+	// HOLD THE STATE'S LOCK: the reservation's commit waits for it.
+	state.mu.Lock()
+	request := Request{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Operation: "sign", Principal: "spiffe://regalia/workload/tx-signer",
+		RequestID: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", Nonce: "nonce_000000000001",
+		ContentType: "application/octet-stream", Algorithm: "ecdsa", PayloadBytes: 1,
+		ExpiresAt: time.Now().Add(30 * time.Second)}
+	decisions := make(chan Decision, 1)
+	go func() { decisions <- engine.Evaluate(context.Background(), request) }()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		state.mu.Unlock()
+		t.Fatal("the reservation never reached the state's lock")
+	}
+	// The lease advances while the commit waits for the lock.
+	sourceMu.Lock()
+	epoch = 43
+	sourceMu.Unlock()
+	state.mu.Unlock()
+	decision := <-decisions
+	if !decision.Allowed {
+		t.Fatalf("the reservation was refused while the lease admitted it: %+v", decision)
+	}
+	if decision.Reservation.StateEpoch != 43 {
+		t.Fatalf("the decision's reservation carries state epoch %d, want the lease's at the commit (43) — 42 is the read before the lock", decision.Reservation.StateEpoch)
+	}
+	events, err := readState(state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Reservation.StateEpoch != 43 {
+		t.Fatalf("the committed journal event carries state epoch %v, want the lease's at the commit (43) — 42 is the read before the lock", events)
+	}
+	// And the entry that stands beside it: the store takes the epoch from the
+	// decision's reservation, so it carries the commit's fact too.
+	entry := storeEntryFixture()
+	entry.StateEpoch = decision.Reservation.StateEpoch
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := state.ReadResultStoreEntry(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.StateEpoch != 43 {
+		t.Fatalf("the stored entry carries state epoch %d, want the lease's at the commit (43) — 42 is the read before the lock", stored.StateEpoch)
 	}
 }
