@@ -22,19 +22,26 @@ type releaseImage struct {
 
 type releaseDisk struct {
 	*FileState
-	entry   ResultStoreEntry
-	path    string
-	fail    func(name string, image releaseImage) bool
-	synced  []releaseImage
-	failed  int
-	records int
+	entry  ResultStoreEntry
+	path   string
+	fail   func(name string, image releaseImage) bool
+	synced []releaseImage
+	failed int
+}
+
+func releaseEntryFixture() ResultStoreEntry {
+	entry := storeEntryFixture()
+	entry.ExpiresAt = time.Now().UTC().Add(time.Hour)
+	entry.OriginalRequestID = "018f0000-0000-7000-8000-000000000001"
+	entry.AuthorizedSequence = 1
+	entry.AuthorizedAcknowledged = true
+	return entry
 }
 
 func newReleaseDisk(t *testing.T) *releaseDisk {
 	t.Helper()
 	state := openState(t)
-	entry := storeEntryFixture()
-	entry.ExpiresAt = time.Now().UTC().Add(time.Hour)
+	entry := releaseEntryFixture()
 	key := resultStoreKey(entry.ResultStoreMarker)
 	d := &releaseDisk{FileState: state, entry: entry, path: filepath.Join(state.path+resultStoreSuffix, key)}
 	original := syncResultStoreDirectory
@@ -129,13 +136,9 @@ func (d *releaseDisk) ambiguous(t *testing.T, marker string) {
 
 func (d *releaseDisk) refuse(t *testing.T, reason error) {
 	t.Helper()
-	before := d.records
-	got, err := d.ReleaseResult(t.Context(), d.entry.ResultStoreMarker, func() error {
-		d.records++
-		return nil
-	})
-	if !errors.Is(err, reason) || len(got.Result) != 0 || d.records != before {
-		t.Fatalf("release returned %d bytes, %d records, err = %v, want refusal before audit with %v", len(got.Result), d.records-before, err, reason)
+	got, err := d.PrepareRelease(t.Context(), d.entry.ResultStoreMarker)
+	if !errors.Is(err, reason) || len(got.Result) != 0 {
+		t.Fatalf("preparation returned %d bytes, err = %v, want refusal with %v", len(got.Result), err, reason)
 	}
 }
 
@@ -150,32 +153,41 @@ func (d *releaseDisk) failNextRelease(t *testing.T) {
 	}
 }
 
-// FileState.ReleaseResult takes the coordinator's error-returning audit
-// callback. Check the completed syncs at that boundary, before any response.
-func (d *releaseDisk) deliver(t *testing.T, states ...string) {
+// Only syncs with the entry still present can prove durability before
+// collection. Allow an extra sync before the first marker is written.
+func (d *releaseDisk) wantSyncs(t *testing.T, before int, states ...string) {
 	t.Helper()
-	before, records := len(d.synced), d.records
-	got, err := d.ReleaseResult(t.Context(), d.entry.ResultStoreMarker, func() error {
-		d.records++
-		var seen []string
-		for _, image := range d.synced[before:] {
-			if image.entry == nil {
-				t.Fatal("release synced a directory without the entry")
-			}
+	var seen []string
+	for _, image := range d.synced[before:] {
+		if image.entry == nil {
+			break
+		}
+		if image.state != "" || len(seen) != 0 {
 			seen = append(seen, image.state)
 		}
-		if !slices.Equal(slices.Compact(seen), states) {
-			t.Fatalf("successful directory syncs before audit saw %q, want %q", seen, states)
-		}
-		return nil
-	})
-	if err != nil || d.records != records+1 || !bytes.Equal(got.Result, d.entry.Result) || got.ResultContentType != d.entry.ResultContentType {
-		t.Fatalf("want one audited delivery of the stored result, records = %d, err = %v", d.records-records, err)
 	}
+	if !slices.Equal(slices.Compact(seen), states) {
+		t.Fatalf("directory syncs with the entry present saw %q, want %q", seen, states)
+	}
+}
+
+// PrepareRelease returns to the coordinator before it contacts the collector.
+func (d *releaseDisk) prepare(t *testing.T, states ...string) {
+	t.Helper()
+	before := len(d.synced)
+	got, err := d.PrepareRelease(t.Context(), d.entry.ResultStoreMarker)
+	if err != nil || !bytes.Equal(got.Result, d.entry.Result) || got.ResultContentType != d.entry.ResultContentType {
+		t.Fatalf("preparation did not return the stored result, err = %v", err)
+	}
+	if !d.mu.TryLock() {
+		t.Fatal("preparation retained the store lock across the audit boundary")
+	}
+	d.mu.Unlock()
+	d.wantSyncs(t, before, states...)
 	d.wantRow(t, "created", true)
 }
 
-// FileState.ReleaseResult has no result for a reservation with no files.
+// FileState.PrepareRelease has no result for a reservation with no files.
 func TestNoMarkerAndNoEntryRefuseReleaseForLackOfAResult(t *testing.T) {
 	d := newReleaseDisk(t)
 	d.wantRow(t, "", false)
@@ -183,9 +195,8 @@ func TestNoMarkerAndNoEntryRefuseReleaseForLackOfAResult(t *testing.T) {
 	d.wantRow(t, "", false)
 }
 
-// FileState.ReleaseResult cannot turn the first write into a result.
-func TestAPendingMarkerAloneRefusesReleaseForLackOfAnEntry(t *testing.T) {
-	d := newReleaseDisk(t)
+func (d *releaseDisk) pendingAlone(t *testing.T) {
+	t.Helper()
 	// Obstruct the entry's exclusive temporary create after the pending sync.
 	if err := os.MkdirAll(d.path+".tmp", 0o700); err != nil {
 		t.Fatal(err)
@@ -198,52 +209,48 @@ func TestAPendingMarkerAloneRefusesReleaseForLackOfAnEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.wantRow(t, "pending", false)
+}
+
+// FileState.PrepareRelease cannot turn the first write into a result.
+func TestAPendingMarkerAloneRefusesReleaseForLackOfAnEntry(t *testing.T) {
+	d := newReleaseDisk(t)
+	d.pendingAlone(t)
 	d.refuse(t, ErrNoStoredResult)
 	d.wantRow(t, "pending", false)
 }
 
-// FileState.ReleaseResult must first sync the ambiguous entry and then
+// FileState.PrepareRelease must first sync the ambiguous entry and then
 // persist the created marker. Either failure withholds the bytes and audit.
 func TestAPendingResultIsReleasedOnlyAfterDurablePromotion(t *testing.T) {
 	d := newReleaseDisk(t)
 	d.ambiguous(t, "pending")
 	d.failNextRelease(t)
 	d.wantRow(t, "pending", true)
-	d.deliver(t, "pending", "created")
+	d.prepare(t, "pending", "created")
 }
 
-// FileState.ReleaseResult returns the created entry only after a successful
-// record. A failed append leaves the result available to the next request.
-func TestACreatedEntryDeliversItsBytesOnlyAfterAuditSucceeds(t *testing.T) {
+// FileState.PrepareRelease must sync even an ordinary created entry.
+func TestACreatedEntryIsPreparedOnlyAfterDirectorySync(t *testing.T) {
 	d := newReleaseDisk(t)
 	d.store(t)
-	unavailable := errors.New("audit append failed")
-	got, err := d.ReleaseResult(t.Context(), d.entry.ResultStoreMarker, func() error {
-		d.records++
-		return unavailable
-	})
-	if !errors.Is(err, unavailable) || d.records != 1 || len(got.Result) != 0 {
-		t.Fatalf("failed audit returned %d bytes, records = %d, err = %v", len(got.Result), d.records, err)
-	}
-	d.deliver(t, "created")
+	d.failNextRelease(t)
+	d.prepare(t, "created")
 }
 
-// FileState.ReleaseResult cannot serve the marker left by collection.
+// FileState.PrepareRelease cannot serve the marker left by collection.
 func TestACreatedMarkerWithoutItsCollectedEntryRefusesRelease(t *testing.T) {
 	d := newReleaseDisk(t)
 	d.store(t)
-	if err := os.Remove(d.path); err != nil {
-		t.Fatal(err)
-	}
+	d.collect(t, d.entry.ExpiresAt.Add(24*time.Hour))
+	d.wantRow(t, "created", false)
+	d.collect(t, d.entry.ExpiresAt.Add(48*time.Hour))
 	d.wantRow(t, "created", false)
 	d.refuse(t, ErrNoStoredResult)
 	d.wantRow(t, "created", false)
 }
 
-// FileState.ReleaseResult must durably reconstruct both marker states for
-// the unreachable row. Write the entry directly to simulate corruption.
-func TestAnEntryWithoutAMarkerRequiresBothDurableMarkerWrites(t *testing.T) {
-	d := newReleaseDisk(t)
+func (d *releaseDisk) entryAlone(t *testing.T) {
+	t.Helper()
 	raw, err := json.Marshal(resultStoreDocument{Entry: d.entry, Key: filepath.Base(d.path)})
 	if err != nil {
 		t.Fatal(err)
@@ -255,6 +262,13 @@ func TestAnEntryWithoutAMarkerRequiresBothDurableMarkerWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.wantRow(t, "", true)
+}
+
+// FileState.PrepareRelease must durably reconstruct both marker states for
+// the unreachable row. Write the entry directly to simulate corruption.
+func TestAnEntryWithoutAMarkerRequiresBothDurableMarkerWrites(t *testing.T) {
+	d := newReleaseDisk(t)
+	d.entryAlone(t)
 	// A known failure before rename keeps the same row for the retry.
 	obstacle := d.path + resultStoreMarkerSuffix + ".tmp"
 	if err := os.Mkdir(obstacle, 0o700); err != nil {
@@ -265,10 +279,10 @@ func TestAnEntryWithoutAMarkerRequiresBothDurableMarkerWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.wantRow(t, "", true)
-	d.deliver(t, "pending", "created")
+	d.prepare(t, "pending", "created")
 }
 
-// FileState.ReleaseResult must leave a restartable result even when the
+// FileState.PrepareRelease must leave a restartable result even when the
 // original entry rename was never synced. Model power loss by reopening
 // with only the directory image captured at the last successful sync.
 func TestAReleaseAfterAnAmbiguousEntryWriteSurvivesACrash(t *testing.T) {
@@ -277,7 +291,7 @@ func TestAReleaseAfterAnAmbiguousEntryWriteSurvivesACrash(t *testing.T) {
 	if len(d.synced) != 1 || d.synced[0].entry != nil || d.synced[0].state != "pending" {
 		t.Fatal("the original write should have made only the pending marker durable")
 	}
-	d.deliver(t, "pending", "created")
+	d.prepare(t, "pending", "created")
 	last := d.synced[len(d.synced)-1]
 	path := d.FileState.path
 	if err := d.Close(); err != nil {
@@ -300,10 +314,10 @@ func TestAReleaseAfterAnAmbiguousEntryWriteSurvivesACrash(t *testing.T) {
 	t.Cleanup(func() { _ = reopened.Close() })
 	d.FileState = reopened
 	d.wantRow(t, "created", true)
-	d.deliver(t, "created")
+	d.prepare(t, "created")
 }
 
-// FileState.ReleaseResult and FileState.CollectExpiredResults must sync
+// FileState.PrepareRelease and FileState.CollectExpiredResults must sync
 // even a visible created marker. Its rename can outlive a failed sync.
 func TestACreatedRenameWithAFailedSyncIsResyncedBeforeEveryReleaseAndCollection(t *testing.T) {
 	t.Run("release", func(t *testing.T) {
@@ -317,8 +331,8 @@ func TestACreatedRenameWithAFailedSyncIsResyncedBeforeEveryReleaseAndCollection(
 		}
 		d.wantRow(t, "created", true)
 		d.failNextRelease(t)
-		d.deliver(t, "created")
-		d.deliver(t, "created")
+		d.prepare(t, "created")
+		d.prepare(t, "created")
 	})
 	t.Run("collection", func(t *testing.T) {
 		d := newReleaseDisk(t)
@@ -339,4 +353,197 @@ func TestACreatedRenameWithAFailedSyncIsResyncedBeforeEveryReleaseAndCollection(
 		}
 		d.wantRow(t, "created", false)
 	})
+}
+
+func (d *releaseDisk) collect(t *testing.T, now time.Time) {
+	t.Helper()
+	if err := d.CollectExpiredResults(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// FileState.CollectExpiredResults gives a pending leftover no grace period.
+func TestAPendingMarkerAloneExpiresAtTheReservationBoundary(t *testing.T) {
+	d := newReleaseDisk(t)
+	d.pendingAlone(t)
+	d.collect(t, d.entry.ExpiresAt.Add(-time.Nanosecond))
+	d.wantRow(t, "pending", false)
+	d.fail = func(string, releaseImage) bool { return true }
+	if err := d.CollectExpiredResults(t.Context(), d.entry.ExpiresAt); err == nil || d.failed != 1 {
+		t.Fatalf("expiry must stop at a failed pre-removal sync, err = %v", err)
+	}
+	d.wantRow(t, "pending", false)
+	d.fail = nil
+	d.collect(t, d.entry.ExpiresAt)
+	d.wantRow(t, "", false)
+}
+
+// FileState.CollectExpiredResults must keep the bytes through promotion.
+func TestCollectionRetriesFailedPromotionBeforeRemovingAPendingResult(t *testing.T) {
+	d := newReleaseDisk(t)
+	d.ambiguous(t, "pending")
+	now := d.entry.ExpiresAt.Add(24 * time.Hour)
+	d.fail = func(string, releaseImage) bool { return true }
+	if err := d.CollectExpiredResults(t.Context(), now); err == nil || d.failed != 2 {
+		t.Fatalf("collection must stop on the failed entry sync, err = %v", err)
+	}
+	d.fail = nil
+	d.wantRow(t, "pending", true)
+	// Fail the promotion itself after the entry sync has succeeded.
+	obstacle := d.path + resultStoreMarkerSuffix + ".tmp"
+	if err := os.Mkdir(obstacle, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := len(d.synced)
+	if err := d.CollectExpiredResults(t.Context(), now); err == nil {
+		t.Fatal("collection ignored the failed marker write")
+	}
+	d.wantSyncs(t, before, "pending")
+	d.wantRow(t, "pending", true)
+	if err := os.Remove(obstacle); err != nil {
+		t.Fatal(err)
+	}
+	before = len(d.synced)
+	d.collect(t, now)
+	d.wantSyncs(t, before, "pending", "created")
+	d.wantRow(t, "created", false)
+}
+
+// FileState.CollectExpiredResults repairs a missing marker before unlinking.
+func TestCollectionOfAnUnmarkedEntryDurablyWritesBothMarkerStates(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.entryAlone(t)
+		d.collect(t, d.entry.ExpiresAt.Add(24*time.Hour))
+		d.wantSyncs(t, 0, "pending", "created")
+		d.wantRow(t, "created", false)
+	})
+	t.Run("failed created sync", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.entryAlone(t)
+		now := d.entry.ExpiresAt.Add(24 * time.Hour)
+		d.fail = func(_ string, image releaseImage) bool { return image.state == "created" }
+		if err := d.CollectExpiredResults(t.Context(), now); err == nil || d.failed != 1 {
+			t.Fatalf("collection must stop at the created marker's failed sync, err = %v", err)
+		}
+		d.wantSyncs(t, 0, "pending")
+		d.wantRow(t, "created", true)
+		d.fail = nil
+		before := len(d.synced)
+		d.collect(t, now)
+		d.wantSyncs(t, before, "created")
+		d.wantRow(t, "created", false)
+	})
+}
+
+// FileState.CollectExpiredResults leaves live entries and markers intact.
+func TestCollectionLeavesALiveResultUntouched(t *testing.T) {
+	d := newReleaseDisk(t)
+	d.store(t)
+	before := d.image(t)
+	d.collect(t, d.entry.ExpiresAt.Add(-time.Nanosecond))
+	after := d.image(t)
+	if !bytes.Equal(before.marker, after.marker) || !bytes.Equal(before.entry, after.entry) {
+		t.Fatal("collection changed a live result")
+	}
+	d.prepare(t, "created")
+}
+
+// FileState.CollectExpiredResults cannot remove the durable pending marker
+// while StoreResult is between renames. Once the write commits, a waiting
+// sweep may collect the expired bytes, but the created marker must survive.
+func TestLiveExpiryCannotInterleaveWithTheResultWrite(t *testing.T) {
+	state := openState(t)
+	entry := releaseEntryFixture()
+	key := resultStoreKey(entry.ResultStoreMarker)
+	path := filepath.Join(state.path+resultStoreSuffix, key)
+	pending := make(chan struct{})
+	resume := make(chan struct{})
+	created := make(chan struct{}, 1)
+	original := syncResultStoreDirectory
+	t.Cleanup(func() { syncResultStoreDirectory = original })
+	syncResultStoreDirectory = func(name string, directory *os.File) error {
+		if err := original(name, directory); err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(path + resultStoreMarkerSuffix)
+		if err != nil {
+			return err
+		}
+		var marker struct {
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(raw, &marker); err != nil {
+			return err
+		}
+		_, err = os.Stat(path)
+		switch {
+		case name == key+resultStoreMarkerSuffix && marker.State == "pending" && errors.Is(err, os.ErrNotExist):
+			close(pending)
+			select {
+			case <-resume:
+			case <-time.After(5 * time.Second):
+				return errors.New("paused write was never resumed")
+			}
+			_, err = os.Stat(path + resultStoreMarkerSuffix)
+			return err
+		case name == key+resultStoreMarkerSuffix && marker.State == "created" && err == nil:
+			select {
+			case created <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}
+	written := make(chan error, 1)
+	go func() { written <- state.StoreResult(t.Context(), entry) }()
+	select {
+	case <-pending:
+	case err := <-written:
+		t.Fatalf("write ended before the pending sync, err = %v", err)
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("write did not reach the pending sync")
+	}
+	if state.mu.TryLock() {
+		state.mu.Unlock()
+		t.Error("writer released the store lock between steps")
+	}
+	started := make(chan struct{})
+	collected := make(chan error, 1)
+	go func() {
+		close(started)
+		collected <- state.CollectExpiredResults(t.Context(), entry.ExpiresAt.Add(24*time.Hour))
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Error("expiry did not start")
+	}
+	select {
+	case err := <-collected:
+		t.Errorf("expiry ran during the paused write, err = %v", err)
+		collected <- err
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(resume)
+	for _, done := range []chan error{written, collected} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("write or expiry did not finish")
+		}
+	}
+	select {
+	case <-created:
+	default:
+		t.Fatal("write never reached a durable created marker beside the entry")
+	}
+	d := &releaseDisk{FileState: state, entry: entry, path: path}
+	if d.image(t).state != "created" {
+		t.Fatal("expiry removed the writer's marker")
+	}
 }
