@@ -205,13 +205,14 @@ var syncResultStoreDirectory = func(name string, file *os.File) error {
 
 // syncResultStoreParent is the store's parent directory sync as one swappable
 // function: a test replaces it to make the parent's record of the store's
-// directory fail, restored with t.Cleanup. It runs on every write, against
-// the directory the write just validated — the proof is for the directory
-// that is used, not a fact cached from an earlier write, which may have
-// belonged to a directory that has since been recreated or replaced — and a
-// failure is a refusal of the write: a known failure, nothing written.
-var syncResultStoreParent = func(name string) error {
-	return syncDirectory(name)
+// directory fail, restored with t.Cleanup. It runs on every write, on the
+// parent descriptor the store's directory was created and opened relative to
+// — the proof is for the parent that holds the directory that is used, never
+// a parent re-resolved by name, and never a fact cached from an earlier
+// write — and a failure is a refusal of the write: a known failure, nothing
+// written.
+var syncResultStoreParent = func(parent *os.File) error {
+	return unix.Fsync(int(parent.Fd()))
 }
 
 // swapResultStoreDirectory is the hook the window between the store's
@@ -314,11 +315,12 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	if err != nil {
 		return errors.New("encode result store marker")
 	}
-	directoryFile, err := state.openResultStoreDirectory()
+	directoryFile, parentFile, err := state.openResultStoreDirectory()
 	if err != nil {
 		return err
 	}
 	defer directoryFile.Close()
+	defer parentFile.Close()
 	// THE WINDOW: between the directory's validation and the write's first
 	// file operation, a test may stand here to move the store's path away and
 	// swap another directory into its place — and the write must keep writing
@@ -334,7 +336,7 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	// write may belong to a directory that no longer stands. It is the
 	// write's last step before the marker, and a failure of it is a refusal —
 	// a known failure, nothing written.
-	if err := syncResultStoreParent(filepath.Dir(directoryFile.Name())); err != nil {
+	if err := syncResultStoreParent(parentFile); err != nil {
 		return fmt.Errorf("sync result store parent: %w", err)
 	}
 	// THE MARKER COMMITS FIRST, THE ENTRY ONLY ONCE THE MARKER IS DURABLE. The
@@ -380,15 +382,33 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 // one open for the write: the temporary's create, the removes, the rename
 // and the sync all run relative to what this returned, and nothing
 // re-resolves the path after the open, where a different directory could
-// stand under it.
-func (state *FileState) openResultStoreDirectory() (*os.File, error) {
-	directory := state.path + resultStoreSuffix
-	if err := os.Mkdir(directory, 0o700); !errors.Is(err, os.ErrExist) {
-		if err != nil {
-			return nil, fmt.Errorf("create result store: %w", err)
-		}
+// stand under it. The parent is opened once, and the directory is created and
+// opened RELATIVE TO IT: the parent the write later syncs is the parent that
+// holds the directory the write uses, whatever happens to the names around
+// them in between. Both descriptors are the caller's to close.
+func (state *FileState) openResultStoreDirectory() (*os.File, *os.File, error) {
+	parentName := filepath.Dir(state.path)
+	name := filepath.Base(state.path) + resultStoreSuffix
+	parentDescriptor, err := unix.Open(parentName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open result store parent: %w", err)
 	}
-	return openValidatedResultStoreDirectory(directory)
+	parent := os.NewFile(uintptr(parentDescriptor), parentName)
+	if err := unix.Mkdirat(int(parent.Fd()), name, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		parent.Close()
+		return nil, nil, fmt.Errorf("create result store: %w", err)
+	}
+	descriptor, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		parent.Close()
+		return nil, nil, fmt.Errorf("open result store: %w", err)
+	}
+	directory, err := validateResultStoreDirectory(os.NewFile(uintptr(descriptor), state.path+resultStoreSuffix))
+	if err != nil {
+		parent.Close()
+		return nil, nil, err
+	}
+	return directory, parent, nil
 }
 
 // openResultStoreDirectoryForRead returns an open, validated descriptor on the
@@ -409,7 +429,13 @@ func openValidatedResultStoreDirectory(directory string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open result store: %w", err)
 	}
-	file := os.NewFile(uintptr(descriptor), directory)
+	return validateResultStoreDirectory(os.NewFile(uintptr(descriptor), directory))
+}
+
+// validateResultStoreDirectory checks an open descriptor for what the store's
+// directory must be — a directory, with group and other bits clear — and
+// closes it on a refusal.
+func validateResultStoreDirectory(file *os.File) (*os.File, error) {
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
@@ -420,21 +446,6 @@ func openValidatedResultStoreDirectory(directory string) (*os.File, error) {
 		return nil, errors.New("the result store must be a directory with group and other permission bits clear")
 	}
 	return file, nil
-}
-
-// syncDirectory fsyncs a directory through an open made for the sync and
-// nothing else: O_DIRECTORY, so a file cannot stand in for it, and
-// O_NOFOLLOW, so a symlink cannot be followed into it.
-func syncDirectory(name string) error {
-	descriptor, err := unix.Open(name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	err = unix.Fsync(descriptor)
-	if closeErr := unix.Close(descriptor); err == nil {
-		err = closeErr
-	}
-	return err
 }
 
 // writeResultStoreFile writes one store file durably: a temporary file in the

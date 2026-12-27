@@ -1368,3 +1368,62 @@ func TestAWedgedStoreWriteRefusesWithinItsBudget(t *testing.T) {
 		t.Fatalf("the second write could not take the state's lock after the wedged write finished: %v", err)
 	}
 }
+
+// A SUCCESS THAT ANSWERS PAST THE BUDGET IS REFUSED, EVEN WHEN BOTH OUTCOMES
+// STAND READY AT ONCE: the caller is held until the write has answered and
+// the budget has run out, so the write's success and the budget's timer are
+// both ready at the wait. A select picks either at random, so a build that
+// judges the budget by its timer alone delivers some of these runs; the runs
+// repeat so that such a build fails here with near certainty.
+func TestASuccessPastTheStoreBudgetIsRefused(t *testing.T) {
+	originalBudget := resultStoreWriteTimeout
+	resultStoreWriteTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { resultStoreWriteTimeout = originalBudget })
+	original := persistVerifiedResult
+	t.Cleanup(func() { persistVerifiedResult = original })
+	originalWait := beforeResultStoreWait
+	t.Cleanup(func() { beforeResultStoreWait = originalWait })
+
+	for run := 0; run < 64; run++ {
+		dir := t.TempDir()
+		state, err := policy.OpenFileState(filepath.Join(dir, "policy-state.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		written := make(chan struct{})
+		persistVerifiedResult = func(ctx context.Context, store ResultStore, entry policy.ResultStoreEntry) error {
+			defer close(written)
+			return original(ctx, store, entry)
+		}
+		beforeResultStoreWait = func() {
+			select {
+			case <-written:
+			case <-time.After(5 * time.Second):
+				t.Error("the store's write did not answer within five seconds")
+			}
+			time.Sleep(2 * resultStoreWriteTimeout)
+		}
+		hardware := &captureHardware{inner: &fakeHardware{output: []byte("the verified signature that answered late")}}
+		recorder := &fakeAudit{}
+		coordinator, err := New(fakeAuthorizer{allowed: true}, &fakeRouter{route: guardRoute()},
+			&fakePolicy{decision: policy.Decision{Allowed: true, Code: policy.CodeAllowed, PolicyID: "sops", Rule: "allow"}},
+			recorder, directRunner{}, hardware, "sha256:policy", nil, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coordinator.SetResultStore(state)
+		request := operationRequest()
+		request.Operation = "sign"
+		result, err := coordinator.Execute(context.Background(), request)
+		var failure *api.Failure
+		if !errors.As(err, &failure) || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
+			t.Fatalf("run %d: Execute = %#v, %v; want the budget's refusal: a retryable 503, nothing delivered", run, result, err)
+		}
+		if result.Data != nil {
+			t.Fatalf("run %d: a refused operation returned the signature it withheld", run)
+		}
+		if err := state.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

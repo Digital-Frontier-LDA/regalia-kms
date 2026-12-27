@@ -342,7 +342,7 @@ func TestARecreatedDirectoryWritesNothingOnAFailedParentSync(t *testing.T) {
 	}
 	original := syncResultStoreParent
 	attempts := 0
-	syncResultStoreParent = func(string) error {
+	syncResultStoreParent = func(*os.File) error {
 		attempts++
 		return errors.New("the parent's record is not durable")
 	}
@@ -428,6 +428,70 @@ func TestASwappedDirectoryDoesNotStandForTheValidatedOne(t *testing.T) {
 	}
 	if len(names) != 4 {
 		t.Fatalf("the validated directory holds %v, want the two writes' entries and their markers", names)
+	}
+}
+
+// THE SYNCED PARENT IS THE PARENT THAT HOLDS THE DIRECTORY THE WRITE USES: a
+// swap of the journal's own parent between the directory's open and the
+// parent's sync — the parent moved away, another standing under its name —
+// must not move the sync. The write opens the parent once and opens the
+// store's directory relative to it, and it syncs that same parent. A write
+// that re-resolved the parent by name would sync the replacement, which never
+// held the directory, and claim a durability it never proved.
+func TestASwappedParentIsNotTheParentTheWriteSyncs(t *testing.T) {
+	parentName := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(parentName, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state, err := OpenFileState(filepath.Join(parentName, "policy-state.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	if err := state.StoreResult(context.Background(), storeEntryFixture()); err != nil {
+		t.Fatal(err)
+	}
+	moved := parentName + ".moved"
+	originalSwap := swapResultStoreDirectory
+	swapResultStoreDirectory = func() {
+		if err := os.Rename(parentName, moved); err != nil {
+			t.Errorf("the swap could not move the parent: %v", err)
+		}
+		if err := os.Mkdir(parentName, 0o700); err != nil {
+			t.Errorf("the swap could not stand the replacement parent: %v", err)
+		}
+	}
+	t.Cleanup(func() { swapResultStoreDirectory = originalSwap })
+	originalSync := syncResultStoreParent
+	var synced os.FileInfo
+	syncResultStoreParent = func(parent *os.File) error {
+		info, err := parent.Stat()
+		if err != nil {
+			return err
+		}
+		synced = info
+		return originalSync(parent)
+	}
+	t.Cleanup(func() { syncResultStoreParent = originalSync })
+
+	second := storeEntryFixture()
+	second.Nonce = "nonce_0000000000000002"
+	if err := state.StoreResult(context.Background(), second); err != nil {
+		t.Fatalf("the write was refused after the parent's swap: %v", err)
+	}
+	if synced == nil {
+		t.Fatal("the write never synced a parent")
+	}
+	movedInfo, err := os.Stat(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementInfo, err := os.Stat(parentName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(synced, movedInfo) || os.SameFile(synced, replacementInfo) {
+		t.Fatal("the write synced the parent that replaced the journal's, which never held the store's directory: the synced parent must be the one the directory was opened in")
 	}
 }
 

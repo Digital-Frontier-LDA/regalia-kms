@@ -44,6 +44,12 @@ var persistVerifiedResult = func(ctx context.Context, store ResultStore, entry p
 	return store.StoreResult(ctx, entry)
 }
 
+// beforeResultStoreWait runs between the write's launch and the caller's wait
+// for its outcome. Production runs nothing there; a test replaces it, restored
+// with t.Cleanup, to hold the caller until the write has answered and the
+// budget has run out, so both outcomes stand ready at the wait.
+var beforeResultStoreWait = func() {}
+
 // errResultStoreWriteFailed is the identity of the write's refusal: the verified
 // result could not be persisted — the write failed, or a committed void stands
 // for the reservation and the conditional commit refuses the write. The callback
@@ -225,12 +231,22 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	// the caller gave up is the design's ambiguous outcome: the entry may
 	// stand beside a refused operation, and the void's guard and the trail
 	// read the files, not the answer.
+	//
+	// ONE DEADLINE, FIXED BEFORE THE WRITE STARTS, judges both outcomes: the
+	// timer bounds the wait, and a success that arrives at or after the
+	// deadline is refused like a write that never answered. Go picks either
+	// ready case of a select, so a timer alone would let a late success through
+	// whenever both stand ready at once.
+	deadline := time.Now().Add(resultStoreWriteTimeout)
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
 	writeCtx := context.WithoutCancel(ctx)
 	result := make(chan error, 1)
 	go func() {
 		defer zero(entry.Result)
 		result <- persistVerifiedResult(writeCtx, coordinator.resultStore, entry)
 	}()
+	beforeResultStoreWait()
 	select {
 	case err := <-result:
 		// THE WRITE FAILED: the error goes back, and the callback — the
@@ -241,8 +257,14 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 		if err != nil {
 			return fmt.Errorf("%w: %v", errResultStoreWriteFailed, err)
 		}
+		// A SUCCESS PAST THE DEADLINE IS NOT ACCEPTED: the entry stands (the
+		// design's ambiguous outcome), but the operation is refused and
+		// nothing is delivered.
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: the store's write answered after its budget", errResultStoreWriteFailed)
+		}
 		return nil
-	case <-time.After(resultStoreWriteTimeout):
+	case <-timer.C:
 		// THE BUDGET RAN OUT BEFORE THE WRITE ANSWERED: a refusal with the
 		// write's own identity — the write may still be running in its
 		// goroutine, and it will finish, but the operation does not wait for
