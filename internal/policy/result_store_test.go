@@ -507,6 +507,9 @@ func TestTheStoreRefusesAJournalPathItCannotPin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(base+"/B/sub/policy-state.jsonl", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(base+"/B/policy-state.jsonl", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
