@@ -1251,10 +1251,6 @@ func TestASealedEnvelopeEntryCopiesItsSealAndHoldsNoDataKey(t *testing.T) {
 // the lock, and its result drops into the buffered channel, where no one
 // reads it. The lock is free for the next write.
 func TestAWedgedStoreWriteRefusesWithinItsBudget(t *testing.T) {
-	// EVERY WAIT IN THIS TEST IS BOUNDED: the test's own deadline stands
-	// behind them all, so a build that waits for the wedged write without the
-	// budget fails here, it does not hang.
-	t.Deadline(time.Now().Add(30 * time.Second))
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy-state.jsonl")
 	state, err := policy.OpenFileState(path)

@@ -337,7 +337,7 @@ func TestARecreatedDirectoryWritesNothingOnAFailedParentSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	// THE DIRECTORY GOES: the next write recreates it.
-	if err := os.Remove(state.path + resultStoreSuffix); err != nil {
+	if err := os.RemoveAll(state.path + resultStoreSuffix); err != nil {
 		t.Fatal(err)
 	}
 	original := syncResultStoreParent
