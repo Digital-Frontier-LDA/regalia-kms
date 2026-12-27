@@ -627,7 +627,7 @@ func TestATimedOutWrapReadsNoRequestBufferTheHandlerZeroes(t *testing.T) {
 		ResultStoreMarker: policy.ResultStoreMarker{
 			ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
 			Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-			Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+			Purpose: request.Context.Purpose, Environment: request.Context.Environment,
 			ContentType: DataKeyContentType,
 			EnvelopeAAD: retainedAAD,
 			ExpiresAt:   request.Context.ExpiresAt,
@@ -890,7 +890,7 @@ func TestALateVerifiedResultIsStoredIntactOrRefusedByAStandingVoid(t *testing.T)
 			ResultStoreMarker: policy.ResultStoreMarker{
 				ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
 				Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-				Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+				Purpose: request.Context.Purpose, Environment: request.Context.Environment,
 				ContentType: DataKeyContentType,
 				ExpiresAt:   request.Context.ExpiresAt,
 			},
@@ -928,7 +928,7 @@ func TestALateVerifiedResultIsStoredIntactOrRefusedByAStandingVoid(t *testing.T)
 			ResultStoreMarker: policy.ResultStoreMarker{
 				ObjectID: request.ObjectID, Operation: request.Operation, Principal: request.Principal,
 				Nonce: request.Context.Nonce, PayloadSHA256: hex.EncodeToString(payloadDigest[:]),
-				Purpose:  request.Context.Purpose, Environment: request.Context.Environment,
+				Purpose: request.Context.Purpose, Environment: request.Context.Environment,
 				ContentType: DataKeyContentType,
 				ExpiresAt:   request.Context.ExpiresAt,
 			},
