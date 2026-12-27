@@ -786,10 +786,10 @@ Still missing for the whole profile:
   before its replay, and keeps the directory of its successful open for the life of the state. Store reads
   and writes go through that directory; a later check of the configured path can refuse access, never
   redirect it. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
-  clean, or has a symlink in any part, and the store refuses a journal with more than one link. Not covered,
-  each needing write access to the state directory (the host's root or the service account): a mount laid
-  over it, or a second view of it; the store's `.results` directory moved within a run, or the state
-  directory between two starts (the store is then found empty); and the high-water sidecar, opened by name;
+  clean, or has a symlink in any part, and the store refuses a journal with more than one link. The store
+  assumes a stable host filesystem layout: a mount over the state directory or another view of it is outside
+  it; moving `.results` during a run can hide earlier writes; each start opens the configured directory anew,
+  so moving it between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.
