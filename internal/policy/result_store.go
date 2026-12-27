@@ -455,7 +455,12 @@ func (state *FileState) openResultStoreDirectoryAt(create bool) (*os.File, *os.F
 }
 
 // holdsJournal refuses a parent whose entry for the journal's name is not the
-// journal file this state holds open.
+// journal file this state holds open, and a journal with more than one link.
+// ONE LINK MAKES THE IDENTITY A PLACE: the device and inode name the file, and
+// a file with a single link stands in exactly one directory, so the parent
+// whose entry is that file is the journal's own directory and no other. A
+// second hard link — the same journal in another directory, with a store of
+// its own beside it — is a case the store takes away rather than tells apart.
 func holdsJournal(parent *os.File, base string, journal *os.File) error {
 	var entry, held unix.Stat_t
 	if err := unix.Fstatat(int(parent.Fd()), base, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -467,15 +472,20 @@ func holdsJournal(parent *os.File, base string, journal *os.File) error {
 	if entry.Dev != held.Dev || entry.Ino != held.Ino {
 		return errors.New("the result store's parent does not hold the policy journal this state has open")
 	}
+	if held.Nlink != 1 {
+		return fmt.Errorf("the result store refuses a policy journal with %d links: a journal stands in exactly one directory", held.Nlink)
+	}
 	return nil
 }
 
 // checkResultStoreJournalPath takes the path cases away instead of resolving
 // them: the store writes only beside a journal whose path is absolute,
-// already clean, and has no symlink in any part, so the name the journal was
-// opened by, the name the store is written under and the file the filesystem
-// opens are one and the same. Anything else is refused with a plain error,
-// and the write is a known failure: nothing written.
+// already clean, and has no symlink in any part, as it reads when the check
+// runs. The check is a refusal of the configurations the store does not
+// serve, not a proof about the moment after it: what binds the store to the
+// journal is the parent's identity check (holdsJournal). Anything else is
+// refused with a plain error, and the write is a known failure: nothing
+// written.
 func checkResultStoreJournalPath(path string) error {
 	if !filepath.IsAbs(path) {
 		return fmt.Errorf("the result store refuses a journal path that is not absolute: %q", path)

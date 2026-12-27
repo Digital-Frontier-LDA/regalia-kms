@@ -579,7 +579,7 @@ func TestASymlinkedJournalWritesNoStore(t *testing.T) {
 // must hold the very journal this state has locked; neither replacement does,
 // so the write is refused and no store directory is made anywhere.
 func TestAParentChangedBeforeItsOpenWritesNoStore(t *testing.T) {
-	for _, replacement := range []string{"directory", "symlink"} {
+	for _, replacement := range []string{"directory", "symlink", "hard link"} {
 		t.Run(replacement, func(t *testing.T) {
 			base := t.TempDir()
 			parentName := base + "/state"
@@ -595,7 +595,14 @@ func TestAParentChangedBeforeItsOpenWritesNoStore(t *testing.T) {
 			if err := os.Mkdir(other, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(other+"/policy-state.jsonl", nil, 0o600); err != nil {
+			if replacement == "hard link" {
+				// THE SAME JOURNAL IN ANOTHER DIRECTORY: its device and inode are
+				// the locked journal's own, and only its link count tells it apart.
+				err = os.Link(parentName+"/policy-state.jsonl", other+"/policy-state.jsonl")
+			} else {
+				err = os.WriteFile(other+"/policy-state.jsonl", nil, 0o600)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			original := beforeResultStoreParentOpen
@@ -603,7 +610,7 @@ func TestAParentChangedBeforeItsOpenWritesNoStore(t *testing.T) {
 				if err := os.Rename(parentName, base+"/moved"); err != nil {
 					t.Errorf("the change could not move the parent: %v", err)
 				}
-				if replacement == "directory" {
+				if replacement != "symlink" {
 					err = os.Rename(other, parentName)
 				} else {
 					err = os.Symlink(other, parentName)
@@ -614,7 +621,11 @@ func TestAParentChangedBeforeItsOpenWritesNoStore(t *testing.T) {
 			}
 			t.Cleanup(func() { beforeResultStoreParentOpen = original })
 			err = state.StoreResult(context.Background(), storeEntryFixture())
-			if err == nil || !strings.Contains(err.Error(), "does not hold the policy journal") {
+			want := "does not hold the policy journal"
+			if replacement == "hard link" {
+				want = "links"
+			}
+			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("the write through a parent that does not hold the locked journal was not refused: %v", err)
 			}
 			for _, side := range []string{base + "/moved", parentName, other} {
@@ -916,5 +927,35 @@ func TestAnAmbiguousEntryFailureLeavesTheMarkerBesideTheEntry(t *testing.T) {
 	// failure removes nothing.
 	if _, err := state.ReadResultStoreMarker(entry); err != nil {
 		t.Fatalf("the marker was removed with the entry's ambiguous failure: %v", err)
+	}
+}
+
+// THE READ IS PINNED AS THE WRITE IS: a journal that has gained a second link
+// since the write stands in two directories, each of which could hold a store
+// of its own, and the read refuses it rather than choose one.
+func TestTheReadRefusesAJournalWithASecondLink(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"state", "other"} {
+		if err := os.Mkdir(base+"/"+name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := OpenFileState(base + "/state/policy-state.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	entry := storeEntryFixture()
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err != nil {
+		t.Fatalf("the entry is not readable before the second link: %v", err)
+	}
+	if err := os.Link(base+"/state/policy-state.jsonl", base+"/other/policy-state.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ReadResultStoreEntry(entry); err == nil || !strings.Contains(err.Error(), "links") {
+		t.Fatalf("the read beside a journal with a second link was not refused: %v", err)
 	}
 }
