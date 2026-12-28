@@ -471,18 +471,30 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// fails at once; with one that is unreachable it fails at the first failed attempt or when the
 	// request ends, and the event stays queued and ships once the collector answers. The reservation
 	// policy just made stands either way.
-	if err := coordinator.record(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers); err != nil {
-		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
-	}
-	authorization := resultAuthorizationEvidence{OriginalRequestID: request.RequestID}
-	if lookup, ok := coordinator.audit.(authorizedSequenceLookup); ok {
-		authorizedSequence, lookupErr := lookup.AuthorizedSequence(ctx, request.RequestID)
-		if lookupErr != nil {
+	var authorization resultAuthorizationEvidence
+	if policy.StorableResultOperation(request.Operation) {
+		resultKey := policy.ResultStoreKey(releaseMatchKey(request, policyRequest, contentType))
+		authDetail, detailErr := marshalAuthorizedDetail(resultKey)
+		if detailErr != nil {
+			return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
+		}
+		if err := coordinator.recordWithDetail(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers, authDetail); err != nil {
 			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
-		if authorizedSequence > 0 {
-			authorization.AuthorizedSequence = authorizedSequence
-			authorization.AuthorizedAcknowledged = true
+		authorization = resultAuthorizationEvidence{OriginalRequestID: request.RequestID}
+		if lookup, ok := coordinator.audit.(authorizedSequenceLookup); ok {
+			authorizedSequence, lookupErr := lookup.AuthorizedSequenceForResult(ctx, resultKey, request.RequestID)
+			if lookupErr != nil {
+				return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			}
+			if authorizedSequence > 0 {
+				authorization.AuthorizedSequence = authorizedSequence
+				authorization.AuthorizedAcknowledged = true
+			}
+		}
+	} else {
+		if err := coordinator.record(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers); err != nil {
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 	}
 	// THE HANDOFF. The callback owns the output buffer from the token to its own last
@@ -670,7 +682,16 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		coordinator.recordOrCount(ctx, request, route, "allow", "empty-output", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
-	if err := coordinator.record(ctx, request, route, "allow", "success", started, true, policyRequest.VerifiedApprovers); err != nil {
+	var successDetail []byte
+	if authorization.AuthorizedSequence > 0 {
+		var detailErr error
+		successDetail, detailErr = marshalSuccessDetail(authorization.AuthorizedSequence)
+		if detailErr != nil {
+			zero(output)
+			return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
+		}
+	}
+	if err := coordinator.recordWithDetail(ctx, request, route, "allow", "success", started, true, policyRequest.VerifiedApprovers, successDetail); err != nil {
 		zero(output)
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
@@ -780,6 +801,10 @@ func (coordinator *Coordinator) SetReleaseLease(standby Admission, epochs func(c
 }
 
 func (coordinator *Coordinator) record(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string) error {
+	return coordinator.recordWithDetail(ctx, request, route, decision, outcome, started, requireRemote, approvers, nil)
+}
+
+func (coordinator *Coordinator) recordWithDetail(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string, detail []byte) error {
 	draft := audit.Draft{
 		Timestamp: coordinator.now(), RequestID: request.RequestID, Principal: request.Principal,
 		Decision: decision, ObjectID: request.ObjectID, Purpose: request.Context.Purpose,
@@ -787,6 +812,7 @@ func (coordinator *Coordinator) record(ctx context.Context, request api.Request,
 		LatencyMilliseconds: max(coordinator.now().Sub(started).Milliseconds(), 0),
 		RegistryDigest:      coordinator.router.Digest(), PolicyDigest: coordinator.policyDigest,
 		RBACDigest: coordinator.authorizerDigest, VerifiedApprovers: approvers,
+		Detail: detail,
 	}
 	// The authorized record only: it is written after policy reserved, and acknowledged off-host
 	// before the card is touched. An empty journal (sequence 0) has no position to carry.

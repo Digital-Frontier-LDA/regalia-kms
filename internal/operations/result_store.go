@@ -124,7 +124,7 @@ type resultSealFacts struct {
 }
 
 type authorizedSequenceLookup interface {
-	AuthorizedSequence(context.Context, string) (uint64, error)
+	AuthorizedSequenceForResult(context.Context, string, string) (uint64, error)
 }
 
 type resultAuthorizationEvidence struct {
@@ -139,8 +139,50 @@ type releaseResultStore interface {
 }
 
 type releaseAuditLookup interface {
-	AuthorizedSequence(context.Context, string) (uint64, error)
-	SuccessStatus(context.Context, string) (bool, bool, error)
+	AuthorizationConfirmed(context.Context, uint64, string, string, string, string, string, string) (bool, error)
+	SuccessStatusForAuthorization(context.Context, uint64, string) (bool, bool, error)
+}
+
+type authorizedAuditDetail struct {
+	ResultKey string `json:"result_key"`
+}
+
+type successAuditDetail struct {
+	AuthorizedSequence uint64 `json:"authorized_sequence"`
+}
+
+func marshalAuthorizedDetail(resultKey string) ([]byte, error) {
+	return json.Marshal(authorizedAuditDetail{ResultKey: resultKey})
+}
+
+func marshalSuccessDetail(authorizedSequence uint64) ([]byte, error) {
+	return json.Marshal(successAuditDetail{AuthorizedSequence: authorizedSequence})
+}
+
+func releaseMatchKey(request api.Request, policyRequest policy.Request, contentType string) policy.ResultStoreMarker {
+	var sequence *uint64
+	if policyRequest.Cosmos != nil {
+		seq := policyRequest.Cosmos.Sequence
+		sequence = &seq
+	}
+	matchKey := policy.ResultStoreMarker{
+		ObjectID:       request.ObjectID,
+		Operation:      request.Operation,
+		Principal:      request.Principal,
+		Nonce:          request.Context.Nonce,
+		PayloadSHA256:  policyRequest.PayloadSHA256,
+		Sequence:       sequence,
+		Purpose:        request.Context.Purpose,
+		Environment:    request.Context.Environment,
+		ContentType:    contentType,
+		SealNonce:      request.SealNonce,
+		SealCiphertext: request.SealCiphertext,
+		ExpiresAt:      request.Context.ExpiresAt,
+	}
+	if request.Operation == "wrap" {
+		matchKey.EnvelopeAAD = request.EnvelopeAAD
+	}
+	return matchKey
 }
 
 type releaseAuditDetail struct {
@@ -185,28 +227,8 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	if !ok {
 		return api.Result{}, false, nil
 	}
-	var sequence *uint64
-	if policyRequest.Cosmos != nil {
-		seq := policyRequest.Cosmos.Sequence
-		sequence = &seq
-	}
-	matchKey := policy.ResultStoreMarker{
-		ObjectID:       request.ObjectID,
-		Operation:      request.Operation,
-		Principal:      request.Principal,
-		Nonce:          request.Context.Nonce,
-		PayloadSHA256:  policyRequest.PayloadSHA256,
-		Sequence:       sequence,
-		Purpose:        request.Context.Purpose,
-		Environment:    request.Context.Environment,
-		ContentType:    contentType,
-		SealNonce:      request.SealNonce,
-		SealCiphertext: request.SealCiphertext,
-		ExpiresAt:      request.Context.ExpiresAt,
-	}
-	if request.Operation == "wrap" {
-		matchKey.EnvelopeAAD = request.EnvelopeAAD
-	}
+	matchKey := releaseMatchKey(request, policyRequest, contentType)
+	resultKey := policy.ResultStoreKey(matchKey)
 	entry, err := store.ReadResultStoreEntry(policy.ResultStoreEntry{ResultStoreMarker: matchKey})
 	if err != nil || !resultStoreMarkerEqual(entry.ResultStoreMarker, matchKey) {
 		return api.Result{}, false, nil
@@ -235,7 +257,16 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		zero(entry.Result)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
-	successRecorded, successAcknowledged, err := auditLookup.SuccessStatus(ctx, entry.OriginalRequestID)
+	confirmed, err := auditLookup.AuthorizationConfirmed(ctx, entry.AuthorizedSequence, entry.OriginalRequestID, matchKey.Principal, matchKey.ObjectID, matchKey.Purpose, matchKey.Operation, resultKey)
+	if err != nil {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !confirmed {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	successRecorded, successAcknowledged, err := auditLookup.SuccessStatusForAuthorization(ctx, entry.AuthorizedSequence, entry.OriginalRequestID)
 	if err != nil {
 		zero(entry.Result)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
@@ -254,6 +285,7 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	}
 	if len(prepared.Result) == 0 || prepared.ResultContentType == "" ||
 		!prepared.AuthorizedAcknowledged || prepared.AuthorizedSequence == 0 || prepared.OriginalRequestID == "" ||
+		prepared.OriginalRequestID != entry.OriginalRequestID || prepared.AuthorizedSequence != entry.AuthorizedSequence ||
 		prepared.FencingEpoch != liveFence || prepared.StateEpoch != liveState ||
 		!started.Before(prepared.ExpiresAt) || !resultStoreMarkerEqual(prepared.ResultStoreMarker, matchKey) {
 		zero(prepared.Result)
@@ -262,7 +294,7 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	detail, err := json.Marshal(releaseAuditDetail{
 		OriginalRequestID:  prepared.OriginalRequestID,
 		AuthorizedSequence: prepared.AuthorizedSequence,
-		ResultKey:          policy.ResultStoreKey(matchKey),
+		ResultKey:          resultKey,
 		NoSuccessRecorded:  !successRecorded,
 		FencingEpoch:       prepared.FencingEpoch,
 		StateEpoch:         prepared.StateEpoch,
@@ -510,6 +542,12 @@ func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
 			authorized.Purpose != event.Purpose || authorized.Operation != event.Operation {
 			return fmt.Errorf("release event %d does not match authorized event %d", event.Sequence, ref.AuthorizedSequence)
 		}
+		if len(authorized.Detail) > 0 {
+			var authDetail authorizedAuditDetail
+			if json.Unmarshal(authorized.Detail, &authDetail) == nil && authDetail.ResultKey != "" && authDetail.ResultKey != ref.ResultKey {
+				return fmt.Errorf("release event %d result key does not match authorized event %d", event.Sequence, ref.AuthorizedSequence)
+			}
+		}
 		hasSuccess := false
 		for _, prior := range events {
 			if prior.Sequence <= authorized.Sequence || prior.Sequence >= event.Sequence {
@@ -519,6 +557,12 @@ func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
 				prior.RequestID == ref.OriginalRequestID &&
 				prior.Principal == event.Principal && prior.ObjectID == event.ObjectID &&
 				prior.Operation == event.Operation {
+				if len(prior.Detail) > 0 {
+					var succDetail successAuditDetail
+					if json.Unmarshal(prior.Detail, &succDetail) == nil && succDetail.AuthorizedSequence > 0 && succDetail.AuthorizedSequence != ref.AuthorizedSequence {
+						continue
+					}
+				}
 				hasSuccess = true
 				break
 			}

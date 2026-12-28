@@ -1,0 +1,180 @@
+package operations
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
+)
+
+func TestReusedRequestIDCannotBorrowEarlierAuthorizationOrSuccess(t *testing.T) {
+	d := newReleaseDrill(t, "sign")
+	first := d.execute(t)
+
+	// Second reservation reuses the exact same client-supplied RequestID with a new nonce.
+	req2 := d.original
+	req2.Context.Nonce = "nonce_0000000000000002"
+	match2 := d.match
+	match2.Nonce = req2.Context.Nonce
+
+	d.hardware.inner = losingHardware{
+		fakeHardware: &fakeHardware{output: []byte("verified result second")},
+		collector:    d.collector,
+	}
+	result, err := d.Execute(t.Context(), req2)
+	wantNotAdmitted(t, result, err)
+
+	events := d.events(t)
+	if len(events) != 4 || events[0].Outcome != "authorized" || events[1].Outcome != "success" ||
+		events[2].Outcome != "authorized" || events[3].Outcome != "success" ||
+		events[0].RequestID != req2.RequestID || events[2].RequestID != req2.RequestID {
+		t.Fatalf("unexpected events = %#v", events)
+	}
+
+	entry2, err := d.store.ReadResultStoreEntry(match2)
+	if err != nil {
+		t.Fatalf("missing stored entry for reservation 2: %v", err)
+	}
+	if bytes.Equal(entry2.Result, first.Result) {
+		t.Fatal("reservation 2 stored reservation 1's result")
+	}
+	if entry2.OriginalRequestID != req2.RequestID || entry2.AuthorizedSequence != events[2].Sequence || !entry2.AuthorizedAcknowledged {
+		t.Fatalf("reservation 2 auth evidence = (%q, %d, %t), want (%q, %d, true)",
+			entry2.OriginalRequestID, entry2.AuthorizedSequence, entry2.AuthorizedAcknowledged,
+			req2.RequestID, events[2].Sequence)
+	}
+
+	retry2 := req2
+	retry2.RequestID = retryID
+	for attempt := range 2 {
+		if attempt == 1 {
+			d.restart(t)
+		}
+		d.wantRefusal(t, retry2, http.StatusServiceUnavailable, "RESULT_NOT_YET_ACKNOWLEDGED")
+	}
+
+	d.collector.setUnreachable(false)
+	deadline := time.Now().Add(10 * time.Second)
+	for d.recorder.ShippingState().ShippedSequence < events[3].Sequence {
+		if time.Now().After(deadline) {
+			t.Fatal("reservation 2 success never shipped")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	d.restart(t)
+
+	before := len(d.events(t))
+	delivered, err := d.reask(t, retry2)
+	if err != nil || !bytes.Equal(delivered.Data, entry2.Result) || delivered.ContentType != entry2.ResultContentType {
+		t.Fatalf("retry2 did not deliver reservation 2 bytes, err = %v", err)
+	}
+	after := d.events(t)
+	if len(after) != before+1 || after[before].Outcome != "release" {
+		t.Fatalf("expected release event, got %#v", after)
+	}
+	var ref releaseReference
+	if err := json.Unmarshal(after[before].Detail, &ref); err != nil {
+		t.Fatal(err)
+	}
+	if ref.OriginalRequestID != req2.RequestID || ref.AuthorizedSequence != events[2].Sequence {
+		t.Fatalf("release ref = %#v, want request %q seq %d", ref, req2.RequestID, events[2].Sequence)
+	}
+	if ref.ResultKey != policy.ResultStoreKey(match2.ResultStoreMarker) {
+		t.Fatalf("release result_key = %q, want %q", ref.ResultKey, policy.ResultStoreKey(match2.ResultStoreMarker))
+	}
+}
+
+func TestReleaseRefusesUnconfirmedOrMismatchedStoredAuthorizationSequence(t *testing.T) {
+	writeEntry := func(t *testing.T, d *releaseDrill, entry policy.ResultStoreEntry) {
+		t.Helper()
+		key := d.resultKey(t)
+		raw, err := json.Marshal(struct {
+			Entry policy.ResultStoreEntry `json:"entry"`
+			Key   string                  `json:"key"`
+		}{entry, key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d.results, key), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("nonexistent sequence", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		entry := d.execute(t)
+		entry.AuthorizedSequence = 999
+		writeEntry(t, d, entry)
+		d.restart(t)
+		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+	})
+
+	t.Run("unshipped authorized sequence", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		entry := d.execute(t)
+		key := d.resultKey(t)
+		d.collector.setUnreachable(true)
+		draft := audit.Draft{
+			Timestamp:      d.now,
+			RequestID:      d.original.RequestID,
+			Principal:      d.original.Principal,
+			Decision:       "allow",
+			ObjectID:       d.original.ObjectID,
+			Purpose:        d.original.Context.Purpose,
+			Operation:      d.original.Operation,
+			DeviceID:       d.route.Binding.DeviceID,
+			Outcome:        "authorized",
+			RegistryDigest: d.router.Digest(),
+			PolicyDigest:   d.policyDigest,
+			RBACDigest:     d.authorizerDigest,
+			Detail:         json.RawMessage(`{"result_key":"` + key + `"}`),
+		}
+		if err := d.recorder.Recorder.Record(t.Context(), draft, false); err != nil {
+			t.Fatal(err)
+		}
+		events := d.events(t)
+		unshippedSeq := events[len(events)-1].Sequence
+		if d.recorder.ShippingState().ShippedSequence >= unshippedSeq {
+			t.Fatalf("expected sequence %d to stay unshipped", unshippedSeq)
+		}
+		entry.AuthorizedSequence = unshippedSeq
+		writeEntry(t, d, entry)
+		d.restart(t)
+		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+	})
+
+	t.Run("other request authorized sequence", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		entry := d.execute(t)
+		key := d.resultKey(t)
+		draft := audit.Draft{
+			Timestamp:      d.now,
+			RequestID:      otherID,
+			Principal:      d.original.Principal,
+			Decision:       "allow",
+			ObjectID:       d.original.ObjectID,
+			Purpose:        d.original.Context.Purpose,
+			Operation:      d.original.Operation,
+			DeviceID:       d.route.Binding.DeviceID,
+			Outcome:        "authorized",
+			RegistryDigest: d.router.Digest(),
+			PolicyDigest:   d.policyDigest,
+			RBACDigest:     d.authorizerDigest,
+			Detail:         json.RawMessage(`{"result_key":"` + key + `"}`),
+		}
+		if err := d.recorder.Recorder.Record(t.Context(), draft, true); err != nil {
+			t.Fatal(err)
+		}
+		events := d.events(t)
+		entry.AuthorizedSequence = events[len(events)-1].Sequence
+		writeEntry(t, d, entry)
+		d.restart(t)
+		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+	})
+}
