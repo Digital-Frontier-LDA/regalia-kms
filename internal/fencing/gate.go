@@ -329,6 +329,14 @@ const genesisHash = "sha256:0000000000000000000000000000000000000000000000000000
 // but the sync reported an error. In production it is simply os.File.Sync.
 var syncEpochJournal = func(file *os.File) error { return file.Sync() }
 
+// epochJournalWrite is the append's write itself, as a variable so a test can
+// make it stop short of the end of the record — the torn line a failed write
+// leaves in the file — and prove the gate refuses what it cannot verify
+// whole. In production it is simply os.File.Write.
+var epochJournalWrite = func(file *os.File, data []byte) (int, error) {
+	return file.Write(data)
+}
+
 // epochJournalReadHook fires each time the gate reads its epoch journal — the
 // full verify at open, and the bounded recovery read of a pending append. A
 // test sets it to count reads and prove that an evaluation in steady state
@@ -341,6 +349,81 @@ func noteEpochJournalRead() {
 	if epochJournalReadHook != nil {
 		epochJournalReadHook()
 	}
+}
+
+// THE JOURNAL'S STANDING IS PROCESS-WIDE, NOT GATE-WIDE.
+//
+// A standby re-opens its gate on every failed open — a failed open is not
+// cached — and a fresh gate re-derives the chain from disk, so neither the
+// gate nor the standby can be trusted to remember what an earlier gate for
+// the same path proved, or failed to prove: re-opening is exactly where the
+// doubt a failed append leaves behind gets lost. The standing therefore
+// lives here, at package level, keyed by the journal's path, where nothing
+// the process can create or discard can reach it, and only a process restart
+// starts with the table empty — the one event that makes a failed append's
+// fate certain again. The path key keeps distinct journals from sharing
+// standing.
+type journalStanding struct {
+	// unproven: an append to this journal failed — the open, the write, a
+	// short write, the sync of the file, or the sync of the directory. The
+	// record may be durable or it may be lost with the unsynced page, and no
+	// in-process read can tell which. Open refuses the journal and every
+	// readiness evaluation refuses it, for the life of the process.
+	unproven bool
+	// headTrusted: this process verified a head in this journal at an open,
+	// or extended it with a successful append. The journal is established:
+	// it is created no more, and its absence is refused, not recreated.
+	headTrusted bool
+}
+
+var (
+	journalStandingMu sync.Mutex
+	journalStanding   = make(map[string]*journalStanding)
+)
+
+// journalStandingFor returns the standing for the path, creating it on first
+// use. The caller must hold journalStandingMu.
+func journalStandingFor(path string) *journalStanding {
+	standing := journalStanding[path]
+	if standing == nil {
+		standing = &journalStanding{}
+		journalStanding[path] = standing
+	}
+	return standing
+}
+
+// journalUnproven reports whether an append to the journal has failed in this
+// process: the journal is then refused until a restart.
+func journalUnproven(path string) bool {
+	journalStandingMu.Lock()
+	defer journalStandingMu.Unlock()
+	standing := journalStanding[path]
+	return standing != nil && standing.unproven
+}
+
+// journalHeadTrusted reports whether this process has ever trusted a head in
+// the journal: it is then established and is never created again.
+func journalHeadTrusted(path string) bool {
+	journalStandingMu.Lock()
+	defer journalStandingMu.Unlock()
+	standing := journalStanding[path]
+	return standing != nil && standing.headTrusted
+}
+
+// markJournalUnproven records an append failure: the journal is refused for
+// the life of the process.
+func markJournalUnproven(path string) {
+	journalStandingMu.Lock()
+	defer journalStandingMu.Unlock()
+	journalStandingFor(path).unproven = true
+}
+
+// markJournalHeadTrusted records that the process now trusts a head in the
+// journal: it is established.
+func markJournalHeadTrusted(path string) {
+	journalStandingMu.Lock()
+	defer journalStandingMu.Unlock()
+	journalStandingFor(path).headTrusted = true
 }
 
 // errAmbiguousAppend reports that the record was written to the journal but
