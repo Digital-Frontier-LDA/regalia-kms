@@ -48,19 +48,22 @@ func releaseFIFOEnds(path string) {
 }
 
 // readyWithin runs the gate's evaluation in a worker goroutine and joins it
-// on every path. On success the result is taken straight from the channel.
-// If the evaluation does not return within the bound — a regression that
-// made the open at the planted FIFO block — the worker is joined while the
-// FIFO's ends are kept being offered. A one-shot release can miss the
-// worker: it may not have reached the blocked open yet, and by the time the
-// ends are let go it blocks behind them, with nothing left to wake it. So
-// the release runs again on each bounded pass until the worker has
-// returned — a pass that finds it inside its open wakes it, and a pass that
-// misses it only means it has not reached the open yet — so the timeout
-// branch can never wait forever, no goroutine outlives the test, and the
-// test's cleanup (hook reset, tempdir removal) cannot race a worker still
-// mid-evaluation. ok is the evaluation's answer; blocked reports that the
-// bound was hit.
+// on every path but the last. On success the result is taken straight from
+// the channel. If the evaluation does not return within the bound — a
+// regression that made the open at the planted FIFO block — the worker is
+// joined while the FIFO's ends are kept being offered. A one-shot release
+// can miss the worker: it may not have reached the blocked open yet, and by
+// the time the ends are let go it blocks behind them, with nothing left to
+// wake it. So the release runs again on each bounded pass until the worker
+// has returned — a pass that finds it inside its open wakes it, and a pass
+// that misses it only means it has not reached the open yet — so no
+// goroutine outlives the test and the test's cleanup (hook reset, tempdir
+// removal) cannot race a worker still mid-evaluation. The passes are
+// bounded in turn: a worker no release wakes is stuck where nothing here
+// can reach it, so once the overall bound is spent the test fails instead
+// of waiting forever — the one path on which the worker is not joined,
+// because nothing can join it. ok is the evaluation's answer; blocked
+// reports that the first bound was hit.
 func readyWithin(t *testing.T, fifoPath string, evaluate func() bool) (ok, blocked bool) {
 	t.Helper()
 	done := make(chan bool, 1)
@@ -71,11 +74,20 @@ func readyWithin(t *testing.T, fifoPath string, evaluate func() bool) (ok, block
 	case result := <-done:
 		return result, false
 	case <-timer.C:
+		// The first bound was hit: the worker is blocked somewhere. Keep
+		// offering the FIFO's ends until it returns, but never for longer
+		// than the overall bound — a test that waits for a worker nothing
+		// can wake hangs instead of failing.
+		overall := time.NewTimer(10 * time.Second)
+		defer overall.Stop()
 		for {
 			select {
 			case result := <-done:
 				return result, true
 			case <-time.After(50 * time.Millisecond):
+			case <-overall.C:
+				t.Fatalf("the evaluation did not return within 10s of the first bound, with the FIFO's ends offered on every pass: the worker is stuck and cannot be joined")
+				return false, true
 			}
 			releaseFIFOEnds(fifoPath)
 		}
@@ -442,6 +454,39 @@ func TestReopeningTheGateRefusesALostEstablishedJournal(t *testing.T) {
 	}
 }
 
+// TestReopeningTheGateRefusesAnEstablishedJournalTruncatedToZero: a process
+// that verified a head in the journal at its open has established it. A
+// journal truncated to zero bytes reads back as the first grant's blank page
+// — exactly as a vanished one does — and a re-open that accepted it would
+// let the next advance start a chain detached from the head the process
+// knew, serving a superseded epoch in the very process that had refused it.
+// The re-open must refuse it the way it refuses a vanished journal.
+func TestReopeningTheGateRefusesAnEstablishedJournalTruncatedToZero(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// A journal established by a previous process at epoch 2, and the
+	// superseded lease a passive site finds on disk: the open verifies the
+	// journal — and thereby trusts its head — and then fences the site.
+	first := sealedEpoch(1, genesisHash)
+	writeEpochChain(t, statePath, first, sealedEpoch(2, first.Hash))
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if _, err := Open(leasePath, statePath, "sitea", digest, public, time.Now); !errors.Is(err, ErrFenced) {
+		t.Fatalf("initial gate open = %v, want the superseded lease to fence the site", err)
+	}
+
+	// Storage empties the established journal without removing it.
+	if err := os.Truncate(statePath, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(leasePath, statePath, "sitea", digest, public, time.Now); !errors.Is(err, errEpochJournalLost) {
+		t.Fatalf("re-opening the gate on a journal truncated to zero = %v, want the refusal a vanished journal gets", err)
+	}
+}
+
 // TestAFailedAppendRefusesTheJournalUnderAnotherSpellingOfItsPath: the
 // standing a failed append leaves is keyed by the journal's cleaned absolute
 // path, not by the caller's spelling of it. A dot segment cleans to the very
@@ -492,6 +537,28 @@ func TestOpenRefusesARelativeJournalPath(t *testing.T) {
 	t.Chdir(directory)
 	if _, err := Open(leasePath, "epochs.jsonl", "sitea", digest, public, time.Now); err == nil {
 		t.Fatal("Open accepted a relative journal path: its standing would key on the process's working directory")
+	}
+}
+
+// TestNewStandbyRefusesARelativeJournalPath: the standby validates its
+// configuration eagerly, and a relative journal path is the configuration
+// error Open refuses. A constructor that accepted it would let the daemon
+// start and then fail closed on every readiness check, with nothing to fix:
+// Standby.acquire discards the error a failed open returns. So the refusal
+// has to come from NewStandby itself.
+func TestNewStandbyRefusesARelativeJournalPath(t *testing.T) {
+	public, _, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath := filepath.Join(directory, "lease.json")
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	t.Chdir(directory)
+	standby, err := NewStandby(leasePath, "epochs.jsonl", "sitea", digest, public, time.Now)
+	if err == nil {
+		t.Fatal("NewStandby accepted a relative journal path: its standing would key on the process's working directory")
+	}
+	if standby != nil || err.Error() != "invalid fencing configuration" {
+		t.Fatalf("NewStandby on a relative journal path = %v, %v; want no standby and the configuration error Open gives", standby, err)
 	}
 }
 
@@ -612,6 +679,48 @@ func TestOpenRefusesAJournalWhoseFinalLineLacksItsNewline(t *testing.T) {
 	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
 	if _, err := Open(leasePath, statePath, "sitea", digest, public, time.Now); err == nil {
 		t.Fatal("opening the gate accepted a journal torn at its final newline")
+	}
+}
+
+// TestOpenRefusesANonEmptyJournalThatHoldsNoRecord: a journal file that is
+// not empty and holds no record is not the first grant's blank page. Nothing
+// writes one — the first grant creates the file and appends its first record
+// — and the decoder reads whitespace and newlines as nothing at all, so the
+// refusal has to come from outside the decode. A zero-length file is that
+// blank page and still passes.
+func TestOpenRefusesANonEmptyJournalThatHoldsNoRecord(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// The control: a zero-length journal is the first grant's blank page.
+	if err := os.WriteFile(statePath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if maxEpoch, head, err := VerifyEpochs(statePath); err != nil || maxEpoch != 0 || head != genesisHash {
+		t.Fatalf("a zero-length journal = %d %q err=%v, want the blank page at epoch 0", maxEpoch, head, err)
+	}
+
+	for _, contents := range []string{"\n", " \n\n"} {
+		if err := os.WriteFile(statePath, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if maxEpoch, _, err := VerifyEpochs(statePath); err == nil {
+			t.Fatalf("a journal holding %q and no record verified at %d: only a zero-length file is the first grant's blank page", contents, maxEpoch)
+		} else if err.Error() != "fencing journal integrity failure" {
+			t.Fatalf("a journal holding %q was refused with %q, want the integrity failure", contents, err)
+		}
+	}
+
+	// And the open refuses it too. The lease names epoch 1, so an open that
+	// took the record-less file for a blank page would serve — not fence —
+	// the site, and would append its first record after whatever the file
+	// already holds.
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if _, err := Open(leasePath, statePath, "sitea", digest, public, time.Now); err == nil {
+		t.Fatal("opening the gate accepted a journal that holds no record")
 	}
 }
 
