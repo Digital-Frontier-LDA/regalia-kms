@@ -181,7 +181,10 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   `ssh-keygen -t ed25519 -f ~/staging-build/ssh_host_ed25519_key` **[standard tool, not a repository
   command]**, then check the pair the way the host will: `ssh-keygen -y -P "" -f
   ~/staging-build/ssh_host_ed25519_key` equals `~/staging-build/ssh_host_ed25519_key.pub`'s algorithm and
-  blob. Record the fingerprint privately. The pair goes in the staging directory outside the checkout
+  blob. Add the node's key to the operator's staging host-key file outside the checkout (no two staging
+  nodes may share an SSH host key):
+  `python3 -Es deploy/baremetal/staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
+  The pair goes in the staging directory outside the checkout
   (`~/staging-build/`, section 1.3's directory on the build machine; made beside the checkout on the
   laptop): a private key in the tree, or any untracked file in it, fails 2.3's clean check.
 - **The operator's SSH public key** for `/var/lib/regalia-staging/authorized_keys` (the unit's
@@ -455,6 +458,13 @@ KMS_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="reg
 SHIP_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="regalia-audit-ship"{print $3}')"
 ```
 
+before installing the host key pair, check the operator's staging host-key file (no two staging nodes may
+share an SSH host key, so a duplicate pair is refused before it reaches `/var`):
+
+```sh
+python3 -Es deploy/baremetal/staging_hostkeys.py check <staging-hostkeys-file>
+```
+
 then write, under `/mnt/lib/`, the files of section 1.6 at their /var names:
 `regalia-staging/authorized_keys` (0600), `regalia-staging/ssh/ssh_host_ed25519_key{,.pub}` (0600/0644, root's,
 the modes `image/staging/sshd-hostkey-check.sh` refuses without), `regalia-staging/sshd_config.d/10-staging.conf`
@@ -484,7 +494,7 @@ KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:445; the rules
 sheet's own choice. Correct a wrong owner or mode here (`chown`, `chmod`) and list again; then
 `umount /mnt && cryptsetup close regalia-var`.
 *Expected:* exactly the staged files, each with the owner, group and mode above.
-*Duration:* 15 min. *STOP:* a missing or extra file, or an owner, group or mode that still differs — do not boot the
+*Duration:* 15 min. *STOP:* staging_hostkeys.py check refuses the host-key file, a missing or extra file, or an owner, group or mode that still differs — do not boot the
 host on it; the LUKS volume will not open with the passphrase (wrong disk or wrong volume —
 stop; do not retry passphrases at the console).
 
