@@ -230,8 +230,16 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	matchKey := releaseMatchKey(request, policyRequest, contentType)
 	resultKey := policy.ResultStoreKey(matchKey)
 	entry, err := store.ReadResultStoreEntry(policy.ResultStoreEntry{ResultStoreMarker: matchKey})
-	if err != nil || !resultStoreMarkerEqual(entry.ResultStoreMarker, matchKey) {
-		return api.Result{}, false, nil
+	if err != nil {
+		zero(entry.Result)
+		if errors.Is(err, policy.ErrNoStoredResult) {
+			return api.Result{}, false, nil
+		}
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !resultStoreMarkerEqual(entry.ResultStoreMarker, matchKey) {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if len(entry.Result) == 0 || entry.ResultContentType == "" ||
 		!entry.AuthorizedAcknowledged || entry.AuthorizedSequence == 0 || entry.OriginalRequestID == "" {

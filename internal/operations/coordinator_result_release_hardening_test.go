@@ -178,3 +178,38 @@ func TestReleaseRefusesUnconfirmedOrMismatchedStoredAuthorizationSequence(t *tes
 		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
 	})
 }
+
+func TestStoreErrorRefusesInsteadOfFallingThroughToPolicy(t *testing.T) {
+	t.Run("corrupt entry", func(t *testing.T) {
+		d := newReleaseDrill(t, "sign")
+		d.execute(t)
+		key := d.resultKey(t)
+		if err := os.WriteFile(filepath.Join(d.results, key), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
+	})
+
+	t.Run("absent entry with corrupt marker", func(t *testing.T) {
+		d := newReleaseDrill(t, "sign")
+		d.execute(t)
+		key := d.resultKey(t)
+		if err := os.Remove(filepath.Join(d.results, key)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d.results, key+".created"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
+	})
+
+	t.Run("bad store directory mode", func(t *testing.T) {
+		d := newReleaseDrill(t, "sign")
+		d.execute(t)
+		if err := os.Chmod(d.results, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(d.results, 0o700) })
+		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
+	})
+}

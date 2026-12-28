@@ -207,6 +207,9 @@ var (
 	ErrNoStoredResult    = errors.New("no stored result")
 	ErrResultDurability  = errors.New("result durability step failed")
 	ErrResultVoidRefused = errors.New("result void refused")
+
+	errResultStoreDirectoryAbsent = errors.New("result store directory does not exist")
+	errResultStoreFileAbsent      = errors.New("result store file does not exist")
 )
 
 // errStoreFileMayStand is the write's AMBIGUOUS outcome, on either file's
@@ -454,6 +457,9 @@ func (state *FileState) openResultStoreDirectoryAt(create bool) (*os.File, *os.F
 	descriptor, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		parent.Close()
+		if !create && errors.Is(err, unix.ENOENT) {
+			return nil, nil, fmt.Errorf("open result store: %w", errResultStoreDirectoryAbsent)
+		}
 		return nil, nil, fmt.Errorf("open result store: %w", err)
 	}
 	directory, err := validateResultStoreDirectory(os.NewFile(uintptr(descriptor), state.path+resultStoreSuffix))
@@ -670,24 +676,29 @@ func (state *FileState) ReadResultStoreEntry(match ResultStoreEntry) (ResultStor
 	if state.failed {
 		return ResultStoreEntry{}, errors.New("policy state unavailable")
 	}
-	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := state.readResultStoreFile(key)
-	if errors.Is(err, os.ErrNotExist) {
-		return ResultStoreEntry{}, errors.New("no result store entry under this key")
+	directory, err := state.openResultStoreDirectoryForRead()
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return ResultStoreEntry{}, fmt.Errorf("%w: no result store entry under this key", ErrNoStoredResult)
 	}
 	if err != nil {
 		return ResultStoreEntry{}, fmt.Errorf("read result store entry: %w", err)
 	}
-	var document resultStoreDocument
-	if err := json.Unmarshal(contents, &document); err != nil {
-		return ResultStoreEntry{}, errors.New("result store entry is malformed")
+	defer directory.Close()
+	key := resultStoreKey(match.ResultStoreMarker)
+	entryDoc, hasEntry, err := readEntryDocumentAt(directory, key)
+	if err != nil {
+		return ResultStoreEntry{}, err
 	}
-	// The file is checked against the name it was read from: an entry standing
-	// under a key that is not its own is a store as corrupted as a journal is.
-	if document.Key != key || resultStoreKey(document.Entry.ResultStoreMarker) != key {
-		return ResultStoreEntry{}, errors.New("result store entry does not stand under its own key")
+	if _, _, err := readMarkerDocumentAt(directory, key); err != nil {
+		for index := range entryDoc.Entry.Result {
+			entryDoc.Entry.Result[index] = 0
+		}
+		return ResultStoreEntry{}, err
 	}
-	return document.Entry, nil
+	if !hasEntry {
+		return ResultStoreEntry{}, fmt.Errorf("%w: no result store entry under this key", ErrNoStoredResult)
+	}
+	return entryDoc.Entry, nil
 }
 
 // ReadResultStoreMarker returns the created marker standing under the match key
@@ -705,48 +716,34 @@ func (state *FileState) ReadResultStoreMarker(match ResultStoreEntry) (ResultSto
 	if state.failed {
 		return ResultStoreMarker{}, errors.New("policy state unavailable")
 	}
-	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := state.readResultStoreFile(key + resultStoreMarkerSuffix)
-	if errors.Is(err, os.ErrNotExist) {
-		return ResultStoreMarker{}, errors.New("no created marker under this key")
+	directory, err := state.openResultStoreDirectoryForRead()
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return ResultStoreMarker{}, fmt.Errorf("%w: no created marker under this key", ErrNoStoredResult)
 	}
 	if err != nil {
 		return ResultStoreMarker{}, fmt.Errorf("read result store marker: %w", err)
 	}
-	var document resultStoreMarkerDocument
-	if err := json.Unmarshal(contents, &document); err != nil {
-		return ResultStoreMarker{}, errors.New("result store marker is malformed")
-	}
-	if document.Key != key || resultStoreKey(document.Marker) != key {
-		return ResultStoreMarker{}, errors.New("result store marker does not stand under its own key")
-	}
-	if document.State != resultMarkerStatePending && document.State != resultMarkerStateCreated {
-		return ResultStoreMarker{}, errors.New("result store marker has an invalid state")
-	}
-	return document.Marker, nil
-}
-
-// readResultStoreFile reads one store file for what it is, THROUGH THE
-// DIRECTORY'S VALIDATED DESCRIPTOR: the directory is opened with the write's
-// own guards — O_NOFOLLOW at it, group and other bits refused — and the file
-// is opened relative to it, O_NOFOLLOW at its name, so a symlink at the name
-// is refused and a swap of the directory's path cannot move the read into
-// another directory. The open is checked to be a regular file with no group
-// or other bits — the journal's own guard, on the store's files: a store file
-// anyone else can read is a result anyone else can read, and the store stands
-// on the journal's disk for no one else.
-func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
-	directory, err := state.openResultStoreDirectoryForRead()
-	if err != nil {
-		return nil, err
-	}
 	defer directory.Close()
-	return readResultStoreFileAt(directory, name)
+	key := resultStoreKey(match.ResultStoreMarker)
+	markerDoc, hasMarker, err := readMarkerDocumentAt(directory, key)
+	if err != nil {
+		return ResultStoreMarker{}, err
+	}
+	if !hasMarker {
+		return ResultStoreMarker{}, fmt.Errorf("%w: no created marker under this key", ErrNoStoredResult)
+	}
+	return markerDoc.Marker, nil
 }
 
+// readResultStoreFileAt reads one store file for what it is, relative to the
+// directory's validated descriptor: O_NOFOLLOW refuses a symlink at the name,
+// and only a regular file with group and other permission bits clear is read.
 func readResultStoreFileAt(directory *os.File, name string) ([]byte, error) {
 	descriptor, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, fmt.Errorf("open result store file: %w", errResultStoreFileAbsent)
+		}
 		return nil, err
 	}
 	file := os.NewFile(uintptr(descriptor), filepath.Join(directory.Name(), name))
@@ -763,7 +760,7 @@ func readResultStoreFileAt(directory *os.File, name string) ([]byte, error) {
 
 func readEntryDocumentAt(directory *os.File, key string) (resultStoreDocument, bool, error) {
 	contents, err := readResultStoreFileAt(directory, key)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, errResultStoreFileAbsent) {
 		return resultStoreDocument{}, false, nil
 	}
 	if err != nil {
@@ -781,7 +778,7 @@ func readEntryDocumentAt(directory *os.File, key string) (resultStoreDocument, b
 
 func readMarkerDocumentAt(directory *os.File, key string) (resultStoreMarkerDocument, bool, error) {
 	contents, err := readResultStoreFileAt(directory, key+resultStoreMarkerSuffix)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, errResultStoreFileAbsent) {
 		return resultStoreMarkerDocument{}, false, nil
 	}
 	if err != nil {
@@ -903,7 +900,7 @@ func (state *FileState) PrepareRelease(ctx context.Context, key ResultStoreMarke
 		return ResultStoreEntry{}, err
 	}
 	directory, parent, err := state.openResultStoreDirectoryAt(false)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
 		return ResultStoreEntry{}, ErrNoStoredResult
 	}
 	if err != nil {
@@ -945,7 +942,7 @@ func (state *FileState) CollectExpiredResults(ctx context.Context, now time.Time
 		return err
 	}
 	directory, parent, err := state.openResultStoreDirectoryAt(false)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
 		return nil
 	}
 	if err != nil {
@@ -1033,11 +1030,11 @@ func (state *FileState) VoidPendingResult(ctx context.Context, key ResultStoreMa
 		return err
 	}
 	directory, parent, err := state.openResultStoreDirectoryAt(false)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrResultVoidRefused, err)
 	}
 	defer directory.Close()
 	defer parent.Close()
@@ -1114,7 +1111,7 @@ func (state *FileState) InspectResultStoreKey(key string) (ResultStoreEvidence, 
 		return ResultStoreEvidence{}, errors.New("policy state unavailable")
 	}
 	directory, parent, err := state.openResultStoreDirectoryAt(false)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
 		return ResultStoreEvidence{}, nil
 	}
 	if err != nil {
