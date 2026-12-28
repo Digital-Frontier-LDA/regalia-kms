@@ -55,6 +55,8 @@ var persistVerifiedResult = func(ctx context.Context, store ResultStore, entry p
 // budget has run out, so both outcomes stand ready at the wait.
 var beforeResultStoreWait = func() {}
 
+var drawOperationID = randomID
+
 // errResultStoreWriteFailed is the identity of the write's refusal: the verified
 // result could not be persisted — the write failed, or a committed void stands
 // for the reservation and the conditional commit refuses the write. The callback
@@ -358,6 +360,10 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		zero(prepared.Result)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
+	operationID, err := drawOperationID()
+	if err != nil {
+		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
+	}
 	if coordinator.admission != nil && !coordinator.admission.Ready(ctx) {
 		zero(prepared.Result)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
@@ -374,11 +380,6 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	}
 	if !coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, prepared.ExpiresAt) {
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
-	}
-	operationID, err := randomID()
-	if err != nil {
-		zero(prepared.Result)
-		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
 	deliver = true
 	return api.Result{OperationID: operationID, ContentType: prepared.ResultContentType, Data: prepared.Result}, true, nil
@@ -604,22 +605,28 @@ func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
 				break
 			}
 		}
-		if hasSuccess {
-			continue
-		}
 		if state == nil {
-			return fmt.Errorf("release event %d has no matching success and no result store to inspect", event.Sequence)
+			return fmt.Errorf("release event %d has no result store to inspect", event.Sequence)
 		}
 		evidence, err := state.InspectResultStoreKey(ref.ResultKey)
 		if err != nil {
 			return fmt.Errorf("release event %d result store evidence: %w", event.Sequence, err)
 		}
-		if !evidence.HasMarker || evidence.MarkerState != "created" {
-			return fmt.Errorf("release event %d lacks a created marker for result %s", event.Sequence, ref.ResultKey)
+		if evidence.HasMarker && evidence.MarkerState != "created" {
+			return fmt.Errorf("release event %d stands beside non-created marker %q for result %s", event.Sequence, evidence.MarkerState, ref.ResultKey)
 		}
-		if evidence.Marker.Principal != event.Principal || evidence.Marker.ObjectID != event.ObjectID ||
-			evidence.Marker.Purpose != event.Purpose || evidence.Marker.Operation != event.Operation {
-			return fmt.Errorf("release event %d marker does not match release identity", event.Sequence)
+		if evidence.HasEntry && !evidence.HasMarker {
+			return fmt.Errorf("release event %d stands beside unmarked entry for result %s", event.Sequence, ref.ResultKey)
+		}
+		if evidence.HasMarker {
+			if evidence.Marker.Principal != event.Principal || evidence.Marker.ObjectID != event.ObjectID ||
+				evidence.Marker.Purpose != event.Purpose || evidence.Marker.Operation != event.Operation {
+				return fmt.Errorf("release event %d marker does not match release identity", event.Sequence)
+			}
+			continue
+		}
+		if !hasSuccess {
+			return fmt.Errorf("release event %d lacks a matching success or created marker for result %s", event.Sequence, ref.ResultKey)
 		}
 	}
 	return nil

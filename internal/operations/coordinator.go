@@ -695,6 +695,11 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		zero(output)
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
+	operationID, err := drawOperationID()
+	if err != nil {
+		zero(output)
+		return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
+	}
 	// THE GATE IS ASKED ONE LAST TIME, AFTER THE SUCCESS RECORD IS ACKNOWLEDGED AND BEFORE THE OUTPUT IS HANDED BACK.
 	// The lease can lapse, or the state epoch can move, while Execute waited for the collector, and the token may
 	// already have signed. The output is discarded, and the refusal is recorded as the other post-token refusals
@@ -703,11 +708,6 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		zero(output)
 		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
-	}
-	operationID, err := randomID()
-	if err != nil {
-		zero(output)
-		return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
 	return api.Result{OperationID: operationID, ContentType: outputType, Data: output}, nil
 }

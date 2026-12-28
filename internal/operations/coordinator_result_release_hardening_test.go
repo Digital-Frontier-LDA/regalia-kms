@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -309,4 +310,183 @@ func TestReleaseFreshnessRechecksClockAndMaxFutureBound(t *testing.T) {
 			t.Fatalf("expires_during_release_audit returned %d bytes, failure = %#v, want non-retryable 403 DENIED", len(result.Data), f)
 		}
 	})
+}
+
+func TestVerifyReleaseTrailRejectsContradictoryStoreEvenWithSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *releaseDrill, string) *policy.FileState
+		valid bool
+	}{
+		{
+			name:  "created with entry",
+			setup: func(_ *testing.T, d *releaseDrill, _ string) *policy.FileState { return d.store.FileState },
+			valid: true,
+		},
+		{
+			name: "created collected",
+			setup: func(t *testing.T, d *releaseDrill, key string) *policy.FileState {
+				if err := os.Remove(filepath.Join(d.results, key)); err != nil {
+					t.Fatal(err)
+				}
+				return d.store.FileState
+			},
+			valid: true,
+		},
+		{
+			name: "no marker and no entry",
+			setup: func(t *testing.T, d *releaseDrill, key string) *policy.FileState {
+				if err := os.Remove(filepath.Join(d.results, key)); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(filepath.Join(d.results, key+".created")); err != nil {
+					t.Fatal(err)
+				}
+				return d.store.FileState
+			},
+			valid: true,
+		},
+		{
+			name: "pending alone",
+			setup: func(t *testing.T, d *releaseDrill, key string) *policy.FileState {
+				if err := os.Remove(filepath.Join(d.results, key)); err != nil {
+					t.Fatal(err)
+				}
+				if err := markPending(filepath.Join(d.results, key+".created")); err != nil {
+					t.Fatal(err)
+				}
+				return d.store.FileState
+			},
+			valid: false,
+		},
+		{
+			name: "pending with entry",
+			setup: func(t *testing.T, d *releaseDrill, key string) *policy.FileState {
+				if err := markPending(filepath.Join(d.results, key+".created")); err != nil {
+					t.Fatal(err)
+				}
+				return d.store.FileState
+			},
+			valid: false,
+		},
+		{
+			name: "unmarked entry",
+			setup: func(t *testing.T, d *releaseDrill, key string) *policy.FileState {
+				if err := os.Remove(filepath.Join(d.results, key+".created")); err != nil {
+					t.Fatal(err)
+				}
+				return d.store.FileState
+			},
+			valid: false,
+		},
+		{
+			name: "corrupt marker",
+			setup: func(t *testing.T, d *releaseDrill, key string) *policy.FileState {
+				if err := os.WriteFile(filepath.Join(d.results, key+".created"), []byte("{corrupt"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return d.store.FileState
+			},
+			valid: false,
+		},
+		{
+			name:  "nil state",
+			setup: func(_ *testing.T, _ *releaseDrill, _ string) *policy.FileState { return nil },
+			valid: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newReleaseDrill(t, "cosmos")
+			d.execute(t)
+			events := d.events(t)
+			if len(events) != 2 || events[0].Outcome != "authorized" || events[1].Outcome != "success" {
+				t.Fatalf("unexpected original events = %#v", events)
+			}
+			key := d.resultKey(t)
+			ref, err := json.Marshal(releaseReference{
+				OriginalRequestID:  d.original.RequestID,
+				AuthorizedSequence: events[0].Sequence,
+				ResultKey:          key,
+				NoSuccessRecorded:  false,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := events[0]
+			if err := d.recorder.Recorder.Record(t.Context(), audit.Draft{
+				Timestamp:      d.now,
+				RequestID:      retryID,
+				Decision:       "allow",
+				Outcome:        "release",
+				Detail:         ref,
+				Principal:      first.Principal,
+				ObjectID:       first.ObjectID,
+				Purpose:        first.Purpose,
+				Operation:      first.Operation,
+				DeviceID:       first.DeviceID,
+				RegistryDigest: first.RegistryDigest,
+				PolicyDigest:   first.PolicyDigest,
+				RBACDigest:     first.RBACDigest,
+			}, true); err != nil {
+				t.Fatal(err)
+			}
+			state := tc.setup(t, d, key)
+			err = VerifyReleaseTrail(d.events(t), state)
+			if (err == nil) != tc.valid {
+				t.Fatalf("VerifyReleaseTrail(%s) = %v, want valid = %t", tc.name, err, tc.valid)
+			}
+		})
+	}
+}
+
+type recordingAdmission struct {
+	inner Admission
+	name  string
+	onAsk func(string)
+}
+
+func (a recordingAdmission) Ready(ctx context.Context) bool {
+	a.onAsk(a.name)
+	return a.inner.Ready(ctx)
+}
+
+func TestResponseIDIsDrawnBeforeFinalReleaseChecks(t *testing.T) {
+	d := newReleaseDrill(t, "cosmos")
+	entry := d.execute(t)
+
+	var order []string
+	postAudit := false
+	record := func(label string) {
+		if postAudit {
+			order = append(order, label)
+		}
+	}
+
+	originalDraw := drawOperationID
+	t.Cleanup(func() { drawOperationID = originalDraw })
+	drawOperationID = func() (string, error) {
+		record("draw")
+		return originalDraw()
+	}
+
+	d.recorder.after = func(outcome string) {
+		if outcome == "release" {
+			d.recorder.after = nil
+			postAudit = true
+		}
+	}
+	d.RequireAdmission(recordingAdmission{inner: d.gate, name: "admission", onAsk: record})
+	d.SetReleaseLease(recordingAdmission{inner: d.standby, name: "standby", onAsk: record}, func(context.Context) (uint64, int64) {
+		record("epochs")
+		return d.fence, d.stateEpoch
+	})
+
+	result, err := d.reask(t, d.retry)
+	if err != nil || !bytes.Equal(result.Data, entry.Result) || result.OperationID == "" {
+		t.Fatalf("reask failed, opID = %q, err = %v", result.OperationID, err)
+	}
+	want := []string{"draw", "admission", "standby", "epochs"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("post-audit order = %v, want %v", order, want)
+	}
 }
