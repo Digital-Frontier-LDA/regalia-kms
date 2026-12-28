@@ -66,9 +66,10 @@ class StagingHostKeysTest(unittest.TestCase):
         pub_path = self.write(name + ".pub", pub_line)
         return priv_path, pub_path
 
-    def run_check(self, hostkeys_path, node, priv_path, derived_pub=None, returncode=0, stderr=""):
+    def run_check(self, hostkeys_path, node, priv_path, derived_pub=None, returncode=0, stderr="", end_opts=False):
+        sep = ("--",) if end_opts else ()
         if derived_pub is None:
-            return run_cli("check", hostkeys_path, node, priv_path)
+            return run_cli("check", *sep, hostkeys_path, node, priv_path)
         proc = subprocess.CompletedProcess(
             ["ssh-keygen", "-y", "-P", "", "-f", priv_path],
             returncode,
@@ -76,7 +77,7 @@ class StagingHostKeysTest(unittest.TestCase):
             stderr=stderr,
         )
         with mock.patch.object(staging_hostkeys.subprocess, "run", return_value=proc):
-            return run_cli("check", hostkeys_path, node, priv_path)
+            return run_cli("check", *sep, hostkeys_path, node, priv_path)
 
     def write(self, name, content):
         path = os.path.join(self.d, name)
@@ -505,19 +506,20 @@ class StagingHostKeysTest(unittest.TestCase):
         existing_path = self.write("existing-hostkeys.txt", existing_body)
 
         for node in bad_nodes:
+            sep = ("--",) if node.startswith("-") else ()
             with self.subTest(node=node):
-                rc, _, err = run_cli("add", "--new", new_path, node, self.pub2_path)
+                rc, _, err = run_cli("add", "--new", *sep, new_path, node, self.pub2_path)
                 self.assertNotEqual(rc, 0)
                 self.assertIn("invalid node name", err)
                 self.assertFalse(os.path.exists(new_path))
 
-                rc, _, err = run_cli("add", existing_path, node, self.pub2_path)
+                rc, _, err = run_cli("add", *sep, existing_path, node, self.pub2_path)
                 self.assertNotEqual(rc, 0)
                 self.assertIn("invalid node name", err)
                 with open(existing_path, "rb") as f:
                     self.assertEqual(f.read(), existing_body)
 
-                rc, _, err = self.run_check(existing_path, node, self.priv1, self.pub1)
+                rc, _, err = self.run_check(existing_path, node, self.priv1, self.pub1, end_opts=bool(sep))
                 self.assertNotEqual(rc, 0)
                 self.assertIn("invalid node name", err)
 
