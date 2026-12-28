@@ -470,7 +470,8 @@ staging host-key file (`<per-host>/staging-hostkeys.txt`, the carried copy of `~
 brought alongside the per-host files; it is not copied onto `/var`): it derives the public key from the private
 key with `ssh-keygen -y -P "" -f`, verifies the adjacent `.pub` matches it, and refuses unless the file is valid
 and lists `<node>` with that exact key and no other node with it; if it refuses, STOP and do not install the pair
-onto `/var`:
+onto `/var`.
+If the private key came from removable media, copy it (with its `.pub`) to a 0600 file owned by the operator before `check` (`ssh-keygen -y` refuses group/other-readable keys):
 
 ```sh
 python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key
