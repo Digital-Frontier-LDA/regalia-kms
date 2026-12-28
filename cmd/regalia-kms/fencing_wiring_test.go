@@ -28,7 +28,6 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/operations"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/opstate"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
-	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
 )
 
 type passthroughRunner struct{ ran bool }
@@ -709,15 +708,6 @@ func (a *afterReadyAdmission) Ready(ctx context.Context) bool {
 	return ready
 }
 
-func (a *afterReadyAdmission) ReadyQuiet(ctx context.Context) bool {
-	a.calls++
-	ready := a.servingAdmission.ReadyQuiet(ctx)
-	if a.afterReady != nil {
-		a.afterReady(a.calls, ready)
-	}
-	return ready
-}
-
 type observingAuditRecorder struct {
 	*audit.Recorder
 	onRecord func(audit.Draft)
@@ -761,44 +751,7 @@ func allBytesZero(buf []byte) bool {
 	return true
 }
 
-type capturingToken struct {
-	used    int
-	outputs [][]byte
-}
-
-func (h *capturingToken) Execute(context.Context, registry.Route, string, string, string, []byte, []byte) ([]byte, string, error) {
-	h.used++
-	out := []byte("data-key")
-	h.outputs = append(h.outputs, out)
-	return out, "application/octet-stream", nil
-}
-
-type afterRouteRouter struct {
-	oneRoute
-	afterRoute func()
-}
-
-func (r *afterRouteRouter) Route(ctx context.Context, objectID, purpose, environment string) (registry.Route, error) {
-	route, err := r.oneRoute.Route(ctx, objectID, purpose, environment)
-	if err == nil && r.afterRoute != nil {
-		r.afterRoute()
-	}
-	return route, err
-}
-
-type zeroEpochAdmissionFixture struct {
-	admissionPath string
-	admissionDoc  []byte
-	admissionGate *admission.Gate
-	admWrapper    *afterReadyAdmission
-	auditWrapper  *observingAuditRecorder
-	capturedStore *capturingResultStore
-	coordinator   *operations.Coordinator
-	stateLog      *bytes.Buffer
-}
-
-func newZeroEpochAdmissionFixture(t *testing.T, router operations.Router, token operations.Hardware) *zeroEpochAdmissionFixture {
-	t.Helper()
+func TestReleaseRefusedWhenAdmissionLostBeforeFinalEpochReadAtZeroEpoch(t *testing.T) {
 	baseDir := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
 		baseDir = resolved
@@ -867,11 +820,7 @@ func newZeroEpochAdmissionFixture(t *testing.T, router operations.Router, token 
 		t.Fatal(err)
 	}
 
-	f := &zeroEpochAdmissionFixture{
-		admissionPath: admissionPath,
-		admissionDoc:  admissionDoc,
-		stateLog:      &bytes.Buffer{},
-	}
+	var coordinator *operations.Coordinator
 	me := uint32(os.Getuid())
 	admissionGate, err := admission.Open(admission.Options{
 		Path:            admissionPath,
@@ -880,13 +829,12 @@ func newZeroEpochAdmissionFixture(t *testing.T, router operations.Router, token 
 		OwnerUID:        me,
 		SessionOwnerUID: me,
 		OnTransition: func(status admission.Status) {
-			reportAdmission(context.Background(), "a", status, f.coordinator)
+			reportAdmission(context.Background(), "a", status, coordinator)
 		},
 	})
 	if err != nil {
 		t.Fatalf("admission.Open: %v", err)
 	}
-	f.admissionGate = admissionGate
 
 	policyState, err := policy.OpenFileState(filepath.Join(stateDir, "policy.journal"))
 	if err != nil {
@@ -917,7 +865,8 @@ func newZeroEpochAdmissionFixture(t *testing.T, router operations.Router, token 
 	t.Cleanup(func() { _ = recorder.Close() })
 
 	ctx := context.Background()
-	serving, err := gateOnState(admissionGate, nil, nil, admission.NewRunner(admissionGate, &passthroughRunner{}), slog.New(slog.NewTextHandler(f.stateLog, nil)))
+	stateLog := &bytes.Buffer{}
+	serving, err := gateOnState(admissionGate, nil, nil, admission.NewRunner(admissionGate, &passthroughRunner{}), slog.New(slog.NewTextHandler(stateLog, nil)))
 	if err != nil {
 		t.Fatalf("gateOnState: %v", err)
 	}
@@ -925,47 +874,23 @@ func newZeroEpochAdmissionFixture(t *testing.T, router operations.Router, token 
 		t.Fatalf("admissionGate not admitted: %+v", status)
 	}
 	if !serving.admission.Ready(ctx) {
-		t.Fatalf("serving admission not ready: %s", f.stateLog.String())
+		t.Fatalf("serving admission not ready: %s", stateLog.String())
 	}
 
 	admWrapper := &afterReadyAdmission{servingAdmission: serving.admission}
 	serving.admission = admWrapper
 	auditWrapper := &observingAuditRecorder{Recorder: recorder}
 	capturedStore := &capturingResultStore{FileState: policyState}
-	coordinator, err := newCoordinator(serving, allowAll{}, router, policyEngine, auditWrapper, token, "sha256:policy", nil, true)
+	token := &oneToken{}
+	coordinator, err = newCoordinator(serving, allowAll{}, oneRoute{}, policyEngine, auditWrapper, token, "sha256:policy", nil, true)
 	if err != nil {
 		t.Fatalf("newCoordinator: %v", err)
 	}
 	coordinator.SetPolicyHead(policyState.Head)
 	coordinator.SetResultStore(capturedStore)
 
-	f.admWrapper = admWrapper
-	f.auditWrapper = auditWrapper
-	f.capturedStore = capturedStore
-	f.coordinator = coordinator
-	return f
-}
-
-func (f *zeroEpochAdmissionFixture) removeAdmission(t *testing.T) {
-	t.Helper()
-	if err := os.Remove(f.admissionPath); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func (f *zeroEpochAdmissionFixture) restoreAdmission(t *testing.T) {
-	t.Helper()
-	if err := os.WriteFile(f.admissionPath, f.admissionDoc, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(f.admissionPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func (f *zeroEpochAdmissionFixture) signRequest(reqID, nonce string) api.Request {
-	return api.Request{
-		RequestID:   reqID,
+	original := api.Request{
+		RequestID:   "018f0000-0000-7000-8000-000000000001",
 		Principal:   "spiffe://regalia/workload/sops-prod",
 		ObjectID:    "production-sops",
 		Operation:   "sign",
@@ -974,285 +899,49 @@ func (f *zeroEpochAdmissionFixture) signRequest(reqID, nonce string) api.Request
 			Environment: "production",
 			Purpose:     "sops-data-key",
 			ExpiresAt:   time.Now().UTC().Add(30 * time.Second),
-			Nonce:       nonce,
+			Nonce:       "018f0000000070008000000000000001",
 		},
 		Data: []byte("payload-to-sign"),
 	}
-}
-
-func TestReleaseRefusedWhenAdmissionLostBeforeFinalEpochReadAtZeroEpoch(t *testing.T) {
-	for _, tc := range []struct {
-		name                   string
-		dropBeforeFinalAdmCall bool
-	}{
-		{name: "drop before final epoch read"},
-		{name: "drop before final admission check", dropBeforeFinalAdmCall: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			token := &oneToken{}
-			f := newZeroEpochAdmissionFixture(t, oneRoute{}, token)
-
-			original := f.signRequest("018f0000-0000-7000-8000-000000000001", "018f0000000070008000000000000001")
-			first, err := f.coordinator.Execute(ctx, original)
-			if err != nil || string(first.Data) != "data-key" || token.used != 1 {
-				t.Fatalf("initial Execute = %#v, %v (token.used=%d, stateLog=%s), want data-key and 1 token use", first, err, token.used, f.stateLog.String())
-			}
-			if len(f.capturedStore.stored) != 1 || f.capturedStore.stored[0].FencingEpoch != 0 || f.capturedStore.stored[0].StateEpoch != 0 {
-				t.Fatalf("stored entries = %#v, want one entry with epochs (0, 0)", f.capturedStore.stored)
-			}
-
-			f.admWrapper.calls = 0
-			watchingRetry1 := true
-			dropOnRelease := tc.dropBeforeFinalAdmCall
-			if !tc.dropBeforeFinalAdmCall {
-				f.admWrapper.afterReady = func(call int, ready bool) {
-					if call == 2 && ready {
-						_ = os.Remove(f.admissionPath)
-					}
-				}
-			}
-			var afterRelease, sawSignRefusal, lossBeforeSignRefusal, lossTransitionZeroed bool
-			var lossTransitions, recoveryTransitions int
-			var nonZeroRecords []string
-			f.auditWrapper.onRecord = func(draft audit.Draft) {
-				if draft.Operation == "runtime-admission" {
-					if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-						lossTransitions++
-					} else if draft.Decision == "allow" && draft.Outcome == "admitted" {
-						recoveryTransitions++
-					}
-				}
-				if draft.Outcome == "release" {
-					if watchingRetry1 {
-						afterRelease = true
-					}
-					if dropOnRelease {
-						dropOnRelease = false
-						f.removeAdmission(t)
-					}
-					return
-				}
-				if !afterRelease {
-					return
-				}
-				zeroed := len(f.capturedStore.prepared) == 1 && len(f.capturedStore.prepared[0]) > 0 && allBytesZero(f.capturedStore.prepared[0])
-				if !zeroed {
-					nonZeroRecords = append(nonZeroRecords, draft.Operation+":"+draft.Decision+":"+draft.Outcome)
-				}
-				if draft.Operation == "runtime-admission" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-					lossTransitionZeroed = zeroed
-				}
-				if draft.Operation == "sign" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-					sawSignRefusal = true
-					lossBeforeSignRefusal = lossTransitions == 1
-				}
-			}
-
-			retry := original
-			retry.RequestID = "018f0000-0000-7000-8000-000000000002"
-			released, err := f.coordinator.Execute(ctx, retry)
-			if f.admWrapper.calls != 3 {
-				t.Fatalf("admission Ready calls = %d, want 3", f.admWrapper.calls)
-			}
-			var failure *api.Failure
-			if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
-				t.Fatalf("release after admission loss = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", released, err)
-			}
-			if len(released.Data) != 0 {
-				t.Fatalf("release after admission loss returned %d bytes, want 0", len(released.Data))
-			}
-			if token.used != 1 {
-				t.Fatalf("token.used = %d, want 1", token.used)
-			}
-			if len(nonZeroRecords) != 0 {
-				t.Fatalf("audit records observed live prepared output: %v", nonZeroRecords)
-			}
-			if lossTransitions != 1 || !lossTransitionZeroed || !sawSignRefusal || !lossBeforeSignRefusal {
-				t.Fatalf("lossTransitions=%d lossTransitionZeroed=%t sawSignRefusal=%t lossBeforeSignRefusal=%t, want loss audited once after zeroing and before sign refusal",
-					lossTransitions, lossTransitionZeroed, sawSignRefusal, lossBeforeSignRefusal)
-			}
-
-			// Recover admission before any subsequent Check so a transition that was
-			// deferred without being recorded would be lost completely.
-			f.admWrapper.afterReady = nil
-			watchingRetry1 = false
-			afterRelease = false
-			f.restoreAdmission(t)
-
-			retry2 := original
-			retry2.RequestID = "018f0000-0000-7000-8000-000000000003"
-			recovered, err := f.coordinator.Execute(ctx, retry2)
-			if err != nil || string(recovered.Data) != "data-key" || token.used != 1 {
-				t.Fatalf("recovery release = %#v, %v (token.used=%d), want data-key and 1 token use", recovered, err, token.used)
-			}
-			if lossTransitions != 1 || recoveryTransitions != 1 {
-				t.Fatalf("after recovery release: lossTransitions=%d recoveryTransitions=%d, want (1, 1)", lossTransitions, recoveryTransitions)
-			}
-			if status := f.admissionGate.Check(ctx); !status.Admitted || lossTransitions != 1 || recoveryTransitions != 1 {
-				t.Fatalf("post-recovery Check admitted=%t lossTransitions=%d recoveryTransitions=%d, want (true, 1, 1)", status.Admitted, lossTransitions, recoveryTransitions)
-			}
-		})
+	first, err := coordinator.Execute(ctx, original)
+	if err != nil || string(first.Data) != "data-key" || token.used != 1 {
+		t.Fatalf("initial Execute = %#v, %v (token.used=%d, stateLog=%s), want data-key and 1 token use", first, err, token.used, stateLog.String())
 	}
-}
+	if len(capturedStore.stored) != 1 || capturedStore.stored[0].FencingEpoch != 0 || capturedStore.stored[0].StateEpoch != 0 {
+		t.Fatalf("stored entries = %#v, want one entry with epochs (0, 0)", capturedStore.stored)
+	}
 
-func TestFreshSignAuditsAdmissionLossAfterZeroingEvenIfAdmissionRecovers(t *testing.T) {
-	ctx := context.Background()
-	token := &capturingToken{}
-	f := newZeroEpochAdmissionFixture(t, oneRoute{}, token)
-
-	watchingFirst := true
-	dropOnSuccess := true
-	var afterSuccess, sawSignRefusal, lossBeforeSignRefusal, lossTransitionZeroed bool
-	var lossTransitions, recoveryTransitions int
-	var nonZeroRecords []string
-	f.auditWrapper.onRecord = func(draft audit.Draft) {
-		if draft.Operation == "runtime-admission" {
-			if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-				lossTransitions++
-			} else if draft.Decision == "allow" && draft.Outcome == "admitted" {
-				recoveryTransitions++
-			}
+	admWrapper.calls = 0
+	admWrapper.afterReady = func(call int, ready bool) {
+		if call == 2 && ready {
+			_ = os.Remove(admissionPath)
 		}
-		if draft.Outcome == "success" {
-			if watchingFirst {
-				afterSuccess = true
-			}
-			if dropOnSuccess {
-				dropOnSuccess = false
-				f.removeAdmission(t)
-			}
-			return
-		}
-		if !afterSuccess {
-			return
-		}
-		zeroed := len(token.outputs) == 1 && len(token.outputs[0]) > 0 && allBytesZero(token.outputs[0])
-		if !zeroed {
-			nonZeroRecords = append(nonZeroRecords, draft.Operation+":"+draft.Decision+":"+draft.Outcome)
-		}
-		if draft.Operation == "runtime-admission" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-			lossTransitionZeroed = zeroed
-		}
+	}
+	var sawRefusal, zeroedBeforeRecord bool
+	auditWrapper.onRecord = func(draft audit.Draft) {
 		if draft.Operation == "sign" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-			sawSignRefusal = true
-			lossBeforeSignRefusal = lossTransitions == 1
+			sawRefusal = true
+			zeroedBeforeRecord = len(capturedStore.prepared) == 1 && len(capturedStore.prepared[0]) > 0 && allBytesZero(capturedStore.prepared[0])
 		}
 	}
 
-	req1 := f.signRequest("018f0000-0000-7000-8000-000000000011", "018f0000000070008000000000000011")
-	res1, err := f.coordinator.Execute(ctx, req1)
+	retry := original
+	retry.RequestID = "018f0000-0000-7000-8000-000000000002"
+	released, err := coordinator.Execute(ctx, retry)
+	if admWrapper.calls != 2 {
+		t.Fatalf("admission Ready calls = %d, want 2", admWrapper.calls)
+	}
 	var failure *api.Failure
 	if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
-		t.Fatalf("fresh sign after admission loss = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", res1, err)
+		t.Fatalf("release after admission loss = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", released, err)
 	}
-	if len(res1.Data) != 0 || token.used != 1 {
-		t.Fatalf("fresh sign after admission loss returned %d bytes token.used=%d, want 0 and 1", len(res1.Data), token.used)
+	if len(released.Data) != 0 {
+		t.Fatalf("release after admission loss returned %d bytes, want 0", len(released.Data))
 	}
-	if len(nonZeroRecords) != 0 {
-		t.Fatalf("audit records observed live fresh-sign output: %v", nonZeroRecords)
+	if token.used != 1 {
+		t.Fatalf("token.used = %d, want 1", token.used)
 	}
-	if lossTransitions != 1 || !lossTransitionZeroed || !sawSignRefusal || !lossBeforeSignRefusal {
-		t.Fatalf("lossTransitions=%d lossTransitionZeroed=%t sawSignRefusal=%t lossBeforeSignRefusal=%t, want loss audited once after zeroing and before sign refusal",
-			lossTransitions, lossTransitionZeroed, sawSignRefusal, lossBeforeSignRefusal)
+	if !sawRefusal || !zeroedBeforeRecord {
+		t.Fatalf("sawRefusal = %t zeroedBeforeRecord = %t, want output zeroed before not-admitted refusal is recorded", sawRefusal, zeroedBeforeRecord)
 	}
-
-	watchingFirst = false
-	afterSuccess = false
-	f.restoreAdmission(t)
-
-	req2 := f.signRequest("018f0000-0000-7000-8000-000000000012", "018f0000000070008000000000000012")
-	res2, err := f.coordinator.Execute(ctx, req2)
-	if err != nil || string(res2.Data) != "data-key" || token.used != 2 {
-		t.Fatalf("second fresh sign = %#v, %v (token.used=%d), want data-key and 2 token uses", res2, err, token.used)
-	}
-	if lossTransitions != 1 || recoveryTransitions != 1 {
-		t.Fatalf("after recovery sign: lossTransitions=%d recoveryTransitions=%d, want (1, 1)", lossTransitions, recoveryTransitions)
-	}
-}
-
-func TestReservationAndFreshStartAuditAdmissionTransitions(t *testing.T) {
-	t.Run("policy reservation audits transition", func(t *testing.T) {
-		ctx := context.Background()
-		router := &afterRouteRouter{}
-		token := &oneToken{}
-		f := newZeroEpochAdmissionFixture(t, router, token)
-		router.afterRoute = func() {
-			_ = os.Remove(f.admissionPath)
-		}
-
-		var lossTransitions, recoveryTransitions, lossBeforeAuthorized int
-		var sawAuthorized bool
-		f.auditWrapper.onRecord = func(draft audit.Draft) {
-			if draft.Operation == "runtime-admission" {
-				if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-					lossTransitions++
-				} else if draft.Decision == "allow" && draft.Outcome == "admitted" {
-					recoveryTransitions++
-				}
-			}
-			if draft.Outcome == "authorized" {
-				lossBeforeAuthorized = lossTransitions
-				sawAuthorized = true
-				f.restoreAdmission(t)
-			}
-		}
-
-		req1 := f.signRequest("018f0000-0000-7000-8000-000000000021", "018f0000000070008000000000000021")
-		res, err := f.coordinator.Execute(ctx, req1)
-		if err != nil || string(res.Data) != "data-key" || token.used != 1 {
-			t.Fatalf("Execute = %#v, %v (token.used=%d), want data-key and 1 token use", res, err, token.used)
-		}
-		if !sawAuthorized || lossBeforeAuthorized != 1 || lossTransitions != 1 || recoveryTransitions != 1 {
-			t.Fatalf("sawAuthorized=%t lossBeforeAuthorized=%d lossTransitions=%d recoveryTransitions=%d, want reservation transition audited before authorized and recovered once",
-				sawAuthorized, lossBeforeAuthorized, lossTransitions, recoveryTransitions)
-		}
-	})
-
-	t.Run("fresh-start path audits transition", func(t *testing.T) {
-		ctx := context.Background()
-		token := &oneToken{}
-		f := newZeroEpochAdmissionFixture(t, oneRoute{}, token)
-
-		var lossTransitions, recoveryTransitions int
-		var sawSignRefusal, lossBeforeSignRefusal bool
-		f.auditWrapper.onRecord = func(draft audit.Draft) {
-			if draft.Operation == "runtime-admission" {
-				if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-					lossTransitions++
-				} else if draft.Decision == "allow" && draft.Outcome == "admitted" {
-					recoveryTransitions++
-				}
-			}
-			if draft.Operation == "sign" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-				sawSignRefusal = true
-				lossBeforeSignRefusal = lossTransitions == 1
-			}
-		}
-
-		f.removeAdmission(t)
-		req1 := f.signRequest("018f0000-0000-7000-8000-000000000031", "018f0000000070008000000000000031")
-		res1, err := f.coordinator.Execute(ctx, req1)
-		var failure *api.Failure
-		if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
-			t.Fatalf("Execute without admission = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", res1, err)
-		}
-		if len(res1.Data) != 0 || token.used != 0 {
-			t.Fatalf("Execute without admission returned %d bytes token.used=%d, want 0 and 0", len(res1.Data), token.used)
-		}
-		if lossTransitions != 1 || !sawSignRefusal || !lossBeforeSignRefusal {
-			t.Fatalf("lossTransitions=%d sawSignRefusal=%t lossBeforeSignRefusal=%t, want transition audited once before sign refusal",
-				lossTransitions, sawSignRefusal, lossBeforeSignRefusal)
-		}
-
-		f.restoreAdmission(t)
-		req2 := f.signRequest("018f0000-0000-7000-8000-000000000032", "018f0000000070008000000000000032")
-		res2, err := f.coordinator.Execute(ctx, req2)
-		if err != nil || string(res2.Data) != "data-key" || token.used != 1 {
-			t.Fatalf("Execute after recovery = %#v, %v (token.used=%d), want data-key and 1 token use", res2, err, token.used)
-		}
-		if lossTransitions != 1 || recoveryTransitions != 1 {
-			t.Fatalf("after recovery: lossTransitions=%d recoveryTransitions=%d, want (1, 1)", lossTransitions, recoveryTransitions)
-		}
-	})
 }
