@@ -278,16 +278,16 @@ type journalStanding struct {
 
 var (
 	journalStandingMu sync.Mutex
-	journalStanding   = make(map[string]*journalStanding)
+	journalStandings  = make(map[string]*journalStanding)
 )
 
 // journalStandingFor returns the standing for the path, creating it on first
 // use. The caller must hold journalStandingMu.
 func journalStandingFor(path string) *journalStanding {
-	standing := journalStanding[path]
+	standing := journalStandings[path]
 	if standing == nil {
 		standing = &journalStanding{}
-		journalStanding[path] = standing
+		journalStandings[path] = standing
 	}
 	return standing
 }
@@ -297,7 +297,7 @@ func journalStandingFor(path string) *journalStanding {
 func journalUnproven(path string) bool {
 	journalStandingMu.Lock()
 	defer journalStandingMu.Unlock()
-	standing := journalStanding[path]
+	standing := journalStandings[path]
 	return standing != nil && standing.unproven
 }
 
@@ -306,7 +306,7 @@ func journalUnproven(path string) bool {
 func journalHeadTrusted(path string) bool {
 	journalStandingMu.Lock()
 	defer journalStandingMu.Unlock()
-	standing := journalStanding[path]
+	standing := journalStandings[path]
 	return standing != nil && standing.headTrusted
 }
 

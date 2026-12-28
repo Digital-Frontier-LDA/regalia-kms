@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -27,29 +28,39 @@ import (
 // for the whole evaluation, so a blocking open at the journal wedges
 // readiness.
 
-// releaseFIFOEnds takes both ends of the named FIFO and immediately lets
-// them go. A gate call blocked in a blocking open of that path completes
-// the moment the other end is taken, so a test that times out waiting for
-// such a call invokes this before it joins the worker: the blocked
-// goroutine then finishes instead of leaking. Both opens are non-blocking,
-// so the release itself can never hang the test.
-func releaseFIFOEnds(t *testing.T, path string) {
-	t.Helper()
-	for _, access := range []int{os.O_RDONLY, os.O_WRONLY} {
-		if end, err := os.OpenFile(path, access|syscall.O_NONBLOCK, 0); err == nil {
-			end.Close()
-		}
+// releaseFIFOEnds wakes whatever is blocked opening the named FIFO. A
+// blocking open completes the moment the other end is opened, so the ends
+// are offered together — the reader first, still open while the writer is
+// taken, since a writer-side open without a live reader would fail ENXIO
+// and wake nothing — and only then let go. A worker blocked on either end
+// then completes: on the writer side because a reader was opened, on the
+// reader side because a writer was. All opens are non-blocking, so the
+// release itself can never hang the test.
+func releaseFIFOEnds(path string) {
+	reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return
+	}
+	defer reader.Close()
+	if writer, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+		writer.Close()
 	}
 }
 
 // readyWithin runs the gate's evaluation in a worker goroutine and joins it
 // on every path. On success the result is taken straight from the channel.
 // If the evaluation does not return within the bound — a regression that
-// made the open at the planted FIFO block — the other end of the FIFO is
-// opened to release the blocked open, and the worker is joined before the
-// test fails, so no goroutine outlives the test and the test's cleanup
-// (hook reset, tempdir removal) cannot race a worker still mid-evaluation.
-// ok is the evaluation's answer; blocked reports that the bound was hit.
+// made the open at the planted FIFO block — the worker is joined while the
+// FIFO's ends are kept being offered. A one-shot release can miss the
+// worker: it may not have reached the blocked open yet, and by the time the
+// ends are let go it blocks behind them, with nothing left to wake it. So
+// the release runs again on each bounded pass until the worker has
+// returned — a pass that finds it inside its open wakes it, and a pass that
+// misses it only means it has not reached the open yet — so the timeout
+// branch can never wait forever, no goroutine outlives the test, and the
+// test's cleanup (hook reset, tempdir removal) cannot race a worker still
+// mid-evaluation. ok is the evaluation's answer; blocked reports that the
+// bound was hit.
 func readyWithin(t *testing.T, fifoPath string, evaluate func() bool) (ok, blocked bool) {
 	t.Helper()
 	done := make(chan bool, 1)
@@ -60,9 +71,14 @@ func readyWithin(t *testing.T, fifoPath string, evaluate func() bool) (ok, block
 	case result := <-done:
 		return result, false
 	case <-timer.C:
-		releaseFIFOEnds(t, fifoPath)
-		<-done
-		return false, true
+		for {
+			select {
+			case result := <-done:
+				return result, true
+			case <-time.After(50 * time.Millisecond):
+			}
+			releaseFIFOEnds(fifoPath)
+		}
 	}
 }
 
@@ -73,7 +89,7 @@ func readyWithin(t *testing.T, fifoPath string, evaluate func() bool) (ok, block
 // restart is the one event that makes a failed append's fate certain again.
 func resetJournalStanding() {
 	journalStandingMu.Lock()
-	journalStanding = make(map[string]*journalStanding)
+	journalStandings = make(map[string]*journalStanding)
 	journalStandingMu.Unlock()
 }
 
@@ -426,6 +442,59 @@ func TestReopeningTheGateRefusesALostEstablishedJournal(t *testing.T) {
 	}
 }
 
+// TestAFailedAppendRefusesTheJournalUnderAnotherSpellingOfItsPath: the
+// standing a failed append leaves is keyed by the journal's cleaned absolute
+// path, not by the caller's spelling of it. A dot segment cleans to the very
+// path whose append failed, so the refusal must hold under it — a key by the
+// raw spelling lets the second spelling re-derive everything from disk and
+// refuse nothing.
+func TestAFailedAppendRefusesTheJournalUnderAnotherSpellingOfItsPath(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+
+	originalSync := syncEpochJournal
+	syncEpochJournal = func(*os.File) error { return errors.New("simulated storage failure") }
+	t.Cleanup(func() { syncEpochJournal = originalSync })
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("the gate reported ready although the epoch record's sync failed")
+	}
+
+	// The same journal under another spelling of its path: a dot segment,
+	// which cleans to the very path whose append just failed.
+	dottedPath := directory + string(filepath.Separator) + "." + string(filepath.Separator) + "epochs.jsonl"
+	if _, err := Open(leasePath, dottedPath, "sitea", digest, public, time.Now); !errors.Is(err, errEpochJournalUnproven) {
+		t.Fatalf("a re-open under another spelling of the path = %v, want the failed append's refusal to hold for the life of the process", err)
+	}
+}
+
+// TestOpenRefusesARelativeJournalPath: the standing is keyed by the journal's
+// absolute path, and a relative path has no absolute path that does not
+// depend on the process's working directory — which nothing in the gate
+// controls. Open refuses it as a configuration error.
+func TestOpenRefusesARelativeJournalPath(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath := filepath.Join(directory, "lease.json")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	t.Chdir(directory)
+	if _, err := Open(leasePath, "epochs.jsonl", "sitea", digest, public, time.Now); err == nil {
+		t.Fatal("Open accepted a relative journal path: its standing would key on the process's working directory")
+	}
+}
+
 // TestGateRefusesAJournalThatLosesItsPrefix: storage loses everything but the
 // last record — the very record an earlier evaluation appended with a failed
 // sync. The gate must keep refusing: a lone final line is not a chain. And a
@@ -460,7 +529,7 @@ func TestGateRefusesAJournalThatLosesItsPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := bytes.Split(journal, []byte("\n"))
-	if len(lines) != 3 || lines[0] == "" || lines[1] == "" || lines[2] != "" {
+	if len(lines) != 3 || string(lines[0]) == "" || string(lines[1]) == "" || string(lines[2]) != "" {
 		t.Fatalf("the fixture wrote %q, want two records and the trailing newline", journal)
 	}
 	lastLine := append([]byte{}, lines[1]...)
@@ -485,10 +554,74 @@ func TestGateRefusesAJournalThatLosesItsPrefix(t *testing.T) {
 	}
 }
 
+// TestOpenRefusesAJournalWhoseFinalLineLacksItsNewline: a journal whose
+// final record lacks its terminating newline is a torn write — the record
+// may be complete JSON, but the write that closed the line never landed —
+// and the open's full verification must refuse it. The decoder cannot see
+// the difference: it decodes a final record with or without its newline
+// and reaches EOF either way, so the refusal must come from the tail, not
+// the decode. No append has failed in this process: the refusal must come
+// from the journal itself.
+func TestOpenRefusesAJournalWhoseFinalLineLacksItsNewline(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+	if _, _, err := VerifyEpochs(statePath); err != nil {
+		t.Fatalf("the untouched journal did not verify: %v", err)
+	}
+
+	// A torn final line: the epoch-2 record is complete JSON, but the write
+	// stopped before its terminating newline — the torn state a failed
+	// append leaves in the file.
+	whole, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, head, err := VerifyEpochs(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tornRecord, err := json.Marshal(sealedEpoch(2, head))
+	if err != nil {
+		t.Fatal(err)
+	}
+	torn := append(append([]byte{}, whole...), tornRecord...)
+	if err := os.WriteFile(statePath, torn, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The verification sees the torn line and refuses it.
+	if maxEpoch, _, err := VerifyEpochs(statePath); err == nil {
+		t.Fatalf("a journal torn at its final newline verified at %d: a final record without its line-ending is a torn write", maxEpoch)
+	} else if err.Error() != "fencing journal integrity failure" {
+		t.Fatalf("the torn journal was refused with %q, want the integrity failure", err)
+	}
+
+	// And the open refuses it too: the full check at open is the gate's only
+	// look at the journal, so the torn line must not pass it. The lease names
+	// the journal's own epoch, so that if the torn line passed the
+	// verification the open would serve — not fence — it.
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if _, err := Open(leasePath, statePath, "sitea", digest, public, time.Now); err == nil {
+		t.Fatal("opening the gate accepted a journal torn at its final newline")
+	}
+}
+
 // TestRestartServesAgainOnAWholeValidJournal: the refusal is for the life of
-// the process, not the life of the journal. The failed sync's record did
-// reach the file, so the journal is whole and valid; a process that
-// restarts verifies it in full and serves under it again, appending nothing.
+// the process, not the life of the journal — and not the life of the storage
+// failure. The failed sync's record did reach the file, so the journal is
+// whole and valid; a process that restarts verifies it in full and serves
+// under it again, appending nothing, while the process that hit the failure
+// keeps refusing even when storage recovers: no in-process retry adopts the
+// record.
 func TestRestartServesAgainOnAWholeValidJournal(t *testing.T) {
 	public, private, _ := ed25519.GenerateKey(rand.Reader)
 	directory := privateTempDir(t)
@@ -513,6 +646,16 @@ func TestRestartServesAgainOnAWholeValidJournal(t *testing.T) {
 	}
 	if maxEpoch, _, err := VerifyEpochs(statePath); err != nil || maxEpoch != 2 {
 		t.Fatalf("journal after failed sync = %d err=%v, want the record intact at 2", maxEpoch, err)
+	}
+
+	// Storage recovers while the process is still running: the record the
+	// sync failed to prove is whole in the journal. The gate that hit the
+	// failure must keep refusing — its refusal is for the life of the
+	// process, not the life of the storage failure, and no in-process retry
+	// may adopt the record.
+	syncEpochJournal = originalSync
+	if gate.Ready(context.Background()) {
+		t.Fatal("the gate that saw the failed sync recovered in process: no retry may adopt the record, for the life of the process")
 	}
 
 	// A restart: a new process holds no memory of the failed sync. It
@@ -543,7 +686,9 @@ func TestRestartServesAgainOnAWholeValidJournal(t *testing.T) {
 // unsynced tail after a failed sync, the journal holds only the old head.
 // The gate must keep refusing — the journal is unproven for the life of the
 // process, a lost record is not a reason to serve the older one — and must
-// never re-append a second copy of the record.
+// never re-append a second copy of the record. The refusal outlives the
+// record's return: storage restoring the lost record is not a recovery that
+// adopts it.
 func TestGateKeepsRefusingAfterTheUnsyncedTailIsLost(t *testing.T) {
 	public, private, _ := ed25519.GenerateKey(rand.Reader)
 	directory := privateTempDir(t)
@@ -570,6 +715,12 @@ func TestGateKeepsRefusingAfterTheUnsyncedTailIsLost(t *testing.T) {
 	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
 	if gate.Ready(context.Background()) {
 		t.Fatal("gate reported ready although the epoch record's sync failed")
+	}
+	// The journal as the failed append left it: whole, with the record the
+	// sync failed to prove.
+	whole, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// Storage loses the unsynced tail: the journal reverts to its durable
@@ -607,6 +758,19 @@ func TestGateKeepsRefusingAfterTheUnsyncedTailIsLost(t *testing.T) {
 		t.Fatal(err)
 	} else if records := bytes.Count(contents, []byte("\n")); records != 1 {
 		t.Fatalf("journal holds %d records, want one — the lost record must never be duplicated", records)
+	}
+
+	// And the refusal outlives the record's return: storage restores the
+	// journal it lost — whole, with the failed append's record — and storage
+	// has long since recovered. The gate must still refuse: its refusal is
+	// the failed append's, for the life of the process, and the record's
+	// return is not a retry that adopts it.
+	if err := os.WriteFile(statePath, whole, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("the gate adopted its lost record when storage restored it: the failed append's refusal is for the life of the process, and no recovery may adopt the record")
 	}
 }
 
