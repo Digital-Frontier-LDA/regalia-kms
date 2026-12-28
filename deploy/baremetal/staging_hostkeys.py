@@ -9,8 +9,8 @@ fingerprint as `ssh-keygen -l` prints it:
 
 This format matches the exact `SHA256:...` fingerprint `ssh-keygen -l` prints, so the uniqueness file
 is also the operator's fingerprint pin at first login with no second file or conversion. `add` parses
-the `.pub` file through the canonical `ssh-ed25519` wire blob check (matching
-deploy/baremetal/ssh_trust.py) and refuses any non-Ed25519 key.
+the `.pub` file through the canonical `ssh-ed25519` wire blob check (matching the existing
+membership SSH host key helpers) and refuses any non-Ed25519 key.
 
     python3 -Es deploy/baremetal/staging_hostkeys.py add HOSTKEYS_FILE NODE PUBKEY_FILE
     python3 -Es deploy/baremetal/staging_hostkeys.py check HOSTKEYS_FILE
