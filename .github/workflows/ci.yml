@@ -1231,8 +1231,9 @@ jobs:
   # Builds the staging variant of rootfs.tar, usr.erofs and usr.verity twice in separate directories
   # inside a digest-pinned Debian 13 container from the same fixed snapshot as rootfs-reproducible,
   # fails on any hash mismatch between the two builds or any unexpected package difference versus
-  # production, and uploads unsigned artifacts only on pushes to main. No signing key of any kind is
-  # used in CI, nothing is signed, and no TEST-manifest.json is made here.
+  # production, and uploads unsigned artifacts only on pushes to main; nothing is signed and no
+  # TEST-manifest.json is made here.
+  # The staging build's openssh-server install creates temporary SSH host keys inside the image tree, which deploy/baremetal/image/build-rootfs.sh deletes (lines 368 and 420); no image-signing key exists in CI.
   test-staging-image:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     needs: rootfs-reproducible
