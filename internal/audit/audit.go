@@ -161,6 +161,9 @@ type Recorder struct {
 	verifyStarted bool
 	verifyStop    context.CancelFunc
 	verifyWg      sync.WaitGroup
+	// Off-host authorization lookup state populated at Open and on Record.
+	authorized      map[string]uint64
+	shippedSequence uint64
 }
 
 // highWaterSuffix names the sidecar recording how far the audit chain has reached.
@@ -368,6 +371,15 @@ func Open(path string, sink Sink) (*Recorder, error) {
 		return nil, errors.New("audit buffer must be a regular file with group and other permission bits clear")
 	}
 	recorder := &Recorder{file: file, sink: sink, lastHash: genesisHash, path: path, durableOffset: info.Size()}
+	recorder.shippedSequence = shipped.Sequence
+	recorder.authorized = make(map[string]uint64)
+	for _, event := range events {
+		if event.Decision == "allow" && event.Outcome == "authorized" {
+			if _, exists := recorder.authorized[event.RequestID]; !exists {
+				recorder.authorized[event.RequestID] = event.Sequence
+			}
+		}
+	}
 	if len(events) > 0 {
 		recorder.sequence = events[len(events)-1].Sequence
 		recorder.lastHash = events[len(events)-1].Hash
@@ -418,6 +430,14 @@ func (recorder *Recorder) Record(ctx context.Context, draft Draft, requireRemote
 	}
 	recorder.sequence, recorder.lastHash = event.Sequence, event.Hash
 	recorder.durableOffset += int64(len(line))
+	if event.Decision == "allow" && event.Outcome == "authorized" {
+		if recorder.authorized == nil {
+			recorder.authorized = make(map[string]uint64)
+		}
+		if _, exists := recorder.authorized[event.RequestID]; !exists {
+			recorder.authorized[event.RequestID] = event.Sequence
+		}
+	}
 	if err := writeAuditHighWater(recorder.path, highWaterMark{Sequence: event.Sequence, Hash: event.Hash}); err != nil {
 		return durable(fmt.Errorf("record audit high-water mark: %w", err))
 	}
@@ -605,8 +625,35 @@ func (recorder *Recorder) ShippingState() ShippingState {
 	return ShippingState{Configured: true, Backlog: backlog, OldestUnshipped: oldest, ShippedSequence: shipped}
 }
 
+// AuthorizedSequence returns the journal sequence of requestID's "authorized"
+// record once that record has been acknowledged off-host, or 0 if none is
+// confirmed.
 func (recorder *Recorder) AuthorizedSequence(ctx context.Context, requestID string) (uint64, error) {
-	return 0, errors.New("not implemented")
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if recorder == nil {
+		return 0, errors.New("audit recorder unavailable")
+	}
+	recorder.mu.Lock()
+	if recorder.closed {
+		recorder.mu.Unlock()
+		return 0, errors.New("audit recorder is closed")
+	}
+	sequence := recorder.authorized[requestID]
+	shipper := recorder.shipper
+	shipped := recorder.shippedSequence
+	recorder.mu.Unlock()
+	if sequence == 0 {
+		return 0, nil
+	}
+	if shipper != nil {
+		_, _, shipped = shipper.snapshot()
+	}
+	if sequence > shipped {
+		return 0, nil
+	}
+	return sequence, nil
 }
 
 func (recorder *Recorder) SuccessStatus(ctx context.Context, requestID string) (bool, bool, error) {

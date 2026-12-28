@@ -465,6 +465,17 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	if err := coordinator.record(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers); err != nil {
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
+	authorization := resultAuthorizationEvidence{OriginalRequestID: request.RequestID}
+	if lookup, ok := coordinator.audit.(authorizedSequenceLookup); ok {
+		authorizedSequence, lookupErr := lookup.AuthorizedSequence(ctx, request.RequestID)
+		if lookupErr != nil {
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if authorizedSequence > 0 {
+			authorization.AuthorizedSequence = authorizedSequence
+			authorization.AuthorizedAcknowledged = true
+		}
+	}
 	// THE HANDOFF. The callback owns the output buffer from the token to its own last
 	// act, and the executor's timeout does not end its goroutine: a late run still
 	// writes its result, and Execute — which has already answered the caller — must
@@ -510,7 +521,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			// before the runner's check that the operation has finished, before the "success"
 			// record and before the response is written, so a refusal at any of those points
 			// finds the entry already durable.
-			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts, authorization); err != nil {
 				// A REFUSED COMMIT: the buffer is zeroed here, on the callback's own slice,
 				// in the goroutine that owns it — the write's own goroutine, where a zeroing
 				// from Execute would race it on the late run.
@@ -542,7 +553,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		if !chain {
 			// THE OUTPUT IS IN HAND, AND IT IS PERSISTED NOW: before the runner's check that the
 			// operation has finished, as the seal's result is above.
-			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts, authorization); err != nil {
 				zero(output)
 				return err
 			}
@@ -573,7 +584,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			zero(output)
 			return err
 		}
-		if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
+		if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts, authorization); err != nil {
 			zero(output)
 			return err
 		}
@@ -752,7 +763,8 @@ func (coordinator *Coordinator) SetResultStore(store ResultStore) {
 	coordinator.resultStore = store
 }
 
-func (coordinator *Coordinator) SetReleaseLease(standby Admission, epochs func(context.Context) (uint64, int64)) {}
+func (coordinator *Coordinator) SetReleaseLease(standby Admission, epochs func(context.Context) (uint64, int64)) {
+}
 
 func (coordinator *Coordinator) record(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string) error {
 	draft := audit.Draft{

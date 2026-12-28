@@ -119,6 +119,16 @@ type resultSealFacts struct {
 	EnvelopeAAD    []byte
 }
 
+type authorizedSequenceLookup interface {
+	AuthorizedSequence(context.Context, string) (uint64, error)
+}
+
+type resultAuthorizationEvidence struct {
+	OriginalRequestID      string
+	AuthorizedSequence     uint64
+	AuthorizedAcknowledged bool
+}
+
 // storeVerifiedResult persists the verified, non-secret result beside the
 // policy journal, keyed by the reservation the policy committed. It runs
 // inside the runner's callback, at the moment the output is verified: the
@@ -176,7 +186,7 @@ type resultSealFacts struct {
 // (handOffVerifiedResult, above). A zeroing in this function, on the shared
 // buffer it used to do, would race that goroutine's write on the late run, and
 // the buffer no longer stands outside the callback at all.
-func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request api.Request, policyRequest policy.Request, decision policy.Decision, contentType string, output []byte, outputType string, seal resultSealFacts) error {
+func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request api.Request, policyRequest policy.Request, decision policy.Decision, contentType string, output []byte, outputType string, seal resultSealFacts, authorization resultAuthorizationEvidence) error {
 	if !policy.StorableResultOperation(request.Operation) {
 		// THE STORE NEVER HOLDS THE SECRET. A released secret outlives its one
 		// delivery nowhere, and its buffer is the callback's: the handoff, after this
@@ -209,6 +219,10 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 		// entry that records the facts of the commit.
 		StateEpoch: reservation.StateEpoch,
 		Result:     append([]byte(nil), output...), ResultContentType: outputType,
+		// Evidence of the original request and its off-host confirmed authorization.
+		OriginalRequestID:      authorization.OriginalRequestID,
+		AuthorizedSequence:     authorization.AuthorizedSequence,
+		AuthorizedAcknowledged: authorization.AuthorizedAcknowledged,
 	}
 	// A wrap's result is wrapped under the request's envelope AAD: it opens only
 	// under it, so the key binds it and a retry with a changed AAD can never
