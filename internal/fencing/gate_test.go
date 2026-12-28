@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -110,5 +111,61 @@ func TestFencedRunnerChecksLeaseBeforeHardware(t *testing.T) {
 	clock = now.Add(2 * time.Minute)
 	if err := runner.Run(context.Background(), func(context.Context) error { hardwareCalls++; return nil }); !errors.Is(err, ErrFenced) || hardwareCalls != 1 || inner.calls != 1 {
 		t.Fatalf("fenced run = %v hardware=%d runner=%d", err, hardwareCalls, inner.calls)
+	}
+}
+
+func TestGateRefusesFIFOAndSymlinkWithoutBlockingAndReadsRegularLease(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := privateTempDir(t)
+	leasePath := filepath.Join(directory, "lease.json")
+	statePath := filepath.Join(directory, "epochs.jsonl")
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	now := time.Now().UTC()
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+
+	if err := os.Remove(leasePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(leasePath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- gate.Ready(context.Background()) }()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case ready := <-done:
+		if ready {
+			t.Fatal("gate accepted a FIFO as a fencing lease")
+		}
+	case <-timer.C:
+		t.Fatal("gate.Ready blocked on a FIFO at the lease path")
+	}
+
+	if err := os.Remove(leasePath); err != nil {
+		t.Fatal(err)
+	}
+	targetPath := filepath.Join(directory, "target.json")
+	writeLease(t, targetPath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if err := os.Symlink(targetPath, leasePath); err != nil {
+		t.Fatal(err)
+	}
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate followed a symlink at the lease path")
+	}
+
+	if err := os.Remove(leasePath); err != nil {
+		t.Fatal(err)
+	}
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if !gate.Ready(context.Background()) {
+		t.Fatal("gate refused a valid regular fencing lease after non-regular refusals")
 	}
 }

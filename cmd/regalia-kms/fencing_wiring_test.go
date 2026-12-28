@@ -7,11 +7,18 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
+	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/config"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/fencing"
 )
@@ -184,5 +191,143 @@ func TestEpochSourceNamesTheHeldLeaseAndZeroOtherwise(t *testing.T) {
 	}
 	if epoch := source(); epoch != 10 {
 		t.Fatalf("after promotion the source still stamped %d, want 10 — the epoch must be read per reservation", epoch)
+	}
+}
+
+// THE COORDINATOR'S FINAL READINESS CHECK ASKS THE SAME LEASE THE RUNNER ASKS. fenceServing passes
+// the standby into the serving path, and newCoordinator gives it to the coordinator: a site that
+// holds the lease through the operation and no longer holds it when the success record is
+// acknowledged does not get its output handed back, and the trail says fenced. The step not taken
+// leaves the check with no lease to ask, and the same daemon serves — what an unfenced deployment
+// does.
+func TestFenceServingHandsTheStandbyToTheFinalReadinessCheck(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for name, fenced := range map[string]bool{"fenced": true, "unfenced": false} {
+		t.Run(name, func(t *testing.T) {
+			directory := t.TempDir()
+			leasePath := filepath.Join(directory, "lease.json")
+			statePath := filepath.Join(directory, "epochs.jsonl")
+			standby, err := fencing.NewStandby(leasePath, statePath, "sitea", digest, public, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if standby.Ready(context.Background()) {
+				t.Fatal("the site started holding a lease")
+			}
+			writeSiteLease(t, leasePath, private, "sitea", digest, 1, time.Now().Add(-time.Minute), time.Now().Add(5*time.Minute))
+			if !standby.Ready(context.Background()) {
+				t.Fatal("the granted lease did not make the site hold it")
+			}
+			serving := servingPath{runner: &passthroughRunner{}}
+			// run always hands the path to fenceServing, with a nil standby when fencing is not
+			// configured: the nil must stay a nil interface, never a nil pointer in one.
+			if fenced {
+				serving = fenceServing(serving, standby)
+			} else {
+				serving = fenceServing(serving, nil)
+				if serving.fencing != nil {
+					t.Fatal("an unfenced serving path gained a lease holder: every operation would be refused fenced")
+				}
+			}
+			auditLog, token := &keptAudit{}, &oneToken{}
+			token.during = func() {
+				if err := os.Remove(leasePath); err != nil {
+					t.Errorf("the lease could not be taken away: %v", err)
+				}
+			}
+			coordinator, err := newCoordinator(serving, allowAll{}, oneRoute{}, &countedPolicy{}, auditLog, token, "sha256:policy", nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := coordinator.Execute(context.Background(), api.Request{
+				RequestID: "018f0000-0000-7000-8000-000000000001",
+				Principal: "spiffe://regalia/workload/sops-prod", ObjectID: "production-sops", Operation: "unwrap",
+				Context: api.OperationContext{Environment: "production", Purpose: "sops-data-key", ExpiresAt: time.Now().Add(time.Minute), Nonce: "018f0000000070008000000000000001"},
+				Format:  "regalia-envelope-v2", Data: []byte("wrapped"),
+			})
+			if !fenced {
+				if err != nil || string(result.Data) != "data-key" {
+					t.Fatalf("an unfenced serving path = %#v, %v: no lease to ask, so the output is handed back", result, err)
+				}
+				return
+			}
+			var failure *api.Failure
+			if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
+				t.Fatalf("Execute = %v, want a retryable 503 DEPENDENCY_UNAVAILABLE", err)
+			}
+			if result.Data != nil {
+				t.Fatal("a site that no longer holds its lease got its output handed back")
+			}
+			if token.used != 1 {
+				t.Fatalf("the token was used %d times, want 1: the refusal is after the operation, not before it", token.used)
+			}
+			if len(auditLog.outcomes) != 3 || auditLog.outcomes[0] != "authorized" || auditLog.outcomes[1] != "success" || auditLog.outcomes[2] != "fenced" {
+				t.Fatalf("audited %v, want authorized, success, then fenced", auditLog.outcomes)
+			}
+		})
+	}
+}
+
+// WHERE THE WIRING LIVES, AS WITH THE OTHER NAMED WIRING STEPS: fenceServing is the one run uses
+// to give the serving path the standby, and RequireFencing the one newCoordinator uses to give
+// the coordinator the lease. A wiring step nothing can call is a wiring step nothing notices
+// missing.
+func TestFenceServingIsWiredWhereRunServes(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]map[string]bool{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, declaration := range parsed.Decls {
+			in := "a declaration in " + name
+			if function, ok := declaration.(*ast.FuncDecl); ok {
+				in = function.Name.Name
+			}
+			saw := func(what string) {
+				if found[what] == nil {
+					found[what] = map[string]bool{}
+				}
+				found[what][in] = true
+			}
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if call, ok := node.(*ast.CallExpr); ok {
+					if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "fenceServing" {
+						saw("fenceServing")
+					}
+					if selector, ok := call.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == "RequireFencing" {
+						saw("RequireFencing")
+					}
+				}
+				if assign, ok := node.(*ast.AssignStmt); ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 {
+					if lhs, ok := assign.Lhs[0].(*ast.Ident); ok && lhs.Name == "serving" {
+						if call, ok := assign.Rhs[0].(*ast.CallExpr); ok {
+							if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "fenceServing" {
+								saw("serving = fenceServing")
+							}
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	for what, want := range map[string]string{"fenceServing": "run", "serving = fenceServing": "run", "RequireFencing": "newCoordinator"} {
+		var in []string
+		for function := range found[what] {
+			in = append(in, function)
+		}
+		sort.Strings(in)
+		if got := strings.Join(in, ", "); got != want {
+			t.Errorf("%s is used in %q, want only in %q", what, got, want)
+		}
 	}
 }

@@ -410,6 +410,10 @@ func run() error {
 	if joinErr != nil {
 		return joinErr
 	}
+	// THE FINAL READINESS CHECK ASKS THE SITE'S LEASE TOO, WHEN FENCING IS CONFIGURED: the runner
+	// asks it while an operation runs, and the coordinator asks it once the success record is
+	// acknowledged, before the output is handed back.
+	serving = fenceServing(serving, standby)
 	var admissionProbe server.ReadinessProbe
 	if serving.admission != nil {
 		admissionProbe = serving.admission
