@@ -19,6 +19,21 @@ import (
 // so a blocking open at the journal wedges readiness — and the gate's in-memory
 // epoch must never diverge from the journal it verifies against.
 
+// releaseFIFOEnds takes both ends of the named FIFO and immediately lets them
+// go. A gate call blocked in a blocking open of that path completes the moment
+// the other end is taken, so a test that timed out waiting for such a call
+// invokes this before it fails: the blocked goroutine then finishes — its
+// result lands in the test's buffered channel — instead of leaking. Both opens
+// are non-blocking, so the cleanup itself can never hang the test.
+func releaseFIFOEnds(t *testing.T, path string) {
+	t.Helper()
+	for _, access := range []int{os.O_RDONLY, os.O_WRONLY} {
+		if end, err := os.OpenFile(path, access|syscall.O_NONBLOCK, 0); err == nil {
+			end.Close()
+		}
+	}
+}
+
 // TestGateRefusesFIFOAtJournalPathWithoutBlocking: a FIFO at the journal path
 // must not make the gate block, and the advance must record nothing.
 func TestGateRefusesFIFOAtJournalPathWithoutBlocking(t *testing.T) {
@@ -59,6 +74,7 @@ func TestGateRefusesFIFOAtJournalPathWithoutBlocking(t *testing.T) {
 			t.Fatal("gate accepted an epoch advance it could not record in a FIFO")
 		}
 	case <-timer.C:
+		releaseFIFOEnds(t, statePath)
 		t.Fatal("gate.Ready blocked on a FIFO at the journal path")
 	}
 
@@ -253,5 +269,308 @@ func TestGateRecoversFromFailedJournalSyncWithoutTrustingStaleMemory(t *testing.
 	}
 	if held, epoch, _ := gate.snapshot(); !held || epoch != 2 {
 		t.Fatalf("snapshot after recovery = held:%t epoch:%d, want held:true epoch:2", held, epoch)
+	}
+}
+
+// TestGateKeepsRefusingWhileSyncFailsThenAdoptsOnRecovery: while the journal's
+// sync keeps failing, the gate must keep refusing across every evaluation —
+// the written record may be lost, so readable is not durable — and append
+// nothing. The moment the sync recovers it adopts the record it already
+// wrote, without appending a second copy.
+func TestGateKeepsRefusingWhileSyncFailsThenAdoptsOnRecovery(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+
+	originalSync := syncEpochJournal
+	syncEpochJournal = func(*os.File) error { return errors.New("simulated storage failure") }
+	t.Cleanup(func() { syncEpochJournal = originalSync })
+
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate reported ready although the epoch record's sync failed")
+	}
+	if maxEpoch, _, err := VerifyEpochs(statePath); err != nil || maxEpoch != 2 {
+		t.Fatalf("journal after failed sync = %d err=%v, want the written record at 2", maxEpoch, err)
+	}
+
+	// The sync keeps failing: every further evaluation must keep refusing,
+	// and none of them may append a second copy of the record.
+	for attempt := 2; attempt <= 4; attempt++ {
+		writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+		if gate.Ready(context.Background()) {
+			t.Fatalf("attempt %d: gate served epoch 2 while the journal sync still fails", attempt)
+		}
+	}
+	if maxEpoch, _, err := VerifyEpochs(statePath); err != nil || maxEpoch != 2 {
+		t.Fatalf("journal after %d refused evaluations = %d err=%v, want the single record at 2", 4, maxEpoch, err)
+	}
+	if contents, err := os.ReadFile(statePath); err != nil {
+		t.Fatal(err)
+	} else if records := bytes.Count(contents, []byte("\n")); records != 2 {
+		t.Fatalf("journal holds %d records after failed syncs, want exactly two — the pending record must be proven, not re-appended", records)
+	}
+
+	// An epoch-1 lease is refused for the same reason: the gate has already
+	// claimed epoch 2 and cannot fall back to serving below it unproven.
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate served an epoch-1 lease while its epoch-2 record is pending")
+	}
+
+	// Storage recovers: the sync retry succeeds, the journal's final record
+	// is the pending record chained from the trusted head, and the gate
+	// adopts it — appending nothing.
+	syncEpochJournal = originalSync
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if !gate.Ready(context.Background()) {
+		t.Fatal("gate stayed refused after storage recovered, although the journal carries the pending record")
+	}
+	if maxEpoch, _, err := VerifyEpochs(statePath); err != nil || maxEpoch != 2 {
+		t.Fatalf("journal after recovery = %d err=%v, want the single record at 2", maxEpoch, err)
+	}
+	if contents, err := os.ReadFile(statePath); err != nil {
+		t.Fatal(err)
+	} else if records := bytes.Count(contents, []byte("\n")); records != 2 {
+		t.Fatalf("journal holds %d records after recovery, want exactly two", records)
+	}
+	if held, epoch, _ := gate.snapshot(); !held || epoch != 2 {
+		t.Fatalf("snapshot after recovery = held:%t epoch:%d, want held:true epoch:2", held, epoch)
+	}
+}
+
+// TestGateKeepsRefusingAfterTheUnsyncedTailIsLost: when storage loses the
+// unsynced tail after a failed sync, the journal holds only the old head.
+// The gate must keep refusing — it has already claimed the newer epoch, and
+// a lost record is not a reason to serve the older one — and must never
+// re-append a second copy of the record.
+func TestGateKeepsRefusingAfterTheUnsyncedTailIsLost(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+	// The journal as storage durably had it, before the append that is about
+	// to fail its sync.
+	durable, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	originalSync := syncEpochJournal
+	syncEpochJournal = func(*os.File) error { return errors.New("simulated storage failure") }
+	t.Cleanup(func() { syncEpochJournal = originalSync })
+
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate reported ready although the epoch record's sync failed")
+	}
+
+	// Storage loses the unsynced tail: the journal reverts to its durable
+	// content, and storage itself has recovered.
+	if err := os.WriteFile(statePath, durable, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syncEpochJournal = originalSync
+
+	// The pending record is gone from the journal. The gate must keep
+	// refusing: it cannot prove epoch 2, and it will not fall back to
+	// serving epoch 1 on the strength of memory that already claimed 2.
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate served epoch 2 although its record was lost from the journal")
+	}
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate served a stale epoch-1 lease after losing its epoch-2 record")
+	}
+	// Still refusing on the next evaluation: no recovery, no rollback.
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate recovered on its own after losing its pending record")
+	}
+
+	// And it never re-appended: the journal still holds only the epoch-1
+	// record, and the chain still verifies.
+	if maxEpoch, _, err := VerifyEpochs(statePath); err != nil || maxEpoch != 1 {
+		t.Fatalf("journal = %d err=%v, want the epoch-1 record alone", maxEpoch, err)
+	}
+	if contents, err := os.ReadFile(statePath); err != nil {
+		t.Fatal(err)
+	} else if records := bytes.Count(contents, []byte("\n")); records != 1 {
+		t.Fatalf("journal holds %d records, want one — the lost record must be proven or given up, never duplicated", records)
+	}
+}
+
+// TestGateRefusesReplacementChainNotChainedFromTrustedHead: a chain whose
+// hashes all verify and whose links are all intact — but which does not chain
+// from the head the gate trusted — must not replace that head. The refusal
+// must hold at the same epoch as the pending record and above it; a
+// self-consistent chain is continuity in name only.
+func TestGateRefusesReplacementChainNotChainedFromTrustedHead(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+
+	originalSync := syncEpochJournal
+	syncEpochJournal = func(*os.File) error { return errors.New("simulated storage failure") }
+	t.Cleanup(func() { syncEpochJournal = originalSync })
+
+	// Put the gate in the pending state: the epoch-2 record is written, the
+	// sync fails, and nothing may be served until the record is proven.
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate reported ready although the epoch record's sync failed")
+	}
+
+	// Replace the journal with a self-consistent chain that starts from
+	// genesis and ends at the pending epoch: it verifies on its own, but its
+	// first record does not link from the head the gate trusted when it
+	// appended.
+	writeEpochChain(t, statePath, sealedEpoch(2, genesisHash))
+	if maxEpoch, _, err := VerifyEpochs(statePath); err != nil || maxEpoch != 2 {
+		t.Fatalf("the replacement fixture did not verify at 2: maxEpoch=%d err=%v", maxEpoch, err)
+	}
+
+	syncEpochJournal = originalSync
+
+	// Same epoch as the pending record: the refusal must be continuity,
+	// not the hash.
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate adopted a self-consistent replacement chain that does not chain from the trusted head")
+	}
+
+	// And a higher epoch: a longer self-consistent chain ending above the
+	// trusted head is refused the same way.
+	second := sealedEpoch(2, genesisHash)
+	writeEpochChain(t, statePath, second, sealedEpoch(3, second.Hash))
+	if maxEpoch, _, err := VerifyEpochs(statePath); err != nil || maxEpoch != 3 {
+		t.Fatalf("the longer replacement fixture did not verify at 3: maxEpoch=%d err=%v", maxEpoch, err)
+	}
+	writeLease(t, leasePath, private, "sitea", digest, 3, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate adopted a longer replacement chain ending above the trusted head")
+	}
+
+	// The trusted head is immutable without proof: the old epoch is not
+	// served either, and the snapshot still names epoch 1.
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if gate.Ready(context.Background()) {
+		t.Fatal("gate fell back to the old epoch while its pending record is unproven")
+	}
+	if held, epoch, _ := gate.snapshot(); held || epoch != 1 {
+		t.Fatalf("snapshot = held:%t epoch:%d, want held:false epoch:1", held, epoch)
+	}
+}
+
+// TestGateSteadyStateEvaluationPerformsNoJournalRead: in steady state the gate
+// trusts the head it already verified — the full scan happens once, at open —
+// so an evaluation of the epoch the gate already holds must not open the
+// journal at all. The journal is one line per failover, but one full scan per
+// evaluation puts it on the path of every operation and every readiness
+// probe, and at ~52,560 same-site renewals a year that scan is an unbounded,
+// serialized, never-compacted tax. The read is counted through the seam
+// added for this test, so the count cannot be fooled by the test's own
+// VerifyEpochs calls: the counter resets after setup.
+func TestGateSteadyStateEvaluationPerformsNoJournalRead(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	reads := 0
+	epochJournalReadHook = func() { reads++ }
+	t.Cleanup(func() { epochJournalReadHook = nil })
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+
+	// Steady state: the gate already holds the epoch the lease names.
+	reads = 0
+	for i := 0; i < 3; i++ {
+		writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+		if !gate.Ready(context.Background()) {
+			t.Fatalf("evaluation %d: gate refused the epoch it already holds", i+1)
+		}
+	}
+	if reads != 0 {
+		t.Fatalf("steady-state evaluations read the journal %d times; the cached verified head must stand without a scan", reads)
+	}
+}
+
+// TestGateRefusesFIFOAtJournalPathOnAppend: the append's own open must refuse
+// a non-regular file at the journal path without blocking — and this test pins
+// that refusal to the append. It proves the refused evaluation performed no
+// journal read, so a gate that re-scans the journal before deciding cannot
+// pass it: on such a gate the read-side refusal fires first and an
+// append-open regression stays masked.
+func TestGateRefusesFIFOAtJournalPathOnAppend(t *testing.T) {
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := privateTempDir(t)
+	leasePath, statePath := filepath.Join(directory, "lease.json"), filepath.Join(directory, "epochs.jsonl")
+	now := time.Now().UTC()
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	writeLease(t, leasePath, private, "sitea", digest, 1, now.Add(-time.Minute), now.Add(5*time.Minute))
+	gate, err := Open(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil || !gate.Ready(context.Background()) {
+		t.Fatalf("initial gate open/ready = %v", err)
+	}
+
+	reads := 0
+	epochJournalReadHook = func() { reads++ }
+	t.Cleanup(func() { epochJournalReadHook = nil })
+	reads = 0
+
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(statePath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeLease(t, leasePath, private, "sitea", digest, 2, now.Add(-time.Minute), now.Add(5*time.Minute))
+
+	done := make(chan bool, 1)
+	go func() { done <- gate.Ready(context.Background()) }()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case ready := <-done:
+		if ready {
+			t.Fatal("gate accepted an epoch advance it could not record in a FIFO")
+		}
+	case <-timer.C:
+		releaseFIFOEnds(t, statePath)
+		t.Fatal("gate.Ready blocked on a FIFO at the journal path")
+	}
+	if reads != 0 {
+		t.Fatalf("the refused evaluation read the journal %d times: the refusal must come from the append's own open, not from a read that masks it", reads)
 	}
 }

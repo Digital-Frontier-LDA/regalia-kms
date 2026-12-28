@@ -225,6 +225,19 @@ const genesisHash = "sha256:0000000000000000000000000000000000000000000000000000
 // but the sync reported an error. In production it is simply os.File.Sync.
 var syncEpochJournal = func(file *os.File) error { return file.Sync() }
 
+// epochJournalReadHook fires each time the gate reads its epoch journal —
+// today only the full verify, at open. A test sets it to count reads and
+// prove that an evaluation in steady state performs no journal read at all.
+var epochJournalReadHook func()
+
+// noteEpochJournalRead fires the hook. It exists so the call sites read as
+// what they are — a journal read — without each spelling out the nil check.
+func noteEpochJournalRead() {
+	if epochJournalReadHook != nil {
+		epochJournalReadHook()
+	}
+}
+
 func appendEpoch(path, previous string, epoch uint64) (string, error) {
 	record := epochRecord{Epoch: epoch, PreviousHash: previous}
 	record.Hash = epochHash(record)
@@ -268,6 +281,7 @@ func appendEpoch(path, previous string, epoch uint64) (string, error) {
 }
 
 func verifyEpochJournal(path string) (uint64, string, error) {
+	noteEpochJournalRead()
 	// The same open as the lease: non-blocking and refusing symlinks, so a
 	// FIFO or link planted at the journal path refuses instead of wedging
 	// the callers — Open, VerifyEpochs and the gate's per-evaluation

@@ -146,6 +146,7 @@ func TestGateRefusesFIFOAndSymlinkWithoutBlockingAndReadsRegularLease(t *testing
 			t.Fatal("gate accepted a FIFO as a fencing lease")
 		}
 	case <-timer.C:
+		releaseFIFOEnds(t, leasePath)
 		t.Fatal("gate.Ready blocked on a FIFO at the lease path")
 	}
 
