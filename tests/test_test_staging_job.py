@@ -538,6 +538,42 @@ class TestStagingImageJob(unittest.TestCase):
             self.assertIn("same directory", proc.stdout + proc.stderr)
             self.assertEqual(out, "")
 
+        for artifact in ("rootfs.tar", "usr.erofs", "usr.verity"):
+            def make_hardlink(b1, b2, _ref_dir, _ref_rec, name=artifact):
+                target = b2 / name
+                target.unlink()
+                os.link(b1 / name, target)
+
+            with self.subTest(case="hardlink_" + artifact):
+                proc, out = run_verify(make_hardlink)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("same file", proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+            def make_symlink(b1, b2, _ref_dir, _ref_rec, name=artifact):
+                target = b2 / name
+                target.unlink()
+                os.symlink(b1 / name, target)
+
+            with self.subTest(case="symlink_" + artifact):
+                proc, out = run_verify(make_symlink)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("regular file", proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+        with self.subTest(case="symlink_distinct_target"):
+            def symlink_copy(b1, _b2, ref_dir, _ref_rec):
+                src = b1 / "usr.erofs"
+                copy_path = ref_dir.parent / "usr-erofs-copy"
+                copy_path.write_bytes(src.read_bytes())
+                src.unlink()
+                os.symlink(copy_path, src)
+
+            proc, out = run_verify(symlink_copy)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("regular file", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
         with self.subTest(case="wrong_staging_variant"):
             def wrong_variant(b1, b2, _ref_dir, _ref_rec):
                 make_build(b1, "production", staging_pkgs)
