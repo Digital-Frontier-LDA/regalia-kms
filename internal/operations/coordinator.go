@@ -82,6 +82,10 @@ type Coordinator struct {
 	now              func() time.Time
 	// admission is nil unless the configuration requires a runtime lease (RequireAdmission).
 	admission Admission
+	// fencing is nil unless the deployment fences its site by lease (RequireFencing): the same
+	// lease the runner may already ask while an operation runs, asked by the final readiness
+	// check as well.
+	fencing LeaseHolder
 	// nodeID is this node as the membership manifest spells it (SetNodeID): the only signer an
 	// approval is verified for here (#432 G3).
 	nodeID string
@@ -163,6 +167,21 @@ type ModeAdmission interface {
 // lapsed while it ran.
 func (coordinator *Coordinator) RequireAdmission(gate Admission) {
 	coordinator.admission = gate
+}
+
+// LeaseHolder answers whether this site holds its site lease right now (internal/fencing). It is
+// the gate the runner may already be fenced by, and RequireFencing gives the final readiness
+// check the same gate, so the check asks every serving gate, not the runtime admission alone.
+type LeaseHolder interface {
+	Ready(context.Context) bool
+}
+
+// RequireFencing gives the final readiness check the site's lease holder, next to the runtime
+// admission RequireAdmission gives it. A gate that is not ready there has its operation refused
+// the way the other post-token refusals are (Execute). A deployment with no fencing configured
+// gives nothing, and its check asks no lease.
+func (coordinator *Coordinator) RequireFencing(gate LeaseHolder) {
+	coordinator.fencing = gate
 }
 
 // SetNodeID names this node, the one signer this coordinator verifies approvals for (#432 G3):
@@ -700,14 +719,43 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		zero(output)
 		return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
-	// THE GATE IS ASKED ONE LAST TIME, AFTER THE SUCCESS RECORD IS ACKNOWLEDGED AND BEFORE THE OUTPUT IS HANDED BACK.
-	// The lease can lapse, or the state epoch can move, while Execute waited for the collector, and the token may
-	// already have signed. The output is discarded, and the refusal is recorded as the other post-token refusals
-	// are: the success record stands, and so does the reservation the policy spent.
-	if coordinator.admission != nil && !coordinator.admission.Ready(ctx) {
+	// THE FINAL READINESS CHECK, AFTER THE SUCCESS RECORD IS ACKNOWLEDGED AND BEFORE THE OUTPUT IS HANDED BACK:
+	// IT ASKS EVERY SERVING GATE, THE RUNTIME ADMISSION AND THE SITE'S LEASE. A gate can answer not-ready
+	// while Execute waited for the collector, and the token may already have signed. The output is discarded,
+	// and the refusal is recorded as the other post-token refusals are: the success record stands, and so does
+	// the reservation the policy spent.
+	// Check cancellation before evaluating either gate and detach cancellation during
+	// the local checks so a client cancel cannot poison shared admission or fencing state.
+	// Re-check cancellation after each check returns true so a cancel during the check
+	// still withholds output.
+	if ctx.Err() != nil {
 		zero(output)
-		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if coordinator.admission != nil {
+		if !coordinator.admission.Ready(context.WithoutCancel(ctx)) {
+			zero(output)
+			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if ctx.Err() != nil {
+			zero(output)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+	}
+	if coordinator.fencing != nil {
+		if !coordinator.fencing.Ready(context.WithoutCancel(ctx)) {
+			zero(output)
+			coordinator.recordOrCount(ctx, request, route, "deny", "fenced", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if ctx.Err() != nil {
+			zero(output)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
 	}
 	return api.Result{OperationID: operationID, ContentType: outputType, Data: output}, nil
 }
