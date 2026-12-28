@@ -474,11 +474,21 @@ staging host-key file (`<per-host>/staging-hostkeys.txt`, the carried copy of `~
 brought alongside the per-host files; it is not copied onto `/var`): it derives the public key from the private
 key with `ssh-keygen -y -P "" -f`, verifies the adjacent `.pub` matches it, and refuses unless the file is valid
 and lists `<node>` with that exact key and no other node with it; if it refuses, STOP and do not install the pair
-onto `/var`.
-If the private key came from removable media, copy it (with its `.pub`) to a 0600 file owned by the operator before `check` (`ssh-keygen -y` refuses group/other-readable keys):
+onto `/var`. Without removable media, run `check` on `<per-host>/ssh_host_ed25519_key`:
 
 ```sh
 python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key
+```
+
+If `<per-host>/ssh_host_ed25519_key` came from removable media (`ssh-keygen -y` refuses group/other-readable
+keys), copy the pair into an operator-owned `0700` directory first (`<key copy>` and `<key copy>.pub`), run
+`check` on `<key copy>`, and install that same copied pair (`<key copy>` and `<key copy>.pub`) under `/mnt/lib/`
+below instead of `<per-host>/ssh_host_ed25519_key{,.pub}`:
+
+```sh
+install -m 0600 <per-host>/ssh_host_ed25519_key <key copy>
+install -m 0644 <per-host>/ssh_host_ed25519_key.pub <key copy>.pub
+python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <key copy>
 ```
 
 then write, under `/mnt/lib/`, the files of section 1.6 at their /var names:
