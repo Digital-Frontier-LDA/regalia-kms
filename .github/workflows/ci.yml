@@ -1234,6 +1234,7 @@ jobs:
   # production, and uploads unsigned artifacts only on pushes to main; nothing is signed and no
   # TEST-manifest.json is made here.
   # The staging build's openssh-server install creates temporary SSH host keys inside the image tree, which deploy/baremetal/image/build-rootfs.sh deletes (lines 368 and 420); this job holds no signing key of any kind.
+  # The verify step checks both finished rootfs.tar archives (tar -tf, no extraction) for absent etc/ssh/ssh_host_* and var/lib/regalia-staging/ssh/* entries, a single HostKey /var/lib/regalia-staging/ssh/ssh_host_ed25519_key in usr/lib/regalia-staging/sshd_config, and ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh in regalia-staging-sshd.service.
   test-staging-image:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     needs: rootfs-reproducible
@@ -1305,7 +1306,7 @@ jobs:
           ALLOWLIST: deploy/baremetal/image/staging/package-diffs.txt
         run: |
           python3 -I - "$BUILD1_DIR" "$BUILD2_DIR" "$REF_RECORD" "$ALLOWLIST" "$GITHUB_OUTPUT" <<'PY'
-          import hashlib, json, os, re, stat, sys
+          import hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, tarfile
 
           build1_dir, build2_dir, ref_record_path, allowlist_path, github_output = sys.argv[1:6]
           if os.path.realpath(build1_dir) == os.path.realpath(build2_dir):
@@ -1442,6 +1443,212 @@ jobs:
               print("::error::build-1 and build-2 rootfs-build.json records differ")
               sys.exit(1)
           print(f"usr.roothash verified identical across both staging builds: {roothash}")
+
+          EXPECTED_HOSTKEY = "/var/lib/regalia-staging/ssh/ssh_host_ed25519_key"
+          EXPECTED_SSHD_CONFIG = "usr/lib/regalia-staging/sshd_config"
+          EXPECTED_SSHD_UNIT = "usr/lib/systemd/system/regalia-staging-sshd.service"
+          EXPECTED_HOSTKEY_CHECK = "usr/lib/regalia-staging/sshd-hostkey-check.sh"
+
+          def normalize_tar_path(name):
+              p = posixpath.normpath(name)
+              while p.startswith("/"):
+                  p = p[1:]
+              return p
+
+          def is_forbidden_ssh_entry(norm):
+              return (
+                  norm.startswith("etc/ssh/ssh_host_")
+                  or norm.startswith("usr/share/factory/etc/ssh/ssh_host_")
+                  or norm.startswith("var/lib/regalia-staging/ssh/")
+              )
+
+          def check_rootfs_ssh(tar_path, label):
+              try:
+                  listed = subprocess.run(
+                      ["tar", "-tf", tar_path],
+                      capture_output=True,
+                      encoding="utf-8",
+                      errors="surrogateescape",
+                  )
+              except (OSError, subprocess.SubprocessError) as exc:
+                  print(f"::error::{label} tar -tf failed for {tar_path}: {exc}")
+                  sys.exit(1)
+              if listed.returncode != 0:
+                  err = (listed.stderr or listed.stdout or "").strip()
+                  print(f"::error::{label} tar -tf exited {listed.returncode} for {tar_path}: {err}")
+                  sys.exit(1)
+
+              entries = [line for line in listed.stdout.splitlines() if line]
+              if not entries:
+                  print(f"::error::{label} rootfs.tar listing is empty: {tar_path}")
+                  sys.exit(1)
+
+              for raw in entries:
+                  norm = normalize_tar_path(raw)
+                  if norm == ".." or norm.startswith("../"):
+                      print(f"::error::{label} rootfs.tar contains unsafe path traversal entry: {raw}")
+                      sys.exit(1)
+                  if is_forbidden_ssh_entry(norm):
+                      print(f"::error::{label} rootfs.tar contains forbidden SSH host-key entry: {raw}")
+                      sys.exit(1)
+
+              required_contents = {}
+              hostkey_check_seen = False
+              try:
+                  with tarfile.open(tar_path, "r:") as tf:
+                      for member in tf:
+                          norm = normalize_tar_path(member.name)
+                          if norm == ".." or norm.startswith("../"):
+                              print(f"::error::{label} rootfs.tar contains unsafe path traversal entry: {member.name}")
+                              sys.exit(1)
+                          if is_forbidden_ssh_entry(norm):
+                              print(f"::error::{label} rootfs.tar contains forbidden SSH host-key entry: {member.name}")
+                              sys.exit(1)
+                          if norm == "var/lib/regalia-staging/ssh" and not member.isdir():
+                              print(f"::error::{label} rootfs.tar var/lib/regalia-staging/ssh must be a directory: {member.name}")
+                              sys.exit(1)
+                          if norm in (EXPECTED_SSHD_CONFIG, EXPECTED_SSHD_UNIT):
+                              if not member.isfile():
+                                  print(f"::error::{label} rootfs.tar {norm} is not a regular file: {member.name}")
+                                  sys.exit(1)
+                              if norm in required_contents:
+                                  print(f"::error::{label} rootfs.tar contains duplicate entry for {norm}")
+                                  sys.exit(1)
+                              extracted = tf.extractfile(member)
+                              if extracted is None:
+                                  print(f"::error::{label} rootfs.tar cannot read {norm}")
+                                  sys.exit(1)
+                              try:
+                                  required_contents[norm] = extracted.read().decode("utf-8")
+                              except (OSError, tarfile.TarError, UnicodeDecodeError) as exc:
+                                  print(f"::error::{label} rootfs.tar failed reading {norm}: {exc}")
+                                  sys.exit(1)
+                          elif norm == EXPECTED_HOSTKEY_CHECK:
+                              if not member.isfile() or not (member.mode & 0o111):
+                                  print(f"::error::{label} rootfs.tar {norm} must be an executable regular file: {member.name}")
+                                  sys.exit(1)
+                              if hostkey_check_seen:
+                                  print(f"::error::{label} rootfs.tar contains duplicate entry for {norm}")
+                                  sys.exit(1)
+                              hostkey_check_seen = True
+              except (OSError, tarfile.TarError) as exc:
+                  print(f"::error::{label} failed reading tar archive {tar_path}: {exc}")
+                  sys.exit(1)
+
+              for req in (EXPECTED_SSHD_CONFIG, EXPECTED_SSHD_UNIT):
+                  if req not in required_contents:
+                      print(f"::error::{label} rootfs.tar is missing required file: {req}")
+                      sys.exit(1)
+              if not hostkey_check_seen:
+                  print(f"::error::{label} rootfs.tar is missing required executable: {EXPECTED_HOSTKEY_CHECK}")
+                  sys.exit(1)
+
+              hostkeys = []
+              for raw_line in required_contents[EXPECTED_SSHD_CONFIG].splitlines():
+                  line = raw_line.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  m = re.match(r"^([^\s=]+)(?:\s*=\s*|\s+)(.*)$", line)
+                  if m:
+                      keyword, value = m.group(1), m.group(2).strip()
+                  else:
+                      keyword, value = line, ""
+                  if keyword.lower() == "hostkey":
+                      hostkeys.append(value)
+              if hostkeys != [EXPECTED_HOSTKEY]:
+                  print(
+                      f"::error::{label} {EXPECTED_SSHD_CONFIG} must name only HostKey {EXPECTED_HOSTKEY} "
+                      f"(found {hostkeys!r})"
+                  )
+                  sys.exit(1)
+
+              section = None
+              exec_start_pre = []
+              exec_start = []
+              for raw_line in required_contents[EXPECTED_SSHD_UNIT].splitlines():
+                  line = raw_line.strip()
+                  if not line or line.startswith("#") or line.startswith(";"):
+                      continue
+                  if line.startswith("[") and line.endswith("]"):
+                      section = line[1:-1].strip()
+                      continue
+                  if section != "Service" or "=" not in line:
+                      continue
+                  key, val = line.split("=", 1)
+                  key = key.strip()
+                  val = val.strip()
+                  if key == "ExecStartPre":
+                      if not val:
+                          exec_start_pre.clear()
+                      else:
+                          exec_start_pre.append(val)
+                  elif key == "ExecStart":
+                      if not val:
+                          exec_start.clear()
+                      else:
+                          exec_start.append(val)
+
+              expected_pre = "/" + EXPECTED_HOSTKEY_CHECK
+              if expected_pre not in exec_start_pre:
+                  print(
+                      f"::error::{label} {EXPECTED_SSHD_UNIT} [Service] must run ExecStartPre={expected_pre} "
+                      f"(found {exec_start_pre!r})"
+                  )
+                  sys.exit(1)
+
+              if len(exec_start) != 1:
+                  print(
+                      f"::error::{label} {EXPECTED_SSHD_UNIT} [Service] must have exactly one ExecStart "
+                      f"(found {exec_start!r})"
+                  )
+                  sys.exit(1)
+
+              try:
+                  sshd_argv = shlex.split(exec_start[0])
+              except ValueError as exc:
+                  print(f"::error::{label} {EXPECTED_SSHD_UNIT} ExecStart cannot be parsed: {exec_start[0]!r}: {exc}")
+                  sys.exit(1)
+
+              expected_cfg_abs = "/" + EXPECTED_SSHD_CONFIG
+              cfg_args = []
+              i = 1
+              while i < len(sshd_argv):
+                  arg = sshd_argv[i]
+                  if arg == "-f":
+                      if i + 1 >= len(sshd_argv):
+                          print(f"::error::{label} {EXPECTED_SSHD_UNIT} ExecStart has dangling -f: {exec_start[0]!r}")
+                          sys.exit(1)
+                      cfg_args.append(sshd_argv[i + 1])
+                      i += 2
+                      continue
+                  if arg.startswith("-f"):
+                      cfg_args.append(arg[2:])
+                      i += 1
+                      continue
+                  if arg == "-h" or arg.startswith("-h"):
+                      print(f"::error::{label} {EXPECTED_SSHD_UNIT} ExecStart must not pass -h host-key override: {exec_start[0]!r}")
+                      sys.exit(1)
+                  if arg == "-o" or arg.startswith("-o"):
+                      opt_val = sshd_argv[i + 1] if arg == "-o" and i + 1 < len(sshd_argv) else arg[2:]
+                      opt_key = re.split(r"[\s=]", opt_val.strip(), maxsplit=1)[0].lower()
+                      if opt_key == "hostkey":
+                          print(f"::error::{label} {EXPECTED_SSHD_UNIT} ExecStart must not override HostKey via -o: {exec_start[0]!r}")
+                          sys.exit(1)
+                      i += 2 if arg == "-o" else 1
+                      continue
+                  i += 1
+
+              if not sshd_argv or sshd_argv[0] != "/usr/sbin/sshd" or cfg_args != [expected_cfg_abs]:
+                  print(
+                      f"::error::{label} {EXPECTED_SSHD_UNIT} ExecStart must run /usr/sbin/sshd with -f {expected_cfg_abs} "
+                      f"(found {exec_start[0]!r})"
+                  )
+                  sys.exit(1)
+
+              print(f"{label} rootfs.tar SSH host-key absence and sshd configuration verified.")
+
+          for label, build_dir in (("build-1", build1_dir), ("build-2", build2_dir)):
+              check_rootfs_ssh(os.path.join(build_dir, "rootfs.tar"), label)
 
           def parse_packages(rec, label):
               entries = rec.get("packages")
