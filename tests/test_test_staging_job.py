@@ -81,25 +81,66 @@ def parse_staging_packages(path=STAGING_PACKAGES):
     return names
 
 
+def is_valid_debian_version(ver):
+    if not isinstance(ver, str) or not ver:
+        return False
+    has_epoch = ":" in ver
+    rest = ver
+    if has_epoch:
+        epoch, rest = rest.split(":", 1)
+        if not re.fullmatch(r"[0-9]+", epoch):
+            return False
+    has_revision = "-" in rest
+    if has_revision:
+        upstream, revision = rest.rsplit("-", 1)
+        if not re.fullmatch(r"[A-Za-z0-9.+~]+", revision):
+            return False
+    else:
+        upstream = rest
+    upstream_chars = "A-Za-z0-9.+~" + (":" if has_epoch else "") + ("-" if has_revision else "")
+    return bool(re.fullmatch(r"[0-9][" + upstream_chars + r"]*", upstream))
+
+
 def parse_allowlist(path=ALLOWLIST):
     entries = {}
+    seen_pkg_kinds = set()
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         fields = [part.strip() for part in line.split("|")]
-        if len(fields) != 3:
-            raise AssertionError("%s:%d: expected 'kind | package | reason', got %r" % (path.name, lineno, line))
-        kind, pkg, reason = fields
-        if kind not in VALID_DIFF_KINDS:
-            raise AssertionError("%s:%d: invalid diff kind %r" % (path.name, lineno, kind))
+        if not fields or fields[0] not in VALID_DIFF_KINDS:
+            raise AssertionError("%s:%d: invalid diff entry %r" % (path.name, lineno, line))
+        kind = fields[0]
+        if kind == "changed":
+            if len(fields) != 4:
+                raise AssertionError(
+                    "%s:%d: expected 'changed | package | old -> new | reason', got %r"
+                    % (path.name, lineno, line)
+                )
+            pkg, ver_spec, reason = fields[1], fields[2], fields[3]
+            ver_parts = [part.strip() for part in ver_spec.split("->")]
+            if (
+                len(ver_parts) != 2
+                or not is_valid_debian_version(ver_parts[0])
+                or not is_valid_debian_version(ver_parts[1])
+                or ver_parts[0] == ver_parts[1]
+            ):
+                raise AssertionError("%s:%d: invalid version spec %r" % (path.name, lineno, ver_spec))
+            key = (kind, pkg, "%s -> %s" % (ver_parts[0], ver_parts[1]))
+        else:
+            if len(fields) != 3:
+                raise AssertionError("%s:%d: expected 'kind | package | reason', got %r" % (path.name, lineno, line))
+            pkg, reason = fields[1], fields[2]
+            key = (kind, pkg, "")
         if not DEBIAN_PKG_RE.fullmatch(pkg):
             raise AssertionError("%s:%d: invalid Debian package name %r" % (path.name, lineno, pkg))
         if not reason:
             raise AssertionError("%s:%d: empty reason for %s %s" % (path.name, lineno, kind, pkg))
-        if (kind, pkg) in entries:
+        if (kind, pkg) in seen_pkg_kinds:
             raise AssertionError("%s:%d: duplicate entry (%s, %s)" % (path.name, lineno, kind, pkg))
-        entries[(kind, pkg)] = reason
+        seen_pkg_kinds.add((kind, pkg))
+        entries[key] = reason
     return entries
 
 
@@ -418,7 +459,7 @@ class TestStagingImageJob(unittest.TestCase):
         self.assertTrue(staging_pkgs)
         for pkg in staging_pkgs:
             self.assertIn(
-                ("added", pkg),
+                ("added", pkg, ""),
                 entries,
                 "staging package %s must be listed as 'added' in %s" % (pkg, ALLOWLIST.name),
             )
@@ -429,8 +470,8 @@ class TestStagingImageJob(unittest.TestCase):
         self.assertIsInstance(run_script, str)
         allowlist = parse_allowlist(ALLOWLIST)
         base_pkgs = ["base-files=13.8", "libc6=2.41-12", "python3=3.13.5-1"]
-        added_pkgs = sorted("%s=1.0-1" % pkg for (kind, pkg) in allowlist if kind == "added")
-        removed_set = {pkg for (kind, pkg) in allowlist if kind == "removed"}
+        added_pkgs = sorted("%s=1.0-1" % pkg for (kind, pkg, _ver) in allowlist if kind == "added")
+        removed_set = {pkg for (kind, pkg, _ver) in allowlist if kind == "removed"}
         staging_pkgs = sorted(
             [p for p in base_pkgs if p.split("=", 1)[0] not in removed_set] + added_pkgs
         )
@@ -470,7 +511,7 @@ class TestStagingImageJob(unittest.TestCase):
             (dirpath / "rootfs-build.json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
             return rec
 
-        def run_verify(mutate_fn=None, same_dir=False):
+        def run_verify(mutate_fn=None, same_dir=False, allowlist_text=None):
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
                 b1 = tmp / "build-1"
@@ -491,6 +532,10 @@ class TestStagingImageJob(unittest.TestCase):
                 (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec, indent=1, sort_keys=True) + "\n")
                 if mutate_fn is not None:
                     mutate_fn(b1, b2, ref_dir, ref_rec)
+                allowlist_path = ALLOWLIST
+                if allowlist_text is not None:
+                    allowlist_path = tmp / "allowlist.txt"
+                    allowlist_path.write_text(allowlist_text, encoding="utf-8")
                 github_output = tmp / "github_output"
                 github_output.write_text("")
                 env = dict(
@@ -498,7 +543,7 @@ class TestStagingImageJob(unittest.TestCase):
                     BUILD1_DIR=str(b1),
                     BUILD2_DIR=str(b1 if same_dir else b2),
                     REF_RECORD=str(ref_dir / "rootfs-build.json"),
-                    ALLOWLIST=str(ALLOWLIST),
+                    ALLOWLIST=str(allowlist_path),
                     GITHUB_OUTPUT=str(github_output),
                 )
                 proc = subprocess.run(
@@ -686,6 +731,199 @@ class TestStagingImageJob(unittest.TestCase):
             self.assertIn("allowlisted package difference not observed", proc.stdout + proc.stderr)
             self.assertEqual(out, "")
 
+        for bad_ver in ("not-a-version", "1.0 2.0", "1.0-", "2.3:4", "1.0_2"):
+            def bad_staging_ver(b1, b2, _ref_dir, _ref_rec, ver=bad_ver):
+                pkgs = ["base-files=%s" % ver if p == base_pkgs[0] else p for p in staging_pkgs]
+                make_build(b1, "staging", pkgs)
+                make_build(b2, "staging", pkgs)
+
+            with self.subTest(case="malformed_staging_version_" + bad_ver):
+                proc, out = run_verify(bad_staging_ver)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("::error::", proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+            def bad_ref_ver(_b1, _b2, ref_dir, ref_rec, ver=bad_ver):
+                pkgs = ["base-files=%s" % ver if p == base_pkgs[0] else p for p in base_pkgs]
+                ref_rec["packages"] = pkgs
+                ref_rec["packages_sha256"] = _packages_sha256(pkgs)
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec) + "\n")
+
+            with self.subTest(case="malformed_ref_version_" + bad_ver):
+                proc, out = run_verify(bad_ref_ver)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("::error::", proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+        with self.subTest(case="extra_equals_in_staging_package"):
+            def extra_eq_staging(b1, b2, _ref_dir, _ref_rec):
+                pkgs = ["libc6=2.41-12=extra" if p == base_pkgs[1] else p for p in staging_pkgs]
+                make_build(b1, "staging", pkgs)
+                make_build(b2, "staging", pkgs)
+
+            proc, out = run_verify(extra_eq_staging)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="extra_equals_in_ref_package"):
+            def extra_eq_ref(_b1, _b2, ref_dir, ref_rec):
+                pkgs = ["libc6=2.41-12=extra" if p == base_pkgs[1] else p for p in base_pkgs]
+                ref_rec["packages"] = pkgs
+                ref_rec["packages_sha256"] = _packages_sha256(pkgs)
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec) + "\n")
+
+            proc, out = run_verify(extra_eq_ref)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="packages_sha256_mismatch_staging"):
+            def bad_pkg_sha_staging(b1, b2, _ref_dir, _ref_rec):
+                make_build(b1, "staging", staging_pkgs, record_overrides={"packages_sha256": "e" * 64})
+                make_build(b2, "staging", staging_pkgs, record_overrides={"packages_sha256": "e" * 64})
+
+            proc, out = run_verify(bad_pkg_sha_staging)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("packages_sha256 mismatch", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="packages_sha256_mismatch_ref"):
+            def bad_pkg_sha_ref(_b1, _b2, ref_dir, ref_rec):
+                ref_rec["packages_sha256"] = "e" * 64
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec) + "\n")
+
+            proc, out = run_verify(bad_pkg_sha_ref)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("packages_sha256 mismatch", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="missing_packages_sha256_staging"):
+            def drop_pkg_sha_staging(b1, b2, _ref_dir, _ref_rec):
+                for d in (b1, b2):
+                    rec = json.loads((d / "rootfs-build.json").read_text())
+                    rec.pop("packages_sha256")
+                    (d / "rootfs-build.json").write_text(json.dumps(rec) + "\n")
+
+            proc, out = run_verify(drop_pkg_sha_staging)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("packages_sha256", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="missing_packages_sha256_ref"):
+            def drop_pkg_sha_ref(_b1, _b2, ref_dir, ref_rec):
+                ref_rec.pop("packages_sha256")
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec) + "\n")
+
+            proc, out = run_verify(drop_pkg_sha_ref)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("packages_sha256", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        for target_label in ("b1", "b2", "ref"):
+            def remove_record(b1, b2, ref_dir, _ref_rec, which=target_label):
+                target_dir = {"b1": b1, "b2": b2, "ref": ref_dir}[which]
+                (target_dir / "rootfs-build.json").unlink()
+
+            with self.subTest(case="missing_record_" + target_label):
+                proc, out = run_verify(remove_record)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("::error::", proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+        for field_name in ("rootfs_sha256", "usr.erofs_sha256", "usr.verity_sha256", "usr.roothash", "usr"):
+            def drop_hash_field(b1, b2, _ref_dir, _ref_rec, field=field_name):
+                for d in (b1, b2):
+                    rec = json.loads((d / "rootfs-build.json").read_text())
+                    if "." in field:
+                        parent, child = field.split(".", 1)
+                        rec[parent].pop(child)
+                    else:
+                        rec.pop(field)
+                    (d / "rootfs-build.json").write_text(json.dumps(rec) + "\n")
+
+            with self.subTest(case="missing_field_" + field_name):
+                proc, out = run_verify(drop_hash_field)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("::error::", proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+        with self.subTest(case="empty_packages_list_staging"):
+            def empty_staging_pkgs(b1, b2, _ref_dir, _ref_rec):
+                make_build(b1, "staging", [])
+                make_build(b2, "staging", [])
+
+            proc, out = run_verify(empty_staging_pkgs)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("has no packages list", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="empty_packages_list_ref"):
+            def empty_ref_pkgs(_b1, _b2, ref_dir, ref_rec):
+                ref_rec["packages"] = []
+                ref_rec["packages_sha256"] = _packages_sha256([])
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec) + "\n")
+
+            proc, out = run_verify(empty_ref_pkgs)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("has no packages list", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="empty_allowlist"):
+            proc, out = run_verify(allowlist_text="# comments only\n\n")
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("contains no allowlist entries", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        malformed_allowlists = (
+            ("wrong_field_count", "added | foo\n"),
+            ("unknown_kind", "upgraded | foo | reason\n"),
+            ("invalid_pkg_name", "added | Bad_Pkg | reason\n"),
+            ("empty_reason", "added | foo | \n"),
+            ("duplicate_entry", "added | foo | first\nadded | foo | second\n"),
+            ("changed_missing_versions", "changed | libc6 | staging bump\n"),
+            ("changed_malformed_version", "changed | libc6 | 2.41-12 -> not-a-ver | staging bump\n"),
+            ("changed_equal_versions", "changed | libc6 | 2.41-12 -> 2.41-12 | staging bump\n"),
+        )
+        for label, bad_text in malformed_allowlists:
+            with self.subTest(case="allowlist_" + label):
+                proc, out = run_verify(allowlist_text=bad_text)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("::error::", proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+        base_allowlist_text = ALLOWLIST.read_text(encoding="utf-8")
+
+        def bump_libc6(b1, b2, _ref_dir, _ref_rec):
+            pkgs = ["libc6=2.41-13" if p == base_pkgs[1] else p for p in staging_pkgs]
+            make_build(b1, "staging", pkgs)
+            make_build(b2, "staging", pkgs)
+
+        with self.subTest(case="changed_allowlist_exact_versions_match"):
+            proc, _out = run_verify(
+                bump_libc6,
+                allowlist_text=base_allowlist_text + "changed | libc6 | 2.41-12 -> 2.41-13 | staging bump\n",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        with self.subTest(case="changed_allowlist_wrong_staging_version"):
+            proc, out = run_verify(
+                bump_libc6,
+                allowlist_text=base_allowlist_text + "changed | libc6 | 2.41-12 -> 2.41-14 | staging bump\n",
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("unexpected package difference (changed)", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="changed_allowlist_wrong_production_version"):
+            proc, out = run_verify(
+                bump_libc6,
+                allowlist_text=base_allowlist_text + "changed | libc6 | 2.41-11 -> 2.41-13 | staging bump\n",
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("unexpected package difference (changed)", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
     def test_rename_step_executes_and_checks_sha256sum(self):
         _vidx, verify_step = self._step_by_id("verify")
         _ridx, rename_step = self._rename_step()
@@ -696,8 +934,8 @@ class TestStagingImageJob(unittest.TestCase):
 
         allowlist = parse_allowlist(ALLOWLIST)
         base_pkgs = ["base-files=13.8", "libc6=2.41-12", "python3=3.13.5-1"]
-        added_pkgs = sorted("%s=1.0-1" % pkg for (kind, pkg) in allowlist if kind == "added")
-        removed_set = {pkg for (kind, pkg) in allowlist if kind == "removed"}
+        added_pkgs = sorted("%s=1.0-1" % pkg for (kind, pkg, _ver) in allowlist if kind == "added")
+        removed_set = {pkg for (kind, pkg, _ver) in allowlist if kind == "removed"}
         staging_pkgs = sorted(
             [p for p in base_pkgs if p.split("=", 1)[0] not in removed_set] + added_pkgs
         )
