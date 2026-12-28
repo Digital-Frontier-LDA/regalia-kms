@@ -778,18 +778,18 @@ Still missing for the whole profile:
   journal event that un-spends a refused reservation — is not built yet. What the store does not do yet:
   nothing reads it to answer a request (no release path); no event un-spends a refused reservation (no
   void); nothing collects an entry once its `ExpiresAt` has passed (the bound is written into the entry and
-  its marker; collection comes with the shared-state form); and it is single-node only (the three-node
-  form sits in the shared state, next to the reservations). Until the release and the void are built,
-  a refused answer is recovered the old way: a fresh request, or the operator's
-  sequence re-anchor. Where the store stands: preflight verifies an existing journal by its path, unlocked;
-  the writer then opens the journal relative to its directory without following a final symlink, locks it
-  before its replay, and keeps the directory of its successful open for the life of the state. Store reads
-  and writes go through that directory; a later check of the configured path can refuse access, never
-  redirect it. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
-  clean, or has a symlink in any part, and the store refuses a journal with more than one link. The store
-  assumes a stable host filesystem layout: a mount over the state directory or another view of it is outside
-  it; moving `.results` during a run can hide earlier writes; each start opens the configured directory anew,
-  so moving it between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
+  its marker; collection comes with the shared-state form); and it is single-node only (the three-node form sits in
+  the shared state, next to the reservations). Until the release and the void are built, a refused answer is recovered
+  the old way: a fresh request, or the operator's sequence re-anchor, retries the operation — a new signature under a
+  new slot — and does not recover the refused result or reverse its spend. Where the store stands: preflight verifies
+  an existing journal by its path, unlocked; the writer then opens the journal relative to its directory without
+  following a final symlink, locks it before its replay, and keeps the directory of its successful open for the life
+  of the state. Store reads and writes go through that directory; a later check of the configured path can refuse
+  access, never redirect it. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
+  clean, or has a symlink in any part, and the store refuses a journal with more than one link. The store assumes a
+  stable host filesystem layout: a mount over the state directory or another view of it is outside it; moving
+  `.results` during a run can hide earlier writes; each start opens the configured directory anew, so moving it
+  between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
 - an entry whose epochs no longer match the live lease has, today, no release and no void;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 

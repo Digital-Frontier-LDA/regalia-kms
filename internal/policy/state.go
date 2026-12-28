@@ -420,11 +420,6 @@ func openFileState(path string, retry bool) (*FileState, error) {
 	return state, nil
 }
 
-// beforeReserveLock runs between a reservation's checks and the state's lock. Production
-// runs nothing there; a test replaces it, restored with t.Cleanup, to act in that window —
-// after the engine's read of the reservation's epochs, before the commit the lock guards.
-var beforeReserveLock = func() {}
-
 func (state *FileState) Reserve(ctx context.Context, reservation Reservation) error {
 	if err := validateReservation(reservation); err != nil {
 		return err
@@ -432,7 +427,6 @@ func (state *FileState) Reserve(ctx context.Context, reservation Reservation) er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	beforeReserveLock()
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.closed {

@@ -147,9 +147,9 @@ not hold.
 for a chain request, after `verifyCosmosSignature` (`coordinator.go:501`); for `seal-envelope`,
 once the envelope is sealed (`coordinator.go:469`); for the other operations once the output is in
 hand (`coordinator.go:484`) — the result is persisted durably, keyed by the committed reservation,
-and the entry records the two epoch facts in force at the commit: the reservation's fencing epoch
-(`policy.go:175-180`, stamped from the site's lease at `main.go:381-383`) and the operational-state
-state epoch the serving lease names (`gate.go:25-31`). The write records with the entry a
+and the entry records the two epoch facts: the reservation's fencing epoch, stamped from the
+site's lease (`policy.go:175-180`, `main.go:381-383`), and the operational-state state epoch the
+serving lease named when read immediately before the reservation's commit (`gate.go:25-31`). The write records with the entry a
 **two-state marker** — durable, non-secret, the entry's key facts and nothing of the result. On
 one node the write is three durable steps, each a temp file, `fsync`, rename, directory sync:
 first the marker is written in state **"pending"**; the entry's own write proceeds only once
@@ -263,8 +263,8 @@ being re-checked: the same gate that refused (admission joined with the state ga
 `opstate/gate.go:90-133`) must answer Ready again — but that check compares the **current**
 lease with the **current** store (`opstate/gate.go:112-121`), not with the epochs the reservation
 was committed under, so it is not enough on its own: the entry's two epoch bindings must also
-hold — the reservation's fencing epoch (`policy.go:175-180`) and the state epoch its lease named
-at commit, both matching what the node holds now; and when active/passive fencing is configured,
+hold — the reservation's fencing epoch (`policy.go:175-180`) and the state epoch the serving lease
+named when read immediately before the reservation's commit, both matching what the node holds now; and when active/passive fencing is configured,
 the site's `fencing.Standby` answers Ready again (`fencing/standby.go:47`) — the release does not
 run through the `FencedRunner` (`fencing/runner.go:25-52`), so without that re-check a site that
 lost its lease would release a signature it produced under a superseded one. The request re-passes
@@ -833,9 +833,9 @@ state to the shared store.
    released; the retry signs fresh) moves to slice 4, which builds the void.
 3. **The release path: gate, audit and match in one slice.** The release lands only together
    with all of: the gate-Ready condition (`opstate/gate.go:90-133`); the entry's two epoch
-   bindings — the reservation's fencing epoch (`policy.go:175-180`, `main.go:381-383`) and the
-   state epoch its lease named at commit (`gate.go:25-31`) — both matching what the node holds
-   now; the `fencing.Standby` Ready re-check when fencing is configured (`fencing/standby.go:47`,
+   bindings — the reservation's fencing epoch (`policy.go:175-180`, `main.go:381-383`) and the state
+   epoch the serving lease named when read immediately before the reservation's commit (`gate.go:25-31`)
+   — both matching what the node holds now; the `fencing.Standby` Ready re-check when fencing is configured (`fencing/standby.go:47`,
    `fencing/runner.go:25-52`); the agent refusal and RBAC re-check (`coordinator.go:234-241`);
    the object admission re-check (`coordinator.go:290-300`); the audited release event (new
    request id, the original referenced, a bounded outcome, `coordinator.go:611-616`), written

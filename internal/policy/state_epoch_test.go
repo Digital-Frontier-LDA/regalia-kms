@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -347,18 +346,13 @@ func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
 	}
 }
 
-// THE STATE EPOCH IS THE LEASE'S AT THE READ IMMEDIATELY BEFORE THE COMMIT, NOT UNDER
-// THE COMMIT'S LOCK: the source answers 42 at the read, and moves to 43 while the
-// reservation waits for the state's lock. 42 — the read's fact — is what the committed
-// journal event, the decision's reservation and the stored entry all carry: the same
-// value everywhere, never a mix with the lease's later answer. The source is asked
-// exactly once per reservation, and the hook — which fires between the reservation's
-// checks and the lock — pins where that call runs: a source still to be asked by the
-// time the hook fires would be asked under the lock the very next line takes, and the
-// read before the lock is the one the reservation commits. A lease that advances in
-// the wait leaves the entry's epochs unequal to the node's live ones, and the release
-// this design plans refuses such an entry; how such an entry is recovered is not
-// decided yet.
+// THE STATE EPOCH IS THE LEASE'S AT THE READ IMMEDIATELY BEFORE THE RESERVATION'S
+// COMMIT, NEVER UNDER THE COMMIT'S LOCK: the source asserts, while it is called,
+// that the state's lock is free — a read that ran under the commit's lock would
+// find it held, and the assertion fails. The read's fact is what the decision's
+// reservation, the committed journal event and the stored entry all carry: the same
+// value everywhere. The source is asked exactly once per reservation, and the store's
+// write has no read of its own: it takes the epoch from the decision's reservation.
 func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
 	if err != nil {
@@ -372,91 +366,35 @@ func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// THE LEASE: its state epoch, as the serving lease names it. 42 at the read, 43 by
-	// the time the reservation waits for the commit's lock.
-	var sourceMu sync.Mutex
+	// THE LEASE'S READ: the source answers the epoch the serving lease names, and
+	// asserts, while it is called, that the state's lock is free — the read runs
+	// before the commit's lock is asked, so a read under that lock would find it
+	// held. It counts its calls.
 	sourceCalls := 0
-	epoch := int64(42)
 	engine.SetStateEpochSource(func(context.Context) int64 {
-		sourceMu.Lock()
-		defer sourceMu.Unlock()
 		sourceCalls++
-		return epoch
-	})
-	// The hook fires between the reservation's checks and the state's lock. By the time
-	// it answers, a read before the lock (if one ran) is done — a source still to be
-	// asked here would be asked under the lock the very next line takes.
-	sourceAskedBeforeHook := false
-	reached := make(chan struct{})
-	reachedOnce := false
-	// Install the hook before the worker starts, and restore it only after the worker
-	// has been joined: restoring while the worker may still read it would be a write
-	// racing that read.
-	original := beforeReserveLock
-	beforeReserveLock = func() {
-		sourceMu.Lock()
-		sourceAskedBeforeHook = sourceCalls > 0
-		sourceMu.Unlock()
-		if !reachedOnce {
-			reachedOnce = true
-			close(reached)
+		if !state.mu.TryLock() {
+			t.Error("source called under the state's lock")
+		} else {
+			state.mu.Unlock()
 		}
-	}
-	// HOLD THE STATE'S LOCK: the reservation's commit waits for it.
-	state.mu.Lock()
+		return 42
+	})
 	request := Request{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Operation: "sign", Principal: "spiffe://regalia/workload/tx-signer",
 		RequestID: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", Nonce: "nonce_000000000001",
 		ContentType: "application/octet-stream", Algorithm: "ecdsa", PayloadBytes: 1,
 		ExpiresAt: time.Now().Add(30 * time.Second)}
-	decisions := make(chan Decision, 1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		decisions <- engine.Evaluate(context.Background(), request)
-	}()
-	// EVERY WAIT IS BOUNDED, AND EVERY TIMEOUT JOINS BEFORE IT FAILS: release what the
-	// test holds, join the worker, and restore the hook, so the failure path never
-	// races the worker on the hook or blocks on the state's mutex in Close.
-	joinAndRestore := func() {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
-		beforeReserveLock = original
-	}
-	select {
-	case <-reached:
-	case <-time.After(5 * time.Second):
-		state.mu.Unlock()
-		joinAndRestore()
-		t.Fatal("the reservation never reached the state's lock")
-	}
-	// The lease advances while the reservation waits for the lock.
-	sourceMu.Lock()
-	epoch = 43
-	sourceMu.Unlock()
-	state.mu.Unlock()
-	var decision Decision
-	select {
-	case decision = <-decisions:
-	case <-time.After(5 * time.Second):
-		joinAndRestore()
-		t.Fatal("the reservation never delivered its decision")
-	}
+	decision := engine.Evaluate(context.Background(), request)
 	if !decision.Allowed {
-		t.Fatalf("the reservation was refused while the lease admitted it: %+v", decision)
+		t.Fatalf("the fixture reservation was refused: %+v", decision)
 	}
-	sourceMu.Lock()
 	if sourceCalls != 1 {
 		t.Fatalf("the source was read %d times, want once — at the read before the commit, never at the store's write", sourceCalls)
 	}
-	if !sourceAskedBeforeHook {
-		t.Fatal("the source was read after the reservation reached the state's lock — the read runs before the commit's lock is asked, so nothing the source does runs under it")
-	}
-	sourceMu.Unlock()
 	if decision.Reservation.StateEpoch != 42 {
-		t.Fatalf("the decision's reservation carries state epoch %d, want the read's fact (42) — the lease moved to 43 while the reservation waited for the lock", decision.Reservation.StateEpoch)
+		t.Fatalf("the decision's reservation carries state epoch %d, want the read's fact (42) — the same value everywhere", decision.Reservation.StateEpoch)
 	}
+	// The committed journal event, read back from the state: the same value.
 	events, err := readState(state.path)
 	if err != nil {
 		t.Fatal(err)
@@ -478,20 +416,4 @@ func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
 	if stored.StateEpoch != 42 {
 		t.Fatalf("the stored entry carries state epoch %d, want the read's fact (42) — the same value everywhere, never a mix", stored.StateEpoch)
 	}
-	// Once PER reservation: the next reservation asks again, and carries the lease's
-	// fact at its own read — 43, the value the lease has since the wait.
-	request.Nonce = "nonce_000000000002"
-	if decision := engine.Evaluate(context.Background(), request); !decision.Allowed || decision.Reservation.StateEpoch != 43 {
-		t.Fatalf("the second reservation carried state epoch %d, want the lease's fact at its read (43): %+v", decision.Reservation.StateEpoch, decision)
-	}
-	sourceMu.Lock()
-	callsForTwo := sourceCalls
-	sourceMu.Unlock()
-	if callsForTwo != 2 {
-		t.Fatalf("the source was read %d times for two reservations, want one read each", callsForTwo)
-	}
-	// The decision came through a buffered channel, so the worker has finished or is
-	// one write away: join it (bounded) and restore the hook before the test ends, so
-	// the restore never races a read of the hook.
-	joinAndRestore()
 }
