@@ -1130,6 +1130,103 @@ jobs:
             ${{ runner.temp }}/rootfs/build-*/rootfs-build.json
           retention-days: 14
 
+  # Test material only, never used for production (production needs two independent builders).
+  # Builds rootfs.tar inside a digest-pinned Debian 13 container from the same fixed snapshot as
+  # rootfs-reproducible and checks that rootfs_sha256 matches before uploading. Whoever writes
+  # the uploaded archive to a stick must compare its sha256 against the sha256 printed in this
+  # job's log.
+  test-rootfs-image:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    needs: rootfs-reproducible
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    container:
+      image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+      options: --privileged
+    env:
+      REGALIA_SNAPSHOT: "20261023T210712Z"
+    steps:
+      - name: Install build prerequisites from snapshot.debian.org
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+          cat > /etc/apt/sources.list <<EOF
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/${REGALIA_SNAPSHOT} trixie main
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/${REGALIA_SNAPSHOT} trixie-updates main
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian-security/${REGALIA_SNAPSHOT} trixie-security main
+          EOF
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update -qq
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 install -y -qq --no-install-recommends \
+            ca-certificates curl git gpgv mmdebstrap debian-archive-keyring python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rootfs-listing-and-record
+          path: ${{ runner.temp }}/ref-rootfs
+      - name: Build the TEST rootfs from the pinned snapshot
+        run: |
+          grep -qxF "SNAPSHOT=\"\${REGALIA_SNAPSHOT:-$REGALIA_SNAPSHOT}\"" e2e/rootfs-reproducible.sh \
+            || { echo "::error::REGALIA_SNAPSHOT ($REGALIA_SNAPSHOT) does not match e2e/rootfs-reproducible.sh"; exit 1; }
+          bash deploy/baremetal/image/build-rootfs.sh \
+            --snapshot "$REGALIA_SNAPSHOT" \
+            --go "$(command -v go)" \
+            --out "$RUNNER_TEMP/test-rootfs"
+      - name: Verify rootfs.tar sha256 matches rootfs-reproducible
+        id: verify
+        run: |
+          (cd "$RUNNER_TEMP/test-rootfs" && sha256sum rootfs.tar > rootfs.tar.sha256)
+          cat "$RUNNER_TEMP/test-rootfs/rootfs.tar.sha256"
+          python3 -I - \
+            "$RUNNER_TEMP/test-rootfs/rootfs.tar.sha256" \
+            "$RUNNER_TEMP/test-rootfs/rootfs-build.json" \
+            "$RUNNER_TEMP/ref-rootfs/build-1/rootfs-build.json" \
+            "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          file_sha = open(sys.argv[1]).read().split()[0]
+          got = json.load(open(sys.argv[2]))
+          ref = json.load(open(sys.argv[3]))
+          if got["rootfs_sha256"] != file_sha:
+              print(f"::error::rootfs.tar sha256 {file_sha} != build record {got['rootfs_sha256']}")
+              sys.exit(1)
+          if got["commit"] != ref["commit"]:
+              print(f"::error::commit mismatch: test-rootfs-image {got['commit']} != rootfs-reproducible {ref['commit']}")
+              sys.exit(1)
+          if file_sha != ref["rootfs_sha256"]:
+              print(f"::error::rootfs_sha256 mismatch: test-rootfs-image {file_sha} != rootfs-reproducible {ref['rootfs_sha256']}")
+              sys.exit(1)
+          print(f"rootfs_sha256 verified identical to rootfs-reproducible: {file_sha}")
+          with open(sys.argv[4], "a") as out:
+              out.write(f"short_sha={got['commit'][:12]}\n")
+          PY
+      - name: Rename artifact files with TEST prefix
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          cd "$RUNNER_TEMP/test-rootfs"
+          mv rootfs.tar TEST-rootfs.tar
+          mv rootfs-build.json TEST-rootfs-build.json
+          read -r sha _ < rootfs.tar.sha256
+          printf '%s  TEST-rootfs.tar\n' "$sha" > TEST-rootfs.tar.sha256
+          rm -f rootfs.tar.sha256
+          sha256sum -c TEST-rootfs.tar.sha256
+      - name: Upload TEST rootfs artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: TEST-rootfs-${{ steps.verify.outputs.short_sha }}
+          path: |
+            ${{ runner.temp }}/test-rootfs/TEST-rootfs.tar
+            ${{ runner.temp }}/test-rootfs/TEST-rootfs-build.json
+            ${{ runner.temp }}/test-rootfs/TEST-rootfs.tar.sha256
+          if-no-files-found: error
+          retention-days: 3
+
   initrd-reproducible-debian:
     # Draft-first: heavy, so skipped on a draft pull request; ready_for_review runs it. A push to main always does.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
@@ -1355,7 +1452,7 @@ jobs:
   # satisfy it; marking the pull request ready runs everything, and then it can pass.
   ci-gate:
     if: ${{ always() }}
-    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
+    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, test-rootfs-image, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -1366,7 +1463,7 @@ jobs:
         run: |
           bad="$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")"
           n="$(jq 'length' <<<"$NEEDS")"
-          [ "$n" -eq 18 ] || { echo "::error::ci-gate sees $n jobs, not 18"; exit 1; }
+          [ "$n" -eq 19 ] || { echo "::error::ci-gate sees $n jobs, not 19"; exit 1; }
           if [ -n "$bad" ]; then
             { echo "### ci-gate: not every job succeeded"; while read -r line; do echo "- $line"; done <<<"$bad"; } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::not every job succeeded:"; echo "$bad"
