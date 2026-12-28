@@ -552,6 +552,40 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertIn("check", stop)
         self.assertIn("do not install the pair", stop.lower())
 
+    def test_staging_run_documents_hostkeys_file_location_and_transfer(self):
+        with open(STAGING_RUN, "r", encoding="utf-8") as f:
+            sheet = f.read()
+
+        def section(start_marker, end_marker):
+            start = sheet.index(start_marker)
+            end = sheet.index(end_marker, start + 1)
+            return " ".join(sheet[start:end].split())
+
+        sec0 = section("\n## 0. The set you bring", "\n## 1. Before the day")
+        self.assertIn("staging host-key file", sec0)
+
+        sec16 = section("\n**1.6 The per-host TEST inputs", "\n**1.7 Name")
+        self.assertIn("~/staging-build/staging-hostkeys.txt", sec16)
+        self.assertIn("outside the checkout", sec16)
+        self.assertIn("travels with the per-host files to the live ISO where section 2.5 runs", sec16)
+        self.assertIn("not onto `/var`", sec16)
+
+        sec23 = section("\n**2.3 Copy the set", "\n**2.3a Confirm")
+        self.assertIn("~/staging-build/staging-hostkeys.txt", sec23)
+        self.assertIn("per-host files", sec23)
+        self.assertIn("2.5", sec23)
+
+        sec25 = section("\n**2.5 Stage", "\n**2.6 First boot")
+        self.assertIn("<per-host>/staging-hostkeys.txt", sec25)
+        self.assertIn("~/staging-build/staging-hostkeys.txt", sec25)
+        self.assertIn("not copied onto `/var`", sec25)
+
+        sec4 = section("\n## 4. What the owner must bring", "\n## 5. After enrolment")
+        self.assertIn("~/staging-build/staging-hostkeys.txt", sec4)
+        self.assertIn("per-host files", sec4)
+        self.assertIn("2.5", sec4)
+        self.assertIn("not installed onto `/var`", sec4)
+
     def test_helpers_agree_with_ssh_trust(self):
         for pub, raw in ((self.pub1, self.raw1), (self.pub2, self.raw2), (self.pub3, self.raw3)):
             with self.subTest(raw=raw[:8]):
