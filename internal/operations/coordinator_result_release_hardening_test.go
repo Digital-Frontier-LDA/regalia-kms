@@ -3,6 +3,7 @@ package operations
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -211,5 +212,42 @@ func TestStoreErrorRefusesInsteadOfFallingThroughToPolicy(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(d.results, 0o700) })
 		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
+	})
+}
+
+type trackedReadStore struct {
+	*releaseStore
+	entry policy.ResultStoreEntry
+	err   error
+}
+
+func (s *trackedReadStore) ReadResultStoreEntry(policy.ResultStoreEntry) (policy.ResultStoreEntry, error) {
+	return s.entry, s.err
+}
+
+func TestCoordinatorZeroesResultBufferOnReadMismatchAndError(t *testing.T) {
+	t.Run("mismatched marker", func(t *testing.T) {
+		d := newReleaseDrill(t, "sign")
+		tracked := []byte("sensitive-signature-bytes")
+		bad := d.match
+		bad.Nonce = "nonce_0000000000000099"
+		bad.Result = tracked
+		d.SetResultStore(&trackedReadStore{releaseStore: d.store, entry: bad})
+		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
+		if !bytesAreZero(tracked) {
+			t.Fatal("mismatched-marker read left result bytes unzeroed")
+		}
+	})
+
+	t.Run("read error with bytes", func(t *testing.T) {
+		d := newReleaseDrill(t, "sign")
+		tracked := []byte("sensitive-signature-bytes")
+		bad := d.match
+		bad.Result = tracked
+		d.SetResultStore(&trackedReadStore{releaseStore: d.store, entry: bad, err: errors.New("read failed")})
+		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
+		if !bytesAreZero(tracked) {
+			t.Fatal("failing read left result bytes unzeroed")
+		}
 	})
 }

@@ -230,15 +230,14 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	matchKey := releaseMatchKey(request, policyRequest, contentType)
 	resultKey := policy.ResultStoreKey(matchKey)
 	entry, err := store.ReadResultStoreEntry(policy.ResultStoreEntry{ResultStoreMarker: matchKey})
+	defer zero(entry.Result)
 	if err != nil {
-		zero(entry.Result)
 		if errors.Is(err, policy.ErrNoStoredResult) {
 			return api.Result{}, false, nil
 		}
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if !resultStoreMarkerEqual(entry.ResultStoreMarker, matchKey) {
-		zero(entry.Result)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if len(entry.Result) == 0 || entry.ResultContentType == "" ||
@@ -285,6 +284,12 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	}
 	zero(entry.Result)
 	prepared, err := store.PrepareRelease(ctx, matchKey)
+	deliver := false
+	defer func() {
+		if !deliver {
+			zero(prepared.Result)
+		}
+	}()
 	if err != nil {
 		if errors.Is(err, policy.ErrNoStoredResult) {
 			return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
@@ -352,6 +357,7 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		zero(prepared.Result)
 		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
+	deliver = true
 	return api.Result{OperationID: operationID, ContentType: prepared.ResultContentType, Data: prepared.Result}, true, nil
 }
 

@@ -248,6 +248,16 @@ var syncResultStoreParent = func(parent *os.File) error {
 // never the path re-resolved. Production runs nothing in the window.
 var swapResultStoreDirectory = func() {}
 
+// onEntryDecoded observes decoded entry result slices for zeroing verification
+// in tests. Production runs nothing.
+var onEntryDecoded = func([]byte) {}
+
+func zeroBytes(value []byte) {
+	for index := range value {
+		value[index] = 0
+	}
+}
+
 // StandVoided records a committed void for a reservation in the record the
 // store's write re-checks, keyed by the same nonceKey the journal's own nonces
 // map uses — policy, object, principal and nonce (state.go): a void names the
@@ -337,6 +347,7 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	if err != nil {
 		return errors.New("encode result store entry")
 	}
+	defer zeroBytes(encoded)
 	pendingEncoded, err := json.Marshal(resultStoreMarkerDocument{
 		Marker: entry.ResultStoreMarker,
 		Key:    key,
@@ -690,9 +701,7 @@ func (state *FileState) ReadResultStoreEntry(match ResultStoreEntry) (ResultStor
 		return ResultStoreEntry{}, err
 	}
 	if _, _, err := readMarkerDocumentAt(directory, key); err != nil {
-		for index := range entryDoc.Entry.Result {
-			entryDoc.Entry.Result[index] = 0
-		}
+		zeroBytes(entryDoc.Entry.Result)
 		return ResultStoreEntry{}, err
 	}
 	if !hasEntry {
@@ -794,11 +803,14 @@ func readEntryDocumentAt(directory *os.File, key string) (resultStoreDocument, b
 	if err != nil {
 		return resultStoreDocument{}, false, fmt.Errorf("read result store entry: %w", err)
 	}
+	defer zeroBytes(contents)
 	document, err := decodeResultStoreDocument(contents)
 	if err != nil {
 		return resultStoreDocument{}, false, err
 	}
+	onEntryDecoded(document.Entry.Result)
 	if document.Key != key || resultStoreKey(document.Entry.ResultStoreMarker) != key {
+		zeroBytes(document.Entry.Result)
 		return resultStoreDocument{}, false, errors.New("result store entry does not stand under its own key")
 	}
 	return document, true, nil
@@ -939,16 +951,20 @@ func (state *FileState) PrepareRelease(ctx context.Context, key ResultStoreMarke
 	name := resultStoreKey(key)
 	entryDoc, hasEntry, err := readEntryDocumentAt(directory, name)
 	if err != nil {
+		zeroBytes(entryDoc.Entry.Result)
 		return ResultStoreEntry{}, fmt.Errorf("%w: %v", ErrResultDurability, err)
 	}
 	markerDoc, hasMarker, err := readMarkerDocumentAt(directory, name)
 	if err != nil {
+		zeroBytes(entryDoc.Entry.Result)
 		return ResultStoreEntry{}, fmt.Errorf("%w: %v", ErrResultDurability, err)
 	}
 	if !hasEntry {
+		zeroBytes(entryDoc.Entry.Result)
 		return ResultStoreEntry{}, ErrNoStoredResult
 	}
 	if err := promoteResultEntryLocked(directory, name, entryDoc.Entry.ResultStoreMarker, hasMarker, markerDoc.State); err != nil {
+		zeroBytes(entryDoc.Entry.Result)
 		return ResultStoreEntry{}, err
 	}
 	return entryDoc.Entry, nil
@@ -1000,6 +1016,7 @@ func (state *FileState) CollectExpiredResults(ctx context.Context, now time.Time
 			return err
 		}
 		entryDoc, hasEntry, err := readEntryDocumentAt(directory, key)
+		zeroBytes(entryDoc.Entry.Result)
 		if err != nil {
 			return err
 		}
@@ -1067,7 +1084,8 @@ func (state *FileState) VoidPendingResult(ctx context.Context, key ResultStoreMa
 	defer directory.Close()
 	defer parent.Close()
 	name := resultStoreKey(key)
-	_, hasEntry, err := readEntryDocumentAt(directory, name)
+	entryDoc, hasEntry, err := readEntryDocumentAt(directory, name)
+	zeroBytes(entryDoc.Entry.Result)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrResultVoidRefused, err)
 	}
@@ -1147,7 +1165,8 @@ func (state *FileState) InspectResultStoreKey(key string) (ResultStoreEvidence, 
 	}
 	defer directory.Close()
 	defer parent.Close()
-	_, hasEntry, err := readEntryDocumentAt(directory, key)
+	entryDoc, hasEntry, err := readEntryDocumentAt(directory, key)
+	zeroBytes(entryDoc.Entry.Result)
 	if err != nil {
 		return ResultStoreEvidence{}, err
 	}

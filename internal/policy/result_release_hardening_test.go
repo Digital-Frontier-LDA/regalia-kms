@@ -216,3 +216,85 @@ func TestEntryDecodeRequiresBothEpochFieldsAndAcceptsZero(t *testing.T) {
 		})
 	}
 }
+
+func assertDecodedZeroed(t *testing.T, decoded [][]byte) {
+	t.Helper()
+	if len(decoded) == 0 {
+		t.Fatal("expected at least one decoded entry result buffer")
+	}
+	for i, buf := range decoded {
+		for _, b := range buf {
+			if b != 0 {
+				t.Fatalf("decoded result buffer %d still contains non-zero byte %#x", i, b)
+			}
+		}
+	}
+}
+
+func TestRefusalsZeroDecodedEntryBytes(t *testing.T) {
+	var decoded [][]byte
+	original := onEntryDecoded
+	t.Cleanup(func() { onEntryDecoded = original })
+	onEntryDecoded = func(result []byte) {
+		if len(result) > 0 {
+			decoded = append(decoded, result)
+		}
+	}
+
+	t.Run("PrepareRelease corrupt marker", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.store(t)
+		if err := os.WriteFile(d.path+resultStoreMarkerSuffix, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		decoded = nil
+		if _, err := d.PrepareRelease(t.Context(), d.entry.ResultStoreMarker); !errors.Is(err, ErrResultDurability) {
+			t.Fatalf("PrepareRelease err = %v, want ErrResultDurability", err)
+		}
+		assertDecodedZeroed(t, decoded)
+	})
+
+	t.Run("PrepareRelease promotion failure", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.store(t)
+		d.fail = func(string, releaseImage) bool { return true }
+		decoded = nil
+		if _, err := d.PrepareRelease(t.Context(), d.entry.ResultStoreMarker); !errors.Is(err, ErrResultDurability) {
+			t.Fatalf("PrepareRelease err = %v, want ErrResultDurability", err)
+		}
+		d.fail = nil
+		assertDecodedZeroed(t, decoded)
+	})
+
+	t.Run("VoidPendingResult standing entry", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.reserve(t)
+		d.store(t)
+		decoded = nil
+		if err := d.VoidPendingResult(t.Context(), d.entry.ResultStoreMarker, d.entry.StateEpoch); !errors.Is(err, ErrResultVoidRefused) {
+			t.Fatalf("VoidPendingResult err = %v, want ErrResultVoidRefused", err)
+		}
+		assertDecodedZeroed(t, decoded)
+	})
+
+	t.Run("InspectResultStoreKey standing entry", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.store(t)
+		decoded = nil
+		evidence, err := d.InspectResultStoreKey(resultStoreKey(d.entry.ResultStoreMarker))
+		if err != nil || !evidence.HasEntry {
+			t.Fatalf("InspectResultStoreKey = (%#v, %v), want HasEntry=true", evidence, err)
+		}
+		assertDecodedZeroed(t, decoded)
+	})
+
+	t.Run("CollectExpiredResults live entry", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.store(t)
+		decoded = nil
+		if err := d.CollectExpiredResults(t.Context(), d.entry.ExpiresAt.Add(-1)); err != nil {
+			t.Fatalf("CollectExpiredResults err = %v", err)
+		}
+		assertDecodedZeroed(t, decoded)
+	})
+}
