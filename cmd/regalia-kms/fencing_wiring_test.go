@@ -307,11 +307,20 @@ func TestFenceServingIsWiredWhereRunServes(t *testing.T) {
 						saw("RequireFencing")
 					}
 				}
+				if assign, ok := node.(*ast.AssignStmt); ok && assign.Tok == token.ASSIGN && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 {
+					if lhs, ok := assign.Lhs[0].(*ast.Ident); ok && lhs.Name == "serving" {
+						if call, ok := assign.Rhs[0].(*ast.CallExpr); ok {
+							if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "fenceServing" {
+								saw("serving = fenceServing")
+							}
+						}
+					}
+				}
 				return true
 			})
 		}
 	}
-	for what, want := range map[string]string{"fenceServing": "run", "RequireFencing": "newCoordinator"} {
+	for what, want := range map[string]string{"fenceServing": "run", "serving = fenceServing": "run", "RequireFencing": "newCoordinator"} {
 		var in []string
 		for function := range found[what] {
 			in = append(in, function)
