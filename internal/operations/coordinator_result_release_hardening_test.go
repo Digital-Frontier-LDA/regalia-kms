@@ -2,6 +2,7 @@ package operations
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 )
@@ -248,6 +250,63 @@ func TestCoordinatorZeroesResultBufferOnReadMismatchAndError(t *testing.T) {
 		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
 		if !bytesAreZero(tracked) {
 			t.Fatal("failing read left result bytes unzeroed")
+		}
+	})
+}
+
+type clockAdvancingPrepareStore struct {
+	*releaseStore
+	onPrepare func(policy.ResultStoreEntry)
+}
+
+func (s *clockAdvancingPrepareStore) PrepareRelease(ctx context.Context, key policy.ResultStoreMarker) (policy.ResultStoreEntry, error) {
+	entry, err := s.releaseStore.PrepareRelease(ctx, key)
+	if err == nil && s.onPrepare != nil {
+		s.onPrepare(entry)
+	}
+	return entry, err
+}
+
+func TestReleaseFreshnessRechecksClockAndMaxFutureBound(t *testing.T) {
+	t.Run("max_future_exceeded", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+		d.now = d.now.Add(-2 * time.Minute)
+		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+	})
+
+	t.Run("expires_during_preparation", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+		d.SetResultStore(&clockAdvancingPrepareStore{
+			releaseStore: d.store,
+			onPrepare: func(entry policy.ResultStoreEntry) {
+				d.now = entry.ExpiresAt.Add(time.Second)
+			},
+		})
+		result, err := d.reask(t, d.retry)
+		var f *api.Failure
+		if !errors.As(err, &f) || f.Status != http.StatusForbidden || f.Code != "DENIED" || f.Retryable || len(result.Data) != 0 {
+			t.Fatalf("expires_during_preparation returned %d bytes, failure = %#v, want non-retryable 403 DENIED", len(result.Data), f)
+		}
+		if d.recorder.attempts != 0 {
+			t.Fatalf("expired preparation recorded %d release attempts, want 0", d.recorder.attempts)
+		}
+	})
+
+	t.Run("expires_during_release_audit", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		entry := d.execute(t)
+		d.recorder.after = func(outcome string) {
+			if outcome == "release" {
+				d.recorder.after = nil
+				d.now = entry.ExpiresAt.Add(time.Second)
+			}
+		}
+		result, err := d.reask(t, d.retry)
+		var f *api.Failure
+		if !errors.As(err, &f) || f.Status != http.StatusForbidden || f.Code != "DENIED" || f.Retryable || len(result.Data) != 0 {
+			t.Fatalf("expires_during_release_audit returned %d bytes, failure = %#v, want non-retryable 403 DENIED", len(result.Data), f)
 		}
 	})
 }

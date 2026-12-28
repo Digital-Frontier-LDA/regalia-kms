@@ -143,6 +143,25 @@ type releaseAuditLookup interface {
 	SuccessStatusForAuthorization(context.Context, uint64, string) (bool, bool, error)
 }
 
+type freshnessPolicy interface {
+	MaxFuture(objectID, operation string) (time.Duration, bool)
+}
+
+func (coordinator *Coordinator) releaseFresh(objectID, operation string, requestExpires, entryExpires time.Time) bool {
+	fp, ok := coordinator.policy.(freshnessPolicy)
+	if !ok {
+		return false
+	}
+	maxFuture, exists := fp.MaxFuture(objectID, operation)
+	if !exists || maxFuture <= 0 {
+		return false
+	}
+	now := coordinator.now().UTC()
+	limit := now.Add(maxFuture)
+	return requestExpires.After(now) && !requestExpires.After(limit) &&
+		entryExpires.After(now) && !entryExpires.After(limit)
+}
+
 type authorizedAuditDetail struct {
 	ResultKey string `json:"result_key"`
 }
@@ -245,7 +264,7 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		zero(entry.Result)
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
-	if !started.Before(request.Context.ExpiresAt) || !started.Before(entry.ExpiresAt) {
+	if !coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, entry.ExpiresAt) {
 		zero(entry.Result)
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
@@ -300,7 +319,8 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		!prepared.AuthorizedAcknowledged || prepared.AuthorizedSequence == 0 || prepared.OriginalRequestID == "" ||
 		prepared.OriginalRequestID != entry.OriginalRequestID || prepared.AuthorizedSequence != entry.AuthorizedSequence ||
 		prepared.FencingEpoch != liveFence || prepared.StateEpoch != liveState ||
-		!started.Before(prepared.ExpiresAt) || !resultStoreMarkerEqual(prepared.ResultStoreMarker, matchKey) {
+		!coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, prepared.ExpiresAt) ||
+		!resultStoreMarkerEqual(prepared.ResultStoreMarker, matchKey) {
 		zero(prepared.Result)
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
@@ -350,6 +370,9 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	if prepared.FencingEpoch != postFence || prepared.StateEpoch != postState ||
 		(prepared.FencingEpoch != 0 && coordinator.releaseStandby == nil) {
 		zero(prepared.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if !coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, prepared.ExpiresAt) {
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
 	operationID, err := randomID()

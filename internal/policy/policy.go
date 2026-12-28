@@ -702,3 +702,16 @@ func cloneAmounts(values map[string]uint64) map[string]uint64 {
 	}
 	return result
 }
+
+// MaxFuture returns the configured maximum-future freshness bound for
+// (objectID, operation), or false when none exists.
+func (engine *Engine) MaxFuture(objectID, operation string) (time.Duration, bool) {
+	if engine == nil {
+		return 0, false
+	}
+	compiled, exists := engine.policies[policyKey(objectID, operation)]
+	if !exists {
+		return 0, false
+	}
+	return compiled.policy.MaxFuture, true
+}
