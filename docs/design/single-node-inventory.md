@@ -88,7 +88,7 @@ Not counted (false positives checked and left out):
 | `FENCING.md:27` | b | "A stateful operation is committed by a majority before the HSM is used" (etcd majority). N=1 etcd majority = itself; spend-once then rests on one disk. |
 | `FENCING.md:67` | b | "Stateful keys wait for a majority." |
 | `FENCING.md:111` | a | "Only stateful operations pay a majority round trip": latency claim; 0 at N=1. |
-| `LIMITATIONS.md:461` | a | "EtcdState (one Reserve, one majority transaction before the HSM)". The majority is of the etcd member count. |
+| `LIMITATIONS.md:466` | a | "EtcdState (one Reserve, one majority transaction before the HSM)". The majority is of the etcd member count. |
 | `README.md:43` | a | "every server serves while it holds its own lease, which 2 of the 3 servers co-sign. Stateful operations commit on a majority". This should say "a majority of N". |
 | `tests/test_baremetal_membership_v4.py:66` | c | nodes4()` builds ("a","b","c"); it is reused by `test_baremetal_heartbeat_v4.py:33` and `test_baremetal_revoke.py:35`. |
 | `tests/test_baremetal_membership_v4.py:75-77` | c | heartbeat {2, [a,b,c,owner]}, activation {2, [a,b,c]}, revocation [{2,[a,b,c]},{1,[owner]}]. |
@@ -167,9 +167,9 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (36a36c62): the threshold of 2 is no longer today's at N=1: under `single-node` the node activates itself, {1, [n]}.* |
 | `LIMITATIONS.md:267` | b | "The owner alone never activates." This should stay true at N=1, so the node must always sign. |
 | `LIMITATIONS.md:270` | b | "with one node dead … an unplanned reboot of a second node stops lease renewals". This is N=3 arithmetic. |
-| `LIMITATIONS.md:504` | b | "Production must set the three settings, and `membership_chain_path` with them. Without the three … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
-| `LIMITATIONS.md:510` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
-| `LIMITATIONS.md:892` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
+| `LIMITATIONS.md:509` | b | "Production must set the three settings, and `membership_chain_path` with them. Without the three … its node requests no lease". This is three config settings, not three nodes. Listed only because the lease is peer-issued. |
+| `LIMITATIONS.md:515` | b | "Every issuer's revision floor refuses too". The issuers are peers. |
+| `LIMITATIONS.md:897` | c | "three-node-outage's step 5 … a's Proposer". The fixture names node a. |
 | `tests/test_baremetal_admission.py:104, 112` | c | issuer "c". |
 | `THREE-SITE-THREAT-MODEL.md:24` | a | "needs two signatures from {node a, node b, node c, the owner}, two of the three servers being the normal path". This should become a node-only quorum of floor(N/2)+1 of the nodes, so that any two node quorums intersect. The owner-assisted path stays the separate recovery step behind its conditions (LIMITATIONS.md:262), never a threshold over the nodes plus the owner, which would admit disjoint quorums such as {a, b} and {c, owner}. At N=1 the node quorum is the node itself (decisions Q2 and Q1: self-signed heartbeats and activation; the owner's card at boot). |
 | `THREE-SITE-THREAT-MODEL.md:46` | a | S4: "co-signed by two of the three servers". This should be "a majority of N". At N=1 the node signs its own lease. |
@@ -299,7 +299,7 @@ Not counted (false positives checked and left out):
 | `e2e/three-node-theft.py:139` | b | the WINDOW: a stale peer (c) unlocks the stolen a; at N=1 a stolen node has no peer to unlock it (stronger), but the owner must act at once |
 | `e2e/three-node-theft.py:153` | c | checks unlock tunnels on ("b","c") |
 | `KERNEL-UPDATE.md:242` | a | "QUARANTINED; the revocation key may sign it. The others then update without it". This is stale (pre-#199 authority key) and assumes others exist. |
-| `LIMITATIONS.md:279` | b | "a one-peer recovery cannot see a revocation that two nodes signed". Two-node revocation is the N=3 rule. |
+| `LIMITATIONS.md:284` | b | "a one-peer recovery cannot see a revocation that two nodes signed". Two-node revocation is the N=3 rule. |
 | `tests/test_baremetal_convergence.py:55, 704` | c | a/b/c manifests. |
 | `tests/test_baremetal_revoke.py:46` | c | half(target="c", by="a")`. |
 
@@ -445,7 +445,7 @@ Not counted (false positives checked and left out):
 | `e2e/wg-boot-netns.sh:84` | c | "the three site configs" |
 | `e2e/wg-boot-netns.sh:293` | c | `wg show wg-boot peers \| wc -l` = 2; becomes N-1 (0 at N=1: the boot mesh is empty) |
 | | | *2026-12-24 (6c1e6a12): at N=1 the boot mesh is not empty: its one peer is the owner.* |
-| `LIMITATIONS.md:886` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
+| `LIMITATIONS.md:891` | c | "three-node-wan … measures today's services across a WAN". Three-node only. |
 
 ## Site advance (10)
 
@@ -461,8 +461,8 @@ Not counted (false positives checked and left out):
 | `e2e/three-node-site-advance.py:234` | b | "both peers refuse it for its PCR 12": at N=1 no peer judges PCR 12 (only the node's own TPM policy does) |
 | | | *2026-12-24 (6d03f50e): at N=1 the owner's machine now judges PCR 12, in the quote its unlock verifies.* |
 | `LIMITATIONS.md:47` | b | Root epochs are given "to ONE running node with deliver … and the others pull it". At N=1 there are no others, and the pull/sync path is moot. |
-| `LIMITATIONS.md:353` | c | "three-node fixture (an ESP directory per node)". |
-| `LIMITATIONS.md:356` | c | "Rehearsed on the three-node fixture … e2e/three-node-site-advance.py". |
+| `LIMITATIONS.md:358` | c | "three-node fixture (an ESP directory per node)". |
+| `LIMITATIONS.md:361` | c | "Rehearsed on the three-node fixture … e2e/three-node-site-advance.py". |
 
 ## Rolling measured-boot and policy update (43)
 
@@ -602,15 +602,15 @@ Not counted (false positives checked and left out):
 | `LIMITATIONS.md:53` | b | "The lone survivor (ADR-0002 D32 item 6)". The survivor mode is a degraded state of N≥2. At N=1 the node is always "alone", so survivor rules must not be the steady state. |
 | `LIMITATIONS.md:62` | b | "until the majority commits the directives on its return (not built)". There is no majority to return at N=1. |
 | `LIMITATIONS.md:145` | b | "The directives live on the survivor alone until the majority returns". This is the steady state at N=1, with a single copy on disk. |
-| `LIMITATIONS.md:273` | b | "Recovery with only one surviving peer … --one-source … owner.py sign-recovery". This assumes at least one peer exists. At N=1 there is no source chain, and per line 277 that is "a new root ceremony, by design". |
+| `LIMITATIONS.md:278` | b | "Recovery with only one surviving peer … --one-source … owner.py sign-recovery". This assumes at least one peer exists. At N=1 there is no source chain, and per line 282 that is "a new root ceremony, by design". |
 | | | *2026-12-24 (efabf58e): at N=1 the owner's chain is now a source (`recover --owner-chain`).* |
-| `LIMITATIONS.md:277` | b | "With both peers gone, recovery is a new root ceremony, by design." At N=1 every lost anchor means a new genesis. That must be decided, or the owner statement must be allowed over the node's own exported chain. |
+| `LIMITATIONS.md:282` | b | "With both peers gone, recovery is a new root ceremony, by design." At N=1 every lost anchor means a new genesis. That must be decided, or the owner statement must be allowed over the node's own exported chain. |
 | | | *2026-12-24 (efabf58e): a lost anchor at N=1 no longer means a new genesis: `reanchor --owner-chain`.* |
-| `LIMITATIONS.md:291` | b | "reanchor … needs two peer chains, or one and the owner's statement". This is a fixed 2 and should become "N-1 peer chains, or …". Impossible at N=1. |
+| `LIMITATIONS.md:296` | b | "reanchor … needs two peer chains, or one and the owner's statement". This is a fixed 2 and should become "N-1 peer chains, or …". Impossible at N=1. |
 | | | *2026-12-24 (efabf58e): no longer impossible at N=1: `reanchor --owner-chain`.* |
-| `LIMITATIONS.md:346` | c | "rehearsed on software TPMs only (#391, e2e/three-node-reanchor.py)". Three-node fixture. |
-| `LIMITATIONS.md:348` | c | "The one-peer and both-peers-destroyed cases aren't rehearsed". The N=1 case (zero peers) is the both-destroyed case. |
-| `LIMITATIONS.md:659` | b | "This matters for the one-peer recovery witness (#387)". Peer-based. |
+| `LIMITATIONS.md:351` | c | "rehearsed on software TPMs only (#391, e2e/three-node-reanchor.py)". Three-node fixture. |
+| `LIMITATIONS.md:353` | c | "The one-peer and both-peers-destroyed cases aren't rehearsed". The N=1 case (zero peers) is the both-destroyed case. |
+| `LIMITATIONS.md:664` | b | "This matters for the one-peer recovery witness (#387)". Peer-based. |
 | `PIN-CUSTODY.md:289` | b | "re-anchored from its two peers' chains, with those peers opened the same way first". This should be "N-1 peers". Impossible at N=1. |
 | | | *2026-12-24 (efabf58e): no longer impossible at N=1: `reanchor --owner-chain`.* |
 | `PIN-CUSTODY.md:292` | b | "With only one peer left, the owner's signature over that peer's chain is the second source". Fixed at 2 sources. |
@@ -680,9 +680,9 @@ Not counted (false positives checked and left out):
 | | | *2026-12-24 (a6078b26, 1edeaa47): the rule now excludes `single-node` targets, which `regalia-single-node.rules.yml` compares with the collector.* |
 | `deploy/monitoring/regalia-node.rules.yml:169` | b | RegaliaNextBootNeedsRecoveryKey`: "no peer ... next boot asks for the recovery key" (line 174). `bootnet.py:114, 173` refuses with "no peer that may authorize", so today with N=1 this alert would fire permanently. Decision Q1: attended boot with the owner's card (design 4.5); the alert follows (dx7.9). |
 | | | *2026-12-24 (a6078b26, 1edeaa47): no longer fires at N=1: the rule excludes `single-node` targets, which have `RegaliaNextBootNeedsOwner`.* |
-| `LIMITATIONS.md:364` | b | "It is caught ACROSS the nodes: RegaliaMembershipBehindFleet … RegaliaAnchorBehindFleet". This detection needs at least 2 nodes. At N=1 a compromised regalia-sync that stops publishing is undetected. |
+| `LIMITATIONS.md:369` | b | "It is caught ACROSS the nodes: RegaliaMembershipBehindFleet … RegaliaAnchorBehindFleet". This detection needs at least 2 nodes. At N=1 a compromised regalia-sync that stops publishing is undetected. |
 | | | *2026-12-24 (1edeaa47): now detected at N=1 in part: `regalia-single-node.rules.yml` detects a node behind an epoch the audit collector has already witnessed. It does not detect a sync that withholds a later epoch the collector never saw.* |
-| `LIMITATIONS.md:368` | b | "needs … at least one honest peer ahead". Void at N=1. |
+| `LIMITATIONS.md:373` | b | "needs … at least one honest peer ahead". Void at N=1. |
 | | | *2026-12-24 (1edeaa47): at N=1 the audit collector is now the reference, in place of a peer.* |
 
 ## Audit (10)
@@ -697,8 +697,8 @@ Not counted (false positives checked and left out):
 | `e2e/three-node-replace.py:200` | c | len(unlocks) == 2 |
 | `e2e/three-node-replace.py:203` | c | len(leases) == 2 |
 | `LIMITATIONS.md:140` | b | "the majority committing a directive as a key-state change on its return". Majority of N. |
-| `LIMITATIONS.md:639` | c | "never checked end to end in a three-node scenario". |
-| `LIMITATIONS.md:656` | c | "In the three-node fixture, advance() prints the puller's trail". |
+| `LIMITATIONS.md:644` | c | "never checked end to end in a three-node scenario". |
+| `LIMITATIONS.md:661` | c | "In the three-node fixture, advance() prints the puller's trail". |
 | `tests/test_threenode_moving_line.py:2` | c | "three-node scenarios' audit steps": wording only; moving_line itself is N-agnostic |
 
 ## Other docs and wording (31)

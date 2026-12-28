@@ -195,13 +195,18 @@ a storage administrator who can restore both disk and time. Production therefore
 
 A storage error on the epoch journal is terminal for the process that hit it, not a transient
 condition. If an append to the journal fails in any way — the open, the write, a short write, the
-sync of the file, the sync of the directory — the node refuses to serve until it is restarted. There
-is no in-process recovery: the record may be durable or it may be gone with the unsynced page, and
-no read can tell which, so the node would have to guess which site may sign. The refusal is
-process-wide and survives a re-open of the gate; only a restart clears it. A restart verifies the
-journal in full — the whole chain from genesis, refusing a torn line, a broken link, a read error,
-or an unsafe file — and serves again once it does. An established journal that disappears is
-refused the same way, never recreated.
+sync of the file, the sync of the directory — the journal is refused for the life of the process:
+every readiness evaluation refuses, the refusal survives a re-open of the gate, and only a restart
+clears it. There is no in-process recovery: the record may be durable or it may be gone with the
+unsynced page, and no read can tell which, so the node would have to guess which site may sign. A
+verification error at open — a torn line, a broken link, a read error, an unsafe file — refuses
+that open only: nothing is latched by it, and the open that follows a repaired journal re-verifies
+the whole chain from genesis and serves once it passes. A restart re-verifies the whole journal
+from genesis too, but it does not remember a previous establishment: within the process that
+established it, a disappeared journal is refused and never recreated, and that memory ends with
+the process; to the new process a missing, replaced or rolled-back journal is a first grant,
+created on its first append if missing — a journal replaced or rolled back on disk between
+restarts by someone with write access to the state directory is not detected.
 
 Promotion either waits for the previous lease to expire or obtains independently evidenced hard fencing of
 the previous site, then issues a higher epoch for the standby. Recovery from Shamir shares doesn't itself
