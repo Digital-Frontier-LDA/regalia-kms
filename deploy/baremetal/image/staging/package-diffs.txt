@@ -16,4 +16,3 @@ added | libwtmpdb0 | wtmpdb login-accounting library required by openssh-server 
 added | openssh-client | SSH client binaries and shared helpers required by openssh-server
 added | openssh-server | staging-only key-only operator sshd (deploy/baremetal/image/staging/packages.txt; refused in production)
 added | openssh-sftp-server | SFTP server subsystem required by openssh-server
-added | runit-helper | dh-runit maintainer-script helper required by openssh-server
