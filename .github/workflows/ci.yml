@@ -1376,17 +1376,51 @@ jobs:
               print(f"::error::commit mismatch: test-staging-image {rec1['commit']} != rootfs-reproducible {ref['commit']}")
               sys.exit(1)
 
+          DEBIAN_PKG_RE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+          SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+          def is_valid_debian_version(ver):
+              if not isinstance(ver, str) or not ver:
+                  return False
+              has_epoch = ":" in ver
+              rest = ver
+              if has_epoch:
+                  epoch, rest = rest.split(":", 1)
+                  if not re.fullmatch(r"[0-9]+", epoch):
+                      return False
+              has_revision = "-" in rest
+              if has_revision:
+                  upstream, revision = rest.rsplit("-", 1)
+                  if not re.fullmatch(r"[A-Za-z0-9.+~]+", revision):
+                      return False
+              else:
+                  upstream = rest
+              upstream_chars = "A-Za-z0-9.+~" + (":" if has_epoch else "") + ("-" if has_revision else "")
+              return bool(re.fullmatch(r"[0-9][" + upstream_chars + r"]*", upstream))
+
+          def get_sha256_field(rec, label, *keys):
+              cur = rec
+              for k in keys:
+                  if not isinstance(cur, dict) or k not in cur:
+                      print(f"::error::{label} is missing {'.'.join(keys)}")
+                      sys.exit(1)
+                  cur = cur[k]
+              if not isinstance(cur, str) or not SHA256_RE.fullmatch(cur):
+                  print(f"::error::{label} {'.'.join(keys)} is invalid: {cur!r}")
+                  sys.exit(1)
+              return cur
+
           checks = (
-              ("rootfs.tar", lambda r: r["rootfs_sha256"]),
-              ("usr.erofs", lambda r: r["usr"]["erofs_sha256"]),
-              ("usr.verity", lambda r: r["usr"]["verity_sha256"]),
+              ("rootfs.tar", ("rootfs_sha256",)),
+              ("usr.erofs", ("usr", "erofs_sha256")),
+              ("usr.verity", ("usr", "verity_sha256")),
           )
           verified_digests = {}
-          for filename, get_expected in checks:
+          for filename, key_path in checks:
               d1 = sha256_file(os.path.join(build1_dir, filename))
               d2 = sha256_file(os.path.join(build2_dir, filename))
-              exp1 = get_expected(rec1)
-              exp2 = get_expected(rec2)
+              exp1 = get_sha256_field(rec1, "build-1", *key_path)
+              exp2 = get_sha256_field(rec2, "build-2", *key_path)
               if d1 != exp1:
                   print(f"::error::{filename} sha256 {d1} != build-1 record {exp1}")
                   sys.exit(1)
@@ -1399,79 +1433,106 @@ jobs:
               verified_digests[filename] = d1
               print(f"{filename} sha256 verified identical across both staging builds: {d1}")
 
-          roothash = rec1["usr"].get("roothash")
-          if not isinstance(roothash, str) or not re.fullmatch(r"[0-9a-f]{64}", roothash):
-              print(f"::error::build-1 usr.roothash is invalid: {roothash!r}")
-              sys.exit(1)
+          roothash = get_sha256_field(rec1, "build-1", "usr", "roothash")
           if rec1 != rec2 or rec1_sha != rec2_sha:
               print("::error::build-1 and build-2 rootfs-build.json records differ")
               sys.exit(1)
           print(f"usr.roothash verified identical across both staging builds: {roothash}")
 
-          def parse_packages(entries, label):
+          def parse_packages(rec, label):
+              entries = rec.get("packages")
               if not isinstance(entries, list) or not entries:
                   print(f"::error::{label} has no packages list")
                   sys.exit(1)
+              expected_sha = get_sha256_field(rec, label, "packages_sha256")
               out = {}
               for entry in entries:
-                  if not isinstance(entry, str) or "=" not in entry:
+                  if not isinstance(entry, str) or entry.count("=") != 1:
                       print(f"::error::{label} has malformed package entry: {entry!r}")
                       sys.exit(1)
                   name, ver = entry.split("=", 1)
-                  if not name or not ver:
+                  if not DEBIAN_PKG_RE.fullmatch(name) or not is_valid_debian_version(ver):
                       print(f"::error::{label} has malformed package entry: {entry!r}")
                       sys.exit(1)
                   if name in out:
                       print(f"::error::{label} lists package {name} more than once")
                       sys.exit(1)
                   out[name] = ver
+              actual_sha = hashlib.sha256(("".join(f"{entry}\n" for entry in entries)).encode("utf-8")).hexdigest()
+              if actual_sha != expected_sha:
+                  print(f"::error::{label} packages_sha256 mismatch: computed {actual_sha} != recorded {expected_sha}")
+                  sys.exit(1)
               return out
 
-          ref_pkgs = parse_packages(ref.get("packages"), "rootfs-reproducible")
-          stg_pkgs = parse_packages(rec1.get("packages"), "staging build-1")
+          ref_pkgs = parse_packages(ref, "rootfs-reproducible")
+          stg_pkgs = parse_packages(rec1, "staging build-1")
           actual = {}
           for name in sorted(set(ref_pkgs) | set(stg_pkgs)):
               if name not in ref_pkgs:
-                  actual[("added", name)] = f"+ {name}={stg_pkgs[name]}"
+                  actual[("added", name, "")] = f"+ {name}={stg_pkgs[name]}"
               elif name not in stg_pkgs:
-                  actual[("removed", name)] = f"- {name}={ref_pkgs[name]}"
+                  actual[("removed", name, "")] = f"- {name}={ref_pkgs[name]}"
               elif ref_pkgs[name] != stg_pkgs[name]:
-                  actual[("changed", name)] = f"~ {name}: {ref_pkgs[name]} -> {stg_pkgs[name]}"
+                  actual[("changed", name, f"{ref_pkgs[name]} -> {stg_pkgs[name]}")] = (
+                      f"~ {name}: {ref_pkgs[name]} -> {stg_pkgs[name]}"
+                  )
 
           print(f"Package differences (staging vs production): {len(actual)}")
           for diff_item in sorted(actual):
               print(actual[diff_item])
 
           allowed = {}
+          seen_pkg_kinds = set()
           with open(allowlist_path, encoding="utf-8") as f:
               for lineno, raw in enumerate(f, 1):
                   line = raw.strip()
                   if not line or line.startswith("#"):
                       continue
                   fields = [part.strip() for part in line.split("|")]
-                  if (
-                      len(fields) != 3
-                      or fields[0] not in ("added", "removed", "changed")
-                      or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", fields[1])
-                      or not fields[2]
-                  ):
+                  if not fields or fields[0] not in ("added", "removed", "changed"):
                       print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
                       sys.exit(1)
-                  diff_item = (fields[0], fields[1])
-                  if diff_item in allowed:
-                      print(f"::error::{allowlist_path}:{lineno}: duplicate allowlist entry: {fields[0]} {fields[1]}")
+                  kind = fields[0]
+                  if kind == "changed":
+                      if len(fields) != 4:
+                          print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
+                          sys.exit(1)
+                      pkg, ver_spec, reason = fields[1], fields[2], fields[3]
+                      ver_parts = [part.strip() for part in ver_spec.split("->")]
+                      if (
+                          len(ver_parts) != 2
+                          or not is_valid_debian_version(ver_parts[0])
+                          or not is_valid_debian_version(ver_parts[1])
+                          or ver_parts[0] == ver_parts[1]
+                      ):
+                          print(f"::error::{allowlist_path}:{lineno}: malformed allowlist version spec: {line!r}")
+                          sys.exit(1)
+                      diff_item = (kind, pkg, f"{ver_parts[0]} -> {ver_parts[1]}")
+                  else:
+                      if len(fields) != 3:
+                          print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
+                          sys.exit(1)
+                      pkg, reason = fields[1], fields[2]
+                      diff_item = (kind, pkg, "")
+                  if not DEBIAN_PKG_RE.fullmatch(pkg) or not reason:
+                      print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
                       sys.exit(1)
-                  allowed[diff_item] = fields[2]
+                  if (kind, pkg) in seen_pkg_kinds:
+                      print(f"::error::{allowlist_path}:{lineno}: duplicate allowlist entry: {kind} {pkg}")
+                      sys.exit(1)
+                  seen_pkg_kinds.add((kind, pkg))
+                  allowed[diff_item] = reason
           if not allowed:
               print(f"::error::{allowlist_path} contains no allowlist entries")
               sys.exit(1)
 
           failed = False
-          for kind, name in sorted(set(actual) - set(allowed)):
-              print(f"::error::unexpected package difference ({kind}): {actual[(kind, name)]}")
+          for kind, name, ver_spec in sorted(set(actual) - set(allowed)):
+              print(f"::error::unexpected package difference ({kind}): {actual[(kind, name, ver_spec)]}")
               failed = True
-          for kind, name in sorted(set(allowed) - set(actual)):
-              print(f"::error::allowlisted package difference not observed ({kind}): {name} ({allowed[(kind, name)]})")
+          for kind, name, ver_spec in sorted(set(allowed) - set(actual)):
+              detail = f"{name} ({ver_spec})" if ver_spec else name
+              print(f"::error::allowlisted package difference not observed ({kind}): {detail} ({allowed[(kind, name, ver_spec)]})")
               failed = True
           if failed:
               sys.exit(1)

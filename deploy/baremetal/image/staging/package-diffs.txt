@@ -1,7 +1,10 @@
 # Allowed package differences between the staging variant and the production variant
 # (build-rootfs.sh --variant staging vs --variant production, at the same snapshot).
 #
-# Format: one entry per line, "kind | package | reason", where kind is "added", "removed", or "changed".
+# Format: one entry per line:
+#   added | package | reason
+#   removed | package | reason
+#   changed | package | production_version -> staging_version | reason
 # Blank lines and lines starting with # are ignored.
 # Every shared package must have the exact same version; any extra, missing, or version-changed package
 # not listed here fails the test-staging-image CI job.
