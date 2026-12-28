@@ -450,6 +450,29 @@ class TestStagingImageJob(unittest.TestCase):
         lowered = comment.lower()
         self.assertRegex(lowered, r"\btest material only\b")
         self.assertRegex(lowered, r"\bnever\b[^.\n]*\bfor production\b")
+        hostkey_lines = [
+            line for line in comment_lines
+            if "openssh-server" in line
+            and "temporary SSH host keys" in line
+            and "deploy/baremetal/image/build-rootfs.sh" in line
+            and "368" in line
+            and "420" in line
+            and "no image-signing key exists in CI" in line
+        ]
+        self.assertEqual(
+            len(hostkey_lines),
+            1,
+            "%s comment block must state on one line that openssh-server creates temporary SSH host keys "
+            "deleted by build-rootfs.sh (lines 368 and 420) and that no image-signing key exists in CI (got %r)"
+            % (JOB, comment_lines),
+        )
+        builder_lines = (ROOT / "deploy" / "baremetal" / "image" / "build-rootfs.sh").read_text(encoding="utf-8").splitlines()
+        for lineno in (368, 420):
+            self.assertIn(
+                'rm -f -- "$ROOT"/etc/ssh/ssh_host_*_key',
+                builder_lines[lineno - 1],
+                "deploy/baremetal/image/build-rootfs.sh:%d must delete temporary SSH host keys" % lineno,
+            )
 
     def test_package_diff_allowlist_file_format_and_coverage(self):
         self.assertTrue(ALLOWLIST.is_file(), "missing allowlist file: %s" % ALLOWLIST)
