@@ -779,9 +779,9 @@ Still missing for the whole profile:
   nothing reads it to answer a request (no release path); no event un-spends a refused reservation (no
   void); nothing collects an entry once its `ExpiresAt` has passed (the bound is written into the entry and
   its marker; collection comes with the shared-state form); and it is single-node only (the three-node form sits in
-  the shared state, next to the reservations). Until the release and the void are built, a refused answer is recovered
-  the old way: a fresh request, or the operator's sequence re-anchor, retries the operation — a new signature under a
-  new slot — and does not recover the refused result or reverse its spend. Where the store stands: preflight verifies
+  the shared state, next to the reservations). Until the release and the void are built, nothing recovers a refused
+  answer or reverses its spend: a fresh request may retry the operation where the rules permit it, and the operator's
+  sequence re-anchor adjusts the expected sequence; neither returns the refused result. Where the store stands: preflight verifies
   an existing journal by its path, unlocked; the writer then opens the journal relative to its directory without
   following a final symlink, locks it before its replay, and keeps the directory of its successful open for the life
   of the state. Store reads and writes go through that directory; a later check of the configured path can refuse
