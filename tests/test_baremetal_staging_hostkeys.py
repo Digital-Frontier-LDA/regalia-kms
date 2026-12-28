@@ -1041,6 +1041,27 @@ class StagingHostKeysTest(unittest.TestCase):
         rc, _, err = self.run_check(ok_target, "birch", tab_priv, self.pub2)
         self.assertEqual(rc, 0, err)
 
+    def test_staging_run_1_6_returns_to_checkout_root_before_both_add_commands(self):
+        with open(STAGING_RUN, "r", encoding="utf-8") as f:
+            sheet = f.read()
+        start = sheet.index("\n**1.6 The per-host TEST inputs")
+        end = sheet.index("\n**1.7 Name", start + 1)
+        step = sheet[start:end]
+
+        first_add = "python3 -Es deploy/baremetal/staging_hostkeys.py add --new ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub"
+        later_add = "python3 -Es deploy/baremetal/staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub"
+        self.assertIn(first_add, step)
+        self.assertIn(later_add, step)
+        self.assertLess(step.index(first_add), step.index(later_add))
+
+        before_first = step[step.index("**The staging SSH host key**"):step.index(first_add)]
+        before_later = step[step.index(first_add) + len(first_add):step.index(later_add)]
+        self.assertIn("~/staging-build/staging-artifacts", before_first)
+        self.assertIn("checkout", before_first.lower())
+        self.assertIn("cd ", before_first)
+        self.assertIn("checkout", before_later.lower())
+        self.assertIn("cd ", before_later)
+
 
 if __name__ == "__main__":
     unittest.main()
