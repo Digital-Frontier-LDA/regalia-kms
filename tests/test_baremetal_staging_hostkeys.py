@@ -154,7 +154,14 @@ class StagingHostKeysTest(unittest.TestCase):
                 self.assertTrue(err.strip())
 
         valid = self.write("valid.txt", "alder %s\n" % self.fp1)
-        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+        real_os_open = os.open
+
+        def deny_valid(file, *args, **kwargs):
+            if os.path.abspath(os.fspath(file)) == os.path.abspath(valid):
+                raise PermissionError("denied")
+            return real_os_open(file, *args, **kwargs)
+
+        with mock.patch.object(staging_hostkeys.os, "open", side_effect=deny_valid):
             rc, _, err = self.run_check(valid, "alder", self.priv1, self.pub1)
         self.assertNotEqual(rc, 0)
         self.assertTrue(err.strip())
@@ -254,23 +261,25 @@ class StagingHostKeysTest(unittest.TestCase):
                     self.assertEqual(f.read(), before)
                 self.assert_no_temp_files()
 
-        real_open = open
+        real_os_open = os.open
 
-        def deny_path(blocked):
+        def deny_os_open(blocked):
+            blocked_abs = os.path.abspath(blocked)
+
             def _open(file, *args, **kwargs):
-                if os.fspath(file) == blocked:
+                if os.path.abspath(os.fspath(file)) == blocked_abs:
                     raise PermissionError("denied")
-                return real_open(file, *args, **kwargs)
+                return real_os_open(file, *args, **kwargs)
             return _open
 
-        with mock.patch("builtins.open", side_effect=deny_path(pub2_path)):
+        with mock.patch.object(staging_hostkeys.os, "open", side_effect=deny_os_open(pub2_path)):
             rc, _, err = run_cli("add", target, "birch", pub2_path)
         self.assertNotEqual(rc, 0)
         self.assertTrue(err.strip())
         with open(target, "rb") as f:
             self.assertEqual(f.read(), before)
 
-        with mock.patch("builtins.open", side_effect=deny_path(target)):
+        with mock.patch.object(staging_hostkeys.os, "open", side_effect=deny_os_open(target)):
             rc, _, err = run_cli("add", target, "birch", pub2_path)
         self.assertNotEqual(rc, 0)
         self.assertTrue(err.strip())
@@ -585,6 +594,163 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertIn("per-host files", sec4)
         self.assertIn("2.5", sec4)
         self.assertIn("not installed onto `/var`", sec4)
+
+    def test_add_holds_exclusive_lock_around_read_check_write(self):
+        target = os.path.join(self.d, "hostkeys.txt")
+        lock_path = target + ".lock"
+        rc, _, err = run_cli("add", "--new", target, "alder", self.pub1_path)
+        self.assertEqual(rc, 0, err)
+
+        events = []
+        locked_fds = set()
+        real_os_open = os.open
+        real_os_close = os.close
+        real_flock = fcntl.flock
+        real_read = staging_hostkeys._read_regular_with_mode
+        real_replace = os.replace
+
+        def tracking_open(path, *args, **kwargs):
+            fd = real_os_open(path, *args, **kwargs)
+            if os.path.abspath(os.fspath(path)) == os.path.abspath(lock_path):
+                locked_fds.add(fd)
+            return fd
+
+        def tracking_flock(fd, op):
+            events.append(("flock", op))
+            return real_flock(fd, op)
+
+        def tracking_read(path, limit, label):
+            if os.path.abspath(os.fspath(path)) == os.path.abspath(target):
+                events.append(("read",))
+            return real_read(path, limit, label)
+
+        def tracking_replace(src, dst):
+            events.append(("replace",))
+            return real_replace(src, dst)
+
+        def tracking_close(fd):
+            if fd in locked_fds:
+                events.append(("unlock",))
+                locked_fds.remove(fd)
+            return real_os_close(fd)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(staging_hostkeys.os, "open", side_effect=tracking_open))
+            stack.enter_context(mock.patch.object(staging_hostkeys.fcntl, "flock", side_effect=tracking_flock))
+            stack.enter_context(mock.patch.object(staging_hostkeys, "_read_regular_with_mode", side_effect=tracking_read))
+            stack.enter_context(mock.patch.object(staging_hostkeys.os, "replace", side_effect=tracking_replace))
+            stack.enter_context(mock.patch.object(staging_hostkeys.os, "close", side_effect=tracking_close))
+            rc, _, err = run_cli("add", target, "birch", self.pub2_path)
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(events, [("flock", fcntl.LOCK_EX), ("read",), ("replace",), ("unlock",)])
+
+        with open(target, "rb") as f:
+            before = f.read()
+        os.unlink(lock_path)
+        decoy = self.write("lock-decoy", b"")
+        os.symlink(decoy, lock_path)
+        rc, _, err = run_cli("add", target, "cedar", self.pub3_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("symlink", err)
+        self.assertTrue(os.path.islink(lock_path))
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assert_no_temp_files()
+
+    def test_symlink_and_non_regular_files_are_refused(self):
+        real_body = ("alder %s\n" % self.fp1).encode("utf-8")
+        real_file = self.write("real-hostkeys.txt", real_body)
+        sym_to_file = os.path.join(self.d, "sym-hostkeys.txt")
+        os.symlink(real_file, sym_to_file)
+        dangling = os.path.join(self.d, "dangling-hostkeys.txt")
+        os.symlink(os.path.join(self.d, "nowhere.txt"), dangling)
+        directory = os.path.join(self.d, "hostkeys-dir")
+        os.mkdir(directory)
+
+        cases = [
+            ("symlink to regular file", sym_to_file, "symlink"),
+            ("dangling symlink", dangling, "symlink"),
+            ("directory", directory, "not a regular file"),
+        ]
+        if hasattr(os, "mkfifo"):
+            fifo = os.path.join(self.d, "hostkeys.fifo")
+            os.mkfifo(fifo)
+            cases.append(("fifo", fifo, "not a regular file"))
+
+        for label, path, expected in cases:
+            with self.subTest(label=label):
+                rc, _, err = run_cli("add", path, "birch", self.pub2_path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn(expected, err)
+
+                rc, _, err = run_cli("add", "--new", path, "birch", self.pub2_path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn(expected, err)
+
+                rc, _, err = self.run_check(path, "alder", self.priv1, self.pub1)
+                self.assertNotEqual(rc, 0)
+                self.assertIn(expected, err)
+
+        self.assertTrue(os.path.islink(sym_to_file))
+        self.assertTrue(os.path.islink(dangling))
+        with open(real_file, "rb") as f:
+            self.assertEqual(f.read(), real_body)
+
+        sym_priv = os.path.join(self.d, "sym_priv")
+        os.symlink(self.priv1, sym_priv)
+        rc, _, err = self.run_check(real_file, "alder", sym_priv, self.pub1)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("symlink", err)
+
+        sym_pub_priv = self.write("sym_pub_priv", "-----BEGIN PRIVATE KEY-----\nsynthetic\n")
+        os.symlink(self.pub1_path, sym_pub_priv + ".pub")
+        rc, _, err = self.run_check(real_file, "alder", sym_pub_priv, self.pub1)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("symlink", err)
+
+    def test_add_preserves_existing_file_mode(self):
+        target = os.path.join(self.d, "hostkeys.txt")
+        rc, _, err = run_cli("add", "--new", target, "alder", self.pub1_path)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+
+        os.chmod(target, 0o640)
+        rc, _, err = run_cli("add", target, "birch", self.pub2_path)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o640)
+
+        os.chmod(target, 0o644)
+        rc, _, err = run_cli("add", target, "cedar", self.pub3_path)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o644)
+
+    def test_write_and_rename_failure_leave_file_unchanged(self):
+        target = os.path.join(self.d, "hostkeys.txt")
+        rc, _, err = run_cli("add", "--new", target, "alder", self.pub1_path)
+        self.assertEqual(rc, 0, err)
+        os.chmod(target, 0o640)
+        with open(target, "rb") as f:
+            before = f.read()
+
+        for attr, exc_msg in (("replace", "rename failed"), ("fsync", "fsync failed")):
+            with self.subTest(failure=attr):
+                with mock.patch.object(staging_hostkeys.os, attr, side_effect=OSError(exc_msg)):
+                    rc, _, err = run_cli("add", target, "birch", self.pub2_path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn(exc_msg, err)
+                with open(target, "rb") as f:
+                    self.assertEqual(f.read(), before)
+                self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o640)
+                self.assert_no_temp_files()
+
+                missing = os.path.join(self.d, "new-%s.txt" % attr)
+                with mock.patch.object(staging_hostkeys.os, attr, side_effect=OSError(exc_msg)):
+                    rc, _, err = run_cli("add", "--new", missing, "alder", self.pub1_path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn(exc_msg, err)
+                self.assertFalse(os.path.exists(missing))
+                self.assert_no_temp_files()
 
     def test_helpers_agree_with_ssh_trust(self):
         for pub, raw in ((self.pub1, self.raw1), (self.pub2, self.raw2), (self.pub3, self.raw3)):
