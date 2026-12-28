@@ -190,6 +190,12 @@ const MaxLeaseDuration = 10 * time.Minute
 
 const genesisHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
+// syncEpochJournal is the sync that makes an appended epoch record durable.
+// It is a variable so a test can fail exactly that call and observe the
+// ambiguous append storage degradation produces: the write reached the journal
+// but the sync reported an error. In production it is simply os.File.Sync.
+var syncEpochJournal = func(file *os.File) error { return file.Sync() }
+
 func appendEpoch(path, previous string, epoch uint64) (string, error) {
 	record := epochRecord{Epoch: epoch, PreviousHash: previous}
 	record.Hash = epochHash(record)
@@ -207,7 +213,7 @@ func appendEpoch(path, previous string, epoch uint64) (string, error) {
 	if _, err := file.Write(encoded); err != nil {
 		return "", errors.New("append fencing journal")
 	}
-	if err := file.Sync(); err != nil {
+	if err := syncEpochJournal(file); err != nil {
 		return "", errors.New("sync fencing journal")
 	}
 	return record.Hash, nil
