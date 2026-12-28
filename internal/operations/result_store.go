@@ -283,11 +283,28 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		zero(entry.Result)
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
-	if coordinator.releaseStandby != nil && !coordinator.releaseStandby.Ready(ctx) {
+	if ctx.Err() != nil {
 		zero(entry.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, false, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
-	liveFence, liveState := coordinator.currentReleaseEpochs(ctx)
+	if coordinator.releaseStandby != nil {
+		if !coordinator.releaseStandby.Ready(context.WithoutCancel(ctx)) {
+			zero(entry.Result)
+			return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if ctx.Err() != nil {
+			zero(entry.Result)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, false, policyRequest.VerifiedApprovers)
+			return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+	}
+	liveFence, liveState := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
+	if ctx.Err() != nil {
+		zero(entry.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, false, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
 	if entry.FencingEpoch != liveFence || entry.StateEpoch != liveState ||
 		(entry.FencingEpoch != 0 && coordinator.releaseStandby == nil) {
 		zero(entry.Result)
@@ -377,22 +394,24 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	if err != nil {
 		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
-	if coordinator.admission != nil && !coordinator.admission.Ready(ctx) {
-		zero(prepared.Result)
+	if err := coordinator.checkFinalReadiness(ctx, request, route, started, policyRequest.VerifiedApprovers, coordinator.releaseStandby); err != nil {
+		return api.Result{}, true, err
+	}
+	postFence, postState := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
+	if ctx.Err() != nil {
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
-	if coordinator.releaseStandby != nil && !coordinator.releaseStandby.Ready(ctx) {
-		zero(prepared.Result)
-		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
-	}
-	postFence, postState := coordinator.currentReleaseEpochs(ctx)
 	if prepared.FencingEpoch != postFence || prepared.StateEpoch != postState ||
 		(prepared.FencingEpoch != 0 && coordinator.releaseStandby == nil) {
-		zero(prepared.Result)
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
 	if !coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, prepared.ExpiresAt) {
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if ctx.Err() != nil {
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	deliver = true
 	return api.Result{OperationID: operationID, ContentType: prepared.ResultContentType, Data: prepared.Result}, true, nil

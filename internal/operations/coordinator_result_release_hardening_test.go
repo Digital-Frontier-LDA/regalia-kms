@@ -3,6 +3,8 @@ package operations
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/fencing"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 )
 
@@ -493,4 +496,239 @@ func TestResponseIDIsDrawnBeforeFinalReleaseChecks(t *testing.T) {
 	if !slices.Equal(order, want) {
 		t.Fatalf("post-audit order = %v, want %v", order, want)
 	}
+}
+
+type capturingPrepareStore struct {
+	*releaseStore
+	captured [][]byte
+}
+
+func (s *capturingPrepareStore) PrepareRelease(ctx context.Context, key policy.ResultStoreMarker) (policy.ResultStoreEntry, error) {
+	entry, err := s.releaseStore.PrepareRelease(ctx, key)
+	if len(entry.Result) > 0 {
+		s.captured = append(s.captured, entry.Result)
+	}
+	return entry, err
+}
+
+func TestReleaseFinalChecksHandleCancellationWithoutPoisoningGates(t *testing.T) {
+	t.Run("cancelled during release audit", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.fence, d.stateEpoch = 9, 2
+		d.execute(t)
+
+		realGate, transitions := newRealAdmissionGate(t)
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fencingDir := filepath.Join(t.TempDir(), "fencing")
+		if err := os.Mkdir(fencingDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		leasePath := filepath.Join(fencingDir, "lease.json")
+		statePath := filepath.Join(fencingDir, "epochs.jsonl")
+		digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		now := time.Now().UTC()
+		writeFencingLease(t, leasePath, private, "sitea", digest, 9, now.Add(-time.Minute), now.Add(5*time.Minute))
+		realStandby, err := fencing.NewStandby(leasePath, statePath, "sitea", digest, public, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !realStandby.Ready(context.Background()) {
+			t.Fatal("the site lease did not become held before the retry")
+		}
+
+		var epochCalls int
+		var epochSawCanceled bool
+		d.RequireAdmission(realGate)
+		d.SetReleaseLease(realStandby, func(epochCtx context.Context) (uint64, int64) {
+			epochCalls++
+			if epochCtx != nil && epochCtx.Err() != nil {
+				epochSawCanceled = true
+			}
+			return d.fence, d.stateEpoch
+		})
+		captured := &capturingPrepareStore{releaseStore: d.store}
+		d.SetResultStore(captured)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		d.recorder.after = func(outcome string) {
+			if outcome == "release" {
+				d.recorder.after = nil
+				cancel()
+			}
+		}
+
+		result, err := d.Execute(ctx, d.retry)
+		wantNotAdmitted(t, result, err)
+		if len(captured.captured) != 1 || !bytesAreZero(captured.captured[0]) {
+			t.Fatalf("cancelled release did not zero prepared result buffer: %d captures", len(captured.captured))
+		}
+		events := d.events(t)
+		last := events[len(events)-1]
+		if last.Decision != "deny" || last.Outcome != "request-cancelled" {
+			t.Fatalf("last audit event = %#v, want deny/request-cancelled", last)
+		}
+		if len(*transitions) != 1 || !realGate.Check(context.Background()).Admitted || len(*transitions) != 1 {
+			t.Fatalf("admission gate did not stay admitted without spurious transitions: %+v", *transitions)
+		}
+		held, epoch, _, ok := realStandby.Snapshot()
+		if !ok || !held || epoch != 9 {
+			t.Fatalf("standby snapshot = (held=%t, epoch=%d, ok=%t), want (true, 9, true)", held, epoch, ok)
+		}
+		if epochCalls != 1 || epochSawCanceled {
+			t.Fatalf("epochCalls = %d sawCanceled = %t, want 1 pre-audit call with detached context", epochCalls, epochSawCanceled)
+		}
+	})
+
+	t.Run("cancelled during admission check", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gate := &contextAwareAdmission{onCall: 2, onReady: cancel}
+		standby := &scriptLeaseHolder{ready: true}
+		var epochCalls int
+		d.RequireAdmission(gate)
+		d.SetReleaseLease(standby, func(context.Context) (uint64, int64) {
+			epochCalls++
+			return d.fence, d.stateEpoch
+		})
+		captured := &capturingPrepareStore{releaseStore: d.store}
+		d.SetResultStore(captured)
+
+		result, err := d.Execute(ctx, d.retry)
+		wantNotAdmitted(t, result, err)
+		if len(captured.captured) != 1 || !bytesAreZero(captured.captured[0]) {
+			t.Fatalf("cancelled release did not zero prepared result buffer: %d captures", len(captured.captured))
+		}
+		events := d.events(t)
+		last := events[len(events)-1]
+		if last.Decision != "deny" || last.Outcome != "request-cancelled" {
+			t.Fatalf("last audit event = %#v, want deny/request-cancelled", last)
+		}
+		if gate.calls != 2 || gate.sawCanceled || gate.lastCtx == nil || gate.lastCtx.Err() != nil {
+			t.Fatalf("admission calls=%d sawCanceled=%t lastCtx=%v, want 2 calls with detached context", gate.calls, gate.sawCanceled, gate.lastCtx)
+		}
+		if standby.calls != 1 {
+			t.Fatalf("standby calls = %d, want 1 pre-audit call only", standby.calls)
+		}
+		if epochCalls != 1 {
+			t.Fatalf("epochCalls = %d, want 1 pre-audit call only", epochCalls)
+		}
+	})
+
+	t.Run("cancelled during standby check", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gate := &contextAwareAdmission{}
+		standby := &scriptLeaseHolder{ready: true}
+		standby.onReady = func() {
+			if standby.calls == 2 {
+				cancel()
+			}
+		}
+		var epochCalls int
+		d.RequireAdmission(gate)
+		d.SetReleaseLease(standby, func(context.Context) (uint64, int64) {
+			epochCalls++
+			return d.fence, d.stateEpoch
+		})
+		captured := &capturingPrepareStore{releaseStore: d.store}
+		d.SetResultStore(captured)
+
+		result, err := d.Execute(ctx, d.retry)
+		wantNotAdmitted(t, result, err)
+		if len(captured.captured) != 1 || !bytesAreZero(captured.captured[0]) {
+			t.Fatalf("cancelled release did not zero prepared result buffer: %d captures", len(captured.captured))
+		}
+		events := d.events(t)
+		last := events[len(events)-1]
+		if last.Decision != "deny" || last.Outcome != "request-cancelled" {
+			t.Fatalf("last audit event = %#v, want deny/request-cancelled", last)
+		}
+		if standby.calls != 2 || standby.sawCanceled || standby.lastCtx == nil || standby.lastCtx.Err() != nil {
+			t.Fatalf("standby calls=%d sawCanceled=%t lastCtx=%v, want 2 calls with detached context", standby.calls, standby.sawCanceled, standby.lastCtx)
+		}
+		if epochCalls != 1 {
+			t.Fatalf("epochCalls = %d, want 1 pre-audit call only", epochCalls)
+		}
+	})
+
+	t.Run("cancelled during epoch read", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gate := &contextAwareAdmission{}
+		standby := &scriptLeaseHolder{ready: true}
+		var epochCalls int
+		var epochSawCanceled bool
+		var epochLastCtx context.Context
+		d.RequireAdmission(gate)
+		d.SetReleaseLease(standby, func(epochCtx context.Context) (uint64, int64) {
+			epochCalls++
+			epochLastCtx = epochCtx
+			if epochCtx != nil && epochCtx.Err() != nil {
+				epochSawCanceled = true
+			}
+			if epochCalls == 2 {
+				cancel()
+			}
+			return d.fence, d.stateEpoch
+		})
+		captured := &capturingPrepareStore{releaseStore: d.store}
+		d.SetResultStore(captured)
+
+		result, err := d.Execute(ctx, d.retry)
+		wantNotAdmitted(t, result, err)
+		if len(captured.captured) != 1 || !bytesAreZero(captured.captured[0]) {
+			t.Fatalf("cancelled release did not zero prepared result buffer: %d captures", len(captured.captured))
+		}
+		events := d.events(t)
+		last := events[len(events)-1]
+		if last.Decision != "deny" || last.Outcome != "request-cancelled" {
+			t.Fatalf("last audit event = %#v, want deny/request-cancelled", last)
+		}
+		if epochCalls != 2 || epochSawCanceled || epochLastCtx == nil || epochLastCtx.Err() != nil {
+			t.Fatalf("epoch calls=%d sawCanceled=%t lastCtx=%v, want 2 calls with detached context", epochCalls, epochSawCanceled, epochLastCtx)
+		}
+	})
+
+	t.Run("detached context on live release", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		entry := d.execute(t)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		gate := &contextAwareAdmission{}
+		standby := &scriptLeaseHolder{ready: true}
+		var epochLastCtx context.Context
+		d.RequireAdmission(gate)
+		d.SetReleaseLease(standby, func(epochCtx context.Context) (uint64, int64) {
+			epochLastCtx = epochCtx
+			return d.fence, d.stateEpoch
+		})
+
+		result, err := d.Execute(ctx, d.retry)
+		if err != nil || !bytes.Equal(result.Data, entry.Result) {
+			t.Fatalf("live release failed: err = %v", err)
+		}
+		cancel()
+		if gate.lastCtx == nil || gate.lastCtx.Err() != nil {
+			t.Fatalf("admission received cancellable context: %v", gate.lastCtx)
+		}
+		if standby.lastCtx == nil || standby.lastCtx.Err() != nil {
+			t.Fatalf("standby received cancellable context: %v", standby.lastCtx)
+		}
+		if epochLastCtx == nil || epochLastCtx.Err() != nil {
+			t.Fatalf("epoch source received cancellable context: %v", epochLastCtx)
+		}
+	})
 }

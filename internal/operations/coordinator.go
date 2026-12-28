@@ -728,36 +728,45 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// the local checks so a client cancel cannot poison shared admission or fencing state.
 	// Re-check cancellation after each check returns true so a cancel during the check
 	// still withholds output.
-	if ctx.Err() != nil {
+	if err := coordinator.checkFinalReadiness(ctx, request, route, started, policyRequest.VerifiedApprovers, coordinator.fencing); err != nil {
 		zero(output)
-		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
-		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		return api.Result{}, err
+	}
+	return api.Result{OperationID: operationID, ContentType: outputType, Data: output}, nil
+}
+
+// checkFinalReadiness runs the post-acknowledgement readiness and cancellation
+// checks shared by fresh executions and stored-result releases. It refuses an
+// already-cancelled request before consulting any gate, detaches cancellation
+// with context.WithoutCancel(ctx) when calling admission and leaseGate so a
+// client cancel cannot poison shared gate state, and re-checks cancellation
+// after each gate returns true.
+func (coordinator *Coordinator) checkFinalReadiness(ctx context.Context, request api.Request, route registry.Route, started time.Time, approvers []string, leaseGate LeaseHolder) error {
+	if ctx.Err() != nil {
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, approvers)
+		return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if coordinator.admission != nil {
 		if !coordinator.admission.Ready(context.WithoutCancel(ctx)) {
-			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 		if ctx.Err() != nil {
-			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 	}
-	if coordinator.fencing != nil {
-		if !coordinator.fencing.Ready(context.WithoutCancel(ctx)) {
-			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "fenced", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	if leaseGate != nil {
+		if !leaseGate.Ready(context.WithoutCancel(ctx)) {
+			coordinator.recordOrCount(ctx, request, route, "deny", "fenced", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 		if ctx.Err() != nil {
-			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 	}
-	return api.Result{OperationID: operationID, ContentType: outputType, Data: output}, nil
+	return nil
 }
 
 // approvers is the set the policy engine was actually given, passed in rather than
