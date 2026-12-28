@@ -265,10 +265,10 @@ class StagingHostKeysTest(unittest.TestCase):
         real_os_open = os.open
 
         def deny_os_open(blocked):
-            blocked_abs = os.path.abspath(blocked)
+            blocked_real = os.path.realpath(blocked)
 
             def _open(file, *args, **kwargs):
-                if os.path.abspath(os.fspath(file)) == blocked_abs:
+                if os.path.realpath(os.fspath(file)) == blocked_real:
                     raise PermissionError("denied")
                 return real_os_open(file, *args, **kwargs)
             return _open
@@ -704,7 +704,7 @@ class StagingHostKeysTest(unittest.TestCase):
 
         def tracking_open(path, *args, **kwargs):
             fd = real_os_open(path, *args, **kwargs)
-            if os.path.abspath(os.fspath(path)) == os.path.abspath(lock_path):
+            if os.path.realpath(os.fspath(path)) == os.path.realpath(lock_path):
                 locked_fds.add(fd)
             return fd
 
@@ -713,7 +713,7 @@ class StagingHostKeysTest(unittest.TestCase):
             return real_flock(fd, op)
 
         def tracking_read(path, limit, label):
-            if os.path.abspath(os.fspath(path)) == os.path.abspath(target):
+            if os.path.realpath(os.fspath(path)) == os.path.realpath(target):
                 events.append(("read",))
             return real_read(path, limit, label)
 
@@ -912,6 +912,81 @@ class StagingHostKeysTest(unittest.TestCase):
                 blob = base64.b64decode(ssh_trust.host_key(raw).split()[1])
                 expected_fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
                 self.assertEqual(staging_hostkeys.fingerprint_from_pub(pub), expected_fp)
+
+    def test_add_resolves_symlink_parent_with_dotdot_to_single_target(self):
+        real_dir = os.path.join(self.d, "real")
+        real_sub = os.path.join(real_dir, "sub")
+        other_dir = os.path.join(self.d, "other")
+        os.makedirs(real_sub)
+        os.mkdir(other_dir)
+        os.symlink(real_sub, os.path.join(other_dir, "link"))
+
+        real_keys = os.path.join(real_dir, "keys")
+        other_keys = os.path.join(other_dir, "keys")
+        rc, _, err = run_cli("add", "--new", real_keys, "alder", self.pub1_path)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run_cli("add", "--new", other_keys, "birch", self.pub2_path)
+        self.assertEqual(rc, 0, err)
+        os.unlink(other_keys + ".lock")
+
+        via_link = os.path.join(other_dir, "link", "..", "keys")
+        rc, _, err = run_cli("add", via_link, "cedar", self.pub3_path)
+        self.assertEqual(rc, 0, err)
+
+        expected_real = "alder %s\ncedar %s\n" % (self.fp1, self.fp3)
+        expected_other = "birch %s\n" % self.fp2
+        with open(real_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_real)
+        with open(other_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_other)
+        self.assertFalse(os.path.exists(other_keys + ".lock"))
+        for directory in (real_dir, other_dir):
+            self.assertEqual([n for n in os.listdir(directory) if n.startswith(".staging-hostkeys-")], [])
+
+        rc, _, err = run_cli("add", via_link, "alder", self.pub2_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("alder", err)
+        with open(real_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_real)
+        with open(other_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_other)
+
+        only_real = os.path.join(real_dir, "only_real")
+        rc, _, err = run_cli("add", "--new", only_real, "alder", self.pub1_path)
+        self.assertEqual(rc, 0, err)
+        via_only_real = os.path.join(other_dir, "link", "..", "only_real")
+        rc, _, err = run_cli("add", "--new", via_only_real, "cedar", self.pub3_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("already exists", err)
+        self.assertFalse(os.path.exists(os.path.join(other_dir, "only_real")))
+        with open(only_real, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "alder %s\n" % self.fp1)
+
+        sym_keys = os.path.join(real_dir, "sym_keys")
+        os.symlink(real_keys, sym_keys)
+        via_sym = os.path.join(other_dir, "link", "..", "sym_keys")
+        for args in (
+            ("add", via_sym, "cedar", self.pub3_path),
+            ("add", "--new", via_sym, "cedar", self.pub3_path),
+        ):
+            rc, _, err = run_cli(*args)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("symlink", err)
+        self.assertTrue(os.path.islink(sym_keys))
+        with open(real_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_real)
+        with open(other_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_other)
+
+        os.symlink(os.path.join(self.d, "missing_sub"), os.path.join(other_dir, "dangling_link"))
+        via_dangling = os.path.join(other_dir, "dangling_link", "..", "keys")
+        rc, _, err = run_cli("add", "--new", via_dangling, "cedar", self.pub3_path)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "keys")))
+        with open(real_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_real)
+        with open(other_keys, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), expected_other)
 
 
 if __name__ == "__main__":
