@@ -1119,3 +1119,62 @@ func TestLegacyMarkerReleasesOnIdenticalRetryAndKeepsCreatedRefusalSemantics(t *
 		d.wantRefusal(t, d.retry, http.StatusConflict, "CONFLICT")
 	})
 }
+
+func TestSetReleaseLeaseReaderRefusesUnadmittedReadAtZeroEpoch(t *testing.T) {
+	t.Run("post-audit unadmitted read at zero epoch zeroes output before refusal", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.fence = 0
+		d.stateEpoch = 0
+		d.SetReleaseLeaseReader(nil, func(context.Context) (uint64, int64, bool) {
+			return 0, 0, true
+		})
+		d.execute(t)
+
+		captured := &capturingPrepareStore{releaseStore: d.store}
+		d.SetResultStore(captured)
+		var epochCalls int
+		d.SetReleaseLeaseReader(nil, func(context.Context) (uint64, int64, bool) {
+			epochCalls++
+			if epochCalls == 2 {
+				return 0, 0, false
+			}
+			return 0, 0, true
+		})
+		var sawRefusal, wasZeroed bool
+		d.audit = &observingReleaseAudit{
+			releaseAudit: d.recorder,
+			onRecord: func(draft audit.Draft) {
+				if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
+					sawRefusal = true
+					wasZeroed = len(captured.captured) == 1 && len(captured.captured[0]) > 0 && bytesAreZero(captured.captured[0])
+				}
+			},
+		}
+
+		result, err := d.Execute(context.Background(), d.retry)
+		wantNotAdmitted(t, result, err)
+		if !sawRefusal || !wasZeroed {
+			t.Fatalf("sawRefusal = %t wasZeroed = %t, want prepared result already zeroed when not-admitted is recorded", sawRefusal, wasZeroed)
+		}
+	})
+
+	t.Run("pre-audit unadmitted read at zero epoch refuses before preparation", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.fence = 0
+		d.stateEpoch = 0
+		d.SetReleaseLeaseReader(nil, func(context.Context) (uint64, int64, bool) {
+			return 0, 0, true
+		})
+		d.execute(t)
+
+		d.SetReleaseLeaseReader(nil, func(context.Context) (uint64, int64, bool) {
+			return 0, 0, false
+		})
+		steps, records := d.store.attempts, d.recorder.attempts
+		result, err := d.Execute(context.Background(), d.retry)
+		wantNotAdmitted(t, result, err)
+		if d.store.attempts != steps || d.recorder.attempts != records {
+			t.Fatalf("pre-audit unadmitted read reached durability or release audit: store=%d->%d audit=%d->%d", steps, d.store.attempts, records, d.recorder.attempts)
+		}
+	})
+}

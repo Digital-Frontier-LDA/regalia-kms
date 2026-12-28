@@ -109,7 +109,7 @@ type Coordinator struct {
 	// releaseStandby and releaseEpochs supply the live site-fencing standby
 	// gate and current (fencing, state) epochs for stored-result releases.
 	releaseStandby Admission
-	releaseEpochs  func(context.Context) (uint64, int64)
+	releaseEpochs  func(context.Context) (uint64, int64, bool)
 }
 
 // New constructs a Coordinator. It returns an error (not a panic) when any
@@ -858,6 +858,22 @@ func (coordinator *Coordinator) SetResultStore(store ResultStore) {
 // SetReleaseLease supplies the live site-fencing standby gate and current
 // (fencing, state) epochs for stored-result release checks.
 func (coordinator *Coordinator) SetReleaseLease(standby Admission, epochs func(context.Context) (uint64, int64)) {
+	coordinator.releaseStandby = standby
+	if epochs == nil {
+		coordinator.releaseEpochs = nil
+		return
+	}
+	coordinator.releaseEpochs = func(ctx context.Context) (uint64, int64, bool) {
+		fence, state := epochs(ctx)
+		return fence, state, true
+	}
+}
+
+// SetReleaseLeaseReader supplies the live site-fencing standby gate and an
+// admission-aware reader of the current (fencing, state) epochs for
+// stored-result release checks. Reporting ok=false refuses release even
+// when the stored epochs are zero.
+func (coordinator *Coordinator) SetReleaseLeaseReader(standby Admission, epochs func(context.Context) (uint64, int64, bool)) {
 	coordinator.releaseStandby = standby
 	coordinator.releaseEpochs = epochs
 }

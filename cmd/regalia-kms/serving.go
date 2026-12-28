@@ -19,7 +19,7 @@ type servingPath struct {
 	runner     operations.Runner
 	admission  servingAdmission
 	fencing    *fencing.Standby
-	stateEpoch func(context.Context) int64
+	stateEpoch func(context.Context) (int64, bool)
 }
 
 // newCoordinator is the coordinator run serves with. It takes the servingPath whole, so the plain runner and the plain
@@ -58,7 +58,7 @@ func newCoordinator(serving servingPath, authorizer operations.Authorizer, route
 		coordinator.RequireFencing(serving.fencing)
 	}
 	releaseStandby, releaseEpochs := releaseLeaseFor(serving.fencing, serving.stateEpoch)
-	coordinator.SetReleaseLease(releaseStandby, releaseEpochs)
+	coordinator.SetReleaseLeaseReader(releaseStandby, releaseEpochs)
 	return coordinator, nil
 }
 

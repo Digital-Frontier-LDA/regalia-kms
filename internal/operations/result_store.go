@@ -221,9 +221,9 @@ type releaseAuditDetail struct {
 	LiveStateEpoch     int64  `json:"live_state_epoch"`
 }
 
-func (coordinator *Coordinator) currentReleaseEpochs(ctx context.Context) (uint64, int64) {
+func (coordinator *Coordinator) currentReleaseEpochs(ctx context.Context) (uint64, int64, bool) {
 	if coordinator.releaseEpochs == nil {
-		return 0, 0
+		return 0, 0, true
 	}
 	return coordinator.releaseEpochs(ctx)
 }
@@ -299,10 +299,15 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 			return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 	}
-	liveFence, liveState := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
+	liveFence, liveState, liveAdmitted := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
 	if ctx.Err() != nil {
 		zero(entry.Result)
 		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, false, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !liveAdmitted {
+		zero(entry.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, false, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if entry.FencingEpoch != liveFence || entry.StateEpoch != liveState ||
@@ -397,10 +402,15 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	if err := coordinator.checkFinalReadiness(ctx, request, route, started, policyRequest.VerifiedApprovers, coordinator.releaseStandby, prepared.Result); err != nil {
 		return api.Result{}, true, err
 	}
-	postFence, postState := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
+	postFence, postState, postAdmitted := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
 	if ctx.Err() != nil {
 		zero(prepared.Result)
 		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !postAdmitted {
+		zero(prepared.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if prepared.FencingEpoch != postFence || prepared.StateEpoch != postState ||

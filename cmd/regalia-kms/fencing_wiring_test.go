@@ -225,7 +225,7 @@ func TestReleaseLeaseWiringBindsStandbyAndEpochSources(t *testing.T) {
 					return true
 				}
 				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if ok && sel.Sel.Name == "SetReleaseLease" {
+				if ok && sel.Sel.Name == "SetReleaseLeaseReader" {
 					callers = append(callers, function.Name.Name)
 				}
 				return true
@@ -233,9 +233,12 @@ func TestReleaseLeaseWiringBindsStandbyAndEpochSources(t *testing.T) {
 		}
 	}
 	if len(callers) != 1 || callers[0] != "newCoordinator" {
-		t.Fatalf("SetReleaseLease callers = %v, want [newCoordinator]", callers)
+		t.Fatalf("SetReleaseLeaseReader callers = %v, want [newCoordinator]", callers)
 	}
 
+	if got := stateEpochReaderFor(nil); got != nil {
+		t.Fatal("stateEpochReaderFor(nil) returned a non-nil reader")
+	}
 	if got := stateEpochSourceFor(nil); got != nil {
 		t.Fatal("stateEpochSourceFor(nil) returned a non-nil source")
 	}
@@ -251,48 +254,67 @@ func TestReleaseLeaseWiringBindsStandbyAndEpochSources(t *testing.T) {
 	}
 	ctx := context.Background()
 	stateEpoch := int64(7)
-	releaseStandby, releaseEpochs := releaseLeaseFor(standby, func(context.Context) int64 { return stateEpoch })
+	stateAdmitted := true
+	releaseStandby, releaseEpochs := releaseLeaseFor(standby, func(context.Context) (int64, bool) {
+		return stateEpoch, stateAdmitted
+	})
 	if releaseStandby == nil {
 		t.Fatal("fenced releaseLeaseFor returned a nil standby gate")
 	}
 	if releaseStandby.Ready(ctx) {
 		t.Fatal("release standby reported ready without a lease")
 	}
-	if fence, state := releaseEpochs(ctx); fence != 0 || state != 7 {
-		t.Fatalf("without lease releaseEpochs = (%d, %d), want (0, 7)", fence, state)
+	if fence, state, ok := releaseEpochs(ctx); ok {
+		t.Fatalf("without lease releaseEpochs = (%d, %d, %t), want ok=false", fence, state, ok)
 	}
 
 	writeSiteLease(t, leasePath, private, "sitea", digest, 9, time.Now().Add(-time.Minute), time.Now().Add(5*time.Minute))
 	if !releaseStandby.Ready(ctx) {
 		t.Fatal("granted lease did not make release standby ready")
 	}
-	if fence, state := releaseEpochs(ctx); fence != 9 || state != 7 {
-		t.Fatalf("at epoch 9 releaseEpochs = (%d, %d), want (9, 7)", fence, state)
+	if fence, state, ok := releaseEpochs(ctx); !ok || fence != 9 || state != 7 {
+		t.Fatalf("at epoch 9 releaseEpochs = (%d, %d, %t), want (9, 7, true)", fence, state, ok)
+	}
+
+	stateEpoch, stateAdmitted = 0, false
+	if fence, state, ok := releaseEpochs(ctx); ok {
+		t.Fatalf("with unadmitted state releaseEpochs = (%d, %d, %t), want ok=false", fence, state, ok)
 	}
 
 	writeSiteLease(t, leasePath, private, "sitea", digest, 10, time.Now().Add(-time.Minute), time.Now().Add(5*time.Minute))
-	stateEpoch = 8
+	stateEpoch, stateAdmitted = 8, true
 	if !releaseStandby.Ready(ctx) {
 		t.Fatal("promoted lease did not keep release standby ready")
 	}
-	if fence, state := releaseEpochs(ctx); fence != 10 || state != 8 {
-		t.Fatalf("after promotion releaseEpochs = (%d, %d), want (10, 8)", fence, state)
+	if fence, state, ok := releaseEpochs(ctx); !ok || fence != 10 || state != 8 {
+		t.Fatalf("after promotion releaseEpochs = (%d, %d, %t), want (10, 8, true)", fence, state, ok)
 	}
 
-	unfencedStandby, unfencedEpochs := releaseLeaseFor(nil, func(context.Context) int64 { return stateEpoch })
+	unfencedStandby, unfencedEpochs := releaseLeaseFor(nil, func(context.Context) (int64, bool) {
+		return stateEpoch, stateAdmitted
+	})
 	if unfencedStandby != nil {
 		t.Fatalf("unfenced releaseLeaseFor returned non-nil standby %#v", unfencedStandby)
 	}
-	if fence, state := unfencedEpochs(ctx); fence != 0 || state != 8 {
-		t.Fatalf("unfenced releaseEpochs = (%d, %d), want (0, 8)", fence, state)
+	stateEpoch, stateAdmitted = 0, true
+	if fence, state, ok := unfencedEpochs(ctx); !ok || fence != 0 || state != 0 {
+		t.Fatalf("unfenced admitted zero-epoch releaseEpochs = (%d, %d, %t), want (0, 0, true)", fence, state, ok)
+	}
+	stateEpoch, stateAdmitted = 8, true
+	if fence, state, ok := unfencedEpochs(ctx); !ok || fence != 0 || state != 8 {
+		t.Fatalf("unfenced releaseEpochs = (%d, %d, %t), want (0, 8, true)", fence, state, ok)
+	}
+	stateEpoch, stateAdmitted = 0, false
+	if fence, state, ok := unfencedEpochs(ctx); ok {
+		t.Fatalf("unfenced unadmitted releaseEpochs = (%d, %d, %t), want ok=false", fence, state, ok)
 	}
 
 	nilStandby, nilEpochs := releaseLeaseFor(nil, nil)
 	if nilStandby != nil {
 		t.Fatalf("nil-sources releaseLeaseFor returned non-nil standby %#v", nilStandby)
 	}
-	if fence, state := nilEpochs(ctx); fence != 0 || state != 0 {
-		t.Fatalf("nil-sources releaseEpochs = (%d, %d), want (0, 0)", fence, state)
+	if fence, state, ok := nilEpochs(ctx); !ok || fence != 0 || state != 0 {
+		t.Fatalf("nil-sources releaseEpochs = (%d, %d, %t), want (0, 0, true)", fence, state, ok)
 	}
 }
 
