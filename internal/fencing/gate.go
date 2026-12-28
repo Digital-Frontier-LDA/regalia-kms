@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -58,8 +59,16 @@ type Gate struct {
 	now            func() time.Time
 	maxEpoch       uint64
 	lastHash       string
-	lastHeld       bool
-	checkedAt      time.Time
+	// pendingEpoch and pendingHash name the head an earlier evaluation
+	// appended to the journal but could not make durable: the record was
+	// written, the sync failed. While a head is pending the gate serves
+	// nothing; it is adopted only when a sync retry succeeds and the
+	// journal's final record proves to be exactly that head. A restart does
+	// not inherit it: a new process re-reads the journal as it does today.
+	pendingEpoch uint64
+	pendingHash  string
+	lastHeld     bool
+	checkedAt    time.Time
 }
 
 func Open(leasePath, statePath, site, registryDigest string, publicKey ed25519.PublicKey, now func() time.Time) (*Gate, error) {
@@ -113,8 +122,17 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
-	if err := gate.reconcileJournalLocked(); err != nil {
-		return false
+	if gate.pendingHash != "" {
+		// An earlier evaluation wrote a new head to the journal but its sync
+		// failed. Nothing is served while the record is pending: the record
+		// may be durable or it may be lost with the unsynced page, and only
+		// the retry below can tell. A failed retry keeps the pending head in
+		// place — the gate neither adopts the record nor falls back to
+		// serving the older epoch on the strength of memory.
+		if !gate.retryPendingAppendLocked() {
+			return false
+		}
+		gate.pendingEpoch, gate.pendingHash = 0, ""
 	}
 	lease, err := readLease(gate.leasePath)
 	if err != nil || lease.Site != gate.site || lease.RegistryDigest != gate.registryDigest || lease.Epoch < gate.maxEpoch {
@@ -132,6 +150,13 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 	if lease.Epoch > gate.maxEpoch {
 		hash, err := appendEpoch(gate.statePath, gate.lastHash, lease.Epoch)
 		if err != nil {
+			if errors.Is(err, errAmbiguousAppend) {
+				// The record reached the journal; its durability is unproven.
+				// Hold it as pending so a later evaluation proves it instead
+				// of re-appending a second copy, and refuse meanwhile instead
+				// of serving the older head memory still carries.
+				gate.pendingEpoch, gate.pendingHash = lease.Epoch, hash
+			}
 			return false
 		}
 		gate.maxEpoch, gate.lastHash = lease.Epoch, hash
@@ -139,30 +164,109 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 	return true
 }
 
-// reconcileJournalLocked re-verifies the epoch journal and aligns the gate's
-// in-memory high-water mark with it. Every evaluation starts here, so every
-// decision — including the refusal of a lease below the high-water mark —
-// rests on the verified journal rather than on memory alone. An ambiguous
-// append (the record written, the sync failed) leaves the journal ahead of
-// memory; without this re-read the gate would keep refusing leases the
-// journal already carries, or worse, serve a stale lease below an epoch it
-// has already recorded. A journal that verifies ahead of memory is adopted:
-// its records are this gate's own, written under the same lock. A journal
-// that cannot be read, or that verifies behind memory, refuses: the gate
-// would then be claiming an epoch it cannot prove.
-func (gate *Gate) reconcileJournalLocked() error {
-	durable, head, err := verifyEpochJournal(gate.statePath)
+// retryPendingAppendLocked retries the sync of the pending append — the record
+// that reached the journal while its sync failed — and adopts it as the trusted
+// head only when the sync now succeeds and the journal's final record is exactly
+// that record, chained from the head the gate trusted when it appended. The open
+// is the same safe open as everywhere else (non-blocking, symlinks refused,
+// regular file only), the sync covers the file and its directory, and the read
+// is bounded to the final line: a steady-state evaluation never pays for a full
+// scan, and a recovery read never has to.
+//
+// Every other outcome refuses and leaves the pending head in place: the file
+// will not open, the sync still fails, the final record is gone (the unsynced
+// tail was lost), or it is a different record — including a self-consistent
+// replacement chain that does not chain from the trusted head. A tail below the
+// trusted epoch is refused the same way: a lost record is not a reason to serve
+// the older epoch.
+func (gate *Gate) retryPendingAppendLocked() bool {
+	noteEpochJournalRead()
+	descriptor, err := unix.Open(gate.statePath, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) || gate.maxEpoch != 0 {
-			return err
+		return false
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(descriptor, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o077 != 0 {
+		_ = unix.Close(descriptor)
+		return false
+	}
+	file := os.NewFile(uintptr(descriptor), gate.statePath)
+	defer file.Close()
+	if err := syncEpochJournal(file); err != nil {
+		return false
+	}
+	directory, err := os.Open(filepath.Dir(gate.statePath))
+	if err != nil {
+		return false
+	}
+	syncErr := directory.Sync()
+	_ = directory.Close()
+	if syncErr != nil {
+		return false
+	}
+	tail, ok := journalTailRecord(file, stat.Size)
+	if !ok {
+		return false
+	}
+	if tail.Epoch < gate.maxEpoch || tail.Epoch != gate.pendingEpoch || tail.PreviousHash != gate.lastHash || tail.Hash != gate.pendingHash || tail.Hash != epochHash(tail) {
+		return false
+	}
+	gate.maxEpoch, gate.lastHash = tail.Epoch, tail.Hash
+	return true
+}
+
+// journalTailBytes bounds the recovery read: a journal record is one small JSON
+// line, so the final record of a live journal always fits in the bound. A final
+// line longer than the bound cannot be verified without an unbounded read and is
+// refused.
+const journalTailBytes = 64 << 10
+
+// journalTailRecord reads only the final line of an open journal and decodes it
+// with the same strictness as the full scan — unknown fields refused, no second
+// value allowed. It reports ok=false for an empty journal, a file that ends
+// mid-record (a torn write), a final line longer than the bound, and a line that
+// is not exactly one epoch record.
+func journalTailRecord(file *os.File, size int64) (epochRecord, bool) {
+	if size <= 0 {
+		return epochRecord{}, false
+	}
+	bound := int64(journalTailBytes)
+	if size < bound {
+		bound = size
+	}
+	if _, err := file.Seek(-bound, io.SeekEnd); err != nil {
+		return epochRecord{}, false
+	}
+	buffer := make([]byte, bound)
+	if _, err := io.ReadFull(file, buffer); err != nil {
+		return epochRecord{}, false
+	}
+	if buffer[len(buffer)-1] != '\n' {
+		return epochRecord{}, false
+	}
+	start := 0
+	lineStartsInWindow := false
+	for i := len(buffer) - 2; i >= 0; i-- {
+		if buffer[i] == '\n' {
+			start = i + 1
+			lineStartsInWindow = true
+			break
 		}
-		durable, head = 0, genesisHash
 	}
-	if durable < gate.maxEpoch {
-		return errors.New("fencing journal behind in-memory epoch")
+	if !lineStartsInWindow && size > bound {
+		return epochRecord{}, false
 	}
-	gate.maxEpoch, gate.lastHash = durable, head
-	return nil
+	decoder := json.NewDecoder(bytes.NewReader(buffer[start : len(buffer)-1]))
+	decoder.DisallowUnknownFields()
+	var record epochRecord
+	if decoder.Decode(&record) != nil {
+		return epochRecord{}, false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return epochRecord{}, false
+	}
+	return record, true
 }
 
 func readLease(path string) (leaseDocument, error) {
@@ -225,9 +329,10 @@ const genesisHash = "sha256:0000000000000000000000000000000000000000000000000000
 // but the sync reported an error. In production it is simply os.File.Sync.
 var syncEpochJournal = func(file *os.File) error { return file.Sync() }
 
-// epochJournalReadHook fires each time the gate reads its epoch journal —
-// today only the full verify, at open. A test sets it to count reads and
-// prove that an evaluation in steady state performs no journal read at all.
+// epochJournalReadHook fires each time the gate reads its epoch journal — the
+// full verify at open, and the bounded recovery read of a pending append. A
+// test sets it to count reads and prove that an evaluation in steady state
+// performs no journal read at all.
 var epochJournalReadHook func()
 
 // noteEpochJournalRead fires the hook. It exists so the call sites read as
@@ -237,6 +342,13 @@ func noteEpochJournalRead() {
 		epochJournalReadHook()
 	}
 }
+
+// errAmbiguousAppend reports that the record was written to the journal but
+// its sync failed: the record may be durable, or it may be lost with the
+// unsynced page. The hash of the written record is returned alongside the
+// error, because the caller must be able to name the record it is waiting to
+// prove.
+var errAmbiguousAppend = errors.New("fencing journal record written, sync failed")
 
 func appendEpoch(path, previous string, epoch uint64) (string, error) {
 	record := epochRecord{Epoch: epoch, PreviousHash: previous}
@@ -275,7 +387,7 @@ func appendEpoch(path, previous string, epoch uint64) (string, error) {
 		return "", errors.New("append fencing journal")
 	}
 	if err := syncEpochJournal(file); err != nil {
-		return "", errors.New("sync fencing journal")
+		return record.Hash, fmt.Errorf("%w: %w", errAmbiguousAppend, err)
 	}
 	return record.Hash, nil
 }
@@ -284,8 +396,8 @@ func verifyEpochJournal(path string) (uint64, string, error) {
 	noteEpochJournalRead()
 	// The same open as the lease: non-blocking and refusing symlinks, so a
 	// FIFO or link planted at the journal path refuses instead of wedging
-	// the callers — Open, VerifyEpochs and the gate's per-evaluation
-	// reconcile all run this while the gate lock is held.
+	// the callers. The gate runs it once, at Open, while its lock is held;
+	// VerifyEpochs runs it for the tooling.
 	descriptor, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, "", err
