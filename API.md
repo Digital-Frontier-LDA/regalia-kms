@@ -219,10 +219,10 @@ retry**, while `BACKEND_UNAVAILABLE`, `DEPENDENCY_UNAVAILABLE`, `RESOURCE_EXHAUS
 `DEADLINE_EXCEEDED` may. A client that retries the first pair is retrying something that cannot
 change.
 
-**Retry with a new nonce.** Once policy has allowed a request its nonce is consumed, and it stays
-consumed even if the hardware result was indeterminate (`POLICY.md`); the same nonce sent again is
-then answered `CONFLICT`. A retry after `BACKEND_UNAVAILABLE` or `DEADLINE_EXCEEDED` is therefore a
-new request, and may repeat an operation the token already performed.
+**Retry the identical request first.** Once policy has allowed a request its nonce is consumed, even
+if the result was indeterminate (`POLICY.md`). After `BACKEND_UNAVAILABLE`, `DEADLINE_EXCEEDED` or
+`RESULT_NOT_YET_ACKNOWLEDGED`, re-send exactly the same request (same nonce, payload and expiry): a
+stored result comes back. `CONFLICT` means none is held; a new nonce is a new request and may repeat the operation.
 
 **An approval-gated request is pinned to one node** (#432). Its approvals name the node that signs
 (`context.signer`, the binding's seventh record), so retrying it on another node after a failover
