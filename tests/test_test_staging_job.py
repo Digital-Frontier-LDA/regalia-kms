@@ -457,13 +457,13 @@ class TestStagingImageJob(unittest.TestCase):
             and "deploy/baremetal/image/build-rootfs.sh" in line
             and "368" in line
             and "420" in line
-            and "no image-signing key exists in CI" in line
+            and "this job holds no signing key of any kind" in line
         ]
         self.assertEqual(
             len(hostkey_lines),
             1,
             "%s comment block must state on one line that openssh-server creates temporary SSH host keys "
-            "deleted by build-rootfs.sh (lines 368 and 420) and that no image-signing key exists in CI (got %r)"
+            "deleted by build-rootfs.sh (lines 368 and 420) and that this job holds no signing key of any kind (got %r)"
             % (JOB, comment_lines),
         )
         builder_lines = (ROOT / "deploy" / "baremetal" / "image" / "build-rootfs.sh").read_text(encoding="utf-8").splitlines()
