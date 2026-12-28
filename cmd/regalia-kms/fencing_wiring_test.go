@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,9 +20,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/admission"
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/config"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/fencing"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/operations"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/opstate"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 )
 
 type passthroughRunner struct{ ran bool }
@@ -194,6 +201,124 @@ func TestEpochSourceNamesTheHeldLeaseAndZeroOtherwise(t *testing.T) {
 	}
 }
 
+func TestReleaseLeaseWiringBindsStandbyAndEpochSources(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callers []string
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, declaration := range parsed.Decls {
+			function, ok := declaration.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if ok && sel.Sel.Name == "SetReleaseLeaseReader" {
+					callers = append(callers, function.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	if len(callers) != 1 || callers[0] != "newCoordinator" {
+		t.Fatalf("SetReleaseLeaseReader callers = %v, want [newCoordinator]", callers)
+	}
+
+	if got := stateEpochReaderFor(nil); got != nil {
+		t.Fatal("stateEpochReaderFor(nil) returned a non-nil reader")
+	}
+	if got := stateEpochSourceFor(nil); got != nil {
+		t.Fatal("stateEpochSourceFor(nil) returned a non-nil source")
+	}
+
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := t.TempDir()
+	leasePath := filepath.Join(directory, "lease.json")
+	statePath := filepath.Join(directory, "epochs.jsonl")
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	standby, err := fencing.NewStandby(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	stateEpoch := int64(7)
+	stateAdmitted := true
+	releaseStandby, releaseEpochs := releaseLeaseFor(standby, func(context.Context) (int64, bool) {
+		return stateEpoch, stateAdmitted
+	})
+	if releaseStandby == nil {
+		t.Fatal("fenced releaseLeaseFor returned a nil standby gate")
+	}
+	if releaseStandby.Ready(ctx) {
+		t.Fatal("release standby reported ready without a lease")
+	}
+	if fence, state, ok := releaseEpochs(ctx); ok {
+		t.Fatalf("without lease releaseEpochs = (%d, %d, %t), want ok=false", fence, state, ok)
+	}
+
+	writeSiteLease(t, leasePath, private, "sitea", digest, 9, time.Now().Add(-time.Minute), time.Now().Add(5*time.Minute))
+	if !releaseStandby.Ready(ctx) {
+		t.Fatal("granted lease did not make release standby ready")
+	}
+	if fence, state, ok := releaseEpochs(ctx); !ok || fence != 9 || state != 7 {
+		t.Fatalf("at epoch 9 releaseEpochs = (%d, %d, %t), want (9, 7, true)", fence, state, ok)
+	}
+
+	stateEpoch, stateAdmitted = 0, false
+	if fence, state, ok := releaseEpochs(ctx); ok {
+		t.Fatalf("with unadmitted state releaseEpochs = (%d, %d, %t), want ok=false", fence, state, ok)
+	}
+
+	writeSiteLease(t, leasePath, private, "sitea", digest, 10, time.Now().Add(-time.Minute), time.Now().Add(5*time.Minute))
+	stateEpoch, stateAdmitted = 8, true
+	if !releaseStandby.Ready(ctx) {
+		t.Fatal("promoted lease did not keep release standby ready")
+	}
+	if fence, state, ok := releaseEpochs(ctx); !ok || fence != 10 || state != 8 {
+		t.Fatalf("after promotion releaseEpochs = (%d, %d, %t), want (10, 8, true)", fence, state, ok)
+	}
+
+	unfencedStandby, unfencedEpochs := releaseLeaseFor(nil, func(context.Context) (int64, bool) {
+		return stateEpoch, stateAdmitted
+	})
+	if unfencedStandby != nil {
+		t.Fatalf("unfenced releaseLeaseFor returned non-nil standby %#v", unfencedStandby)
+	}
+	stateEpoch, stateAdmitted = 0, true
+	if fence, state, ok := unfencedEpochs(ctx); !ok || fence != 0 || state != 0 {
+		t.Fatalf("unfenced admitted zero-epoch releaseEpochs = (%d, %d, %t), want (0, 0, true)", fence, state, ok)
+	}
+	stateEpoch, stateAdmitted = 8, true
+	if fence, state, ok := unfencedEpochs(ctx); !ok || fence != 0 || state != 8 {
+		t.Fatalf("unfenced releaseEpochs = (%d, %d, %t), want (0, 8, true)", fence, state, ok)
+	}
+	stateEpoch, stateAdmitted = 0, false
+	if fence, state, ok := unfencedEpochs(ctx); ok {
+		t.Fatalf("unfenced unadmitted releaseEpochs = (%d, %d, %t), want ok=false", fence, state, ok)
+	}
+
+	nilStandby, nilEpochs := releaseLeaseFor(nil, nil)
+	if nilStandby != nil {
+		t.Fatalf("nil-sources releaseLeaseFor returned non-nil standby %#v", nilStandby)
+	}
+	if fence, state, ok := nilEpochs(ctx); !ok || fence != 0 || state != 0 {
+		t.Fatalf("nil-sources releaseEpochs = (%d, %d, %t), want (0, 0, true)", fence, state, ok)
+	}
+}
+
 // THE COORDINATOR'S FINAL READINESS CHECK ASKS THE SAME LEASE THE RUNNER ASKS. fenceServing passes
 // the standby into the serving path, and newCoordinator gives it to the coordinator: a site that
 // holds the lease through the operation and no longer holds it when the success record is
@@ -329,5 +454,494 @@ func TestFenceServingIsWiredWhereRunServes(t *testing.T) {
 		if got := strings.Join(in, ", "); got != want {
 			t.Errorf("%s is used in %q, want only in %q", what, got, want)
 		}
+	}
+}
+
+type acceptingAuditSink struct{}
+
+func (acceptingAuditSink) Send(context.Context, audit.Event) error { return nil }
+func (acceptingAuditSink) Ready(context.Context) bool              { return true }
+
+// TestNewCoordinatorWiresReleaseLeaseThroughServingPath exercises the daemon's
+// release-lease wiring end to end through fenceRunner, gateOnState, fenceServing,
+// and newCoordinator with no test-side call to SetReleaseLease.
+func TestNewCoordinatorWiresReleaseLeaseThroughServingPath(t *testing.T) {
+	baseDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+		baseDir = resolved
+	}
+	if err := os.Chmod(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fencingDir := filepath.Join(baseDir, "fencing")
+	admissionDir := filepath.Join(baseDir, "admission")
+	stateDir := filepath.Join(baseDir, "state")
+	for _, spec := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{fencingDir, 0o700},
+		{admissionDir, 0o755},
+		{stateDir, 0o700},
+	} {
+		if err := os.Mkdir(spec.path, spec.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(spec.path, spec.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leasePath := filepath.Join(fencingDir, "lease.json")
+	fencingStatePath := filepath.Join(fencingDir, "epochs.jsonl")
+	keyPath := filepath.Join(fencingDir, "fencing.pub")
+	if err := os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(public)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	now := time.Now().UTC()
+	writeSiteLease(t, leasePath, private, "sitea", digest, 9, now.Add(-time.Minute), now.Add(5*time.Minute))
+
+	settings := config.Config{
+		Site:                 "sitea",
+		FencingLeasePath:     leasePath,
+		FencingStatePath:     fencingStatePath,
+		FencingPublicKeyPath: keyPath,
+	}
+	ctx := context.Background()
+	fencedRunner, standby, err := fenceRunner(settings, digest, &passthroughRunner{})
+	if err != nil {
+		t.Fatalf("fenceRunner: %v", err)
+	}
+	if standby == nil || !standby.Ready(ctx) {
+		t.Fatal("fenced standby did not become ready at epoch 9")
+	}
+
+	sessionPath := filepath.Join(admissionDir, "boot-session")
+	admissionPath := filepath.Join(admissionDir, "admission.json")
+	if err := os.WriteFile(sessionPath, []byte(strings.Repeat("5e", 32)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sessionPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	me := uint32(os.Getuid())
+	admissionGate, err := admission.Open(admission.Options{
+		Path:            admissionPath,
+		NodeID:          "a",
+		SessionPath:     sessionPath,
+		OwnerUID:        me,
+		SessionOwnerUID: me,
+	})
+	if err != nil {
+		t.Fatalf("admission.Open: %v", err)
+	}
+	sessionKey, err := opstate.NewSessionKey(gateTestBoot, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowBoot, err := opstate.KernelBoottime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	admNow, err := admission.Boottime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootID, err := admission.KernelBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	admissionDoc, err := json.Marshal(map[string]any{
+		"schema":                  admission.Schema,
+		"node_id":                 "a",
+		"session_id":              strings.Repeat("5e", 32),
+		"boot_id":                 bootID,
+		"epoch":                   1,
+		"manifest_digest":         strings.Repeat("d1", 32),
+		"hsm_serials":             "DENK0404144",
+		"lease_issued_at":         "2026-10-06T12:21:00Z",
+		"requested_boottime_ms":   admNow,
+		"cluster_id":              "62ff5b5c1a2e3d4f",
+		"state_epoch":             3,
+		"state_revision":          4800,
+		"session_key":             sessionKey.Hex(),
+		"serve_until_boottime_ms": admNow + 25_000,
+		"mode":                    "lease",
+		"reason":                  "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(admissionPath, admissionDoc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(admissionPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state := &fixedState{opstate.Snapshot{
+		ClusterID:   gateTestCluster,
+		Revision:    4800,
+		ConfirmedAt: nowBoot,
+		Live:        true,
+		StateEpoch:  3,
+	}}
+
+	policyState, err := policy.OpenFileState(filepath.Join(stateDir, "policy.journal"))
+	if err != nil {
+		t.Fatalf("OpenFileState: %v", err)
+	}
+	t.Cleanup(func() { _ = policyState.Close() })
+	rule := policy.Policy{
+		ID:              "sops",
+		ObjectID:        "production-sops",
+		Purpose:         "sops-data-key",
+		Environment:     "production",
+		Operation:       "sign",
+		Algorithm:       "rsa2048",
+		ContentTypes:    []string{"application/octet-stream"},
+		MaxPayloadBytes: 10000,
+		MaxFuture:       time.Minute,
+	}
+	policyEngine, err := policy.New([]policy.Policy{rule}, policyState, time.Now)
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
+	policyEngine.SetEpochSource(epochSourceFor(standby))
+	policyEngine.SetStateEpochSource(stateEpochSourceFor(admissionGate))
+
+	recorder, err := audit.Open(filepath.Join(stateDir, "audit.journal"), acceptingAuditSink{})
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = recorder.Close() })
+
+	stateLog := &bytes.Buffer{}
+	serving, err := gateOnState(admissionGate, state, sessionKey, admission.NewRunner(admissionGate, fencedRunner), slog.New(slog.NewTextHandler(stateLog, nil)))
+	if err != nil {
+		t.Fatalf("gateOnState: %v", err)
+	}
+	serving = fenceServing(serving, standby)
+	if status := admissionGate.Check(ctx); !status.Admitted {
+		t.Fatalf("admissionGate not admitted: %+v", status)
+	}
+	if !serving.admission.Ready(ctx) {
+		t.Fatalf("serving admission not ready: %s", stateLog.String())
+	}
+
+	token := &oneToken{}
+	coordinator, err := newCoordinator(serving, allowAll{}, oneRoute{}, policyEngine, recorder, token, "sha256:policy", nil, true)
+	if err != nil {
+		t.Fatalf("newCoordinator: %v", err)
+	}
+	coordinator.SetPolicyHead(policyState.Head)
+	coordinator.SetResultStore(policyState)
+
+	original := api.Request{
+		RequestID:   "018f0000-0000-7000-8000-000000000001",
+		Principal:   "spiffe://regalia/workload/sops-prod",
+		ObjectID:    "production-sops",
+		Operation:   "sign",
+		ContentType: "application/octet-stream",
+		Context: api.OperationContext{
+			Environment: "production",
+			Purpose:     "sops-data-key",
+			ExpiresAt:   time.Now().UTC().Add(30 * time.Second),
+			Nonce:       "018f0000000070008000000000000001",
+		},
+		Data: []byte("payload-to-sign"),
+	}
+	first, err := coordinator.Execute(ctx, original)
+	if err != nil || string(first.Data) != "data-key" || token.used != 1 {
+		t.Fatalf("initial Execute = %#v, %v (%#v) (token.used=%d, stateLog=%s), want data-key and 1 token use", first, err, err, token.used, stateLog.String())
+	}
+
+	retry := original
+	retry.RequestID = "018f0000-0000-7000-8000-000000000002"
+	released, err := coordinator.Execute(ctx, retry)
+	if err != nil || string(released.Data) != "data-key" || token.used != 1 {
+		t.Fatalf("release at held epoch 9 = %#v, %v (token.used=%d), want data-key and 1 token use", released, err, token.used)
+	}
+
+	now = time.Now().UTC()
+	writeSiteLease(t, leasePath, private, "sitea", digest, 10, now.Add(-time.Minute), now.Add(5*time.Minute))
+	retry.RequestID = "018f0000-0000-7000-8000-000000000003"
+	moved, err := coordinator.Execute(ctx, retry)
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "DENIED" || failure.Status != http.StatusForbidden || failure.Retryable {
+		t.Fatalf("release after lease moved to epoch 10 = %#v, %v, want non-retryable 403 DENIED", moved, err)
+	}
+	if moved.Data != nil || token.used != 1 {
+		t.Fatalf("release after epoch move returned data=%q token.used=%d, want nil and 1", moved.Data, token.used)
+	}
+
+	if err := os.Remove(leasePath); err != nil {
+		t.Fatal(err)
+	}
+	retry.RequestID = "018f0000-0000-7000-8000-000000000004"
+	removed, err := coordinator.Execute(ctx, retry)
+	failure = nil
+	if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
+		t.Fatalf("release after lease removal = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", removed, err)
+	}
+	if removed.Data != nil || token.used != 1 {
+		t.Fatalf("release after lease removal returned data=%q token.used=%d, want nil and 1", removed.Data, token.used)
+	}
+}
+
+type afterReadyAdmission struct {
+	servingAdmission
+	calls      int
+	afterReady func(call int, ready bool)
+}
+
+func (a *afterReadyAdmission) Ready(ctx context.Context) bool {
+	a.calls++
+	ready := a.servingAdmission.Ready(ctx)
+	if a.afterReady != nil {
+		a.afterReady(a.calls, ready)
+	}
+	return ready
+}
+
+type observingAuditRecorder struct {
+	*audit.Recorder
+	onRecord func(audit.Draft)
+}
+
+func (a *observingAuditRecorder) Record(ctx context.Context, draft audit.Draft, remote bool) error {
+	if a.onRecord != nil {
+		a.onRecord(draft)
+	}
+	return a.Recorder.Record(ctx, draft, remote)
+}
+
+type capturingResultStore struct {
+	*policy.FileState
+	stored   []policy.ResultStoreEntry
+	prepared [][]byte
+}
+
+func (s *capturingResultStore) StoreResult(ctx context.Context, entry policy.ResultStoreEntry) error {
+	if err := s.FileState.StoreResult(ctx, entry); err != nil {
+		return err
+	}
+	s.stored = append(s.stored, entry)
+	return nil
+}
+
+func (s *capturingResultStore) PrepareRelease(ctx context.Context, key policy.ResultStoreMarker) (policy.ResultStoreEntry, error) {
+	entry, err := s.FileState.PrepareRelease(ctx, key)
+	if err == nil {
+		s.prepared = append(s.prepared, entry.Result)
+	}
+	return entry, err
+}
+
+func allBytesZero(buf []byte) bool {
+	for _, b := range buf {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestReleaseRefusedWhenAdmissionLostBeforeFinalEpochReadAtZeroEpoch(t *testing.T) {
+	baseDir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+		baseDir = resolved
+	}
+	if err := os.Chmod(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	admissionDir := filepath.Join(baseDir, "admission")
+	stateDir := filepath.Join(baseDir, "state")
+	for _, spec := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{admissionDir, 0o755},
+		{stateDir, 0o700},
+	} {
+		if err := os.Mkdir(spec.path, spec.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(spec.path, spec.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sessionPath := filepath.Join(admissionDir, "boot-session")
+	admissionPath := filepath.Join(admissionDir, "admission.json")
+	if err := os.WriteFile(sessionPath, []byte(strings.Repeat("5e", 32)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sessionPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	admNow, err := admission.Boottime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootID, err := admission.KernelBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	admissionDoc, err := json.Marshal(map[string]any{
+		"schema":                  admission.Schema,
+		"node_id":                 "a",
+		"session_id":              strings.Repeat("5e", 32),
+		"boot_id":                 bootID,
+		"epoch":                   1,
+		"manifest_digest":         strings.Repeat("d1", 32),
+		"hsm_serials":             "DENK0404144",
+		"lease_issued_at":         "2026-10-06T12:21:00Z",
+		"requested_boottime_ms":   admNow,
+		"cluster_id":              "62ff5b5c1a2e3d4f",
+		"state_epoch":             0,
+		"state_revision":          4800,
+		"session_key":             strings.Repeat("ab", 32),
+		"serve_until_boottime_ms": admNow + 25_000,
+		"mode":                    "lease",
+		"reason":                  "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(admissionPath, admissionDoc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(admissionPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var coordinator *operations.Coordinator
+	me := uint32(os.Getuid())
+	admissionGate, err := admission.Open(admission.Options{
+		Path:            admissionPath,
+		NodeID:          "a",
+		SessionPath:     sessionPath,
+		OwnerUID:        me,
+		SessionOwnerUID: me,
+		OnTransition: func(status admission.Status) {
+			reportAdmission(context.Background(), "a", status, coordinator)
+		},
+	})
+	if err != nil {
+		t.Fatalf("admission.Open: %v", err)
+	}
+
+	policyState, err := policy.OpenFileState(filepath.Join(stateDir, "policy.journal"))
+	if err != nil {
+		t.Fatalf("OpenFileState: %v", err)
+	}
+	t.Cleanup(func() { _ = policyState.Close() })
+	rule := policy.Policy{
+		ID:              "sops",
+		ObjectID:        "production-sops",
+		Purpose:         "sops-data-key",
+		Environment:     "production",
+		Operation:       "sign",
+		Algorithm:       "rsa2048",
+		ContentTypes:    []string{"application/octet-stream"},
+		MaxPayloadBytes: 10000,
+		MaxFuture:       time.Minute,
+	}
+	policyEngine, err := policy.New([]policy.Policy{rule}, policyState, time.Now)
+	if err != nil {
+		t.Fatalf("policy.New: %v", err)
+	}
+	policyEngine.SetStateEpochSource(stateEpochSourceFor(admissionGate))
+
+	recorder, err := audit.Open(filepath.Join(stateDir, "audit.journal"), acceptingAuditSink{})
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = recorder.Close() })
+
+	ctx := context.Background()
+	stateLog := &bytes.Buffer{}
+	serving, err := gateOnState(admissionGate, nil, nil, admission.NewRunner(admissionGate, &passthroughRunner{}), slog.New(slog.NewTextHandler(stateLog, nil)))
+	if err != nil {
+		t.Fatalf("gateOnState: %v", err)
+	}
+	if status := admissionGate.Check(ctx); !status.Admitted {
+		t.Fatalf("admissionGate not admitted: %+v", status)
+	}
+	if !serving.admission.Ready(ctx) {
+		t.Fatalf("serving admission not ready: %s", stateLog.String())
+	}
+
+	admWrapper := &afterReadyAdmission{servingAdmission: serving.admission}
+	serving.admission = admWrapper
+	auditWrapper := &observingAuditRecorder{Recorder: recorder}
+	capturedStore := &capturingResultStore{FileState: policyState}
+	token := &oneToken{}
+	coordinator, err = newCoordinator(serving, allowAll{}, oneRoute{}, policyEngine, auditWrapper, token, "sha256:policy", nil, true)
+	if err != nil {
+		t.Fatalf("newCoordinator: %v", err)
+	}
+	coordinator.SetPolicyHead(policyState.Head)
+	coordinator.SetResultStore(capturedStore)
+
+	original := api.Request{
+		RequestID:   "018f0000-0000-7000-8000-000000000001",
+		Principal:   "spiffe://regalia/workload/sops-prod",
+		ObjectID:    "production-sops",
+		Operation:   "sign",
+		ContentType: "application/octet-stream",
+		Context: api.OperationContext{
+			Environment: "production",
+			Purpose:     "sops-data-key",
+			ExpiresAt:   time.Now().UTC().Add(30 * time.Second),
+			Nonce:       "018f0000000070008000000000000001",
+		},
+		Data: []byte("payload-to-sign"),
+	}
+	first, err := coordinator.Execute(ctx, original)
+	if err != nil || string(first.Data) != "data-key" || token.used != 1 {
+		t.Fatalf("initial Execute = %#v, %v (token.used=%d, stateLog=%s), want data-key and 1 token use", first, err, token.used, stateLog.String())
+	}
+	if len(capturedStore.stored) != 1 || capturedStore.stored[0].FencingEpoch != 0 || capturedStore.stored[0].StateEpoch != 0 {
+		t.Fatalf("stored entries = %#v, want one entry with epochs (0, 0)", capturedStore.stored)
+	}
+
+	admWrapper.calls = 0
+	admWrapper.afterReady = func(call int, ready bool) {
+		if call == 2 && ready {
+			_ = os.Remove(admissionPath)
+		}
+	}
+	var sawRefusal, zeroedBeforeRecord bool
+	auditWrapper.onRecord = func(draft audit.Draft) {
+		if draft.Operation == "sign" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
+			sawRefusal = true
+			zeroedBeforeRecord = len(capturedStore.prepared) == 1 && len(capturedStore.prepared[0]) > 0 && allBytesZero(capturedStore.prepared[0])
+		}
+	}
+
+	retry := original
+	retry.RequestID = "018f0000-0000-7000-8000-000000000002"
+	released, err := coordinator.Execute(ctx, retry)
+	if admWrapper.calls != 2 {
+		t.Fatalf("admission Ready calls = %d, want 2", admWrapper.calls)
+	}
+	var failure *api.Failure
+	if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
+		t.Fatalf("release after admission loss = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", released, err)
+	}
+	if len(released.Data) != 0 {
+		t.Fatalf("release after admission loss returned %d bytes, want 0", len(released.Data))
+	}
+	if token.used != 1 {
+		t.Fatalf("token.used = %d, want 1", token.used)
+	}
+	if !sawRefusal || !zeroedBeforeRecord {
+		t.Fatalf("sawRefusal = %t zeroedBeforeRecord = %t, want output zeroed before not-admitted refusal is recorded", sawRefusal, zeroedBeforeRecord)
 	}
 }

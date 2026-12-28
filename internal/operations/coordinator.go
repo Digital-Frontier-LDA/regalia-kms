@@ -106,6 +106,10 @@ type Coordinator struct {
 	// goroutines and the metrics handler reads.
 	droppedMu      sync.Mutex
 	droppedRecords map[string]uint64
+	// releaseStandby and releaseEpochs supply the live site-fencing standby
+	// gate and current (fencing, state) epochs for stored-result releases.
+	releaseStandby Admission
+	releaseEpochs  func(context.Context) (uint64, int64, bool)
 }
 
 // New constructs a Coordinator. It returns an error (not a panic) when any
@@ -454,6 +458,11 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			return api.Result{}, failure("INVALID_ARGUMENT", http.StatusBadRequest, false)
 		}
 	}
+	if policy.StorableResultOperation(request.Operation) {
+		if released, handled, releaseErr := coordinator.tryReleaseStoredResult(ctx, request, route, policyRequest, contentType, started); handled {
+			return released, releaseErr
+		}
+	}
 	decision := coordinator.policy.Evaluate(ctx, policyRequest)
 	if !decision.Allowed {
 		// RECORD WHICH RULE, NOT ONLY THAT POLICY SAID NO.
@@ -481,8 +490,31 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// fails at once; with one that is unreachable it fails at the first failed attempt or when the
 	// request ends, and the event stays queued and ships once the collector answers. The reservation
 	// policy just made stands either way.
-	if err := coordinator.record(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers); err != nil {
-		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	var authorization resultAuthorizationEvidence
+	if policy.StorableResultOperation(request.Operation) {
+		resultKey := policy.ResultStoreKey(releaseMatchKey(request, policyRequest, contentType))
+		authDetail, detailErr := marshalAuthorizedDetail(resultKey)
+		if detailErr != nil {
+			return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
+		}
+		if err := coordinator.recordWithDetail(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers, authDetail); err != nil {
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		authorization = resultAuthorizationEvidence{OriginalRequestID: request.RequestID}
+		if lookup, ok := coordinator.audit.(authorizedSequenceLookup); ok {
+			authorizedSequence, lookupErr := lookup.AuthorizedSequenceForResult(ctx, resultKey, request.RequestID)
+			if lookupErr != nil {
+				return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			}
+			if authorizedSequence > 0 {
+				authorization.AuthorizedSequence = authorizedSequence
+				authorization.AuthorizedAcknowledged = true
+			}
+		}
+	} else {
+		if err := coordinator.record(ctx, request, route, "allow", "authorized", started, true, policyRequest.VerifiedApprovers); err != nil {
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
 	}
 	// THE HANDOFF. The callback owns the output buffer from the token to its own last
 	// act, and the executor's timeout does not end its goroutine: a late run still
@@ -529,7 +561,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			// before the runner's check that the operation has finished, before the "success"
 			// record and before the response is written, so a refusal at any of those points
 			// finds the entry already durable.
-			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts, authorization); err != nil {
 				// A REFUSED COMMIT: the buffer is zeroed here, on the callback's own slice,
 				// in the goroutine that owns it — the write's own goroutine, where a zeroing
 				// from Execute would race it on the late run.
@@ -561,7 +593,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		if !chain {
 			// THE OUTPUT IS IN HAND, AND IT IS PERSISTED NOW: before the runner's check that the
 			// operation has finished, as the seal's result is above.
-			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
+			if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts, authorization); err != nil {
 				zero(output)
 				return err
 			}
@@ -592,7 +624,7 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			zero(output)
 			return err
 		}
-		if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts); err != nil {
+		if err := coordinator.storeVerifiedResult(operationCtx, request, policyRequest, decision, contentType, output, outputType, sealFacts, authorization); err != nil {
 			zero(output)
 			return err
 		}
@@ -669,9 +701,23 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 		coordinator.recordOrCount(ctx, request, route, "allow", "empty-output", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
-	if err := coordinator.record(ctx, request, route, "allow", "success", started, true, policyRequest.VerifiedApprovers); err != nil {
+	var successDetail []byte
+	if authorization.AuthorizedSequence > 0 {
+		var detailErr error
+		successDetail, detailErr = marshalSuccessDetail(authorization.AuthorizedSequence)
+		if detailErr != nil {
+			zero(output)
+			return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
+		}
+	}
+	if err := coordinator.recordWithDetail(ctx, request, route, "allow", "success", started, true, policyRequest.VerifiedApprovers, successDetail); err != nil {
 		zero(output)
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	operationID, err := drawOperationID()
+	if err != nil {
+		zero(output)
+		return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
 	// THE FINAL READINESS CHECK, AFTER THE SUCCESS RECORD IS ACKNOWLEDGED AND BEFORE THE OUTPUT IS HANDED BACK:
 	// IT ASKS EVERY SERVING GATE, THE RUNTIME ADMISSION AND THE SITE'S LEASE. A gate can answer not-ready
@@ -682,41 +728,50 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// the local checks so a client cancel cannot poison shared admission or fencing state.
 	// Re-check cancellation after each check returns true so a cancel during the check
 	// still withholds output.
+	if err := coordinator.checkFinalReadiness(ctx, request, route, started, policyRequest.VerifiedApprovers, coordinator.fencing, output); err != nil {
+		zero(output)
+		return api.Result{}, err
+	}
+	return api.Result{OperationID: operationID, ContentType: outputType, Data: output}, nil
+}
+
+// checkFinalReadiness runs the post-acknowledgement readiness and cancellation
+// checks shared by fresh executions and stored-result releases. It refuses an
+// already-cancelled request before consulting any gate, detaches cancellation
+// with context.WithoutCancel(ctx) when calling admission and leaseGate so a
+// client cancel cannot poison shared gate state, re-checks cancellation after
+// each gate returns true, and zeroes output before recording any refusal.
+func (coordinator *Coordinator) checkFinalReadiness(ctx context.Context, request api.Request, route registry.Route, started time.Time, approvers []string, leaseGate LeaseHolder, output []byte) error {
 	if ctx.Err() != nil {
 		zero(output)
-		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
-		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, approvers)
+		return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if coordinator.admission != nil {
 		if !coordinator.admission.Ready(context.WithoutCancel(ctx)) {
 			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 		if ctx.Err() != nil {
 			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 	}
-	if coordinator.fencing != nil {
-		if !coordinator.fencing.Ready(context.WithoutCancel(ctx)) {
+	if leaseGate != nil {
+		if !leaseGate.Ready(context.WithoutCancel(ctx)) {
 			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "fenced", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			coordinator.recordOrCount(ctx, request, route, "deny", "fenced", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 		if ctx.Err() != nil {
 			zero(output)
-			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
-			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, approvers)
+			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 	}
-	operationID, err := randomID()
-	if err != nil {
-		zero(output)
-		return api.Result{}, failure("INTERNAL", http.StatusInternalServerError, false)
-	}
-	return api.Result{OperationID: operationID, ContentType: outputType, Data: output}, nil
+	return nil
 }
 
 // approvers is the set the policy engine was actually given, passed in rather than
@@ -800,7 +855,34 @@ func (coordinator *Coordinator) SetResultStore(store ResultStore) {
 	coordinator.resultStore = store
 }
 
+// SetReleaseLease supplies the live site-fencing standby gate and current
+// (fencing, state) epochs for stored-result release checks.
+func (coordinator *Coordinator) SetReleaseLease(standby Admission, epochs func(context.Context) (uint64, int64)) {
+	coordinator.releaseStandby = standby
+	if epochs == nil {
+		coordinator.releaseEpochs = nil
+		return
+	}
+	coordinator.releaseEpochs = func(ctx context.Context) (uint64, int64, bool) {
+		fence, state := epochs(ctx)
+		return fence, state, true
+	}
+}
+
+// SetReleaseLeaseReader supplies the live site-fencing standby gate and an
+// admission-aware reader of the current (fencing, state) epochs for
+// stored-result release checks. Reporting ok=false refuses release even
+// when the stored epochs are zero.
+func (coordinator *Coordinator) SetReleaseLeaseReader(standby Admission, epochs func(context.Context) (uint64, int64, bool)) {
+	coordinator.releaseStandby = standby
+	coordinator.releaseEpochs = epochs
+}
+
 func (coordinator *Coordinator) record(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string) error {
+	return coordinator.recordWithDetail(ctx, request, route, decision, outcome, started, requireRemote, approvers, nil)
+}
+
+func (coordinator *Coordinator) recordWithDetail(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string, detail []byte) error {
 	draft := audit.Draft{
 		Timestamp: coordinator.now(), RequestID: request.RequestID, Principal: request.Principal,
 		Decision: decision, ObjectID: request.ObjectID, Purpose: request.Context.Purpose,
@@ -808,6 +890,7 @@ func (coordinator *Coordinator) record(ctx context.Context, request api.Request,
 		LatencyMilliseconds: max(coordinator.now().Sub(started).Milliseconds(), 0),
 		RegistryDigest:      coordinator.router.Digest(), PolicyDigest: coordinator.policyDigest,
 		RBACDigest: coordinator.authorizerDigest, VerifiedApprovers: approvers,
+		Detail: detail,
 	}
 	// The authorized record only: it is written after policy reserved, and acknowledged off-host
 	// before the card is touched. An empty journal (sequence 0) has no position to carry.

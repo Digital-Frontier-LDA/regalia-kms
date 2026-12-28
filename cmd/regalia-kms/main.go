@@ -465,6 +465,20 @@ func run() error {
 		// answers when an operator asks, and between asks nothing else is watching.
 		recorder.StartVerifier(ctx, audit.DefaultVerifyInterval)
 
+		stateEpochSource := stateEpochSourceFor(admissionGate)
+		if stateEpochSource != nil && policyEngine != nil {
+			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
+			// engine captures it at the read immediately before the reservation's
+			// commit, beside the fencing epoch, from this source — never read at the
+			// store's write, where a lease that lapsed mid-run would stamp zero and
+			// one that renewed would stamp the new epoch, both at the wrong moment
+			// for an entry that records the facts of the commit. The source reads
+			// the same lease facts the state gate judges — leaseFacts, the gate's
+			// own Check — and an unadmitted status carries no lease state: zero,
+			// the way a node without operational state stamps.
+			policyEngine.SetStateEpochSource(stateEpochSource)
+		}
+		serving.stateEpoch = stateEpochReaderFor(admissionGate)
 		coordinator, coordErr = newCoordinator(serving, rbacPolicy, keyRegistry, policyEngine, recorder, hardware,
 			purposePolicyDigest, approverKeys, auditSink != nil)
 		if coordErr != nil {
@@ -483,24 +497,6 @@ func run() error {
 				return fmt.Errorf("policy_state_path: %w", err)
 			}
 			coordinator.SetResultStore(policyState)
-		}
-		if admissionGate != nil && policyEngine != nil {
-			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
-			// engine captures it at the read immediately before the reservation's
-			// commit, beside the fencing epoch, from this source — never read at the
-			// store's write, where a lease that lapsed mid-run would stamp zero and
-			// one that renewed would stamp the new epoch, both at the wrong moment
-			// for an entry that records the facts of the commit. The source reads
-			// the same lease facts the state gate judges — leaseFacts, the gate's
-			// own Check — and an unadmitted status carries no lease state: zero,
-			// the way a node without operational state stamps.
-			policyEngine.SetStateEpochSource(func(ctx context.Context) int64 {
-				facts := leaseFacts(admissionGate.Check(ctx))
-				if !facts.Admitted {
-					return 0
-				}
-				return facts.StateEpoch
-			})
 		}
 		coordinator.SetNodeID(settings.NodeID) // the one signer approvals are verified for (#432 G3)
 		slog.Info("KMS hardware backend ready", "module", settings.PKCS11ModulePath)
@@ -894,6 +890,66 @@ func epochSourceFor(standby *fencing.Standby) func() uint64 {
 	}
 }
 
+// stateEpochReaderFor reads the serving lease's operational-state epoch and
+// reports whether the lease is currently admitted. Returns nil when runtime
+// admission is not configured.
+func stateEpochReaderFor(gate *admission.Gate) func(context.Context) (int64, bool) {
+	if gate == nil {
+		return nil
+	}
+	return func(ctx context.Context) (int64, bool) {
+		facts := leaseFacts(gate.Check(ctx))
+		if !facts.Admitted {
+			return 0, false
+		}
+		return facts.StateEpoch, true
+	}
+}
+
+// stateEpochSourceFor reads the serving lease's operational-state epoch, or 0
+// when unadmitted. Returns nil when runtime admission is not configured.
+func stateEpochSourceFor(gate *admission.Gate) func(context.Context) int64 {
+	reader := stateEpochReaderFor(gate)
+	if reader == nil {
+		return nil
+	}
+	return func(ctx context.Context) int64 {
+		epoch, admitted := reader(ctx)
+		if !admitted {
+			return 0
+		}
+		return epoch
+	}
+}
+
+// releaseLeaseFor supplies the standby gate (untyped nil when unfenced) and
+// admission-aware live (fencing, state) epoch reader for stored-result releases.
+func releaseLeaseFor(standby *fencing.Standby, stateEpoch func(context.Context) (int64, bool)) (operations.Admission, func(context.Context) (uint64, int64, bool)) {
+	var releaseStandby operations.Admission
+	if standby != nil {
+		releaseStandby = standby
+	}
+	return releaseStandby, func(ctx context.Context) (uint64, int64, bool) {
+		var fence uint64
+		if standby != nil {
+			held, epoch, _, ok := standby.Snapshot()
+			if !ok || !held {
+				return 0, 0, false
+			}
+			fence = epoch
+		}
+		var state int64
+		if stateEpoch != nil {
+			epoch, admitted := stateEpoch(ctx)
+			if !admitted {
+				return 0, 0, false
+			}
+			state = epoch
+		}
+		return fence, state, true
+	}
+}
+
 // loadFencingKey reads the ed25519 public key a site lease must be signed by.
 //
 // The key is the whole basis for trusting a lease, so an unreadable or wrong-sized file is a
@@ -1067,7 +1123,7 @@ func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snaps
 		if gate == nil {
 			return servingPath{runner: base}, nil // the admission is nil itself, not a nil gate in an interface
 		}
-		return servingPath{runner: base, admission: gate}, nil
+		return servingPath{runner: base, admission: gate, stateEpoch: stateEpochReaderFor(gate)}, nil
 	}
 	if gate == nil {
 		return servingPath{}, errors.New("the operational state needs runtime admission: the lease that names its revision is admission's")
@@ -1087,7 +1143,7 @@ func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snaps
 		return servingPath{}, err
 	}
 	joined := stateAdmission{Gate: gate, state: state}
-	return servingPath{runner: admission.NewRunner(joined, base), admission: joined}, nil
+	return servingPath{runner: admission.NewRunner(joined, base), admission: joined, stateEpoch: stateEpochReaderFor(gate)}, nil
 }
 
 // tokenConfigured reports whether the daemon gets a cryptographic backend, and with it a

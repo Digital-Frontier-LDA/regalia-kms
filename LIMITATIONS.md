@@ -760,42 +760,45 @@ Still missing for the whole profile:
   state its lease names (regalia-kms-gpg8), but the sequence, a replacement's restore included, has never run;
 - operational state in etcd: the daemon records its spends in its own policy journal on the node's disk, not in etcd yet
   (see "The operational state" above);
-- the result store's recovery path: the store itself is built, and it is write-only (regalia-kms-uyps). A verified
+- the result store's recovery path: the store and identical-retry release are built (`cmd/regalia-kms/main.go`
+  installs the store via `CheckResultStorePath` and `SetResultStore` and wires `SetStateEpochSource`;
+  `cmd/regalia-kms/serving.go` calls `SetReleaseLeaseReader` in `newCoordinator`; `Coordinator.Execute` in
+  `internal/operations/coordinator.go` runs `tryReleaseStoredResult` before policy evaluation). A verified
   non-secret result — the signatures of `sign` and `certificate-sign`, the ciphertext of `wrap`, the envelope of
   `seal-envelope` — is persisted beside the policy journal the moment it is verified, keyed by the reservation's
   match key (object, operation, principal, nonce, payload digest, sequence, purpose, environment, content type;
   the seal's nonce and ciphertext for `seal-envelope`; the wrap's envelope AAD; and the reservation's `ExpiresAt`,
   which is the entry's validity bound), with the reservation's fencing epoch and the state epoch its lease named
   at the read before the commit, under the journal's lock and with its own durability discipline (a temporary file, an
-  fsync, a rename, an fsync of the directory): the created marker — durable, non-secret, the entry's key facts,
-  nothing of the result, retained past the entry's collection: the entry's own write proceeds only once
-  the marker stands, and both survive the refusal that withholds the answer and the daemon's restart.
-  The operations whose result is the secret (`release-secret`, `unwrap`, `key-agreement`) write no entry
-  and no marker on any path — the store's write refuses them by name, not by omission; an operation that
-  produced nothing writes neither; a failure of the write refuses the operation (a retryable 503) with the
-  result zeroed and no "success": a known failure of the marker's write records nothing, an ambiguous one
-  may leave the marker with no entry, a known failure of the entry's write leaves the marker standing with
-  no entry — the marker is not removed — and an ambiguous one leaves the marker beside the entry that may
-  stand. The write is a conditional commit on the reservation's state record: under the state's lock it
-  re-checks that no void stands for the reservation, and refuses where one does — so a late write from a
-  sign whose timeout won (the executor's goroutine outlives its timeout,
-  `internal/executor/executor.go:63-84`) cannot land beside a committed void; the void itself — the
-  journal event that un-spends a refused reservation — is not built yet. What the store does not do yet:
-  nothing reads it to answer a request (no release path); no event un-spends a refused reservation (no
-  void); nothing collects an entry once its `ExpiresAt` has passed (the bound is written into the entry and
-  its marker; collection comes with the shared-state form); and it is single-node only (the three-node form sits in
-  the shared state, next to the reservations). Until the release and the void are built, nothing recovers a refused
-  answer or reverses its spend: a fresh request may retry the operation where the rules permit it, and the operator's
-  sequence re-anchor adjusts the expected sequence; neither returns the refused result. Where the store stands: preflight verifies
-  an existing journal by its path, unlocked; the writer then opens the journal relative to its directory without
-  following a final symlink, locks it before its replay, and keeps the directory of its successful open for the life
-  of the state. Store reads and writes go through that directory; a later check of the configured path can refuse
-  access, never redirect it. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
-  clean, or has a symlink in any part, and the store refuses a journal with more than one link. The store assumes a
-  stable host filesystem layout: a mount over the state directory or another view of it is outside it; moving
-  `.results` during a run can hide earlier writes; each start opens the configured directory anew, so moving it
-  between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
-- an entry whose epochs no longer match the live lease has, today, no release and no void;
+  fsync, a rename, an fsync of the directory): a `pending` marker is written first, then the entry, then the
+  durable `created` marker (non-secret, the entry's key facts, nothing of the result, retained past collection;
+  legacy markers without `state` are read as `created` and never voidable), surviving refusals and restarts.
+  The operations whose result is the secret (`release-secret`, `unwrap`, `key-agreement`) write no entry and no
+  marker on any path — the store refuses them by name; an empty result writes neither; a failed write refuses the
+  operation (a retryable 503) with the result zeroed and no "success": a known initial `pending`-marker write failure
+  records nothing (an ambiguous one may leave it alone); a known entry failure leaves `pending` standing (an ambiguous
+  one beside an entry that may stand); a failed `created`-marker rewrite leaves the entry standing (`internal/policy/result_store.go:402-404`). The write is a conditional commit on the
+  reservation's state record: under the state's lock it re-checks that no void stands, so a late write from a timed-out
+  sign (the executor's goroutine outlives its timeout, `internal/executor/executor.go:63-84`) cannot land beside a
+  committed void. What remains unbuilt: a journal void event and void tooling (`FileState.VoidPendingResult` in
+  `internal/policy/result_store.go` has no journal record or production caller yet); a production caller for
+  expired-result collection (`FileState.CollectExpiredResults` in `internal/policy/result_store.go` has no daemon
+  loop or CLI caller yet); a production caller for release-trail verification (`operations.VerifyReleaseTrail` in
+  `internal/operations/result_store.go`; `-verify-audit` and preflight still run `audit.VerifyIntegrity` only);
+  and the three-node shared-state form in `internal/opstate` (the store is single-node `FileState` only). Where
+  the store stands: preflight verifies an existing journal by its path, unlocked; the writer then opens the journal
+  relative to its directory without following a final symlink, locks it before its replay, and keeps the directory
+  of its successful open for the life of the state. Store reads and writes go through that directory; a later check
+  of the configured path can refuse access, never redirect it. The daemon refuses to start with a store when
+  `policy_state_path` is not absolute, not clean, or has a symlink in any part, and the store refuses a journal
+  with more than one link. The store assumes a stable host filesystem layout: a mount over the state directory or
+  another view of it is outside it; moving `.results` during a run can hide earlier writes; each start opens the
+  configured directory anew, so moving it between starts can hide earlier entries or stop the start; the
+  high-water sidecar uses its name;
+- under the implemented release contract, a stored-result release requires live admission, non-expiry, and both the fencing epoch and the state epoch to match the live lease, and a standing
+  entry or created marker is never voided: with site fencing on, a lease renewal comes at least every 10 minutes with
+  a higher epoch, so a client must ask again at once after a lost answer (after a renewal only the operator's manual
+  sequence re-anchor is left); without fencing, only a restore or a take-over ends it;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.

@@ -1,14 +1,19 @@
 package operations
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
 )
 
 // ResultStore persists the verified, non-secret result of an operation beside
@@ -49,6 +54,8 @@ var persistVerifiedResult = func(ctx context.Context, store ResultStore, entry p
 // with t.Cleanup, to hold the caller until the write has answered and the
 // budget has run out, so both outcomes stand ready at the wait.
 var beforeResultStoreWait = func() {}
+
+var drawOperationID = randomID
 
 // errResultStoreWriteFailed is the identity of the write's refusal: the verified
 // result could not be persisted — the write failed, or a committed void stands
@@ -118,6 +125,310 @@ type resultSealFacts struct {
 	EnvelopeAAD    []byte
 }
 
+type authorizedSequenceLookup interface {
+	AuthorizedSequenceForResult(context.Context, string, string) (uint64, error)
+}
+
+type resultAuthorizationEvidence struct {
+	OriginalRequestID      string
+	AuthorizedSequence     uint64
+	AuthorizedAcknowledged bool
+}
+
+type releaseResultStore interface {
+	ReadResultStoreEntry(policy.ResultStoreEntry) (policy.ResultStoreEntry, error)
+	PrepareRelease(context.Context, policy.ResultStoreMarker) (policy.ResultStoreEntry, error)
+}
+
+type reservationLookup interface {
+	HasReservation(policy.ResultStoreMarker) (bool, error)
+}
+
+type releaseAuditLookup interface {
+	AuthorizationConfirmed(context.Context, uint64, string, string, string, string, string, string) (bool, error)
+	SuccessStatusForAuthorization(context.Context, uint64, string) (bool, bool, error)
+}
+
+type freshnessPolicy interface {
+	MaxFuture(objectID, operation string) (time.Duration, bool)
+}
+
+func (coordinator *Coordinator) releaseFresh(objectID, operation string, requestExpires, entryExpires time.Time) bool {
+	fp, ok := coordinator.policy.(freshnessPolicy)
+	if !ok {
+		return false
+	}
+	maxFuture, exists := fp.MaxFuture(objectID, operation)
+	if !exists || maxFuture <= 0 {
+		return false
+	}
+	now := coordinator.now().UTC()
+	limit := now.Add(maxFuture)
+	return requestExpires.After(now) && !requestExpires.After(limit) &&
+		entryExpires.After(now) && !entryExpires.After(limit)
+}
+
+type authorizedAuditDetail struct {
+	ResultKey string `json:"result_key"`
+}
+
+type successAuditDetail struct {
+	AuthorizedSequence uint64 `json:"authorized_sequence"`
+}
+
+func marshalAuthorizedDetail(resultKey string) ([]byte, error) {
+	return json.Marshal(authorizedAuditDetail{ResultKey: resultKey})
+}
+
+func marshalSuccessDetail(authorizedSequence uint64) ([]byte, error) {
+	return json.Marshal(successAuditDetail{AuthorizedSequence: authorizedSequence})
+}
+
+func releaseMatchKey(request api.Request, policyRequest policy.Request, contentType string) policy.ResultStoreMarker {
+	var sequence *uint64
+	if policyRequest.Cosmos != nil {
+		seq := policyRequest.Cosmos.Sequence
+		sequence = &seq
+	}
+	matchKey := policy.ResultStoreMarker{
+		ObjectID:       request.ObjectID,
+		Operation:      request.Operation,
+		Principal:      request.Principal,
+		Nonce:          request.Context.Nonce,
+		PayloadSHA256:  policyRequest.PayloadSHA256,
+		Sequence:       sequence,
+		Purpose:        request.Context.Purpose,
+		Environment:    request.Context.Environment,
+		ContentType:    contentType,
+		SealNonce:      request.SealNonce,
+		SealCiphertext: request.SealCiphertext,
+		ExpiresAt:      request.Context.ExpiresAt,
+	}
+	if request.Operation == "wrap" {
+		matchKey.EnvelopeAAD = request.EnvelopeAAD
+	}
+	return matchKey
+}
+
+type releaseAuditDetail struct {
+	OriginalRequestID  string `json:"original_request_id"`
+	AuthorizedSequence uint64 `json:"authorized_sequence"`
+	ResultKey          string `json:"result_key"`
+	NoSuccessRecorded  bool   `json:"no_success_recorded"`
+	FencingEpoch       uint64 `json:"fencing_epoch"`
+	StateEpoch         int64  `json:"state_epoch"`
+	LiveFencingEpoch   uint64 `json:"live_fencing_epoch"`
+	LiveStateEpoch     int64  `json:"live_state_epoch"`
+}
+
+func (coordinator *Coordinator) currentReleaseEpochs(ctx context.Context) (uint64, int64, bool) {
+	if coordinator.releaseEpochs == nil {
+		return 0, 0, true
+	}
+	return coordinator.releaseEpochs(ctx)
+}
+
+func resultStoreMarkerEqual(a, b policy.ResultStoreMarker) bool {
+	if a.ObjectID != b.ObjectID || a.Operation != b.Operation || a.Principal != b.Principal ||
+		a.Nonce != b.Nonce || a.PayloadSHA256 != b.PayloadSHA256 ||
+		a.Purpose != b.Purpose || a.Environment != b.Environment || a.ContentType != b.ContentType {
+		return false
+	}
+	if (a.Sequence == nil) != (b.Sequence == nil) {
+		return false
+	}
+	if a.Sequence != nil && *a.Sequence != *b.Sequence {
+		return false
+	}
+	if !bytes.Equal(a.SealNonce, b.SealNonce) || !bytes.Equal(a.SealCiphertext, b.SealCiphertext) ||
+		!bytes.Equal(a.EnvelopeAAD, b.EnvelopeAAD) {
+		return false
+	}
+	return a.ExpiresAt.Equal(b.ExpiresAt)
+}
+
+func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, request api.Request, route registry.Route, policyRequest policy.Request, contentType string, started time.Time) (api.Result, bool, error) {
+	store, ok := coordinator.resultStore.(releaseResultStore)
+	if !ok {
+		return api.Result{}, false, nil
+	}
+	matchKey := releaseMatchKey(request, policyRequest, contentType)
+	if lookup, ok := coordinator.resultStore.(reservationLookup); ok {
+		reserved, err := lookup.HasReservation(matchKey)
+		if err != nil {
+			return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if !reserved {
+			return api.Result{}, false, nil
+		}
+	}
+	resultKey := policy.ResultStoreKey(matchKey)
+	entry, err := store.ReadResultStoreEntry(policy.ResultStoreEntry{ResultStoreMarker: matchKey})
+	defer zero(entry.Result)
+	if err != nil {
+		if errors.Is(err, policy.ErrNoStoredResult) {
+			return api.Result{}, false, nil
+		}
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !resultStoreMarkerEqual(entry.ResultStoreMarker, matchKey) {
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if len(entry.Result) == 0 || entry.ResultContentType == "" ||
+		!entry.AuthorizedAcknowledged || entry.AuthorizedSequence == 0 || entry.OriginalRequestID == "" {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if !coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, entry.ExpiresAt) {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if ctx.Err() != nil {
+		zero(entry.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, false, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if coordinator.releaseStandby != nil {
+		if !coordinator.releaseStandby.Ready(context.WithoutCancel(ctx)) {
+			zero(entry.Result)
+			return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if ctx.Err() != nil {
+			zero(entry.Result)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, false, policyRequest.VerifiedApprovers)
+			return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+	}
+	liveFence, liveState, liveAdmitted := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
+	if ctx.Err() != nil {
+		zero(entry.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, false, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !liveAdmitted {
+		zero(entry.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, false, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if entry.FencingEpoch != liveFence || entry.StateEpoch != liveState ||
+		(entry.FencingEpoch != 0 && coordinator.releaseStandby == nil) {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	auditLookup, ok := coordinator.audit.(releaseAuditLookup)
+	if !ok {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	confirmed, err := auditLookup.AuthorizationConfirmed(ctx, entry.AuthorizedSequence, entry.OriginalRequestID, matchKey.Principal, matchKey.ObjectID, matchKey.Purpose, matchKey.Operation, resultKey)
+	if err != nil {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !confirmed {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	successRecorded, successAcknowledged, err := auditLookup.SuccessStatusForAuthorization(ctx, entry.AuthorizedSequence, entry.OriginalRequestID)
+	if err != nil {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if successRecorded && !successAcknowledged {
+		zero(entry.Result)
+		return api.Result{}, true, failure("RESULT_NOT_YET_ACKNOWLEDGED", http.StatusServiceUnavailable, true)
+	}
+	zero(entry.Result)
+	prepared, err := store.PrepareRelease(ctx, matchKey)
+	deliver := false
+	defer func() {
+		if !deliver {
+			zero(prepared.Result)
+		}
+	}()
+	if err != nil {
+		if errors.Is(err, policy.ErrNoStoredResult) {
+			return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+		}
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if len(prepared.Result) == 0 || prepared.ResultContentType == "" ||
+		!prepared.AuthorizedAcknowledged || prepared.AuthorizedSequence == 0 || prepared.OriginalRequestID == "" ||
+		prepared.OriginalRequestID != entry.OriginalRequestID || prepared.AuthorizedSequence != entry.AuthorizedSequence ||
+		prepared.FencingEpoch != liveFence || prepared.StateEpoch != liveState ||
+		!coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, prepared.ExpiresAt) ||
+		!resultStoreMarkerEqual(prepared.ResultStoreMarker, matchKey) {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	detail, err := json.Marshal(releaseAuditDetail{
+		OriginalRequestID:  prepared.OriginalRequestID,
+		AuthorizedSequence: prepared.AuthorizedSequence,
+		ResultKey:          resultKey,
+		NoSuccessRecorded:  !successRecorded,
+		FencingEpoch:       prepared.FencingEpoch,
+		StateEpoch:         prepared.StateEpoch,
+		LiveFencingEpoch:   liveFence,
+		LiveStateEpoch:     liveState,
+	})
+	if err != nil {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
+	}
+	draft := audit.Draft{
+		Timestamp:           coordinator.now(),
+		RequestID:           request.RequestID,
+		Principal:           request.Principal,
+		Decision:            "allow",
+		ObjectID:            request.ObjectID,
+		Purpose:             request.Context.Purpose,
+		Operation:           request.Operation,
+		DeviceID:            route.Binding.DeviceID,
+		Outcome:             "release",
+		LatencyMilliseconds: max(coordinator.now().Sub(started).Milliseconds(), 0),
+		RegistryDigest:      coordinator.router.Digest(),
+		PolicyDigest:        coordinator.policyDigest,
+		RBACDigest:          coordinator.authorizerDigest,
+		Detail:              detail,
+	}
+	if err := coordinator.audit.Record(ctx, draft, true); err != nil {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	operationID, err := drawOperationID()
+	if err != nil {
+		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
+	}
+	if err := coordinator.checkFinalReadiness(ctx, request, route, started, policyRequest.VerifiedApprovers, coordinator.releaseStandby, prepared.Result); err != nil {
+		return api.Result{}, true, err
+	}
+	postFence, postState, postAdmitted := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
+	if ctx.Err() != nil {
+		zero(prepared.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if !postAdmitted {
+		zero(prepared.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if prepared.FencingEpoch != postFence || prepared.StateEpoch != postState ||
+		(prepared.FencingEpoch != 0 && coordinator.releaseStandby == nil) {
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if !coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, prepared.ExpiresAt) {
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if ctx.Err() != nil {
+		zero(prepared.Result)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	deliver = true
+	return api.Result{OperationID: operationID, ContentType: prepared.ResultContentType, Data: prepared.Result}, true, nil
+}
+
 // storeVerifiedResult persists the verified, non-secret result beside the
 // policy journal, keyed by the reservation the policy committed. It runs
 // inside the runner's callback, at the moment the output is verified: the
@@ -175,7 +486,7 @@ type resultSealFacts struct {
 // (handOffVerifiedResult, above). A zeroing in this function, on the shared
 // buffer it used to do, would race that goroutine's write on the late run, and
 // the buffer no longer stands outside the callback at all.
-func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request api.Request, policyRequest policy.Request, decision policy.Decision, contentType string, output []byte, outputType string, seal resultSealFacts) error {
+func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request api.Request, policyRequest policy.Request, decision policy.Decision, contentType string, output []byte, outputType string, seal resultSealFacts, authorization resultAuthorizationEvidence) error {
 	if !policy.StorableResultOperation(request.Operation) {
 		// THE STORE NEVER HOLDS THE SECRET. A released secret outlives its one
 		// delivery nowhere, and its buffer is the callback's: the handoff, after this
@@ -208,6 +519,10 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 		// entry that records the facts of the commit.
 		StateEpoch: reservation.StateEpoch,
 		Result:     append([]byte(nil), output...), ResultContentType: outputType,
+		// Evidence of the original request and its off-host confirmed authorization.
+		OriginalRequestID:      authorization.OriginalRequestID,
+		AuthorizedSequence:     authorization.AuthorizedSequence,
+		AuthorizedAcknowledged: authorization.AuthorizedAcknowledged,
 	}
 	// A wrap's result is wrapped under the request's envelope AAD: it opens only
 	// under it, so the key binds it and a retry with a changed AAD can never
@@ -226,11 +541,14 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	// budget: on the budget it returns the write's own refusal (the trail's
 	// "store-write-failed", the caller's retryable 503, the result zeroed with
 	// the refusal) and never delivers; the goroutine still finishes, releases
-	// the lock, zeroes the copy it owned, and its result drops into the
-	// buffered channel, where no one reads it. A write that completes after
-	// the caller gave up is the design's ambiguous outcome: the entry may
-	// stand beside a refused operation, and the void's guard and the trail
-	// read the files, not the answer.
+	// the lock, zeroes the copy it owned before sending its outcome, and its
+	// result drops into the buffered channel, where no one reads it. Zeroing
+	// before the channel send ensures the caller receives the outcome only
+	// after the private clone is cleared, so no subsequent refusal or audit
+	// record can run while that clone still holds result bytes. A write that
+	// completes after the caller gave up is the design's ambiguous outcome: the
+	// entry may stand beside a refused operation, and the void's guard and the
+	// trail read the files, not the answer.
 	//
 	// ONE DEADLINE, FIXED BEFORE THE WRITE STARTS, judges both outcomes: the
 	// timer bounds the wait, and a success that arrives at or after the
@@ -243,8 +561,9 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	writeCtx := context.WithoutCancel(ctx)
 	result := make(chan error, 1)
 	go func() {
-		defer zero(entry.Result)
-		result <- persistVerifiedResult(writeCtx, coordinator.resultStore, entry)
+		err := persistVerifiedResult(writeCtx, coordinator.resultStore, entry)
+		zero(entry.Result)
+		result <- err
 	}()
 	beforeResultStoreWait()
 	select {
@@ -271,4 +590,88 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 		// it, and nothing is delivered on this path.
 		return fmt.Errorf("%w: the store's write did not answer within its budget", errResultStoreWriteFailed)
 	}
+}
+
+// VerifyReleaseTrail checks every "release" event in a verified audit trail
+// against its referenced "authorized" event, any matching "success" event for
+// the original request, and the result store's evidence (including after entry
+// collection).
+func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
+	bySequence := make(map[uint64]audit.Event, len(events))
+	for _, event := range events {
+		bySequence[event.Sequence] = event
+	}
+	for _, event := range events {
+		if event.Outcome != "release" {
+			continue
+		}
+		if event.Decision != "allow" {
+			return fmt.Errorf("release event %d has decision %q", event.Sequence, event.Decision)
+		}
+		var ref struct {
+			OriginalRequestID  string `json:"original_request_id"`
+			AuthorizedSequence uint64 `json:"authorized_sequence"`
+			ResultKey          string `json:"result_key"`
+			NoSuccessRecorded  bool   `json:"no_success_recorded"`
+		}
+		if len(event.Detail) == 0 || json.Unmarshal(event.Detail, &ref) != nil {
+			return fmt.Errorf("release event %d has malformed detail", event.Sequence)
+		}
+		if ref.OriginalRequestID == "" || ref.AuthorizedSequence == 0 || ref.ResultKey == "" {
+			return fmt.Errorf("release event %d is missing reservation reference fields", event.Sequence)
+		}
+		authorized, ok := bySequence[ref.AuthorizedSequence]
+		if !ok || authorized.Sequence >= event.Sequence ||
+			authorized.Decision != "allow" || authorized.Outcome != "authorized" ||
+			authorized.RequestID != ref.OriginalRequestID ||
+			authorized.Principal != event.Principal || authorized.ObjectID != event.ObjectID ||
+			authorized.Purpose != event.Purpose || authorized.Operation != event.Operation {
+			return fmt.Errorf("release event %d does not match authorized event %d", event.Sequence, ref.AuthorizedSequence)
+		}
+		var authDetail authorizedAuditDetail
+		if len(authorized.Detail) == 0 || json.Unmarshal(authorized.Detail, &authDetail) != nil || authDetail.ResultKey != ref.ResultKey {
+			return fmt.Errorf("release event %d authorized event %d lacks matching result key binding", event.Sequence, ref.AuthorizedSequence)
+		}
+		hasSuccess := false
+		for _, prior := range events {
+			if prior.Sequence <= authorized.Sequence || prior.Sequence >= event.Sequence {
+				continue
+			}
+			if prior.Decision == "allow" && prior.Outcome == "success" &&
+				prior.RequestID == ref.OriginalRequestID &&
+				prior.Principal == event.Principal && prior.ObjectID == event.ObjectID &&
+				prior.Purpose == event.Purpose && prior.Operation == event.Operation {
+				var succDetail successAuditDetail
+				if len(prior.Detail) == 0 || json.Unmarshal(prior.Detail, &succDetail) != nil || succDetail.AuthorizedSequence != ref.AuthorizedSequence {
+					continue
+				}
+				hasSuccess = true
+				break
+			}
+		}
+		if state == nil {
+			return fmt.Errorf("release event %d has no result store to inspect", event.Sequence)
+		}
+		evidence, err := state.InspectResultStoreKey(ref.ResultKey)
+		if err != nil {
+			return fmt.Errorf("release event %d result store evidence: %w", event.Sequence, err)
+		}
+		if evidence.HasMarker && evidence.MarkerState != "created" {
+			return fmt.Errorf("release event %d stands beside non-created marker %q for result %s", event.Sequence, evidence.MarkerState, ref.ResultKey)
+		}
+		if evidence.HasEntry && !evidence.HasMarker {
+			return fmt.Errorf("release event %d stands beside unmarked entry for result %s", event.Sequence, ref.ResultKey)
+		}
+		if evidence.HasMarker {
+			if evidence.Marker.Principal != event.Principal || evidence.Marker.ObjectID != event.ObjectID ||
+				evidence.Marker.Purpose != event.Purpose || evidence.Marker.Operation != event.Operation {
+				return fmt.Errorf("release event %d marker does not match release identity", event.Sequence)
+			}
+			continue
+		}
+		if !hasSuccess {
+			return fmt.Errorf("release event %d lacks a matching success or created marker for result %s", event.Sequence, ref.ResultKey)
+		}
+	}
+	return nil
 }
