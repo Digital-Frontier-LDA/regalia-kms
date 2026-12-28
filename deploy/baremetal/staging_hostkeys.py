@@ -284,6 +284,30 @@ def check_node_key(path, node, private_key_path):
     return entries, fp
 
 
+def _resolve_target(path):
+    """Resolve parent directories once and keep the final entry unfollowed so add hits one target."""
+    raw = os.fspath(path)
+    require(isinstance(raw, str) and bool(raw) and "\0" not in raw,
+            "invalid host-key file path %r" % (path,))
+    if raw.endswith(os.sep) or (os.altsep and raw.endswith(os.altsep)) or os.path.basename(raw) in ("", ".", ".."):
+        raise Refused("host-key file %s is not a regular file" % path)
+    parent, name = os.path.split(raw)
+    parent_dir = parent if parent else "."
+    try:
+        pst = os.stat(parent_dir)
+    except OSError as exc:
+        raise Refused("cannot stat directory for host-key file %s: %s" % (path, exc)) from None
+    require(stat.S_ISDIR(pst.st_mode), "parent of host-key file %s is not a directory" % path)
+    real_parent = os.path.realpath(parent_dir)
+    try:
+        rpst = os.stat(real_parent)
+    except OSError as exc:
+        raise Refused("cannot stat directory for host-key file %s: %s" % (path, exc)) from None
+    require(stat.S_ISDIR(rpst.st_mode) and os.path.samestat(pst, rpst),
+            "directory for host-key file %s changed during resolution" % path)
+    return os.path.join(real_parent, name)
+
+
 def _check_target_before_lock(target, path, new):
     """Fail fast on symlinks, non-regular files, or missing/existing mismatch before creating a lock file."""
     try:
@@ -317,9 +341,8 @@ def _open_lock_file(lock_path):
     return lock_fd
 
 
-def _write_atomic(path, text, mode=0o600):
+def _write_atomic(target, text, mode=0o600):
     """Write text to a temp file in the same directory, preserve mode, rename, and fsync directory."""
-    target = os.path.abspath(path)
     directory = os.path.dirname(target)
     fd, tmp = tempfile.mkstemp(prefix=".staging-hostkeys-", dir=directory)
     transferred = False
@@ -349,7 +372,7 @@ def _write_atomic(path, text, mode=0o600):
     except OSError as exc:
         raise DurabilityUnconfirmed(
             "%s was updated, but directory sync failed (%s): the new line is in place, but its durability is not confirmed"
-            % (path, exc)
+            % (target, exc)
         ) from exc
 
 
@@ -357,7 +380,7 @@ def add_entry(path, node, pubkey_path, new=False):
     """Compute fingerprint from pubkey_path and append '<node> <fp>' if unique under an exclusive lock."""
     _validate_node(node, "node")
     _, fp = _parse_pub_file(pubkey_path)
-    target = os.path.abspath(path)
+    target = _resolve_target(path)
     _check_target_before_lock(target, path, new)
     lock_fd = _open_lock_file(target + ".lock")
     try:
@@ -366,7 +389,7 @@ def add_entry(path, node, pubkey_path, new=False):
             _check_target_before_lock(target, path, True)
             entries, mode = [], 0o600
         else:
-            entries, mode = check_file_with_mode(path)
+            entries, mode = check_file_with_mode(target)
         existing_nodes = {n for n, _ in entries}
         existing_fps = {f: n for n, f in entries}
         if node in existing_nodes:
