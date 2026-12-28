@@ -8,6 +8,7 @@ import (
 	"time"
 
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 )
 
@@ -271,4 +272,8 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 		// it, and nothing is delivered on this path.
 		return fmt.Errorf("%w: the store's write did not answer within its budget", errResultStoreWriteFailed)
 	}
+}
+
+func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
+	return errors.New("not implemented")
 }

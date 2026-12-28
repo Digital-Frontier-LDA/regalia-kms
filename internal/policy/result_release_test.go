@@ -1,5 +1,3 @@
-//go:build uyps_slice3
-
 package policy
 
 import (

@@ -604,3 +604,11 @@ func (recorder *Recorder) ShippingState() ShippingState {
 	backlog, oldest, shipped := shipper.snapshot()
 	return ShippingState{Configured: true, Backlog: backlog, OldestUnshipped: oldest, ShippedSequence: shipped}
 }
+
+func (recorder *Recorder) AuthorizedSequence(ctx context.Context, requestID string) (uint64, error) {
+	return 0, errors.New("not implemented")
+}
+
+func (recorder *Recorder) SuccessStatus(ctx context.Context, requestID string) (bool, bool, error) {
+	return false, false, errors.New("not implemented")
+}

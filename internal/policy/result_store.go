@@ -129,6 +129,10 @@ type ResultStoreEntry struct {
 	// The verified result itself, and the content type it is served under.
 	Result            []byte `json:"result"`
 	ResultContentType string `json:"result_content_type"`
+	// Authorization evidence carried with the stored entry.
+	OriginalRequestID      string `json:"original_request_id,omitempty"`
+	AuthorizedSequence     uint64 `json:"authorized_sequence,omitempty"`
+	AuthorizedAcknowledged bool   `json:"authorized_acknowledged,omitempty"`
 }
 
 // resultStoreDocument is the on-disk shape: the entry beside the key it stands
@@ -186,6 +190,12 @@ func appendKeyPart(key []byte, value []byte) []byte {
 // can still finish, reach the write, and try to land a stored result beside the
 // void — the double execution the void exists to prevent.
 var ErrVoidStands = errors.New("a committed void stands for this reservation: the result store's write is refused")
+
+var (
+	ErrNoStoredResult    = errors.New("no stored result")
+	ErrResultDurability  = errors.New("result durability step failed")
+	ErrResultVoidRefused = errors.New("result void refused")
+)
 
 // errStoreFileMayStand is the write's AMBIGUOUS outcome, on either file's
 // write: the file's (the marker's or the entry's) rename committed before the
@@ -769,4 +779,16 @@ func (state *FileState) CheckResultStorePath() error {
 	parent := os.NewFile(uintptr(parentDescriptor), parentName)
 	defer parent.Close()
 	return holdsJournal(parent, base, state.file)
+}
+
+func (state *FileState) PrepareRelease(ctx context.Context, key ResultStoreMarker) (ResultStoreEntry, error) {
+	return ResultStoreEntry{}, errors.New("not implemented")
+}
+
+func (state *FileState) CollectExpiredResults(ctx context.Context, now time.Time) error {
+	return errors.New("not implemented")
+}
+
+func (state *FileState) VoidPendingResult(ctx context.Context, key ResultStoreMarker, liveStateEpoch int64) error {
+	return errors.New("not implemented")
 }
