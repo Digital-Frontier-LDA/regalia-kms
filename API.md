@@ -178,7 +178,8 @@ If no approver key set is configured, nothing is ever counted and any policy wit
 `config/approver-keys.example.json`) to enable dual control.
 
 **The idempotency key must equal `context.nonce`.** The nonce is the durable replay record, so a
-client cannot retry under a new key and have the request treated as new.
+client cannot retry under a new key and have the request treated as new. An identical retry returns
+the stored result when one is held, and a changed request with the same nonce gets 409.
 
 Each operation accepts exactly one payload field and rejects the others: a `sign` request carrying a
 `wrapped_data_key_base64` is an error, not a request with an ignored field.
@@ -200,7 +201,7 @@ the caller knows what it chose.
 | `DENIED` | 403 | no | RBAC, routing or purpose policy refused |
 | `NOT_FOUND` | 404 | no | no such object in the registry |
 | `INVALID_ARGUMENT` | 400, 405 | no | malformed, oversized, or wrong fields for the operation; 405 for a method other than `POST` |
-| `CONFLICT` | 409 | no | replayed nonce |
+| `CONFLICT` | 409 | no | replayed nonce (an identical retry returns the stored result when one is held; a changed request with the same nonce gets 409) |
 | `RESOURCE_EXHAUSTED` | 429 | yes | quota or concurrency limit |
 | `BACKEND_UNAVAILABLE` | 503 | yes | the assigned token is absent or failing |
 | `DEPENDENCY_UNAVAILABLE` | 503 | yes | policy state, audit or another required dependency |

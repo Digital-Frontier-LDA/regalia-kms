@@ -23,8 +23,9 @@ GitHub-hosted runner, or on a throwaway host whose /etc/machine-id is in REGALIA
      skipped and a's admission refuses, naming applied.json; the real daemon with no etcd changes nothing; enrolment's own step
      (enrol.enrol_etcd) writes the four files, etcd.conf.yml last, and the shipped regalia-etcd.service starts on them; a daemon
      outside etcd's client group still gets no lease. Then the daemon as shipped: a's admission holds a lease a issued itself, in
-     mode single; the daemon is ready, signs (the signature verifies under the token's key), refuses the same nonce again (409),
-     and still refuses it after a restart (the spend is state, on disk, not memory). THE PROOF OF ORIGIN, each its own check:
+     mode single; the daemon is ready, signs (the signature verifies under the token's key), returns the same signature on an
+     identical retry (200), refuses the same nonce with different bytes (409), and still refuses it after a restart (the spend
+     is state, on disk, not memory). THE PROOF OF ORIGIN, each its own check:
      what applied.json and session-key.json say is held to the live daemon and to etcd, and the peer files to the journal
   4  a refused survivor authorization (dx7.3): the owner's tool refuses to make one for the single-node chain, by name; one
      made by hand is refused by survivor.verify_authorization; admission refuses recovery when the lease runs out, then
@@ -452,13 +453,20 @@ class Daemon:
             time.sleep(0.5)
         return self.ready()
 
-    def sign(self, message, nonce=None, **request_options):
+    def sign(self, message, nonce=None, *, expires=None, **request_options):
         nonce = nonce or "e2e1-nonce-" + os.urandom(12).hex()
-        expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=240)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires = expires or (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=240)).strftime("%Y-%m-%dT%H:%M:%SZ")
         status, answer = self.call("POST", "/v1/operations/sign", {
             "object_id": OBJECT, "context": {"environment": "staging", "purpose": "e2e-signing", "expires_at": expires, "nonce": nonce},
             "content_type": "application/vnd.regalia.digest", "payload_base64": base64.b64encode(hashlib.sha256(message).digest()).decode()}, nonce, **request_options)
         return status, answer, nonce
+
+    @staticmethod
+    def signature_bytes(answer):
+        try:
+            return base64.b64decode(answer["result_base64"], validate=True)
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def verifies(self, message, answer):
         try:
@@ -1194,11 +1202,20 @@ def scenario(cluster, kms, etcd):
     ok(ready == 200, "the KMS daemon is READY on a's admission, judged against a's single-node chain", "%s | %s" % (ready, kms.log()))
     proof_of_origin(cluster, kms, etcd)
     message = b"one node signs"
-    status, answer, nonce = kms.sign(message)
+    other_message = b"one node signs another message"
+    expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=240)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    status, answer, nonce = kms.sign(message, expires=expires)
+    sig1 = kms.signature_bytes(answer)
     ok(status == 200 and kms.verifies(message, answer), "a sign request is served, and the signature verifies under the token's key",
        "%s %s" % (status, answer))
-    again, answer2, _ = kms.sign(message, nonce)
-    ok(again == 409, "the same nonce again is refused (409): the spend is held", "%s %s" % (again, answer2))
+    again, answer2, _ = kms.sign(message, nonce, expires=expires)
+    sig2 = kms.signature_bytes(answer2)
+    ok(again == 200 and sig1 is not None and len(sig1) == 64 and sig2 == sig1 and kms.verifies(message, answer2),
+       "an identical retry returns 200 with the same signature bytes, and it verifies over the message",
+       "%s %s" % (again, answer2))
+    changed, answer_changed, _ = kms.sign(other_message, nonce, expires=expires)
+    ok(changed == 409, "the same nonce with a different message is refused (409): the spend is held",
+       "%s %s" % (changed, answer_changed))
     first_key = state_file(lease.SESSION_KEY_PATH) or {}
     kms.stop_daemon()
     left = [path for path in (lease.APPLIED_PATH, lease.SESSION_KEY_PATH) if os.path.exists(path)]
@@ -1209,8 +1226,9 @@ def scenario(cluster, kms, etcd):
     ok(second_key.get("session_key") not in (None, first_key.get("session_key"))
        and second_key.get("daemon_started") == admission.process_started_ms(main_pid(KMS_UNIT)),
        "the restarted daemon published a new session key, of its own start", {"first": first_key, "second": second_key})
-    restarted, answer3, _ = kms.sign(message, nonce)
-    ok(back == 200 and restarted == 409, "after a daemon restart the spent nonce is still refused (409): the spend is state",
+    restarted, answer3, _ = kms.sign(other_message, nonce)
+    ok(back == 200 and restarted == 409,
+       "after a daemon restart the spent nonce with a different message is still refused (409): the spend is state",
        "%s %s %s | %s" % (back, restarted, answer3, kms.log()))
 
     header("4  a refused survivor authorization")

@@ -28,8 +28,9 @@
 #   1  -check-config accepts the configuration, as the service user
 #   2  systemd starts the shipped unit; the daemon is ready; it is the installed binary, as regalia-kms
 #   3  it serves: POST /v1/operations/sign returns a signature openssl verifies against the token's
-#      public key; an altered message does not verify; a replayed nonce and a caller with no
-#      certificate are refused
+#      public key; an altered message does not verify; an identical retry returns the same
+#      signature; a same-nonce request with a different message and a caller with no certificate
+#      are refused
 #   4  the hardening on that process: os_probe's kms_service_unprivileged, kms_service_sandboxed and
 #      kms_capabilities_minimal measure true; NoNewPrivs and a seccomp filter in /proc
 #   5  AppArmor: the process carries the profile's label in complain mode, and the probe says so
@@ -198,12 +199,13 @@ grep -q hardening.conf <<< "$dropins" && P "the shipped hardening drop-in is in 
 
 hdr "3  it serves: a signature from the token, verified by openssl"
 printf 'regalia-kms hardened-serve e2e %s\n' "$NOW" > "$W/message"
-# sign <nonce> [curl args]: POST the SHA-256 digest of the message; the HTTP status goes to stdout, the body to $W/response.
-sign(){ local nonce="$1"; shift
-  python3 -I - "$W/message" "$nonce" "$OBJECT" > "$W/request.json" <<'PY'
+# sign <message-file> <nonce> <expires> [curl args]: POST the SHA-256 digest of the message; the HTTP status goes to stdout, the body to $W/response.
+# Passing the same <message-file>, <nonce> and <expires> sends an identical request (with a fresh X-Request-ID); an empty <expires> picks now + 120 s.
+sign(){ local msg="$1" nonce="$2" expires="$3"; shift 3
+  python3 -I - "$msg" "$nonce" "$OBJECT" "$expires" > "$W/request.json" <<'PY'
 import base64, datetime, hashlib, json, sys
 digest = hashlib.sha256(open(sys.argv[1], "rb").read()).digest()
-expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+expires = sys.argv[4] or (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
 json.dump({"object_id": sys.argv[3], "context": {"environment": "staging", "purpose": "e2e-signing", "expires_at": expires, "nonce": sys.argv[2]},
            "content_type": "application/vnd.regalia.digest", "payload_base64": base64.b64encode(digest).decode()}, sys.stdout)
 PY
@@ -212,7 +214,8 @@ PY
     --data-binary "@$W/request.json" "https://127.0.0.1:$PORT/v1/operations/sign"; }
 mtls=(--cert "$W/client.pem" --key "$W/client.key")
 nonce="e2e-nonce-$(openssl rand -hex 12)"
-status="$(sign "$nonce" "${mtls[@]}")"
+expires="$(date -u -d '+120 seconds' +%FT%TZ)"
+status="$(sign "$W/message" "$nonce" "$expires" "${mtls[@]}")"
 if [ "$status" = 200 ]; then P "POST /v1/operations/sign: 200"; else
   F "sign: HTTP $status: $(head -c 400 "$W/response")"
   # The daemon says only BACKEND_UNAVAILABLE to a caller; what it could and could not use is here.
@@ -224,27 +227,41 @@ if [ "$status" = 200 ]; then P "POST /v1/operations/sign: 200"; else
   journal
 fi
 # The KMS returns raw r||s; openssl wants DER SEQUENCE{INTEGER r, INTEGER s}.
-python3 -I - "$W/response" "$W/sig.der" <<'PY' && P "the result is a 64-byte P-256 signature (r||s)" || F "the response carries no 64-byte signature: $(head -c 300 "$W/response")"
+decode_sig(){ # <response-json> <raw-out> <der-out>
+  python3 -I - "$1" "$2" "$3" <<'PY'
 import base64, json, sys
 raw = base64.b64decode(json.load(open(sys.argv[1]))["result_base64"], validate=True)
 assert len(raw) == 64, len(raw)
+open(sys.argv[2], "wb").write(raw)
 def integer(b):
     b = b.lstrip(b"\x00") or b"\x00"
     b = (b"\x00" + b) if b[0] & 0x80 else b
     return b"\x02" + bytes([len(b)]) + b
 body = integer(raw[:32]) + integer(raw[32:])
-open(sys.argv[2], "wb").write(b"\x30" + bytes([len(body)]) + body)
+open(sys.argv[3], "wb").write(b"\x30" + bytes([len(body)]) + body)
 PY
+}
+decode_sig "$W/response" "$W/sig.raw" "$W/sig.der" \
+  && P "the result is a 64-byte P-256 signature (r||s)" || F "the response carries no 64-byte signature: $(head -c 300 "$W/response")"
 openssl dgst -sha256 -verify "$W/pub.pem" -signature "$W/sig.der" "$W/message" >/dev/null 2>&1 \
   && P "openssl verifies it over the message, against the token's public key" || F "openssl does not verify the signature"
 printf 'another message\n' > "$W/other"
 openssl dgst -sha256 -verify "$W/pub.pem" -signature "$W/sig.der" "$W/other" >/dev/null 2>&1 \
   && F "the signature verifies over ANOTHER message: the check proves nothing" || P "control: it does not verify over another message"
-status="$(sign "$nonce" "${mtls[@]}")"
-[ "$status" = 409 ] && P "the same nonce again is refused (409)" || F "a replayed nonce: HTTP $status"
-status="$(sign "e2e-nonce-$(openssl rand -hex 12)")"
+status="$(sign "$W/message" "$nonce" "$expires" "${mtls[@]}")"
+if [ "$status" = 200 ] \
+   && decode_sig "$W/response" "$W/sig2.raw" "$W/sig2.der" \
+   && [ -s "$W/sig.raw" ] && cmp -s "$W/sig.raw" "$W/sig2.raw" \
+   && openssl dgst -sha256 -verify "$W/pub.pem" -signature "$W/sig2.der" "$W/message" >/dev/null 2>&1; then
+  P "an identical retry returns 200 with the same signature bytes, verified by openssl"
+else
+  F "an identical retry: HTTP $status: $(head -c 300 "$W/response")"
+fi
+status="$(sign "$W/other" "$nonce" "$expires" "${mtls[@]}")"
+[ "$status" = 409 ] && P "the same nonce with a different message is refused (409)" || F "same nonce, different message: HTTP $status: $(head -c 300 "$W/response")"
+status="$(sign "$W/message" "e2e-nonce-$(openssl rand -hex 12)" "")"
 case "$status" in 401|403) P "a caller with no client certificate is refused ($status)";; *) F "no client certificate: HTTP $status";; esac
-status="$(sign "e2e-nonce-$(openssl rand -hex 12)" "${mtls[@]}")"
+status="$(sign "$W/message" "e2e-nonce-$(openssl rand -hex 12)" "" "${mtls[@]}")"
 [ "$status" = 200 ] && P "and the daemon still signs after the refusals (200)" || F "a second sign: HTTP $status: $(head -c 300 "$W/response")"
 
 hdr "4  the hardening, measured on that process"
