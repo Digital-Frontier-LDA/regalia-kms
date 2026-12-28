@@ -20,10 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 REPRO_SH = ROOT / "e2e" / "rootfs-reproducible.sh"
 ALLOWLIST = ROOT / "deploy" / "baremetal" / "image" / "staging" / "package-diffs.txt"
-STAGING_PACKAGES = ROOT / "deploy" / "baremetal" / "image" / "staging" / "packages.txt"
-STAGING_SSHD_CONFIG = ROOT / "deploy" / "baremetal" / "image" / "staging" / "sshd_config"
-STAGING_SSHD_SERVICE = ROOT / "deploy" / "baremetal" / "image" / "staging" / "regalia-staging-sshd.service"
-STAGING_HOSTKEY_CHECK = ROOT / "deploy" / "baremetal" / "image" / "staging" / "sshd-hostkey-check.sh"
+STAGING_DIR = ROOT / "deploy" / "baremetal" / "image" / "staging"
+STAGING_PACKAGES = STAGING_DIR / "packages.txt"
+STAGING_SSHD_CONFIG = STAGING_DIR / "sshd_config"
+STAGING_SSHD_SERVICE = STAGING_DIR / "regalia-staging-sshd.service"
+STAGING_HOSTKEY_CHECK = STAGING_DIR / "sshd-hostkey-check.sh"
+STAGING_DROPINS_CHECK = STAGING_DIR / "sshd-dropins-check.sh"
 JOB = "test-staging-image"
 ROOTFS_JOB = "test-rootfs-image"
 GATE = "ci-gate"
@@ -169,20 +171,46 @@ def _add_tar_file(tf, name, data, mode=0o644):
     tf.addfile(info, io.BytesIO(data))
 
 
+def _add_tar_symlink(tf, name, target):
+    info = tarfile.TarInfo(name=name)
+    info.type = tarfile.SYMTYPE
+    info.mode = 0o777
+    info.size = 0
+    info.linkname = target
+    tf.addfile(info)
+
+
+def _add_tar_hardlink(tf, name, target):
+    info = tarfile.TarInfo(name=name)
+    info.type = tarfile.LNKTYPE
+    info.mode = 0o644
+    info.size = 0
+    info.linkname = target
+    tf.addfile(info)
+
+
 def _make_staging_rootfs_tar(
     *,
+    include_etc_ssh_dir=True,
     include_ssh_dir=True,
     sshd_config_bytes=None,
     sshd_service_bytes=None,
     hostkey_check_bytes=None,
+    dropins_check_bytes=None,
+    hostkey_check_mode=0o755,
+    dropins_check_mode=0o755,
     omit_sshd_config=False,
     omit_sshd_service=False,
     omit_hostkey_check=False,
+    omit_dropins_check=False,
     extra_entries=(),
+    extra_symlinks=(),
+    extra_hardlinks=(),
 ):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
-        _add_tar_dir(tf, "./etc/ssh/", mode=0o755)
+        if include_etc_ssh_dir:
+            _add_tar_dir(tf, "./etc/ssh/", mode=0o755)
         if include_ssh_dir:
             _add_tar_dir(tf, "./var/lib/regalia-staging/ssh/", mode=0o700)
         if not omit_sshd_config:
@@ -193,12 +221,19 @@ def _make_staging_rootfs_tar(
             _add_tar_file(tf, "./usr/lib/systemd/system/regalia-staging-sshd.service", svc, mode=0o644)
         if not omit_hostkey_check:
             chk = STAGING_HOSTKEY_CHECK.read_bytes() if hostkey_check_bytes is None else hostkey_check_bytes
-            _add_tar_file(tf, "./usr/lib/regalia-staging/sshd-hostkey-check.sh", chk, mode=0o755)
+            _add_tar_file(tf, "./usr/lib/regalia-staging/sshd-hostkey-check.sh", chk, mode=hostkey_check_mode)
+        if not omit_dropins_check:
+            dchk = STAGING_DROPINS_CHECK.read_bytes() if dropins_check_bytes is None else dropins_check_bytes
+            _add_tar_file(tf, "./usr/lib/regalia-staging/sshd-dropins-check.sh", dchk, mode=dropins_check_mode)
         for entry_name, payload in extra_entries:
             if payload is None:
                 _add_tar_dir(tf, entry_name, mode=0o755)
             else:
                 _add_tar_file(tf, entry_name, payload, mode=0o600)
+        for link_name, target in extra_symlinks:
+            _add_tar_symlink(tf, link_name, target)
+        for link_name, target in extra_hardlinks:
+            _add_tar_hardlink(tf, link_name, target)
     return buf.getvalue()
 
 
@@ -432,9 +467,10 @@ class TestStagingImageJob(unittest.TestCase):
         self.assertLess(rename_idx, upload_idx)
 
         env = verify_step.get("env") or {}
-        for var in ("BUILD1_DIR", "BUILD2_DIR", "REF_RECORD", "ALLOWLIST"):
+        for var in ("BUILD1_DIR", "BUILD2_DIR", "REF_RECORD", "ALLOWLIST", "STAGING_DIR"):
             self.assertIn(var, env, "%s verify step must set env.%s" % (JOB, var))
         self.assertEqual(env.get("ALLOWLIST"), "deploy/baremetal/image/staging/package-diffs.txt")
+        self.assertEqual(env.get("STAGING_DIR"), "deploy/baremetal/image/staging")
 
     def test_upload_only_on_push_to_main_with_expected_test_files_and_retention(self):
         _rename_idx, rename_step = self._rename_step()
@@ -531,10 +567,14 @@ class TestStagingImageJob(unittest.TestCase):
             line for line in comment_lines
             if "rootfs.tar" in line
             and "tar -tf" in line
+            and "tar -xOf" in line
             and "etc/ssh/ssh_host_*" in line
             and "var/lib/regalia-staging/ssh/*" in line
             and "/var/lib/regalia-staging/ssh/ssh_host_ed25519_key" in line
-            and "ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh" in line
+            and "sshd-hostkey-check.sh" in line
+            and "sshd-dropins-check.sh" in line
+            and "regalia-staging-sshd.service" in line
+            and "deploy/baremetal/image/staging/" in line
         ]
         self.assertEqual(
             len(verify_ssh_lines),
@@ -653,6 +693,7 @@ class TestStagingImageJob(unittest.TestCase):
                     BUILD2_DIR=str(b1 if same_dir else b2),
                     REF_RECORD=str(ref_dir / "rootfs-build.json"),
                     ALLOWLIST=str(allowlist_path),
+                    STAGING_DIR=str(STAGING_DIR),
                     GITHUB_OUTPUT=str(github_output),
                 )
                 proc = subprocess.run(
@@ -1039,6 +1080,7 @@ class TestStagingImageJob(unittest.TestCase):
         run_script = verify_step.get("run")
         self.assertIsInstance(run_script, str)
         self.assertIn('"tar", "-tf"', run_script)
+        self.assertIn('"tar", "-xOf"', run_script)
         self.assertIn('("build-1", build1_dir), ("build-2", build2_dir)', run_script)
 
         allowlist = parse_allowlist(ALLOWLIST)
@@ -1053,7 +1095,7 @@ class TestStagingImageJob(unittest.TestCase):
         base_cfg = STAGING_SSHD_CONFIG.read_bytes()
         base_svc = STAGING_SSHD_SERVICE.read_bytes()
 
-        def run_with_tar(tar_bytes):
+        def run_with_tar(tar_bytes, staging_dir=None):
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
                 b1 = tmp / "build-1"
@@ -1102,6 +1144,7 @@ class TestStagingImageJob(unittest.TestCase):
                     BUILD2_DIR=str(b2),
                     REF_RECORD=str(ref_dir / "rootfs-build.json"),
                     ALLOWLIST=str(ALLOWLIST),
+                    STAGING_DIR=str(staging_dir or STAGING_DIR),
                     GITHUB_OUTPUT=str(github_output),
                 )
                 proc = subprocess.run(
@@ -1125,6 +1168,26 @@ class TestStagingImageJob(unittest.TestCase):
 
         with self.subTest(case="clean_tar_without_staging_ssh_dir"):
             proc, _out = run_with_tar(_make_staging_rootfs_tar(include_ssh_dir=False))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        with self.subTest(case="clean_tar_with_realistic_debian_links_and_empty_include_dir"):
+            proc, _out = run_with_tar(
+                _make_staging_rootfs_tar(
+                    extra_entries=[
+                        ("./var/lib/regalia-staging/sshd_config.d/", None),
+                        ("./etc/systemd/system/", None),
+                        ("./usr/share/factory/etc/systemd/system/", None),
+                        ("./usr/lib/systemd/system/regalia-kms.service.d/hardening.conf", b"[Service]\n"),
+                    ],
+                    extra_symlinks=[
+                        ("./lib", "usr/lib"),
+                        (
+                            "./usr/lib/systemd/system/multi-user.target.wants/regalia-staging-sshd.service",
+                            "../regalia-staging-sshd.service",
+                        ),
+                    ],
+                )
+            )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
         no_hostkey_cfg = b"\n".join(
@@ -1160,12 +1223,87 @@ class TestStagingImageJob(unittest.TestCase):
             (
                 "staging_ssh_path_is_regular_file",
                 _make_staging_rootfs_tar(include_ssh_dir=False, extra_entries=[("./var/lib/regalia-staging/ssh", b"not-a-dir\n")]),
-                "::error::",
+                "must be a directory",
+            ),
+            (
+                "extra_include_dropin_baked_in",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./var/lib/regalia-staging/sshd_config.d/99-extra.conf", b"HostKey /etc/ssh/ssh_host_rsa_key\n")]
+                ),
+                "Include directory",
+            ),
+            (
+                "include_dir_is_regular_file",
+                _make_staging_rootfs_tar(extra_entries=[("./var/lib/regalia-staging/sshd_config.d", b"not-a-dir\n")]),
+                "must be a directory",
+            ),
+            (
+                "unit_dropin_usr_lib",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./usr/lib/systemd/system/regalia-staging-sshd.service.d/override.conf", b"[Service]\nExecStartPre=\n")]
+                ),
+                "forbidden drop-in",
+            ),
+            (
+                "unit_dropin_etc",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./etc/systemd/system/regalia-staging-sshd.service.d/override.conf", b"[Service]\nExecStartPre=\n")]
+                ),
+                "forbidden drop-in",
+            ),
+            (
+                "unit_dropin_factory_etc",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./usr/share/factory/etc/systemd/system/regalia-staging-sshd.service.d/override.conf", b"[Service]\nExecStartPre=\n")]
+                ),
+                "forbidden drop-in",
+            ),
+            (
+                "unit_dropin_run",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./run/systemd/system/regalia-staging-sshd.service.d/override.conf", b"[Service]\nExecStartPre=\n")]
+                ),
+                "forbidden drop-in",
+            ),
+            (
+                "unit_dropin_service_d",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./usr/lib/systemd/system/service.d/override.conf", b"[Service]\nExecStartPre=\n")]
+                ),
+                "forbidden drop-in",
+            ),
+            (
+                "unit_dropin_prefix_d",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./etc/systemd/system/regalia-.service.d/override.conf", b"[Service]\nExecStartPre=\n")]
+                ),
+                "forbidden drop-in",
+            ),
+            (
+                "unit_override_etc",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./etc/systemd/system/regalia-staging-sshd.service", base_svc)]
+                ),
+                "forbidden override",
+            ),
+            (
+                "unit_override_factory_etc",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./usr/share/factory/etc/systemd/system/regalia-staging-sshd.service", base_svc)]
+                ),
+                "forbidden override",
+            ),
+            (
+                "unit_override_run",
+                _make_staging_rootfs_tar(
+                    extra_entries=[("./run/systemd/system/regalia-staging-sshd.service", base_svc)]
+                ),
+                "forbidden override",
             ),
             (
                 "sshd_config_extra_hostkey",
                 _make_staging_rootfs_tar(sshd_config_bytes=base_cfg + b"\nHostKey /etc/ssh/ssh_host_rsa_key\n"),
-                "must name only HostKey",
+                "sha256 mismatch",
             ),
             (
                 "sshd_config_wrong_hostkey",
@@ -1175,12 +1313,12 @@ class TestStagingImageJob(unittest.TestCase):
                         b"/etc/ssh/ssh_host_ed25519_key",
                     )
                 ),
-                "must name only HostKey",
+                "sha256 mismatch",
             ),
             (
                 "sshd_config_missing_hostkey",
                 _make_staging_rootfs_tar(sshd_config_bytes=no_hostkey_cfg),
-                "must name only HostKey",
+                "sha256 mismatch",
             ),
             (
                 "missing_sshd_config",
@@ -1195,7 +1333,7 @@ class TestStagingImageJob(unittest.TestCase):
                         b"",
                     )
                 ),
-                "ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh",
+                "sha256 mismatch",
             ),
             (
                 "unit_dash_prefixed_execstartpre",
@@ -1205,7 +1343,7 @@ class TestStagingImageJob(unittest.TestCase):
                         b"ExecStartPre=-/usr/lib/regalia-staging/sshd-hostkey-check.sh",
                     )
                 ),
-                "ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh",
+                "sha256 mismatch",
             ),
             (
                 "unit_execstart_wrong_config",
@@ -1215,7 +1353,17 @@ class TestStagingImageJob(unittest.TestCase):
                         b"ExecStart=/usr/sbin/sshd -D -e -f /etc/ssh/sshd_config",
                     )
                 ),
-                "ExecStart must run /usr/sbin/sshd",
+                "sha256 mismatch",
+            ),
+            (
+                "unit_execstart_clustered_h_flag",
+                _make_staging_rootfs_tar(
+                    sshd_service_bytes=base_svc.replace(
+                        b"ExecStart=/usr/sbin/sshd -D -e -f /usr/lib/regalia-staging/sshd_config",
+                        b"ExecStart=/usr/sbin/sshd -Dh /etc/ssh/ssh_host_rsa_key -e -f /usr/lib/regalia-staging/sshd_config",
+                    )
+                ),
+                "sha256 mismatch",
             ),
             (
                 "missing_sshd_unit",
@@ -1223,14 +1371,86 @@ class TestStagingImageJob(unittest.TestCase):
                 "missing required file",
             ),
             (
+                "hostkey_check_replaced_with_exit_0",
+                _make_staging_rootfs_tar(hostkey_check_bytes=b"#!/bin/sh\nexit 0\n"),
+                "sha256 mismatch",
+            ),
+            (
+                "dropins_check_replaced_with_exit_0",
+                _make_staging_rootfs_tar(dropins_check_bytes=b"#!/bin/sh\nexit 0\n"),
+                "sha256 mismatch",
+            ),
+            (
                 "missing_hostkey_check_script",
                 _make_staging_rootfs_tar(omit_hostkey_check=True),
                 "missing required executable",
             ),
             (
+                "missing_dropins_check_script",
+                _make_staging_rootfs_tar(omit_dropins_check=True),
+                "missing required executable",
+            ),
+            (
+                "non_executable_hostkey_check_script",
+                _make_staging_rootfs_tar(hostkey_check_mode=0o644),
+                "must be an executable regular file",
+            ),
+            (
+                "non_executable_dropins_check_script",
+                _make_staging_rootfs_tar(dropins_check_mode=0o644),
+                "must be an executable regular file",
+            ),
+            (
+                "symlinked_required_member",
+                _make_staging_rootfs_tar(
+                    omit_sshd_config=True,
+                    extra_entries=[("./usr/share/other-sshd_config", base_cfg)],
+                    extra_symlinks=[("./usr/lib/regalia-staging/sshd_config", "/usr/share/other-sshd_config")],
+                ),
+                "not a symlink",
+            ),
+            (
+                "hardlinked_required_member",
+                _make_staging_rootfs_tar(
+                    omit_sshd_config=True,
+                    extra_entries=[("./usr/share/other-sshd_config", base_cfg)],
+                    extra_hardlinks=[("./usr/lib/regalia-staging/sshd_config", "./usr/share/other-sshd_config")],
+                ),
+                "not a hardlink",
+            ),
+            (
+                "duplicate_required_member",
+                _make_staging_rootfs_tar(extra_entries=[("usr/lib/regalia-staging/sshd_config", base_cfg)]),
+                "duplicate entry",
+            ),
+            (
+                "symlinked_parent_archive_member",
+                _make_staging_rootfs_tar(
+                    extra_symlinks=[("./opt/link", "target")],
+                    extra_entries=[("./opt/link/file", b"x\n")],
+                ),
+                "symlinked parent",
+            ),
+            (
+                "symlinked_parent_var_lib_regalia_staging",
+                _make_staging_rootfs_tar(
+                    include_ssh_dir=False,
+                    extra_symlinks=[("./var/lib/regalia-staging", "/tmp/evil")],
+                ),
+                "must be a directory",
+            ),
+            (
+                "symlinked_parent_etc_ssh",
+                _make_staging_rootfs_tar(
+                    include_etc_ssh_dir=False,
+                    extra_symlinks=[("./etc/ssh", "/tmp/evil")],
+                ),
+                "must be a directory",
+            ),
+            (
                 "corrupt_rootfs_tar_fails_closed",
                 b"not-a-valid-tar\n",
-                "::error::",
+                "tar -tf exited",
             ),
         )
         for case, tar_bytes, expected_err in failure_cases:
@@ -1239,6 +1459,37 @@ class TestStagingImageJob(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn(expected_err, proc.stdout + proc.stderr)
                 self.assertEqual(out, "")
+
+        checkout_hostkey_cases = (
+            ("checkout_sshd_config_extra_hostkey", base_cfg + b"\nHostKey /etc/ssh/ssh_host_rsa_key\n"),
+            (
+                "checkout_sshd_config_wrong_hostkey",
+                base_cfg.replace(
+                    b"/var/lib/regalia-staging/ssh/ssh_host_ed25519_key",
+                    b"/etc/ssh/ssh_host_ed25519_key",
+                ),
+            ),
+            ("checkout_sshd_config_missing_hostkey", no_hostkey_cfg),
+        )
+        for case, mutated_cfg in checkout_hostkey_cases:
+            with self.subTest(case=case):
+                with tempfile.TemporaryDirectory() as sdir:
+                    custom_dir = Path(sdir)
+                    for fname in (
+                        "sshd_config",
+                        "regalia-staging-sshd.service",
+                        "sshd-hostkey-check.sh",
+                        "sshd-dropins-check.sh",
+                    ):
+                        (custom_dir / fname).write_bytes((STAGING_DIR / fname).read_bytes())
+                    (custom_dir / "sshd_config").write_bytes(mutated_cfg)
+                    proc, out = run_with_tar(
+                        _make_staging_rootfs_tar(sshd_config_bytes=mutated_cfg),
+                        staging_dir=custom_dir,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn("must name only HostKey", proc.stdout + proc.stderr)
+                    self.assertEqual(out, "")
 
     def test_rename_step_executes_and_checks_sha256sum(self):
         _vidx, verify_step = self._step_by_id("verify")
@@ -1307,6 +1558,7 @@ class TestStagingImageJob(unittest.TestCase):
                 BUILD2_DIR=str(b2),
                 REF_RECORD=str(ref_dir / "rootfs-build.json"),
                 ALLOWLIST=str(ALLOWLIST),
+                STAGING_DIR=str(STAGING_DIR),
                 GITHUB_OUTPUT=str(github_output),
             )
             vproc = subprocess.run(
