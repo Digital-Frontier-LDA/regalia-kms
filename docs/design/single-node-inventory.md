@@ -200,9 +200,9 @@ Not counted (false positives checked and left out):
 | Where | Cat | What it assumes, and what it becomes for N=1 (and odd N) |
 |---|---|---|
 | `e2e/three-node-recovery.py:164` | c | sorted(got["leases"]) == ["b","c"]: a's leases come from exactly b and c |
-| `internal/approval/approval.go:76-82` | b | `Binding.Signer` is "the ONE node that may spend this approval … Empty only where no node ID is configured (a single-node deployment)". This hook already exists; with N=1 approvals are not node-bound when NodeID is unset (`coordinator.go:404-411` fills it from the node's configuration). With one node the binding names that node; nothing changes. |
+| `internal/approval/approval.go:76-82` | b | `Binding.Signer` is "the ONE node that may spend this approval … Empty only where no node ID is configured (a single-node deployment)". This hook already exists; with N=1 approvals are not node-bound when NodeID is unset (`coordinator.go:408-415` fills it from the node's configuration). With one node the binding names that node; nothing changes. |
 | `internal/operations/approvals_test.go:208-246` | c | approvals for site-b refused on site-a. Assumes at least 2 nodes, but is harmless at N=1. |
-| `internal/operations/coordinator.go:289-291` | a | "re-enabling it is the majority's act". Assumes a majority of other nodes exists after a lone-survivor period. |
+| `internal/operations/coordinator.go:293-295` | a | "re-enabling it is the majority's act". Assumes a majority of other nodes exists after a lone-survivor period. |
 | `LIMITATIONS.md:201` | b | "An approval is for one node … a client's failover to another node needs fresh approvals". Node-pinning is harmless at N=1, but there is no failover. |
 | `LIMITATIONS.md:211` | b | "A lone survivor's full scope waits that long, plus 60 s". Survivor-only; n/a at N=1. |
 

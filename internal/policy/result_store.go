@@ -1075,3 +1075,65 @@ func (state *FileState) VoidPendingResult(ctx context.Context, key ResultStoreMa
 	}
 	return nil
 }
+
+// ResultStoreEvidence summarizes what stands in the result store for one key:
+// whether a valid entry exists, whether a valid marker exists, the marker's
+// state ("pending" or "created"), and the marker's key facts.
+type ResultStoreEvidence struct {
+	HasEntry    bool
+	HasMarker   bool
+	MarkerState string
+	Marker      ResultStoreMarker
+}
+
+func isValidResultStoreKey(key string) bool {
+	if len(key) != 64 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// InspectResultStoreKey reads the entry and marker standing under key through
+// the store's validated directory descriptor under state.mu.
+func (state *FileState) InspectResultStoreKey(key string) (ResultStoreEvidence, error) {
+	if !isValidResultStoreKey(key) {
+		return ResultStoreEvidence{}, errors.New("invalid result store key")
+	}
+	if state == nil {
+		return ResultStoreEvidence{}, errors.New("policy state unavailable")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.failed {
+		return ResultStoreEvidence{}, errors.New("policy state unavailable")
+	}
+	directory, parent, err := state.openResultStoreDirectoryAt(false)
+	if errors.Is(err, os.ErrNotExist) {
+		return ResultStoreEvidence{}, nil
+	}
+	if err != nil {
+		return ResultStoreEvidence{}, err
+	}
+	defer directory.Close()
+	defer parent.Close()
+	_, hasEntry, err := readEntryDocumentAt(directory, key)
+	if err != nil {
+		return ResultStoreEvidence{}, err
+	}
+	markerDoc, hasMarker, err := readMarkerDocumentAt(directory, key)
+	if err != nil {
+		return ResultStoreEvidence{}, err
+	}
+	return ResultStoreEvidence{
+		HasEntry:    hasEntry,
+		HasMarker:   hasMarker,
+		MarkerState: markerDoc.State,
+		Marker:      markerDoc.Marker,
+	}, nil
+}

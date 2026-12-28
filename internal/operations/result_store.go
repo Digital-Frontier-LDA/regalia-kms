@@ -474,6 +474,72 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	}
 }
 
+// VerifyReleaseTrail checks every "release" event in a verified audit trail
+// against its referenced "authorized" event, any matching "success" event for
+// the original request, and the result store's evidence (including after entry
+// collection).
 func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
-	return errors.New("not implemented")
+	bySequence := make(map[uint64]audit.Event, len(events))
+	for _, event := range events {
+		bySequence[event.Sequence] = event
+	}
+	for _, event := range events {
+		if event.Outcome != "release" {
+			continue
+		}
+		if event.Decision != "allow" {
+			return fmt.Errorf("release event %d has decision %q", event.Sequence, event.Decision)
+		}
+		var ref struct {
+			OriginalRequestID  string `json:"original_request_id"`
+			AuthorizedSequence uint64 `json:"authorized_sequence"`
+			ResultKey          string `json:"result_key"`
+			NoSuccessRecorded  bool   `json:"no_success_recorded"`
+		}
+		if len(event.Detail) == 0 || json.Unmarshal(event.Detail, &ref) != nil {
+			return fmt.Errorf("release event %d has malformed detail", event.Sequence)
+		}
+		if ref.OriginalRequestID == "" || ref.AuthorizedSequence == 0 || ref.ResultKey == "" {
+			return fmt.Errorf("release event %d is missing reservation reference fields", event.Sequence)
+		}
+		authorized, ok := bySequence[ref.AuthorizedSequence]
+		if !ok || authorized.Sequence >= event.Sequence ||
+			authorized.Decision != "allow" || authorized.Outcome != "authorized" ||
+			authorized.RequestID != ref.OriginalRequestID ||
+			authorized.Principal != event.Principal || authorized.ObjectID != event.ObjectID ||
+			authorized.Purpose != event.Purpose || authorized.Operation != event.Operation {
+			return fmt.Errorf("release event %d does not match authorized event %d", event.Sequence, ref.AuthorizedSequence)
+		}
+		hasSuccess := false
+		for _, prior := range events {
+			if prior.Sequence <= authorized.Sequence || prior.Sequence >= event.Sequence {
+				continue
+			}
+			if prior.Decision == "allow" && prior.Outcome == "success" &&
+				prior.RequestID == ref.OriginalRequestID &&
+				prior.Principal == event.Principal && prior.ObjectID == event.ObjectID &&
+				prior.Operation == event.Operation {
+				hasSuccess = true
+				break
+			}
+		}
+		if hasSuccess {
+			continue
+		}
+		if state == nil {
+			return fmt.Errorf("release event %d has no matching success and no result store to inspect", event.Sequence)
+		}
+		evidence, err := state.InspectResultStoreKey(ref.ResultKey)
+		if err != nil {
+			return fmt.Errorf("release event %d result store evidence: %w", event.Sequence, err)
+		}
+		if !evidence.HasMarker || evidence.MarkerState != "created" {
+			return fmt.Errorf("release event %d lacks a created marker for result %s", event.Sequence, ref.ResultKey)
+		}
+		if evidence.Marker.Principal != event.Principal || evidence.Marker.ObjectID != event.ObjectID ||
+			evidence.Marker.Purpose != event.Purpose || evidence.Marker.Operation != event.Operation {
+			return fmt.Errorf("release event %d marker does not match release identity", event.Sequence)
+		}
+	}
+	return nil
 }
