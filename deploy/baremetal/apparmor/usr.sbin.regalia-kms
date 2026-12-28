@@ -94,6 +94,11 @@ profile regalia-kms {
   owner /var/lib/regalia-kms/*.jsonl rwk,
   owner /var/lib/regalia-kms/*.jsonl.high-water rw,
   owner /var/lib/regalia-kms/*.jsonl.high-water.tmp rw,
+  # policy_state_path's result store     internal/policy/result_store.go StoreResult, readResultStoreFile
+  # <journal>.results/ is made on first write (0700); each entry and its .created marker is written
+  # as <name>.tmp, fsynced and renamed, and the directory and its parent are fsynced. No deeper path.
+  owner /var/lib/regalia-kms/*.jsonl.results/ rw,
+  owner /var/lib/regalia-kms/*.jsonl.results/* rw,
 
   # ---- the fencing lease ----
   # fencing_lease_path: written by regalia-fence, read here.   internal/fencing/gate.go readLease

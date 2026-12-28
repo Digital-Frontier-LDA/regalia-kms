@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const stateGenesisHash = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -52,9 +54,24 @@ type FileState struct {
 	recoveries         map[string]recoveryMark
 	sequenceRecoveries uint64
 	orphanedSlots      map[string]OrphanedSlotRange
+	// voidedReservations stands a committed void for the reservation it un-spent, keyed by the
+	// journal's own nonceKey — policy, object, principal, nonce (result_store.go): the
+	// identity the void names in the journal, and the one the store's entry carries. A void
+	// is a journal event in the sequence-recovery family, replayed at every open (not built
+	// yet); until it is, nothing in the daemon stands a void, and the store's write re-checks
+	// the record anyway, so the replay has one line to stand a void where it belongs.
+	voidedReservations map[string]struct{}
 	closed             bool
 	failed             bool
 	path               string
+	// directory is the journal's own directory, opened once at OpenFileState and held for the
+	// state's life: the journal is opened relative to it, and the result store works only
+	// through it — nothing is placed or read through the journal's configured path again (the store's path
+	// rule still reads the name, and can refuse on it, never redirect), so a directory moved, replaced
+	// or shown elsewhere after the open does not move the store. lock is the descriptor the
+	// exclusive lock was taken on before the first read, when the journal already stood.
+	directory *os.File
+	lock      *os.File
 }
 
 // highWaterSuffix names the sidecar recording the furthest this journal has ever reached.
@@ -238,6 +255,12 @@ func VerifyState(path string) (StateSummary, error) {
 }
 
 func OpenFileState(path string) (*FileState, error) {
+	return openFileState(path, true)
+}
+
+// openFileState is OpenFileState; retry allows one more open through the locked replay when a
+// journal this open created was written by another state before this one could lock it.
+func openFileState(path string, retry bool) (*FileState, error) {
 	state := &FileState{lastHash: stateGenesisHash, nonces: make(map[string]struct{}), totals: make(map[string]uint64), sequences: make(map[string]uint64)}
 	// FAULT INJECTION CLASS (#334) [state.OpenFileState/read-state]: `err != nil` is covered --
 	// without it a journal that is not a hash chain OPENS FOR WRITING, every nonce it recorded
@@ -245,7 +268,36 @@ func OpenFileState(path string) (*FileState, error) {
 	// fixture carries no sidecar on purpose, or the truncation rule below would refuse the file
 	// anyway and prove nothing. `!errors.Is(err, os.ErrNotExist)` is the operand that lets a
 	// FIRST open create the journal, and is pinned by every test that opens a fresh one.
-	events, err := readState(path)
+	//
+	// THE DIRECTORY IS OPENED ONCE, AND THE LOCK COMES BEFORE THE FIRST READ. The journal's
+	// directory is opened here and held for the state's life; the journal is opened relative to
+	// it, without following a link. When the journal already stands, the exclusive lock is
+	// taken on it before a byte is read, so a second state that starts later — by this name or
+	// by any other view of the same file — is refused before it reads, never after it has
+	// loaded its own copy of the replay and quota maps.
+	directory, base, err := openJournalDirectory(path)
+	if err != nil {
+		return nil, err
+	}
+	held := false
+	defer func() {
+		if !held {
+			directory.Close()
+		}
+	}()
+	lock, err := lockJournal(directory, base)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	defer func() {
+		if !held && lock != nil {
+			lock.Close()
+		}
+	}()
+	var events []stateEvent
+	if lock != nil {
+		events, err = readStateFile(lock)
+	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -290,9 +342,43 @@ func OpenFileState(path string) (*FileState, error) {
 	// A diagnosis naming a syscall that never ran, on a file that was never opened, with an
 	// errno about the handle rather than about the path. Covered by a ledger row whose fixture
 	// is a path under a directory that does not exist -- no permission bit, no uid.
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	// The journal is opened relative to the held directory, never followed through a link; a
+	// journal that did not stand at the lock is created here, and only here (O_EXCL: one that
+	// appeared since is refused, not adopted unread).
+	flags := unix.O_APPEND | unix.O_WRONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	if lock == nil {
+		flags |= unix.O_CREAT | unix.O_EXCL
+	}
+	descriptor, err := unix.Openat(int(directory.Fd()), base, flags, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open policy state: %w", err)
+	}
+	file := os.NewFile(uintptr(descriptor), path)
+	if lock == nil {
+		afterJournalCreated()
+	}
+	// A JOURNAL THIS OPEN CREATED IS LOCKED AT ONCE, AND MUST STILL BE EMPTY. O_EXCL proves the
+	// file was new when it was made, not that this open is its first writer: another state that
+	// opened it as an existing journal may have locked it, reserved and closed in between. Its
+	// history was never read here, so a journal that is no longer empty is opened again through
+	// the locked replay, once; never adopted with the empty maps this open holds.
+	if lock == nil {
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("policy state is already open by another process: %w", err)
+		}
+		var created unix.Stat_t
+		if err := unix.Fstat(int(file.Fd()), &created); err != nil {
+			file.Close()
+			return nil, fmt.Errorf("stat policy state: %w", err)
+		}
+		if created.Size != 0 {
+			file.Close()
+			if !retry {
+				return nil, errors.New("policy state journal was written by another state while this one created it")
+			}
+			return openFileState(path, false)
+		}
 	}
 	// FAULT INJECTION CLASS (#334) [state.OpenFileState/stat-journal]: §17 unreachable -- fstat
 	// on a descriptor OpenFile just returned does not fail portably. Unlike the load.go twin,
@@ -316,13 +402,21 @@ func OpenFileState(path string) (*FileState, error) {
 	// full daily cap. An advisory lock held for the process lifetime makes that a startup failure
 	// instead of a silent double-spend. The active/passive lease governs SITES; this governs one
 	// journal, which is a different question and needs its own answer.
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("policy state is already open by another process: %w", err)
+	// The lock was taken before the read when the journal stood; the descriptor written to must
+	// then be the very file that was locked and read. A journal created above was locked when it
+	// was created, and proved still empty.
+	if lock != nil {
+		if err := sameFile(lock, file); err != nil {
+			file.Close()
+			return nil, err
+		}
 	}
 
 	state.path = path
 	state.file = file
+	state.directory = directory
+	state.lock = lock
+	held = true
 	return state, nil
 }
 
@@ -464,7 +558,67 @@ func (state *FileState) Close() error {
 		return nil
 	}
 	state.closed = true
-	return state.file.Close()
+	err := state.file.Close()
+	if state.lock != nil {
+		state.lock.Close()
+	}
+	if state.directory != nil {
+		state.directory.Close()
+	}
+	return err
+}
+
+// openJournalDirectory opens the journal's own directory once — the prefix of its path, not
+// cleaned — and returns it with the journal's name in it.
+func openJournalDirectory(path string) (*os.File, string, error) {
+	parentName, base := splitJournalPath(path)
+	descriptor, err := unix.Open(parentName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, "", fmt.Errorf("open policy state directory: %w", err)
+	}
+	return os.NewFile(uintptr(descriptor), parentName), base, nil
+}
+
+// lockJournal opens a journal that already stands, relative to its directory and without
+// following a link, and takes the exclusive lock on it before anything reads it. A journal
+// that does not stand yet is os.ErrNotExist: the first open creates it.
+func lockJournal(directory *os.File, base string) (*os.File, error) {
+	descriptor, err := unix.Openat(int(directory.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, os.ErrNotExist
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open policy state: %w", err)
+	}
+	file := os.NewFile(uintptr(descriptor), filepathJoinRaw(directory.Name(), base))
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("policy state is already open by another process: %w", err)
+	}
+	return file, nil
+}
+
+// sameFile refuses two descriptors that are not the same file.
+func sameFile(first, second *os.File) error {
+	var a, b unix.Stat_t
+	if err := unix.Fstat(int(first.Fd()), &a); err != nil {
+		return fmt.Errorf("stat policy state: %w", err)
+	}
+	if err := unix.Fstat(int(second.Fd()), &b); err != nil {
+		return fmt.Errorf("stat policy state: %w", err)
+	}
+	if a.Dev != b.Dev || a.Ino != b.Ino {
+		return errors.New("policy state journal changed while it was being opened")
+	}
+	return nil
+}
+
+// filepathJoinRaw joins a directory name and a file name with one separator, without cleaning.
+func filepathJoinRaw(directory, name string) string {
+	if strings.HasSuffix(directory, "/") {
+		return directory + name
+	}
+	return directory + "/" + name
 }
 
 func readState(path string) ([]stateEvent, error) {
@@ -473,6 +627,11 @@ func readState(path string) ([]stateEvent, error) {
 		return nil, err
 	}
 	defer file.Close()
+	return readStateFile(file)
+}
+
+// readStateFile reads the journal from an open descriptor, from its start.
+func readStateFile(file *os.File) ([]stateEvent, error) {
 	// FAULT INJECTION CLASS (#334) [state.readState/stat]: two leaves. `err != nil` is §17
 	// unreachable and shares this return with the IsRegular half, so even an inducible fstat
 	// fault could not be isolated from it. `!IsRegular()` IS reachable -- a directory at the
@@ -602,7 +761,7 @@ func (state *FileState) RequireAcknowledged(sequence uint64, hash string) error 
 		return fmt.Errorf("%w: the journal ends at reservation %d, but the collector acknowledged an operation authorized at reservation %d; the journal (and its high-water mark) were restored from an earlier point, and the nonces and quota spent since would be spendable again",
 			ErrBehindCollector, state.sequence, sequence)
 	}
-	events, err := readState(state.path)
+	events, err := state.readJournal()
 	if err != nil {
 		return fmt.Errorf("policy state journal: %w", err)
 	}
@@ -617,3 +776,28 @@ func (state *FileState) RequireAcknowledged(sequence uint64, hash string) error 
 	}
 	return fmt.Errorf("%w: reservation %d is not in the journal", ErrDivergedFromCollector, sequence)
 }
+
+// readJournal reads the journal this state holds, through its held directory and without
+// following a link: nothing is read through the name while the state runs. A state built without
+// a directory (a white-box fixture) reads by its path.
+func (state *FileState) readJournal() ([]stateEvent, error) {
+	if state.directory == nil {
+		return readState(state.path)
+	}
+	_, base := splitJournalPath(state.path)
+	descriptor, err := unix.Openat(int(state.directory.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(descriptor), state.path)
+	defer file.Close()
+	if err := sameFile(file, state.file); err != nil {
+		return nil, err
+	}
+	return readStateFile(file)
+}
+
+// afterJournalCreated runs between a journal's creation and its lock. Production runs nothing
+// there; a test replaces it, restored with t.Cleanup, to let another state open the new journal,
+// reserve and close in that window.
+var afterJournalCreated = func() {}
