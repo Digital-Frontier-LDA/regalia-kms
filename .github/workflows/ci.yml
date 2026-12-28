@@ -1301,12 +1301,30 @@ jobs:
           ALLOWLIST: deploy/baremetal/image/staging/package-diffs.txt
         run: |
           python3 -I - "$BUILD1_DIR" "$BUILD2_DIR" "$REF_RECORD" "$ALLOWLIST" "$GITHUB_OUTPUT" <<'PY'
-          import hashlib, json, os, re, sys
+          import hashlib, json, os, re, stat, sys
 
           build1_dir, build2_dir, ref_record_path, allowlist_path, github_output = sys.argv[1:6]
           if os.path.realpath(build1_dir) == os.path.realpath(build2_dir):
               print(f"::error::BUILD1_DIR and BUILD2_DIR are the same directory: {build1_dir}")
               sys.exit(1)
+
+          def regular_file_id(path, label):
+              try:
+                  st = os.lstat(path)
+              except OSError as exc:
+                  print(f"::error::{label} cannot be inspected: {path}: {exc}")
+                  sys.exit(1)
+              if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                  print(f"::error::{label} must be a regular file (not a symlink): {path}")
+                  sys.exit(1)
+              return (st.st_dev, st.st_ino)
+
+          for filename in ("rootfs-build.json", "rootfs.tar", "usr.erofs", "usr.verity"):
+              id1 = regular_file_id(os.path.join(build1_dir, filename), f"build-1 {filename}")
+              id2 = regular_file_id(os.path.join(build2_dir, filename), f"build-2 {filename}")
+              if id1 == id2:
+                  print(f"::error::{filename} in build-1 and build-2 are the same file (device:inode {id1[0]}:{id1[1]})")
+                  sys.exit(1)
 
           def sha256_file(path):
               h = hashlib.sha256()
