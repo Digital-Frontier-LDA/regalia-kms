@@ -36,6 +36,16 @@ func NewStandby(leasePath, statePath, site, registryDigest string, publicKey ed2
 	if leasePath == "" || statePath == "" || site == "" || registryDigest == "" || len(publicKey) != ed25519.PublicKeySize || now == nil {
 		return nil, errors.New("invalid fencing configuration")
 	}
+	// The journal's standing is keyed by its cleaned absolute path, and a
+	// relative path has none that does not depend on the process's working
+	// directory, so Open refuses it. Refusing it here too keeps a
+	// misconfiguration a startup error, which is what this constructor is
+	// for: acquire discards the error a failed open returns, so a standby
+	// built on a relative path would sit permanently unready with nothing
+	// to fix.
+	if _, err := journalKey(statePath); err != nil {
+		return nil, err
+	}
 	key := append(ed25519.PublicKey(nil), publicKey...)
 	return &Standby{open: func() (*Gate, error) {
 		return Open(leasePath, statePath, site, registryDigest, key, now)

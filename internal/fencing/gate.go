@@ -91,11 +91,13 @@ func Open(leasePath, statePath, site, registryDigest string, publicKey ed25519.P
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if epoch == 0 && errors.Is(err, os.ErrNotExist) && journalHeadTrusted(key) {
+	if epoch == 0 && journalHeadTrusted(key) {
 		// This process already trusted a head in this journal: it is
-		// established. Its absence is a loss to refuse, not a first grant to
-		// create — recreating it would start a chain detached from the head
-		// the process knew.
+		// established. Finding it gone — missing, or emptied, which verifies
+		// at epoch 0 exactly as a missing one does — is a loss to refuse, not
+		// a first grant to create: recreating it, or writing a first record
+		// on its blank page, would start a chain detached from the head the
+		// process knew.
 		return nil, errEpochJournalLost
 	}
 	gate := &Gate{leasePath: leasePath, statePath: statePath, journalKey: key, publicKey: append(ed25519.PublicKey(nil), publicKey...), site: site, registryDigest: registryDigest, now: now, maxEpoch: epoch, lastHash: hash}
@@ -296,7 +298,8 @@ type journalStanding struct {
 	unproven bool
 	// headTrusted: this process verified a head in this journal at an open,
 	// or extended it with a successful append. The journal is established:
-	// it is created no more, and its absence is refused, not recreated.
+	// it is created no more, and finding it missing or emptied is refused,
+	// not recreated.
 	headTrusted bool
 }
 
@@ -358,21 +361,27 @@ func markJournalHeadTrusted(path string) {
 var errEpochJournalUnproven = errors.New("fencing epoch journal is unproven; restart required")
 
 // errEpochJournalLost is returned by Open when a journal this process already
-// trusted a head in has disappeared. Its absence is a storage loss, not a
-// first grant: creating it again would start a chain detached from the head
-// the process knew.
-var errEpochJournalLost = errors.New("fencing epoch journal is missing; it was established in this process")
+// trusted a head in has disappeared or been emptied. Neither is a first
+// grant: creating the journal again, or writing a first record on its blank
+// page, would start a chain detached from the head the process knew.
+var errEpochJournalLost = errors.New("fencing epoch journal is missing or empty; it was established in this process")
 
 // syncJournalDirectory makes the journal's own existence durable: on a
 // create, the directory entry is what names the file the record was written
 // into, and a failure here is a failure of the append, not of a later read.
 func syncJournalDirectory(path string) error {
-	directory, err := os.Open(filepath.Dir(path))
+	directory := filepath.Dir(path)
+	// Open the directory the way the journal itself is opened: it must name
+	// a directory and it must not block. This runs while the gate lock is
+	// held, and the directory's path was last looked at when the journal was
+	// opened — whatever stands there now must not be able to wedge the gate.
+	descriptor, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
-	defer directory.Close()
-	return directory.Sync()
+	file := os.NewFile(uintptr(descriptor), directory)
+	defer file.Close()
+	return file.Sync()
 }
 
 func appendEpoch(path, key, previous string, epoch uint64) (string, error) {
@@ -482,12 +491,19 @@ func verifyEpochJournal(path string) (uint64, string, error) {
 	// the decoder above cannot see the difference: it decodes the last
 	// record and reaches EOF either way. The tail check is the only refusal
 	// that sees it. An empty journal has no final record and no torn line:
-	// it is the first grant's blank page, not a failure.
+	// it is the first grant's blank page, not a failure. A file that is not
+	// empty and holds no record is not that blank page: nothing writes one —
+	// the first grant creates the file and appends its first record — and the
+	// decoder reads whitespace and newlines as nothing at all, so only a
+	// check outside the decode can see it.
 	size, err := file.Seek(0, io.SeekEnd)
 	if err != nil {
 		return 0, "", errors.New("fencing journal integrity failure")
 	}
 	if size > 0 {
+		if maximum == 0 {
+			return 0, "", errors.New("fencing journal integrity failure")
+		}
 		last := make([]byte, 1)
 		if _, err := file.ReadAt(last, size-1); err != nil || last[0] != '\n' {
 			return 0, "", errors.New("fencing journal integrity failure")
@@ -502,10 +518,10 @@ func verifyEpochJournal(path string) (uint64, string, error) {
 // being — a lease: the control-plane export verifies the journal before carrying it out, and
 // the offline restore inspection verifies it again over the decrypted bytes (#49). Unlike
 // Gate.Open, which treats a missing journal as the first grant — unless this process has
-// already trusted a head in it, in which case the absence is a loss and Open refuses — a
-// missing file here is the os.ErrNotExist the caller asked about; deciding whether absence is
-// legitimate belongs to the caller, because the export and the live gate answer that question
-// differently.
+// already trusted a head in it, in which case finding it missing or empty is a loss and
+// Open refuses — a missing file here is the os.ErrNotExist the caller asked about; deciding
+// whether absence is legitimate belongs to the caller, because the export and the live
+// gate answer that question differently.
 func VerifyEpochs(path string) (uint64, string, error) {
 	return verifyEpochJournal(path)
 }
