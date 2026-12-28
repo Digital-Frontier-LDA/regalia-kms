@@ -686,10 +686,21 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	if coordinator.fencing != nil {
 		// Refuse an already-cancelled request without evaluating the lease, and detach
 		// cancellation during the local lease file read so a client cancel cannot mark
-		// the shared fencing snapshot not held.
-		if ctx.Err() != nil || !coordinator.fencing.Ready(context.WithoutCancel(ctx)) {
+		// the shared fencing snapshot not held. Re-check ctx.Err() after Ready returns
+		// true so a cancellation that landed during the read still withholds output.
+		if ctx.Err() != nil {
+			zero(output)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if !coordinator.fencing.Ready(context.WithoutCancel(ctx)) {
 			zero(output)
 			coordinator.recordOrCount(ctx, request, route, "deny", "fenced", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if ctx.Err() != nil {
+			zero(output)
+			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
 			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
 	}

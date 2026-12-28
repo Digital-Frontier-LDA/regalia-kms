@@ -22,6 +22,7 @@ type scriptLeaseHolder struct {
 	calls       int
 	sawCanceled bool
 	lastCtx     context.Context
+	onReady     func()
 }
 
 func (holder *scriptLeaseHolder) Ready(ctx context.Context) bool {
@@ -29,6 +30,9 @@ func (holder *scriptLeaseHolder) Ready(ctx context.Context) bool {
 	holder.lastCtx = ctx
 	if ctx != nil && ctx.Err() != nil {
 		holder.sawCanceled = true
+	}
+	if holder.onReady != nil {
+		holder.onReady()
 	}
 	return holder.ready
 }
@@ -157,8 +161,34 @@ func TestTheFinalReadinessCheckDoesNotPassCanceledContextToTheLease(t *testing.T
 		}
 		drafts := recorder.fake.drafts
 		if len(drafts) != 3 || drafts[0].Outcome != "authorized" || drafts[1].Outcome != "success" ||
-			drafts[2].Decision != "deny" || drafts[2].Outcome != "fenced" {
-			t.Fatalf("audit events = %#v, want authorized, success, then deny/fenced", drafts)
+			drafts[2].Decision != "deny" || drafts[2].Outcome != "request-cancelled" {
+			t.Fatalf("audit events = %#v, want authorized, success, then deny/request-cancelled", drafts)
+		}
+	})
+	t.Run("cancelled during lease check", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
+		coordinator, _, recorder, hardware, _ := admissionFixture(t, gate)
+		captured := &captureHardware{inner: hardware}
+		coordinator.hardware = captured
+		holder := &scriptLeaseHolder{ready: true, onReady: cancel}
+		coordinator.RequireFencing(holder)
+		result, err := coordinator.Execute(ctx, operationRequest())
+		wantNotAdmitted(t, result, err)
+		if hardware.calls != 1 {
+			t.Fatalf("the token was used %d times, want 1", hardware.calls)
+		}
+		if len(captured.calls) != 1 || len(captured.calls[0].output) == 0 || !bytesAreZero(captured.calls[0].output) {
+			t.Fatalf("the cancelled refusal did not zero the output slice: %#v", captured.calls)
+		}
+		if holder.calls != 1 || holder.sawCanceled || holder.lastCtx == nil || holder.lastCtx.Err() != nil {
+			t.Fatalf("lease calls=%d sawCanceled=%t lastCtx=%v, want 1 call with detached context", holder.calls, holder.sawCanceled, holder.lastCtx)
+		}
+		drafts := recorder.drafts
+		if len(drafts) != 3 || drafts[0].Outcome != "authorized" || drafts[1].Outcome != "success" ||
+			drafts[2].Decision != "deny" || drafts[2].Outcome != "request-cancelled" {
+			t.Fatalf("audit events = %#v, want authorized, success, then deny/request-cancelled", drafts)
 		}
 	})
 	t.Run("detached context on live request", func(t *testing.T) {
@@ -217,6 +247,11 @@ func TestTheFinalReadinessCheckDoesNotPassCanceledContextToTheLease(t *testing.T
 		held, epoch, _, ok := standby.Snapshot()
 		if !ok || !held || epoch != 1 {
 			t.Fatalf("standby snapshot = (held=%t, epoch=%d, ok=%t), want (true, 1, true)", held, epoch, ok)
+		}
+		drafts := recorder.fake.drafts
+		if len(drafts) != 3 || drafts[0].Outcome != "authorized" || drafts[1].Outcome != "success" ||
+			drafts[2].Decision != "deny" || drafts[2].Outcome != "request-cancelled" {
+			t.Fatalf("audit events = %#v, want authorized, success, then deny/request-cancelled", drafts)
 		}
 	})
 }
