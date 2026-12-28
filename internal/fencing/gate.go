@@ -53,6 +53,7 @@ type Gate struct {
 	mu             sync.Mutex
 	leasePath      string
 	statePath      string
+	journalKey     string
 	publicKey      ed25519.PublicKey
 	site           string
 	registryDigest string
@@ -67,11 +68,19 @@ func Open(leasePath, statePath, site, registryDigest string, publicKey ed25519.P
 	if leasePath == "" || statePath == "" || site == "" || registryDigest == "" || len(publicKey) != ed25519.PublicKeySize || now == nil {
 		return nil, errors.New("invalid fencing configuration")
 	}
+	// THE STANDING IS KEPT BY THE JOURNAL'S CLEANED ABSOLUTE PATH, NOT BY THE
+	// CALLER'S SPELLING OF IT: two spellings of one journal must share the
+	// standing a failed append leaves behind, and a relative path has no
+	// absolute path that does not depend on the process's working directory.
+	key, err := journalKey(statePath)
+	if err != nil {
+		return nil, err
+	}
 	// An earlier gate for this journal failed to make an append durable.
 	// The only cure is a new process, which no re-opening can summon, so the
 	// journal is refused outright instead of being re-read as if nothing had
 	// happened.
-	if journalUnproven(statePath) {
+	if journalUnproven(key) {
 		return nil, errEpochJournalUnproven
 	}
 	// THE JOURNAL IS VERIFIED IN FULL AT EVERY OPEN. The scan walks every record
@@ -82,19 +91,19 @@ func Open(leasePath, statePath, site, registryDigest string, publicKey ed25519.P
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if epoch == 0 && errors.Is(err, os.ErrNotExist) && journalHeadTrusted(statePath) {
+	if epoch == 0 && errors.Is(err, os.ErrNotExist) && journalHeadTrusted(key) {
 		// This process already trusted a head in this journal: it is
 		// established. Its absence is a loss to refuse, not a first grant to
 		// create — recreating it would start a chain detached from the head
 		// the process knew.
 		return nil, errEpochJournalLost
 	}
-	gate := &Gate{leasePath: leasePath, statePath: statePath, publicKey: append(ed25519.PublicKey(nil), publicKey...), site: site, registryDigest: registryDigest, now: now, maxEpoch: epoch, lastHash: hash}
+	gate := &Gate{leasePath: leasePath, statePath: statePath, journalKey: key, publicKey: append(ed25519.PublicKey(nil), publicKey...), site: site, registryDigest: registryDigest, now: now, maxEpoch: epoch, lastHash: hash}
 	if gate.lastHash == "" {
 		gate.lastHash = genesisHash
 	}
 	if epoch > 0 {
-		markJournalHeadTrusted(statePath)
+		markJournalHeadTrusted(key)
 	}
 	if !gate.refreshLocked(context.Background()) {
 		return nil, ErrFenced
@@ -140,7 +149,7 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 	// re-derives everything else from disk but must not re-derive that. Once
 	// unproven, the journal is refused for the life of the process; only a
 	// restart clears it.
-	if journalUnproven(gate.statePath) {
+	if journalUnproven(gate.journalKey) {
 		return false
 	}
 	lease, err := readLease(gate.leasePath)
@@ -161,7 +170,7 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 		// on any failure — open, write, short write, sync of the file, sync
 		// of the directory — so this evaluation refuses, and every later one
 		// will, until the process restarts.
-		hash, err := appendEpoch(gate.statePath, gate.lastHash, lease.Epoch)
+		hash, err := appendEpoch(gate.statePath, gate.journalKey, gate.lastHash, lease.Epoch)
 		if err != nil {
 			return false
 		}
@@ -251,6 +260,20 @@ func noteEpochJournalRead() {
 	}
 }
 
+// journalKey maps a journal path to the spelling its standing is keyed by:
+// the cleaned absolute path. Two spellings of one journal — a dot segment, a
+// redundant slash — must share the standing a failed append leaves behind;
+// a key by the caller's raw spelling would let the second spelling re-derive
+// everything from disk and refuse nothing. A relative path is refused: its
+// spelling depends on the process's working directory, which nothing in the
+// gate controls.
+func journalKey(statePath string) (string, error) {
+	if !filepath.IsAbs(statePath) {
+		return "", errors.New("invalid fencing configuration")
+	}
+	return filepath.Clean(statePath), nil
+}
+
 // THE JOURNAL'S STANDING IS PROCESS-WIDE, NOT GATE-WIDE.
 //
 // A standby re-opens its gate on every failed open — a failed open is not
@@ -258,11 +281,12 @@ func noteEpochJournalRead() {
 // gate nor the standby can be trusted to remember what an earlier gate for
 // the same path proved, or failed to prove: re-opening is exactly where the
 // doubt a failed append leaves behind gets lost. The standing therefore
-// lives here, at package level, keyed by the journal's path, where nothing
-// the process can create or discard can reach it, and only a process restart
-// starts with the table empty — the one event that makes a failed append's
-// fate certain again. The path key keeps distinct journals from sharing
-// standing.
+// lives here, at package level, keyed by the journal's cleaned absolute path
+// (journalKey; a relative path is refused at Open), where nothing the process
+// can create or discard can reach it, and only a process restart starts with
+// the table empty — the one event that makes a failed append's fate certain
+// again. The key keeps distinct journals from sharing standing, and one
+// journal's spellings — a dot segment, a redundant slash — from escaping it.
 type journalStanding struct {
 	// unproven: an append to this journal failed — the open, the write, a
 	// short write, the sync of the file, or the sync of the directory. The
@@ -351,7 +375,7 @@ func syncJournalDirectory(path string) error {
 	return directory.Sync()
 }
 
-func appendEpoch(path, previous string, epoch uint64) (string, error) {
+func appendEpoch(path, key, previous string, epoch uint64) (string, error) {
 	record := epochRecord{Epoch: epoch, PreviousHash: previous}
 	record.Hash = epochHash(record)
 	encoded, _ := json.Marshal(record)
@@ -366,30 +390,30 @@ func appendEpoch(path, previous string, epoch uint64) (string, error) {
 	// the append must refuse — creating it would start a chain detached from
 	// the head the process knew.
 	flags := unix.O_WRONLY | unix.O_APPEND | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK
-	if !journalHeadTrusted(path) {
+	if !journalHeadTrusted(key) {
 		flags |= unix.O_CREAT
 	}
 	descriptor, err := unix.Open(path, flags, 0o600)
 	if err != nil {
-		markJournalUnproven(path)
+		markJournalUnproven(key)
 		return "", fmt.Errorf("open fencing journal: %w", err)
 	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(descriptor, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o077 != 0 {
 		_ = unix.Close(descriptor)
-		markJournalUnproven(path)
+		markJournalUnproven(key)
 		return "", errors.New("unsafe fencing journal")
 	}
 	openFlags, err := unix.FcntlInt(uintptr(descriptor), unix.F_GETFL, 0)
 	if err != nil {
 		_ = unix.Close(descriptor)
-		markJournalUnproven(path)
+		markJournalUnproven(key)
 		return "", fmt.Errorf("fencing journal flags: %w", err)
 	}
 	if openFlags&unix.O_NONBLOCK != 0 {
 		if err := unix.FcntlInt(uintptr(descriptor), unix.F_SETFL, openFlags&^unix.O_NONBLOCK); err != nil {
 			_ = unix.Close(descriptor)
-			markJournalUnproven(path)
+			markJournalUnproven(key)
 			return "", fmt.Errorf("fencing journal flags: %w", err)
 		}
 	}
@@ -399,21 +423,21 @@ func appendEpoch(path, previous string, epoch uint64) (string, error) {
 	if err != nil || written != len(encoded) {
 		// A short write leaves a torn line in the journal: the record is
 		// neither wholly there nor wholly gone, so the journal is unproven.
-		markJournalUnproven(path)
+		markJournalUnproven(key)
 		return "", errors.New("append fencing journal")
 	}
 	if err := syncEpochJournal(file); err != nil {
 		// The record reached the journal; its durability is unproven — it
 		// may be durable or it may be lost with the unsynced page, and no
 		// in-process read can tell which.
-		markJournalUnproven(path)
+		markJournalUnproven(key)
 		return "", fmt.Errorf("sync fencing journal: %w", err)
 	}
 	if err := syncJournalDirectory(path); err != nil {
-		markJournalUnproven(path)
+		markJournalUnproven(key)
 		return "", fmt.Errorf("sync fencing journal directory: %w", err)
 	}
-	markJournalHeadTrusted(path)
+	markJournalHeadTrusted(key)
 	return record.Hash, nil
 }
 
@@ -446,12 +470,30 @@ func verifyEpochJournal(path string) (uint64, string, error) {
 	for {
 		var record epochRecord
 		if err := decoder.Decode(&record); errors.Is(err, io.EOF) {
-			return maximum, previous, nil
+			break
 		} else if err != nil || record.Epoch <= maximum || record.PreviousHash != previous || record.Hash != epochHash(record) {
 			return 0, "", errors.New("fencing journal integrity failure")
 		}
 		maximum, previous = record.Epoch, record.Hash
 	}
+	// A record is a line, and a line ends with its newline. A final record
+	// without its terminating newline is a torn write — the record may be
+	// complete JSON, but the write that closed the line never landed — and
+	// the decoder above cannot see the difference: it decodes the last
+	// record and reaches EOF either way. The tail check is the only refusal
+	// that sees it. An empty journal has no final record and no torn line:
+	// it is the first grant's blank page, not a failure.
+	size, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, "", errors.New("fencing journal integrity failure")
+	}
+	if size > 0 {
+		var last byte
+		if _, err := file.ReadAt(&last, size-1); err != nil || last != '\n' {
+			return 0, "", errors.New("fencing journal integrity failure")
+		}
+	}
+	return maximum, previous, nil
 }
 
 // VerifyEpochs is the exported form of the chain check Gate runs on open: it walks every epoch
