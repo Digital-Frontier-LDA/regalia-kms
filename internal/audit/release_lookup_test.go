@@ -162,3 +162,96 @@ func TestReusedRequestIDDoesNotCrossVouchAcrossReservationsAndRestart(t *testing
 
 	check(t, reopened)
 }
+
+func TestSuccessBindingRequiresMatchingPurposeAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	journalPath := filepath.Join(t.TempDir(), "audit.journal")
+	sink := &pausingReleaseSink{}
+	recorder, err := Open(journalPath, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		reqID     = "018f0000-0000-7000-8000-0000000000cc"
+		principal = "spiffe://regalia/workload/sops-prod"
+		objectID  = "production-sops"
+		purpose   = "sops-data-key"
+		operation = "sign"
+	)
+	key := strings.Repeat("a", 64)
+	now := time.Now().UTC()
+	baseDraft := Draft{
+		Timestamp:      now,
+		RequestID:      reqID,
+		Principal:      principal,
+		Decision:       "allow",
+		ObjectID:       objectID,
+		Purpose:        purpose,
+		Operation:      operation,
+		DeviceID:       "hsm-1",
+		RegistryDigest: "sha256:aa",
+		PolicyDigest:   "sha256:bb",
+		RBACDigest:     "sha256:cc",
+	}
+
+	auth := baseDraft
+	auth.Outcome = "authorized"
+	auth.Detail = json.RawMessage(`{"result_key":"` + key + `"}`)
+	if err := recorder.Record(ctx, auth, true); err != nil {
+		t.Fatal(err)
+	}
+
+	wrongPurpose := baseDraft
+	wrongPurpose.Purpose = "other-purpose"
+	wrongPurpose.Outcome = "success"
+	wrongPurpose.Detail = json.RawMessage(`{"authorized_sequence":1}`)
+	if err := recorder.Record(ctx, wrongPurpose, true); err != nil {
+		t.Fatal(err)
+	}
+
+	wantNoSuccess := func(t *testing.T, r *Recorder) {
+		t.Helper()
+		if recorded, acked, err := r.SuccessStatusForAuthorization(ctx, 1, reqID); err != nil || recorded || acked {
+			t.Fatalf("SuccessStatusForAuthorization(1) with mismatched purpose = (%t, %t, %v); want (false, false, nil)", recorded, acked, err)
+		}
+	}
+
+	wantNoSuccess(t, recorder)
+
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(journalPath, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNoSuccess(t, reopened)
+
+	matching := baseDraft
+	matching.Outcome = "success"
+	matching.Detail = json.RawMessage(`{"authorized_sequence":1}`)
+	if err := reopened.Record(ctx, matching, true); err != nil {
+		t.Fatal(err)
+	}
+
+	wantSuccess := func(t *testing.T, r *Recorder) {
+		t.Helper()
+		if recorded, acked, err := r.SuccessStatusForAuthorization(ctx, 1, reqID); err != nil || !recorded || !acked {
+			t.Fatalf("SuccessStatusForAuthorization(1) with matching purpose = (%t, %t, %v); want (true, true, nil)", recorded, acked, err)
+		}
+	}
+
+	wantSuccess(t, reopened)
+
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+	final, err := Open(journalPath, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer final.Close()
+
+	wantSuccess(t, final)
+}

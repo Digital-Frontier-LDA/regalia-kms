@@ -695,6 +695,7 @@ func (recorder *Recorder) indexEvent(event Event) {
 				auth.requestID == event.RequestID &&
 				auth.principal == event.Principal &&
 				auth.objectID == event.ObjectID &&
+				auth.purpose == event.Purpose &&
 				auth.operation == event.Operation {
 				if _, exists := recorder.successByAuthSeq[detail.AuthorizedSequence]; !exists {
 					recorder.successByAuthSeq[detail.AuthorizedSequence] = event.Sequence
