@@ -13,6 +13,7 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 REPRO_SH = ROOT / "e2e" / "rootfs-reproducible.sh"
 JOB = "test-rootfs-image"
 GATE = "ci-gate"
+PUSH_TO_MAIN_IF = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
 
 def load(path):
@@ -230,6 +231,91 @@ class TestRootfsImageJob(unittest.TestCase):
             {"actions/upload-artifact@" + pin},
             "%s upload-artifact pin (%s) does not match the pin used elsewhere in ci.yml (%r)"
             % (JOB, uses, sorted(other_uses)),
+        )
+
+    def test_upload_step_runs_only_on_push_to_main(self):
+        job = self.job()
+        uploads = [
+            step for step in job.get("steps") or []
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact")
+        ]
+        self.assertEqual(
+            len(uploads),
+            1,
+            "%s must have exactly one upload-artifact step (found %d)" % (JOB, len(uploads)),
+        )
+        self.assertEqual(
+            uploads[0].get("if"),
+            PUSH_TO_MAIN_IF,
+            "%s upload step must carry if: %s (got %r)" % (JOB, PUSH_TO_MAIN_IF, uploads[0].get("if")),
+        )
+
+    def test_checkout_disables_persist_credentials(self):
+        job = self.job()
+        checkouts = [
+            step for step in job.get("steps") or []
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout")
+        ]
+        self.assertEqual(
+            len(checkouts),
+            1,
+            "%s must have exactly one checkout step (found %d)" % (JOB, len(checkouts)),
+        )
+        params = checkouts[0].get("with") or {}
+        self.assertIsInstance(params, dict, "%s checkout step must define 'with'" % JOB)
+        self.assertIs(
+            params.get("persist-credentials"),
+            False,
+            "%s checkout step must set persist-credentials: false (got %r)"
+            % (JOB, params.get("persist-credentials")),
+        )
+
+    def test_uploaded_paths_all_start_with_test_prefix(self):
+        job = self.job()
+        uploads = [
+            step for step in job.get("steps") or []
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact")
+        ]
+        self.assertEqual(
+            len(uploads),
+            1,
+            "%s must have exactly one upload-artifact step (found %d)" % (JOB, len(uploads)),
+        )
+        params = uploads[0].get("with") or {}
+        self.assertIsInstance(params, dict, "%s upload step must define 'with'" % JOB)
+        raw_path = params.get("path")
+        self.assertIsInstance(raw_path, str, "%s upload path must be a string (got %r)" % (JOB, raw_path))
+        entries = [line.strip() for line in raw_path.splitlines() if line.strip()]
+        self.assertTrue(entries, "%s upload path must list at least one file" % JOB)
+        for entry in entries:
+            self.assertFalse(
+                entry.endswith("/"),
+                "%s upload path entry must name a file, not a directory: %r" % (JOB, entry),
+            )
+            basename = entry.rsplit("/", 1)[-1]
+            self.assertTrue(
+                basename.startswith("TEST-"),
+                "%s uploaded file basename must start with 'TEST-' (got %r from %r)"
+                % (JOB, basename, entry),
+            )
+
+    def test_setup_go_disables_cache(self):
+        job = self.job()
+        setups = [
+            step for step in job.get("steps") or []
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/setup-go")
+        ]
+        self.assertEqual(
+            len(setups),
+            1,
+            "%s must have exactly one setup-go step (found %d)" % (JOB, len(setups)),
+        )
+        params = setups[0].get("with") or {}
+        self.assertIsInstance(params, dict, "%s setup-go step must define 'with'" % JOB)
+        self.assertIs(
+            params.get("cache"),
+            False,
+            "%s setup-go step must set cache: false (got %r)" % (JOB, params.get("cache")),
         )
 
     def test_comment_block_marks_job_as_test_material_never_for_production(self):
