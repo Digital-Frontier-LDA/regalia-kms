@@ -4,10 +4,12 @@ Pins dual isolated builds of the staging variant, exact hash equality, package-d
 main-only TEST-prefixed upload with checksum verification, absence of signing keys/manifests, non-production
 warning, and ci-gate wiring."""
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +21,9 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 REPRO_SH = ROOT / "e2e" / "rootfs-reproducible.sh"
 ALLOWLIST = ROOT / "deploy" / "baremetal" / "image" / "staging" / "package-diffs.txt"
 STAGING_PACKAGES = ROOT / "deploy" / "baremetal" / "image" / "staging" / "packages.txt"
+STAGING_SSHD_CONFIG = ROOT / "deploy" / "baremetal" / "image" / "staging" / "sshd_config"
+STAGING_SSHD_SERVICE = ROOT / "deploy" / "baremetal" / "image" / "staging" / "regalia-staging-sshd.service"
+STAGING_HOSTKEY_CHECK = ROOT / "deploy" / "baremetal" / "image" / "staging" / "sshd-hostkey-check.sh"
 JOB = "test-staging-image"
 ROOTFS_JOB = "test-rootfs-image"
 GATE = "ci-gate"
@@ -146,6 +151,55 @@ def parse_allowlist(path=ALLOWLIST):
 
 def _packages_sha256(pkgs):
     return hashlib.sha256(("".join("%s\n" % p for p in pkgs)).encode("utf-8")).hexdigest()
+
+
+def _add_tar_dir(tf, name, mode=0o755):
+    info = tarfile.TarInfo(name=name)
+    info.type = tarfile.DIRTYPE
+    info.mode = mode
+    info.size = 0
+    tf.addfile(info)
+
+
+def _add_tar_file(tf, name, data, mode=0o644):
+    info = tarfile.TarInfo(name=name)
+    info.type = tarfile.REGTYPE
+    info.mode = mode
+    info.size = len(data)
+    tf.addfile(info, io.BytesIO(data))
+
+
+def _make_staging_rootfs_tar(
+    *,
+    include_ssh_dir=True,
+    sshd_config_bytes=None,
+    sshd_service_bytes=None,
+    hostkey_check_bytes=None,
+    omit_sshd_config=False,
+    omit_sshd_service=False,
+    omit_hostkey_check=False,
+    extra_entries=(),
+):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        _add_tar_dir(tf, "./etc/ssh/", mode=0o755)
+        if include_ssh_dir:
+            _add_tar_dir(tf, "./var/lib/regalia-staging/ssh/", mode=0o700)
+        if not omit_sshd_config:
+            cfg = STAGING_SSHD_CONFIG.read_bytes() if sshd_config_bytes is None else sshd_config_bytes
+            _add_tar_file(tf, "./usr/lib/regalia-staging/sshd_config", cfg, mode=0o644)
+        if not omit_sshd_service:
+            svc = STAGING_SSHD_SERVICE.read_bytes() if sshd_service_bytes is None else sshd_service_bytes
+            _add_tar_file(tf, "./usr/lib/systemd/system/regalia-staging-sshd.service", svc, mode=0o644)
+        if not omit_hostkey_check:
+            chk = STAGING_HOSTKEY_CHECK.read_bytes() if hostkey_check_bytes is None else hostkey_check_bytes
+            _add_tar_file(tf, "./usr/lib/regalia-staging/sshd-hostkey-check.sh", chk, mode=0o755)
+        for entry_name, payload in extra_entries:
+            if payload is None:
+                _add_tar_dir(tf, entry_name, mode=0o755)
+            else:
+                _add_tar_file(tf, entry_name, payload, mode=0o600)
+    return buf.getvalue()
 
 
 def _step_text(step):
@@ -473,6 +527,21 @@ class TestStagingImageJob(unittest.TestCase):
                 builder_lines[lineno - 1],
                 "deploy/baremetal/image/build-rootfs.sh:%d must delete temporary SSH host keys" % lineno,
             )
+        verify_ssh_lines = [
+            line for line in comment_lines
+            if "rootfs.tar" in line
+            and "tar -tf" in line
+            and "etc/ssh/ssh_host_*" in line
+            and "var/lib/regalia-staging/ssh/*" in line
+            and "/var/lib/regalia-staging/ssh/ssh_host_ed25519_key" in line
+            and "ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh" in line
+        ]
+        self.assertEqual(
+            len(verify_ssh_lines),
+            1,
+            "%s comment block must state on one line what the verify step checks in rootfs.tar (got %r)"
+            % (JOB, comment_lines),
+        )
 
     def test_package_diff_allowlist_file_format_and_coverage(self):
         self.assertTrue(ALLOWLIST.is_file(), "missing allowlist file: %s" % ALLOWLIST)
@@ -518,9 +587,11 @@ class TestStagingImageJob(unittest.TestCase):
         other_commit = "b" * 40
         roothash = "c" * 64
 
+        clean_rootfs_tar = _make_staging_rootfs_tar()
+
         def make_build(dirpath, variant, pkgs, rec_commit=commit, contents=None, record_overrides=None):
             data = contents or {
-                "rootfs.tar": b"fake-rootfs-tar\n",
+                "rootfs.tar": clean_rootfs_tar,
                 "usr.erofs": b"fake-usr-erofs\n",
                 "usr.verity": b"fake-usr-verity\n",
             }
@@ -618,7 +689,7 @@ class TestStagingImageJob(unittest.TestCase):
         for artifact in ("rootfs.tar", "usr.erofs", "usr.verity"):
             def plant_diff(_b1, b2, _ref_dir, _ref_rec, name=artifact):
                 contents = {
-                    "rootfs.tar": b"fake-rootfs-tar\n",
+                    "rootfs.tar": clean_rootfs_tar,
                     "usr.erofs": b"fake-usr-erofs\n",
                     "usr.verity": b"fake-usr-verity\n",
                 }
@@ -962,6 +1033,213 @@ class TestStagingImageJob(unittest.TestCase):
             self.assertIn("unexpected package difference (changed)", proc.stdout + proc.stderr)
             self.assertEqual(out, "")
 
+    def test_verify_step_checks_finished_rootfs_tar_ssh_host_keys_and_sshd_config(self):
+        _idx, verify_step = self._step_by_id("verify")
+        self.assertEqual(verify_step.get("shell"), "bash")
+        run_script = verify_step.get("run")
+        self.assertIsInstance(run_script, str)
+        self.assertIn('"tar", "-tf"', run_script)
+        self.assertIn('("build-1", build1_dir), ("build-2", build2_dir)', run_script)
+
+        allowlist = parse_allowlist(ALLOWLIST)
+        base_pkgs = ["base-files=13.8", "libc6=2.41-12", "python3=3.13.5-1"]
+        added_pkgs = sorted("%s=1.0-1" % pkg for (kind, pkg, _ver) in allowlist if kind == "added")
+        removed_set = {pkg for (kind, pkg, _ver) in allowlist if kind == "removed"}
+        staging_pkgs = sorted(
+            [p for p in base_pkgs if p.split("=", 1)[0] not in removed_set] + added_pkgs
+        )
+        commit = "a" * 40
+        roothash = "c" * 64
+        base_cfg = STAGING_SSHD_CONFIG.read_bytes()
+        base_svc = STAGING_SSHD_SERVICE.read_bytes()
+
+        def run_with_tar(tar_bytes):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                b1 = tmp / "build-1"
+                b2 = tmp / "build-2"
+                ref_dir = tmp / "ref"
+                b1.mkdir()
+                b2.mkdir()
+                ref_dir.mkdir()
+                data = {
+                    "rootfs.tar": tar_bytes,
+                    "usr.erofs": b"fake-usr-erofs\n",
+                    "usr.verity": b"fake-usr-verity\n",
+                }
+                digests = {}
+                for name, payload in data.items():
+                    for d in (b1, b2):
+                        (d / name).write_bytes(payload)
+                    digests[name] = hashlib.sha256(payload).hexdigest()
+                rec = {
+                    "commit": commit,
+                    "variant": "staging",
+                    "packages_sha256": _packages_sha256(staging_pkgs),
+                    "rootfs_sha256": digests["rootfs.tar"],
+                    "usr": {
+                        "roothash": roothash,
+                        "erofs_sha256": digests["usr.erofs"],
+                        "verity_sha256": digests["usr.verity"],
+                    },
+                    "packages": list(staging_pkgs),
+                }
+                for d in (b1, b2):
+                    (d / "rootfs-build.json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+                ref_rec = {
+                    "commit": commit,
+                    "variant": "production",
+                    "packages_sha256": _packages_sha256(base_pkgs),
+                    "rootfs_sha256": "d" * 64,
+                    "packages": list(base_pkgs),
+                }
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec, indent=1, sort_keys=True) + "\n")
+                github_output = tmp / "github_output"
+                github_output.write_text("")
+                env = dict(
+                    os.environ,
+                    BUILD1_DIR=str(b1),
+                    BUILD2_DIR=str(b2),
+                    REF_RECORD=str(ref_dir / "rootfs-build.json"),
+                    ALLOWLIST=str(ALLOWLIST),
+                    GITHUB_OUTPUT=str(github_output),
+                )
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", run_script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                return proc, github_output.read_text()
+
+        with self.subTest(case="clean_tar_with_empty_staging_ssh_dir"):
+            proc, out = run_with_tar(_make_staging_rootfs_tar(include_ssh_dir=True))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("build-1 rootfs.tar SSH host-key absence and sshd configuration verified.", proc.stdout)
+            self.assertIn("build-2 rootfs.tar SSH host-key absence and sshd configuration verified.", proc.stdout)
+            self.assertEqual(
+                set(self._parse_github_output(out)),
+                {"short_sha", "usr_erofs_sha256", "usr_verity_sha256", "rootfs_build_json_sha256"},
+            )
+
+        with self.subTest(case="clean_tar_without_staging_ssh_dir"):
+            proc, _out = run_with_tar(_make_staging_rootfs_tar(include_ssh_dir=False))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        no_hostkey_cfg = b"\n".join(
+            line for line in base_cfg.splitlines()
+            if not line.lstrip().lower().startswith(b"hostkey")
+        ) + b"\n"
+        failure_cases = (
+            (
+                "planted_etc_ssh_host_key_dot_slash",
+                _make_staging_rootfs_tar(extra_entries=[("./etc/ssh/ssh_host_ed25519_key", b"planted-key\n")]),
+                "forbidden SSH host-key entry",
+            ),
+            (
+                "planted_etc_ssh_host_key_no_prefix",
+                _make_staging_rootfs_tar(extra_entries=[("etc/ssh/ssh_host_ed25519_key", b"planted-key\n")]),
+                "forbidden SSH host-key entry",
+            ),
+            (
+                "planted_factory_etc_ssh_host_key",
+                _make_staging_rootfs_tar(extra_entries=[("./usr/share/factory/etc/ssh/ssh_host_ed25519_key", b"planted-key\n")]),
+                "forbidden SSH host-key entry",
+            ),
+            (
+                "planted_staging_ssh_key",
+                _make_staging_rootfs_tar(extra_entries=[("./var/lib/regalia-staging/ssh/ssh_host_ed25519_key", b"planted-key\n")]),
+                "forbidden SSH host-key entry",
+            ),
+            (
+                "planted_staging_ssh_pub",
+                _make_staging_rootfs_tar(extra_entries=[("./var/lib/regalia-staging/ssh/ssh_host_ed25519_key.pub", b"ssh-ed25519 AAAA\n")]),
+                "forbidden SSH host-key entry",
+            ),
+            (
+                "staging_ssh_path_is_regular_file",
+                _make_staging_rootfs_tar(include_ssh_dir=False, extra_entries=[("./var/lib/regalia-staging/ssh", b"not-a-dir\n")]),
+                "::error::",
+            ),
+            (
+                "sshd_config_extra_hostkey",
+                _make_staging_rootfs_tar(sshd_config_bytes=base_cfg + b"\nHostKey /etc/ssh/ssh_host_rsa_key\n"),
+                "must name only HostKey",
+            ),
+            (
+                "sshd_config_wrong_hostkey",
+                _make_staging_rootfs_tar(
+                    sshd_config_bytes=base_cfg.replace(
+                        b"/var/lib/regalia-staging/ssh/ssh_host_ed25519_key",
+                        b"/etc/ssh/ssh_host_ed25519_key",
+                    )
+                ),
+                "must name only HostKey",
+            ),
+            (
+                "sshd_config_missing_hostkey",
+                _make_staging_rootfs_tar(sshd_config_bytes=no_hostkey_cfg),
+                "must name only HostKey",
+            ),
+            (
+                "missing_sshd_config",
+                _make_staging_rootfs_tar(omit_sshd_config=True),
+                "missing required file",
+            ),
+            (
+                "unit_missing_execstartpre_hostkey_check",
+                _make_staging_rootfs_tar(
+                    sshd_service_bytes=base_svc.replace(
+                        b"ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh\n",
+                        b"",
+                    )
+                ),
+                "ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh",
+            ),
+            (
+                "unit_dash_prefixed_execstartpre",
+                _make_staging_rootfs_tar(
+                    sshd_service_bytes=base_svc.replace(
+                        b"ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh",
+                        b"ExecStartPre=-/usr/lib/regalia-staging/sshd-hostkey-check.sh",
+                    )
+                ),
+                "ExecStartPre=/usr/lib/regalia-staging/sshd-hostkey-check.sh",
+            ),
+            (
+                "unit_execstart_wrong_config",
+                _make_staging_rootfs_tar(
+                    sshd_service_bytes=base_svc.replace(
+                        b"ExecStart=/usr/sbin/sshd -D -e -f /usr/lib/regalia-staging/sshd_config",
+                        b"ExecStart=/usr/sbin/sshd -D -e -f /etc/ssh/sshd_config",
+                    )
+                ),
+                "ExecStart must run /usr/sbin/sshd",
+            ),
+            (
+                "missing_sshd_unit",
+                _make_staging_rootfs_tar(omit_sshd_service=True),
+                "missing required file",
+            ),
+            (
+                "missing_hostkey_check_script",
+                _make_staging_rootfs_tar(omit_hostkey_check=True),
+                "missing required executable",
+            ),
+            (
+                "corrupt_rootfs_tar_fails_closed",
+                b"not-a-valid-tar\n",
+                "::error::",
+            ),
+        )
+        for case, tar_bytes, expected_err in failure_cases:
+            with self.subTest(case=case):
+                proc, out = run_with_tar(tar_bytes)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(expected_err, proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
     def test_rename_step_executes_and_checks_sha256sum(self):
         _vidx, verify_step = self._step_by_id("verify")
         _ridx, rename_step = self._rename_step()
@@ -990,7 +1268,7 @@ class TestStagingImageJob(unittest.TestCase):
             b2.mkdir()
             ref_dir.mkdir()
             data = {
-                "rootfs.tar": b"content-rootfs.tar\n",
+                "rootfs.tar": _make_staging_rootfs_tar(),
                 "usr.erofs": b"content-usr.erofs\n",
                 "usr.verity": b"content-usr.verity\n",
             }
