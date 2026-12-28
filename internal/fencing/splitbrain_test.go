@@ -227,6 +227,7 @@ func TestARestoredSiteReAcceptsASupersededLeaseWhileItLasts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The gate must be reopened to re-read the journal — a restored host is a new process.
+	resetJournalStanding()
 	restored, err := NewStandby(site.leasePath, site.statePath, "sitea", splitBrainDigest, publicKey, clock.Now)
 	if err != nil {
 		t.Fatal(err)

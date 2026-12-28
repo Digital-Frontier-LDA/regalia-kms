@@ -270,6 +270,11 @@ the real hardware or in the real setting), **accepted** (a risk taken on purpose
   - **Availability cost:** with one node dead and not yet quarantined, an unplanned reboot of a second
     node stops lease renewals until the owner quarantines the dead one, because of the boot rule. An
     alert after a set number of minutes unreachable prompts the owner.
+- **The fencing gate's process assumptions (FENCING.md):** one fencing gate per journal per
+  process — the standby opens it once and caches it — and the journal's standing is process-wide,
+  so a failed append refuses until the process restarts; a restart re-verifies the whole journal
+  but does not remember a previous establishment, so a journal replaced or rolled back on disk
+  between restarts by someone with write access to the state directory is not detected.
 - **Recovery with only one surviving peer: built (#387), not measured.** `recover apply --one-source`
   and `reanchor --one-source` take one peer's chain, in a bundle that peer and the owner's bundle key signed, and a short-lived statement that the owner signs off
   the nodes (`owner.py sign-recovery`). They are unit-tested only: no three-node scenario runs the one-source path yet (#391 rehearsed

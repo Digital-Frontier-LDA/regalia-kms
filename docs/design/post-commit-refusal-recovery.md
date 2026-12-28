@@ -33,7 +33,7 @@ But several refusal paths run **after** that commit, and none of them gives the 
 | P7 | the operation reported success and produced nothing | `coordinator.go:537-544` | same | "allow"/"empty-output" | 500 `INTERNAL`, not retryable |
 | P8 | the "success" audit record is not acknowledged | `coordinator.go:545-548` | same, **plus a verified signature is zeroed** (`coordinator.go:546`) | "allow"/"authorized" + "allow"/"success" — the success is durable locally only if its own write succeeded (`audit.go:413-418`); the shipper keeps draining the queue in the background after the refusal (`internal/audit/shipper.go:132-184`), so an unacknowledged success may be acknowledged later, and the `.shipped` mark can lag what the collector confirmed (the mark's write error is ignored, `shipper.go:159-162`) | 503, retryable |
 | P9 | the final gate check, after the success record is acknowledged and before the output is handed back | `coordinator.go:549-557` | same, **plus a verified signature is zeroed** (`coordinator.go:554`) | "allow"/"authorized" + "allow"/"success" (acknowledged off-host) + "deny"/"not-admitted" | 503, retryable |
-| P10 | the high-water write fails after the journal append is durable | `state.go:416-419` → `internal/policy/policy.go:488-489` → `coordinator.go:446-456` | nonce + quota + sequence (on disk; a restart replays the journal line and the spend stands — including the window where the line was written and the kernel flushed it before the `Sync` error surfaced, `state.go:393-400`) | "deny"/`policy-STATE_UNAVAILABLE:durable-state` — no "authorized" at all | 503 `DEPENDENCY_UNAVAILABLE`, retryable. Three-node twin: an ambiguous etcd commit, refused while the transaction may have committed (`internal/opstate/reserve.go:221-225`, LIMITATIONS.md:479-482) |
+| P10 | the high-water write fails after the journal append is durable | `state.go:416-419` → `internal/policy/policy.go:488-489` → `coordinator.go:446-456` | nonce + quota + sequence (on disk; a restart replays the journal line and the spend stands — including the window where the line was written and the kernel flushed it before the `Sync` error surfaced, `state.go:393-400`) | "deny"/`policy-STATE_UNAVAILABLE:durable-state` — no "authorized" at all | 503 `DEPENDENCY_UNAVAILABLE`, retryable. Three-node twin: an ambiguous etcd commit, refused while the transaction may have committed (`internal/opstate/reserve.go:221-225`, LIMITATIONS.md:484-487) |
 | P11 | the envelope's integrity check fails after commit (`envelope.ErrInvalidEnvelope`) | `coordinator.go:513-516` | nonce + quota (no sequence: a Cosmos sign's document is parsed and refused, if malformed, before policy, `coordinator.go:414-423`, so only the envelope operations reach this) | "allow"/"authorized" + "allow"/"integrity-failed" | 400 `INVALID_ARGUMENT`, not retryable |
 | P12 | the site lease lapses: `FencedRunner`'s three checks (only when active/passive fencing is configured, wired at `cmd/regalia-kms/main.go:366-369, 899-912`) | `internal/fencing/runner.go:26-27, 30-31, 47-48` | nonce + quota + sequence; at the third check (when the operation has finished, `runner.go:36-48`) a verified signature is zeroed (`coordinator.go:504`) | "allow"/"backend-failed" — `ErrFenced` is not distinguished from any other backend failure (`coordinator.go:520` matches only `admission.ErrNotAdmitted`) | 503 `BACKEND_UNAVAILABLE`, retryable (`coordinator.go:534-535, 735`) |
 | P13 | the executor's timeout or cancel wins — waiting for a slot, or after the operation has run | `internal/executor/executor.go:50-52, 54-56, 73-77, 89-97` | same; the pre-operation checks win before the token is touched (no signature exists); if it wins after sign and verification both completed, a verified signature is zeroed (`coordinator.go:504`) | "allow"/"backend-failed" | 504 `DEADLINE_EXCEEDED` (retryable) or 504 `CANCELED` (not), `coordinator.go:730-733` |
@@ -90,13 +90,13 @@ hash-chained journals on three disks, each with its own high-water sidecar (`sta
 nothing linking them. The shared state — one `Reserve` as one etcd transaction, committed by a
 majority before the HSM is used (`internal/opstate/reserve.go:22-42`) — is built and tested
 (`opstate/reserve.go:53`, `internal/opstate/reserve_test.go`) but wired nowhere outside
-`internal/opstate` (LIMITATIONS.md:462-464). So today: under the single-active contract that
+`internal/opstate` (LIMITATIONS.md:467-469). So today: under the single-active contract that
 still runs, a retry reaches the node holding the lease, whose journal knows the spend (409/403);
 and once every server serves, the same retry can reach any of the three, and a node that never
 spent answers with a fresh reservation and signs the same sequence — two valid signatures for one
 slot. No server holds another server's entries: without a sessions resolver the daemon's
 `opstate.Judge` refuses every reservation, good or bad, so peer-side enforcement is planned, not
-running (LIMITATIONS.md:473-477). Every contract below has to state what it means on each of those
+running (LIMITATIONS.md:478-482). Every contract below has to state what it means on each of those
 three disks, and what it needs of the shared-state wiring.
 
 The client's need, stated by the client (the batch payment signer, whose design stores the
@@ -665,7 +665,7 @@ store's write is a conditional commit on the same reservation's record: it fails
 record carries a void, or a state version above the write's, so a late write from a sign whose
 timeout won (`executor.go:63-84`) cannot land beside the void — the same etcd wiring as (a) and
 as the three-node recovery. On today's three separate journals (`main.go:317`), a void on one node
-un-spends nothing for the other two — which did not know the spend either (LIMITATIONS.md:473-477).
+un-spends nothing for the other two — which did not know the spend either (LIMITATIONS.md:478-482).
 The single-node void is the stepping stone that makes the contract exist; it is not the end
 state.
 
@@ -688,7 +688,7 @@ nothing — no new surface. The auditor sees what they see today. Single node: a
 file-journal recovery, so a wedge visible in one node's journal is still clearable from that
 node; what does not exist is the cluster-wide recovery — the op opens only one node's journal
 (`cmd/regalia-kms/sequence_recovery.go:285`), and the shared state is
-unwired (`opstate/reserve.go:53`, LIMITATIONS.md:462-464) — so this candidate alone leaves a
+unwired (`opstate/reserve.go:53`, LIMITATIONS.md:467-469) — so this candidate alone leaves a
 wedge that lives in the shared state with nothing until the shared-state work lands
 (COSMOS-SUPPORT.md:485-487).
 
@@ -997,11 +997,11 @@ state to the shared store.
    transaction either writes the entry and the "created" marker together, or writes nothing.
    Prerequisites, named as
    blockers because they are not built: the daemon does not use `EtcdState` as its `policy.State`
-   and its `Judge` knows no sessions and no approver sets (LIMITATIONS.md:462-464); that needs
+   and its `Judge` knows no sessions and no approver sets (LIMITATIONS.md:467-469); that needs
    the lease's digest and expiry from the admission file, a sessions resolver for the verified
    `sessions/` entries, and the coordinator handing the reservation the approver set's digest and
-   the counted approvals' digest (LIMITATIONS.md:465-467), plus the `Reservation.Epoch` wiring
-   (LIMITATIONS.md:468); and the void and the store entries need a schema version across the
+   the counted approvals' digest (LIMITATIONS.md:470-472), plus the `Reservation.Epoch` wiring
+   (LIMITATIONS.md:473); and the void and the store entries need a schema version across the
    Go verifier (whose transition refuses replacing a spend, moving a sequence backward, or
    shrinking a quota, `internal/opstate/verify.go:462-487`), `deploy/baremetal/opstate.py`, and
    `tests/vectors/opstate-v1.json`. Red, in the three-node scenario harness
