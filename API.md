@@ -178,7 +178,8 @@ If no approver key set is configured, nothing is ever counted and any policy wit
 `config/approver-keys.example.json`) to enable dual control.
 
 **The idempotency key must equal `context.nonce`.** The nonce is the durable replay record, so a
-client cannot retry under a new key and have the request treated as new.
+client cannot retry under a new key and have the request treated as new. An identical retry returns
+the stored result when one is held, and a changed request with the same nonce gets 409.
 
 Each operation accepts exactly one payload field and rejects the others: a `sign` request carrying a
 `wrapped_data_key_base64` is an error, not a request with an ignored field.
@@ -200,10 +201,11 @@ the caller knows what it chose.
 | `DENIED` | 403 | no | RBAC, routing or purpose policy refused |
 | `NOT_FOUND` | 404 | no | no such object in the registry |
 | `INVALID_ARGUMENT` | 400, 405 | no | malformed, oversized, or wrong fields for the operation; 405 for a method other than `POST` |
-| `CONFLICT` | 409 | no | replayed nonce |
+| `CONFLICT` | 409 | no | replayed nonce (an identical retry returns the stored result when one is held; a changed request with the same nonce gets 409) |
 | `RESOURCE_EXHAUSTED` | 429 | yes | quota or concurrency limit |
 | `BACKEND_UNAVAILABLE` | 503 | yes | the assigned token is absent or failing |
 | `DEPENDENCY_UNAVAILABLE` | 503 | yes | policy state, audit or another required dependency |
+| `RESULT_NOT_YET_ACKNOWLEDGED` | 503 | yes | the stored result exists but its release is not yet confirmed off-host; retry |
 | `DEADLINE_EXCEEDED` | 504 | yes | the operation did not finish within the daemon's time limit |
 | `CANCELED` | 504 | no | the operation was abandoned, for example because the caller went away |
 | `INTERNAL` | 500 | no | a fault the caller cannot act on |
@@ -213,14 +215,23 @@ the caller knows what it chose.
 policy contents or backend error text — an error is not a channel.
 
 The distinction that matters operationally: **`DENIED` and `INVALID_ARGUMENT` will never succeed on
-retry**, while `BACKEND_UNAVAILABLE`, `DEPENDENCY_UNAVAILABLE`, `RESOURCE_EXHAUSTED` and
-`DEADLINE_EXCEEDED` may. A client that retries the first pair is retrying something that cannot
-change.
+retry**, while `BACKEND_UNAVAILABLE`, `DEPENDENCY_UNAVAILABLE`, `RESOURCE_EXHAUSTED`,
+`DEADLINE_EXCEEDED` and `RESULT_NOT_YET_ACKNOWLEDGED` may. A client that retries the first pair is
+retrying something that cannot change.
 
-**Retry with a new nonce.** Once policy has allowed a request its nonce is consumed, and it stays
-consumed even if the hardware result was indeterminate (`POLICY.md`); the same nonce sent again is
-then answered `CONFLICT`. A retry after `BACKEND_UNAVAILABLE` or `DEADLINE_EXCEEDED` is therefore a
-new request, and may repeat an operation the token already performed.
+**Retry the identical request first.** Once policy has allowed a request its nonce is consumed, even
+if the result was indeterminate (`POLICY.md`). After `BACKEND_UNAVAILABLE`, `DEADLINE_EXCEEDED` or
+`RESULT_NOT_YET_ACKNOWLEDGED`, re-send the identical request (same nonce, payload and expiry): if a
+result is held, its epochs still match and it has not expired, the stored result comes back once
+every release check passes — which includes acknowledgement of the original success if one was
+recorded (when no success was recorded, a stored result can still be released through an
+acknowledged release record). Until an unacknowledged original success is confirmed, the identical
+retry returns `RESULT_NOT_YET_ACKNOWLEDGED` (or another retryable 503 if a release dependency is
+unavailable). If the epochs changed or the entry expired, the identical retry returns non-retryable
+`DENIED`, and the result is not recovered. `CONFLICT` means no result for this exact request was
+found when the store was checked. It does not prove none will be stored: the original operation
+may still be in flight, and its write can finish after a timeout, so a later identical retry may
+still recover it. A new nonce is a new request and may repeat the operation.
 
 **An approval-gated request is pinned to one node** (#432). Its approvals name the node that signs
 (`context.signer`, the binding's seventh record), so retrying it on another node after a failover

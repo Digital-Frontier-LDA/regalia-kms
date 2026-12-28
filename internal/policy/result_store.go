@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,11 @@ const resultStoreSuffix = ".results"
 // marker is the file that outlives the collection, so a result's existence does
 // not end with its bytes.
 const resultStoreMarkerSuffix = ".created"
+
+const (
+	resultMarkerStatePending = "pending"
+	resultMarkerStateCreated = "created"
+)
 
 // storableResultOperations are the sign-side operations whose result is not a
 // secret: the signatures of sign and certificate-sign, the ciphertext of wrap,
@@ -129,6 +135,10 @@ type ResultStoreEntry struct {
 	// The verified result itself, and the content type it is served under.
 	Result            []byte `json:"result"`
 	ResultContentType string `json:"result_content_type"`
+	// Authorization evidence carried with the stored entry.
+	OriginalRequestID      string `json:"original_request_id,omitempty"`
+	AuthorizedSequence     uint64 `json:"authorized_sequence,omitempty"`
+	AuthorizedAcknowledged bool   `json:"authorized_acknowledged,omitempty"`
 }
 
 // resultStoreDocument is the on-disk shape: the entry beside the key it stands
@@ -142,6 +152,7 @@ type resultStoreDocument struct {
 type resultStoreMarkerDocument struct {
 	Marker ResultStoreMarker `json:"marker"`
 	Key    string            `json:"key"`
+	State  string            `json:"state"`
 }
 
 // resultStoreKey is the entry's name in the store, and the key an entry and its
@@ -171,6 +182,11 @@ func resultStoreKey(facts ResultStoreMarker) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ResultStoreKey returns the store filename key for a result's match facts.
+func ResultStoreKey(facts ResultStoreMarker) string {
+	return resultStoreKey(facts)
+}
+
 func appendKeyPart(key []byte, value []byte) []byte {
 	var length [8]byte
 	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
@@ -186,6 +202,15 @@ func appendKeyPart(key []byte, value []byte) []byte {
 // can still finish, reach the write, and try to land a stored result beside the
 // void — the double execution the void exists to prevent.
 var ErrVoidStands = errors.New("a committed void stands for this reservation: the result store's write is refused")
+
+var (
+	ErrNoStoredResult    = errors.New("no stored result")
+	ErrResultDurability  = errors.New("result durability step failed")
+	ErrResultVoidRefused = errors.New("result void refused")
+
+	errResultStoreDirectoryAbsent = errors.New("result store directory does not exist")
+	errResultStoreFileAbsent      = errors.New("result store file does not exist")
+)
 
 // errStoreFileMayStand is the write's AMBIGUOUS outcome, on either file's
 // write: the file's (the marker's or the entry's) rename committed before the
@@ -222,6 +247,16 @@ var syncResultStoreParent = func(parent *os.File) error {
 // in its place, and the write must keep writing the descriptor it validated —
 // never the path re-resolved. Production runs nothing in the window.
 var swapResultStoreDirectory = func() {}
+
+// onEntryDecoded observes decoded entry result slices for zeroing verification
+// in tests. Production runs nothing.
+var onEntryDecoded = func([]byte) {}
+
+func zeroBytes(value []byte) {
+	for index := range value {
+		value[index] = 0
+	}
+}
 
 // StandVoided records a committed void for a reservation in the record the
 // store's write re-checks, keyed by the same nonceKey the journal's own nonces
@@ -312,7 +347,20 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	if err != nil {
 		return errors.New("encode result store entry")
 	}
-	markerEncoded, err := json.Marshal(resultStoreMarkerDocument{Marker: entry.ResultStoreMarker, Key: key})
+	defer zeroBytes(encoded)
+	pendingEncoded, err := json.Marshal(resultStoreMarkerDocument{
+		Marker: entry.ResultStoreMarker,
+		Key:    key,
+		State:  resultMarkerStatePending,
+	})
+	if err != nil {
+		return errors.New("encode result store marker")
+	}
+	createdEncoded, err := json.Marshal(resultStoreMarkerDocument{
+		Marker: entry.ResultStoreMarker,
+		Key:    key,
+		State:  resultMarkerStateCreated,
+	})
 	if err != nil {
 		return errors.New("encode result store marker")
 	}
@@ -340,34 +388,18 @@ func (state *FileState) StoreResult(ctx context.Context, entry ResultStoreEntry)
 	if err := syncResultStoreParent(parentFile); err != nil {
 		return fmt.Errorf("sync result store parent: %w", err)
 	}
-	// THE MARKER COMMITS FIRST, THE ENTRY ONLY ONCE THE MARKER IS DURABLE. The
-	// marker outlives the entry's collection, so it is a file of its own beside
-	// the entry's, and it commits with the write's full durability discipline —
-	// a temporary file, an fsync, a rename, a directory fsync — before the
-	// entry is attempted at all. The outcomes, in the order the writes happen:
-	// a KNOWN marker failure (nothing was renamed) records nothing, and the
-	// entry is never attempted; an AMBIGUOUS marker failure (the marker's
-	// rename committed before its failure) may leave the marker standing, and
-	// the entry is never attempted; a KNOWN entry failure (nothing was renamed)
-	// leaves the marker standing with no entry — the marker is not removed:
-	// a marker without an entry is a refused write's leftover, the fact the
-	// void's guard and the trail check read, fail-closed — a void for the
-	// reservation is refused while the marker stands, so there is no void and
-	// no re-sign to digest-bind: the spend stays spent, and the retry is a
-	// fresh request; an AMBIGUOUS entry failure (the entry's rename committed
-	// before its failure) may leave the marker beside the entry, and nothing
-	// is removed.
-	if err := writeResultStoreFile(directoryFile, key+resultStoreMarkerSuffix, markerEncoded); err != nil {
-		// A failure of the marker's write stops the write here: the entry's own
-		// write is attempted only once the marker is durable, and this one is
-		// not — whatever the marker's face, the entry is never recorded.
+	// THREE DURABLE STEPS UNDER state.mu: pending marker -> entry -> created
+	// marker. A failure at step 1 records nothing (known) or only the pending
+	// marker (ambiguous); a failure at step 2 leaves the pending marker (known)
+	// or pending beside the entry (ambiguous); a failure at step 3 leaves the
+	// entry standing beside the marker. Nothing is removed on any failure.
+	if err := writeResultStoreFile(directoryFile, key+resultStoreMarkerSuffix, pendingEncoded); err != nil {
 		return err
 	}
 	if err := writeResultStoreFile(directoryFile, key, encoded); err != nil {
-		// THE MARKER STAYS, ON EVERY FAILURE OF THE ENTRY'S WRITE: a marker
-		// without an entry is a refused write's leftover — fail-closed, the
-		// fact that blocks a void — and removing it would be cleaning up a
-		// durable record the void's guard and the trail check read.
+		return err
+	}
+	if err := writeResultStoreFile(directoryFile, key+resultStoreMarkerSuffix, createdEncoded); err != nil {
 		return err
 	}
 	return nil
@@ -436,6 +468,9 @@ func (state *FileState) openResultStoreDirectoryAt(create bool) (*os.File, *os.F
 	descriptor, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		parent.Close()
+		if !create && errors.Is(err, unix.ENOENT) {
+			return nil, nil, fmt.Errorf("open result store: %w", errResultStoreDirectoryAbsent)
+		}
 		return nil, nil, fmt.Errorf("open result store: %w", err)
 	}
 	directory, err := validateResultStoreDirectory(os.NewFile(uintptr(descriptor), state.path+resultStoreSuffix))
@@ -652,24 +687,27 @@ func (state *FileState) ReadResultStoreEntry(match ResultStoreEntry) (ResultStor
 	if state.failed {
 		return ResultStoreEntry{}, errors.New("policy state unavailable")
 	}
-	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := state.readResultStoreFile(key)
-	if errors.Is(err, os.ErrNotExist) {
-		return ResultStoreEntry{}, errors.New("no result store entry under this key")
+	directory, err := state.openResultStoreDirectoryForRead()
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return ResultStoreEntry{}, fmt.Errorf("%w: no result store entry under this key", ErrNoStoredResult)
 	}
 	if err != nil {
 		return ResultStoreEntry{}, fmt.Errorf("read result store entry: %w", err)
 	}
-	var document resultStoreDocument
-	if err := json.Unmarshal(contents, &document); err != nil {
-		return ResultStoreEntry{}, errors.New("result store entry is malformed")
+	defer directory.Close()
+	key := resultStoreKey(match.ResultStoreMarker)
+	entryDoc, hasEntry, err := readEntryDocumentAt(directory, key)
+	if err != nil {
+		return ResultStoreEntry{}, err
 	}
-	// The file is checked against the name it was read from: an entry standing
-	// under a key that is not its own is a store as corrupted as a journal is.
-	if document.Key != key || resultStoreKey(document.Entry.ResultStoreMarker) != key {
-		return ResultStoreEntry{}, errors.New("result store entry does not stand under its own key")
+	if _, _, err := readMarkerDocumentAt(directory, key); err != nil {
+		zeroBytes(entryDoc.Entry.Result)
+		return ResultStoreEntry{}, err
 	}
-	return document.Entry, nil
+	if !hasEntry {
+		return ResultStoreEntry{}, fmt.Errorf("%w: no result store entry under this key", ErrNoStoredResult)
+	}
+	return entryDoc.Entry, nil
 }
 
 // ReadResultStoreMarker returns the created marker standing under the match key
@@ -687,41 +725,34 @@ func (state *FileState) ReadResultStoreMarker(match ResultStoreEntry) (ResultSto
 	if state.failed {
 		return ResultStoreMarker{}, errors.New("policy state unavailable")
 	}
-	key := resultStoreKey(match.ResultStoreMarker)
-	contents, err := state.readResultStoreFile(key + resultStoreMarkerSuffix)
-	if errors.Is(err, os.ErrNotExist) {
-		return ResultStoreMarker{}, errors.New("no created marker under this key")
+	directory, err := state.openResultStoreDirectoryForRead()
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return ResultStoreMarker{}, fmt.Errorf("%w: no created marker under this key", ErrNoStoredResult)
 	}
 	if err != nil {
 		return ResultStoreMarker{}, fmt.Errorf("read result store marker: %w", err)
 	}
-	var document resultStoreMarkerDocument
-	if err := json.Unmarshal(contents, &document); err != nil {
-		return ResultStoreMarker{}, errors.New("result store marker is malformed")
+	defer directory.Close()
+	key := resultStoreKey(match.ResultStoreMarker)
+	markerDoc, hasMarker, err := readMarkerDocumentAt(directory, key)
+	if err != nil {
+		return ResultStoreMarker{}, err
 	}
-	if document.Key != key || resultStoreKey(document.Marker) != key {
-		return ResultStoreMarker{}, errors.New("result store marker does not stand under its own key")
+	if !hasMarker {
+		return ResultStoreMarker{}, fmt.Errorf("%w: no created marker under this key", ErrNoStoredResult)
 	}
-	return document.Marker, nil
+	return markerDoc.Marker, nil
 }
 
-// readResultStoreFile reads one store file for what it is, THROUGH THE
-// DIRECTORY'S VALIDATED DESCRIPTOR: the directory is opened with the write's
-// own guards — O_NOFOLLOW at it, group and other bits refused — and the file
-// is opened relative to it, O_NOFOLLOW at its name, so a symlink at the name
-// is refused and a swap of the directory's path cannot move the read into
-// another directory. The open is checked to be a regular file with no group
-// or other bits — the journal's own guard, on the store's files: a store file
-// anyone else can read is a result anyone else can read, and the store stands
-// on the journal's disk for no one else.
-func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
-	directory, err := state.openResultStoreDirectoryForRead()
-	if err != nil {
-		return nil, err
-	}
-	defer directory.Close()
+// readResultStoreFileAt reads one store file for what it is, relative to the
+// directory's validated descriptor: O_NOFOLLOW refuses a symlink at the name,
+// and only a regular file with group and other permission bits clear is read.
+func readResultStoreFileAt(directory *os.File, name string) ([]byte, error) {
 	descriptor, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, fmt.Errorf("open result store file: %w", errResultStoreFileAbsent)
+		}
 		return nil, err
 	}
 	file := os.NewFile(uintptr(descriptor), filepath.Join(directory.Name(), name))
@@ -734,6 +765,149 @@ func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
 		return nil, errors.New("the result store file must be a regular file with group and other permission bits clear")
 	}
 	return io.ReadAll(file)
+}
+
+func decodeResultStoreDocument(contents []byte) (resultStoreDocument, error) {
+	var envelope struct {
+		Entry json.RawMessage `json:"entry"`
+		Key   string          `json:"key"`
+	}
+	if err := json.Unmarshal(contents, &envelope); err != nil {
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	defer zeroBytes(envelope.Entry)
+	if len(envelope.Entry) == 0 {
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	var epochs struct {
+		FencingEpoch *uint64 `json:"fencing_epoch"`
+		StateEpoch   *int64  `json:"state_epoch"`
+	}
+	if err := json.Unmarshal(envelope.Entry, &epochs); err != nil {
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	if epochs.FencingEpoch == nil || epochs.StateEpoch == nil {
+		return resultStoreDocument{}, errors.New("result store entry is missing epoch fields")
+	}
+	var document resultStoreDocument
+	if err := json.Unmarshal(contents, &document); err != nil {
+		onEntryDecoded(document.Entry.Result)
+		zeroBytes(document.Entry.Result)
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	onEntryDecoded(document.Entry.Result)
+	return document, nil
+}
+
+func readEntryDocumentAt(directory *os.File, key string) (resultStoreDocument, bool, error) {
+	contents, err := readResultStoreFileAt(directory, key)
+	if errors.Is(err, errResultStoreFileAbsent) {
+		return resultStoreDocument{}, false, nil
+	}
+	if err != nil {
+		return resultStoreDocument{}, false, fmt.Errorf("read result store entry: %w", err)
+	}
+	defer zeroBytes(contents)
+	document, err := decodeResultStoreDocument(contents)
+	if err != nil {
+		return resultStoreDocument{}, false, err
+	}
+	if document.Key != key || resultStoreKey(document.Entry.ResultStoreMarker) != key {
+		zeroBytes(document.Entry.Result)
+		return resultStoreDocument{}, false, errors.New("result store entry does not stand under its own key")
+	}
+	return document, true, nil
+}
+
+func readMarkerDocumentAt(directory *os.File, key string) (resultStoreMarkerDocument, bool, error) {
+	contents, err := readResultStoreFileAt(directory, key+resultStoreMarkerSuffix)
+	if errors.Is(err, errResultStoreFileAbsent) {
+		return resultStoreMarkerDocument{}, false, nil
+	}
+	if err != nil {
+		return resultStoreMarkerDocument{}, false, fmt.Errorf("read result store marker: %w", err)
+	}
+	var decoded struct {
+		Marker ResultStoreMarker `json:"marker"`
+		Key    string            `json:"key"`
+		State  json.RawMessage   `json:"state"`
+	}
+	if err := json.Unmarshal(contents, &decoded); err != nil {
+		return resultStoreMarkerDocument{}, false, errors.New("result store marker is malformed")
+	}
+	document := resultStoreMarkerDocument{
+		Marker: decoded.Marker,
+		Key:    decoded.Key,
+	}
+	if document.Key != key || resultStoreKey(document.Marker) != key {
+		return resultStoreMarkerDocument{}, false, errors.New("result store marker does not stand under its own key")
+	}
+	switch string(decoded.State) {
+	case "":
+		// Legacy markers written before the two-state format carry only marker
+		// and key; they represent created markers only and are never voidable.
+		document.State = resultMarkerStateCreated
+	case `"pending"`:
+		document.State = resultMarkerStatePending
+	case `"created"`:
+		document.State = resultMarkerStateCreated
+	default:
+		return resultStoreMarkerDocument{}, false, errors.New("result store marker has an invalid state")
+	}
+	return document, true, nil
+}
+
+func promoteResultEntryLocked(directory *os.File, key string, marker ResultStoreMarker, hasMarker bool, markerState string) error {
+	if !hasMarker {
+		pendingEncoded, err := json.Marshal(resultStoreMarkerDocument{
+			Marker: marker,
+			Key:    key,
+			State:  resultMarkerStatePending,
+		})
+		if err != nil {
+			return fmt.Errorf("%w: encode result store marker", ErrResultDurability)
+		}
+		createdEncoded, err := json.Marshal(resultStoreMarkerDocument{
+			Marker: marker,
+			Key:    key,
+			State:  resultMarkerStateCreated,
+		})
+		if err != nil {
+			return fmt.Errorf("%w: encode result store marker", ErrResultDurability)
+		}
+		if err := writeResultStoreFile(directory, key+resultStoreMarkerSuffix, pendingEncoded); err != nil {
+			return fmt.Errorf("%w: %v", ErrResultDurability, err)
+		}
+		if err := writeResultStoreFile(directory, key+resultStoreMarkerSuffix, createdEncoded); err != nil {
+			return fmt.Errorf("%w: %v", ErrResultDurability, err)
+		}
+		return nil
+	}
+	switch markerState {
+	case resultMarkerStatePending:
+		if err := syncResultStoreDirectory(key, directory); err != nil {
+			return fmt.Errorf("%w: sync result store directory: %v", ErrResultDurability, err)
+		}
+		createdEncoded, err := json.Marshal(resultStoreMarkerDocument{
+			Marker: marker,
+			Key:    key,
+			State:  resultMarkerStateCreated,
+		})
+		if err != nil {
+			return fmt.Errorf("%w: encode result store marker", ErrResultDurability)
+		}
+		if err := writeResultStoreFile(directory, key+resultStoreMarkerSuffix, createdEncoded); err != nil {
+			return fmt.Errorf("%w: %v", ErrResultDurability, err)
+		}
+		return nil
+	case resultMarkerStateCreated:
+		if err := syncResultStoreDirectory(key+resultStoreMarkerSuffix, directory); err != nil {
+			return fmt.Errorf("%w: sync result store directory: %v", ErrResultDurability, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid result store marker state", ErrResultDurability)
+	}
 }
 
 // CheckResultStorePath refuses, before the store is enabled, a journal the store's write
@@ -769,4 +943,276 @@ func (state *FileState) CheckResultStorePath() error {
 	parent := os.NewFile(uintptr(parentDescriptor), parentName)
 	defer parent.Close()
 	return holdsJournal(parent, base, state.file)
+}
+
+// PrepareRelease performs the locked lookup, directory sync, and marker
+// promotion required before a stored result may be audited and released.
+func (state *FileState) PrepareRelease(ctx context.Context, key ResultStoreMarker) (ResultStoreEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return ResultStoreEntry{}, err
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.failed {
+		return ResultStoreEntry{}, errors.New("policy state unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return ResultStoreEntry{}, err
+	}
+	directory, parent, err := state.openResultStoreDirectoryAt(false)
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return ResultStoreEntry{}, ErrNoStoredResult
+	}
+	if err != nil {
+		return ResultStoreEntry{}, fmt.Errorf("%w: %v", ErrResultDurability, err)
+	}
+	defer directory.Close()
+	defer parent.Close()
+	name := resultStoreKey(key)
+	entryDoc, hasEntry, err := readEntryDocumentAt(directory, name)
+	if err != nil {
+		zeroBytes(entryDoc.Entry.Result)
+		return ResultStoreEntry{}, fmt.Errorf("%w: %v", ErrResultDurability, err)
+	}
+	markerDoc, hasMarker, err := readMarkerDocumentAt(directory, name)
+	if err != nil {
+		zeroBytes(entryDoc.Entry.Result)
+		return ResultStoreEntry{}, fmt.Errorf("%w: %v", ErrResultDurability, err)
+	}
+	if !hasEntry {
+		zeroBytes(entryDoc.Entry.Result)
+		return ResultStoreEntry{}, ErrNoStoredResult
+	}
+	if err := promoteResultEntryLocked(directory, name, entryDoc.Entry.ResultStoreMarker, hasMarker, markerDoc.State); err != nil {
+		zeroBytes(entryDoc.Entry.Result)
+		return ResultStoreEntry{}, err
+	}
+	return entryDoc.Entry, nil
+}
+
+// CollectExpiredResults removes expired pending-only markers and expired entry
+// bytes under the store lock. Entries are promoted to a durable created marker
+// before their bytes are removed, and created markers outlive collection.
+func (state *FileState) CollectExpiredResults(ctx context.Context, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.failed {
+		return errors.New("policy state unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	directory, parent, err := state.openResultStoreDirectoryAt(false)
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	defer parent.Close()
+	names, err := directory.Readdirnames(-1)
+	if err != nil {
+		return fmt.Errorf("list result store: %w", err)
+	}
+	seen := make(map[string]struct{}, len(names))
+	for _, entryName := range names {
+		if strings.HasSuffix(entryName, ".tmp") {
+			continue
+		}
+		key := strings.TrimSuffix(entryName, resultStoreMarkerSuffix)
+		seen[key] = struct{}{}
+	}
+	keys := make([]string, 0, len(seen))
+	for key := range seen {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entryDoc, hasEntry, err := readEntryDocumentAt(directory, key)
+		zeroBytes(entryDoc.Entry.Result)
+		if err != nil {
+			return err
+		}
+		markerDoc, hasMarker, err := readMarkerDocumentAt(directory, key)
+		if err != nil {
+			return err
+		}
+		if !hasEntry {
+			if !hasMarker || markerDoc.State == resultMarkerStateCreated {
+				continue
+			}
+			if now.Before(markerDoc.Marker.ExpiresAt) {
+				continue
+			}
+			markerName := key + resultStoreMarkerSuffix
+			if err := syncResultStoreDirectory(markerName, directory); err != nil {
+				return fmt.Errorf("%w: sync result store directory: %v", ErrResultDurability, err)
+			}
+			if err := unix.Unlinkat(int(directory.Fd()), markerName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				return fmt.Errorf("remove expired pending marker: %w", err)
+			}
+			if err := syncResultStoreDirectory(markerName, directory); err != nil {
+				return fmt.Errorf("%w: sync result store directory: %v", ErrResultDurability, err)
+			}
+			continue
+		}
+		if now.Before(entryDoc.Entry.ExpiresAt) {
+			continue
+		}
+		if err := promoteResultEntryLocked(directory, key, entryDoc.Entry.ResultStoreMarker, hasMarker, markerDoc.State); err != nil {
+			return err
+		}
+		if err := unix.Unlinkat(int(directory.Fd()), key, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("collect expired result entry: %w", err)
+		}
+		if err := syncResultStoreDirectory(key, directory); err != nil {
+			return fmt.Errorf("%w: sync result store directory: %v", ErrResultDurability, err)
+		}
+	}
+	return nil
+}
+
+// VoidPendingResult removes a pending-only marker when the reservation's
+// recorded state epoch (including 0) equals liveStateEpoch. Standing entries
+// and created markers are never voided.
+func (state *FileState) VoidPendingResult(ctx context.Context, key ResultStoreMarker, liveStateEpoch int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.failed {
+		return errors.New("policy state unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	directory, parent, err := state.openResultStoreDirectoryAt(false)
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrResultVoidRefused, err)
+	}
+	defer directory.Close()
+	defer parent.Close()
+	name := resultStoreKey(key)
+	entryDoc, hasEntry, err := readEntryDocumentAt(directory, name)
+	zeroBytes(entryDoc.Entry.Result)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrResultVoidRefused, err)
+	}
+	markerDoc, hasMarker, err := readMarkerDocumentAt(directory, name)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrResultVoidRefused, err)
+	}
+	if hasEntry {
+		return ErrResultVoidRefused
+	}
+	if !hasMarker {
+		return nil
+	}
+	if markerDoc.State != resultMarkerStatePending {
+		return ErrResultVoidRefused
+	}
+	record, found := state.reservationStateEpochs[reservationKeyFromMarker(key)]
+	if !found || record.ambiguous || record.stateEpoch != liveStateEpoch {
+		return ErrResultVoidRefused
+	}
+	markerName := name + resultStoreMarkerSuffix
+	if err := syncResultStoreDirectory(markerName, directory); err != nil {
+		return fmt.Errorf("%w: sync result store directory: %v", ErrResultDurability, err)
+	}
+	if err := unix.Unlinkat(int(directory.Fd()), markerName, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("%w: remove pending marker: %v", ErrResultDurability, err)
+	}
+	if err := syncResultStoreDirectory(markerName, directory); err != nil {
+		return fmt.Errorf("%w: sync result store directory: %v", ErrResultDurability, err)
+	}
+	return nil
+}
+
+// ResultStoreEvidence summarizes what stands in the result store for one key:
+// whether a valid entry exists, whether a valid marker exists, the marker's
+// state ("pending" or "created"), and the marker's key facts.
+type ResultStoreEvidence struct {
+	HasEntry    bool
+	HasMarker   bool
+	MarkerState string
+	Marker      ResultStoreMarker
+}
+
+func isValidResultStoreKey(key string) bool {
+	if len(key) != 64 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// InspectResultStoreKey reads the entry and marker standing under key through
+// the store's validated directory descriptor under state.mu.
+func (state *FileState) InspectResultStoreKey(key string) (ResultStoreEvidence, error) {
+	if !isValidResultStoreKey(key) {
+		return ResultStoreEvidence{}, errors.New("invalid result store key")
+	}
+	if state == nil {
+		return ResultStoreEvidence{}, errors.New("policy state unavailable")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.failed {
+		return ResultStoreEvidence{}, errors.New("policy state unavailable")
+	}
+	directory, parent, err := state.openResultStoreDirectoryAt(false)
+	if errors.Is(err, errResultStoreDirectoryAbsent) {
+		return ResultStoreEvidence{}, nil
+	}
+	if err != nil {
+		return ResultStoreEvidence{}, err
+	}
+	defer directory.Close()
+	defer parent.Close()
+	entryDoc, hasEntry, err := readEntryDocumentAt(directory, key)
+	zeroBytes(entryDoc.Entry.Result)
+	if err != nil {
+		return ResultStoreEvidence{}, err
+	}
+	markerDoc, hasMarker, err := readMarkerDocumentAt(directory, key)
+	if err != nil {
+		return ResultStoreEvidence{}, err
+	}
+	return ResultStoreEvidence{
+		HasEntry:    hasEntry,
+		HasMarker:   hasMarker,
+		MarkerState: markerDoc.State,
+		Marker:      markerDoc.Marker,
+	}, nil
+}
+
+// HasReservation reports whether a reservation matching key has been committed
+// in this policy state journal.
+func (state *FileState) HasReservation(key ResultStoreMarker) (bool, error) {
+	if state == nil {
+		return false, errors.New("policy state unavailable")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.failed {
+		return false, errors.New("policy state unavailable")
+	}
+	_, exists := state.reservationStateEpochs[reservationKeyFromMarker(key)]
+	return exists, nil
 }

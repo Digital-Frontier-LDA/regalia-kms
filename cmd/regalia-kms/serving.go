@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"time"
 
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
@@ -10,13 +11,15 @@ import (
 )
 
 // servingPath is what an operation is served through: the runner that asks for admission while it runs, the
-// admission the coordinator and readiness ask before it starts (nil when none is required), and the site's lease
-// when the deployment is fenced (fenceServing, nil otherwise). Only gateOnState makes one, so the admission and
-// the runner always stand on the same gate.
+// admission the coordinator and readiness ask before it starts (nil when none is required), the site's lease
+// when the deployment is fenced (fenceServing, nil otherwise), and the live state-epoch reader from runtime
+// admission (nil when none is configured). Only gateOnState makes one, so the admission, runner, and epoch
+// reader always stand on the same gate.
 type servingPath struct {
-	runner    operations.Runner
-	admission servingAdmission
-	fencing   operations.LeaseHolder
+	runner     operations.Runner
+	admission  servingAdmission
+	fencing    *fencing.Standby
+	stateEpoch func(context.Context) (int64, bool)
 }
 
 // newCoordinator is the coordinator run serves with. It takes the servingPath whole, so the plain runner and the plain
@@ -54,14 +57,15 @@ func newCoordinator(serving servingPath, authorizer operations.Authorizer, route
 		// is handed back.
 		coordinator.RequireFencing(serving.fencing)
 	}
+	releaseStandby, releaseEpochs := releaseLeaseFor(serving.fencing, serving.stateEpoch)
+	coordinator.SetReleaseLeaseReader(releaseStandby, releaseEpochs)
 	return coordinator, nil
 }
 
-// fenceServing gives the serving path the site's lease holder when fencing is configured: the
-// runner asks it while an operation runs, and the coordinator's final readiness check asks it
-// before the output is handed back. The concrete standby is taken rather than a lease holder, so
-// a deployment with no fencing — a nil standby — leaves the path as it was, never a nil holder
-// in an interface that is not.
+// fenceServing gives the serving path the site's standby when fencing is configured: the runner
+// asks it while an operation runs, the coordinator's final readiness check asks it before the
+// output is handed back, and stored-result releases verify the live standby and fencing epoch
+// through it. A deployment with no fencing — a nil standby — leaves the path as it was.
 //
 // Callable for the reason fenceRunner is: a wiring step nothing can call is one nothing notices
 // missing.

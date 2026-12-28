@@ -506,6 +506,17 @@ to move an account's expected sequence is the sequence recovery procedure above,
 back, and forward only across exactly a recorded orphaned range, once every slot in it has executed,
 with `-acknowledge-orphaned-slots-executed`.
 
+Stored-result release for an identical retry is implemented (see LIMITATIONS.md):
+`cmd/regalia-kms/main.go` installs the result store, `cmd/regalia-kms/serving.go` wires the live
+release checks (`SetReleaseLeaseReader`), and `Coordinator.Execute`
+(`internal/operations/coordinator.go`) runs `tryReleaseStoredResult` before policy evaluation. A
+stored result is released only while it has not expired, the node is admitted, and both its fencing
+epoch and its state epoch equal the live ones; a standing entry or created marker is never voided.
+Void tooling and a production caller for expired-result collection remain unbuilt. With site fencing
+on, a lease renewal comes at least every 10 minutes with a higher epoch, so a client must ask again
+at once after a lost answer (after a renewal only the operator's manual sequence re-anchor above is
+left); without fencing, the entry's expiry, a restore or a take-over ends it.
+
 ## Hardware qualification command
 
 The software pipeline is runnable without a token. For a staging PicoHSM2 or compatible PKCS#11

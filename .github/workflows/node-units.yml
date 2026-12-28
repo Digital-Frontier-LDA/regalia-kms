@@ -274,8 +274,8 @@ jobs:
             python3 -Es e2e/one-node.py | tee "$RUNNER_TEMP/one.log"
           grep -q '^e2e3: the nodes reach their TPMs through one tpm2-abrmd each$' "$RUNNER_TEMP/one.log" || {
             echo "::error::the run did not take the tpm2-abrmd route (#592)" >&2; exit 1; }
-          grep -q '^one-node: 59 passed, 0 failed$' "$RUNNER_TEMP/one.log" || {
-            echo "::error::the one-node test did not pass all 59 checks" >&2; exit 1; }
+          grep -q '^one-node: 60 passed, 0 failed$' "$RUNNER_TEMP/one.log" || {
+            echo "::error::the one-node test did not pass all 60 checks" >&2; exit 1; }
           # dx7.10.2: no step is said as TODO any more (dx7.7's and dx7.8's run): a TODO line, counted neither way, fails the job
           prefix="$(printf '  \033[33mTODO\033[0m ')"
           [ "$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {count++} END {print count+0}' "$RUNNER_TEMP/one.log")" = 0 ] || {

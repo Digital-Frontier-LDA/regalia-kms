@@ -144,6 +144,16 @@ type Sink interface {
 	Ready(context.Context) bool
 }
 
+type authorizedRecord struct {
+	sequence  uint64
+	requestID string
+	principal string
+	objectID  string
+	purpose   string
+	operation string
+	resultKey string
+}
+
 type Recorder struct {
 	mu       sync.Mutex
 	file     *os.File
@@ -161,6 +171,14 @@ type Recorder struct {
 	verifyStarted bool
 	verifyStop    context.CancelFunc
 	verifyWg      sync.WaitGroup
+	// Off-host authorization and success lookup state populated at Open and on Record.
+	authorizedBySeq       map[uint64]authorizedRecord
+	authorizedByResultKey map[string]uint64
+	ambiguousResultKeys   map[string]struct{}
+	authorizedByRequest   map[string][]uint64
+	successByAuthSeq      map[uint64]uint64
+	successesByRequest    map[string][]uint64
+	shippedSequence       uint64
 }
 
 // highWaterSuffix names the sidecar recording how far the audit chain has reached.
@@ -368,6 +386,16 @@ func Open(path string, sink Sink) (*Recorder, error) {
 		return nil, errors.New("audit buffer must be a regular file with group and other permission bits clear")
 	}
 	recorder := &Recorder{file: file, sink: sink, lastHash: genesisHash, path: path, durableOffset: info.Size()}
+	recorder.shippedSequence = shipped.Sequence
+	recorder.authorizedBySeq = make(map[uint64]authorizedRecord)
+	recorder.authorizedByResultKey = make(map[string]uint64)
+	recorder.ambiguousResultKeys = make(map[string]struct{})
+	recorder.authorizedByRequest = make(map[string][]uint64)
+	recorder.successByAuthSeq = make(map[uint64]uint64)
+	recorder.successesByRequest = make(map[string][]uint64)
+	for _, event := range events {
+		recorder.indexEvent(event)
+	}
 	if len(events) > 0 {
 		recorder.sequence = events[len(events)-1].Sequence
 		recorder.lastHash = events[len(events)-1].Hash
@@ -418,6 +446,7 @@ func (recorder *Recorder) Record(ctx context.Context, draft Draft, requireRemote
 	}
 	recorder.sequence, recorder.lastHash = event.Sequence, event.Hash
 	recorder.durableOffset += int64(len(line))
+	recorder.indexEvent(event)
 	if err := writeAuditHighWater(recorder.path, highWaterMark{Sequence: event.Sequence, Hash: event.Hash}); err != nil {
 		return durable(fmt.Errorf("record audit high-water mark: %w", err))
 	}
@@ -603,4 +632,263 @@ func (recorder *Recorder) ShippingState() ShippingState {
 	}
 	backlog, oldest, shipped := shipper.snapshot()
 	return ShippingState{Configured: true, Backlog: backlog, OldestUnshipped: oldest, ShippedSequence: shipped}
+}
+
+func (recorder *Recorder) indexEvent(event Event) {
+	if event.Decision != "allow" {
+		return
+	}
+	switch event.Outcome {
+	case "authorized":
+		if recorder.authorizedBySeq == nil {
+			recorder.authorizedBySeq = make(map[uint64]authorizedRecord)
+		}
+		if recorder.authorizedByResultKey == nil {
+			recorder.authorizedByResultKey = make(map[string]uint64)
+		}
+		if recorder.ambiguousResultKeys == nil {
+			recorder.ambiguousResultKeys = make(map[string]struct{})
+		}
+		if recorder.authorizedByRequest == nil {
+			recorder.authorizedByRequest = make(map[string][]uint64)
+		}
+		var detail struct {
+			ResultKey string `json:"result_key"`
+		}
+		if len(event.Detail) > 0 {
+			_ = json.Unmarshal(event.Detail, &detail)
+		}
+		recorder.authorizedBySeq[event.Sequence] = authorizedRecord{
+			sequence:  event.Sequence,
+			requestID: event.RequestID,
+			principal: event.Principal,
+			objectID:  event.ObjectID,
+			purpose:   event.Purpose,
+			operation: event.Operation,
+			resultKey: detail.ResultKey,
+		}
+		if detail.ResultKey != "" {
+			if _, exists := recorder.authorizedByResultKey[detail.ResultKey]; exists {
+				recorder.ambiguousResultKeys[detail.ResultKey] = struct{}{}
+				delete(recorder.authorizedByResultKey, detail.ResultKey)
+			} else if _, ambiguous := recorder.ambiguousResultKeys[detail.ResultKey]; !ambiguous {
+				recorder.authorizedByResultKey[detail.ResultKey] = event.Sequence
+			}
+		}
+		recorder.authorizedByRequest[event.RequestID] = append(recorder.authorizedByRequest[event.RequestID], event.Sequence)
+	case "success":
+		if recorder.successByAuthSeq == nil {
+			recorder.successByAuthSeq = make(map[uint64]uint64)
+		}
+		if recorder.successesByRequest == nil {
+			recorder.successesByRequest = make(map[string][]uint64)
+		}
+		var detail struct {
+			AuthorizedSequence uint64 `json:"authorized_sequence"`
+		}
+		if len(event.Detail) > 0 {
+			_ = json.Unmarshal(event.Detail, &detail)
+		}
+		if detail.AuthorizedSequence > 0 {
+			if auth, ok := recorder.authorizedBySeq[detail.AuthorizedSequence]; ok &&
+				auth.sequence < event.Sequence &&
+				auth.requestID == event.RequestID &&
+				auth.principal == event.Principal &&
+				auth.objectID == event.ObjectID &&
+				auth.purpose == event.Purpose &&
+				auth.operation == event.Operation {
+				if _, exists := recorder.successByAuthSeq[detail.AuthorizedSequence]; !exists {
+					recorder.successByAuthSeq[detail.AuthorizedSequence] = event.Sequence
+				}
+			}
+		}
+		recorder.successesByRequest[event.RequestID] = append(recorder.successesByRequest[event.RequestID], event.Sequence)
+	}
+}
+
+// AuthorizedSequenceForResult returns the journal sequence of the unique
+// "authorized" record bound to resultKey and requestID once that record has
+// been acknowledged off-host, or 0 if none is confirmed or the key is ambiguous.
+func (recorder *Recorder) AuthorizedSequenceForResult(ctx context.Context, resultKey, requestID string) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if recorder == nil {
+		return 0, errors.New("audit recorder unavailable")
+	}
+	if resultKey == "" || requestID == "" {
+		return 0, nil
+	}
+	recorder.mu.Lock()
+	if recorder.closed {
+		recorder.mu.Unlock()
+		return 0, errors.New("audit recorder is closed")
+	}
+	if _, ambiguous := recorder.ambiguousResultKeys[resultKey]; ambiguous {
+		recorder.mu.Unlock()
+		return 0, nil
+	}
+	sequence := recorder.authorizedByResultKey[resultKey]
+	var matches bool
+	if sequence > 0 {
+		rec, ok := recorder.authorizedBySeq[sequence]
+		matches = ok && rec.requestID == requestID && rec.resultKey == resultKey
+	}
+	shipper := recorder.shipper
+	shipped := recorder.shippedSequence
+	recorder.mu.Unlock()
+	if sequence == 0 || !matches {
+		return 0, nil
+	}
+	if shipper != nil {
+		_, _, shipped = shipper.snapshot()
+	}
+	if sequence > shipped {
+		return 0, nil
+	}
+	return sequence, nil
+}
+
+// AuthorizationConfirmed reports whether sequence is an off-host-acknowledged
+// "authorized" record belonging to the named request identity and result key.
+func (recorder *Recorder) AuthorizationConfirmed(ctx context.Context, sequence uint64, requestID, principal, objectID, purpose, operation, resultKey string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if recorder == nil {
+		return false, errors.New("audit recorder unavailable")
+	}
+	if sequence == 0 || requestID == "" {
+		return false, nil
+	}
+	recorder.mu.Lock()
+	if recorder.closed {
+		recorder.mu.Unlock()
+		return false, errors.New("audit recorder is closed")
+	}
+	rec, ok := recorder.authorizedBySeq[sequence]
+	matches := ok &&
+		rec.requestID == requestID &&
+		rec.principal == principal &&
+		rec.objectID == objectID &&
+		rec.purpose == purpose &&
+		rec.operation == operation &&
+		(resultKey == "" || rec.resultKey == resultKey)
+	shipper := recorder.shipper
+	shipped := recorder.shippedSequence
+	recorder.mu.Unlock()
+	if !matches {
+		return false, nil
+	}
+	if shipper != nil {
+		_, _, shipped = shipper.snapshot()
+	}
+	return sequence <= shipped, nil
+}
+
+// SuccessStatusForAuthorization reports whether the reservation identified by
+// authorizedSequence and requestID has a locally durable "success" record and
+// whether that record has been acknowledged off-host.
+func (recorder *Recorder) SuccessStatusForAuthorization(ctx context.Context, authorizedSequence uint64, requestID string) (bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if recorder == nil {
+		return false, false, errors.New("audit recorder unavailable")
+	}
+	if authorizedSequence == 0 || requestID == "" {
+		return false, false, nil
+	}
+	recorder.mu.Lock()
+	if recorder.closed {
+		recorder.mu.Unlock()
+		return false, false, errors.New("audit recorder is closed")
+	}
+	auth, ok := recorder.authorizedBySeq[authorizedSequence]
+	if !ok || auth.requestID != requestID {
+		recorder.mu.Unlock()
+		return false, false, nil
+	}
+	sequence := recorder.successByAuthSeq[authorizedSequence]
+	shipper := recorder.shipper
+	shipped := recorder.shippedSequence
+	recorder.mu.Unlock()
+	if sequence == 0 {
+		return false, false, nil
+	}
+	if shipper != nil {
+		_, _, shipped = shipper.snapshot()
+	}
+	return true, sequence <= shipped, nil
+}
+
+// AuthorizedSequence returns the journal sequence of requestID's unique
+// "authorized" record once that record has been acknowledged off-host, or 0 if
+// none is confirmed or requestID was reused across multiple authorizations.
+func (recorder *Recorder) AuthorizedSequence(ctx context.Context, requestID string) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if recorder == nil {
+		return 0, errors.New("audit recorder unavailable")
+	}
+	recorder.mu.Lock()
+	if recorder.closed {
+		recorder.mu.Unlock()
+		return 0, errors.New("audit recorder is closed")
+	}
+	sequences := recorder.authorizedByRequest[requestID]
+	var sequence uint64
+	if len(sequences) == 1 {
+		sequence = sequences[0]
+	}
+	shipper := recorder.shipper
+	shipped := recorder.shippedSequence
+	recorder.mu.Unlock()
+	if sequence == 0 {
+		return 0, nil
+	}
+	if shipper != nil {
+		_, _, shipped = shipper.snapshot()
+	}
+	if sequence > shipped {
+		return 0, nil
+	}
+	return sequence, nil
+}
+
+// SuccessStatus reports whether requestID's unique "success" record is locally
+// durable and whether it has been acknowledged off-host. It returns an error if
+// requestID was reused across multiple success records.
+func (recorder *Recorder) SuccessStatus(ctx context.Context, requestID string) (bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if recorder == nil {
+		return false, false, errors.New("audit recorder unavailable")
+	}
+	recorder.mu.Lock()
+	if recorder.closed {
+		recorder.mu.Unlock()
+		return false, false, errors.New("audit recorder is closed")
+	}
+	sequences := recorder.successesByRequest[requestID]
+	if len(sequences) > 1 {
+		recorder.mu.Unlock()
+		return false, false, errors.New("ambiguous request ID in audit journal")
+	}
+	var sequence uint64
+	if len(sequences) == 1 {
+		sequence = sequences[0]
+	}
+	shipper := recorder.shipper
+	shipped := recorder.shippedSequence
+	recorder.mu.Unlock()
+	if sequence == 0 {
+		return false, false, nil
+	}
+	if shipper != nil {
+		_, _, shipped = shipper.snapshot()
+	}
+	return true, sequence <= shipped, nil
 }
