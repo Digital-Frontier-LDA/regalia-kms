@@ -215,14 +215,15 @@ the caller knows what it chose.
 policy contents or backend error text — an error is not a channel.
 
 The distinction that matters operationally: **`DENIED` and `INVALID_ARGUMENT` will never succeed on
-retry**, while `BACKEND_UNAVAILABLE`, `DEPENDENCY_UNAVAILABLE`, `RESOURCE_EXHAUSTED` and
-`DEADLINE_EXCEEDED` may. A client that retries the first pair is retrying something that cannot
-change.
+retry**, while `BACKEND_UNAVAILABLE`, `DEPENDENCY_UNAVAILABLE`, `RESOURCE_EXHAUSTED`,
+`DEADLINE_EXCEEDED` and `RESULT_NOT_YET_ACKNOWLEDGED` may. A client that retries the first pair is
+retrying something that cannot change.
 
 **Retry the identical request first.** Once policy has allowed a request its nonce is consumed, even
 if the result was indeterminate (`POLICY.md`). After `BACKEND_UNAVAILABLE`, `DEADLINE_EXCEEDED` or
 `RESULT_NOT_YET_ACKNOWLEDGED`, re-send exactly the same request (same nonce, payload and expiry): a
-stored result comes back. `CONFLICT` means none is held; a new nonce is a new request and may repeat the operation.
+stored result comes back. `CONFLICT` means no result is held for this exact request; a new nonce is
+a new request and may repeat the operation.
 
 **An approval-gated request is pinned to one node** (#432). Its approvals name the node that signs
 (`context.signer`, the binding's seventh record), so retrying it on another node after a failover
