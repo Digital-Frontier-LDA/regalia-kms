@@ -394,11 +394,12 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	if err != nil {
 		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
 	}
-	if err := coordinator.checkFinalReadiness(ctx, request, route, started, policyRequest.VerifiedApprovers, coordinator.releaseStandby); err != nil {
+	if err := coordinator.checkFinalReadiness(ctx, request, route, started, policyRequest.VerifiedApprovers, coordinator.releaseStandby, prepared.Result); err != nil {
 		return api.Result{}, true, err
 	}
 	postFence, postState := coordinator.currentReleaseEpochs(context.WithoutCancel(ctx))
 	if ctx.Err() != nil {
+		zero(prepared.Result)
 		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
@@ -410,6 +411,7 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
 	if ctx.Err() != nil {
+		zero(prepared.Result)
 		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}

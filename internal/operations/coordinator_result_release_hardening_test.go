@@ -891,3 +891,136 @@ func TestVerifyReleaseTrailRequiresExplicitAuthorizationBinding(t *testing.T) {
 		}
 	})
 }
+
+type observingAudit struct {
+	inner    Auditor
+	onRecord func(audit.Draft)
+}
+
+func (a *observingAudit) Record(ctx context.Context, draft audit.Draft, remote bool) error {
+	if a.onRecord != nil {
+		a.onRecord(draft)
+	}
+	return a.inner.Record(ctx, draft, remote)
+}
+
+type observingReleaseAudit struct {
+	*releaseAudit
+	onRecord func(audit.Draft)
+}
+
+func (a *observingReleaseAudit) Record(ctx context.Context, draft audit.Draft, remote bool) error {
+	if a.onRecord != nil {
+		a.onRecord(draft)
+	}
+	return a.releaseAudit.Record(ctx, draft, remote)
+}
+
+func TestFinalReadinessRefusalZeroesOutputBeforeRecordingAudit(t *testing.T) {
+	t.Run("fresh path not-admitted", func(t *testing.T) {
+		gate := &scriptedAdmission{answers: []bool{true, true, true, true, false}}
+		coordinator, _, recorder, hardware, _ := admissionFixture(t, gate)
+		captured := &captureHardware{inner: hardware}
+		coordinator.hardware = captured
+		var sawRefusal, wasZeroed bool
+		coordinator.audit = &observingAudit{
+			inner: recorder,
+			onRecord: func(draft audit.Draft) {
+				if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
+					sawRefusal = true
+					wasZeroed = len(captured.calls) == 1 && len(captured.calls[0].output) > 0 && bytesAreZero(captured.calls[0].output)
+				}
+			},
+		}
+		result, err := coordinator.Execute(context.Background(), operationRequest())
+		wantNotAdmitted(t, result, err)
+		if !sawRefusal || !wasZeroed {
+			t.Fatalf("sawRefusal = %t wasZeroed = %t, want output already zeroed when not-admitted is recorded", sawRefusal, wasZeroed)
+		}
+	})
+
+	t.Run("fresh path request-cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
+		coordinator, _, _, hardware, _ := admissionFixture(t, gate)
+		captured := &captureHardware{inner: hardware}
+		coordinator.hardware = captured
+		recorder := &onSuccessRecorder{fake: &fakeAudit{}, onSuccess: cancel}
+		var sawRefusal, wasZeroed bool
+		coordinator.audit = &observingAudit{
+			inner: recorder,
+			onRecord: func(draft audit.Draft) {
+				if draft.Decision == "deny" && draft.Outcome == "request-cancelled" {
+					sawRefusal = true
+					wasZeroed = len(captured.calls) == 1 && len(captured.calls[0].output) > 0 && bytesAreZero(captured.calls[0].output)
+				}
+			},
+		}
+		result, err := coordinator.Execute(ctx, operationRequest())
+		wantNotAdmitted(t, result, err)
+		if !sawRefusal || !wasZeroed {
+			t.Fatalf("sawRefusal = %t wasZeroed = %t, want output already zeroed when request-cancelled is recorded", sawRefusal, wasZeroed)
+		}
+	})
+
+	t.Run("release path fenced", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+		captured := &capturingPrepareStore{releaseStore: d.store}
+		d.SetResultStore(captured)
+		d.recorder.after = func(outcome string) {
+			if outcome == "release" {
+				d.recorder.after = nil
+				d.standby.ready = false
+			}
+		}
+		var sawRefusal, wasZeroed bool
+		d.audit = &observingReleaseAudit{
+			releaseAudit: d.recorder,
+			onRecord: func(draft audit.Draft) {
+				if draft.Decision == "deny" && draft.Outcome == "fenced" {
+					sawRefusal = true
+					wasZeroed = len(captured.captured) == 1 && len(captured.captured[0]) > 0 && bytesAreZero(captured.captured[0])
+				}
+			},
+		}
+		result, err := d.Execute(context.Background(), d.retry)
+		wantNotAdmitted(t, result, err)
+		if !sawRefusal || !wasZeroed {
+			t.Fatalf("sawRefusal = %t wasZeroed = %t, want prepared result already zeroed when fenced is recorded", sawRefusal, wasZeroed)
+		}
+	})
+
+	t.Run("release path request-cancelled after epoch read", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+		captured := &capturingPrepareStore{releaseStore: d.store}
+		d.SetResultStore(captured)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var epochCalls int
+		d.SetReleaseLease(d.standby, func(context.Context) (uint64, int64) {
+			epochCalls++
+			if epochCalls == 2 {
+				cancel()
+			}
+			return d.fence, d.stateEpoch
+		})
+		var sawRefusal, wasZeroed bool
+		d.audit = &observingReleaseAudit{
+			releaseAudit: d.recorder,
+			onRecord: func(draft audit.Draft) {
+				if draft.Decision == "deny" && draft.Outcome == "request-cancelled" {
+					sawRefusal = true
+					wasZeroed = len(captured.captured) == 1 && len(captured.captured[0]) > 0 && bytesAreZero(captured.captured[0])
+				}
+			},
+		}
+		result, err := d.Execute(ctx, d.retry)
+		wantNotAdmitted(t, result, err)
+		if !sawRefusal || !wasZeroed {
+			t.Fatalf("sawRefusal = %t wasZeroed = %t, want prepared result already zeroed when request-cancelled is recorded", sawRefusal, wasZeroed)
+		}
+	})
+}
