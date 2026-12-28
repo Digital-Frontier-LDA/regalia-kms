@@ -827,12 +827,28 @@ func readMarkerDocumentAt(directory *os.File, key string) (resultStoreMarkerDocu
 	if err != nil {
 		return resultStoreMarkerDocument{}, false, fmt.Errorf("read result store marker: %w", err)
 	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(contents, &raw); err != nil || raw == nil {
+		return resultStoreMarkerDocument{}, false, errors.New("result store marker is malformed")
+	}
 	var document resultStoreMarkerDocument
 	if err := json.Unmarshal(contents, &document); err != nil {
 		return resultStoreMarkerDocument{}, false, errors.New("result store marker is malformed")
 	}
 	if document.Key != key || resultStoreKey(document.Marker) != key {
 		return resultStoreMarkerDocument{}, false, errors.New("result store marker does not stand under its own key")
+	}
+	hasState := false
+	for field := range raw {
+		if strings.EqualFold(field, "state") {
+			hasState = true
+			break
+		}
+	}
+	if !hasState {
+		// Legacy markers written before the two-state format carry only marker
+		// and key; they represent created markers only and are never voidable.
+		document.State = resultMarkerStateCreated
 	}
 	if document.State != resultMarkerStatePending && document.State != resultMarkerStateCreated {
 		return resultStoreMarkerDocument{}, false, errors.New("result store marker has an invalid state")
