@@ -775,6 +775,7 @@ func decodeResultStoreDocument(contents []byte) (resultStoreDocument, error) {
 	if err := json.Unmarshal(contents, &envelope); err != nil {
 		return resultStoreDocument{}, errors.New("result store entry is malformed")
 	}
+	defer zeroBytes(envelope.Entry)
 	if len(envelope.Entry) == 0 {
 		return resultStoreDocument{}, errors.New("result store entry is malformed")
 	}
@@ -790,8 +791,11 @@ func decodeResultStoreDocument(contents []byte) (resultStoreDocument, error) {
 	}
 	var document resultStoreDocument
 	if err := json.Unmarshal(contents, &document); err != nil {
+		onEntryDecoded(document.Entry.Result)
+		zeroBytes(document.Entry.Result)
 		return resultStoreDocument{}, errors.New("result store entry is malformed")
 	}
+	onEntryDecoded(document.Entry.Result)
 	return document, nil
 }
 
@@ -808,7 +812,6 @@ func readEntryDocumentAt(directory *os.File, key string) (resultStoreDocument, b
 	if err != nil {
 		return resultStoreDocument{}, false, err
 	}
-	onEntryDecoded(document.Entry.Result)
 	if document.Key != key || resultStoreKey(document.Entry.ResultStoreMarker) != key {
 		zeroBytes(document.Entry.Result)
 		return resultStoreDocument{}, false, errors.New("result store entry does not stand under its own key")

@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -297,4 +298,42 @@ func TestRefusalsZeroDecodedEntryBytes(t *testing.T) {
 		}
 		assertDecodedZeroed(t, decoded)
 	})
+}
+
+func TestPartialDecodeErrorZeroesDecodedEntryBytes(t *testing.T) {
+	var decoded [][]byte
+	original := onEntryDecoded
+	t.Cleanup(func() { onEntryDecoded = original })
+	onEntryDecoded = func(result []byte) {
+		if len(result) > 0 {
+			decoded = append(decoded, result)
+		}
+	}
+
+	d := newReleaseDisk(t)
+	d.store(t)
+	key := resultStoreKey(d.entry.ResultStoreMarker)
+	encoded := base64.StdEncoding.EncodeToString([]byte("sensitive-signature-bytes"))
+	partial := `{"entry":{"fencing_epoch":9,"state_epoch":3,"result":"` + encoded + `","authorized_sequence":"not-a-number"},"key":"` + key + `"}`
+	if err := os.WriteFile(d.path, []byte(partial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	decoded = nil
+	if _, err := d.ReadResultStoreEntry(d.entry); err == nil || errors.Is(err, ErrNoStoredResult) {
+		t.Fatalf("ReadResultStoreEntry partial decode err = %v, want non-absence error", err)
+	}
+	assertDecodedZeroed(t, decoded)
+
+	decoded = nil
+	if _, err := d.PrepareRelease(t.Context(), d.entry.ResultStoreMarker); !errors.Is(err, ErrResultDurability) {
+		t.Fatalf("PrepareRelease partial decode err = %v, want ErrResultDurability", err)
+	}
+	assertDecodedZeroed(t, decoded)
+
+	decoded = nil
+	if _, err := d.InspectResultStoreKey(key); err == nil {
+		t.Fatal("InspectResultStoreKey partial decode returned nil error")
+	}
+	assertDecodedZeroed(t, decoded)
 }
