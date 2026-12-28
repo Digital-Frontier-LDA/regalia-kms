@@ -244,7 +244,7 @@ func TestFenceServingHandsTheStandbyToTheFinalReadinessCheck(t *testing.T) {
 				RequestID: "018f0000-0000-7000-8000-000000000001",
 				Principal: "spiffe://regalia/workload/sops-prod", ObjectID: "production-sops", Operation: "unwrap",
 				Context: api.OperationContext{Environment: "production", Purpose: "sops-data-key", ExpiresAt: time.Now().Add(time.Minute), Nonce: "018f0000000070008000000000000001"},
-				Format: "regalia-envelope-v2", Data: []byte("wrapped"),
+				Format:  "regalia-envelope-v2", Data: []byte("wrapped"),
 			})
 			if !fenced {
 				if err != nil || string(result.Data) != "data-key" {
