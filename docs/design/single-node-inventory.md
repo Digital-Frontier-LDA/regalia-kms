@@ -307,7 +307,7 @@ Not counted (false positives checked and left out):
 
 | Where | Cat | What it assumes, and what it becomes for N=1 (and odd N) |
 |---|---|---|
-| `.github/workflows/ci.yml:1302` | c | job peer-unlock-swtpm (3 TPMs), draft-skipped ("heavy"), invoked at :1327 |
+| `.github/workflows/ci.yml:1930` | c | job peer-unlock-swtpm (3 TPMs), draft-skipped ("heavy"), invoked at :1955 |
 | `cmd/regalia-unlock/agent.go:148` | b | attempt(): asks each config.Peers entry; key = credential(local, contribution, …). |
 | `cmd/regalia-unlock/agent.go:176` | b | "the disk stays locked: it has no path from any peer… the console asks for the recovery key". At N=1 the recovery key is the ONLY unlock. |
 | | | *2026-12-24 (6d03f50e): no longer the only unlock at N=1: the owner's machine is the one unlock peer, and the recovery key is break-glass.* |
@@ -705,7 +705,7 @@ Not counted (false positives checked and left out):
 
 | Where | Cat | What it assumes, and what it becomes for N=1 (and odd N) |
 |---|---|---|
-| `.github/workflows/ci.yml:1455` | c | ci-gate needs: covers ci.yml jobs only; the node-units three-node jobs are NOT required checks (node-units.yml:1-3 says so) |
+| `.github/workflows/ci.yml:2083` | c | ci-gate needs: covers ci.yml jobs only; the node-units three-node jobs are NOT required checks (node-units.yml:1-3 says so) |
 | `.github/workflows/node-units.yml:10` | c | nightly cron '23 2 * * *' runs every three-node job unfiltered; a one-node job joins it automatically |
 | `deploy/baremetal/image/packages.txt:112` | a | Drill is described as "against the three hosts". |
 | | | *2026-12-24 (9be1accc): the description now reads "against staging hosts only".* |

@@ -2,7 +2,12 @@
 
 Pins the job's reproducibility, snapshot alignment, verification ordering, upload hygiene,
 non-production warning, and ci-gate count line."""
+import hashlib
+import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,7 +18,10 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 REPRO_SH = ROOT / "e2e" / "rootfs-reproducible.sh"
 JOB = "test-rootfs-image"
 GATE = "ci-gate"
-PUSH_TO_MAIN_IF = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+PUSH_TO_MAIN_IF = (
+    "github.repository == 'Digital-Frontier-LDA/regalia-kms' "
+    "&& github.event_name == 'push' && github.ref == 'refs/heads/main'"
+)
 
 
 def load(path):
@@ -136,6 +144,118 @@ class TestRootfsImageJob(unittest.TestCase):
                 % (JOB, expected, line, expanded),
             )
 
+    def _verify_step(self):
+        steps = self.job().get("steps") or []
+        matches = [
+            (i, step) for i, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("id") == "verify"
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            "%s must have exactly one step with id: verify (found %d)" % (JOB, len(matches)),
+        )
+        return matches[0]
+
+    def test_verify_step_cannot_be_skipped(self):
+        job = self.job()
+        steps = job.get("steps") or []
+        upload_indices = [
+            i for i, step in enumerate(steps)
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact")
+        ]
+        self.assertEqual(len(upload_indices), 1)
+        verify_idx, verify_step = self._verify_step()
+        self.assertNotIn(
+            "if",
+            verify_step,
+            "%s verify step must not carry an if: condition that could skip it before upload (got %r)"
+            % (JOB, verify_step.get("if")),
+        )
+        self.assertFalse(
+            verify_step.get("continue-on-error"),
+            "%s verify step must not set continue-on-error" % JOB,
+        )
+        self.assertLess(
+            verify_idx,
+            upload_indices[0],
+            "%s verify step (index %d) must run before upload step (index %d)"
+            % (JOB, verify_idx, upload_indices[0]),
+        )
+
+    def test_verify_step_executes_against_matching_and_mismatching_fixtures(self):
+        _idx, verify_step = self._verify_step()
+        run_script = verify_step.get("run")
+        self.assertIsInstance(run_script, str, "%s verify step must define a run script" % JOB)
+
+        def run_verify(tar_bytes, got_record, ref_record):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                test_dir = tmp / "test-rootfs"
+                ref_dir = tmp / "ref-rootfs" / "build-1"
+                test_dir.mkdir(parents=True)
+                ref_dir.mkdir(parents=True)
+                (test_dir / "rootfs.tar").write_bytes(tar_bytes)
+                (test_dir / "rootfs-build.json").write_text(json.dumps(got_record))
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_record))
+                github_output = tmp / "github_output"
+                github_output.write_text("")
+                env = dict(os.environ, RUNNER_TEMP=str(tmp), GITHUB_OUTPUT=str(github_output))
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", run_script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                return proc, github_output.read_text()
+
+        commit = "a" * 40
+        other_commit = "b" * 40
+        good_bytes = b"fake-rootfs-tar-bytes\n"
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        bad_sha = hashlib.sha256(b"different-rootfs-bytes\n").hexdigest()
+
+        with self.subTest(case="matching"):
+            proc, out = run_verify(
+                good_bytes,
+                {"commit": commit, "rootfs_sha256": good_sha},
+                {"commit": commit, "rootfs_sha256": good_sha},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("rootfs_sha256 verified identical", proc.stdout)
+            self.assertEqual(out, "short_sha=%s\n" % commit[:12])
+
+        with self.subTest(case="file_vs_own_record_mismatch"):
+            proc, out = run_verify(
+                good_bytes,
+                {"commit": commit, "rootfs_sha256": bad_sha},
+                {"commit": commit, "rootfs_sha256": good_sha},
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="commit_mismatch"):
+            proc, out = run_verify(
+                good_bytes,
+                {"commit": commit, "rootfs_sha256": good_sha},
+                {"commit": other_commit, "rootfs_sha256": good_sha},
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("commit mismatch", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="rootfs_sha256_mismatch_vs_ref"):
+            proc, out = run_verify(
+                good_bytes,
+                {"commit": commit, "rootfs_sha256": good_sha},
+                {"commit": commit, "rootfs_sha256": bad_sha},
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("rootfs_sha256 mismatch", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
     def test_verify_step_compares_rootfs_sha256_before_upload(self):
         job = self.job()
         steps = job.get("steps") or []
@@ -233,8 +353,23 @@ class TestRootfsImageJob(unittest.TestCase):
             % (JOB, uses, sorted(other_uses)),
         )
 
+    def _rename_step(self):
+        steps = self.job().get("steps") or []
+        matches = [
+            (i, step) for i, step in enumerate(steps)
+            if isinstance(step, dict) and "sha256sum -c" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            "%s must have exactly one rename/checksum step running sha256sum -c (found %d)"
+            % (JOB, len(matches)),
+        )
+        return matches[0]
+
     def test_upload_step_runs_only_on_push_to_main(self):
         job = self.job()
+        _rename_idx, rename_step = self._rename_step()
         uploads = [
             step for step in job.get("steps") or []
             if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact")
@@ -243,6 +378,22 @@ class TestRootfsImageJob(unittest.TestCase):
             len(uploads),
             1,
             "%s must have exactly one upload-artifact step (found %d)" % (JOB, len(uploads)),
+        )
+        rename_if = rename_step.get("if")
+        self.assertNotIn(
+            "always()",
+            str(rename_if or ""),
+            "%s rename step must not use always()" % JOB,
+        )
+        self.assertNotIn(
+            "failure()",
+            str(rename_if or ""),
+            "%s rename step must not use failure()" % JOB,
+        )
+        self.assertEqual(
+            rename_if,
+            PUSH_TO_MAIN_IF,
+            "%s rename step must carry if: %s (got %r)" % (JOB, PUSH_TO_MAIN_IF, rename_if),
         )
         self.assertEqual(
             uploads[0].get("if"),
