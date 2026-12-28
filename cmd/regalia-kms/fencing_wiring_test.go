@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -10,7 +11,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -447,6 +447,9 @@ func TestNewCoordinatorWiresReleaseLeaseThroughServingPath(t *testing.T) {
 	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
 		baseDir = resolved
 	}
+	if err := os.Chmod(baseDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	fencingDir := filepath.Join(baseDir, "fencing")
 	admissionDir := filepath.Join(baseDir, "admission")
 	stateDir := filepath.Join(baseDir, "state")
@@ -594,11 +597,18 @@ func TestNewCoordinatorWiresReleaseLeaseThroughServingPath(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = recorder.Close() })
 
-	serving, err := gateOnState(admissionGate, state, sessionKey, admission.NewRunner(admissionGate, fencedRunner), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	stateLog := &bytes.Buffer{}
+	serving, err := gateOnState(admissionGate, state, sessionKey, admission.NewRunner(admissionGate, fencedRunner), slog.New(slog.NewTextHandler(stateLog, nil)))
 	if err != nil {
 		t.Fatalf("gateOnState: %v", err)
 	}
 	serving = fenceServing(serving, standby)
+	if status := admissionGate.Check(ctx); !status.Admitted {
+		t.Fatalf("admissionGate not admitted: %+v", status)
+	}
+	if !serving.admission.Ready(ctx) {
+		t.Fatalf("serving admission not ready: %s", stateLog.String())
+	}
 
 	token := &oneToken{}
 	coordinator, err := newCoordinator(serving, allowAll{}, oneRoute{}, policyEngine, recorder, token, "sha256:policy", nil, true)
@@ -624,7 +634,7 @@ func TestNewCoordinatorWiresReleaseLeaseThroughServingPath(t *testing.T) {
 	}
 	first, err := coordinator.Execute(ctx, original)
 	if err != nil || string(first.Data) != "data-key" || token.used != 1 {
-		t.Fatalf("initial Execute = %#v, %v (token.used=%d), want data-key and 1 token use", first, err, token.used)
+		t.Fatalf("initial Execute = %#v, %v (%#v) (token.used=%d, stateLog=%s), want data-key and 1 token use", first, err, err, token.used, stateLog.String())
 	}
 
 	retry := original
