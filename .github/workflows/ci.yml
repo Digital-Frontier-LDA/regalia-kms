@@ -1333,13 +1333,26 @@ jobs:
                       h.update(chunk)
               return h.hexdigest()
 
-          def load_json(path):
-              with open(path, encoding="utf-8") as f:
-                  return json.load(f)
+          def load_json_with_sha(path, label):
+              try:
+                  with open(path, "rb") as f:
+                      raw = f.read()
+              except OSError as exc:
+                  print(f"::error::{label} cannot be read: {path}: {exc}")
+                  sys.exit(1)
+              try:
+                  data = json.loads(raw.decode("utf-8"))
+              except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                  print(f"::error::{label} is not valid JSON: {path}: {exc}")
+                  sys.exit(1)
+              if not isinstance(data, dict):
+                  print(f"::error::{label} must be a JSON object: {path}")
+                  sys.exit(1)
+              return hashlib.sha256(raw).hexdigest(), data
 
-          rec1 = load_json(os.path.join(build1_dir, "rootfs-build.json"))
-          rec2 = load_json(os.path.join(build2_dir, "rootfs-build.json"))
-          ref = load_json(ref_record_path)
+          rec1_sha, rec1 = load_json_with_sha(os.path.join(build1_dir, "rootfs-build.json"), "build-1 rootfs-build.json")
+          rec2_sha, rec2 = load_json_with_sha(os.path.join(build2_dir, "rootfs-build.json"), "build-2 rootfs-build.json")
+          _ref_sha, ref = load_json_with_sha(ref_record_path, "rootfs-reproducible rootfs-build.json")
 
           if rec1.get("variant") != "staging":
               print(f"::error::build-1 variant is {rec1.get('variant')!r}, expected 'staging'")
@@ -1368,6 +1381,7 @@ jobs:
               ("usr.erofs", lambda r: r["usr"]["erofs_sha256"]),
               ("usr.verity", lambda r: r["usr"]["verity_sha256"]),
           )
+          verified_digests = {}
           for filename, get_expected in checks:
               d1 = sha256_file(os.path.join(build1_dir, filename))
               d2 = sha256_file(os.path.join(build2_dir, filename))
@@ -1382,13 +1396,14 @@ jobs:
               if d1 != d2:
                   print(f"::error::{filename} sha256 mismatch: build-1 {d1} != build-2 {d2}")
                   sys.exit(1)
+              verified_digests[filename] = d1
               print(f"{filename} sha256 verified identical across both staging builds: {d1}")
 
           roothash = rec1["usr"].get("roothash")
           if not isinstance(roothash, str) or not re.fullmatch(r"[0-9a-f]{64}", roothash):
               print(f"::error::build-1 usr.roothash is invalid: {roothash!r}")
               sys.exit(1)
-          if rec1 != rec2:
+          if rec1 != rec2 or rec1_sha != rec2_sha:
               print("::error::build-1 and build-2 rootfs-build.json records differ")
               sys.exit(1)
           print(f"usr.roothash verified identical across both staging builds: {roothash}")
@@ -1464,17 +1479,31 @@ jobs:
           print("All package differences match the allowlist exactly.")
           with open(github_output, "a", encoding="utf-8") as out:
               out.write(f"short_sha={rec1['commit'][:12]}\n")
+              out.write(f"usr_erofs_sha256={verified_digests['usr.erofs']}\n")
+              out.write(f"usr_verity_sha256={verified_digests['usr.verity']}\n")
+              out.write(f"rootfs_build_json_sha256={rec1_sha}\n")
           PY
       - name: Rename staging TEST image files and verify checksums
         if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
+          USR_EROFS_SHA256: ${{ steps.verify.outputs.usr_erofs_sha256 }}
+          USR_VERITY_SHA256: ${{ steps.verify.outputs.usr_verity_sha256 }}
+          ROOTFS_BUILD_JSON_SHA256: ${{ steps.verify.outputs.rootfs_build_json_sha256 }}
         run: |
+          for sha in "${USR_EROFS_SHA256:-}" "${USR_VERITY_SHA256:-}" "${ROOTFS_BUILD_JSON_SHA256:-}"; do
+            case "$sha" in
+              *[!0-9a-f]*|'') echo "::error::missing or invalid verified sha256 output"; exit 1 ;;
+            esac
+            [ "${#sha}" -eq 64 ] || { echo "::error::missing or invalid verified sha256 output"; exit 1; }
+          done
           cd "$BUILD1_DIR"
           mv usr.erofs TEST-usr.erofs
           mv usr.verity TEST-usr.verity
           mv rootfs-build.json TEST-rootfs-build.json
-          sha256sum TEST-usr.erofs TEST-usr.verity TEST-rootfs-build.json > TEST-staging-images.sha256
+          printf '%s  TEST-usr.erofs\n%s  TEST-usr.verity\n%s  TEST-rootfs-build.json\n' \
+            "$USR_EROFS_SHA256" "$USR_VERITY_SHA256" "$ROOTFS_BUILD_JSON_SHA256" \
+            > TEST-staging-images.sha256
           cat TEST-staging-images.sha256
           sha256sum -c TEST-staging-images.sha256
       - name: Upload TEST staging image artifacts
