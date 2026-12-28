@@ -1245,6 +1245,7 @@ jobs:
       REGALIA_SNAPSHOT: "20261023T210712Z"
     steps:
       - name: Install build prerequisites from snapshot.debian.org
+        shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -1270,6 +1271,7 @@ jobs:
           path: ${{ runner.temp }}/ref-rootfs
       - name: Build the staging rootfs and /usr images twice in separate directories
         id: build
+        shell: bash
         run: |
           grep -qxF "SNAPSHOT=\"\${REGALIA_SNAPSHOT:-$REGALIA_SNAPSHOT}\"" e2e/rootfs-reproducible.sh \
             || { echo "::error::REGALIA_SNAPSHOT ($REGALIA_SNAPSHOT) does not match e2e/rootfs-reproducible.sh"; exit 1; }
@@ -1294,6 +1296,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Verify dual builds match and package differences match allowlist
         id: verify
+        shell: bash
         env:
           BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
           BUILD2_DIR: ${{ steps.build.outputs.build2_dir }}
@@ -1546,6 +1549,7 @@ jobs:
           PY
       - name: Rename staging TEST image files and verify checksums
         if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
         env:
           BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
           USR_EROFS_SHA256: ${{ steps.verify.outputs.usr_erofs_sha256 }}
