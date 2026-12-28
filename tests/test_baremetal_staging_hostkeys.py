@@ -754,6 +754,65 @@ class StagingHostKeysTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(missing))
                 self.assert_no_temp_files()
 
+    def test_post_rename_directory_sync_failure_reports_unconfirmed_durability(self):
+        expected = ("alder %s\nbirch %s\n" % (self.fp1, self.fp2)).encode("utf-8")
+        real_open = os.open
+        real_fsync = os.fsync
+        real_close = os.close
+
+        for failure, exc_msg in (
+            ("dir open", "dir open failed"),
+            ("dir fsync", "dir fsync failed"),
+            ("dir close", "dir close failed"),
+        ):
+            with self.subTest(failure=failure):
+                target = os.path.join(self.d, "durability-%s.txt" % failure.replace(" ", "-"))
+                rc, _, err = run_cli("add", "--new", target, "alder", self.pub1_path)
+                self.assertEqual(rc, 0, err)
+                os.chmod(target, 0o640)
+
+                dir_fds = set()
+
+                def patched_open(path, flags, *args, **kwargs):
+                    if flags & os.O_DIRECTORY:
+                        if failure == "dir open":
+                            raise OSError(exc_msg)
+                        fd = real_open(path, flags, *args, **kwargs)
+                        dir_fds.add(fd)
+                        return fd
+                    return real_open(path, flags, *args, **kwargs)
+
+                def patched_fsync(fd):
+                    if failure == "dir fsync" and fd in dir_fds:
+                        raise OSError(exc_msg)
+                    return real_fsync(fd)
+
+                def patched_close(fd):
+                    if failure == "dir close" and fd in dir_fds:
+                        dir_fds.remove(fd)
+                        real_close(fd)
+                        raise OSError(exc_msg)
+                    return real_close(fd)
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(staging_hostkeys.os, "open", side_effect=patched_open))
+                    stack.enter_context(mock.patch.object(staging_hostkeys.os, "fsync", side_effect=patched_fsync))
+                    stack.enter_context(mock.patch.object(staging_hostkeys.os, "close", side_effect=patched_close))
+                    rc, out, err = run_cli("add", target, "birch", self.pub2_path)
+
+                self.assertEqual(rc, staging_hostkeys.EXIT_UNCONFIRMED_DURABILITY)
+                self.assertNotIn(rc, (0, 1, 2))
+                self.assertEqual(out, "")
+                self.assertIn("birch", err)
+                self.assertIn(self.fp2, err)
+                self.assertIn(exc_msg, err)
+                self.assertIn("in place", err)
+                self.assertIn("durability", err)
+                with open(target, "rb") as f:
+                    self.assertEqual(f.read(), expected)
+                self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o640)
+                self.assert_no_temp_files()
+
     def test_helpers_agree_with_ssh_trust(self):
         for pub, raw in ((self.pub1, self.raw1), (self.pub2, self.raw2), (self.pub3, self.raw3)):
             with self.subTest(raw=raw[:8]):

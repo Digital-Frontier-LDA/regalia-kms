@@ -36,8 +36,15 @@ import sys
 import tempfile
 
 
+EXIT_UNCONFIRMED_DURABILITY = 3
+
+
 class Refused(ValueError):
     """Raised when a staging host-key check or update is refused."""
+
+
+class DurabilityUnconfirmed(Exception):
+    """Raised when a file replacement succeeded, but directory sync failed."""
 
 
 def require(ok, reason):
@@ -326,11 +333,17 @@ def _write_atomic(path, text, mode=0o600):
         except OSError:
             pass
         raise
-    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        raise DurabilityUnconfirmed(
+            "%s was updated, but directory sync failed (%s): the new line is in place, but its durability is not confirmed"
+            % (path, exc)
+        ) from exc
 
 
 def add_entry(path, node, pubkey_path, new=False):
@@ -355,7 +368,13 @@ def add_entry(path, node, pubkey_path, new=False):
             raise Refused("SSH host key fingerprint %s is already used by %s (cannot also assign to %s)"
                           % (fp, existing_fps[fp], node))
         text = "".join("%s %s\n" % (n, f) for n, f in entries + [(node, fp)])
-        _write_atomic(target, text, mode=mode)
+        try:
+            _write_atomic(target, text, mode=mode)
+        except DurabilityUnconfirmed as exc:
+            raise DurabilityUnconfirmed(
+                "added %s %s to %s, but directory sync failed (%s): the new line is in place, but its durability is not confirmed"
+                % (node, fp, path, exc.__cause__ or exc)
+            ) from exc.__cause__
         return fp
     finally:
         os.close(lock_fd)
@@ -382,6 +401,9 @@ def main(argv=None):
         else:
             fp = add_entry(args.file, args.node, args.pubkey_file, new=args.new)
             print("staging_hostkeys: added %s %s to %s" % (args.node, fp, args.file))
+    except DurabilityUnconfirmed as failure:
+        print("staging_hostkeys: %s" % failure, file=sys.stderr)
+        return EXIT_UNCONFIRMED_DURABILITY
     except (OSError, Refused) as failure:
         print("staging_hostkeys: %s" % failure, file=sys.stderr)
         return 1
