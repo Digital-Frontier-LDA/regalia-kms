@@ -24,8 +24,9 @@ import (
 )
 
 // drillStateEpoch is the state epoch the drill's engine stamps into a reservation
-// at its commit: the source answers it once — the engine's read — and a
-// different epoch after, the one a read at the store's write would take.
+// at the read immediately before its commit: the source answers it once — the
+// engine's read — and a different epoch after, the one a read at the store's
+// write would take.
 const drillStateEpoch = int64(42)
 
 // storeDrillEngine is a real policy engine over a real FileState journal, admitting
@@ -76,10 +77,10 @@ func storeDrillEngine(t *testing.T, state *policy.FileState, now time.Time) *pol
 // A VERIFIED RESULT IS PERSISTED AT THE MOMENT IT IS VERIFIED, AND IT OUTLIVES THE
 // REFUSAL THAT WITHHELDS IT AND THE RESTART THAT FOLLOWS (the design's P9, held by
 // the store). The signature the card made and the verification passed is on the
-// journal's disk, under the reservation's key, with the two epoch facts in force at
-// the commit — and with it the created marker, non-secret, the entry's key facts and
-// nothing of the result — read back after the state is closed and reopened, which is
-// the daemon restart.
+// journal's disk, under the reservation's key, with the two epoch facts the lease
+// named when read immediately before the reservation's commit — and with it the
+// created marker, non-secret, the entry's key facts and nothing of the result —
+// read back after the state is closed and reopened, which is the daemon restart.
 func TestAVerifiedResultIsStoredBesideTheJournalAndSurvivesAReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy-state.jsonl")

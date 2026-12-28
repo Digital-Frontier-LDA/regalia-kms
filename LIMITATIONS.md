@@ -761,7 +761,7 @@ Still missing for the whole profile:
   match key (object, operation, principal, nonce, payload digest, sequence, purpose, environment, content type;
   the seal's nonce and ciphertext for `seal-envelope`; the wrap's envelope AAD; and the reservation's `ExpiresAt`,
   which is the entry's validity bound), with the reservation's fencing epoch and the state epoch its lease named
-  at the commit, under the journal's lock and with its own durability discipline (a temporary file, an
+  at the read before the commit, under the journal's lock and with its own durability discipline (a temporary file, an
   fsync, a rename, an fsync of the directory): the created marker — durable, non-secret, the entry's key facts,
   nothing of the result, retained past the entry's collection: the entry's own write proceeds only once
   the marker stands, and both survive the refusal that withholds the answer and the daemon's restart.
@@ -778,18 +778,19 @@ Still missing for the whole profile:
   journal event that un-spends a refused reservation — is not built yet. What the store does not do yet:
   nothing reads it to answer a request (no release path); no event un-spends a refused reservation (no
   void); nothing collects an entry once its `ExpiresAt` has passed (the bound is written into the entry and
-  its marker; collection comes with the shared-state form); and it is single-node only (the three-node
-  form sits in the shared state, next to the reservations). Until the release and the void are built,
-  a refused answer is recovered the old way: a fresh request, or the operator's
-  sequence re-anchor. Where the store stands: preflight verifies an existing journal by its path, unlocked;
-  the writer then opens the journal relative to its directory without following a final symlink, locks it
-  before its replay, and keeps the directory of its successful open for the life of the state. Store reads
-  and writes go through that directory; a later check of the configured path can refuse access, never
-  redirect it. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
-  clean, or has a symlink in any part, and the store refuses a journal with more than one link. The store
-  assumes a stable host filesystem layout: a mount over the state directory or another view of it is outside
-  it; moving `.results` during a run can hide earlier writes; each start opens the configured directory anew,
-  so moving it between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
+  its marker; collection comes with the shared-state form); and it is single-node only (the three-node form sits in
+  the shared state, next to the reservations). Until the release and the void are built, nothing recovers a refused
+  answer or reverses its spend: a fresh request may retry the operation where the rules permit it, and the operator's
+  sequence re-anchor adjusts the expected sequence; neither returns the refused result. Where the store stands: preflight verifies
+  an existing journal by its path, unlocked; the writer then opens the journal relative to its directory without
+  following a final symlink, locks it before its replay, and keeps the directory of its successful open for the life
+  of the state. Store reads and writes go through that directory; a later check of the configured path can refuse
+  access, never redirect it. The daemon refuses to start with a store when `policy_state_path` is not absolute, not
+  clean, or has a symlink in any part, and the store refuses a journal with more than one link. The store assumes a
+  stable host filesystem layout: a mount over the state directory or another view of it is outside it; moving
+  `.results` during a run can hide earlier writes; each start opens the configured directory anew, so moving it
+  between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
+- an entry whose epochs no longer match the live lease has, today, no release and no void;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.

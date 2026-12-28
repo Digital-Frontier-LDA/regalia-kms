@@ -1071,3 +1071,37 @@ func TestTheStorePathIsCheckedBeforeTheStoreIsEnabled(t *testing.T) {
 		t.Fatalf("a plain journal path failed the store's startup check: %v", err)
 	}
 }
+
+// A JOURNAL WITH A SECOND HARD LINK IS REFUSED AT STARTUP, NOT AT EVERY WRITE: it
+// opens, and it verifies — the link is a directory entry beside it, and the
+// journal's own checks do not see it — but every store write would refuse it
+// after its reservation had committed. The startup check runs the write's own
+// identity-and-link check on the held journal, so the daemon stops its start
+// instead of spending for results it cannot store. The write-time check stands
+// all the same, and a single-link journal passes, the way it always did.
+func TestTheStoreCheckRefusesAJournalWithASecondLink(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Mkdir(base+"/side", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := base + "/policy-state.jsonl"
+	state, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	if err := state.CheckResultStorePath(); err != nil {
+		t.Fatalf("a single-link journal failed the store's startup check: %v", err)
+	}
+	// The second link: the same journal standing in another directory.
+	if err := os.Link(path, base+"/side/elsewhere.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.CheckResultStorePath(); err == nil || !strings.Contains(err.Error(), "2 links") {
+		t.Fatalf("a journal with a second hard link passed the store's startup check: %v", err)
+	}
+	// The write-time check stands all the same: the write refuses it, as before.
+	if err := state.StoreResult(context.Background(), storeEntryFixture()); err == nil || !strings.Contains(err.Error(), "2 links") {
+		t.Fatalf("the store's write accepted a two-link journal: %v", err)
+	}
+}

@@ -178,12 +178,16 @@ type Reservation struct {
 	// journals did or every existing journal stops verifying at the next open — the
 	// RBACDigest lesson, applied at the field's birth rather than after the breakage.
 	Epoch uint64 `json:"epoch,omitempty"`
-	// StateEpoch is the operational-state state epoch the serving lease named when this
-	// reservation committed: the state fact beside the fencing Epoch above, stamped from
-	// the same per-reservation read (SetStateEpochSource) — never read at the result
-	// store's write, which runs after the token and must not stamp the lease's epoch at
-	// the wrong moment. A node without operational state, or an unadmitted lease, stamps
-	// 0, and omitempty keeps its events marshalling exactly as they did before the field.
+	// StateEpoch is the operational-state state epoch the serving lease named when read
+	// immediately before this reservation's commit: the state fact beside the fencing
+	// Epoch above, taken from the engine's per-reservation read (SetStateEpochSource) —
+	// never read at the result store's write, which runs after the token and must not
+	// stamp the lease's epoch at the wrong moment. An epoch change after that read —
+	// while the reservation waits for the state's lock, or later — leaves the entry's
+	// epochs unequal to the node's live ones, and the release this design plans
+	// refuses such an entry; how such an entry is recovered is not decided yet. A node
+	// without operational state, or an unadmitted lease, stamps 0, and omitempty keeps
+	// its events marshalling exactly as they did before the field.
 	StateEpoch int64             `json:"state_epoch,omitempty"`
 	Principal  string            `json:"principal"`
 	Nonce      string            `json:"nonce"`
@@ -523,9 +527,9 @@ func (engine *Engine) SetEpochSource(source func() uint64) {
 
 // SetStateEpochSource binds the source of the state epoch the engine stamps into every
 // reservation beside its fencing epoch (the design's state-epoch fact, captured at the
-// reservation's commit, not at the result store's write). It is set after construction,
-// as the fencing epoch's source is, and an unadmitted lease stamps 0, the way an
-// unheld lease stamps fencing epoch 0.
+// read immediately before the reservation's commit, not at the result store's write).
+// It is set after construction, as the fencing epoch's source is, and an unadmitted
+// lease stamps 0, the way an unheld lease stamps fencing epoch 0.
 func (engine *Engine) SetStateEpochSource(source func(context.Context) int64) {
 	engine.stateEpochSource = source
 }

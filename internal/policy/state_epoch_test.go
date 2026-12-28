@@ -330,7 +330,7 @@ func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
 		t.Fatalf("the fixture reservation was refused: %+v", decision)
 	}
 	if decision.Reservation.StateEpoch != 42 {
-		t.Fatalf("the reservation's state epoch = %d, want the source's answer at the commit (42) — a read at the store's write would take the later answer (43)", decision.Reservation.StateEpoch)
+		t.Fatalf("the reservation's state epoch = %d, want the source's answer at the read before the commit (42) — a read at the store's write would take the later answer (43)", decision.Reservation.StateEpoch)
 	}
 	if reads != 1 {
 		t.Fatalf("the source was read %d times, want once — at the reservation; the store's write has no read of its own", reads)
@@ -343,5 +343,77 @@ func TestTheEngineStampsTheStateEpochAtTheReservation(t *testing.T) {
 	request.Nonce = "nonce_000000000002"
 	if decision := plain.Evaluate(context.Background(), request); !decision.Allowed || decision.Reservation.StateEpoch != 0 {
 		t.Fatalf("a node without operational state stamped state epoch %d, want 0: %+v", decision.Reservation.StateEpoch, decision)
+	}
+}
+
+// THE STATE EPOCH IS THE LEASE'S AT THE READ IMMEDIATELY BEFORE THE RESERVATION'S
+// COMMIT, NEVER UNDER THE COMMIT'S LOCK: the source asserts, while it is called,
+// that the state's lock is free — a read that ran under the commit's lock would
+// find it held, and the assertion fails. The read's fact is what the decision's
+// reservation, the committed journal event and the stored entry all carry: the same
+// value everywhere. The source is asked exactly once per reservation, and the store's
+// write has no read of its own: it takes the epoch from the decision's reservation.
+func TestTheStateEpochIsReadBeforeTheCommitNotUnderItsLock(t *testing.T) {
+	state, err := OpenFileState(filepath.Join(t.TempDir(), "policy-state.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	// A non-Cosmos policy keeps this test on the epoch rule alone: no amounts are
+	// reserved, so quota cannot mask the classification under test.
+	base := Policy{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Algorithm: "ecdsa", Operation: "sign", ID: "wallet-sign", ContentTypes: []string{"application/octet-stream"}, MaxPayloadBytes: 4096, MaxFuture: time.Minute}
+	engine, err := New([]Policy{base}, state, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// THE LEASE'S READ: the source answers the epoch the serving lease names, and
+	// asserts, while it is called, that the state's lock is free — the read runs
+	// before the commit's lock is asked, so a read under that lock would find it
+	// held. It counts its calls.
+	sourceCalls := 0
+	engine.SetStateEpochSource(func(context.Context) int64 {
+		sourceCalls++
+		if !state.mu.TryLock() {
+			t.Error("source called under the state's lock")
+		} else {
+			state.mu.Unlock()
+		}
+		return 42
+	})
+	request := Request{ObjectID: "production-wallet-signer", Purpose: "release", Environment: "production", Operation: "sign", Principal: "spiffe://regalia/workload/tx-signer",
+		RequestID: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", Nonce: "nonce_000000000001",
+		ContentType: "application/octet-stream", Algorithm: "ecdsa", PayloadBytes: 1,
+		ExpiresAt: time.Now().Add(30 * time.Second)}
+	decision := engine.Evaluate(context.Background(), request)
+	if !decision.Allowed {
+		t.Fatalf("the fixture reservation was refused: %+v", decision)
+	}
+	if sourceCalls != 1 {
+		t.Fatalf("the source was read %d times, want once — at the read before the commit, never at the store's write", sourceCalls)
+	}
+	if decision.Reservation.StateEpoch != 42 {
+		t.Fatalf("the decision's reservation carries state epoch %d, want the read's fact (42) — the same value everywhere", decision.Reservation.StateEpoch)
+	}
+	// The committed journal event, read back from the state: the same value.
+	events, err := readState(state.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Reservation.StateEpoch != 42 {
+		t.Fatalf("the committed journal event carries state epoch %v, want the read's fact (42) — the same value everywhere, never a mix", events)
+	}
+	// And the entry that stands beside it: the store takes the epoch from the
+	// decision's reservation, so it carries the read's fact too.
+	entry := storeEntryFixture()
+	entry.StateEpoch = decision.Reservation.StateEpoch
+	if err := state.StoreResult(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := state.ReadResultStoreEntry(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.StateEpoch != 42 {
+		t.Fatalf("the stored entry carries state epoch %d, want the read's fact (42) — the same value everywhere, never a mix", stored.StateEpoch)
 	}
 }

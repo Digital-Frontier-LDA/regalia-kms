@@ -110,8 +110,8 @@ type ResultStoreMarker struct {
 //
 // The key facts stand in the embedded marker, the one record that outlives the
 // entry's collection. Beside them, only in the entry, are the policy the
-// reservation committed under, the two epoch facts in force at the commit and
-// the result itself.
+// reservation committed under, the two epoch facts read immediately before
+// the commit, and the result itself.
 type ResultStoreEntry struct {
 	ResultStoreMarker
 	// PolicyID is the policy the reservation was committed under: part of the
@@ -121,9 +121,9 @@ type ResultStoreEntry struct {
 	// builds the nonceKey from it, so a void for one policy's reservation
 	// cannot refuse another's that reuses the nonce string.
 	PolicyID string `json:"policy_id"`
-	// The two epoch facts in force at the commit: the fencing epoch the
-	// reservation carries, stamped from the site's lease, and the
-	// operational-state state epoch the serving lease names.
+	// The two epoch facts read immediately before the commit: the fencing
+	// epoch the reservation carries, stamped from the site's lease, and the
+	// operational-state state epoch the serving lease named at that read.
 	FencingEpoch uint64 `json:"fencing_epoch"`
 	StateEpoch   int64  `json:"state_epoch"`
 	// The verified result itself, and the content type it is served under.
@@ -736,10 +736,37 @@ func (state *FileState) readResultStoreFile(name string) ([]byte, error) {
 	return io.ReadAll(file)
 }
 
-// CheckResultStorePath refuses, before the store is enabled, a journal path the store's write
-// would refuse at every write: not absolute, not clean, or with a symlink in any part. The
-// daemon calls it at startup, so a configuration the store does not serve stops the start
-// instead of letting each verified result eligible for storage commit its spend and then be refused.
+// CheckResultStorePath refuses, before the store is enabled, a journal the store's write
+// would refuse at every write: a path that is not absolute, not clean, or with a symlink in
+// any part, and a journal the held parent no longer holds as its only link — the write's own
+// holdsJournal check, run here at startup. The daemon calls it at startup, so a
+// configuration the store does not serve stops the start instead of letting each verified
+// result eligible for storage commit its spend and then be refused. The write-time checks
+// stand all the same: this proves the journal at one moment, and the write re-proves it for
+// the directory it uses.
 func (state *FileState) CheckResultStorePath() error {
-	return checkResultStoreJournalPath(state.path)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed {
+		return errors.New("policy state unavailable")
+	}
+	if state.failed {
+		return errors.New("policy state unavailable")
+	}
+	if err := checkResultStoreJournalPath(state.path); err != nil {
+		return err
+	}
+	// THE JOURNAL ITSELF, THE WAY THE WRITE PROVES IT: the held directory's entry for the
+	// journal's name is the very file this state has open — same device, same inode — and
+	// the journal stands with one link. A second hard link opens and verifies cleanly, and
+	// every write would refuse it after its reservation had committed; the startup check
+	// takes the refusal forward, where it costs a start instead of a spend.
+	parentName, base := splitJournalPath(state.path)
+	parentDescriptor, err := unix.FcntlInt(state.directory.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("check result store parent: %w", err)
+	}
+	parent := os.NewFile(uintptr(parentDescriptor), parentName)
+	defer parent.Close()
+	return holdsJournal(parent, base, state.file)
 }
