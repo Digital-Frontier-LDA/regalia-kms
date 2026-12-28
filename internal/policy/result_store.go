@@ -758,6 +758,34 @@ func readResultStoreFileAt(directory *os.File, name string) ([]byte, error) {
 	return io.ReadAll(file)
 }
 
+func decodeResultStoreDocument(contents []byte) (resultStoreDocument, error) {
+	var envelope struct {
+		Entry json.RawMessage `json:"entry"`
+		Key   string          `json:"key"`
+	}
+	if err := json.Unmarshal(contents, &envelope); err != nil {
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	if len(envelope.Entry) == 0 {
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	var epochs struct {
+		FencingEpoch *uint64 `json:"fencing_epoch"`
+		StateEpoch   *int64  `json:"state_epoch"`
+	}
+	if err := json.Unmarshal(envelope.Entry, &epochs); err != nil {
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	if epochs.FencingEpoch == nil || epochs.StateEpoch == nil {
+		return resultStoreDocument{}, errors.New("result store entry is missing epoch fields")
+	}
+	var document resultStoreDocument
+	if err := json.Unmarshal(contents, &document); err != nil {
+		return resultStoreDocument{}, errors.New("result store entry is malformed")
+	}
+	return document, nil
+}
+
 func readEntryDocumentAt(directory *os.File, key string) (resultStoreDocument, bool, error) {
 	contents, err := readResultStoreFileAt(directory, key)
 	if errors.Is(err, errResultStoreFileAbsent) {
@@ -766,9 +794,9 @@ func readEntryDocumentAt(directory *os.File, key string) (resultStoreDocument, b
 	if err != nil {
 		return resultStoreDocument{}, false, fmt.Errorf("read result store entry: %w", err)
 	}
-	var document resultStoreDocument
-	if err := json.Unmarshal(contents, &document); err != nil {
-		return resultStoreDocument{}, false, errors.New("result store entry is malformed")
+	document, err := decodeResultStoreDocument(contents)
+	if err != nil {
+		return resultStoreDocument{}, false, err
 	}
 	if document.Key != key || resultStoreKey(document.Entry.ResultStoreMarker) != key {
 		return resultStoreDocument{}, false, errors.New("result store entry does not stand under its own key")

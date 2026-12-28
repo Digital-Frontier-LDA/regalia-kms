@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -160,4 +161,58 @@ func TestVoidPendingResultRefusesInaccessibleOrUnlinkedStore(t *testing.T) {
 			t.Fatalf("void with dangling symlink at store path = %v, want ErrResultVoidRefused", err)
 		}
 	})
+}
+
+func TestEntryDecodeRequiresBothEpochFieldsAndAcceptsZero(t *testing.T) {
+	d := newReleaseDisk(t)
+	d.entry.FencingEpoch = 0
+	d.entry.StateEpoch = 0
+	d.store(t)
+
+	got, err := d.ReadResultStoreEntry(d.entry)
+	if err != nil || got.FencingEpoch != 0 || got.StateEpoch != 0 {
+		t.Fatalf("ReadResultStoreEntry zero epochs = (%d, %d), err = %v; want (0, 0, nil)", got.FencingEpoch, got.StateEpoch, err)
+	}
+	prepared, err := d.PrepareRelease(t.Context(), d.entry.ResultStoreMarker)
+	if err != nil || prepared.FencingEpoch != 0 || prepared.StateEpoch != 0 {
+		t.Fatalf("PrepareRelease zero epochs = (%d, %d), err = %v; want (0, 0, nil)", prepared.FencingEpoch, prepared.StateEpoch, err)
+	}
+
+	raw, err := os.ReadFile(d.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(entry map[string]any)
+	}{
+		{"missing fencing_epoch", func(entry map[string]any) { delete(entry, "fencing_epoch") }},
+		{"missing state_epoch", func(entry map[string]any) { delete(entry, "state_epoch") }},
+		{"null state_epoch", func(entry map[string]any) { entry["state_epoch"] = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			entryMap, ok := doc["entry"].(map[string]any)
+			if !ok {
+				t.Fatalf("unexpected document shape: %s", raw)
+			}
+			tc.mutate(entryMap)
+			mutated, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(d.path, mutated, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.ReadResultStoreEntry(d.entry); err == nil || errors.Is(err, ErrNoStoredResult) {
+				t.Fatalf("ReadResultStoreEntry(%s) err = %v, want non-absence decode error", tc.name, err)
+			}
+			if _, err := d.PrepareRelease(t.Context(), d.entry.ResultStoreMarker); !errors.Is(err, ErrResultDurability) {
+				t.Fatalf("PrepareRelease(%s) err = %v, want ErrResultDurability", tc.name, err)
+			}
+		})
+	}
 }
