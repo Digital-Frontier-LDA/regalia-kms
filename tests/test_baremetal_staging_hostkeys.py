@@ -1062,6 +1062,101 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertIn("checkout", before_later.lower())
         self.assertIn("cd ", before_later)
 
+    def test_check_resolves_symlink_parent_with_dotdot_to_single_private_key(self):
+        real_dir = os.path.join(self.d, "real")
+        real_sub = os.path.join(real_dir, "sub")
+        other_dir = os.path.join(self.d, "other")
+        os.makedirs(real_sub)
+        os.mkdir(other_dir)
+        os.symlink(real_sub, os.path.join(other_dir, "link"))
+
+        hostkeys = self.write("hostkeys.txt", "alder %s\nbirch %s\n" % (self.fp1, self.fp2))
+        priv1_body = "-----BEGIN PRIVATE KEY-----\nalder-synthetic\n"
+        priv2_body = "-----BEGIN PRIVATE KEY-----\nbirch-synthetic\n"
+        by_priv = {priv1_body: self.pub1, priv2_body: self.pub2}
+
+        real_key = os.path.join(real_dir, "key")
+        other_key = os.path.join(other_dir, "key")
+        via_link = os.path.join(other_dir, "link", "..", "key")
+        resolved_real_key = os.path.join(os.path.realpath(real_dir), "key")
+        self.assertNotEqual(resolved_real_key, os.path.abspath(via_link))
+
+        calls = []
+
+        def fake_ssh_keygen(argv, **kwargs):
+            calls.append(list(argv))
+            key_arg = argv[argv.index("-f") + 1]
+            with open(key_arg, "r", encoding="utf-8") as f:
+                body = f.read()
+            return subprocess.CompletedProcess(argv, 0, stdout=by_priv[body], stderr="")
+
+        def write_file(path, text):
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+
+        write_file(real_key, priv2_body)
+        write_file(real_key + ".pub", self.pub1)
+        write_file(other_key, priv1_body)
+        write_file(other_key + ".pub", self.pub1)
+
+        with mock.patch.object(staging_hostkeys.subprocess, "run", side_effect=fake_ssh_keygen):
+            rc, _, err = run_cli("check", hostkeys, "alder", via_link)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("does not match", err)
+        self.assertEqual(calls, [["ssh-keygen", "-y", "-P", "", "-f", resolved_real_key]])
+
+        write_file(real_key, priv1_body)
+        write_file(real_key + ".pub", self.pub1)
+        write_file(other_key, priv2_body)
+        write_file(other_key + ".pub", self.pub2)
+
+        calls.clear()
+        with mock.patch.object(staging_hostkeys.subprocess, "run", side_effect=fake_ssh_keygen):
+            rc, _, err = run_cli("check", hostkeys, "birch", via_link)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("alder", err)
+        self.assertEqual(calls, [["ssh-keygen", "-y", "-P", "", "-f", resolved_real_key]])
+
+        calls.clear()
+        with mock.patch.object(staging_hostkeys.subprocess, "run", side_effect=fake_ssh_keygen):
+            rc, out, err = run_cli("check", hostkeys, "alder", via_link)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("OK", out)
+        self.assertEqual(calls, [["ssh-keygen", "-y", "-P", "", "-f", resolved_real_key]])
+
+        sym_key = os.path.join(real_dir, "sym_key")
+        os.symlink(real_key, sym_key)
+        write_file(sym_key + ".pub", self.pub1)
+        via_sym = os.path.join(other_dir, "link", "..", "sym_key")
+        calls.clear()
+        with mock.patch.object(staging_hostkeys.subprocess, "run", side_effect=fake_ssh_keygen):
+            rc, _, err = run_cli("check", hostkeys, "alder", via_sym)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("symlink", err)
+        self.assertEqual(calls, [])
+
+        sym_pub_priv = os.path.join(real_dir, "sym_pub_key")
+        write_file(sym_pub_priv, priv1_body)
+        os.symlink(real_key + ".pub", sym_pub_priv + ".pub")
+        via_sym_pub = os.path.join(other_dir, "link", "..", "sym_pub_key")
+        calls.clear()
+        with mock.patch.object(staging_hostkeys.subprocess, "run", side_effect=fake_ssh_keygen):
+            rc, _, err = run_cli("check", hostkeys, "alder", via_sym_pub)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("symlink", err)
+        self.assertEqual(calls, [["ssh-keygen", "-y", "-P", "", "-f", os.path.join(os.path.realpath(real_dir), "sym_pub_key")]])
+
+        write_file(os.path.join(self.d, "key"), priv1_body)
+        write_file(os.path.join(self.d, "key.pub"), self.pub1)
+        os.symlink(os.path.join(self.d, "missing_sub"), os.path.join(other_dir, "dangling_link"))
+        via_dangling = os.path.join(other_dir, "dangling_link", "..", "key")
+        for node in ("alder", "birch"):
+            calls.clear()
+            with mock.patch.object(staging_hostkeys.subprocess, "run", side_effect=fake_ssh_keygen):
+                rc, _, err = run_cli("check", hostkeys, node, via_dangling)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
