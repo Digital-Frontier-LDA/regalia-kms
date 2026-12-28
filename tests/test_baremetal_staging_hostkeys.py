@@ -531,6 +531,59 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertIn("ssh-ed25519", err)
         self.assertFalse(os.path.exists(path))
 
+    def test_non_utf8_pub_comment_is_refused_without_traceback(self):
+        bad_comment_pub_bytes = self.pub1.rstrip("\n").encode("ascii") + b" \xff\xfe\n"
+        bad_pub_path = self.write("bad-comment.pub", bad_comment_pub_bytes)
+        new_target = os.path.join(self.d, "new-utf8.txt")
+        rc, _, err = run_cli("add", "--new", new_target, "alder", bad_pub_path)
+        self.assertEqual(rc, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(os.path.exists(new_target))
+        self.assert_no_temp_files()
+
+        existing_body = ("birch %s\n" % self.fp2).encode("utf-8")
+        existing_target = self.write("existing-utf8.txt", existing_body)
+        rc, _, err = run_cli("add", existing_target, "alder", bad_pub_path)
+        self.assertEqual(rc, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+        with open(existing_target, "rb") as f:
+            self.assertEqual(f.read(), existing_body)
+        self.assert_no_temp_files()
+
+        hostkeys = self.write("utf8-hostkeys.txt", ("alder %s\n" % self.fp1).encode("utf-8"))
+        bad_adj_priv = self.write("bad_adj_key", "-----BEGIN PRIVATE KEY-----\nsynthetic\n")
+        self.write("bad_adj_key.pub", bad_comment_pub_bytes)
+        rc, _, err = self.run_check(hostkeys, "alder", bad_adj_priv, self.pub1)
+        self.assertEqual(rc, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
+        bad_stdout_proc = subprocess.CompletedProcess(
+            ["ssh-keygen", "-y", "-P", "", "-f", self.priv1],
+            0,
+            stdout=bad_comment_pub_bytes,
+            stderr=b"",
+        )
+        with mock.patch.object(staging_hostkeys.subprocess, "run", return_value=bad_stdout_proc):
+            rc, _, err = run_cli("check", hostkeys, "alder", self.priv1)
+        self.assertEqual(rc, 1)
+        self.assertIn("not valid UTF-8", err)
+        self.assertNotIn("Traceback", err)
+
+        bad_stderr_proc = subprocess.CompletedProcess(
+            ["ssh-keygen", "-y", "-P", "", "-f", self.priv1],
+            1,
+            stdout=b"",
+            stderr=b"bad \xff\xfe\n",
+        )
+        with mock.patch.object(staging_hostkeys.subprocess, "run", return_value=bad_stderr_proc):
+            rc, _, err = run_cli("check", hostkeys, "alder", self.priv1)
+        self.assertEqual(rc, 1)
+        self.assertIn("private key", err)
+        self.assertNotIn("Traceback", err)
+
     def test_size_limits_are_refused(self):
         oversized_hostkeys = self.write("big-hostkeys.txt", b"a" * (staging_hostkeys.MAX_BYTES + 1))
         rc, _, err = self.run_check(oversized_hostkeys, "alder", self.priv1, self.pub1)

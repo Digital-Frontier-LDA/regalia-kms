@@ -123,16 +123,23 @@ def derive_pub_from_private(private_key_path):
             ["ssh-keygen", "-y", "-P", "", "-f", os.path.abspath(private_key_path)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refused("cannot run ssh-keygen on private key file %s: %s" % (private_key_path, exc)) from None
     if proc.returncode != 0:
-        detail = (proc.stderr or "").strip()
+        raw_err = proc.stderr or b""
+        detail = raw_err.decode("utf-8", errors="replace").strip() if isinstance(raw_err, bytes) else raw_err.strip()
         suffix = ": %s" % detail if detail else ""
         raise Refused("private key file %s is not a readable unencrypted private key%s" % (private_key_path, suffix))
-    derived_text = proc.stdout
+    raw_out = proc.stdout if proc.stdout is not None else b""
+    if isinstance(raw_out, bytes):
+        try:
+            derived_text = raw_out.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refused("ssh-keygen output for %s is not valid UTF-8" % private_key_path) from None
+    else:
+        derived_text = raw_out
     derived = derived_text[:-1] if derived_text.endswith("\n") else derived_text
     require(bool(derived) and "\n" not in derived and "\r" not in derived and "\0" not in derived,
             "ssh-keygen output for %s must be a single non-empty line" % private_key_path)
