@@ -1206,7 +1206,7 @@ jobs:
               out.write(f"short_sha={got['commit'][:12]}\n")
           PY
       - name: Rename artifact files with TEST prefix
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           cd "$RUNNER_TEMP/test-rootfs"
           mv rootfs.tar TEST-rootfs.tar
@@ -1216,7 +1216,7 @@ jobs:
           rm -f rootfs.tar.sha256
           sha256sum -c TEST-rootfs.tar.sha256
       - name: Upload TEST rootfs artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: TEST-rootfs-${{ steps.verify.outputs.short_sha }}
@@ -1448,7 +1448,7 @@ jobs:
               out.write(f"short_sha={rec1['commit'][:12]}\n")
           PY
       - name: Rename staging TEST image files and verify checksums
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
         run: |
@@ -1460,7 +1460,7 @@ jobs:
           cat TEST-staging-images.sha256
           sha256sum -c TEST-staging-images.sha256
       - name: Upload TEST staging image artifacts
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: TEST-staging-images-${{ steps.verify.outputs.short_sha }}
