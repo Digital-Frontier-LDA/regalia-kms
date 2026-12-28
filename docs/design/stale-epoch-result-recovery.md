@@ -23,7 +23,8 @@ and a standing entry or "created" marker blocks the void — so when either epoc
    - (ii) **One node:** a fencing-epoch gap is routed into a void and the slot is re-signed.
 3. **Void of "pending" with no entry — stays, with one more condition.** A "pending" marker standing with no entry may be voided
    only if the reservation's state epoch is the live one. Reason: a restore from a copy taken between "pending" and the entry shows
-   the same picture ("pending" marker, no entry) after a signature has gone out.
+   the same picture ("pending" marker, no entry) after a signature has gone out. One node only: on three nodes the entry and
+   its "created" marker are written in one shared-state transaction, so no "pending" state exists there.
 4. **Post-acknowledgement re-check.** After the off-host acknowledgement of its "release" record and directly before the bytes leave,
    the release re-checks the runtime admission gate, the site-fencing `Standby`, and both epochs. The short time between this last
    check and the last byte remains; it is bounded by the write of the response, not by any wait.
