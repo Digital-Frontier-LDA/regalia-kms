@@ -464,8 +464,23 @@ class TestStagingImageJob(unittest.TestCase):
                 "staging package %s must be listed as 'added' in %s" % (pkg, ALLOWLIST.name),
             )
 
+    def test_all_run_steps_explicitly_set_shell_bash(self):
+        run_steps = [
+            step for step in self.job().get("steps") or []
+            if isinstance(step, dict) and "run" in step
+        ]
+        self.assertGreaterEqual(len(run_steps), 4)
+        for step in run_steps:
+            self.assertEqual(
+                step.get("shell"),
+                "bash",
+                "%s step %r must set shell: bash explicitly (got %r)"
+                % (JOB, step.get("name"), step.get("shell")),
+            )
+
     def test_verify_step_executes_against_matching_and_mismatching_fixtures(self):
         _idx, verify_step = self._step_by_id("verify")
+        self.assertEqual(verify_step.get("shell"), "bash")
         run_script = verify_step.get("run")
         self.assertIsInstance(run_script, str)
         allowlist = parse_allowlist(ALLOWLIST)
@@ -927,6 +942,8 @@ class TestStagingImageJob(unittest.TestCase):
     def test_rename_step_executes_and_checks_sha256sum(self):
         _vidx, verify_step = self._step_by_id("verify")
         _ridx, rename_step = self._rename_step()
+        self.assertEqual(verify_step.get("shell"), "bash")
+        self.assertEqual(rename_step.get("shell"), "bash")
         verify_script = verify_step.get("run")
         run_script = rename_step.get("run")
         self.assertIsInstance(verify_script, str)
