@@ -159,7 +159,7 @@ outlives the entry's collection: the void guard (below) and the trail check read
 reservation whose entry has been collected, so a result's existence does not end with its
 bytes. A "pending" marker with no entry is a refused or crashed write's leftover — its result
 was never durably stored, and it is never a result in flight — and it may be removed when the
-reservation is voided or expires, the removal running under the store lock the write holds for
+reservation is voided (only at the live state epoch) or expires, under the store lock held for
 the whole write, or at open (below). The write lands before the runner's third
 check (`admission.go:914-916`), before `Execute` records "success" (`coordinator.go:545`), before
 the response id draw (`coordinator.go:558`) and before the response write (`handler.go:242`). That
@@ -287,17 +287,17 @@ step has succeeded. After the off-host acknowledgement of that record and direct
 bytes leave, the release re-checks the gate, the `fencing.Standby` (when fenced), and both
 epochs; only the short response-write window remains (not any wait). The release is audited as
 its own event — a new request id, a new outcome, referencing the original request id and
-journal event — and on every path that never wrote a durable "success" (P4, the third check of
-P12, the after-verification sub-case of P13, and P8 in the sub-case in which its "success"
-record's own local write failed, `audit.go:413-418`; and P16 in the sub-cases in which its
-write left the entry standing — after the release's durability step, above — whose refusal
-precedes `coordinator.go:545` and so never wrote a durable "success" either) the release
-record is written with the collector's acknowledgement required
-(`requireRemote`, the parameter of the error-returning record at `coordinator.go:636` — the
-release does not use `recordOrCount`, `coordinator.go:590`, which counts a failed write and
-goes on) so that a failed off-host acknowledgement refuses the release, and a signature leaving
-the host under such a path comes with an off-host "release" record; the remaining P8
-collector-outage case (its "success" was durable locally) stays the open decision below.
+journal event — and on every path (including those that never wrote a durable "success": P4,
+P12's third check, P13 after verification, P8 when its "success" local write failed at
+`audit.go:413-418`, and P16's entry-bearing sub-cases after the durability step, whose refusal
+precedes `coordinator.go:545`) the release record is written with the collector's
+acknowledgement required (`requireRemote`, the parameter of the error-returning record at
+`coordinator.go:636` — the release does not use `recordOrCount`, `coordinator.go:590`, which
+counts a failed write and goes on) so a stored result is never released before the off-host
+acknowledgement of its "release" record and of the original signing entry. For the remaining P8
+case (its "success" was recorded locally while the collector is unreachable), that rule is
+decided: a stored result is never released before off-host acknowledgement of both the original
+"success" and the "release" record, so the re-ask answers "not yet" (retryable 503) until then.
 
 **What it covers.** P4, the third check of P12 and the after-verification sub-case of P13 in
 their non-empty-output sub-cases (only non-empty output is persisted, above), P8, P9, P14 and
@@ -337,10 +337,10 @@ form the entry's bytes are collected the way the nonce key already is — at `Ex
 skew (`internal/opstate/reserve.go:108`) — while the entry's "created" marker outlives the
 collection and stands until the reservation's audit trail ends; a "pending" marker with no
 entry is a refused or crashed write's leftover, and it may be removed when the reservation is
-voided or expires — it never outlives either. Collection and expiry run under `FileState.mu` —
-or only at open — never live beside the write, which holds the lock for the whole three-step
-write (above), and each state's behaviour is fixed: (no marker, no entry) — nothing;
-("pending" marker, no entry) — the marker is removed by the void or by the reservation's
+voided (only at the live state epoch) or expires — never outliving either. Collection and expiry run
+under `FileState.mu` — or only at open — never live beside the write, which holds the lock for
+the whole three-step write (above), and each state's behaviour is fixed: (no marker, no entry) — nothing;
+("pending" marker, no entry) — removed by a void (only at the live state epoch) or the reservation's
 expiry, at the reservation's `ExpiresAt` itself — the leftover's life is the reservation's,
 never a margin later — landing on the no-marker, no-entry row; ("pending" marker, entry) — the
 collection does not remove the entry's bytes directly: it first does the release's durability
@@ -378,9 +378,9 @@ durability step re-writing the marker to "created" first, above), and the "creat
 what keeps a legitimate P4 release unflagged once its entry has been collected; and a
 "created" marker standing with no entry, a collected entry's leftover, the trail check
 reads as "result created" for the reservation; a "pending" marker standing with no entry, a
-refused or crashed write's leftover, is the voidable form (the (b) guard, the table above):
-nothing can be released beside it (there is no entry, and a "pending" marker alone never
-justifies a release), so only a void — which removes it — or the reservation's expiry follows
+refused or crashed write's leftover, is voidable only at the live state epoch (the (b) guard,
+the table above): nothing can be released beside it (there is no entry, and a "pending" marker
+alone never justifies a release), so only a live-state-epoch void (removing it) or expiry follows
 it, and nothing the trail would have to explain.
 
 **Single node vs three nodes.** Single node: the store sits on the same disk as the policy
@@ -442,7 +442,7 @@ above the rest:
 > and the "created" marker guards that same case where the result was never released (a P4
 > holds no "success" and no "release", and once collection removes its entry the marker is the
 > fact that stands); a "pending" marker standing with no entry — a refused or crashed write's
-> leftover — is not a refusal fact; and the store entry is what P4,
+> leftover — is not a refusal fact only at the live state epoch (changed: refused); and the store entry is what P4,
 > P12-third-check and P13-after-verification
 > leave behind (they are refused before the "success" record is attempted), and what P8 leaves
 > behind when that record was never durable. The `.shipped` mark is not evidence in either direction:
@@ -537,7 +537,7 @@ write sub-case holds no durable "success" (its own write failed) and its output 
 refusal, and the rest
 never reached a verified output — with whatever existed zeroed on the refusal
 (`coordinator.go:504, 538, 546`). **Never voidable, release only** — for the operations the
-store holds, and every member of this set holds a releasable entry: P4, the third check of P12
+store holds, where each member holds an entry releasable while both epochs match: P4, the third check of P12
 and the after-verification sub-case of P13 in their
 non-empty-output sub-cases, P8 in all its sub-cases in which the entry stands, P9, P14 and
 P15, and P16 in the sub-cases in which its write left the entry standing (an ambiguous entry
@@ -566,9 +566,9 @@ in the sub-case in which its "success" was durable locally, P9, P14 and P15: a d
 "success" exists for each, the void is refused, and there is no entry to release — the
 exclusion writes none — so the client's remedy is re-issue, with the spend still spent (for
 `release-secret`, with the original envelope while its `rotation.envelope_max_age_days` bound
-still holds it — the exception, above in (a)). P16 holds no member of this set: its no-entry
-outcomes stand a "pending" marker alone, which the void permits and removes (the table above),
-and its entry-bearing outcomes are release-only (above). Nothing is ever stored for the
+still holds it — the exception, above in (a)). A standing entry whose epochs moved (including P16)
+has neither release nor void — recovered only by asking again before renewal or manual re-anchor —
+and a P16 "pending"-only leftover is voidable only at the live state epoch (table above). Nothing is stored for
 secret-bearing operations: the exclusion writes no entry and no marker on any path, so their
 partition is exactly the two sets stated for them in (a) above — the voidable set, and this
 never-voidable, no-release set.
@@ -642,7 +642,7 @@ not "the quorum":
 journal itself: no void follows a durable "success" or a durable "release" for its
 reservation, and no void stands while a store entry for it exists or its "created" marker
 stands (an entry that has been collected) — a void may stand where a "pending" marker stood
-alone with no entry, the voidable leftover it removes; at most one
+alone with no entry only at the live state epoch, removing the leftover; at most one
 void per reservation; a sequence void is
 tail-only and digest-bound. The cross-check **against the audit
 trail and the collector** — a void whose reservation's success is later acknowledged off-host is
@@ -711,19 +711,19 @@ form, so a re-sign produces different bytes anyway.
   neighbours P4, P8, P12-third-check, P13-after-verification, P14 and P15, and P16 in the
   sub-cases in which its write left the entry standing (after the release's durability step,
   above), where a **verified** signature exists and
-  must never be signed twice — and where the operation never wrote a durable "success" (P4,
-  P12-third-check, P13-after-verification, P8's failed-local-write sub-case, P16 in those
-  sub-cases), the release record is written with the collector's acknowledgement required
-  (`coordinator.go:636`), so a signature leaving the host under such a path comes with an
-  off-host "release" record. It stores nothing that is a secret; it moves
+  must never be signed twice — and on every release path (including P4, P12-third-check,
+  P13-after-verification, P8's failed-local-write and locally-recorded sub-cases, and P16's
+  entry-bearing sub-cases), the release record requires off-host acknowledgement
+  (`coordinator.go:636`), and a locally recorded P8 "success" with the collector unreachable
+  answers "not yet" until both it and the release are acknowledged. It stores no secret; it moves
   no journal state and weakens no rule.
 - (b) is the only way to free a spend that was made with no verified, deliverable signature
   (P1–P3, P5, P6 and P12/P13 before verification, P7, P10, P11, P16 in the sub-cases in which
   no entry and no "created" marker stand — the conditional-commit refusal and the known
   failure of the marker's "pending" write record neither, and the "pending"-with-no-entry form
   (the "pending" write's ambiguous failure, the entry's known failure, or an ambiguous entry
-  write whose entry did not stand) is voidable, daemon stopped, the void removing the
-  leftover — and the empty-output sub-cases of P4, P12-third-check and
+  write whose entry did not stand) is voidable, daemon stopped, only at the live state epoch,
+  the void removing the leftover — and the empty-output sub-cases of P4, P12-third-check and
   P13-after-verification — and, for the
   secret-bearing operations, P4, the third check of P12, the after-verification sub-case of
   P13, and P8 in its failed-local-write sub-case, where the exclusion writes no entry and no
@@ -735,14 +735,14 @@ form, so a re-sign produces different bytes anyway.
   of state change. For a Cosmos sign at a P16 no-entry outcome it is the un-wedge: the void
   frees the sequence, and the identical retry signs fresh — the re-issue the former fail-closed
   answer gave was refused as a sequence error (this page's lines 73-75).
-- Together they cover every path in the table: the voidable set by void (P16's
-  "pending"-with-no-entry sub-cases among them — the void's removal of the leftover un-wedges
-  a Cosmos account the former fail-closed answer left wedged); the never-voidable set by
-  re-release where an entry stands (P16's entry-bearing sub-cases after the release's
-  durability step) — there is no P16 no-release sub-case: every P16 outcome either stands an
-  entry (release) or a "pending" marker alone (void); and the secret-bearing operations by void-where-permitted
-  (the set above) and by re-issue where a durable "success" stands (P8's durable-locally
-  sub-case, P9, P14 and P15) — nothing is ever stored for them, so no release exists for them.
+- Together they cover the paths whose epochs still match: the voidable set by void (P16's
+  "pending"-with-no-entry sub-cases among them, voidable only at the live state epoch — removing
+  the leftover un-wedges a Cosmos account the former fail-closed answer left wedged); the
+  never-voidable set by re-release while both epochs match (P16's entry-bearing sub-cases after
+  the durability step); a standing entry whose epochs moved has neither release nor void, and is
+  recovered only by the client asking again before renewal or by the manual re-anchor (LIMITATIONS.md);
+  and the secret-bearing operations by void-where-permitted (above) and by re-issue where a durable
+  "success" stands (P8's durable-locally sub-case, P9, P14 and P15) — nothing is ever stored for them.
   (c) is what the client and the operator do in the meantime and forever.
 - What this leaves open, and who decides:
 
@@ -750,7 +750,7 @@ form, so a re-sign produces different bytes anyway.
 |---|---|---|
 | The secret-bearing operations (`release-secret`, `unwrap`, `key-agreement`): confirm the exclusion from the durable store, and the recovery partition that follows (the audited void where its invariant permits; none where a durable "success" exists — the client re-issues), **including the classification of their P4, the third check of P12, the after-verification sub-case of P13, and P8 in its failed-local-write sub-case as voidable, and of P8 in its durable-locally sub-case, P9, P14 and P15 as never voidable with no release** | Excluded, partition as stated — a durable copy of a secret is the one thing the store must not hold (FENCING.md:52, `handler.go:364`), and nothing is ever stored for them; P4, the third check of P12, the after-verification sub-case of P13, and P8 (in its failed-local-write sub-case) hold no entry, no marker and no durable "success" — the output was zeroed on the refusal and never left the host — so voidable is the recommendation for those corners, and P8 (in its durable-locally sub-case), P9, P14 and P15 hold a durable "success" and no entry — the void is refused and there is no release, so the client re-issues; whether any exception to the exclusion is ever acceptable (for instance a sealed, release-bound copy) is refused for v1 | Owner |
 | Void authority: one node — the operator's CLI, daemon stopped, the recovery's existing trust boundary (root/owner on the host, an unauthenticated actor field). Three nodes — what the void entry carries beyond the committing node's session-key signature, given that etcd is not Byzantine-tolerant (FENCING.md:156-159) and one node's session key signs an entry (`internal/opstate/verify.go:397-419`) | One node: as today's recovery. Three nodes: an approver-set threshold signature verified by every peer (`verify.go:420-458`), or an explicit owner approval recorded in the event — named here as open, to be decided with the three-node recovery's credential design | Owner (one node); the architecture review, together with the three-node recovery (three nodes) |
-| Releasing an (a) result while the collector is unreachable (P8 whose "success" was durable locally — the failed-local-write sub-case of P8, and P16 in the sub-cases in which its write left the entry standing, after its release's durability step, above — instead ride the requireRemote list above): the release event requires a fresh off-host acknowledgement, or is recorded locally and shipped with the backlog — the paths that never wrote a durable "success" at all require the fresh acknowledgement and have no such option | Recorded locally, shipped with the backlog — the release adds no new fact about the signature. **Stated cost:** this weakens the off-host guarantee that a signature leaving the host comes with an acknowledged "success" (the P8 success was never acknowledged, and the release does not require one either) — the client gets the signature it is owed while the off-host ledger still holds nothing. That weakening is the decision | Owner |
+| Releasing an (a) result while the collector is unreachable (P8 whose "success" was recorded locally, as well as every other release path — P4, P12-third-check, P13-after-verification, P8's failed-local-write sub-case, and P16's entry-bearing sub-cases) | **Decided (closed):** a stored result is never released before the off-host acknowledgement of its "release" record and of the original signing entry ("authorized", and "success" when recorded locally); a locally recorded P8 "success" with the collector unreachable answers "not yet" (retryable 503) until both are acknowledged off-host | Decided |
 | The collection margin of a stored entry's bytes: at `ExpiresAt`, or at `ExpiresAt + SkewS` as the nonce key is (`internal/opstate/reserve.go:108`) | The release is refused at the reservation's `ExpiresAt` itself — the match key's record, decided with the key — and bounded by it, never "no expiry" (the re-asked request's freshness, `policy.go:437-438`; the 900 s cap, `verify.go:31`); the margin between refusal and collection is the question, for the entry's bytes alone — the "pending" leftover expires at the reservation's `ExpiresAt` itself, it being a leftover, not a deliverable | Owner |
 
 ## Building it in slices
@@ -780,12 +780,12 @@ state to the shared store.
    state **"created"**, durably the same way, only then — the write is a success only when the
    "created" marker stands (above); the "created" marker is retained past the entry's
    collection, and a "pending" marker with no entry may be removed when the reservation is
-   voided or expires; empty output writes no entry and no marker (P7); a failed
+   voided (only at the live state epoch) or expires; empty output writes neither (P7); a failed
    write refuses the operation (P16) — the write has the outcomes stated above: a known
    failure of the "pending" write records neither; an ambiguous "pending" write, the entry's
    known failure (nothing was renamed), and an ambiguous entry write whose entry did not stand
-   each leave a "pending" marker standing with no entry — voidable, daemon stopped, the void
-   removing the leftover — and the ambiguous entry write whose entry stood, and the "created"
+   each leave a "pending" marker standing with no entry — voidable, daemon stopped, only at the
+   live state epoch, removing the leftover — and the ambiguous entry write whose entry stood, and the "created"
    re-write's failure, leave a "pending" marker beside the entry that stands, and are not
    cleaned up. The secret-bearing operations write no entry or marker, ever, and a late output
    of one of their own is zeroed in the callback always (above). **The write is a conditional
@@ -811,7 +811,7 @@ state to the shared store.
    write fails through the store's swappable function **before its own rename**, a known
    failure, and leaves the "pending" marker standing with no entry: those assertions are the
    known failure's answer — with the daemon stopped, a void of the reservation is then
-   **permitted** (only a "pending" marker with no entry stands), and it removes the leftover
+   **permitted** only at the live state epoch (only a "pending" marker with no entry stands), removing the leftover
    and frees the nonce, the sequence slot and the quota — for a Cosmos sign the account is
    un-wedged and the identical retry signs fresh, the re-issue the former fail-closed answer
    having been refused as a sequence error (this page's lines 73-75) — and no release exists
@@ -843,13 +843,13 @@ state to the shared store.
    (`coordinator.go:590`), so that a failed off-host acknowledgement refuses the release, with
    the gate, `Standby` (when fenced), and both epochs re-checked right after the "release"
    acknowledgement (`coordinator.go:549-557`; only the response-write window remains),
-   and written with the collector's acknowledgement required on the paths that never wrote a
-   durable "success" (P4, P12-third-check, P13-after-verification, P8 in the sub-case in which
-   its "success" record's local write failed, and P16 in the sub-cases in which its write left
-   the entry standing — after the release's durability step, above; its refusal precedes
-   `coordinator.go:545`, so it too holds an entry
-   with no durable "success"; `coordinator.go:636`), the remaining P8
-   collector-outage case being the open decision above; the full match key (object, operation,
+   and written with the collector's acknowledgement required on every release path — both those
+   that never wrote a durable "success" (P4, P12-third-check, P13-after-verification, P8 when
+   its "success" local write failed, and P16's entry-bearing sub-cases after the durability
+   step, whose refusal precedes `coordinator.go:545`) and the P8 collector-outage case whose
+   "success" was recorded locally (`coordinator.go:636`): a stored result is never released
+   before off-host acknowledgement of its "release" record and of the original signing entry, so
+   a locally recorded P8 "success" with the collector unreachable answers "not yet"; the full match key (object, operation,
    principal, nonce, payload digest, sequence, purpose, environment, content type, the
    reservation's `ExpiresAt`; the seal's nonce and ciphertext for `seal-envelope`,
    `coordinator.go:684-696`; the request's envelope AAD for `wrap`,
@@ -960,8 +960,8 @@ state to the shared store.
    void whose reservation's "success"
    was acknowledged (or shipped) after the void, or which stands beside a store entry, its
    "created" marker, or a "release" for the same reservation, is a named contradiction the
-   daemon reports; a void beside a "pending" marker standing with no entry is **not** a
-   contradiction — the voidable leftover, which the void removes — and the
+   daemon reports; a void beside a "pending" marker standing with no entry at the live state epoch
+   is **not** a contradiction (changed: refused) — the voidable leftover it removes — and the
    trail check reads the "created" marker as the stored result for a release whose entry has
    been collected, so a legitimate P4 release is not flagged. This is a detector to build, not
    a property the void has: today nothing reads the audit trail at open for this
@@ -1044,8 +1044,8 @@ state to the shared store.
   write records neither; an ambiguous "pending" write may leave a "pending" marker standing;
   a known failure of the entry's write (nothing was renamed) leaves a "pending" marker
   standing with no entry, records no "success", zeroes the result, and the void is
-  **permitted**, daemon stopped (the "pending"-with-no-entry form), the void removing the
-  leftover and freeing the sequence — for a Cosmos sign the account is un-wedged and the
+  **permitted**, daemon stopped, only at the live state epoch (the "pending"-with-no-entry form;
+  changed: refused), removing the leftover and freeing the sequence — for a Cosmos sign the account is un-wedged and the
   identical retry signs fresh, and no release exists (no entry); an ambiguous entry write
   (the entry's rename committed before the failure, the directory could not be synced) leaves
   a "pending" marker beside the entry that may stand, is not cleaned up, and an entry

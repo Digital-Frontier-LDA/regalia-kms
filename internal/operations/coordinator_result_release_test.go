@@ -646,7 +646,8 @@ func TestReleaseRequiresARecorderThatCanIdentifyTheOriginalSuccess(t *testing.T)
 
 // Coordinator.SetReleaseLease supplies the live Standby.Ready and the two
 // current epochs to Coordinator.Execute. A stored result is released only
-// while both stored epochs equal the live ones; either differing refuses it.
+// while both stored epochs equal the live ones; either or both differing
+// refuses it, and the state-epoch comparison must not depend on fencing.
 func TestReleaseRefusedWhenEitherEpochDiffers(t *testing.T) {
 	t.Run("unfenced", func(t *testing.T) {
 		d := newReleaseDrill(t, "cosmos")
@@ -654,14 +655,33 @@ func TestReleaseRefusedWhenEitherEpochDiffers(t *testing.T) {
 		d.SetReleaseLease(nil, nil)
 		d.wantDelivery(t, d.execute(t))
 	})
+	t.Run("unfenced state epoch differs", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.fence = 0
+		d.SetReleaseLease(nil, func(context.Context) (uint64, int64) { return 0, d.stateEpoch })
+		entry := d.execute(t)
+		if entry.FencingEpoch != 0 || entry.StateEpoch != drillStateEpoch {
+			t.Fatalf("entry epochs = (%d, %d), want (0, %d)", entry.FencingEpoch, entry.StateEpoch, drillStateEpoch)
+		}
+		d.wantDelivery(t, entry)
+		d.retry.RequestID = "018f0000-0000-7000-8000-000000000003"
+		d.stateEpoch++
+		for range 2 {
+			d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+		}
+	})
 	t.Run("lost epoch source", func(t *testing.T) {
 		d := newReleaseDrill(t, "cosmos")
 		d.execute(t)
 		d.SetReleaseLease(nil, nil)
 		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
 	})
-	for _, epoch := range []string{"fencing", "state"} {
-		t.Run(epoch+" epoch differs", func(t *testing.T) {
+	for _, epoch := range []string{"fencing", "state", "both"} {
+		name := epoch + " epoch differs"
+		if epoch == "both" {
+			name = "both epochs differ"
+		}
+		t.Run(name, func(t *testing.T) {
 			d := newReleaseDrill(t, "cosmos")
 			entry := d.execute(t)
 			d.standby.ready = false
@@ -669,9 +689,13 @@ func TestReleaseRefusedWhenEitherEpochDiffers(t *testing.T) {
 			d.standby.ready = true
 			d.wantDelivery(t, entry)
 			d.retry.RequestID = "018f0000-0000-7000-8000-000000000003"
-			if epoch == "fencing" {
+			switch epoch {
+			case "fencing":
 				d.fence++
-			} else {
+			case "state":
+				d.stateEpoch++
+			case "both":
+				d.fence++
 				d.stateEpoch++
 			}
 			for range 2 {
@@ -685,9 +709,13 @@ func TestReleaseRefusedWhenEitherEpochDiffers(t *testing.T) {
 // after the release record is acknowledged off-host and directly before bytes
 // leave. Any flip during that audit wait refuses delivery with no bytes out.
 func TestReleaseRefusedWhenReadinessOrEpochChangesDuringReleaseAudit(t *testing.T) {
-	for _, loss := range []string{"standby", "gate", "fencing epoch", "state epoch"} {
+	for _, loss := range []string{"standby", "gate", "fencing epoch", "state epoch", "both epochs", "unfenced state epoch"} {
 		t.Run(loss, func(t *testing.T) {
 			d := newReleaseDrill(t, "cosmos")
+			if loss == "unfenced state epoch" {
+				d.fence = 0
+				d.SetReleaseLease(nil, func(context.Context) (uint64, int64) { return 0, d.stateEpoch })
+			}
 			d.execute(t)
 			d.recorder.after = func(outcome string) {
 				if outcome != "release" {
@@ -701,7 +729,10 @@ func TestReleaseRefusedWhenReadinessOrEpochChangesDuringReleaseAudit(t *testing.
 					d.gate.ready = false
 				case "fencing epoch":
 					d.fence++
-				case "state epoch":
+				case "state epoch", "unfenced state epoch":
+					d.stateEpoch++
+				case "both epochs":
+					d.fence++
 					d.stateEpoch++
 				}
 			}
@@ -720,7 +751,7 @@ func TestReleaseRefusedWhenReadinessOrEpochChangesDuringReleaseAudit(t *testing.
 			if len(events) < 3 || events[2].Outcome != "release" || len(committed) <= 2 || committed[2].Hash != events[2].Hash {
 				t.Fatalf("the change must happen after the release record is confirmed off-host, events = %#v", events)
 			}
-			if loss == "fencing epoch" || loss == "state epoch" {
+			if loss != "standby" && loss != "gate" {
 				next := d.retry
 				next.RequestID = "018f0000-0000-7000-8000-000000000003"
 				d.wantRefusal(t, next, http.StatusForbidden, "DENIED")
