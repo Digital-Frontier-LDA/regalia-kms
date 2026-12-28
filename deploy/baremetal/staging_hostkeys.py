@@ -25,6 +25,8 @@ key-pair mismatch.
 """
 import argparse
 import base64
+import errno
+import fcntl
 import hashlib
 import os
 import re
@@ -157,22 +159,47 @@ def _validate_fingerprint(token, lineno):
             "line %d: fingerprint is not canonically base64-encoded" % lineno)
 
 
-def _read_regular(path, limit, label):
-    """Read a regular UTF-8 file up to limit bytes; fail closed on any error."""
+def _open_regular_nofollow(path, label):
+    """Open a regular file without following a symlink; return (fd, fstat)."""
     try:
-        st = os.stat(path)
-        require(stat.S_ISREG(st.st_mode), "%s %s is not a regular file" % (label, path))
-        with open(path, "rb") as f:
-            fst = os.fstat(f.fileno())
-            require(stat.S_ISREG(fst.st_mode), "%s %s is not a regular file" % (label, path))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refused("%s %s must not be a symlink" % (label, path)) from None
+        raise Refused("cannot read %s %s: %s" % (label, path, exc)) from None
+    try:
+        fst = os.fstat(fd)
+        require(stat.S_ISREG(fst.st_mode), "%s %s is not a regular file" % (label, path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, fst
+
+
+def _read_regular_with_mode(path, limit, label):
+    """Read a regular UTF-8 file up to limit bytes without following symlinks; return (text, mode)."""
+    fd, fst = _open_regular_nofollow(path, label)
+    transferred = False
+    try:
+        f = os.fdopen(fd, "rb")
+        transferred = True
+        with f:
             data = f.read(limit + 1)
     except OSError as exc:
+        if not transferred:
+            os.close(fd)
         raise Refused("cannot read %s %s: %s" % (label, path, exc)) from None
     require(len(data) <= limit, "%s %s exceeds %d bytes" % (label, path, limit))
     try:
-        return data.decode("utf-8")
+        return data.decode("utf-8"), stat.S_IMODE(fst.st_mode)
     except UnicodeDecodeError:
         raise Refused("%s %s is not valid UTF-8" % (label, path)) from None
+
+
+def _read_regular(path, limit, label):
+    """Read a regular UTF-8 file up to limit bytes without following symlinks; fail closed on any error."""
+    text, _ = _read_regular_with_mode(path, limit, label)
+    return text
 
 
 def parse_text(text):
@@ -208,9 +235,16 @@ def parse_text(text):
     return entries
 
 
+def check_file_with_mode(path):
+    """Read and validate a staging host-key file, returning (entries, mode)."""
+    text, mode = _read_regular_with_mode(path, MAX_BYTES, "host-key file")
+    return parse_text(text), mode
+
+
 def check_file(path):
     """Read and validate a staging host-key file."""
-    return parse_text(_read_regular(path, MAX_BYTES, "host-key file"))
+    entries, _ = check_file_with_mode(path)
+    return entries
 
 
 def check_node_key(path, node, private_key_path):
@@ -236,49 +270,95 @@ def check_node_key(path, node, private_key_path):
     return entries, fp
 
 
-def _write_atomic(path, text):
-    """Write text to a temp file in the same directory and rename over path."""
+def _check_target_before_lock(target, path, new):
+    """Fail fast on symlinks, non-regular files, or missing/existing mismatch before creating a lock file."""
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        require(new,
+                "host-key file %s does not exist (pass --new only when creating the file for the first staging node)" % path)
+        return
+    except OSError as exc:
+        raise Refused("cannot stat host-key file %s: %s" % (path, exc)) from None
+    require(not stat.S_ISLNK(st.st_mode), "host-key file %s must not be a symlink" % path)
+    require(stat.S_ISREG(st.st_mode), "host-key file %s is not a regular file" % path)
+    require(not new,
+            "host-key file %s already exists (omit --new to append to an existing file)" % path)
+
+
+def _open_lock_file(lock_path):
+    """Open or create lock_path without following symlinks and verify it is a regular file."""
+    try:
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Refused("lock file %s must not be a symlink" % lock_path) from None
+        raise Refused("cannot open lock file %s: %s" % (lock_path, exc)) from None
+    try:
+        lst = os.fstat(lock_fd)
+        require(stat.S_ISREG(lst.st_mode), "lock file %s is not a regular file" % lock_path)
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    return lock_fd
+
+
+def _write_atomic(path, text, mode=0o600):
+    """Write text to a temp file in the same directory, preserve mode, rename, and fsync directory."""
     target = os.path.abspath(path)
     directory = os.path.dirname(target)
     fd, tmp = tempfile.mkstemp(prefix=".staging-hostkeys-", dir=directory)
+    transferred = False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        transferred = True
+        with f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
+        os.chmod(tmp, mode)
         os.replace(tmp, target)
     except BaseException:
+        if not transferred:
+            os.close(fd)
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def add_entry(path, node, pubkey_path, new=False):
-    """Compute fingerprint from pubkey_path and append '<node> <fp>' if unique."""
+    """Compute fingerprint from pubkey_path and append '<node> <fp>' if unique under an exclusive lock."""
     _validate_node(node, "node")
     _, fp = _parse_pub_file(pubkey_path)
-    exists = os.path.lexists(path)
-    if new:
-        require(not exists,
-                "host-key file %s already exists (omit --new to append to an existing file)" % path)
-        entries = []
-    else:
-        require(exists,
-                "host-key file %s does not exist (pass --new only when creating the file for the first staging node)" % path)
-        entries = check_file(path)
-    existing_nodes = {n for n, _ in entries}
-    existing_fps = {f: n for n, f in entries}
-    if node in existing_nodes:
-        raise Refused("node %s is already listed in %s" % (node, path))
-    if fp in existing_fps:
-        raise Refused("SSH host key fingerprint %s is already used by %s (cannot also assign to %s)"
-                      % (fp, existing_fps[fp], node))
-    text = "".join("%s %s\n" % (n, f) for n, f in entries + [(node, fp)])
-    _write_atomic(path, text)
-    return fp
+    target = os.path.abspath(path)
+    _check_target_before_lock(target, path, new)
+    lock_fd = _open_lock_file(target + ".lock")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if new:
+            _check_target_before_lock(target, path, True)
+            entries, mode = [], 0o600
+        else:
+            entries, mode = check_file_with_mode(path)
+        existing_nodes = {n for n, _ in entries}
+        existing_fps = {f: n for n, f in entries}
+        if node in existing_nodes:
+            raise Refused("node %s is already listed in %s" % (node, path))
+        if fp in existing_fps:
+            raise Refused("SSH host key fingerprint %s is already used by %s (cannot also assign to %s)"
+                          % (fp, existing_fps[fp], node))
+        text = "".join("%s %s\n" % (n, f) for n, f in entries + [(node, fp)])
+        _write_atomic(target, text, mode=mode)
+        return fp
+    finally:
+        os.close(lock_fd)
 
 
 def main(argv=None):
