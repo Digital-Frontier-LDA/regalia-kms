@@ -7,8 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -184,5 +188,101 @@ func TestEpochSourceNamesTheHeldLeaseAndZeroOtherwise(t *testing.T) {
 	}
 	if epoch := source(); epoch != 10 {
 		t.Fatalf("after promotion the source still stamped %d, want 10 — the epoch must be read per reservation", epoch)
+	}
+}
+
+func TestReleaseLeaseWiringBindsStandbyAndEpochSources(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var callers []string
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, declaration := range parsed.Decls {
+			function, ok := declaration.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if ok && sel.Sel.Name == "SetReleaseLease" {
+					callers = append(callers, function.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	if len(callers) != 1 || callers[0] != "run" {
+		t.Fatalf("SetReleaseLease callers = %v, want [run]", callers)
+	}
+
+	if got := stateEpochSourceFor(nil); got != nil {
+		t.Fatal("stateEpochSourceFor(nil) returned a non-nil source")
+	}
+
+	public, private, _ := ed25519.GenerateKey(rand.Reader)
+	directory := t.TempDir()
+	leasePath := filepath.Join(directory, "lease.json")
+	statePath := filepath.Join(directory, "epochs.jsonl")
+	digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	standby, err := fencing.NewStandby(leasePath, statePath, "sitea", digest, public, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	stateEpoch := int64(7)
+	releaseStandby, releaseEpochs := releaseLeaseFor(standby, func(context.Context) int64 { return stateEpoch })
+	if releaseStandby == nil {
+		t.Fatal("fenced releaseLeaseFor returned a nil standby gate")
+	}
+	if releaseStandby.Ready(ctx) {
+		t.Fatal("release standby reported ready without a lease")
+	}
+	if fence, state := releaseEpochs(ctx); fence != 0 || state != 7 {
+		t.Fatalf("without lease releaseEpochs = (%d, %d), want (0, 7)", fence, state)
+	}
+
+	writeSiteLease(t, leasePath, private, "sitea", digest, 9, time.Now().Add(-time.Minute), time.Now().Add(5*time.Minute))
+	if !releaseStandby.Ready(ctx) {
+		t.Fatal("granted lease did not make release standby ready")
+	}
+	if fence, state := releaseEpochs(ctx); fence != 9 || state != 7 {
+		t.Fatalf("at epoch 9 releaseEpochs = (%d, %d), want (9, 7)", fence, state)
+	}
+
+	writeSiteLease(t, leasePath, private, "sitea", digest, 10, time.Now().Add(-time.Minute), time.Now().Add(5*time.Minute))
+	stateEpoch = 8
+	if !releaseStandby.Ready(ctx) {
+		t.Fatal("promoted lease did not keep release standby ready")
+	}
+	if fence, state := releaseEpochs(ctx); fence != 10 || state != 8 {
+		t.Fatalf("after promotion releaseEpochs = (%d, %d), want (10, 8)", fence, state)
+	}
+
+	unfencedStandby, unfencedEpochs := releaseLeaseFor(nil, func(context.Context) int64 { return stateEpoch })
+	if unfencedStandby != nil {
+		t.Fatalf("unfenced releaseLeaseFor returned non-nil standby %#v", unfencedStandby)
+	}
+	if fence, state := unfencedEpochs(ctx); fence != 0 || state != 8 {
+		t.Fatalf("unfenced releaseEpochs = (%d, %d), want (0, 8)", fence, state)
+	}
+
+	nilStandby, nilEpochs := releaseLeaseFor(nil, nil)
+	if nilStandby != nil {
+		t.Fatalf("nil-sources releaseLeaseFor returned non-nil standby %#v", nilStandby)
+	}
+	if fence, state := nilEpochs(ctx); fence != 0 || state != 0 {
+		t.Fatalf("nil-sources releaseEpochs = (%d, %d), want (0, 0)", fence, state)
 	}
 }

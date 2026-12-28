@@ -480,7 +480,8 @@ func run() error {
 			}
 			coordinator.SetResultStore(policyState)
 		}
-		if admissionGate != nil && policyEngine != nil {
+		stateEpochSource := stateEpochSourceFor(admissionGate)
+		if stateEpochSource != nil && policyEngine != nil {
 			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
 			// engine captures it at the read immediately before the reservation's
 			// commit, beside the fencing epoch, from this source — never read at the
@@ -490,14 +491,10 @@ func run() error {
 			// the same lease facts the state gate judges — leaseFacts, the gate's
 			// own Check — and an unadmitted status carries no lease state: zero,
 			// the way a node without operational state stamps.
-			policyEngine.SetStateEpochSource(func(ctx context.Context) int64 {
-				facts := leaseFacts(admissionGate.Check(ctx))
-				if !facts.Admitted {
-					return 0
-				}
-				return facts.StateEpoch
-			})
+			policyEngine.SetStateEpochSource(stateEpochSource)
 		}
+		releaseStandby, releaseEpochs := releaseLeaseFor(standby, stateEpochSource)
+		coordinator.SetReleaseLease(releaseStandby, releaseEpochs)
 		coordinator.SetNodeID(settings.NodeID) // the one signer approvals are verified for (#432 G3)
 		slog.Info("KMS hardware backend ready", "module", settings.PKCS11ModulePath)
 	}
@@ -887,6 +884,43 @@ func epochSourceFor(standby *fencing.Standby) func() uint64 {
 			return 0
 		}
 		return epoch
+	}
+}
+
+// stateEpochSourceFor reads the serving lease's operational-state epoch, or 0
+// when unadmitted. Returns nil when runtime admission is not configured.
+func stateEpochSourceFor(gate *admission.Gate) func(context.Context) int64 {
+	if gate == nil {
+		return nil
+	}
+	return func(ctx context.Context) int64 {
+		facts := leaseFacts(gate.Check(ctx))
+		if !facts.Admitted {
+			return 0
+		}
+		return facts.StateEpoch
+	}
+}
+
+// releaseLeaseFor supplies the standby gate (untyped nil when unfenced) and
+// live (fencing, state) epoch reader for stored-result releases.
+func releaseLeaseFor(standby *fencing.Standby, stateEpoch func(context.Context) int64) (operations.Admission, func(context.Context) (uint64, int64)) {
+	var releaseStandby operations.Admission
+	var fenceEpoch func() uint64
+	if standby != nil {
+		releaseStandby = standby
+		fenceEpoch = epochSourceFor(standby)
+	}
+	return releaseStandby, func(ctx context.Context) (uint64, int64) {
+		var fence uint64
+		if fenceEpoch != nil {
+			fence = fenceEpoch()
+		}
+		var state int64
+		if stateEpoch != nil {
+			state = stateEpoch(ctx)
+		}
+		return fence, state
 	}
 }
 
