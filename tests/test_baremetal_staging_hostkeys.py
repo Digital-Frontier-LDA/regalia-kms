@@ -988,6 +988,59 @@ class StagingHostKeysTest(unittest.TestCase):
         with open(other_keys, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), expected_other)
 
+    def test_pubkey_splits_only_on_ascii_space_or_tab_and_allows_utf8_comment(self):
+        b64_1 = self.pub1.split(" ")[1]
+        b64_2 = self.pub2.split(" ")[1]
+        new_target = os.path.join(self.d, "ws-new.txt")
+        existing_body = ("alder %s\n" % self.fp1).encode("utf-8")
+        existing_target = self.write("ws-existing.txt", existing_body)
+
+        bad_cases = (
+            ("nbsp between algorithm and blob", "ssh-ed25519\u00a0%s root@alder\n" % b64_1),
+            ("nbsp without comment", "ssh-ed25519\u00a0%s\n" % b64_1),
+            ("nbsp between blob and comment", "ssh-ed25519 %s\u00a0root@alder\n" % b64_1),
+            ("leading nbsp", "\u00a0ssh-ed25519 %s root@alder\n" % b64_1),
+        )
+        for i, (label, bad_line) in enumerate(bad_cases):
+            with self.subTest(bad=label):
+                with self.assertRaises(staging_hostkeys.Refused):
+                    staging_hostkeys.raw_host_key(bad_line)
+                bad_pub = self.write("bad-ws-%d.pub" % i, bad_line)
+                rc, _, err = run_cli("add", "--new", new_target, "alder", bad_pub)
+                self.assertEqual(rc, 1)
+                self.assertTrue(err.strip())
+                self.assertFalse(os.path.exists(new_target))
+
+                rc, _, err = run_cli("add", existing_target, "birch", bad_pub)
+                self.assertEqual(rc, 1)
+                self.assertTrue(err.strip())
+                with open(existing_target, "rb") as f:
+                    self.assertEqual(f.read(), existing_body)
+
+                bad_priv, _ = self.make_keypair("bad_ws_key_%d" % i, bad_line)
+                rc, _, err = self.run_check(existing_target, "alder", bad_priv, self.pub1)
+                self.assertEqual(rc, 1)
+                self.assertTrue(err.strip())
+
+        ascii_space_line = "ssh-ed25519 %s root@alder\n" % b64_1
+        utf8_comment_line = "ssh-ed25519 %s op\u00e9rateur@alder\u00a0staging\n" % b64_1
+        tab_utf8_line = "ssh-ed25519\t%s\top\u00e9rateur@birch\n" % b64_2
+        self.assertEqual(staging_hostkeys.raw_host_key(ascii_space_line), self.raw1)
+        self.assertEqual(staging_hostkeys.raw_host_key(utf8_comment_line), self.raw1)
+        self.assertEqual(staging_hostkeys.raw_host_key(tab_utf8_line), self.raw2)
+
+        ok_target = os.path.join(self.d, "ws-ok.txt")
+        utf8_priv, utf8_pub = self.make_keypair("utf8_alder_key", utf8_comment_line)
+        tab_priv, tab_pub = self.make_keypair("tab_birch_key", tab_utf8_line)
+        rc, _, err = run_cli("add", "--new", ok_target, "alder", utf8_pub)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run_cli("add", ok_target, "birch", tab_pub)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.run_check(ok_target, "alder", utf8_priv, self.pub1)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = self.run_check(ok_target, "birch", tab_priv, self.pub2)
+        self.assertEqual(rc, 0, err)
+
 
 if __name__ == "__main__":
     unittest.main()
