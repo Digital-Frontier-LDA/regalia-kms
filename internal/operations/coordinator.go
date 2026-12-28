@@ -102,6 +102,10 @@ type Coordinator struct {
 	// goroutines and the metrics handler reads.
 	droppedMu      sync.Mutex
 	droppedRecords map[string]uint64
+	// releaseStandby and releaseEpochs supply the live site-fencing standby
+	// gate and current (fencing, state) epochs for stored-result releases.
+	releaseStandby Admission
+	releaseEpochs  func(context.Context) (uint64, int64)
 }
 
 // New constructs a Coordinator. It returns an error (not a panic) when any
@@ -435,6 +439,11 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 			return api.Result{}, failure("INVALID_ARGUMENT", http.StatusBadRequest, false)
 		}
 	}
+	if policy.StorableResultOperation(request.Operation) {
+		if released, handled, releaseErr := coordinator.tryReleaseStoredResult(ctx, request, route, policyRequest, contentType, started); handled {
+			return released, releaseErr
+		}
+	}
 	decision := coordinator.policy.Evaluate(ctx, policyRequest)
 	if !decision.Allowed {
 		// RECORD WHICH RULE, NOT ONLY THAT POLICY SAID NO.
@@ -763,7 +772,11 @@ func (coordinator *Coordinator) SetResultStore(store ResultStore) {
 	coordinator.resultStore = store
 }
 
+// SetReleaseLease supplies the live site-fencing standby gate and current
+// (fencing, state) epochs for stored-result release checks.
 func (coordinator *Coordinator) SetReleaseLease(standby Admission, epochs func(context.Context) (uint64, int64)) {
+	coordinator.releaseStandby = standby
+	coordinator.releaseEpochs = epochs
 }
 
 func (coordinator *Coordinator) record(ctx context.Context, request api.Request, route registry.Route, decision, outcome string, started time.Time, requireRemote bool, approvers []string) error {

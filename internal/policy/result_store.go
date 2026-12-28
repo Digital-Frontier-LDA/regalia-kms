@@ -182,6 +182,11 @@ func resultStoreKey(facts ResultStoreMarker) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ResultStoreKey returns the store filename key for a result's match facts.
+func ResultStoreKey(facts ResultStoreMarker) string {
+	return resultStoreKey(facts)
+}
+
 func appendKeyPart(key []byte, value []byte) []byte {
 	var length [8]byte
 	binary.BigEndian.PutUint64(length[:], uint64(len(value)))

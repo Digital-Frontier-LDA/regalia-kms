@@ -161,8 +161,9 @@ type Recorder struct {
 	verifyStarted bool
 	verifyStop    context.CancelFunc
 	verifyWg      sync.WaitGroup
-	// Off-host authorization lookup state populated at Open and on Record.
+	// Off-host authorization and success lookup state populated at Open and on Record.
 	authorized      map[string]uint64
+	successes       map[string]uint64
 	shippedSequence uint64
 }
 
@@ -373,10 +374,19 @@ func Open(path string, sink Sink) (*Recorder, error) {
 	recorder := &Recorder{file: file, sink: sink, lastHash: genesisHash, path: path, durableOffset: info.Size()}
 	recorder.shippedSequence = shipped.Sequence
 	recorder.authorized = make(map[string]uint64)
+	recorder.successes = make(map[string]uint64)
 	for _, event := range events {
-		if event.Decision == "allow" && event.Outcome == "authorized" {
+		if event.Decision != "allow" {
+			continue
+		}
+		switch event.Outcome {
+		case "authorized":
 			if _, exists := recorder.authorized[event.RequestID]; !exists {
 				recorder.authorized[event.RequestID] = event.Sequence
+			}
+		case "success":
+			if _, exists := recorder.successes[event.RequestID]; !exists {
+				recorder.successes[event.RequestID] = event.Sequence
 			}
 		}
 	}
@@ -436,6 +446,14 @@ func (recorder *Recorder) Record(ctx context.Context, draft Draft, requireRemote
 		}
 		if _, exists := recorder.authorized[event.RequestID]; !exists {
 			recorder.authorized[event.RequestID] = event.Sequence
+		}
+	}
+	if event.Decision == "allow" && event.Outcome == "success" {
+		if recorder.successes == nil {
+			recorder.successes = make(map[string]uint64)
+		}
+		if _, exists := recorder.successes[event.RequestID]; !exists {
+			recorder.successes[event.RequestID] = event.Sequence
 		}
 	}
 	if err := writeAuditHighWater(recorder.path, highWaterMark{Sequence: event.Sequence, Hash: event.Hash}); err != nil {
@@ -656,6 +674,29 @@ func (recorder *Recorder) AuthorizedSequence(ctx context.Context, requestID stri
 	return sequence, nil
 }
 
+// SuccessStatus reports whether requestID has a locally durable "success"
+// record and whether that record has been acknowledged off-host.
 func (recorder *Recorder) SuccessStatus(ctx context.Context, requestID string) (bool, bool, error) {
-	return false, false, errors.New("not implemented")
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+	if recorder == nil {
+		return false, false, errors.New("audit recorder unavailable")
+	}
+	recorder.mu.Lock()
+	if recorder.closed {
+		recorder.mu.Unlock()
+		return false, false, errors.New("audit recorder is closed")
+	}
+	sequence := recorder.successes[requestID]
+	shipper := recorder.shipper
+	shipped := recorder.shippedSequence
+	recorder.mu.Unlock()
+	if sequence == 0 {
+		return false, false, nil
+	}
+	if shipper != nil {
+		_, _, shipped = shipper.snapshot()
+	}
+	return true, sequence <= shipped, nil
 }

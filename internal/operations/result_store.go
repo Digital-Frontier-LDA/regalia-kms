@@ -1,15 +1,19 @@
 package operations
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/registry"
 )
 
 // ResultStore persists the verified, non-secret result of an operation beside
@@ -127,6 +131,188 @@ type resultAuthorizationEvidence struct {
 	OriginalRequestID      string
 	AuthorizedSequence     uint64
 	AuthorizedAcknowledged bool
+}
+
+type releaseResultStore interface {
+	ReadResultStoreEntry(policy.ResultStoreEntry) (policy.ResultStoreEntry, error)
+	PrepareRelease(context.Context, policy.ResultStoreMarker) (policy.ResultStoreEntry, error)
+}
+
+type releaseAuditLookup interface {
+	AuthorizedSequence(context.Context, string) (uint64, error)
+	SuccessStatus(context.Context, string) (bool, bool, error)
+}
+
+type releaseAuditDetail struct {
+	OriginalRequestID  string `json:"original_request_id"`
+	AuthorizedSequence uint64 `json:"authorized_sequence"`
+	ResultKey          string `json:"result_key"`
+	NoSuccessRecorded  bool   `json:"no_success_recorded"`
+	FencingEpoch       uint64 `json:"fencing_epoch"`
+	StateEpoch         int64  `json:"state_epoch"`
+	LiveFencingEpoch   uint64 `json:"live_fencing_epoch"`
+	LiveStateEpoch     int64  `json:"live_state_epoch"`
+}
+
+func (coordinator *Coordinator) currentReleaseEpochs(ctx context.Context) (uint64, int64) {
+	if coordinator.releaseEpochs == nil {
+		return 0, 0
+	}
+	return coordinator.releaseEpochs(ctx)
+}
+
+func resultStoreMarkerEqual(a, b policy.ResultStoreMarker) bool {
+	if a.ObjectID != b.ObjectID || a.Operation != b.Operation || a.Principal != b.Principal ||
+		a.Nonce != b.Nonce || a.PayloadSHA256 != b.PayloadSHA256 ||
+		a.Purpose != b.Purpose || a.Environment != b.Environment || a.ContentType != b.ContentType {
+		return false
+	}
+	if (a.Sequence == nil) != (b.Sequence == nil) {
+		return false
+	}
+	if a.Sequence != nil && *a.Sequence != *b.Sequence {
+		return false
+	}
+	if !bytes.Equal(a.SealNonce, b.SealNonce) || !bytes.Equal(a.SealCiphertext, b.SealCiphertext) ||
+		!bytes.Equal(a.EnvelopeAAD, b.EnvelopeAAD) {
+		return false
+	}
+	return a.ExpiresAt.Equal(b.ExpiresAt)
+}
+
+func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, request api.Request, route registry.Route, policyRequest policy.Request, contentType string, started time.Time) (api.Result, bool, error) {
+	store, ok := coordinator.resultStore.(releaseResultStore)
+	if !ok {
+		return api.Result{}, false, nil
+	}
+	var sequence *uint64
+	if policyRequest.Cosmos != nil {
+		seq := policyRequest.Cosmos.Sequence
+		sequence = &seq
+	}
+	matchKey := policy.ResultStoreMarker{
+		ObjectID:       request.ObjectID,
+		Operation:      request.Operation,
+		Principal:      request.Principal,
+		Nonce:          request.Context.Nonce,
+		PayloadSHA256:  policyRequest.PayloadSHA256,
+		Sequence:       sequence,
+		Purpose:        request.Context.Purpose,
+		Environment:    request.Context.Environment,
+		ContentType:    contentType,
+		SealNonce:      request.SealNonce,
+		SealCiphertext: request.SealCiphertext,
+		ExpiresAt:      request.Context.ExpiresAt,
+	}
+	if request.Operation == "wrap" {
+		matchKey.EnvelopeAAD = request.EnvelopeAAD
+	}
+	entry, err := store.ReadResultStoreEntry(policy.ResultStoreEntry{ResultStoreMarker: matchKey})
+	if err != nil || !resultStoreMarkerEqual(entry.ResultStoreMarker, matchKey) {
+		return api.Result{}, false, nil
+	}
+	if len(entry.Result) == 0 || entry.ResultContentType == "" ||
+		!entry.AuthorizedAcknowledged || entry.AuthorizedSequence == 0 || entry.OriginalRequestID == "" {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if !started.Before(request.Context.ExpiresAt) || !started.Before(entry.ExpiresAt) {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	if coordinator.releaseStandby != nil && !coordinator.releaseStandby.Ready(ctx) {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	liveFence, liveState := coordinator.currentReleaseEpochs(ctx)
+	if entry.FencingEpoch != liveFence || entry.StateEpoch != liveState ||
+		(entry.FencingEpoch != 0 && coordinator.releaseStandby == nil) {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	auditLookup, ok := coordinator.audit.(releaseAuditLookup)
+	if !ok {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	successRecorded, successAcknowledged, err := auditLookup.SuccessStatus(ctx, entry.OriginalRequestID)
+	if err != nil {
+		zero(entry.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if successRecorded && !successAcknowledged {
+		zero(entry.Result)
+		return api.Result{}, true, failure("RESULT_NOT_YET_ACKNOWLEDGED", http.StatusServiceUnavailable, true)
+	}
+	zero(entry.Result)
+	prepared, err := store.PrepareRelease(ctx, matchKey)
+	if err != nil {
+		if errors.Is(err, policy.ErrNoStoredResult) {
+			return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+		}
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if len(prepared.Result) == 0 || prepared.ResultContentType == "" ||
+		!prepared.AuthorizedAcknowledged || prepared.AuthorizedSequence == 0 || prepared.OriginalRequestID == "" ||
+		prepared.FencingEpoch != liveFence || prepared.StateEpoch != liveState ||
+		!started.Before(prepared.ExpiresAt) || !resultStoreMarkerEqual(prepared.ResultStoreMarker, matchKey) {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	detail, err := json.Marshal(releaseAuditDetail{
+		OriginalRequestID:  prepared.OriginalRequestID,
+		AuthorizedSequence: prepared.AuthorizedSequence,
+		ResultKey:          policy.ResultStoreKey(matchKey),
+		NoSuccessRecorded:  !successRecorded,
+		FencingEpoch:       prepared.FencingEpoch,
+		StateEpoch:         prepared.StateEpoch,
+		LiveFencingEpoch:   liveFence,
+		LiveStateEpoch:     liveState,
+	})
+	if err != nil {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
+	}
+	draft := audit.Draft{
+		Timestamp:           coordinator.now(),
+		RequestID:           request.RequestID,
+		Principal:           request.Principal,
+		Decision:            "allow",
+		ObjectID:            request.ObjectID,
+		Purpose:             request.Context.Purpose,
+		Operation:           request.Operation,
+		DeviceID:            route.Binding.DeviceID,
+		Outcome:             "release",
+		LatencyMilliseconds: max(coordinator.now().Sub(started).Milliseconds(), 0),
+		RegistryDigest:      coordinator.router.Digest(),
+		PolicyDigest:        coordinator.policyDigest,
+		RBACDigest:          coordinator.authorizerDigest,
+		Detail:              detail,
+	}
+	if err := coordinator.audit.Record(ctx, draft, true); err != nil {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if coordinator.admission != nil && !coordinator.admission.Ready(ctx) {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	if coordinator.releaseStandby != nil && !coordinator.releaseStandby.Ready(ctx) {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+	}
+	postFence, postState := coordinator.currentReleaseEpochs(ctx)
+	if prepared.FencingEpoch != postFence || prepared.StateEpoch != postState ||
+		(prepared.FencingEpoch != 0 && coordinator.releaseStandby == nil) {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
+	}
+	operationID, err := randomID()
+	if err != nil {
+		zero(prepared.Result)
+		return api.Result{}, true, failure("INTERNAL", http.StatusInternalServerError, false)
+	}
+	return api.Result{OperationID: operationID, ContentType: prepared.ResultContentType, Data: prepared.Result}, true, nil
 }
 
 // storeVerifiedResult persists the verified, non-secret result beside the
