@@ -1,0 +1,633 @@
+"""Contract and execution tests for the TEST staging image CI job (test-staging-image) in .github/workflows/ci.yml.
+
+Pins dual isolated builds of the staging variant, exact hash equality, package-diff allowlist enforcement,
+main-only TEST-prefixed upload with checksum verification, absence of signing keys/manifests, non-production
+warning, and ci-gate wiring."""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+REPRO_SH = ROOT / "e2e" / "rootfs-reproducible.sh"
+ALLOWLIST = ROOT / "deploy" / "baremetal" / "image" / "staging" / "package-diffs.txt"
+STAGING_PACKAGES = ROOT / "deploy" / "baremetal" / "image" / "staging" / "packages.txt"
+JOB = "test-staging-image"
+ROOTFS_JOB = "test-rootfs-image"
+GATE = "ci-gate"
+PUSH_TO_MAIN_IF = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+EXPECTED_UPLOAD_FILES = {
+    "TEST-usr.erofs",
+    "TEST-usr.verity",
+    "TEST-rootfs-build.json",
+    "TEST-staging-images.sha256",
+}
+FORBIDDEN_TOKENS = (
+    "TEST-manifest.json",
+    "openssl",
+    "sbsign",
+    "sbverify",
+    "systemd-measure",
+    "ukify",
+    "deploy.baremetal.uki",
+    "build-staging-artifacts",
+    "ssh-keygen",
+    "softhsm",
+    "TEST-checksums.txt",
+    ".efi",
+    ".signed.json",
+    ".key",
+    ".crt",
+)
+VALID_DIFF_KINDS = ("added", "removed", "changed")
+DEBIAN_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]+$")
+
+
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def repro_snapshot():
+    text = REPRO_SH.read_text(encoding="utf-8")
+    matches = re.findall(r'^SNAPSHOT="\$\{REGALIA_SNAPSHOT:-([^}"]+)\}"$', text, re.MULTILINE)
+    if len(matches) != 1:
+        raise AssertionError(
+            "expected exactly one SNAPSHOT default in %s (found %r)" % (REPRO_SH.name, matches)
+        )
+    return matches[0]
+
+
+def parse_staging_packages(path=STAGING_PACKAGES):
+    names = []
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = [part.strip() for part in line.split("|")]
+        if len(fields) != 3 or not all(fields):
+            raise AssertionError("%s:%d: malformed staging packages entry: %r" % (path.name, lineno, line))
+        names.append(fields[0])
+    return names
+
+
+def parse_allowlist(path=ALLOWLIST):
+    entries = {}
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = [part.strip() for part in line.split("|")]
+        if len(fields) != 3:
+            raise AssertionError("%s:%d: expected 'kind | package | reason', got %r" % (path.name, lineno, line))
+        kind, pkg, reason = fields
+        if kind not in VALID_DIFF_KINDS:
+            raise AssertionError("%s:%d: invalid diff kind %r" % (path.name, lineno, kind))
+        if not DEBIAN_PKG_RE.fullmatch(pkg):
+            raise AssertionError("%s:%d: invalid Debian package name %r" % (path.name, lineno, pkg))
+        if not reason:
+            raise AssertionError("%s:%d: empty reason for %s %s" % (path.name, lineno, kind, pkg))
+        if (kind, pkg) in entries:
+            raise AssertionError("%s:%d: duplicate entry (%s, %s)" % (path.name, lineno, kind, pkg))
+        entries[(kind, pkg)] = reason
+    return entries
+
+
+def _step_text(step):
+    parts = []
+    for field in ("name", "uses", "run"):
+        val = step.get(field)
+        if val is not None:
+            parts.append(str(val))
+    params = step.get("with")
+    if isinstance(params, dict):
+        for v in params.values():
+            parts.append(str(v))
+    return "\n".join(parts)
+
+
+class TestStagingImageJob(unittest.TestCase):
+    def setUp(self):
+        self.text = CI.read_text(encoding="utf-8")
+        self.doc = load(CI)
+
+    def job(self, name=JOB):
+        jobs = self.doc.get("jobs") or {}
+        job = jobs.get(name)
+        self.assertIsInstance(job, dict, "ci.yml has no job %s" % name)
+        return job
+
+    def _step_by_id(self, step_id):
+        steps = self.job().get("steps") or []
+        matches = [
+            (i, step) for i, step in enumerate(steps)
+            if isinstance(step, dict) and step.get("id") == step_id
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            "%s must have exactly one step with id: %s (found %d)" % (JOB, step_id, len(matches)),
+        )
+        return matches[0]
+
+    def _rename_step(self):
+        steps = self.job().get("steps") or []
+        matches = [
+            (i, step) for i, step in enumerate(steps)
+            if isinstance(step, dict) and "sha256sum -c" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            "%s must have exactly one rename/checksum step running sha256sum -c (found %d)"
+            % (JOB, len(matches)),
+        )
+        return matches[0]
+
+    def _upload_step(self):
+        steps = self.job().get("steps") or []
+        matches = [
+            (i, step) for i, step in enumerate(steps)
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact")
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            "%s must have exactly one upload-artifact step (found %d)" % (JOB, len(matches)),
+        )
+        return matches[0]
+
+    def _prereq_step(self, job_name):
+        steps = self.job(job_name).get("steps") or []
+        matches = [
+            step for step in steps
+            if isinstance(step, dict) and step.get("name") == "Install build prerequisites from snapshot.debian.org"
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            "%s must have exactly one 'Install build prerequisites from snapshot.debian.org' step (found %d)"
+            % (job_name, len(matches)),
+        )
+        return matches[0]
+
+    def test_job_exists_needs_rootfs_reproducible_and_is_in_ci_gate(self):
+        job = self.job()
+        needs = job.get("needs")
+        if isinstance(needs, str):
+            needs = [needs]
+        self.assertIsInstance(needs, list, "%s.needs must name rootfs-reproducible (got %r)" % (JOB, needs))
+        self.assertIn("rootfs-reproducible", needs, "%s must need rootfs-reproducible (got %r)" % (JOB, needs))
+
+        gate = self.job(GATE)
+        gate_needs = gate.get("needs") or []
+        if isinstance(gate_needs, str):
+            gate_needs = [gate_needs]
+        self.assertIsInstance(gate_needs, list)
+        self.assertIn(JOB, gate_needs, "%s.needs must include %s" % (GATE, JOB))
+        runs = "\n".join(str(step.get("run", "")) for step in gate.get("steps") or [] if isinstance(step, dict))
+        counts = re.findall(r'\[ "\$n" -eq (\d+) \]', runs)
+        self.assertEqual(len(counts), 1, "%s must check its job count exactly once (found %r)" % (GATE, counts))
+        self.assertEqual(int(counts[0]), len(gate_needs))
+
+    def test_container_snapshot_and_apt_prereqs_match_test_rootfs_image_nothing_wider(self):
+        job = self.job()
+        rootfs_job = self.job(ROOTFS_JOB)
+        expected = repro_snapshot()
+
+        container = job.get("container")
+        self.assertIsInstance(container, dict)
+        image = container.get("image")
+        self.assertIsInstance(image, str)
+        self.assertIsNotNone(re.fullmatch(r"debian:trixie@sha256:[0-9a-f]{64}", image))
+        self.assertEqual(container.get("options"), "--privileged")
+        self.assertEqual(container, rootfs_job.get("container"))
+
+        env = job.get("env") or {}
+        rootfs_env = rootfs_job.get("env") or {}
+        self.assertEqual(env.get("REGALIA_SNAPSHOT"), expected)
+        self.assertEqual(env.get("REGALIA_SNAPSHOT"), rootfs_env.get("REGALIA_SNAPSHOT"))
+
+        job_snapshot = env.get("REGALIA_SNAPSHOT")
+        uri_re = re.compile(
+            r"https?://snapshot\.debian\.org/archive/[a-z0-9-]+/" + re.escape(expected) + r"/?"
+        )
+        sources = []
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            for raw in str(step.get("run", "")).splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if re.match(r"^deb(?:-src)?\s+", line):
+                    self.assertIn(
+                        "signed-by=/usr/share/keyrings/debian-archive-keyring.gpg",
+                        line,
+                        "apt source line in %s must carry signed-by keyring: %r" % (JOB, line),
+                    )
+                    m = re.match(r"^deb(?:-src)?\s+(?:\[[^\]]*\]\s+)?(\S+)", line)
+                    self.assertIsNotNone(m, "could not parse apt source line in %s: %r" % (JOB, line))
+                    sources.append((line, m.group(1)))
+        self.assertTrue(sources, "%s defines no apt source lines" % JOB)
+        for line, uri in sources:
+            expanded = re.sub(
+                r"\$\{REGALIA_SNAPSHOT\}|\$REGALIA_SNAPSHOT(?=/|$)",
+                lambda _m: job_snapshot,
+                uri,
+            )
+            self.assertIsNotNone(
+                uri_re.fullmatch(expanded),
+                "apt source line in %s does not point at snapshot.debian.org/archive/.../%s: %r"
+                % (JOB, expected, line),
+            )
+
+        self.assertEqual(
+            self._prereq_step(JOB).get("run"),
+            self._prereq_step(ROOTFS_JOB).get("run"),
+            "%s prerequisite install step must match %s (nothing wider)" % (JOB, ROOTFS_JOB),
+        )
+
+        steps = job.get("steps") or []
+        checkouts = [s for s in steps if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/checkout")]
+        self.assertEqual(len(checkouts), 1)
+        self.assertIs((checkouts[0].get("with") or {}).get("persist-credentials"), False)
+
+        setup_gos = [s for s in steps if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/setup-go")]
+        self.assertEqual(len(setup_gos), 1)
+        self.assertIs((setup_gos[0].get("with") or {}).get("cache"), False)
+
+        for action in ("actions/download-artifact", "actions/upload-artifact"):
+            used = [s for s in steps if isinstance(s, dict) and str(s.get("uses", "")).startswith(action)]
+            self.assertEqual(len(used), 1, "%s must have exactly one %s step" % (JOB, action))
+            uses = str(used[0].get("uses", ""))
+            m = re.fullmatch(re.escape(action) + r"@([0-9a-f]{40})", uses)
+            self.assertIsNotNone(m, "%s must pin %s by 40-hex commit (got %r)" % (JOB, action, uses))
+            others = {
+                str(step.get("uses", ""))
+                for other_name, other_job in (self.doc.get("jobs") or {}).items()
+                if other_name != JOB and isinstance(other_job, dict)
+                for step in other_job.get("steps") or []
+                if isinstance(step, dict) and str(step.get("uses", "")).startswith(action)
+            }
+            self.assertTrue(others, "ci.yml has no other %s step to compare pins against" % action)
+            self.assertEqual(others, {uses}, "%s pin (%s) differs from elsewhere in ci.yml (%r)" % (JOB, uses, sorted(others)))
+
+    def test_builds_staging_variant_twice_in_two_distinct_mktemp_trees_under_runner_temp(self):
+        _idx, build_step = self._step_by_id("build")
+        self.assertNotIn("if", build_step, "%s build step must not carry an if: condition" % JOB)
+        self.assertFalse(build_step.get("continue-on-error"))
+        run = str(build_step.get("run", ""))
+        self.assertIn("e2e/rootfs-reproducible.sh", run)
+        self.assertIn(r'SNAPSHOT=\"\${REGALIA_SNAPSHOT:-$REGALIA_SNAPSHOT}\"', run)
+
+        mktemps = re.findall(r'^\s*([A-Z0-9_]+)="\$\(mktemp -d "\$RUNNER_TEMP/[^"]+"\)"$', run, re.MULTILINE)
+        self.assertEqual(len(mktemps), 2, "%s must create two mktemp -d trees under $RUNNER_TEMP (found %r)" % (JOB, mktemps))
+        self.assertNotEqual(mktemps[0], mktemps[1], "%s must use two distinct mktemp tree variables" % JOB)
+
+        build_invocations = re.findall(r"build-rootfs\.sh", run)
+        self.assertEqual(len(build_invocations), 2, "%s must invoke build-rootfs.sh twice (found %d)" % (JOB, len(build_invocations)))
+        self.assertEqual(len(re.findall(r"--variant\s+staging\b", run)), 2)
+
+        for var in mktemps:
+            self.assertIn('TMPDIR="$%s/tmp"' % var, run)
+            self.assertIn('--out "$%s/out"' % var, run)
+        self.assertIn("build1_dir=$%s/out" % mktemps[0], run)
+        self.assertIn("build2_dir=$%s/out" % mktemps[1], run)
+        self.assertIn("$GITHUB_OUTPUT", run)
+
+    def test_verify_step_has_no_if_and_runs_before_rename_and_upload(self):
+        build_idx, _build_step = self._step_by_id("build")
+        verify_idx, verify_step = self._step_by_id("verify")
+        rename_idx, rename_step = self._rename_step()
+        upload_idx, upload_step = self._upload_step()
+
+        self.assertNotIn("if", verify_step, "%s verify step must not carry an if: condition" % JOB)
+        self.assertFalse(verify_step.get("continue-on-error"))
+        for label, step in (("rename", rename_step), ("upload", upload_step)):
+            cond = str(step.get("if", ""))
+            self.assertNotIn("always()", cond, "%s %s step must not use always()" % (JOB, label))
+            self.assertNotIn("failure()", cond, "%s %s step must not use failure()" % (JOB, label))
+
+        self.assertLess(build_idx, verify_idx)
+        self.assertLess(verify_idx, rename_idx)
+        self.assertLess(rename_idx, upload_idx)
+
+        env = verify_step.get("env") or {}
+        for var in ("BUILD1_DIR", "BUILD2_DIR", "REF_RECORD", "ALLOWLIST"):
+            self.assertIn(var, env, "%s verify step must set env.%s" % (JOB, var))
+        self.assertEqual(env.get("ALLOWLIST"), "deploy/baremetal/image/staging/package-diffs.txt")
+
+    def test_upload_only_on_push_to_main_with_expected_test_files_and_retention(self):
+        _rename_idx, rename_step = self._rename_step()
+        _upload_idx, upload_step = self._upload_step()
+
+        self.assertEqual(rename_step.get("if"), PUSH_TO_MAIN_IF)
+        self.assertEqual(upload_step.get("if"), PUSH_TO_MAIN_IF)
+        self.assertIn("sha256sum -c TEST-staging-images.sha256", str(rename_step.get("run", "")))
+
+        params = upload_step.get("with") or {}
+        name = params.get("name")
+        self.assertIsInstance(name, str)
+        self.assertTrue(name.startswith("TEST-"), "%s artifact name must start with TEST- (got %r)" % (JOB, name))
+        self.assertIs(type(params.get("retention-days")), int)
+        self.assertEqual(params.get("retention-days"), 3)
+        self.assertEqual(params.get("if-no-files-found"), "error")
+
+        raw_path = params.get("path")
+        self.assertIsInstance(raw_path, str)
+        entries = [line.strip() for line in raw_path.splitlines() if line.strip()]
+        basenames = set()
+        for entry in entries:
+            self.assertFalse(entry.endswith("/"), "upload path must name a file, not a directory: %r" % entry)
+            base = entry.rsplit("/", 1)[-1]
+            self.assertTrue(base.startswith("TEST-"), "uploaded file must start with TEST-: %r" % entry)
+            basenames.add(base)
+        self.assertEqual(basenames, EXPECTED_UPLOAD_FILES)
+
+    def test_no_signing_key_no_signing_tools_and_no_test_manifest(self):
+        job = self.job()
+        combined = "\n".join(_step_text(step) for step in job.get("steps") or [] if isinstance(step, dict))
+        for token in FORBIDDEN_TOKENS:
+            self.assertNotIn(token, combined, "%s steps must not reference %r" % (JOB, token))
+
+    def test_comment_block_marks_job_as_test_material_never_for_production(self):
+        lines = self.text.splitlines()
+        job_re = re.compile(r"^  " + re.escape(JOB) + r":\s*(?:#.*)?$")
+        job_line = None
+        for idx, line in enumerate(lines):
+            if job_re.match(line):
+                job_line = idx
+                break
+        self.assertIsNotNone(job_line, "ci.yml has no job %s" % JOB)
+        comment_lines = []
+        idx = job_line - 1
+        while idx >= 0 and lines[idx].lstrip().startswith("#"):
+            comment_lines.append(lines[idx].lstrip()[1:].strip())
+            idx -= 1
+        comment_lines.reverse()
+        comment = " ".join(comment_lines)
+        self.assertTrue(comment, "%s has no comment block above it" % JOB)
+        lowered = comment.lower()
+        self.assertRegex(lowered, r"\btest material only\b")
+        self.assertRegex(lowered, r"\bnever\b[^.\n]*\bfor production\b")
+
+    def test_package_diff_allowlist_file_format_and_coverage(self):
+        self.assertTrue(ALLOWLIST.is_file(), "missing allowlist file: %s" % ALLOWLIST)
+        entries = parse_allowlist(ALLOWLIST)
+        self.assertTrue(entries, "%s must list at least one allowed difference" % ALLOWLIST)
+        staging_pkgs = parse_staging_packages()
+        self.assertTrue(staging_pkgs)
+        for pkg in staging_pkgs:
+            self.assertIn(
+                ("added", pkg),
+                entries,
+                "staging package %s must be listed as 'added' in %s" % (pkg, ALLOWLIST.name),
+            )
+
+    def test_verify_step_executes_against_matching_and_mismatching_fixtures(self):
+        _idx, verify_step = self._step_by_id("verify")
+        run_script = verify_step.get("run")
+        self.assertIsInstance(run_script, str)
+        allowlist = parse_allowlist(ALLOWLIST)
+        base_pkgs = ["base-files=13.8", "libc6=2.41-12", "python3=3.13.5-1"]
+        added_pkgs = sorted("%s=1.0-1" % pkg for (kind, pkg) in allowlist if kind == "added")
+        removed_set = {pkg for (kind, pkg) in allowlist if kind == "removed"}
+        staging_pkgs = sorted(
+            [p for p in base_pkgs if p.split("=", 1)[0] not in removed_set] + added_pkgs
+        )
+
+        commit = "a" * 40
+        other_commit = "b" * 40
+        roothash = "c" * 64
+
+        def make_build(dirpath, variant, pkgs, rec_commit=commit, contents=None, record_overrides=None):
+            data = contents or {
+                "rootfs.tar": b"fake-rootfs-tar\n",
+                "usr.erofs": b"fake-usr-erofs\n",
+                "usr.verity": b"fake-usr-verity\n",
+            }
+            digests = {}
+            for name, payload in data.items():
+                (dirpath / name).write_bytes(payload)
+                digests[name] = hashlib.sha256(payload).hexdigest()
+            rec = {
+                "commit": rec_commit,
+                "variant": variant,
+                "rootfs_sha256": digests["rootfs.tar"],
+                "usr": {
+                    "roothash": roothash,
+                    "erofs_sha256": digests["usr.erofs"],
+                    "verity_sha256": digests["usr.verity"],
+                },
+                "packages": list(pkgs),
+            }
+            if record_overrides:
+                for k, v in record_overrides.items():
+                    if k == "usr":
+                        rec["usr"].update(v)
+                    else:
+                        rec[k] = v
+            (dirpath / "rootfs-build.json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n")
+            return rec
+
+        def run_verify(mutate_fn=None, same_dir=False):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                b1 = tmp / "build-1"
+                b2 = tmp / "build-2"
+                ref_dir = tmp / "ref"
+                b1.mkdir()
+                b2.mkdir()
+                ref_dir.mkdir()
+                make_build(b1, "staging", staging_pkgs)
+                make_build(b2, "staging", staging_pkgs)
+                ref_rec = {
+                    "commit": commit,
+                    "variant": "production",
+                    "rootfs_sha256": "d" * 64,
+                    "packages": list(base_pkgs),
+                }
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec, indent=1, sort_keys=True) + "\n")
+                if mutate_fn is not None:
+                    mutate_fn(b1, b2, ref_dir, ref_rec)
+                github_output = tmp / "github_output"
+                github_output.write_text("")
+                env = dict(
+                    os.environ,
+                    BUILD1_DIR=str(b1),
+                    BUILD2_DIR=str(b1 if same_dir else b2),
+                    REF_RECORD=str(ref_dir / "rootfs-build.json"),
+                    ALLOWLIST=str(ALLOWLIST),
+                    GITHUB_OUTPUT=str(github_output),
+                )
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", run_script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                return proc, github_output.read_text()
+
+        with self.subTest(case="matching_builds_and_exact_allowlist"):
+            proc, out = run_verify()
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            for pkg_entry in added_pkgs:
+                self.assertIn("+ " + pkg_entry, proc.stdout)
+            self.assertIn("All package differences match the allowlist exactly.", proc.stdout)
+            self.assertEqual(out, "short_sha=%s\n" % commit[:12])
+
+        for artifact in ("rootfs.tar", "usr.erofs", "usr.verity"):
+            def plant_diff(_b1, b2, _ref_dir, _ref_rec, name=artifact):
+                contents = {
+                    "rootfs.tar": b"fake-rootfs-tar\n",
+                    "usr.erofs": b"fake-usr-erofs\n",
+                    "usr.verity": b"fake-usr-verity\n",
+                }
+                contents[name] = b"tampered-%s\n" % name.encode()
+                make_build(b2, "staging", staging_pkgs, contents=contents)
+
+            with self.subTest(case="planted_diff_" + artifact):
+                proc, out = run_verify(plant_diff)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("%s sha256 mismatch" % artifact, proc.stdout + proc.stderr)
+                self.assertEqual(out, "")
+
+        with self.subTest(case="disk_disagrees_with_own_record"):
+            def corrupt_erofs(b1, _b2, _ref_dir, _ref_rec):
+                (b1 / "usr.erofs").write_bytes(b"corrupted-on-disk\n")
+
+            proc, out = run_verify(corrupt_erofs)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="commit_mismatch_between_builds"):
+            def bad_commit_b2(_b1, b2, _ref_dir, _ref_rec):
+                make_build(b2, "staging", staging_pkgs, rec_commit=other_commit)
+
+            proc, out = run_verify(bad_commit_b2)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("commit mismatch", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="commit_mismatch_vs_ref"):
+            def bad_commit_ref(_b1, _b2, ref_dir, ref_rec):
+                ref_rec["commit"] = other_commit
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec) + "\n")
+
+            proc, out = run_verify(bad_commit_ref)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("commit mismatch", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="same_directory"):
+            proc, out = run_verify(same_dir=True)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("same directory", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="wrong_staging_variant"):
+            def wrong_variant(b1, b2, _ref_dir, _ref_rec):
+                make_build(b1, "production", staging_pkgs)
+                make_build(b2, "production", staging_pkgs)
+
+            proc, out = run_verify(wrong_variant)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="wrong_ref_variant"):
+            def wrong_ref_variant(_b1, _b2, ref_dir, ref_rec):
+                ref_rec["variant"] = "staging"
+                (ref_dir / "rootfs-build.json").write_text(json.dumps(ref_rec) + "\n")
+
+            proc, out = run_verify(wrong_ref_variant)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("::error::", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="unexpected_added_package"):
+            def add_rogue(b1, b2, _ref_dir, _ref_rec):
+                pkgs = sorted(staging_pkgs + ["rogue-pkg=1.0-1"])
+                make_build(b1, "staging", pkgs)
+                make_build(b2, "staging", pkgs)
+
+            proc, out = run_verify(add_rogue)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("+ rogue-pkg=1.0-1", proc.stdout + proc.stderr)
+            self.assertIn("unexpected package difference (added)", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="unexpected_removed_package"):
+            def remove_base(b1, b2, _ref_dir, _ref_rec):
+                pkgs = [p for p in staging_pkgs if p != base_pkgs[0]]
+                make_build(b1, "staging", pkgs)
+                make_build(b2, "staging", pkgs)
+
+            proc, out = run_verify(remove_base)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("- " + base_pkgs[0], proc.stdout + proc.stderr)
+            self.assertIn("unexpected package difference (removed)", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="unexpected_changed_package_version"):
+            def change_version(b1, b2, _ref_dir, _ref_rec):
+                name, _ver = base_pkgs[1].split("=", 1)
+                pkgs = [p if p != base_pkgs[1] else "%s=9.99-1" % name for p in staging_pkgs]
+                make_build(b1, "staging", pkgs)
+                make_build(b2, "staging", pkgs)
+
+            proc, out = run_verify(change_version)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("~ " + base_pkgs[1].split("=", 1)[0], proc.stdout + proc.stderr)
+            self.assertIn("unexpected package difference (changed)", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+        with self.subTest(case="unobserved_allowlist_entry"):
+            def omit_allowlisted(b1, b2, _ref_dir, _ref_rec):
+                pkgs = [p for p in staging_pkgs if p != added_pkgs[0]]
+                make_build(b1, "staging", pkgs)
+                make_build(b2, "staging", pkgs)
+
+            proc, out = run_verify(omit_allowlisted)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("allowlisted package difference not observed", proc.stdout + proc.stderr)
+            self.assertEqual(out, "")
+
+    def test_rename_step_executes_and_checks_sha256sum(self):
+        _idx, rename_step = self._rename_step()
+        run_script = rename_step.get("run")
+        self.assertIsInstance(run_script, str)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            b1 = Path(tmpdir)
+            for name in ("usr.erofs", "usr.verity", "rootfs-build.json"):
+                (b1 / name).write_bytes(b"content-%s\n" % name.encode())
+            env = dict(os.environ, BUILD1_DIR=str(b1))
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", run_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            for old in ("usr.erofs", "usr.verity", "rootfs-build.json"):
+                self.assertFalse((b1 / old).exists(), "original file %s should be renamed" % old)
+            for new in sorted(EXPECTED_UPLOAD_FILES):
+                self.assertTrue((b1 / new).is_file(), "expected file %s missing" % new)
+            sums = (b1 / "TEST-staging-images.sha256").read_text(encoding="utf-8")
+            for target in ("TEST-usr.erofs", "TEST-usr.verity", "TEST-rootfs-build.json"):
+                self.assertIn(target, sums)
+
+
+if __name__ == "__main__":
+    unittest.main()
