@@ -220,8 +220,15 @@ func TestFenceServingHandsTheStandbyToTheFinalReadinessCheck(t *testing.T) {
 				t.Fatal("the granted lease did not make the site hold it")
 			}
 			serving := servingPath{runner: &passthroughRunner{}}
+			// run always hands the path to fenceServing, with a nil standby when fencing is not
+			// configured: the nil must stay a nil interface, never a nil pointer in one.
 			if fenced {
 				serving = fenceServing(serving, standby)
+			} else {
+				serving = fenceServing(serving, nil)
+				if serving.fencing != nil {
+					t.Fatal("an unfenced serving path gained a lease holder: every operation would be refused fenced")
+				}
 			}
 			auditLog, token := &keptAudit{}, &oneToken{}
 			token.during = func() {
@@ -255,7 +262,7 @@ func TestFenceServingHandsTheStandbyToTheFinalReadinessCheck(t *testing.T) {
 			if token.used != 1 {
 				t.Fatalf("the token was used %d times, want 1: the refusal is after the operation, not before it", token.used)
 			}
-			if len(auditLog.outcomes) != 3 || auditLog.outcomes[1] != "success" || auditLog.outcomes[2] != "fenced" {
+			if len(auditLog.outcomes) != 3 || auditLog.outcomes[0] != "authorized" || auditLog.outcomes[1] != "success" || auditLog.outcomes[2] != "fenced" {
 				t.Fatalf("audited %v, want authorized, success, then fenced", auditLog.outcomes)
 			}
 		})

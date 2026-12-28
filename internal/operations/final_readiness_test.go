@@ -19,42 +19,35 @@ func (holder *scriptLeaseHolder) Ready(context.Context) bool {
 	return holder.ready
 }
 
-// waitingRecorder is the package's fake recorder with one write that waits: the success record
-// is appended and then held while the collector does not answer, the way the daemon's wait for
-// the collector's acknowledgement holds a request (audit.Recorder.Record with the collector
-// required).
-type waitingRecorder struct {
-	fake    *fakeAudit
-	waiting chan struct{}
-	release chan struct{}
+// notReadyRecorder is the package's fake recorder with a drop: as it writes the success record —
+// the moment the daemon waits for the collector's acknowledgement (audit.Recorder.Record with the
+// collector required) — the lease stops being held, the way a lapse during that wait reads at the
+// final readiness check. The drop happens in the request's own flow, so nothing waits on anything.
+type notReadyRecorder struct {
+	fake   *fakeAudit
+	holder *scriptLeaseHolder
 }
 
-func (recorder *waitingRecorder) Record(ctx context.Context, draft audit.Draft, requireRemote bool) error {
+func (recorder *notReadyRecorder) Record(ctx context.Context, draft audit.Draft, requireRemote bool) error {
 	recorder.fake.Record(ctx, draft, requireRemote)
-	if draft.Outcome == "success" {
-		close(recorder.waiting)
-		<-recorder.release
+	if draft.Decision == "allow" && draft.Outcome == "success" {
+		recorder.holder.ready = false
 	}
 	return recorder.fake.err
 }
 
 // THE FINAL READINESS CHECK ASKS EVERY SERVING GATE: the site's lease as well as the runtime
-// admission. The lease can stop being held while the success record waits on the collector, and
-// the token may already have signed. The output is not handed back, and the trail records the
-// refusal the way it records the other post-token refusals, after the success record that
-// already stands.
+// admission. The lease can stop being held while the success record waits on the collector — the
+// recorder stands in for that wait, dropping the lease as it writes the success record — and the
+// token may already have signed. The output is not handed back, and the trail records the refusal
+// the way it records the other post-token refusals, after the success record that already stands.
 func TestTheFinalReadinessCheckRefusesWhenTheSiteLeaseIsNoLongerHeld(t *testing.T) {
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
 	coordinator, _, _, hardware, _ := admissionFixture(t, gate)
 	holder := &scriptLeaseHolder{ready: true}
 	coordinator.RequireFencing(holder)
-	recorder := &waitingRecorder{fake: &fakeAudit{}, waiting: make(chan struct{}), release: make(chan struct{})}
+	recorder := &notReadyRecorder{fake: &fakeAudit{}, holder: holder}
 	coordinator.audit = recorder
-	go func() {
-		<-recorder.waiting // the success record is in flight
-		holder.ready = false
-		close(recorder.release)
-	}()
 	result, err := coordinator.Execute(context.Background(), operationRequest())
 	wantNotAdmitted(t, result, err)
 	if hardware.calls != 1 {
@@ -76,11 +69,10 @@ func TestTheFinalReadinessCheckRefusesWhenTheSiteLeaseIsNoLongerHeld(t *testing.
 func TestWithoutRequireFencingTheFinalReadinessCheckAsksNoLease(t *testing.T) {
 	gate := &scriptedAdmission{answers: []bool{true, true, true, true, true}}
 	coordinator, _, _, hardware, _ := admissionFixture(t, gate)
-	holder := &scriptLeaseHolder{ready: false}
 	if result, err := coordinator.Execute(context.Background(), operationRequest()); err != nil || string(result.Data) != "data-key" {
-		t.Fatalf("Execute = %#v, %v: no lease was given, so none is asked", result, err)
+		t.Fatalf("Execute = %#v, %v: no lease was given, so the output is handed back", result, err)
 	}
-	if holder.calls != 0 || hardware.calls != 1 {
-		t.Fatalf("the lease was asked %d times, the token used %d times", holder.calls, hardware.calls)
+	if hardware.calls != 1 {
+		t.Fatalf("the token was used %d times, want 1", hardware.calls)
 	}
 }
