@@ -193,6 +193,16 @@ a storage administrator who can restore both disk and time. Production therefore
 - a host that is never imaged or restored from an image (`deploy/baremetal/README.md`, Backups);
 - off-host audit.
 
+A storage error on the epoch journal is terminal for the process that hit it, not a transient
+condition. If an append to the journal fails in any way — the open, the write, a short write, the
+sync of the file, the sync of the directory — the node refuses to serve until it is restarted. There
+is no in-process recovery: the record may be durable or it may be gone with the unsynced page, and
+no read can tell which, so the node would have to guess which site may sign. The refusal is
+process-wide and survives a re-open of the gate; only a restart clears it. A restart verifies the
+journal in full — the whole chain from genesis, refusing a torn line, a broken link, a read error,
+or an unsafe file — and serves again once it does. An established journal that disappears is
+refused the same way, never recreated.
+
 Promotion either waits for the previous lease to expire or obtains independently evidenced hard fencing of
 the previous site, then issues a higher epoch for the standby. Recovery from Shamir shares doesn't itself
 grant an activation lease.
