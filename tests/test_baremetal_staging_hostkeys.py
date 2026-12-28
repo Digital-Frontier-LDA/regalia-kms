@@ -1,0 +1,303 @@
+"""deploy/baremetal/staging_hostkeys.py: refuse shared SSH host keys across staging nodes.
+
+Tests use synthetic, made-up Ed25519 public keys and neutral node names (alder, birch, cedar).
+No real host key or fingerprint is stored in this repository.
+"""
+import base64
+import contextlib
+import hashlib
+import io
+import os
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from deploy.baremetal import ssh_trust
+from deploy.baremetal import staging_hostkeys
+
+KEY_TYPE = "ssh-ed25519"
+BLOB_PREFIX = len(KEY_TYPE).to_bytes(4, "big") + KEY_TYPE.encode("ascii") + (32).to_bytes(4, "big")
+B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def make_pub(seed_byte, comment="root@staging"):
+    """Return (pub_line, raw_hex, sha256_fp) for a synthetic Ed25519 public key."""
+    raw = bytes([seed_byte]) * 32
+    blob = BLOB_PREFIX + raw
+    b64 = base64.b64encode(blob).decode("ascii")
+    pub_line = "%s %s %s\n" % (KEY_TYPE, b64, comment) if comment else "%s %s\n" % (KEY_TYPE, b64)
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    return pub_line, raw.hex(), fp
+
+
+def non_canonical_fp(fp):
+    """Flip the lowest bit of the 43rd base64 character so trailing padding bits are non-zero."""
+    b64 = fp[len("SHA256:"):]
+    return "SHA256:" + b64[:-1] + B64_ALPHABET[B64_ALPHABET.index(b64[-1]) ^ 1]
+
+
+def run_cli(*args):
+    """Run staging_hostkeys.main(args), returning (returncode, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = staging_hostkeys.main(list(args))
+    return rc, out.getvalue(), err.getvalue()
+
+
+class StagingHostKeysTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.pub1, self.raw1, self.fp1 = make_pub(0x11, "root@alder")
+        self.pub2, self.raw2, self.fp2 = make_pub(0x22, "root@birch")
+        self.pub3, self.raw3, self.fp3 = make_pub(0x33, "root@cedar")
+
+    def write(self, name, content):
+        path = os.path.join(self.d, name)
+        mode = "wb" if isinstance(content, bytes) else "w"
+        kwargs = {} if isinstance(content, bytes) else {"encoding": "utf-8", "newline": ""}
+        with open(path, mode, **kwargs) as f:
+            f.write(content)
+        return path
+
+    def assert_no_temp_files(self):
+        self.assertEqual([n for n in os.listdir(self.d) if n.startswith(".staging-hostkeys-")], [])
+
+    def test_shared_key_between_two_nodes_is_refused(self):
+        path = self.write("hostkeys.txt", "alder %s\nbirch %s\n" % (self.fp1, self.fp1))
+        rc, _, err = run_cli("check", path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("alder", err)
+        self.assertIn("birch", err)
+
+    def test_duplicate_node_name_is_refused(self):
+        for label, body in (
+            ("distinct keys", "alder %s\nalder %s\n" % (self.fp1, self.fp2)),
+            ("same key", "alder %s\nalder %s\n" % (self.fp1, self.fp1)),
+        ):
+            with self.subTest(label=label):
+                path = self.write("dup-node.txt", body)
+                rc, _, err = run_cli("check", path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("alder", err)
+
+    def test_malformed_lines_are_refused(self):
+        bad_b64_char = "SHA256:" + self.fp1[len("SHA256:"):][:10] + "*" + self.fp1[len("SHA256:"):][11:]
+        cases = (
+            ("missing fingerprint", "alder\n"),
+            ("extra field", "alder %s extra\n" % self.fp1),
+            ("wrong hash prefix", "alder MD5:aa:bb:cc:dd\n"),
+            ("wrong base64 length", "alder SHA256:AAAA\n"),
+            ("invalid base64 char", "alder %s\n" % bad_b64_char),
+            ("non-canonical trailing base64 bits", "alder %s\n" % non_canonical_fp(self.fp1)),
+            ("uppercase node name", "Alder %s\n" % self.fp1),
+            ("leading hyphen in node name", "-bad %s\n" % self.fp1),
+            ("underscore in node name", "bad_name %s\n" % self.fp1),
+            ("leading space", " alder %s\n" % self.fp1),
+            ("trailing space", "alder %s \n" % self.fp1),
+            ("tab separator", "alder\t%s\n" % self.fp1),
+            ("blank line", "alder %s\n\nbirch %s\n" % (self.fp1, self.fp2)),
+            ("comment line", "# comment\nalder %s\n" % self.fp1),
+            ("CRLF line ending", "alder %s\r\n" % self.fp1),
+            ("non-UTF-8 bytes", b"\xff\xfe\n"),
+        )
+        for label, content in cases:
+            with self.subTest(label=label):
+                path = self.write("malformed.txt", content)
+                rc, _, err = run_cli("check", path)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(err.strip())
+
+    def test_empty_and_unreadable_files_are_refused(self):
+        empty = self.write("empty.txt", "")
+        missing = os.path.join(self.d, "missing.txt")
+        directory = os.path.join(self.d, "subdir")
+        os.mkdir(directory)
+        dangling = os.path.join(self.d, "dangling.txt")
+        os.symlink(os.path.join(self.d, "nowhere.txt"), dangling)
+
+        for label, path in (
+            ("empty file", empty),
+            ("missing file", missing),
+            ("directory path", directory),
+            ("dangling symlink", dangling),
+        ):
+            with self.subTest(label=label):
+                rc, _, err = run_cli("check", path)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(err.strip())
+
+        valid = self.write("valid.txt", "alder %s\n" % self.fp1)
+        with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            rc, _, err = run_cli("check", valid)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(err.strip())
+
+    def test_non_ed25519_key_is_refused(self):
+        rsa_b64 = base64.b64encode(b"\x00\x00\x00\x07ssh-rsa" + b"\x00" * 32).decode("ascii")
+        ecdsa_b64 = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBA=="
+        truncated_b64 = base64.b64encode(BLOB_PREFIX + b"\x11" * 31).decode("ascii")
+        wrong_inner_b64 = base64.b64encode(
+            len("ssh-ed25518").to_bytes(4, "big") + b"ssh-ed25518" + (32).to_bytes(4, "big") + b"\x11" * 32
+        ).decode("ascii")
+        good_b64 = self.pub1.split()[1]
+
+        check_cases = (
+            ("ssh-rsa line", "alder ssh-rsa %s\n" % rsa_b64),
+            ("ecdsa line", "alder ecdsa-sha2-nistp256 %s\n" % ecdsa_b64),
+            ("ssh-keygen RSA summary", "alder 2048 %s (RSA)\n" % self.fp1),
+        )
+        for label, body in check_cases:
+            with self.subTest(cmd="check", label=label):
+                path = self.write("non-ed25519.txt", body)
+                rc, _, err = run_cli("check", path)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(err.strip())
+
+        add_cases = (
+            ("ssh-rsa pub", "ssh-rsa %s root@alder\n" % rsa_b64),
+            ("ecdsa pub", "ecdsa-sha2-nistp256 %s root@alder\n" % ecdsa_b64),
+            ("sk-ssh-ed25519 pub", "sk-ssh-ed25519@openssh.com %s root@alder\n" % good_b64),
+            ("truncated 31-byte blob", "ssh-ed25519 %s root@alder\n" % truncated_b64),
+            ("wrong inner key type", "ssh-ed25519 %s root@alder\n" % wrong_inner_b64),
+            ("invalid base64", "ssh-ed25519 %s*%s root@alder\n" % (good_b64[:8], good_b64[9:])),
+            ("empty pub", ""),
+            ("multi-line pub", self.pub1 + self.pub2),
+        )
+        new_target = os.path.join(self.d, "new-hostkeys.txt")
+        existing_body = ("alder %s\n" % self.fp1).encode("utf-8")
+        existing_target = self.write("existing-hostkeys.txt", existing_body)
+        for label, pub_text in add_cases:
+            with self.subTest(cmd="add", label=label):
+                pub_path = self.write("bad.pub", pub_text)
+                rc, _, err = run_cli("add", new_target, "birch", pub_path)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(err.strip())
+                self.assertFalse(os.path.exists(new_target))
+                rc, _, err = run_cli("add", existing_target, "birch", pub_path)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(err.strip())
+                with open(existing_target, "rb") as f:
+                    self.assertEqual(f.read(), existing_body)
+                self.assert_no_temp_files()
+
+    def test_add_refuses_duplicate_key_and_leaves_file_unchanged(self):
+        path = os.path.join(self.d, "hostkeys.txt")
+        pub1_path = self.write("alder.pub", self.pub1)
+        pub2_path = self.write("birch.pub", self.pub2)
+
+        rc, _, err = run_cli("add", path, "alder", pub1_path)
+        self.assertEqual(rc, 0, err)
+        with open(path, "rb") as f:
+            before = f.read()
+
+        rc, _, err = run_cli("add", path, "birch", pub1_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("alder", err)
+        self.assertIn("birch", err)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assert_no_temp_files()
+
+        rc, _, err = run_cli("add", path, "alder", pub2_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("alder", err)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assert_no_temp_files()
+
+    def test_add_fails_closed_on_read_errors_and_bad_existing_file(self):
+        pub1_path = self.write("alder.pub", self.pub1)
+        pub2_path = self.write("birch.pub", self.pub2)
+        missing_pub = os.path.join(self.d, "missing.pub")
+        dir_pub = os.path.join(self.d, "dir.pub")
+        os.mkdir(dir_pub)
+
+        target = os.path.join(self.d, "hostkeys.txt")
+        rc, _, err = run_cli("add", target, "alder", pub1_path)
+        self.assertEqual(rc, 0, err)
+        with open(target, "rb") as f:
+            before = f.read()
+
+        for label, pub_path in (("missing pub", missing_pub), ("directory pub", dir_pub)):
+            with self.subTest(label=label):
+                rc, _, err = run_cli("add", target, "birch", pub_path)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(err.strip())
+                with open(target, "rb") as f:
+                    self.assertEqual(f.read(), before)
+                self.assert_no_temp_files()
+
+        real_open = open
+
+        def deny_path(blocked):
+            def _open(file, *args, **kwargs):
+                if os.fspath(file) == blocked:
+                    raise PermissionError("denied")
+                return real_open(file, *args, **kwargs)
+            return _open
+
+        with mock.patch("builtins.open", side_effect=deny_path(pub2_path)):
+            rc, _, err = run_cli("add", target, "birch", pub2_path)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(err.strip())
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+        with mock.patch("builtins.open", side_effect=deny_path(target)):
+            rc, _, err = run_cli("add", target, "birch", pub2_path)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(err.strip())
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+        for label, bad_content in (("empty existing file", b""), ("malformed existing file", b"bad line\n")):
+            with self.subTest(label=label):
+                bad_target = self.write("bad-existing.txt", bad_content)
+                rc, _, err = run_cli("add", bad_target, "birch", pub2_path)
+                self.assertNotEqual(rc, 0)
+                self.assertTrue(err.strip())
+                with open(bad_target, "rb") as f:
+                    self.assertEqual(f.read(), bad_content)
+                self.assert_no_temp_files()
+
+        dangling = os.path.join(self.d, "dangling-target.txt")
+        link_dest = os.path.join(self.d, "does-not-exist.txt")
+        os.symlink(link_dest, dangling)
+        rc, _, err = run_cli("add", dangling, "birch", pub2_path)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(err.strip())
+        self.assertTrue(os.path.islink(dangling))
+        self.assertEqual(os.readlink(dangling), link_dest)
+        self.assert_no_temp_files()
+
+    def test_clean_two_node_file_passes(self):
+        path = os.path.join(self.d, "hostkeys.txt")
+        pub1_path = self.write("alder.pub", self.pub1)
+        pub2_path = self.write("birch.pub", self.pub2)
+
+        rc, _, err = run_cli("add", path, "alder", pub1_path)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run_cli("add", path, "birch", pub2_path)
+        self.assertEqual(rc, 0, err)
+        rc, _, err = run_cli("check", path)
+        self.assertEqual(rc, 0, err)
+
+        with open(path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "alder %s\nbirch %s\n" % (self.fp1, self.fp2))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assert_no_temp_files()
+
+    def test_helpers_agree_with_ssh_trust(self):
+        for pub, raw in ((self.pub1, self.raw1), (self.pub2, self.raw2), (self.pub3, self.raw3)):
+            with self.subTest(raw=raw[:8]):
+                self.assertEqual(staging_hostkeys.raw_host_key(pub), ssh_trust.raw_host_key(pub))
+                self.assertEqual(staging_hostkeys.host_key(raw), ssh_trust.host_key(raw))
+                blob = base64.b64decode(ssh_trust.host_key(raw).split()[1])
+                expected_fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+                self.assertEqual(staging_hostkeys.fingerprint_from_pub(pub), expected_fp)
+
+
+if __name__ == "__main__":
+    unittest.main()
