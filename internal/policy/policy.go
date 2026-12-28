@@ -177,13 +177,24 @@ type Reservation struct {
 	// bytes, so epoch-0 (unfenced) reservations must marshal exactly as pre-epoch
 	// journals did or every existing journal stops verifying at the next open — the
 	// RBACDigest lesson, applied at the field's birth rather than after the breakage.
-	Epoch     uint64            `json:"epoch,omitempty"`
-	Principal string            `json:"principal"`
-	Nonce     string            `json:"nonce"`
-	UTCDate   string            `json:"utc_date"`
-	Amounts   map[string]uint64 `json:"amounts"`
-	DailyCaps map[string]uint64 `json:"daily_caps"`
-	Sequence  *uint64           `json:"sequence,omitempty"`
+	Epoch uint64 `json:"epoch,omitempty"`
+	// StateEpoch is the operational-state state epoch the serving lease named when read
+	// immediately before this reservation's commit: the state fact beside the fencing
+	// Epoch above, taken from the engine's per-reservation read (SetStateEpochSource) —
+	// never read at the result store's write, which runs after the token and must not
+	// stamp the lease's epoch at the wrong moment. An epoch change after that read —
+	// while the reservation waits for the state's lock, or later — leaves the entry's
+	// epochs unequal to the node's live ones, and the release this design plans
+	// refuses such an entry; how such an entry is recovered is not decided yet. A node
+	// without operational state, or an unadmitted lease, stamps 0, and omitempty keeps
+	// its events marshalling exactly as they did before the field.
+	StateEpoch int64             `json:"state_epoch,omitempty"`
+	Principal  string            `json:"principal"`
+	Nonce      string            `json:"nonce"`
+	UTCDate    string            `json:"utc_date"`
+	Amounts    map[string]uint64 `json:"amounts"`
+	DailyCaps  map[string]uint64 `json:"daily_caps"`
+	Sequence   *uint64           `json:"sequence,omitempty"`
 	// D25's facts the operational state's spend binds (D32, #432). omitempty: a FileState journal's events
 	// marshal as they did before (the RBACDigest lesson, as Epoch's).
 	Purpose       string   `json:"purpose,omitempty"`
@@ -213,6 +224,12 @@ type Decision struct {
 	Code     Code
 	PolicyID string
 	Rule     string
+	// Reservation is the committed reservation an allow stands on: its identity, its
+	// fencing epoch, its sequence and its expiry. The result store persists a verified
+	// result beside the journal keyed by it (result_store.go), and the coordinator reads
+	// the two epoch facts the entry records from it. Zero on every refusal: a refusal
+	// commits nothing, and there is nothing to persist for one.
+	Reservation Reservation
 }
 
 type Engine struct {
@@ -224,6 +241,13 @@ type Engine struct {
 	// captured at construction would stamp the old epoch onto the new leader's first
 	// reservation. Nil means unfenced, which stamps 0.
 	epochSource func() uint64
+	// stateEpochSource names the operational-state state epoch the serving lease names,
+	// read per reservation, the way the fencing epoch is read: the daemon binds it to
+	// the same lease facts the state gate judges (cmd/regalia-kms), and a value read at
+	// the result store's write would stamp the lease's epoch at the wrong moment — zero
+	// where the lease lapsed mid-run (the refusal the store exists to recover) and the
+	// new one where it renewed under a higher epoch. Nil means no operational state.
+	stateEpochSource func(context.Context) int64
 	// quotaRejections counts limit-exceeded decisions only: it is the operator's
 	// "a workload hit its cap" signal, and counting any other denial class would
 	// make it indistinguishable from the noise those classes already raise.
@@ -462,17 +486,18 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 	if request.Cosmos != nil {
 		sequenceKey = request.Cosmos.ChainID + "\x00" + strconv.FormatUint(request.Cosmos.AccountNumber, 10)
 	}
-	err := engine.state.Reserve(ctx, Reservation{
+	reservation := Reservation{
 		PolicyID: policy.policy.ID, ObjectID: request.ObjectID, Principal: request.Principal,
 		Nonce: request.Nonce, UTCDate: now.Format(utcDateLayout), Amounts: amounts,
 		Epoch:       engine.currentEpoch(),
+		StateEpoch:  engine.currentStateEpoch(ctx),
 		Sequence:    sequence,
 		SequenceKey: sequenceKey,
 		DailyCaps:   cloneAmounts(policy.dailyCaps()),
 		Purpose:     request.Purpose, Environment: request.Environment, PayloadSHA256: request.PayloadSHA256,
 		Approvers: request.VerifiedApprovers, ExpiresAt: request.ExpiresAt,
-	})
-	if err != nil {
+	}
+	if err := engine.state.Reserve(ctx, reservation); err != nil {
 		switch {
 		case errors.Is(err, ErrReplay):
 			return Decision{Code: CodeReplay, PolicyID: policy.policy.ID, Rule: "replay"}
@@ -489,7 +514,7 @@ func (engine *Engine) Evaluate(ctx context.Context, request Request) Decision {
 			return Decision{Code: CodeStateUnavailable, PolicyID: policy.policy.ID, Rule: "durable-state"}
 		}
 	}
-	return Decision{Allowed: true, Code: CodeAllowed, PolicyID: policy.policy.ID, Rule: "allow"}
+	return Decision{Allowed: true, Code: CodeAllowed, PolicyID: policy.policy.ID, Rule: "allow", Reservation: reservation}
 }
 
 // SetEpochSource binds the fencing epoch the daemon stamps into every reservation. It is
@@ -500,11 +525,27 @@ func (engine *Engine) SetEpochSource(source func() uint64) {
 	engine.epochSource = source
 }
 
+// SetStateEpochSource binds the source of the state epoch the engine stamps into every
+// reservation beside its fencing epoch (the design's state-epoch fact, captured at the
+// read immediately before the reservation's commit, not at the result store's write).
+// It is set after construction, as the fencing epoch's source is, and an unadmitted
+// lease stamps 0, the way an unheld lease stamps fencing epoch 0.
+func (engine *Engine) SetStateEpochSource(source func(context.Context) int64) {
+	engine.stateEpochSource = source
+}
+
 func (engine *Engine) currentEpoch() uint64 {
 	if engine.epochSource == nil {
 		return 0
 	}
 	return engine.epochSource()
+}
+
+func (engine *Engine) currentStateEpoch(ctx context.Context) int64 {
+	if engine.stateEpochSource == nil {
+		return 0
+	}
+	return engine.stateEpochSource(ctx)
 }
 
 func policyKey(objectID, operation string) string { return objectID + "\x00" + operation }

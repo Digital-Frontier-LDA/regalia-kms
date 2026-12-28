@@ -468,6 +468,35 @@ func run() error {
 		}
 		if policyState != nil {
 			coordinator.SetPolicyHead(policyState.Head)
+			// THE VERIFIED RESULT GOES BESIDE THE SPEND IT STANDS ON: the store is the
+			// journal's own FileState, so an entry and the reservation it keys are on one
+			// disk, under one lock, and a lost disk loses them together. The write is a
+			// required durability step: a failure or an ambiguous one refuses the
+			// operation with the result zeroed (the design's P16).
+			// A PATH THE STORE WOULD REFUSE IS REFUSED HERE, AT STARTUP: otherwise every
+			// verified result eligible for storage would commit its spend and then be refused at its write.
+			if err := policyState.CheckResultStorePath(); err != nil {
+				return fmt.Errorf("policy_state_path: %w", err)
+			}
+			coordinator.SetResultStore(policyState)
+		}
+		if admissionGate != nil && policyEngine != nil {
+			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
+			// engine captures it at the read immediately before the reservation's
+			// commit, beside the fencing epoch, from this source — never read at the
+			// store's write, where a lease that lapsed mid-run would stamp zero and
+			// one that renewed would stamp the new epoch, both at the wrong moment
+			// for an entry that records the facts of the commit. The source reads
+			// the same lease facts the state gate judges — leaseFacts, the gate's
+			// own Check — and an unadmitted status carries no lease state: zero,
+			// the way a node without operational state stamps.
+			policyEngine.SetStateEpochSource(func(ctx context.Context) int64 {
+				facts := leaseFacts(admissionGate.Check(ctx))
+				if !facts.Admitted {
+					return 0
+				}
+				return facts.StateEpoch
+			})
 		}
 		coordinator.SetNodeID(settings.NodeID) // the one signer approvals are verified for (#432 G3)
 		slog.Info("KMS hardware backend ready", "module", settings.PKCS11ModulePath)

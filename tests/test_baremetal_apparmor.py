@@ -127,6 +127,13 @@ class Profile(unittest.TestCase):
                         self.assertTrue(allowed(path, "rw"))
                         self.assertTrue(allowed(path + ".high-water", "rw"))
                         self.assertTrue(allowed(path + ".high-water.tmp", "rw"))
+                        if setting == "policy_state_path":
+                            store, key = path + ".results/", "0" * 64
+                            self.assertTrue(allowed(store, "rw"))
+                            for name in (key, key + ".tmp", key + ".created", key + ".created.tmp"):
+                                self.assertTrue(allowed(store + name, "rw"))
+                            self.assertFalse(allowed(store + "sub/" + key, "w"))
+                            self.assertFalse(allowed(store + key, "x"))
                     elif setting == "pkcs11_module_path":
                         self.assertTrue(allowed(path, "mr"))
                     elif setting == "operational_state_endpoint":

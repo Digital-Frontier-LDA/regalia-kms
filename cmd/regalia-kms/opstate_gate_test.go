@@ -461,7 +461,8 @@ func TestTheDaemonsCoordinatorIsGatedOnTheStateInBothPlaces(t *testing.T) {
 
 // AND RUN SERVES WITH THAT COORDINATOR. run needs a token to get that far, so its source is read: it builds its
 // coordinator with newCoordinator, and nothing else in the daemon builds one, gives one an admission, or makes the
-// servingPath it stands on.
+// servingPath it stands on — and the result store and the state-epoch source the engine stamps from stand in run
+// alone, so the wiring this file gates cannot move somewhere the gate does not reach.
 func TestTheDaemonBuildsItsCoordinatorInOnePlace(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -502,6 +503,12 @@ func TestTheDaemonBuildsItsCoordinatorInOnePlace(t *testing.T) {
 						if called.Sel.Name == "RequireAdmission" {
 							saw("RequireAdmission")
 						}
+						if called.Sel.Name == "SetResultStore" {
+							saw("SetResultStore")
+						}
+						if called.Sel.Name == "SetStateEpochSource" {
+							saw("SetStateEpochSource")
+						}
 					}
 				case *ast.CompositeLit:
 					if of, ok := n.Type.(*ast.Ident); ok && of.Name == "servingPath" {
@@ -513,7 +520,8 @@ func TestTheDaemonBuildsItsCoordinatorInOnePlace(t *testing.T) {
 		}
 	}
 	for what, want := range map[string]string{"newCoordinator": "run", "operations.New": "newCoordinator",
-		"RequireAdmission": "newCoordinator", "servingPath": "gateOnState"} {
+		"RequireAdmission": "newCoordinator", "servingPath": "gateOnState", "SetResultStore": "run",
+		"SetStateEpochSource": "run"} {
 		var in []string
 		for function := range found[what] {
 			in = append(in, function)
