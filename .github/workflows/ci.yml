@@ -1227,6 +1227,251 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Test material only, never used for production (production needs two independent builders).
+  # Builds the staging variant of rootfs.tar, usr.erofs and usr.verity twice in separate directories
+  # inside a digest-pinned Debian 13 container from the same fixed snapshot as rootfs-reproducible,
+  # fails on any hash mismatch between the two builds or any unexpected package difference versus
+  # production, and uploads unsigned artifacts only on pushes to main. No signing key of any kind is
+  # used in CI, nothing is signed, and no TEST-manifest.json is made here.
+  test-staging-image:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    needs: rootfs-reproducible
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    container:
+      image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+      options: --privileged
+    env:
+      REGALIA_SNAPSHOT: "20261023T210712Z"
+    steps:
+      - name: Install build prerequisites from snapshot.debian.org
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+          cat > /etc/apt/sources.list <<EOF
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/${REGALIA_SNAPSHOT} trixie main
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/${REGALIA_SNAPSHOT} trixie-updates main
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian-security/${REGALIA_SNAPSHOT} trixie-security main
+          EOF
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update -qq
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 install -y -qq --no-install-recommends \
+            ca-certificates curl git gpgv mmdebstrap debian-archive-keyring python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rootfs-listing-and-record
+          path: ${{ runner.temp }}/ref-rootfs
+      - name: Build the staging rootfs and /usr images twice in separate directories
+        id: build
+        run: |
+          grep -qxF "SNAPSHOT=\"\${REGALIA_SNAPSHOT:-$REGALIA_SNAPSHOT}\"" e2e/rootfs-reproducible.sh \
+            || { echo "::error::REGALIA_SNAPSHOT ($REGALIA_SNAPSHOT) does not match e2e/rootfs-reproducible.sh"; exit 1; }
+          TREE1="$(mktemp -d "$RUNNER_TEMP/test-staging-1.XXXXXX")"
+          TREE2="$(mktemp -d "$RUNNER_TEMP/test-staging-2.XXXXXX")"
+          mkdir -p "$TREE1/tmp" "$TREE1/out" "$TREE2/tmp" "$TREE2/out"
+          echo "### staging build 1 ($TREE1)"
+          TMPDIR="$TREE1/tmp" bash deploy/baremetal/image/build-rootfs.sh \
+            --snapshot "$REGALIA_SNAPSHOT" \
+            --variant staging \
+            --go "$(command -v go)" \
+            --out "$TREE1/out"
+          echo "### staging build 2 ($TREE2)"
+          TMPDIR="$TREE2/tmp" bash deploy/baremetal/image/build-rootfs.sh \
+            --snapshot "$REGALIA_SNAPSHOT" \
+            --variant staging \
+            --go "$(command -v go)" \
+            --out "$TREE2/out"
+          {
+            echo "build1_dir=$TREE1/out"
+            echo "build2_dir=$TREE2/out"
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify dual builds match and package differences match allowlist
+        id: verify
+        env:
+          BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
+          BUILD2_DIR: ${{ steps.build.outputs.build2_dir }}
+          REF_RECORD: ${{ runner.temp }}/ref-rootfs/build-1/rootfs-build.json
+          ALLOWLIST: deploy/baremetal/image/staging/package-diffs.txt
+        run: |
+          python3 -I - "$BUILD1_DIR" "$BUILD2_DIR" "$REF_RECORD" "$ALLOWLIST" "$GITHUB_OUTPUT" <<'PY'
+          import hashlib, json, os, re, sys
+
+          build1_dir, build2_dir, ref_record_path, allowlist_path, github_output = sys.argv[1:6]
+          if os.path.realpath(build1_dir) == os.path.realpath(build2_dir):
+              print(f"::error::BUILD1_DIR and BUILD2_DIR are the same directory: {build1_dir}")
+              sys.exit(1)
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def load_json(path):
+              with open(path, encoding="utf-8") as f:
+                  return json.load(f)
+
+          rec1 = load_json(os.path.join(build1_dir, "rootfs-build.json"))
+          rec2 = load_json(os.path.join(build2_dir, "rootfs-build.json"))
+          ref = load_json(ref_record_path)
+
+          if rec1.get("variant") != "staging":
+              print(f"::error::build-1 variant is {rec1.get('variant')!r}, expected 'staging'")
+              sys.exit(1)
+          if rec2.get("variant") != "staging":
+              print(f"::error::build-2 variant is {rec2.get('variant')!r}, expected 'staging'")
+              sys.exit(1)
+          if ref.get("variant") != "production":
+              print(f"::error::rootfs-reproducible variant is {ref.get('variant')!r}, expected 'production'")
+              sys.exit(1)
+
+          for label, rec in (("build-1", rec1), ("build-2", rec2), ("rootfs-reproducible", ref)):
+              commit = rec.get("commit")
+              if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+                  print(f"::error::{label} commit is invalid: {commit!r}")
+                  sys.exit(1)
+          if rec1["commit"] != rec2["commit"]:
+              print(f"::error::commit mismatch: build-1 {rec1['commit']} != build-2 {rec2['commit']}")
+              sys.exit(1)
+          if rec1["commit"] != ref["commit"]:
+              print(f"::error::commit mismatch: test-staging-image {rec1['commit']} != rootfs-reproducible {ref['commit']}")
+              sys.exit(1)
+
+          checks = (
+              ("rootfs.tar", lambda r: r["rootfs_sha256"]),
+              ("usr.erofs", lambda r: r["usr"]["erofs_sha256"]),
+              ("usr.verity", lambda r: r["usr"]["verity_sha256"]),
+          )
+          for filename, get_expected in checks:
+              d1 = sha256_file(os.path.join(build1_dir, filename))
+              d2 = sha256_file(os.path.join(build2_dir, filename))
+              exp1 = get_expected(rec1)
+              exp2 = get_expected(rec2)
+              if d1 != exp1:
+                  print(f"::error::{filename} sha256 {d1} != build-1 record {exp1}")
+                  sys.exit(1)
+              if d2 != exp2:
+                  print(f"::error::{filename} sha256 {d2} != build-2 record {exp2}")
+                  sys.exit(1)
+              if d1 != d2:
+                  print(f"::error::{filename} sha256 mismatch: build-1 {d1} != build-2 {d2}")
+                  sys.exit(1)
+              print(f"{filename} sha256 verified identical across both staging builds: {d1}")
+
+          roothash = rec1["usr"].get("roothash")
+          if not isinstance(roothash, str) or not re.fullmatch(r"[0-9a-f]{64}", roothash):
+              print(f"::error::build-1 usr.roothash is invalid: {roothash!r}")
+              sys.exit(1)
+          if rec1 != rec2:
+              print("::error::build-1 and build-2 rootfs-build.json records differ")
+              sys.exit(1)
+          print(f"usr.roothash verified identical across both staging builds: {roothash}")
+
+          def parse_packages(entries, label):
+              if not isinstance(entries, list) or not entries:
+                  print(f"::error::{label} has no packages list")
+                  sys.exit(1)
+              out = {}
+              for entry in entries:
+                  if not isinstance(entry, str) or "=" not in entry:
+                      print(f"::error::{label} has malformed package entry: {entry!r}")
+                      sys.exit(1)
+                  name, ver = entry.split("=", 1)
+                  if not name or not ver:
+                      print(f"::error::{label} has malformed package entry: {entry!r}")
+                      sys.exit(1)
+                  if name in out:
+                      print(f"::error::{label} lists package {name} more than once")
+                      sys.exit(1)
+                  out[name] = ver
+              return out
+
+          ref_pkgs = parse_packages(ref.get("packages"), "rootfs-reproducible")
+          stg_pkgs = parse_packages(rec1.get("packages"), "staging build-1")
+          actual = {}
+          for name in sorted(set(ref_pkgs) | set(stg_pkgs)):
+              if name not in ref_pkgs:
+                  actual[("added", name)] = f"+ {name}={stg_pkgs[name]}"
+              elif name not in stg_pkgs:
+                  actual[("removed", name)] = f"- {name}={ref_pkgs[name]}"
+              elif ref_pkgs[name] != stg_pkgs[name]:
+                  actual[("changed", name)] = f"~ {name}: {ref_pkgs[name]} -> {stg_pkgs[name]}"
+
+          print(f"Package differences (staging vs production): {len(actual)}")
+          for diff_item in sorted(actual):
+              print(actual[diff_item])
+
+          allowed = {}
+          with open(allowlist_path, encoding="utf-8") as f:
+              for lineno, raw in enumerate(f, 1):
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  fields = [part.strip() for part in line.split("|")]
+                  if (
+                      len(fields) != 3
+                      or fields[0] not in ("added", "removed", "changed")
+                      or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", fields[1])
+                      or not fields[2]
+                  ):
+                      print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
+                      sys.exit(1)
+                  diff_item = (fields[0], fields[1])
+                  if diff_item in allowed:
+                      print(f"::error::{allowlist_path}:{lineno}: duplicate allowlist entry: {fields[0]} {fields[1]}")
+                      sys.exit(1)
+                  allowed[diff_item] = fields[2]
+          if not allowed:
+              print(f"::error::{allowlist_path} contains no allowlist entries")
+              sys.exit(1)
+
+          failed = False
+          for kind, name in sorted(set(actual) - set(allowed)):
+              print(f"::error::unexpected package difference ({kind}): {actual[(kind, name)]}")
+              failed = True
+          for kind, name in sorted(set(allowed) - set(actual)):
+              print(f"::error::allowlisted package difference not observed ({kind}): {name} ({allowed[(kind, name)]})")
+              failed = True
+          if failed:
+              sys.exit(1)
+
+          print("All package differences match the allowlist exactly.")
+          with open(github_output, "a", encoding="utf-8") as out:
+              out.write(f"short_sha={rec1['commit'][:12]}\n")
+          PY
+      - name: Rename staging TEST image files and verify checksums
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
+        run: |
+          cd "$BUILD1_DIR"
+          mv usr.erofs TEST-usr.erofs
+          mv usr.verity TEST-usr.verity
+          mv rootfs-build.json TEST-rootfs-build.json
+          sha256sum TEST-usr.erofs TEST-usr.verity TEST-rootfs-build.json > TEST-staging-images.sha256
+          cat TEST-staging-images.sha256
+          sha256sum -c TEST-staging-images.sha256
+      - name: Upload TEST staging image artifacts
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: TEST-staging-images-${{ steps.verify.outputs.short_sha }}
+          path: |
+            ${{ steps.build.outputs.build1_dir }}/TEST-usr.erofs
+            ${{ steps.build.outputs.build1_dir }}/TEST-usr.verity
+            ${{ steps.build.outputs.build1_dir }}/TEST-rootfs-build.json
+            ${{ steps.build.outputs.build1_dir }}/TEST-staging-images.sha256
+          if-no-files-found: error
+          retention-days: 3
+
   initrd-reproducible-debian:
     # Draft-first: heavy, so skipped on a draft pull request; ready_for_review runs it. A push to main always does.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
@@ -1452,7 +1697,7 @@ jobs:
   # satisfy it; marking the pull request ready runs everything, and then it can pass.
   ci-gate:
     if: ${{ always() }}
-    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, test-rootfs-image, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
+    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, test-rootfs-image, test-staging-image, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -1463,7 +1708,7 @@ jobs:
         run: |
           bad="$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")"
           n="$(jq 'length' <<<"$NEEDS")"
-          [ "$n" -eq 19 ] || { echo "::error::ci-gate sees $n jobs, not 19"; exit 1; }
+          [ "$n" -eq 20 ] || { echo "::error::ci-gate sees $n jobs, not 20"; exit 1; }
           if [ -n "$bad" ]; then
             { echo "### ci-gate: not every job succeeded"; while read -r line; do echo "- $line"; done <<<"$bad"; } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::not every job succeeded:"; echo "$bad"

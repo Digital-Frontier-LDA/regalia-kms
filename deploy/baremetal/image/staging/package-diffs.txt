@@ -1,0 +1,16 @@
+# Allowed package differences between the staging variant and the production variant
+# (build-rootfs.sh --variant staging vs --variant production, at the same snapshot).
+#
+# Format: one entry per line, "kind | package | reason", where kind is "added", "removed", or "changed".
+# Blank lines and lines starting with # are ignored.
+# Every shared package must have the exact same version; any extra, missing, or version-changed package
+# not listed here fails the test-staging-image CI job.
+
+added | libcbor0.10 | CBOR library required by libfido2-1 (transitive dependency of openssh-client)
+added | libfido2-1 | FIDO2 library required by openssh-client for security-key support (transitive dependency of openssh-server)
+added | libwrap0 | TCP wrappers library required by openssh-server
+added | libwtmpdb0 | wtmpdb login-accounting library required by openssh-server (libsqlite3-0 is already in production via python3)
+added | openssh-client | SSH client binaries and shared helpers required by openssh-server
+added | openssh-server | staging-only key-only operator sshd (deploy/baremetal/image/staging/packages.txt; refused in production)
+added | openssh-sftp-server | SFTP server subsystem required by openssh-server
+added | runit-helper | dh-runit maintainer-script helper required by openssh-server
