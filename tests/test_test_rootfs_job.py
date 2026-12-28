@@ -18,7 +18,10 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 REPRO_SH = ROOT / "e2e" / "rootfs-reproducible.sh"
 JOB = "test-rootfs-image"
 GATE = "ci-gate"
-PUSH_TO_MAIN_IF = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+PUSH_TO_MAIN_IF = (
+    "github.repository == 'Digital-Frontier-LDA/regalia-kms' "
+    "&& github.event_name == 'push' && github.ref == 'refs/heads/main'"
+)
 
 
 def load(path):
@@ -350,8 +353,23 @@ class TestRootfsImageJob(unittest.TestCase):
             % (JOB, uses, sorted(other_uses)),
         )
 
+    def _rename_step(self):
+        steps = self.job().get("steps") or []
+        matches = [
+            (i, step) for i, step in enumerate(steps)
+            if isinstance(step, dict) and "sha256sum -c" in str(step.get("run", ""))
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            "%s must have exactly one rename/checksum step running sha256sum -c (found %d)"
+            % (JOB, len(matches)),
+        )
+        return matches[0]
+
     def test_upload_step_runs_only_on_push_to_main(self):
         job = self.job()
+        _rename_idx, rename_step = self._rename_step()
         uploads = [
             step for step in job.get("steps") or []
             if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/upload-artifact")
@@ -360,6 +378,22 @@ class TestRootfsImageJob(unittest.TestCase):
             len(uploads),
             1,
             "%s must have exactly one upload-artifact step (found %d)" % (JOB, len(uploads)),
+        )
+        rename_if = rename_step.get("if")
+        self.assertNotIn(
+            "always()",
+            str(rename_if or ""),
+            "%s rename step must not use always()" % JOB,
+        )
+        self.assertNotIn(
+            "failure()",
+            str(rename_if or ""),
+            "%s rename step must not use failure()" % JOB,
+        )
+        self.assertEqual(
+            rename_if,
+            PUSH_TO_MAIN_IF,
+            "%s rename step must carry if: %s (got %r)" % (JOB, PUSH_TO_MAIN_IF, rename_if),
         )
         self.assertEqual(
             uploads[0].get("if"),

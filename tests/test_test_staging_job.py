@@ -22,7 +22,10 @@ STAGING_PACKAGES = ROOT / "deploy" / "baremetal" / "image" / "staging" / "packag
 JOB = "test-staging-image"
 ROOTFS_JOB = "test-rootfs-image"
 GATE = "ci-gate"
-PUSH_TO_MAIN_IF = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+PUSH_TO_MAIN_IF = (
+    "github.repository == 'Digital-Frontier-LDA/regalia-kms' "
+    "&& github.event_name == 'push' && github.ref == 'refs/heads/main'"
+)
 EXPECTED_UPLOAD_FILES = {
     "TEST-usr.erofs",
     "TEST-usr.verity",
