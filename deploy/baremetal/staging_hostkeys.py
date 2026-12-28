@@ -12,7 +12,7 @@ is also the operator's fingerprint pin at first login with no second file or con
 the `.pub` file through the canonical `ssh-ed25519` wire blob check (matching the existing
 membership SSH host key helpers) and refuses any non-Ed25519 key.
 
-    python3 -Es deploy/baremetal/staging_hostkeys.py add HOSTKEYS_FILE NODE PUBKEY_FILE
+    python3 -Es deploy/baremetal/staging_hostkeys.py add [--new] HOSTKEYS_FILE NODE PUBKEY_FILE
     python3 -Es deploy/baremetal/staging_hostkeys.py check HOSTKEYS_FILE NODE PRIVATE_KEY_FILE
 
 `check` derives the public key from `PRIVATE_KEY_FILE` with `ssh-keygen -y -P "" -f`, verifies the
@@ -256,11 +256,19 @@ def _write_atomic(path, text):
         raise
 
 
-def add_entry(path, node, pubkey_path):
+def add_entry(path, node, pubkey_path, new=False):
     """Compute fingerprint from pubkey_path and append '<node> <fp>' if unique."""
     _validate_node(node, "node")
     _, fp = _parse_pub_file(pubkey_path)
-    entries = check_file(path) if os.path.lexists(path) else []
+    exists = os.path.lexists(path)
+    if new:
+        require(not exists,
+                "host-key file %s already exists (omit --new to append to an existing file)" % path)
+        entries = []
+    else:
+        require(exists,
+                "host-key file %s does not exist (pass --new only when creating the file for the first staging node)" % path)
+        entries = check_file(path)
     existing_nodes = {n for n, _ in entries}
     existing_fps = {f: n for n, f in entries}
     if node in existing_nodes:
@@ -281,6 +289,8 @@ def main(argv=None):
     check_cmd.add_argument("node", help="node name (lowercase letters, digits, hyphens)")
     check_cmd.add_argument("private_key_file", help="path to the node's unencrypted ssh-ed25519 private key file")
     add_cmd = sub.add_parser("add", help="add a node's Ed25519 SSH host key fingerprint")
+    add_cmd.add_argument("--new", action="store_true",
+                         help="create the staging host-key file (use only for the first staging node)")
     add_cmd.add_argument("file", help="operator-maintained staging host-key file")
     add_cmd.add_argument("node", help="node name (lowercase letters, digits, hyphens)")
     add_cmd.add_argument("pubkey_file", help="path to the node's ssh-ed25519 .pub file")
@@ -290,7 +300,7 @@ def main(argv=None):
             entries, fp = check_node_key(args.file, args.node, args.private_key_file)
             print("staging_hostkeys: %s: %s %s OK (%d unique node(s))" % (args.file, args.node, fp, len(entries)))
         else:
-            fp = add_entry(args.file, args.node, args.pubkey_file)
+            fp = add_entry(args.file, args.node, args.pubkey_file, new=args.new)
             print("staging_hostkeys: added %s %s to %s" % (args.node, fp, args.file))
     except (OSError, Refused) as failure:
         print("staging_hostkeys: %s" % failure, file=sys.stderr)

@@ -182,8 +182,11 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   command]**, then check the pair the way the host will: `ssh-keygen -y -P "" -f
   ~/staging-build/ssh_host_ed25519_key` equals `~/staging-build/ssh_host_ed25519_key.pub`'s algorithm and
   blob. Add the node's key to the operator's staging host-key file outside the checkout (no two staging
-  nodes may share an SSH host key):
+  nodes may share an SSH host key). Pass `--new` only when creating the file for the first staging node:
+  `python3 -Es deploy/baremetal/staging_hostkeys.py add --new ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
+  For every later staging node, omit `--new` so a missing or mistyped file is refused instead of started fresh:
   `python3 -Es deploy/baremetal/staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
+  If `add` or `check` refuses, STOP and do not install the pair.
   The pair goes in the staging directory outside the checkout
   (`~/staging-build/`, section 1.3's directory on the build machine; made beside the checkout on the
   laptop): a private key in the tree, or any untracked file in it, fails 2.3's clean check.
@@ -266,7 +269,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   `/var/lib/regalia-etc/regalia/audit-ship.env` (the units' `EnvironmentFile=`,
   `units/regalia-audit-prune@.service`) and `/var/lib/regalia-etc/regalia/audit-ship/` (the TEST client
   certificate and key, the collector CA, the receipt keys; `etc-inventory.txt`). **[content is per-host]**
-*Duration:* 30 min. *STOP:* the TEST config fails `-check-config` — fix it off-box; do not carry a config the
+*Duration:* 30 min. *STOP:* `staging_hostkeys.py add` or `check` refuses (do not install the pair); or the TEST config fails `-check-config` — fix it off-box; do not carry a config the
 daemon would refuse.
 
 **1.7 Name the staging host (owner).** In the private run record, the owner writes which server is the staging host and
