@@ -32,11 +32,10 @@ type LeaseFacts struct {
 
 // StateGateOptions configure a StateGate.
 type StateGateOptions struct {
-	Lease      func(context.Context) LeaseFacts
-	QuietLease func(context.Context) LeaseFacts
-	Cache      interface{ Snapshot() Snapshot }
-	Key        *SessionKey
-	Boottime   func() (time.Duration, error)
+	Lease    func(context.Context) LeaseFacts
+	Cache    interface{ Snapshot() Snapshot }
+	Key      *SessionKey
+	Boottime func() (time.Duration, error)
 	// MaxStale is the oldest confirmation the gate accepts: one lease (30 s).
 	MaxStale time.Duration
 	// OnTransition hears every change of the answer, with the reason when it is no: a change of ready or of the KIND of
@@ -65,7 +64,7 @@ func NewStateGate(options StateGateOptions) (*StateGate, error) {
 
 // Ready is the fencing.LeaseHolder answer.
 func (g *StateGate) Ready(ctx context.Context) bool {
-	ready, kind, reason := g.evaluateWith(ctx, g.options.Lease)
+	ready, kind, reason := g.evaluate(ctx)
 	if ctx.Err() != nil {
 		return false // a cancelled request says nothing about the state: no answer to keep or report
 	}
@@ -80,21 +79,6 @@ func (g *StateGate) Ready(ctx context.Context) bool {
 	return ready
 }
 
-// ReadyQuiet reports whether this server may serve without updating transition
-// state or invoking OnTransition, using QuietLease when configured so the
-// underlying admission gate does not fire its own transition hook either.
-func (g *StateGate) ReadyQuiet(ctx context.Context) bool {
-	if ctx.Err() != nil {
-		return false
-	}
-	leaseFn := g.options.QuietLease
-	if leaseFn == nil {
-		leaseFn = g.options.Lease
-	}
-	ready, _, _ := g.evaluateWith(ctx, leaseFn)
-	return ready && ctx.Err() == nil
-}
-
 // Reason is why the last answer was no; empty when it was yes.
 func (g *StateGate) Reason() string {
 	g.mu.Lock()
@@ -102,9 +86,9 @@ func (g *StateGate) Reason() string {
 	return g.reason
 }
 
-// evaluateWith answers with the kind of refusal, which OnTransition follows, and its words.
-func (g *StateGate) evaluateWith(ctx context.Context, leaseFn func(context.Context) LeaseFacts) (ready bool, kind, reason string) {
-	lease := leaseFn(ctx)
+// evaluate answers with the kind of refusal, which OnTransition follows, and its words.
+func (g *StateGate) evaluate(ctx context.Context) (ready bool, kind, reason string) {
+	lease := g.options.Lease(ctx)
 	if !lease.Admitted {
 		return false, "lease", "no serving lease is held"
 	}

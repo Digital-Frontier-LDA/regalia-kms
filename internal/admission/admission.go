@@ -917,20 +917,3 @@ func (runner *AdmittedRunner) Run(ctx context.Context, operation func(context.Co
 		return nil
 	})
 }
-
-// Peek evaluates the admission file and returns the decision without updating
-// transition state or invoking OnTransition. Callers holding sensitive output
-// bytes use it so a drop in admission cannot synchronously audit a transition
-// before the output is zeroed; transition reporting remains with Check/Ready.
-func (gate *Gate) Peek(ctx context.Context) Status {
-	if gate == nil {
-		return Status{Reason: "admission is not wired"}
-	}
-	return gate.evaluate(ctx)
-}
-
-// ReadyQuiet reports whether the node is admitted now without updating
-// transition state or invoking OnTransition.
-func (gate *Gate) ReadyQuiet(ctx context.Context) bool {
-	return gate.Peek(ctx).Admitted
-}

@@ -891,15 +891,14 @@ func epochSourceFor(standby *fencing.Standby) func() uint64 {
 }
 
 // stateEpochReaderFor reads the serving lease's operational-state epoch and
-// reports whether the lease is currently admitted, without triggering
-// OnTransition side effects while output bytes may be held. Returns nil when
-// runtime admission is not configured.
+// reports whether the lease is currently admitted. Returns nil when runtime
+// admission is not configured.
 func stateEpochReaderFor(gate *admission.Gate) func(context.Context) (int64, bool) {
 	if gate == nil {
 		return nil
 	}
 	return func(ctx context.Context) (int64, bool) {
-		facts := leaseFacts(gate.Peek(ctx))
+		facts := leaseFacts(gate.Check(ctx))
 		if !facts.Admitted {
 			return 0, false
 		}
@@ -908,19 +907,18 @@ func stateEpochReaderFor(gate *admission.Gate) func(context.Context) (int64, boo
 }
 
 // stateEpochSourceFor reads the serving lease's operational-state epoch, or 0
-// when unadmitted, using the ordinary audited Check so admission transitions
-// during policy reservation are recorded. Returns nil when runtime admission
-// is not configured.
+// when unadmitted. Returns nil when runtime admission is not configured.
 func stateEpochSourceFor(gate *admission.Gate) func(context.Context) int64 {
-	if gate == nil {
+	reader := stateEpochReaderFor(gate)
+	if reader == nil {
 		return nil
 	}
 	return func(ctx context.Context) int64 {
-		facts := leaseFacts(gate.Check(ctx))
-		if !facts.Admitted {
+		epoch, admitted := reader(ctx)
+		if !admitted {
 			return 0
 		}
-		return facts.StateEpoch
+		return epoch
 	}
 }
 
@@ -1090,11 +1088,10 @@ func judgedCache(source opstate.Source, publisher *opstate.Publisher, chain func
 
 // servingAdmission is what the coordinator and the readiness probe ask. It names every question the coordinator asks
 // of an admission: RefusesObject is found there by a type assertion, so a wrapper without it would switch the
-// survivor's directives off without a word, and QuietAdmission keeps final checks free of transition audits.
+// survivor's directives off without a word.
 type servingAdmission interface {
 	operations.ModeAdmission
 	operations.ObjectAdmission
-	operations.QuietAdmission
 }
 
 // stateAdmission is the runtime admission with the state gate joined: Ready is the state gate's answer, which holds
@@ -1104,8 +1101,7 @@ type stateAdmission struct {
 	state *opstate.StateGate
 }
 
-func (joined stateAdmission) Ready(ctx context.Context) bool      { return joined.state.Ready(ctx) }
-func (joined stateAdmission) ReadyQuiet(ctx context.Context) bool { return joined.state.ReadyQuiet(ctx) }
+func (joined stateAdmission) Ready(ctx context.Context) bool { return joined.state.Ready(ctx) }
 
 // leaseFacts is what the held lease says of the state it was granted at.
 func leaseFacts(status admission.Status) opstate.LeaseFacts {
@@ -1133,9 +1129,8 @@ func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snaps
 		return servingPath{}, errors.New("the operational state needs runtime admission: the lease that names its revision is admission's")
 	}
 	state, err := opstate.NewStateGate(opstate.StateGateOptions{
-		Lease:      func(ctx context.Context) opstate.LeaseFacts { return leaseFacts(gate.Check(ctx)) },
-		QuietLease: func(ctx context.Context) opstate.LeaseFacts { return leaseFacts(gate.Peek(ctx)) },
-		Cache:      cache, Key: key, Boottime: opstate.KernelBoottime, MaxStale: stateMaxStale,
+		Lease: func(ctx context.Context) opstate.LeaseFacts { return leaseFacts(gate.Check(ctx)) },
+		Cache: cache, Key: key, Boottime: opstate.KernelBoottime, MaxStale: stateMaxStale,
 		OnTransition: func(ready bool, reason string) {
 			if ready {
 				logger.Info("KMS state gate open: this server serves on the state its lease names")
