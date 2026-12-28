@@ -13,10 +13,15 @@ the `.pub` file through the canonical `ssh-ed25519` wire blob check (matching th
 membership SSH host key helpers) and refuses any non-Ed25519 key.
 
     python3 -Es deploy/baremetal/staging_hostkeys.py add HOSTKEYS_FILE NODE PUBKEY_FILE
-    python3 -Es deploy/baremetal/staging_hostkeys.py check HOSTKEYS_FILE
+    python3 -Es deploy/baremetal/staging_hostkeys.py check HOSTKEYS_FILE NODE PRIVATE_KEY_FILE
+
+`check` derives the public key from `PRIVATE_KEY_FILE` with `ssh-keygen -y -P "" -f`, verifies the
+adjacent `.pub` file matches it, and refuses unless `HOSTKEYS_FILE` is valid and lists exactly
+`NODE` with that exact key and no other node with it.
 
 Standard library only (so it runs on a live ISO with no third-party packages). Fails closed on any
-read error, malformed line, empty file, duplicate node, shared fingerprint, or non-Ed25519 key.
+read error, malformed line, empty file, duplicate node, shared fingerprint, non-Ed25519 key, or
+key-pair mismatch.
 """
 import argparse
 import base64
@@ -24,6 +29,7 @@ import hashlib
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -43,6 +49,7 @@ NODE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 FINGERPRINT_B64_RE = re.compile(r"[A-Za-z0-9+/]{43}")
 MAX_BYTES = 256 * 1024
 MAX_PUBKEY_BYTES = 4096
+MAX_PRIVKEY_BYTES = 16 * 1024
 _NON_ED25519_PREFIXES = ("ssh-rsa", "ecdsa-", "sk-")
 _NON_ED25519_MARKERS = ("(RSA)", "(ECDSA)", "(DSA)")
 
@@ -76,12 +83,57 @@ def host_key(raw_hex):
     return "%s %s" % (KEY_TYPE, base64.b64encode(blob).decode("ascii"))
 
 
-def fingerprint_from_pub(line):
-    """Return 'SHA256:<43-char-base64>' for a canonical ssh-ed25519 public key line."""
-    raw = raw_host_key(line)
-    blob = base64.b64decode(host_key(raw).split()[1])
+def _fingerprint_from_raw(raw_hex):
+    """Return 'SHA256:<43-char-base64>' for a 64-hex Ed25519 public key."""
+    blob = base64.b64decode(host_key(raw_hex).split()[1])
     digest = hashlib.sha256(blob).digest()
     return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def fingerprint_from_pub(line):
+    """Return 'SHA256:<43-char-base64>' for a canonical ssh-ed25519 public key line."""
+    return _fingerprint_from_raw(raw_host_key(line))
+
+
+def _parse_pub_file(pubkey_path):
+    """Read a single-line canonical ssh-ed25519 .pub file, returning (raw_hex, fingerprint)."""
+    pub_text = _read_regular(pubkey_path, MAX_PUBKEY_BYTES, "public key file")
+    stripped = pub_text[:-1] if pub_text.endswith("\n") else pub_text
+    require(bool(stripped) and "\n" not in stripped and "\r" not in stripped and "\0" not in stripped,
+            "public key file %s must contain exactly one non-empty line" % pubkey_path)
+    raw = raw_host_key(stripped)
+    return raw, _fingerprint_from_raw(raw)
+
+
+def derive_pub_from_private(private_key_path):
+    """Derive the Ed25519 fingerprint from private_key_path and verify its adjacent .pub file."""
+    priv_text = _read_regular(private_key_path, MAX_PRIVKEY_BYTES, "private key file")
+    require(bool(priv_text), "private key file %s is empty" % private_key_path)
+    try:
+        proc = subprocess.run(
+            ["ssh-keygen", "-y", "-P", "", "-f", os.path.abspath(private_key_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused("cannot run ssh-keygen on private key file %s: %s" % (private_key_path, exc)) from None
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip()
+        suffix = ": %s" % detail if detail else ""
+        raise Refused("private key file %s is not a readable unencrypted private key%s" % (private_key_path, suffix))
+    derived_text = proc.stdout
+    derived = derived_text[:-1] if derived_text.endswith("\n") else derived_text
+    require(bool(derived) and "\n" not in derived and "\r" not in derived and "\0" not in derived,
+            "ssh-keygen output for %s must be a single non-empty line" % private_key_path)
+    derived_raw = raw_host_key(derived)
+    derived_fp = _fingerprint_from_raw(derived_raw)
+    pub_path = os.fspath(private_key_path) + ".pub"
+    pub_raw, _ = _parse_pub_file(pub_path)
+    require(pub_raw == derived_raw,
+            "public key file %s does not match private key %s" % (pub_path, private_key_path))
+    return derived_fp
 
 
 def _validate_node(node, context):
@@ -161,6 +213,29 @@ def check_file(path):
     return parse_text(_read_regular(path, MAX_BYTES, "host-key file"))
 
 
+def check_node_key(path, node, private_key_path):
+    """Verify path is valid and lists exactly node with the key from private_key_path."""
+    _validate_node(node, "node")
+    entries = check_file(path)
+    fp = derive_pub_from_private(private_key_path)
+    by_node = dict(entries)
+    by_fp = {f: n for n, f in entries}
+    if node not in by_node:
+        if fp in by_fp:
+            raise Refused("SSH host key fingerprint %s is already used by %s (cannot install for %s; not listed in %s)"
+                          % (fp, by_fp[fp], node, path))
+        raise Refused("node %s is not listed in %s" % (node, path))
+    if by_node[node] != fp:
+        if fp in by_fp:
+            raise Refused("SSH host key fingerprint %s for %s is already used by %s (expected %s for %s)"
+                          % (fp, node, by_fp[fp], by_node[node], node))
+        raise Refused("SSH host key fingerprint %s for %s does not match %s (expected %s)"
+                      % (fp, node, path, by_node[node]))
+    require(by_fp.get(fp) == node,
+            "SSH host key fingerprint %s is not uniquely assigned to %s in %s" % (fp, node, path))
+    return entries, fp
+
+
 def _write_atomic(path, text):
     """Write text to a temp file in the same directory and rename over path."""
     target = os.path.abspath(path)
@@ -184,11 +259,7 @@ def _write_atomic(path, text):
 def add_entry(path, node, pubkey_path):
     """Compute fingerprint from pubkey_path and append '<node> <fp>' if unique."""
     _validate_node(node, "node")
-    pub_text = _read_regular(pubkey_path, MAX_PUBKEY_BYTES, "public key file")
-    stripped = pub_text[:-1] if pub_text.endswith("\n") else pub_text
-    require(bool(stripped) and "\n" not in stripped and "\r" not in stripped and "\0" not in stripped,
-            "public key file %s must contain exactly one non-empty line" % pubkey_path)
-    fp = fingerprint_from_pub(stripped)
+    _, fp = _parse_pub_file(pubkey_path)
     entries = check_file(path) if os.path.lexists(path) else []
     existing_nodes = {n for n, _ in entries}
     existing_fps = {f: n for n, f in entries}
@@ -205,8 +276,10 @@ def add_entry(path, node, pubkey_path):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="command", required=True)
-    check_cmd = sub.add_parser("check", help="verify a staging host-key file")
+    check_cmd = sub.add_parser("check", help="verify a node's SSH host key pair against a staging host-key file")
     check_cmd.add_argument("file", help="operator-maintained staging host-key file")
+    check_cmd.add_argument("node", help="node name (lowercase letters, digits, hyphens)")
+    check_cmd.add_argument("private_key_file", help="path to the node's unencrypted ssh-ed25519 private key file")
     add_cmd = sub.add_parser("add", help="add a node's Ed25519 SSH host key fingerprint")
     add_cmd.add_argument("file", help="operator-maintained staging host-key file")
     add_cmd.add_argument("node", help="node name (lowercase letters, digits, hyphens)")
@@ -214,8 +287,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         if args.command == "check":
-            entries = check_file(args.file)
-            print("staging_hostkeys: %s: %d unique node(s) OK" % (args.file, len(entries)))
+            entries, fp = check_node_key(args.file, args.node, args.private_key_file)
+            print("staging_hostkeys: %s: %s %s OK (%d unique node(s))" % (args.file, args.node, fp, len(entries)))
         else:
             fp = add_entry(args.file, args.node, args.pubkey_file)
             print("staging_hostkeys: added %s %s to %s" % (args.node, fp, args.file))

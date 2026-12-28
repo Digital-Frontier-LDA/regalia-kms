@@ -352,13 +352,13 @@ check, on the live system:
 
 ```sh
 ls /sys/firmware/efi                # must exist: install-host.sh:457-458 refuses a non-UEFI live medium
-for t in sfdisk wipefs losetup blockdev cryptsetup veritysetup mkfs.ext4 mkfs.vfat dd python3 lsblk blkid udevadm efibootmgr git; do command -v "$t" >/dev/null || echo "MISSING: $t"; done
+for t in sfdisk wipefs losetup blockdev cryptsetup veritysetup mkfs.ext4 mkfs.vfat dd python3 lsblk blkid udevadm efibootmgr git ssh-keygen; do command -v "$t" >/dev/null || echo "MISSING: $t"; done
 lsblk -o NAME,SERIAL,SIZE,MODEL
 ```
 
 The second line is the installer's own tool check (`install-host.sh:141`) plus `efibootmgr`, which its
-firmware-entry step needs after the disk is written (`bootnext.py:52`), and `git`, which 2.3 and 2.4 run on
-the checkout, on this live ISO. Known gap: a live ISO may lack
+firmware-entry step needs after the disk is written (`bootnext.py:52`), `git`, which 2.3 and 2.4 run on
+the checkout, and `ssh-keygen`, which 2.5 runs to check the host key pair, on this live ISO. Known gap: a live ISO may lack
 `mkfs.vfat` (dosfstools) — if it is missing, STOP here and either install dosfstools into the live system's
 RAM from the pinned snapshot (verifying the .deb against the signed index) or use a
 live ISO that carries it. If the host's clock is far off, set the live system's clock to the current UTC
@@ -458,11 +458,13 @@ KMS_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="reg
 SHIP_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="regalia-audit-ship"{print $3}')"
 ```
 
-before installing the host key pair, check the operator's staging host-key file (no two staging nodes may
-share an SSH host key, so a duplicate pair is refused before it reaches `/var`):
+immediately before installing the host key pair, check the pair about to be installed against the operator's
+staging host-key file (it derives the public key from the private key with `ssh-keygen -y -P "" -f`, verifies
+the adjacent `.pub` matches it, and refuses unless the file is valid and lists `<node>` with that exact key
+and no other node with it; if it refuses, STOP and do not install the pair onto `/var`):
 
 ```sh
-python3 -Es deploy/baremetal/staging_hostkeys.py check <staging-hostkeys-file>
+python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key
 ```
 
 then write, under `/mnt/lib/`, the files of section 1.6 at their /var names:
@@ -494,7 +496,7 @@ KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:445; the rules
 sheet's own choice. Correct a wrong owner or mode here (`chown`, `chmod`) and list again; then
 `umount /mnt && cryptsetup close regalia-var`.
 *Expected:* exactly the staged files, each with the owner, group and mode above.
-*Duration:* 15 min. *STOP:* staging_hostkeys.py check refuses the host-key file, a missing or extra file, or an owner, group or mode that still differs — do not boot the
+*Duration:* 15 min. *STOP:* `staging_hostkeys.py check` refuses the host-key file or the key pair (do not install the pair onto `/var`), a missing or extra file, or an owner, group or mode that still differs — do not boot the
 host on it; the LUKS volume will not open with the passphrase (wrong disk or wrong volume —
 stop; do not retry passphrases at the console).
 
@@ -993,7 +995,7 @@ writer (1.6: composed from `config/daemon.example.json` and the e2e's configurat
 `etc-inventory.txt`, so tty1 is read-only and the staging sshd is the interactive path); the per-host content
 of the networkd file and the sshd drop-in (1.6: per-host, not in the repository); and the standard-tool steps,
 which are the operating system's, not this repository's: `journalctl --directory` (3.8), `nft` (1.6),
-`ssh-keygen` (1.6), the two Python lines of 1.8, `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
+`ssh-keygen` (1.6, 2.5), the two Python lines of 1.8, `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
 tools), `tpm2_pcrread` (3.7), `date -u -s` (2.2).
 
 ## 5. After enrolment: etcd, the operational state and the first lease
