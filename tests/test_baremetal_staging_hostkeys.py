@@ -443,9 +443,22 @@ class StagingHostKeysTest(unittest.TestCase):
         start = sheet.index("\n**2.5 Stage")
         end = sheet.index("\n**2.6 First boot", start + 1)
         step = sheet[start:end]
-        cmd = "staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key"
-        self.assertIn(cmd, step)
-        self.assertLess(step.index(cmd), step.index("regalia-staging/ssh/ssh_host_ed25519_key"))
+        direct_cmd = "staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key"
+        copy_priv = "install -m 0600 <per-host>/ssh_host_ed25519_key <key copy>"
+        copy_pub = "install -m 0644 <per-host>/ssh_host_ed25519_key.pub <key copy>.pub"
+        copy_cmd = "staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <key copy>"
+        install_line = "regalia-staging/ssh/ssh_host_ed25519_key"
+        for expected in (direct_cmd, copy_priv, copy_pub, copy_cmd):
+            self.assertIn(expected, step)
+        self.assertLess(step.index(copy_priv), step.index(copy_cmd))
+        self.assertLess(step.index(copy_pub), step.index(copy_cmd))
+        self.assertLess(step.index(direct_cmd), step.index(install_line))
+        self.assertLess(step.index(copy_cmd), step.index(install_line))
+        after_removable = " ".join(step[step.index("removable media"):step.index(install_line)].split())
+        self.assertIn("same copied pair", after_removable)
+        self.assertIn("<key copy>", after_removable)
+        self.assertIn("<key copy>.pub", after_removable)
+        self.assertIn("/mnt/lib/", after_removable)
         stop = step[step.index("*STOP:*"):]
         self.assertIn("staging_hostkeys.py check", stop)
         self.assertIn("do not install the pair", stop.lower())
