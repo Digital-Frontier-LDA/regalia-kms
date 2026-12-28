@@ -368,6 +368,8 @@ def add_entry(path, node, pubkey_path, new=False):
             raise Refused("SSH host key fingerprint %s is already used by %s (cannot also assign to %s)"
                           % (fp, existing_fps[fp], node))
         text = "".join("%s %s\n" % (n, f) for n, f in entries + [(node, fp)])
+        require(len(text.encode("utf-8")) <= MAX_BYTES,
+                "host-key file %s would exceed %d bytes" % (path, MAX_BYTES))
         try:
             _write_atomic(target, text, mode=mode)
         except DurabilityUnconfirmed as exc:

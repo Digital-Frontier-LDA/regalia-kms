@@ -548,6 +548,44 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertIn("exceeds", err)
         self.assertFalse(os.path.exists(target))
 
+    def test_add_refuses_completed_file_exceeding_size_limit(self):
+        lines = []
+        for i in range(3276):
+            node = "n%027d" % i
+            blob = BLOB_PREFIX + i.to_bytes(32, "big")
+            fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+            lines.append("%s %s\n" % (node, fp))
+        body = "".join(lines).encode("utf-8")
+        self.assertEqual(len(body), staging_hostkeys.MAX_BYTES - 64)
+        near_limit = self.write("near-limit.txt", body)
+
+        rc, _, err = run_cli("add", near_limit, "a" * 13, self.pub2_path)
+        self.assertEqual(rc, 1)
+        self.assertIn("exceed", err)
+        with open(near_limit, "rb") as f:
+            self.assertEqual(f.read(), body)
+        self.assert_no_temp_files()
+
+        rc, _, err = run_cli("add", near_limit, "a" * 12, self.pub2_path)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(os.path.getsize(near_limit), staging_hostkeys.MAX_BYTES)
+        rc, _, err = self.run_check(near_limit, "a" * 12, self.priv2, self.pub2)
+        self.assertEqual(rc, 0, err)
+
+        rc, _, err = run_cli("add", near_limit, "cedar", self.pub3_path)
+        self.assertEqual(rc, 1)
+        self.assertIn("exceed", err)
+        self.assertEqual(os.path.getsize(near_limit), staging_hostkeys.MAX_BYTES)
+        self.assert_no_temp_files()
+
+        new_target = os.path.join(self.d, "new-over-limit.txt")
+        with mock.patch.object(staging_hostkeys, "MAX_BYTES", 50):
+            rc, _, err = run_cli("add", "--new", new_target, "alder", self.pub1_path)
+        self.assertEqual(rc, 1)
+        self.assertIn("exceed", err)
+        self.assertFalse(os.path.exists(new_target))
+        self.assert_no_temp_files()
+
     def test_staging_run_1_6_requires_new_for_first_node_and_stop_on_refusal(self):
         with open(STAGING_RUN, "r", encoding="utf-8") as f:
             sheet = f.read()
