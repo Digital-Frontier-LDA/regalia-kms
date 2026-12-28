@@ -21,7 +21,8 @@ adjacent `.pub` file matches it, and refuses unless `HOSTKEYS_FILE` is valid and
 
 Standard library only (so it runs on a live ISO with no third-party packages). Fails closed on any
 read error, malformed line, empty file, duplicate node, shared fingerprint, non-Ed25519 key, or
-key-pair mismatch.
+key-pair mismatch. The host-key file and its directory (and the key files and theirs) must be the
+operator's own, not writable by others, and the lock guards only cooperating runs of this tool.
 """
 import argparse
 import base64
