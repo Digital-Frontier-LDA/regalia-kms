@@ -117,11 +117,12 @@ def _parse_pub_file(pubkey_path):
 
 def derive_pub_from_private(private_key_path):
     """Derive the Ed25519 fingerprint from private_key_path and verify its adjacent .pub file."""
+    private_key_path = _resolve_target(private_key_path, "private key file")
     priv_text = _read_regular(private_key_path, MAX_PRIVKEY_BYTES, "private key file")
     require(bool(priv_text), "private key file %s is empty" % private_key_path)
     try:
         proc = subprocess.run(
-            ["ssh-keygen", "-y", "-P", "", "-f", os.path.abspath(private_key_path)],
+            ["ssh-keygen", "-y", "-P", "", "-f", private_key_path],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=30,
@@ -146,7 +147,7 @@ def derive_pub_from_private(private_key_path):
             "ssh-keygen output for %s must be a single non-empty line" % private_key_path)
     derived_raw = raw_host_key(derived)
     derived_fp = _fingerprint_from_raw(derived_raw)
-    pub_path = os.fspath(private_key_path) + ".pub"
+    pub_path = private_key_path + ".pub"
     pub_raw, _ = _parse_pub_file(pub_path)
     require(pub_raw == derived_raw,
             "public key file %s does not match private key %s" % (pub_path, private_key_path))
@@ -285,27 +286,27 @@ def check_node_key(path, node, private_key_path):
     return entries, fp
 
 
-def _resolve_target(path):
-    """Resolve parent directories once and keep the final entry unfollowed so add hits one target."""
+def _resolve_target(path, label="host-key file"):
+    """Resolve parent directories once and keep the final entry unfollowed so callers hit one target."""
     raw = os.fspath(path)
     require(isinstance(raw, str) and bool(raw) and "\0" not in raw,
-            "invalid host-key file path %r" % (path,))
+            "invalid %s path %r" % (label, path))
     if raw.endswith(os.sep) or (os.altsep and raw.endswith(os.altsep)) or os.path.basename(raw) in ("", ".", ".."):
-        raise Refused("host-key file %s is not a regular file" % path)
+        raise Refused("%s %s is not a regular file" % (label, path))
     parent, name = os.path.split(raw)
     parent_dir = parent if parent else "."
     try:
         pst = os.stat(parent_dir)
     except OSError as exc:
-        raise Refused("cannot stat directory for host-key file %s: %s" % (path, exc)) from None
-    require(stat.S_ISDIR(pst.st_mode), "parent of host-key file %s is not a directory" % path)
+        raise Refused("cannot stat directory for %s %s: %s" % (label, path, exc)) from None
+    require(stat.S_ISDIR(pst.st_mode), "parent of %s %s is not a directory" % (label, path))
     real_parent = os.path.realpath(parent_dir)
     try:
         rpst = os.stat(real_parent)
     except OSError as exc:
-        raise Refused("cannot stat directory for host-key file %s: %s" % (path, exc)) from None
+        raise Refused("cannot stat directory for %s %s: %s" % (label, path, exc)) from None
     require(stat.S_ISDIR(rpst.st_mode) and os.path.samestat(pst, rpst),
-            "directory for host-key file %s changed during resolution" % path)
+            "directory for %s %s changed during resolution" % (label, path))
     return os.path.join(real_parent, name)
 
 
