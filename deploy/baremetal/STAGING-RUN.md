@@ -183,10 +183,13 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   command]**, then check the pair the way the host will: `ssh-keygen -y -P "" -f
   ~/staging-build/ssh_host_ed25519_key` equals `~/staging-build/ssh_host_ed25519_key.pub`'s algorithm and
   blob. Add the node's key to the operator's staging host-key file outside the checkout (no two staging
-  nodes may share an SSH host key). Pass `--new` only when creating the file for the first staging node:
-  `python3 -Es deploy/baremetal/staging_hostkeys.py add --new ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
-  For every later staging node, omit `--new` so a missing or mistyped file is refused instead of started fresh:
-  `python3 -Es deploy/baremetal/staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
+  nodes may share an SSH host key); section 1.5 left the shell in `~/staging-build/staging-artifacts`, so
+  return to the checkout root first (`cd <the checkout at the recorded commit>`) so the script path resolves.
+  Pass `--new` only when creating the file for the first staging node:
+  `cd <the checkout at the recorded commit> && python3 -Es deploy/baremetal/staging_hostkeys.py add --new ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
+  For every later staging node, return to the checkout root (`cd <the checkout at the recorded commit>`) so
+  the script path resolves, and omit `--new` so a missing or mistyped file is refused instead of started fresh:
+  `cd <the checkout at the recorded commit> && python3 -Es deploy/baremetal/staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
   If `add` or `check` refuses, STOP and do not install the pair.
   The file `~/staging-build/staging-hostkeys.txt` lives outside the checkout (`~/staging-build/` on the build
   machine, or beside the checkout on the laptop) and travels with the per-host files to the live ISO where
