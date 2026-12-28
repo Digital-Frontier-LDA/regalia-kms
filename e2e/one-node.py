@@ -24,8 +24,9 @@ GitHub-hosted runner, or on a throwaway host whose /etc/machine-id is in REGALIA
      (enrol.enrol_etcd) writes the four files, etcd.conf.yml last, and the shipped regalia-etcd.service starts on them; a daemon
      outside etcd's client group still gets no lease. Then the daemon as shipped: a's admission holds a lease a issued itself, in
      mode single; the daemon is ready, signs (the signature verifies under the token's key), returns the same signature on an
-     identical retry (200), refuses the same nonce with different bytes (409), and still refuses it after a restart (the spend
-     is state, on disk, not memory). THE PROOF OF ORIGIN, each its own check:
+     identical retry (200) with one release record and no second sign or journal spend, refuses the same nonce with different
+     bytes (409) with the same counters unchanged, and still refuses it after a restart (the spend is state, on disk, not memory).
+     THE PROOF OF ORIGIN, each its own check:
      what applied.json and session-key.json say is held to the live daemon and to etcd, and the peer files to the journal
   4  a refused survivor authorization (dx7.3): the owner's tool refuses to make one for the single-node chain, by name; one
      made by hand is refused by survivor.verify_authorization; admission refuses recovery when the lease runs out, then
@@ -498,6 +499,31 @@ class Daemon:
         except (OSError, ValueError):
             pass
         return False
+
+    def _jsonl(self, path):
+        with path.open("rb") as source:
+            return [json.loads(line) for line in source if line.strip()]
+
+    def sign_journal_counts(self, nonce):
+        """Counts from the daemon's audit and policy-state journals for sign operations and `nonce`."""
+        audit_events = self._jsonl(self.state / "audit.jsonl")
+        policy_events = self._jsonl(self.state / "policy-state.jsonl")
+        return {
+            "authorized": sum(1 for e in audit_events if isinstance(e, dict) and e.get("operation") == "sign"
+                              and e.get("decision") == "allow" and e.get("outcome") == "authorized"),
+            "success": sum(1 for e in audit_events if isinstance(e, dict) and e.get("operation") == "sign"
+                           and e.get("decision") == "allow" and e.get("outcome") == "success"),
+            "release": sum(1 for e in audit_events if isinstance(e, dict) and e.get("operation") == "sign"
+                           and e.get("decision") == "allow" and e.get("outcome") == "release"),
+            "spends": sum(1 for e in policy_events if isinstance(e, dict) and isinstance(e.get("reservation"), dict)),
+            "nonce_spends": sum(1 for e in policy_events if isinstance(e, dict) and isinstance(e.get("reservation"), dict)
+                                and e["reservation"].get("nonce") == nonce),
+        }
+
+    def audit_events_for(self, request_id):
+        """All audit.jsonl events recorded for `request_id`."""
+        return [e for e in self._jsonl(self.state / "audit.jsonl")
+                if isinstance(e, dict) and e.get("request_id") == request_id]
 
     def log(self, limit=1500):
         try:
@@ -1203,19 +1229,43 @@ def scenario(cluster, kms, etcd):
     proof_of_origin(cluster, kms, etcd)
     message = b"one node signs"
     other_message = b"one node signs another message"
+    nonce = "e2e1-nonce-" + os.urandom(12).hex()
+    req1, req2, req3, req4 = (str(uuid.uuid4()) for _ in range(4))
     expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=240)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    status, answer, nonce = kms.sign(message, expires=expires)
+    counts0 = kms.sign_journal_counts(nonce)
+    status, answer, _ = kms.sign(message, nonce, expires=expires, request_id=req1)
     sig1 = kms.signature_bytes(answer)
-    ok(status == 200 and kms.verifies(message, answer), "a sign request is served, and the signature verifies under the token's key",
-       "%s %s" % (status, answer))
-    again, answer2, _ = kms.sign(message, nonce, expires=expires)
+    counts1 = kms.sign_journal_counts(nonce)
+    req1_events = kms.audit_events_for(req1)
+    req1_auth = [e for e in req1_events if e.get("operation") == "sign" and e.get("decision") == "allow" and e.get("outcome") == "authorized"]
+    req1_ok = [e for e in req1_events if e.get("operation") == "sign" and e.get("decision") == "allow" and e.get("outcome") == "success"]
+    ok(status == 200 and kms.verifies(message, answer)
+       and counts1 == {"authorized": counts0["authorized"] + 1, "success": counts0["success"] + 1,
+                       "release": counts0["release"], "spends": counts0["spends"] + 1, "nonce_spends": 1}
+       and len(req1_auth) == 1 and len(req1_ok) == 1,
+       "a sign request is served, verifies under the token's key, and records one authorized, one success and one spend",
+       {"status": status, "answer": answer, "counts0": counts0, "counts1": counts1, "req1_events": req1_events})
+    again, answer2, _ = kms.sign(message, nonce, expires=expires, request_id=req2)
     sig2 = kms.signature_bytes(answer2)
-    ok(again == 200 and sig1 is not None and len(sig1) == 64 and sig2 == sig1 and kms.verifies(message, answer2),
-       "an identical retry returns 200 with the same signature bytes, and it verifies over the message",
-       "%s %s" % (again, answer2))
-    changed, answer_changed, _ = kms.sign(other_message, nonce, expires=expires)
-    ok(changed == 409, "the same nonce with a different message is refused (409): the spend is held",
-       "%s %s" % (changed, answer_changed))
+    counts2 = kms.sign_journal_counts(nonce)
+    req2_events = kms.audit_events_for(req2)
+    req2_release = [e for e in req2_events if e.get("operation") == "sign" and e.get("decision") == "allow" and e.get("outcome") == "release"
+                    and isinstance(e.get("detail"), dict) and e["detail"].get("original_request_id") == req1
+                    and bool(req1_auth) and e["detail"].get("authorized_sequence") == req1_auth[0].get("sequence")]
+    ok(again == 200 and sig1 is not None and len(sig1) == 64 and sig2 == sig1 and kms.verifies(message, answer2)
+       and counts2 == {"authorized": counts1["authorized"], "success": counts1["success"],
+                       "release": counts1["release"] + 1, "spends": counts1["spends"], "nonce_spends": 1}
+       and len(req2_release) == 1,
+       "an identical retry returns 200 with the same signature bytes, verified, and records one release with no second sign or spend",
+       {"status": again, "answer": answer2, "counts1": counts1, "counts2": counts2, "req2_events": req2_events})
+    changed, answer_changed, _ = kms.sign(other_message, nonce, expires=expires, request_id=req3)
+    counts3 = kms.sign_journal_counts(nonce)
+    req3_events = kms.audit_events_for(req3)
+    req3_replay = [e for e in req3_events if e.get("operation") == "sign" and e.get("decision") == "deny"
+                   and e.get("outcome") == "policy-REPLAY:replay"]
+    ok(changed == 409 and counts3 == counts2 and len(req3_replay) == 1,
+       "the same nonce with a different message is refused (409) with no new sign or spend and one replay denial",
+       {"status": changed, "answer": answer_changed, "counts2": counts2, "counts3": counts3, "req3_events": req3_events})
     first_key = state_file(lease.SESSION_KEY_PATH) or {}
     kms.stop_daemon()
     left = [path for path in (lease.APPLIED_PATH, lease.SESSION_KEY_PATH) if os.path.exists(path)]
@@ -1226,10 +1276,15 @@ def scenario(cluster, kms, etcd):
     ok(second_key.get("session_key") not in (None, first_key.get("session_key"))
        and second_key.get("daemon_started") == admission.process_started_ms(main_pid(KMS_UNIT)),
        "the restarted daemon published a new session key, of its own start", {"first": first_key, "second": second_key})
-    restarted, answer3, _ = kms.sign(other_message, nonce)
-    ok(back == 200 and restarted == 409,
-       "after a daemon restart the spent nonce with a different message is still refused (409): the spend is state",
-       "%s %s %s | %s" % (back, restarted, answer3, kms.log()))
+    restarted, answer3, _ = kms.sign(other_message, nonce, request_id=req4)
+    counts4 = kms.sign_journal_counts(nonce)
+    req4_events = kms.audit_events_for(req4)
+    req4_replay = [e for e in req4_events if e.get("operation") == "sign" and e.get("decision") == "deny"
+                   and e.get("outcome") == "policy-REPLAY:replay"]
+    ok(back == 200 and restarted == 409 and counts4 == counts2 and len(req4_replay) == 1,
+       "after a daemon restart the spent nonce with a different message is still refused (409) with counters unchanged: the spend is state",
+       {"back": back, "status": restarted, "answer": answer3, "counts2": counts2, "counts4": counts4,
+        "req4_events": req4_events, "log": kms.log()})
 
     header("4  a refused survivor authorization")
     tip = cluster.manifest
