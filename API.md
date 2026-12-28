@@ -228,8 +228,10 @@ recorded (when no success was recorded, a stored result can still be released th
 acknowledged release record). Until an unacknowledged original success is confirmed, the identical
 retry returns `RESULT_NOT_YET_ACKNOWLEDGED` (or another retryable 503 if a release dependency is
 unavailable). If the epochs changed or the entry expired, the identical retry returns non-retryable
-`DENIED`, and the result is not recovered. `CONFLICT` means no result is held for this exact
-request; a new nonce is a new request and may repeat the operation.
+`DENIED`, and the result is not recovered. `CONFLICT` means no result for this exact request was
+found when the store was checked. It does not prove none will be stored: the original operation
+may still be in flight, and its write can finish after a timeout, so a later identical retry may
+still recover it. A new nonce is a new request and may repeat the operation.
 
 **An approval-gated request is pinned to one node** (#432). Its approvals name the node that signs
 (`context.signer`, the binding's seventh record), so retrying it on another node after a failover

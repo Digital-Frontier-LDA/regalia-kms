@@ -515,7 +515,7 @@ epoch and its state epoch equal the live ones; a standing entry or created marke
 Void tooling and a production caller for expired-result collection remain unbuilt. With site fencing
 on, a lease renewal comes at least every 10 minutes with a higher epoch, so a client must ask again
 at once after a lost answer (after a renewal only the operator's manual sequence re-anchor above is
-left); without fencing, only a restore or take-over ends it.
+left); without fencing, the entry's expiry, a restore or a take-over ends it.
 
 ## Hardware qualification command
 
