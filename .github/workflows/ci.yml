@@ -1135,13 +1135,14 @@ jobs:
   # rootfs-reproducible and checks that rootfs_sha256 matches before uploading. Whoever writes
   # the uploaded archive to a stick must compare its sha256 against the sha256 printed in this
   # job's log.
+  # Runs only on a push to main (not on pull requests, and outside ci-gate), so the public TEST artifact comes from main.
   test-rootfs-image:
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: rootfs-reproducible
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     container:
-      image: debian:trixie@sha256:DIGEST-TO-FILL
+      image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
       options: --privileged
     env:
       REGALIA_SNAPSHOT: "20261023T210712Z"
@@ -1440,7 +1441,7 @@ jobs:
   # satisfy it; marking the pull request ready runs everything, and then it can pass.
   ci-gate:
     if: ${{ always() }}
-    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, test-rootfs-image, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
+    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -1451,7 +1452,7 @@ jobs:
         run: |
           bad="$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")"
           n="$(jq 'length' <<<"$NEEDS")"
-          [ "$n" -eq 19 ] || { echo "::error::ci-gate sees $n jobs, not 19"; exit 1; }
+          [ "$n" -eq 18 ] || { echo "::error::ci-gate sees $n jobs, not 18"; exit 1; }
           if [ -n "$bad" ]; then
             { echo "### ci-gate: not every job succeeded"; while read -r line; do echo "- $line"; done <<<"$bad"; } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::not every job succeeded:"; echo "$bad"
