@@ -783,6 +783,7 @@
               "INVALID_OPERATION",
               "BACKEND_UNAVAILABLE",
               "DEPENDENCY_UNAVAILABLE",
+              "RESULT_NOT_YET_ACKNOWLEDGED",
               "RESOURCE_EXHAUSTED",
               "CANCELED",
               "DEADLINE_EXCEEDED",

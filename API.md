@@ -204,6 +204,7 @@ the caller knows what it chose.
 | `RESOURCE_EXHAUSTED` | 429 | yes | quota or concurrency limit |
 | `BACKEND_UNAVAILABLE` | 503 | yes | the assigned token is absent or failing |
 | `DEPENDENCY_UNAVAILABLE` | 503 | yes | policy state, audit or another required dependency |
+| `RESULT_NOT_YET_ACKNOWLEDGED` | 503 | yes | the stored result exists but its release is not yet confirmed off-host; retry |
 | `DEADLINE_EXCEEDED` | 504 | yes | the operation did not finish within the daemon's time limit |
 | `CANCELED` | 504 | no | the operation was abandoned, for example because the caller went away |
 | `INTERNAL` | 500 | no | a fault the caller cannot act on |
