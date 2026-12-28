@@ -1181,3 +1181,18 @@ func (state *FileState) InspectResultStoreKey(key string) (ResultStoreEvidence, 
 		Marker:      markerDoc.Marker,
 	}, nil
 }
+
+// HasReservation reports whether a reservation matching key has been committed
+// in this policy state journal.
+func (state *FileState) HasReservation(key ResultStoreMarker) (bool, error) {
+	if state == nil {
+		return false, errors.New("policy state unavailable")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.closed || state.failed {
+		return false, errors.New("policy state unavailable")
+	}
+	_, exists := state.reservationStateEpochs[reservationKeyFromMarker(key)]
+	return exists, nil
+}

@@ -140,6 +140,10 @@ type releaseResultStore interface {
 	PrepareRelease(context.Context, policy.ResultStoreMarker) (policy.ResultStoreEntry, error)
 }
 
+type reservationLookup interface {
+	HasReservation(policy.ResultStoreMarker) (bool, error)
+}
+
 type releaseAuditLookup interface {
 	AuthorizationConfirmed(context.Context, uint64, string, string, string, string, string, string) (bool, error)
 	SuccessStatusForAuthorization(context.Context, uint64, string) (bool, bool, error)
@@ -249,6 +253,15 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		return api.Result{}, false, nil
 	}
 	matchKey := releaseMatchKey(request, policyRequest, contentType)
+	if lookup, ok := coordinator.resultStore.(reservationLookup); ok {
+		reserved, err := lookup.HasReservation(matchKey)
+		if err != nil {
+			return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
+		if !reserved {
+			return api.Result{}, false, nil
+		}
+	}
 	resultKey := policy.ResultStoreKey(matchKey)
 	entry, err := store.ReadResultStoreEntry(policy.ResultStoreEntry{ResultStoreMarker: matchKey})
 	defer zero(entry.Result)

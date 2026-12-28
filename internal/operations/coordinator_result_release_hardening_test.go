@@ -224,6 +224,10 @@ type trackedReadStore struct {
 	err   error
 }
 
+func (s *trackedReadStore) HasReservation(policy.ResultStoreMarker) (bool, error) {
+	return true, nil
+}
+
 func (s *trackedReadStore) ReadResultStoreEntry(policy.ResultStoreEntry) (policy.ResultStoreEntry, error) {
 	return s.entry, s.err
 }
