@@ -136,17 +136,12 @@ func TestGateRefusesFIFOAndSymlinkWithoutBlockingAndReadsRegularLease(t *testing
 	if err := syscall.Mkfifo(leasePath, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan bool, 1)
-	go func() { done <- gate.Ready(context.Background()) }()
-	timer := time.NewTimer(2 * time.Second)
-	defer timer.Stop()
-	select {
-	case ready := <-done:
-		if ready {
-			t.Fatal("gate accepted a FIFO as a fencing lease")
-		}
-	case <-timer.C:
+	ready, blocked := readyWithin(t, leasePath, func() bool { return gate.Ready(context.Background()) })
+	if blocked {
 		t.Fatal("gate.Ready blocked on a FIFO at the lease path")
+	}
+	if ready {
+		t.Fatal("gate accepted a FIFO as a fencing lease")
 	}
 
 	if err := os.Remove(leasePath); err != nil {
