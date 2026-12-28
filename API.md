@@ -222,10 +222,12 @@ retrying something that cannot change.
 **Retry the identical request first.** Once policy has allowed a request its nonce is consumed, even
 if the result was indeterminate (`POLICY.md`). After `BACKEND_UNAVAILABLE`, `DEADLINE_EXCEEDED` or
 `RESULT_NOT_YET_ACKNOWLEDGED`, re-send the identical request (same nonce, payload and expiry): if a
-result is held, its epochs still match and it has not expired, the stored result comes back. If the
-epochs changed or the entry expired, the identical retry returns non-retryable `DENIED`, and the
-result is not recovered. `CONFLICT` means no result is held for this exact request; a new nonce is
-a new request and may repeat the operation.
+result is held, its epochs still match and it has not expired, the stored result comes back only
+once its original success is acknowledged and every release check passes; until then the identical
+retry can keep returning `RESULT_NOT_YET_ACKNOWLEDGED` (or another retryable 503 if a release
+dependency is unavailable). If the epochs changed or the entry expired, the identical retry returns
+non-retryable `DENIED`, and the result is not recovered. `CONFLICT` means no result is held for this
+exact request; a new nonce is a new request and may repeat the operation.
 
 **An approval-gated request is pinned to one node** (#432). Its approvals name the node that signs
 (`context.signer`, the binding's seventh record), so retrying it on another node after a failover

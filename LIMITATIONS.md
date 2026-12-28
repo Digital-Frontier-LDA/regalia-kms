@@ -770,9 +770,9 @@ Still missing for the whole profile:
   legacy markers without `state` are read as `created` and never voidable), surviving refusals and restarts.
   The operations whose result is the secret (`release-secret`, `unwrap`, `key-agreement`) write no entry and no
   marker on any path — the store refuses them by name; an empty result writes neither; a failed write refuses the
-  operation (a retryable 503) with the result zeroed and no "success": a known marker failure records nothing, an
-  ambiguous one may leave the marker alone, a known entry failure leaves the marker standing without removing it,
-  and an ambiguous one leaves the marker beside the entry that may stand. The write is a conditional commit on the
+  operation (a retryable 503) with the result zeroed and no "success": a known initial `pending`-marker write failure
+  records nothing (an ambiguous one may leave it alone); a known entry failure leaves `pending` standing (an ambiguous
+  one beside an entry that may stand); a failed `created`-marker rewrite leaves the entry standing (`internal/policy/result_store.go:402-404`). The write is a conditional commit on the
   reservation's state record: under the state's lock it re-checks that no void stands, so a late write from a timed-out
   sign (the executor's goroutine outlives its timeout, `internal/executor/executor.go:63-84`) cannot land beside a
   committed void. What remains unbuilt: a journal void event and void tooling (`FileState.VoidPendingResult` in
