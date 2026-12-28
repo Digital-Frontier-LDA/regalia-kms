@@ -465,6 +465,20 @@ func run() error {
 		// answers when an operator asks, and between asks nothing else is watching.
 		recorder.StartVerifier(ctx, audit.DefaultVerifyInterval)
 
+		stateEpochSource := stateEpochSourceFor(admissionGate)
+		if stateEpochSource != nil && policyEngine != nil {
+			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
+			// engine captures it at the read immediately before the reservation's
+			// commit, beside the fencing epoch, from this source — never read at the
+			// store's write, where a lease that lapsed mid-run would stamp zero and
+			// one that renewed would stamp the new epoch, both at the wrong moment
+			// for an entry that records the facts of the commit. The source reads
+			// the same lease facts the state gate judges — leaseFacts, the gate's
+			// own Check — and an unadmitted status carries no lease state: zero,
+			// the way a node without operational state stamps.
+			policyEngine.SetStateEpochSource(stateEpochSource)
+		}
+		serving.stateEpoch = stateEpochSource
 		coordinator, coordErr = newCoordinator(serving, rbacPolicy, keyRegistry, policyEngine, recorder, hardware,
 			purposePolicyDigest, approverKeys, auditSink != nil)
 		if coordErr != nil {
@@ -484,21 +498,6 @@ func run() error {
 			}
 			coordinator.SetResultStore(policyState)
 		}
-		stateEpochSource := stateEpochSourceFor(admissionGate)
-		if stateEpochSource != nil && policyEngine != nil {
-			// THE ENTRY'S STATE EPOCH IS THE RESERVATION'S, NOT THE WRITE'S: the policy
-			// engine captures it at the read immediately before the reservation's
-			// commit, beside the fencing epoch, from this source — never read at the
-			// store's write, where a lease that lapsed mid-run would stamp zero and
-			// one that renewed would stamp the new epoch, both at the wrong moment
-			// for an entry that records the facts of the commit. The source reads
-			// the same lease facts the state gate judges — leaseFacts, the gate's
-			// own Check — and an unadmitted status carries no lease state: zero,
-			// the way a node without operational state stamps.
-			policyEngine.SetStateEpochSource(stateEpochSource)
-		}
-		releaseStandby, releaseEpochs := releaseLeaseFor(standby, stateEpochSource)
-		coordinator.SetReleaseLease(releaseStandby, releaseEpochs)
 		coordinator.SetNodeID(settings.NodeID) // the one signer approvals are verified for (#432 G3)
 		slog.Info("KMS hardware backend ready", "module", settings.PKCS11ModulePath)
 	}
@@ -1101,7 +1100,7 @@ func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snaps
 		if gate == nil {
 			return servingPath{runner: base}, nil // the admission is nil itself, not a nil gate in an interface
 		}
-		return servingPath{runner: base, admission: gate}, nil
+		return servingPath{runner: base, admission: gate, stateEpoch: stateEpochSourceFor(gate)}, nil
 	}
 	if gate == nil {
 		return servingPath{}, errors.New("the operational state needs runtime admission: the lease that names its revision is admission's")
@@ -1121,7 +1120,7 @@ func gateOnState(gate *admission.Gate, cache interface{ Snapshot() opstate.Snaps
 		return servingPath{}, err
 	}
 	joined := stateAdmission{Gate: gate, state: state}
-	return servingPath{runner: admission.NewRunner(joined, base), admission: joined}, nil
+	return servingPath{runner: admission.NewRunner(joined, base), admission: joined, stateEpoch: stateEpochSourceFor(gate)}, nil
 }
 
 // tokenConfigured reports whether the daemon gets a cryptographic backend, and with it a
