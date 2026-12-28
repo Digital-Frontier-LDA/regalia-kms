@@ -113,6 +113,9 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	if err := gate.reconcileJournalLocked(); err != nil {
+		return false
+	}
 	lease, err := readLease(gate.leasePath)
 	if err != nil || lease.Site != gate.site || lease.RegistryDigest != gate.registryDigest || lease.Epoch < gate.maxEpoch {
 		return false
@@ -134,6 +137,32 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 		gate.maxEpoch, gate.lastHash = lease.Epoch, hash
 	}
 	return true
+}
+
+// reconcileJournalLocked re-verifies the epoch journal and aligns the gate's
+// in-memory high-water mark with it. Every evaluation starts here, so every
+// decision — including the refusal of a lease below the high-water mark —
+// rests on the verified journal rather than on memory alone. An ambiguous
+// append (the record written, the sync failed) leaves the journal ahead of
+// memory; without this re-read the gate would keep refusing leases the
+// journal already carries, or worse, serve a stale lease below an epoch it
+// has already recorded. A journal that verifies ahead of memory is adopted:
+// its records are this gate's own, written under the same lock. A journal
+// that cannot be read, or that verifies behind memory, refuses: the gate
+// would then be claiming an epoch it cannot prove.
+func (gate *Gate) reconcileJournalLocked() error {
+	durable, head, err := verifyEpochJournal(gate.statePath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) || gate.maxEpoch != 0 {
+			return err
+		}
+		durable, head = 0, genesisHash
+	}
+	if durable < gate.maxEpoch {
+		return errors.New("fencing journal behind in-memory epoch")
+	}
+	gate.maxEpoch, gate.lastHash = durable, head
+	return nil
 }
 
 func readLease(path string) (leaseDocument, error) {
@@ -201,15 +230,34 @@ func appendEpoch(path, previous string, epoch uint64) (string, error) {
 	record.Hash = epochHash(record)
 	encoded, _ := json.Marshal(record)
 	encoded = append(encoded, '\n')
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	// Open the way readLease does: non-blocking and refusing symlinks. This
+	// open runs while the gate lock is held, so a FIFO at the journal path
+	// must not be able to block it, and a symlink must not be able to
+	// redirect the record somewhere the gate does not verify. O_CREAT lets
+	// the first grant create the journal; O_NOFOLLOW and the fstat below
+	// decide what it is.
+	descriptor, err := unix.Open(path, unix.O_WRONLY|unix.O_APPEND|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CREAT, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("open fencing journal: %w", err)
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+	var stat unix.Stat_t
+	if err := unix.Fstat(descriptor, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o077 != 0 {
+		_ = unix.Close(descriptor)
 		return "", errors.New("unsafe fencing journal")
 	}
+	flags, err := unix.FcntlInt(uintptr(descriptor), unix.F_GETFL, 0)
+	if err != nil {
+		_ = unix.Close(descriptor)
+		return "", fmt.Errorf("fencing journal flags: %w", err)
+	}
+	if flags&unix.O_NONBLOCK != 0 {
+		if err := unix.FcntlInt(uintptr(descriptor), unix.F_SETFL, flags&^unix.O_NONBLOCK); err != nil {
+			_ = unix.Close(descriptor)
+			return "", fmt.Errorf("fencing journal flags: %w", err)
+		}
+	}
+	file := os.NewFile(uintptr(descriptor), path)
+	defer file.Close()
 	if _, err := file.Write(encoded); err != nil {
 		return "", errors.New("append fencing journal")
 	}
@@ -220,15 +268,21 @@ func appendEpoch(path, previous string, epoch uint64) (string, error) {
 }
 
 func verifyEpochJournal(path string) (uint64, string, error) {
-	file, err := os.Open(path)
+	// The same open as the lease: non-blocking and refusing symlinks, so a
+	// FIFO or link planted at the journal path refuses instead of wedging
+	// the callers — Open, VerifyEpochs and the gate's per-evaluation
+	// reconcile all run this while the gate lock is held.
+	descriptor, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, "", err
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+	var stat unix.Stat_t
+	if err := unix.Fstat(descriptor, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o077 != 0 {
+		_ = unix.Close(descriptor)
 		return 0, "", errors.New("unsafe fencing journal")
 	}
+	file := os.NewFile(uintptr(descriptor), path)
+	defer file.Close()
 	// THE HASH CANNOT SEE A FIELD THE STRUCT DOES NOT HAVE. epochHash marshals the PARSED
 	// record, so a field added to the file by anyone who can edit it is dropped at Decode and
 	// never reaches the chain — the record still verifies and the extra content rides along
