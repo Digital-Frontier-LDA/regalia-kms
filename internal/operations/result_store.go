@@ -612,11 +612,9 @@ func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
 			authorized.Purpose != event.Purpose || authorized.Operation != event.Operation {
 			return fmt.Errorf("release event %d does not match authorized event %d", event.Sequence, ref.AuthorizedSequence)
 		}
-		if len(authorized.Detail) > 0 {
-			var authDetail authorizedAuditDetail
-			if json.Unmarshal(authorized.Detail, &authDetail) == nil && authDetail.ResultKey != "" && authDetail.ResultKey != ref.ResultKey {
-				return fmt.Errorf("release event %d result key does not match authorized event %d", event.Sequence, ref.AuthorizedSequence)
-			}
+		var authDetail authorizedAuditDetail
+		if len(authorized.Detail) == 0 || json.Unmarshal(authorized.Detail, &authDetail) != nil || authDetail.ResultKey != ref.ResultKey {
+			return fmt.Errorf("release event %d authorized event %d lacks matching result key binding", event.Sequence, ref.AuthorizedSequence)
 		}
 		hasSuccess := false
 		for _, prior := range events {
@@ -626,12 +624,10 @@ func VerifyReleaseTrail(events []audit.Event, state *policy.FileState) error {
 			if prior.Decision == "allow" && prior.Outcome == "success" &&
 				prior.RequestID == ref.OriginalRequestID &&
 				prior.Principal == event.Principal && prior.ObjectID == event.ObjectID &&
-				prior.Operation == event.Operation {
-				if len(prior.Detail) > 0 {
-					var succDetail successAuditDetail
-					if json.Unmarshal(prior.Detail, &succDetail) == nil && succDetail.AuthorizedSequence > 0 && succDetail.AuthorizedSequence != ref.AuthorizedSequence {
-						continue
-					}
+				prior.Purpose == event.Purpose && prior.Operation == event.Operation {
+				var succDetail successAuditDetail
+				if len(prior.Detail) == 0 || json.Unmarshal(prior.Detail, &succDetail) != nil || succDetail.AuthorizedSequence != ref.AuthorizedSequence {
+					continue
 				}
 				hasSuccess = true
 				break

@@ -732,3 +732,162 @@ func TestReleaseFinalChecksHandleCancellationWithoutPoisoningGates(t *testing.T)
 		}
 	})
 }
+
+func TestVerifyReleaseTrailRequiresExplicitAuthorizationBinding(t *testing.T) {
+	newTrail := func(t *testing.T) (*releaseDrill, []audit.Event, string) {
+		t.Helper()
+		d := newReleaseDrill(t, "cosmos")
+		d.execute(t)
+		events := d.events(t)
+		if len(events) != 2 || events[0].Outcome != "authorized" || events[1].Outcome != "success" {
+			t.Fatalf("unexpected original events = %#v", events)
+		}
+		key := d.resultKey(t)
+		ref, err := json.Marshal(releaseReference{
+			OriginalRequestID:  d.original.RequestID,
+			AuthorizedSequence: events[0].Sequence,
+			ResultKey:          key,
+			NoSuccessRecorded:  false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := events[0]
+		if err := d.recorder.Recorder.Record(t.Context(), audit.Draft{
+			Timestamp:      d.now,
+			RequestID:      retryID,
+			Decision:       "allow",
+			Outcome:        "release",
+			Detail:         ref,
+			Principal:      first.Principal,
+			ObjectID:       first.ObjectID,
+			Purpose:        first.Purpose,
+			Operation:      first.Operation,
+			DeviceID:       first.DeviceID,
+			RegistryDigest: first.RegistryDigest,
+			PolicyDigest:   first.PolicyDigest,
+			RBACDigest:     first.RBACDigest,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		return d, d.events(t), key
+	}
+
+	removeStoreFiles := func(t *testing.T, d *releaseDrill, key string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(d.results, key)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(d.results, key+".created")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("valid explicit bindings with store absent", func(t *testing.T) {
+		d, events, key := newTrail(t)
+		removeStoreFiles(t, d, key)
+		if err := VerifyReleaseTrail(events, d.store.FileState); err != nil {
+			t.Fatalf("VerifyReleaseTrail rejected valid explicit bindings: %v", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		absent bool
+		mutate func([]audit.Event)
+	}{
+		{
+			name:   "missing authorized detail",
+			mutate: func(events []audit.Event) { events[0].Detail = nil },
+		},
+		{
+			name:   "undecodable authorized detail",
+			mutate: func(events []audit.Event) { events[0].Detail = json.RawMessage(`{"result_key":123}`) },
+		},
+		{
+			name:   "empty authorized result_key",
+			mutate: func(events []audit.Event) { events[0].Detail = json.RawMessage(`{}`) },
+		},
+		{
+			name:   "missing success detail when store absent",
+			absent: true,
+			mutate: func(events []audit.Event) { events[1].Detail = nil },
+		},
+		{
+			name:   "undecodable success detail when store absent",
+			absent: true,
+			mutate: func(events []audit.Event) { events[1].Detail = json.RawMessage(`{"authorized_sequence":"bad"}`) },
+		},
+		{
+			name:   "zero authorized_sequence in success detail when store absent",
+			absent: true,
+			mutate: func(events []audit.Event) { events[1].Detail = json.RawMessage(`{"authorized_sequence":0}`) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, events, key := newTrail(t)
+			if tc.absent {
+				removeStoreFiles(t, d, key)
+			}
+			tc.mutate(events)
+			if err := VerifyReleaseTrail(events, d.store.FileState); err == nil {
+				t.Fatalf("VerifyReleaseTrail accepted %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("reused request ID cannot supply unbound or other reservation success when store absent", func(t *testing.T) {
+		d := newReleaseDrill(t, "sign")
+		d.execute(t)
+
+		req2 := d.original
+		req2.Context.Nonce = "nonce_0000000000000002"
+		match2 := d.match
+		match2.Nonce = req2.Context.Nonce
+		if _, err := d.Execute(t.Context(), req2); err != nil {
+			t.Fatalf("second execute failed: %v", err)
+		}
+
+		events := d.events(t)
+		if len(events) != 4 || events[0].Outcome != "authorized" || events[1].Outcome != "success" ||
+			events[2].Outcome != "authorized" || events[3].Outcome != "success" ||
+			events[0].RequestID != req2.RequestID || events[2].RequestID != req2.RequestID {
+			t.Fatalf("unexpected events = %#v", events)
+		}
+		key2 := policy.ResultStoreKey(match2.ResultStoreMarker)
+		ref, err := json.Marshal(releaseReference{
+			OriginalRequestID:  req2.RequestID,
+			AuthorizedSequence: events[2].Sequence,
+			ResultKey:          key2,
+			NoSuccessRecorded:  false,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth2 := events[2]
+		if err := d.recorder.Recorder.Record(t.Context(), audit.Draft{
+			Timestamp:      d.now,
+			RequestID:      retryID,
+			Decision:       "allow",
+			Outcome:        "release",
+			Detail:         ref,
+			Principal:      auth2.Principal,
+			ObjectID:       auth2.ObjectID,
+			Purpose:        auth2.Purpose,
+			Operation:      auth2.Operation,
+			DeviceID:       auth2.DeviceID,
+			RegistryDigest: auth2.RegistryDigest,
+			PolicyDigest:   auth2.PolicyDigest,
+			RBACDigest:     auth2.RBACDigest,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		events = d.events(t)
+		// Drop reservation 2's success binding while leaving reservation 1's bound success with the same RequestID.
+		events[3].Detail = nil
+		removeStoreFiles(t, d, key2)
+		if err := VerifyReleaseTrail(events, d.store.FileState); err == nil {
+			t.Fatal("VerifyReleaseTrail accepted unbound success for reused request ID when store is absent")
+		}
+	})
+}
