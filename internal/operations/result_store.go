@@ -531,11 +531,14 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	// budget: on the budget it returns the write's own refusal (the trail's
 	// "store-write-failed", the caller's retryable 503, the result zeroed with
 	// the refusal) and never delivers; the goroutine still finishes, releases
-	// the lock, zeroes the copy it owned, and its result drops into the
-	// buffered channel, where no one reads it. A write that completes after
-	// the caller gave up is the design's ambiguous outcome: the entry may
-	// stand beside a refused operation, and the void's guard and the trail
-	// read the files, not the answer.
+	// the lock, zeroes the copy it owned before sending its outcome, and its
+	// result drops into the buffered channel, where no one reads it. Zeroing
+	// before the channel send ensures the caller receives the outcome only
+	// after the private clone is cleared, so no subsequent refusal or audit
+	// record can run while that clone still holds result bytes. A write that
+	// completes after the caller gave up is the design's ambiguous outcome: the
+	// entry may stand beside a refused operation, and the void's guard and the
+	// trail read the files, not the answer.
 	//
 	// ONE DEADLINE, FIXED BEFORE THE WRITE STARTS, judges both outcomes: the
 	// timer bounds the wait, and a success that arrives at or after the
@@ -548,8 +551,9 @@ func (coordinator *Coordinator) storeVerifiedResult(ctx context.Context, request
 	writeCtx := context.WithoutCancel(ctx)
 	result := make(chan error, 1)
 	go func() {
-		defer zero(entry.Result)
-		result <- persistVerifiedResult(writeCtx, coordinator.resultStore, entry)
+		err := persistVerifiedResult(writeCtx, coordinator.resultStore, entry)
+		zero(entry.Result)
+		result <- err
 	}()
 	beforeResultStoreWait()
 	select {

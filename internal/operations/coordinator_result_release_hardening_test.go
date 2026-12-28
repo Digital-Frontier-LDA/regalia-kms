@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/admission"
 	api "github.com/Digital-Frontier-LDA/regalia-kms/internal/api"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/fencing"
@@ -1023,4 +1024,36 @@ func TestFinalReadinessRefusalZeroesOutputBeforeRecordingAudit(t *testing.T) {
 			t.Fatalf("sawRefusal = %t wasZeroed = %t, want prepared result already zeroed when request-cancelled is recorded", sawRefusal, wasZeroed)
 		}
 	})
+}
+
+func TestStoreWriteZeroesPrivateCloneBeforeSignalingCompletion(t *testing.T) {
+	d := newReleaseDrill(t, "sign")
+	gate := &scriptedAdmission{answers: []bool{true, true, true, true, false}}
+	d.RequireAdmission(gate)
+	d.runner = admission.NewRunner(gate, directRunner{})
+
+	var clone []byte
+	originalPersist := persistVerifiedResult
+	t.Cleanup(func() { persistVerifiedResult = originalPersist })
+	persistVerifiedResult = func(_ context.Context, _ ResultStore, entry policy.ResultStoreEntry) error {
+		clone = entry.Result
+		return nil
+	}
+
+	var sawRefusal, wasZeroed bool
+	d.audit = &observingReleaseAudit{
+		releaseAudit: d.recorder,
+		onRecord: func(draft audit.Draft) {
+			if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
+				sawRefusal = true
+				wasZeroed = len(clone) > 0 && bytesAreZero(clone)
+			}
+		},
+	}
+
+	result, err := d.Execute(context.Background(), d.original)
+	wantNotAdmitted(t, result, err)
+	if !sawRefusal || !wasZeroed {
+		t.Fatalf("sawRefusal = %t wasZeroed = %t, want store-write private clone already zeroed when not-admitted is recorded", sawRefusal, wasZeroed)
+	}
 }
