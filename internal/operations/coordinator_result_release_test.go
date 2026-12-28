@@ -372,7 +372,7 @@ func (d *releaseDrill) wantDelivery(t *testing.T, entry policy.ResultStoreEntry)
 }
 
 // Coordinator.Execute must stop before FileState.PrepareRelease while the P9
-// gate is closed. Renewing the lease at the same epochs makes the retry safe.
+// gate is closed. Recovering the runtime gate at the same epochs makes the retry safe.
 func TestAClosedGateLeavesTheStoredSignatureUntouchedUntilTheLeaseIsRenewed(t *testing.T) {
 	d := newReleaseDrill(t, "cosmos")
 	d.recorder.after = func(outcome string) {
@@ -645,8 +645,9 @@ func TestReleaseRequiresARecorderThatCanIdentifyTheOriginalSuccess(t *testing.T)
 }
 
 // Coordinator.SetReleaseLease supplies the live Standby.Ready and the two
-// current epochs to Coordinator.Execute for a retry outside the fenced runner.
-func TestLeaseRenewalPermitsReleaseOnlyAtBothOriginalEpochs(t *testing.T) {
+// current epochs to Coordinator.Execute. A stored result is released only
+// while both stored epochs equal the live ones; either differing refuses it.
+func TestReleaseRefusedWhenEitherEpochDiffers(t *testing.T) {
 	t.Run("unfenced", func(t *testing.T) {
 		d := newReleaseDrill(t, "cosmos")
 		d.fence, d.stateEpoch = 0, 0
@@ -659,35 +660,15 @@ func TestLeaseRenewalPermitsReleaseOnlyAtBothOriginalEpochs(t *testing.T) {
 		d.SetReleaseLease(nil, nil)
 		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
 	})
-	for _, loss := range []string{"gate", "standby"} {
-		t.Run("loss during audit/"+loss, func(t *testing.T) {
-			d := newReleaseDrill(t, "cosmos")
-			d.execute(t)
-			d.recorder.after = func(outcome string) {
-				if outcome == "release" {
-					if loss == "gate" {
-						d.gate.ready = false
-					} else {
-						d.standby.ready = false
-					}
-				}
-			}
-			result, err := d.reask(t, d.retry)
-			wantNotAdmitted(t, result, err)
-			events := d.events(t)
-			if len(events) < 3 || events[2].Outcome != "release" {
-				t.Fatal("the lease must lapse after the release append")
-			}
-		})
-	}
 	for _, epoch := range []string{"fencing", "state"} {
-		t.Run(epoch, func(t *testing.T) {
+		t.Run(epoch+" epoch differs", func(t *testing.T) {
 			d := newReleaseDrill(t, "cosmos")
 			entry := d.execute(t)
 			d.standby.ready = false
 			d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
 			d.standby.ready = true
 			d.wantDelivery(t, entry)
+			d.retry.RequestID = "018f0000-0000-7000-8000-000000000003"
 			if epoch == "fencing" {
 				d.fence++
 			} else {
@@ -695,6 +676,54 @@ func TestLeaseRenewalPermitsReleaseOnlyAtBothOriginalEpochs(t *testing.T) {
 			}
 			for range 2 {
 				d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+			}
+		})
+	}
+}
+
+// Coordinator.Execute re-checks the admission gate, Standby, and both epochs
+// after the release record is acknowledged off-host and directly before bytes
+// leave. Any flip during that audit wait refuses delivery with no bytes out.
+func TestReleaseRefusedWhenReadinessOrEpochChangesDuringReleaseAudit(t *testing.T) {
+	for _, loss := range []string{"standby", "gate", "fencing epoch", "state epoch"} {
+		t.Run(loss, func(t *testing.T) {
+			d := newReleaseDrill(t, "cosmos")
+			d.execute(t)
+			d.recorder.after = func(outcome string) {
+				if outcome != "release" {
+					return
+				}
+				d.recorder.after = nil
+				switch loss {
+				case "standby":
+					d.standby.ready = false
+				case "gate":
+					d.gate.ready = false
+				case "fencing epoch":
+					d.fence++
+				case "state epoch":
+					d.stateEpoch++
+				}
+			}
+			result, err := d.reask(t, d.retry)
+			switch loss {
+			case "standby", "gate":
+				wantNotAdmitted(t, result, err)
+			default:
+				var f *api.Failure
+				if !errors.As(err, &f) || f.Status != http.StatusForbidden || f.Code != "DENIED" || f.Retryable || len(result.Data) != 0 {
+					t.Fatalf("retry returned %d bytes, failure = %#v, want non-retryable 403 DENIED", len(result.Data), f)
+				}
+			}
+			events := d.events(t)
+			committed := d.collector.committed()
+			if len(events) < 3 || events[2].Outcome != "release" || len(committed) <= 2 || committed[2].Hash != events[2].Hash {
+				t.Fatalf("the change must happen after the release record is confirmed off-host, events = %#v", events)
+			}
+			if loss == "fencing epoch" || loss == "state epoch" {
+				next := d.retry
+				next.RequestID = "018f0000-0000-7000-8000-000000000003"
+				d.wantRefusal(t, next, http.StatusForbidden, "DENIED")
 			}
 		})
 	}

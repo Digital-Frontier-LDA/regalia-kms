@@ -547,3 +547,114 @@ func TestLiveExpiryCannotInterleaveWithTheResultWrite(t *testing.T) {
 		t.Fatal("expiry removed the writer's marker")
 	}
 }
+
+func (d *releaseDisk) reserve(t *testing.T) {
+	t.Helper()
+	err := d.Reserve(t.Context(), Reservation{
+		PolicyID:      d.entry.PolicyID,
+		ObjectID:      d.entry.ObjectID,
+		Epoch:         d.entry.FencingEpoch,
+		StateEpoch:    d.entry.StateEpoch,
+		Principal:     d.entry.Principal,
+		Nonce:         d.entry.Nonce,
+		UTCDate:       d.entry.ExpiresAt.UTC().Format(utcDateLayout),
+		Amounts:       map[string]uint64{"ureg": 1},
+		DailyCaps:     map[string]uint64{"ureg": 100},
+		Sequence:      d.entry.Sequence,
+		SequenceKey:   "akashnet-2:7",
+		Purpose:       d.entry.Purpose,
+		Environment:   d.entry.Environment,
+		PayloadSHA256: d.entry.PayloadSHA256,
+		ExpiresAt:     d.entry.ExpiresAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (d *releaseDisk) reopen(t *testing.T) {
+	t.Helper()
+	path := d.FileState.path
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenFileState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	d.FileState = reopened
+}
+
+// FileState.VoidPendingResult permits voiding a pending-only leftover only
+// when the reservation's state epoch matches the live one. A restore from a
+// copy taken between the pending marker and the entry shows the same picture
+// after a signature has gone out.
+func TestPendingOnlyVoidRequiresLiveStateEpoch(t *testing.T) {
+	t.Run("refused after state epoch change", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.reserve(t)
+		d.pendingAlone(t)
+		d.reopen(t)
+		for _, live := range []int64{d.entry.StateEpoch + 1, d.entry.StateEpoch - 1} {
+			if err := d.VoidPendingResult(t.Context(), d.entry.ResultStoreMarker, live); !errors.Is(err, ErrResultVoidRefused) {
+				t.Fatalf("void at live state epoch %d = %v, want ErrResultVoidRefused", live, err)
+			}
+			d.wantRow(t, "pending", false)
+		}
+	})
+	t.Run("permitted at live state epoch", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.reserve(t)
+		d.pendingAlone(t)
+		d.reopen(t)
+		if err := d.VoidPendingResult(t.Context(), d.entry.ResultStoreMarker, d.entry.StateEpoch); err != nil {
+			t.Fatalf("void at live state epoch failed: %v", err)
+		}
+		if !d.mu.TryLock() {
+			t.Fatal("void retained the store lock")
+		}
+		d.mu.Unlock()
+		d.wantRow(t, "", false)
+	})
+	t.Run("no marker and no entry", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.reserve(t)
+		if err := d.VoidPendingResult(t.Context(), d.entry.ResultStoreMarker, d.entry.StateEpoch); err != nil {
+			t.Fatalf("void with no marker and no entry failed: %v", err)
+		}
+		d.wantRow(t, "", false)
+	})
+}
+
+// FileState.VoidPendingResult never voids a standing entry or a created
+// marker, whether the state epoch matches the live one or has moved.
+func TestStandingEntryOrCreatedMarkerIsNeverVoided(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		setup  func(*testing.T, *releaseDisk)
+		marker string
+		entry  bool
+	}{
+		{"pending with entry", func(t *testing.T, d *releaseDisk) { d.ambiguous(t, "pending") }, "pending", true},
+		{"created with entry", func(t *testing.T, d *releaseDisk) { d.store(t) }, "created", true},
+		{"created marker after collection", func(t *testing.T, d *releaseDisk) {
+			d.store(t)
+			d.collect(t, d.entry.ExpiresAt.Add(24*time.Hour))
+		}, "created", false},
+		{"unmarked entry", func(t *testing.T, d *releaseDisk) { d.entryAlone(t) }, "", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			d := newReleaseDisk(t)
+			d.reserve(t)
+			row.setup(t, d)
+			d.wantRow(t, row.marker, row.entry)
+			for _, live := range []int64{d.entry.StateEpoch, d.entry.StateEpoch + 1} {
+				if err := d.VoidPendingResult(t.Context(), d.entry.ResultStoreMarker, live); !errors.Is(err, ErrResultVoidRefused) {
+					t.Fatalf("void of %s at live state epoch %d = %v, want ErrResultVoidRefused", row.name, live, err)
+				}
+				d.wantRow(t, row.marker, row.entry)
+			}
+		})
+	}
+}

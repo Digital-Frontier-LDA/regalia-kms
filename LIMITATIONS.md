@@ -790,7 +790,10 @@ Still missing for the whole profile:
   stable host filesystem layout: a mount over the state directory or another view of it is outside it; moving
   `.results` during a run can hide earlier writes; each start opens the configured directory anew, so moving it
   between starts can hide earlier entries or stop the start; the high-water sidecar uses its name;
-- an entry whose epochs no longer match the live lease has, today, no release and no void;
+- stored-result release requires both the fencing epoch and the state epoch to match the live lease, and a standing
+  entry or created marker is never voided: with site fencing on, a lease renewal comes at least every 10 minutes with
+  a higher epoch, so a client must ask again at once after a lost answer (after a renewal only the operator's manual
+  sequence re-anchor is left); without fencing, only a restore or a take-over ends it;
 - activation in the running system: nothing issues or enforces one yet (see "Activation by quorum" above).
 
 Each row marked degraded or not supported has a status entry below the table.

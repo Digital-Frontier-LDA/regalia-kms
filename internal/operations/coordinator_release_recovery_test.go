@@ -268,3 +268,21 @@ func TestAnAmbiguousEntrySurvivesReleaseAndRestartThroughExecute(t *testing.T) {
 	d.retry.RequestID = "018f0000-0000-7000-8000-000000000003"
 	d.wantDelivery(t, entry)
 }
+
+// Coordinator.Execute must refuse a no-success standing entry once either its
+// fencing epoch or its state epoch no longer equals the live one.
+func TestNoSuccessEntryCannotReleaseAfterEitherEpochChanges(t *testing.T) {
+	for _, epoch := range []string{"fencing", "state"} {
+		t.Run(epoch, func(t *testing.T) {
+			d := newReleaseDrill(t, "cosmos")
+			d.withhold(t, "P4")
+			d.collector.setUnreachable(false)
+			if epoch == "fencing" {
+				d.fence++
+			} else {
+				d.stateEpoch++
+			}
+			d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+		})
+	}
+}
