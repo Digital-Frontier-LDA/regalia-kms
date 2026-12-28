@@ -908,18 +908,19 @@ func stateEpochReaderFor(gate *admission.Gate) func(context.Context) (int64, boo
 }
 
 // stateEpochSourceFor reads the serving lease's operational-state epoch, or 0
-// when unadmitted. Returns nil when runtime admission is not configured.
+// when unadmitted, using the ordinary audited Check so admission transitions
+// during policy reservation are recorded. Returns nil when runtime admission
+// is not configured.
 func stateEpochSourceFor(gate *admission.Gate) func(context.Context) int64 {
-	reader := stateEpochReaderFor(gate)
-	if reader == nil {
+	if gate == nil {
 		return nil
 	}
 	return func(ctx context.Context) int64 {
-		epoch, admitted := reader(ctx)
-		if !admitted {
+		facts := leaseFacts(gate.Check(ctx))
+		if !facts.Admitted {
 			return 0
 		}
-		return epoch
+		return facts.StateEpoch
 	}
 }
 

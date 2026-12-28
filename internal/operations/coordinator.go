@@ -747,9 +747,9 @@ type QuietAdmission interface {
 // already-cancelled request before consulting any gate, detaches cancellation
 // with context.WithoutCancel(ctx) when calling admission and leaseGate so a
 // client cancel cannot poison shared gate state, uses QuietAdmission.ReadyQuiet
-// when available so no transition hook audits while output is live, re-checks
-// cancellation after each gate returns true, and zeroes output before recording
-// any refusal.
+// when available so no transition hook audits while output is live, zeroes
+// output before calling the ordinary audited Ready on refusal and recording
+// the denial, and re-checks cancellation after each gate returns true.
 func (coordinator *Coordinator) checkFinalReadiness(ctx context.Context, request api.Request, route registry.Route, started time.Time, approvers []string, leaseGate LeaseHolder, output []byte) error {
 	if ctx.Err() != nil {
 		zero(output)
@@ -757,14 +757,19 @@ func (coordinator *Coordinator) checkFinalReadiness(ctx context.Context, request
 		return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if coordinator.admission != nil {
+		detached := context.WithoutCancel(ctx)
+		quiet, isQuiet := coordinator.admission.(QuietAdmission)
 		var ready bool
-		if quiet, ok := coordinator.admission.(QuietAdmission); ok {
-			ready = quiet.ReadyQuiet(context.WithoutCancel(ctx))
+		if isQuiet {
+			ready = quiet.ReadyQuiet(detached)
 		} else {
-			ready = coordinator.admission.Ready(context.WithoutCancel(ctx))
+			ready = coordinator.admission.Ready(detached)
 		}
 		if !ready {
 			zero(output)
+			if isQuiet {
+				_ = coordinator.admission.Ready(detached)
+			}
 			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, approvers)
 			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}

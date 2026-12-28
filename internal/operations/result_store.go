@@ -279,6 +279,7 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 		zero(entry.Result)
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
 	}
+	zero(entry.Result)
 	if !coordinator.releaseFresh(matchKey.ObjectID, matchKey.Operation, request.Context.ExpiresAt, entry.ExpiresAt) {
 		zero(entry.Result)
 		return api.Result{}, true, failure("DENIED", http.StatusForbidden, false)
@@ -307,6 +308,9 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	}
 	if !liveAdmitted {
 		zero(entry.Result)
+		if coordinator.admission != nil {
+			_ = coordinator.admission.Ready(context.WithoutCancel(ctx))
+		}
 		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, false, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
@@ -410,6 +414,9 @@ func (coordinator *Coordinator) tryReleaseStoredResult(ctx context.Context, requ
 	}
 	if !postAdmitted {
 		zero(prepared.Result)
+		if coordinator.admission != nil {
+			_ = coordinator.admission.Ready(context.WithoutCancel(ctx))
+		}
 		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, true, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
