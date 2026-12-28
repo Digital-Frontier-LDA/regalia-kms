@@ -603,6 +603,36 @@ func TestPendingOnlyVoidRequiresLiveStateEpoch(t *testing.T) {
 			d.wantRow(t, "pending", false)
 		}
 	})
+	// State epoch 0 is a real pre-restore epoch, not "unspecified": even though
+	// zero is omitted when the reservation is serialized, reopening the state
+	// and advancing the live state epoch to 1 at the same fencing epoch must
+	// refuse the pending-only void.
+	t.Run("refused after state epoch zero moves to one", func(t *testing.T) {
+		d := newReleaseDisk(t)
+		d.entry.StateEpoch = 0
+		d.reserve(t)
+		raw, err := os.ReadFile(d.FileState.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte(`"state_epoch"`)) {
+			t.Fatalf("serialized reservation at state epoch 0 should omit state_epoch: %s", raw)
+		}
+		d.pendingAlone(t)
+		d.reopen(t)
+		if err := d.VoidPendingResult(t.Context(), d.entry.ResultStoreMarker, 1); !errors.Is(err, ErrResultVoidRefused) {
+			t.Fatalf("void at live state epoch 1 = %v, want ErrResultVoidRefused", err)
+		}
+		d.wantRow(t, "pending", false)
+		if err := d.VoidPendingResult(t.Context(), d.entry.ResultStoreMarker, 0); err != nil {
+			t.Fatalf("void at live state epoch 0 failed: %v", err)
+		}
+		if !d.mu.TryLock() {
+			t.Fatal("void retained the store lock")
+		}
+		d.mu.Unlock()
+		d.wantRow(t, "", false)
+	})
 	t.Run("permitted at live state epoch", func(t *testing.T) {
 		d := newReleaseDisk(t)
 		d.reserve(t)

@@ -670,6 +670,23 @@ func TestReleaseRefusedWhenEitherEpochDiffers(t *testing.T) {
 			d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
 		}
 	})
+	// State epoch 0 is a real pre-restore epoch, not "unspecified": once the
+	// first restore advances the live state epoch to 1 at the same fencing
+	// epoch, release must be refused before PrepareRelease and the release record.
+	t.Run("zero state epoch differs", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.stateEpoch = 0
+		entry := d.execute(t)
+		if entry.FencingEpoch != 9 || entry.StateEpoch != 0 {
+			t.Fatalf("entry epochs = (%d, %d), want (9, 0)", entry.FencingEpoch, entry.StateEpoch)
+		}
+		d.wantDelivery(t, entry)
+		d.retry.RequestID = "018f0000-0000-7000-8000-000000000003"
+		d.stateEpoch = 1
+		for range 2 {
+			d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+		}
+	})
 	t.Run("lost epoch source", func(t *testing.T) {
 		d := newReleaseDrill(t, "cosmos")
 		d.execute(t)
@@ -758,6 +775,38 @@ func TestReleaseRefusedWhenReadinessOrEpochChangesDuringReleaseAudit(t *testing.
 			}
 		})
 	}
+	// State epoch 0 is a real pre-restore epoch, not "unspecified": moving
+	// the live state epoch from 0 to 1 at the same fencing epoch while the
+	// release record waits for off-host acknowledgement must refuse delivery
+	// with no bytes returned.
+	t.Run("zero state epoch", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		d.stateEpoch = 0
+		entry := d.execute(t)
+		if entry.FencingEpoch != 9 || entry.StateEpoch != 0 {
+			t.Fatalf("entry epochs = (%d, %d), want (9, 0)", entry.FencingEpoch, entry.StateEpoch)
+		}
+		d.recorder.after = func(outcome string) {
+			if outcome != "release" {
+				return
+			}
+			d.recorder.after = nil
+			d.stateEpoch = 1
+		}
+		result, err := d.reask(t, d.retry)
+		var f *api.Failure
+		if !errors.As(err, &f) || f.Status != http.StatusForbidden || f.Code != "DENIED" || f.Retryable || len(result.Data) != 0 {
+			t.Fatalf("retry returned %d bytes, failure = %#v, want non-retryable 403 DENIED", len(result.Data), f)
+		}
+		events := d.events(t)
+		committed := d.collector.committed()
+		if len(events) < 3 || events[2].Outcome != "release" || len(committed) <= 2 || committed[2].Hash != events[2].Hash {
+			t.Fatalf("the change must happen after the release record is confirmed off-host, events = %#v", events)
+		}
+		next := d.retry
+		next.RequestID = "018f0000-0000-7000-8000-000000000003"
+		d.wantRefusal(t, next, http.StatusForbidden, "DENIED")
+	})
 }
 
 // Coordinator.Execute checks freshness on an exact hit before preparation.
