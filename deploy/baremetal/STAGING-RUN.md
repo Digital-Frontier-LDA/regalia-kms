@@ -110,6 +110,7 @@ For a TEST build, derive one the way the QEMU job does (`e2e/unlock-boot-qemu.sh
 
 ```sh
 mkdir -p ~/staging-build   # the build's own files, OUTSIDE the checkout: the builders refuse a dirty tree
+chmod 0700 ~/staging-build
 python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["root_public"]; open(sys.argv[2],"wb").write(json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode())' \
   tests/vectors/highwater-v1.json ~/staging-build/root-key.json
 ```
@@ -174,8 +175,8 @@ files the image gates on (`deploy/baremetal/image/etc-inventory.txt` [per-host],
 [per-host]), staged onto /var in section 2.5. None of them is written by a repository command: **[NOT ON MAIN]**
 there is no staging per-host installer on main (the units' comments refer to one, "stage-perhost",
 `deploy/baremetal/image/staging/sshd-hostkey-check.sh`), so each file is made off-box and carried to the
-host. The files made here go in `~/staging-build/` (section 1.3's directory): `mkdir -p ~/staging-build`
-first where it is missing — a `go build -o` and a shell redirect do not make parent directories.
+host. The files made here go in `~/staging-build/` (section 1.3's directory): `mkdir -p ~/staging-build && chmod 0700 ~/staging-build`
+first (making it where it is missing and restricting an existing directory to the operator) — a `go build -o` and a shell redirect do not make parent directories.
 
 - **The staging SSH host key**, made once off-box, per node, so the operator pins its fingerprint and no
   connection ever trusts a key on first use (`image/staging/sshd-hostkey-check.sh`: sshd never makes one):
