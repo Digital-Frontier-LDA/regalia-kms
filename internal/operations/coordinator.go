@@ -678,21 +678,28 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	// while Execute waited for the collector, and the token may already have signed. The output is discarded,
 	// and the refusal is recorded as the other post-token refusals are: the success record stands, and so does
 	// the reservation the policy spent.
-	if coordinator.admission != nil && !coordinator.admission.Ready(ctx) {
+	// Check cancellation before evaluating either gate and detach cancellation during
+	// the local checks so a client cancel cannot poison shared admission or fencing state.
+	// Re-check cancellation after each check returns true so a cancel during the check
+	// still withholds output.
+	if ctx.Err() != nil {
 		zero(output)
-		coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
+		coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
 		return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
-	if coordinator.fencing != nil {
-		// Refuse an already-cancelled request without evaluating the lease, and detach
-		// cancellation during the local lease file read so a client cancel cannot mark
-		// the shared fencing snapshot not held. Re-check ctx.Err() after Ready returns
-		// true so a cancellation that landed during the read still withholds output.
+	if coordinator.admission != nil {
+		if !coordinator.admission.Ready(context.WithoutCancel(ctx)) {
+			zero(output)
+			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, policyRequest.VerifiedApprovers)
+			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
+		}
 		if ctx.Err() != nil {
 			zero(output)
 			coordinator.recordOrCount(ctx, request, route, "deny", "request-cancelled", started, true, policyRequest.VerifiedApprovers)
 			return api.Result{}, failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 		}
+	}
+	if coordinator.fencing != nil {
 		if !coordinator.fencing.Ready(context.WithoutCancel(ctx)) {
 			zero(output)
 			coordinator.recordOrCount(ctx, request, route, "deny", "fenced", started, true, policyRequest.VerifiedApprovers)

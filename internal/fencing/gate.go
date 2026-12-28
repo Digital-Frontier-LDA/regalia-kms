@@ -15,6 +15,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const maxLeaseBytes = 16 << 10
@@ -135,15 +137,17 @@ func (gate *Gate) evaluateLocked(ctx context.Context) bool {
 }
 
 func readLease(path string) (leaseDocument, error) {
-	file, err := os.Open(path)
+	descriptor, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return leaseDocument{}, err
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 {
+	var stat unix.Stat_t
+	if err := unix.Fstat(descriptor, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o022 != 0 {
+		_ = unix.Close(descriptor)
 		return leaseDocument{}, errors.New("unsafe fencing lease")
 	}
+	file := os.NewFile(uintptr(descriptor), path)
+	defer file.Close()
 	contents, err := io.ReadAll(io.LimitReader(file, maxLeaseBytes+1))
 	if err != nil || len(contents) > maxLeaseBytes {
 		return leaseDocument{}, errors.New("invalid fencing lease")
