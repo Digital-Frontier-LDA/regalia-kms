@@ -735,12 +735,21 @@ func (coordinator *Coordinator) Execute(ctx context.Context, request api.Request
 	return api.Result{OperationID: operationID, ContentType: outputType, Data: output}, nil
 }
 
+// QuietAdmission is an Admission whose readiness can be queried without
+// updating transition state or invoking synchronous transition hooks (such as
+// auditing) while sensitive output bytes are still held.
+type QuietAdmission interface {
+	ReadyQuiet(context.Context) bool
+}
+
 // checkFinalReadiness runs the post-acknowledgement readiness and cancellation
 // checks shared by fresh executions and stored-result releases. It refuses an
 // already-cancelled request before consulting any gate, detaches cancellation
 // with context.WithoutCancel(ctx) when calling admission and leaseGate so a
-// client cancel cannot poison shared gate state, re-checks cancellation after
-// each gate returns true, and zeroes output before recording any refusal.
+// client cancel cannot poison shared gate state, uses QuietAdmission.ReadyQuiet
+// when available so no transition hook audits while output is live, re-checks
+// cancellation after each gate returns true, and zeroes output before recording
+// any refusal.
 func (coordinator *Coordinator) checkFinalReadiness(ctx context.Context, request api.Request, route registry.Route, started time.Time, approvers []string, leaseGate LeaseHolder, output []byte) error {
 	if ctx.Err() != nil {
 		zero(output)
@@ -748,7 +757,13 @@ func (coordinator *Coordinator) checkFinalReadiness(ctx context.Context, request
 		return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)
 	}
 	if coordinator.admission != nil {
-		if !coordinator.admission.Ready(context.WithoutCancel(ctx)) {
+		var ready bool
+		if quiet, ok := coordinator.admission.(QuietAdmission); ok {
+			ready = quiet.ReadyQuiet(context.WithoutCancel(ctx))
+		} else {
+			ready = coordinator.admission.Ready(context.WithoutCancel(ctx))
+		}
+		if !ready {
 			zero(output)
 			coordinator.recordOrCount(ctx, request, route, "deny", "not-admitted", started, true, approvers)
 			return failure("DEPENDENCY_UNAVAILABLE", http.StatusServiceUnavailable, true)

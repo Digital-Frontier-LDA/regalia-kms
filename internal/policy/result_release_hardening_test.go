@@ -470,6 +470,7 @@ func TestLegacyMarkerReadVoidAndCollectionSemantics(t *testing.T) {
 		e1.Nonce = "legacy-collect-1"
 		e2 := releaseEntryFixture()
 		e2.Nonce = "legacy-collect-2"
+		e2.ExpiresAt = e1.ExpiresAt
 		k1 := resultStoreKey(e1.ResultStoreMarker)
 		k2 := resultStoreKey(e2.ResultStoreMarker)
 		legacyEntry, laterEntry := e1, e2

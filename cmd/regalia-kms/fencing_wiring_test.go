@@ -708,6 +708,15 @@ func (a *afterReadyAdmission) Ready(ctx context.Context) bool {
 	return ready
 }
 
+func (a *afterReadyAdmission) ReadyQuiet(ctx context.Context) bool {
+	a.calls++
+	ready := a.servingAdmission.ReadyQuiet(ctx)
+	if a.afterReady != nil {
+		a.afterReady(a.calls, ready)
+	}
+	return ready
+}
+
 type observingAuditRecorder struct {
 	*audit.Recorder
 	onRecord func(audit.Draft)
