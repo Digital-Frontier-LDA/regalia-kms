@@ -411,7 +411,7 @@ func appendEpoch(path, key, previous string, epoch uint64) (string, error) {
 		return "", fmt.Errorf("fencing journal flags: %w", err)
 	}
 	if openFlags&unix.O_NONBLOCK != 0 {
-		if err := unix.FcntlInt(uintptr(descriptor), unix.F_SETFL, openFlags&^unix.O_NONBLOCK); err != nil {
+		if _, err := unix.FcntlInt(uintptr(descriptor), unix.F_SETFL, openFlags&^unix.O_NONBLOCK); err != nil {
 			_ = unix.Close(descriptor)
 			markJournalUnproven(key)
 			return "", fmt.Errorf("fencing journal flags: %w", err)
@@ -488,8 +488,8 @@ func verifyEpochJournal(path string) (uint64, string, error) {
 		return 0, "", errors.New("fencing journal integrity failure")
 	}
 	if size > 0 {
-		var last byte
-		if _, err := file.ReadAt(&last, size-1); err != nil || last != '\n' {
+		last := make([]byte, 1)
+		if _, err := file.ReadAt(last, size-1); err != nil || last[0] != '\n' {
 			return 0, "", errors.New("fencing journal integrity failure")
 		}
 	}
