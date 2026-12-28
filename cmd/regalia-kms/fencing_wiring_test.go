@@ -25,6 +25,7 @@ import (
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/audit"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/config"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/fencing"
+	"github.com/Digital-Frontier-LDA/regalia-kms/internal/operations"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/opstate"
 	"github.com/Digital-Frontier-LDA/regalia-kms/internal/policy"
 )
@@ -751,192 +752,239 @@ func allBytesZero(buf []byte) bool {
 }
 
 func TestReleaseRefusedWhenAdmissionLostBeforeFinalEpochReadAtZeroEpoch(t *testing.T) {
-	baseDir := t.TempDir()
-	if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
-		baseDir = resolved
-	}
-	if err := os.Chmod(baseDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	admissionDir := filepath.Join(baseDir, "admission")
-	stateDir := filepath.Join(baseDir, "state")
-	for _, spec := range []struct {
-		path string
-		mode os.FileMode
+	for _, tc := range []struct {
+		name                   string
+		dropBeforeFinalAdmCall bool
 	}{
-		{admissionDir, 0o755},
-		{stateDir, 0o700},
+		{name: "drop before final epoch read"},
+		{name: "drop before final admission check", dropBeforeFinalAdmCall: true},
 	} {
-		if err := os.Mkdir(spec.path, spec.mode); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(spec.path, spec.mode); err != nil {
-			t.Fatal(err)
-		}
-	}
+		t.Run(tc.name, func(t *testing.T) {
+			baseDir := t.TempDir()
+			if resolved, err := filepath.EvalSymlinks(baseDir); err == nil {
+				baseDir = resolved
+			}
+			if err := os.Chmod(baseDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			admissionDir := filepath.Join(baseDir, "admission")
+			stateDir := filepath.Join(baseDir, "state")
+			for _, spec := range []struct {
+				path string
+				mode os.FileMode
+			}{
+				{admissionDir, 0o755},
+				{stateDir, 0o700},
+			} {
+				if err := os.Mkdir(spec.path, spec.mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(spec.path, spec.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	sessionPath := filepath.Join(admissionDir, "boot-session")
-	admissionPath := filepath.Join(admissionDir, "admission.json")
-	if err := os.WriteFile(sessionPath, []byte(strings.Repeat("5e", 32)+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(sessionPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	admNow, err := admission.Boottime()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bootID, err := admission.KernelBootID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	admissionDoc, err := json.Marshal(map[string]any{
-		"schema":                  admission.Schema,
-		"node_id":                 "a",
-		"session_id":              strings.Repeat("5e", 32),
-		"boot_id":                 bootID,
-		"epoch":                   1,
-		"manifest_digest":         strings.Repeat("d1", 32),
-		"hsm_serials":             "DENK0404144",
-		"lease_issued_at":         "2026-10-06T12:21:00Z",
-		"requested_boottime_ms":   admNow,
-		"cluster_id":              "62ff5b5c1a2e3d4f",
-		"state_epoch":             0,
-		"state_revision":          4800,
-		"session_key":             strings.Repeat("ab", 32),
-		"serve_until_boottime_ms": admNow + 25_000,
-		"mode":                    "lease",
-		"reason":                  "",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(admissionPath, admissionDoc, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(admissionPath, 0o644); err != nil {
-		t.Fatal(err)
-	}
+			sessionPath := filepath.Join(admissionDir, "boot-session")
+			admissionPath := filepath.Join(admissionDir, "admission.json")
+			if err := os.WriteFile(sessionPath, []byte(strings.Repeat("5e", 32)+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(sessionPath, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			admNow, err := admission.Boottime()
+			if err != nil {
+				t.Fatal(err)
+			}
+			bootID, err := admission.KernelBootID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			admissionDoc, err := json.Marshal(map[string]any{
+				"schema":                  admission.Schema,
+				"node_id":                 "a",
+				"session_id":              strings.Repeat("5e", 32),
+				"boot_id":                 bootID,
+				"epoch":                   1,
+				"manifest_digest":         strings.Repeat("d1", 32),
+				"hsm_serials":             "DENK0404144",
+				"lease_issued_at":         "2026-10-06T12:21:00Z",
+				"requested_boottime_ms":   admNow,
+				"cluster_id":              "62ff5b5c1a2e3d4f",
+				"state_epoch":             0,
+				"state_revision":          4800,
+				"session_key":             strings.Repeat("ab", 32),
+				"serve_until_boottime_ms": admNow + 25_000,
+				"mode":                    "lease",
+				"reason":                  "",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(admissionPath, admissionDoc, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(admissionPath, 0o644); err != nil {
+				t.Fatal(err)
+			}
 
-	me := uint32(os.Getuid())
-	admissionGate, err := admission.Open(admission.Options{
-		Path:            admissionPath,
-		NodeID:          "a",
-		SessionPath:     sessionPath,
-		OwnerUID:        me,
-		SessionOwnerUID: me,
-	})
-	if err != nil {
-		t.Fatalf("admission.Open: %v", err)
-	}
+			var coordinator *operations.Coordinator
+			me := uint32(os.Getuid())
+			admissionGate, err := admission.Open(admission.Options{
+				Path:            admissionPath,
+				NodeID:          "a",
+				SessionPath:     sessionPath,
+				OwnerUID:        me,
+				SessionOwnerUID: me,
+				OnTransition: func(status admission.Status) {
+					reportAdmission(context.Background(), "a", status, coordinator)
+				},
+			})
+			if err != nil {
+				t.Fatalf("admission.Open: %v", err)
+			}
 
-	policyState, err := policy.OpenFileState(filepath.Join(stateDir, "policy.journal"))
-	if err != nil {
-		t.Fatalf("OpenFileState: %v", err)
-	}
-	t.Cleanup(func() { _ = policyState.Close() })
-	rule := policy.Policy{
-		ID:              "sops",
-		ObjectID:        "production-sops",
-		Purpose:         "sops-data-key",
-		Environment:     "production",
-		Operation:       "sign",
-		Algorithm:       "rsa2048",
-		ContentTypes:    []string{"application/octet-stream"},
-		MaxPayloadBytes: 10000,
-		MaxFuture:       time.Minute,
-	}
-	policyEngine, err := policy.New([]policy.Policy{rule}, policyState, time.Now)
-	if err != nil {
-		t.Fatalf("policy.New: %v", err)
-	}
-	policyEngine.SetStateEpochSource(stateEpochSourceFor(admissionGate))
+			policyState, err := policy.OpenFileState(filepath.Join(stateDir, "policy.journal"))
+			if err != nil {
+				t.Fatalf("OpenFileState: %v", err)
+			}
+			t.Cleanup(func() { _ = policyState.Close() })
+			rule := policy.Policy{
+				ID:              "sops",
+				ObjectID:        "production-sops",
+				Purpose:         "sops-data-key",
+				Environment:     "production",
+				Operation:       "sign",
+				Algorithm:       "rsa2048",
+				ContentTypes:    []string{"application/octet-stream"},
+				MaxPayloadBytes: 10000,
+				MaxFuture:       time.Minute,
+			}
+			policyEngine, err := policy.New([]policy.Policy{rule}, policyState, time.Now)
+			if err != nil {
+				t.Fatalf("policy.New: %v", err)
+			}
+			policyEngine.SetStateEpochSource(stateEpochSourceFor(admissionGate))
 
-	recorder, err := audit.Open(filepath.Join(stateDir, "audit.journal"), acceptingAuditSink{})
-	if err != nil {
-		t.Fatalf("audit.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = recorder.Close() })
+			recorder, err := audit.Open(filepath.Join(stateDir, "audit.journal"), acceptingAuditSink{})
+			if err != nil {
+				t.Fatalf("audit.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = recorder.Close() })
 
-	ctx := context.Background()
-	stateLog := &bytes.Buffer{}
-	serving, err := gateOnState(admissionGate, nil, nil, admission.NewRunner(admissionGate, &passthroughRunner{}), slog.New(slog.NewTextHandler(stateLog, nil)))
-	if err != nil {
-		t.Fatalf("gateOnState: %v", err)
-	}
-	if status := admissionGate.Check(ctx); !status.Admitted {
-		t.Fatalf("admissionGate not admitted: %+v", status)
-	}
-	if !serving.admission.Ready(ctx) {
-		t.Fatalf("serving admission not ready: %s", stateLog.String())
-	}
+			ctx := context.Background()
+			stateLog := &bytes.Buffer{}
+			serving, err := gateOnState(admissionGate, nil, nil, admission.NewRunner(admissionGate, &passthroughRunner{}), slog.New(slog.NewTextHandler(stateLog, nil)))
+			if err != nil {
+				t.Fatalf("gateOnState: %v", err)
+			}
+			if status := admissionGate.Check(ctx); !status.Admitted {
+				t.Fatalf("admissionGate not admitted: %+v", status)
+			}
+			if !serving.admission.Ready(ctx) {
+				t.Fatalf("serving admission not ready: %s", stateLog.String())
+			}
 
-	admWrapper := &afterReadyAdmission{servingAdmission: serving.admission}
-	serving.admission = admWrapper
-	auditWrapper := &observingAuditRecorder{Recorder: recorder}
-	capturedStore := &capturingResultStore{FileState: policyState}
-	token := &oneToken{}
-	coordinator, err := newCoordinator(serving, allowAll{}, oneRoute{}, policyEngine, auditWrapper, token, "sha256:policy", nil, true)
-	if err != nil {
-		t.Fatalf("newCoordinator: %v", err)
-	}
-	coordinator.SetPolicyHead(policyState.Head)
-	coordinator.SetResultStore(capturedStore)
+			admWrapper := &afterReadyAdmission{servingAdmission: serving.admission}
+			serving.admission = admWrapper
+			auditWrapper := &observingAuditRecorder{Recorder: recorder}
+			capturedStore := &capturingResultStore{FileState: policyState}
+			token := &oneToken{}
+			coordinator, err = newCoordinator(serving, allowAll{}, oneRoute{}, policyEngine, auditWrapper, token, "sha256:policy", nil, true)
+			if err != nil {
+				t.Fatalf("newCoordinator: %v", err)
+			}
+			coordinator.SetPolicyHead(policyState.Head)
+			coordinator.SetResultStore(capturedStore)
 
-	original := api.Request{
-		RequestID:   "018f0000-0000-7000-8000-000000000001",
-		Principal:   "spiffe://regalia/workload/sops-prod",
-		ObjectID:    "production-sops",
-		Operation:   "sign",
-		ContentType: "application/octet-stream",
-		Context: api.OperationContext{
-			Environment: "production",
-			Purpose:     "sops-data-key",
-			ExpiresAt:   time.Now().UTC().Add(30 * time.Second),
-			Nonce:       "018f0000000070008000000000000001",
-		},
-		Data: []byte("payload-to-sign"),
-	}
-	first, err := coordinator.Execute(ctx, original)
-	if err != nil || string(first.Data) != "data-key" || token.used != 1 {
-		t.Fatalf("initial Execute = %#v, %v (token.used=%d, stateLog=%s), want data-key and 1 token use", first, err, token.used, stateLog.String())
-	}
-	if len(capturedStore.stored) != 1 || capturedStore.stored[0].FencingEpoch != 0 || capturedStore.stored[0].StateEpoch != 0 {
-		t.Fatalf("stored entries = %#v, want one entry with epochs (0, 0)", capturedStore.stored)
-	}
+			original := api.Request{
+				RequestID:   "018f0000-0000-7000-8000-000000000001",
+				Principal:   "spiffe://regalia/workload/sops-prod",
+				ObjectID:    "production-sops",
+				Operation:   "sign",
+				ContentType: "application/octet-stream",
+				Context: api.OperationContext{
+					Environment: "production",
+					Purpose:     "sops-data-key",
+					ExpiresAt:   time.Now().UTC().Add(30 * time.Second),
+					Nonce:       "018f0000000070008000000000000001",
+				},
+				Data: []byte("payload-to-sign"),
+			}
+			first, err := coordinator.Execute(ctx, original)
+			if err != nil || string(first.Data) != "data-key" || token.used != 1 {
+				t.Fatalf("initial Execute = %#v, %v (token.used=%d, stateLog=%s), want data-key and 1 token use", first, err, token.used, stateLog.String())
+			}
+			if len(capturedStore.stored) != 1 || capturedStore.stored[0].FencingEpoch != 0 || capturedStore.stored[0].StateEpoch != 0 {
+				t.Fatalf("stored entries = %#v, want one entry with epochs (0, 0)", capturedStore.stored)
+			}
 
-	admWrapper.calls = 0
-	admWrapper.afterReady = func(call int, ready bool) {
-		if call == 2 && ready {
-			_ = os.Remove(admissionPath)
-		}
-	}
-	var sawRefusal, zeroedBeforeRecord bool
-	auditWrapper.onRecord = func(draft audit.Draft) {
-		if draft.Decision == "deny" && draft.Outcome == "not-admitted" {
-			sawRefusal = true
-			zeroedBeforeRecord = len(capturedStore.prepared) == 1 && len(capturedStore.prepared[0]) > 0 && allBytesZero(capturedStore.prepared[0])
-		}
-	}
+			admWrapper.calls = 0
+			if !tc.dropBeforeFinalAdmCall {
+				admWrapper.afterReady = func(call int, ready bool) {
+					if call == 2 && ready {
+						_ = os.Remove(admissionPath)
+					}
+				}
+			}
+			var afterRelease, sawSignRefusal, sawTransitionDuringRetry bool
+			var nonZeroRecords []string
+			auditWrapper.onRecord = func(draft audit.Draft) {
+				if draft.Outcome == "release" {
+					afterRelease = true
+					if tc.dropBeforeFinalAdmCall {
+						_ = os.Remove(admissionPath)
+					}
+					return
+				}
+				if !afterRelease {
+					return
+				}
+				if len(capturedStore.prepared) != 1 || len(capturedStore.prepared[0]) == 0 || !allBytesZero(capturedStore.prepared[0]) {
+					nonZeroRecords = append(nonZeroRecords, draft.Operation+":"+draft.Decision+":"+draft.Outcome)
+				}
+				if draft.Operation == "sign" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
+					sawSignRefusal = true
+				}
+				if draft.Operation == "runtime-admission" {
+					sawTransitionDuringRetry = true
+				}
+			}
 
-	retry := original
-	retry.RequestID = "018f0000-0000-7000-8000-000000000002"
-	released, err := coordinator.Execute(ctx, retry)
-	if admWrapper.calls != 2 {
-		t.Fatalf("admission Ready calls = %d, want 2", admWrapper.calls)
-	}
-	var failure *api.Failure
-	if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
-		t.Fatalf("release after admission loss = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", released, err)
-	}
-	if len(released.Data) != 0 {
-		t.Fatalf("release after admission loss returned %d bytes, want 0", len(released.Data))
-	}
-	if token.used != 1 {
-		t.Fatalf("token.used = %d, want 1", token.used)
-	}
-	if !sawRefusal || !zeroedBeforeRecord {
-		t.Fatalf("sawRefusal = %t zeroedBeforeRecord = %t, want output zeroed before not-admitted refusal is recorded", sawRefusal, zeroedBeforeRecord)
+			retry := original
+			retry.RequestID = "018f0000-0000-7000-8000-000000000002"
+			released, err := coordinator.Execute(ctx, retry)
+			if admWrapper.calls != 2 {
+				t.Fatalf("admission Ready calls = %d, want 2", admWrapper.calls)
+			}
+			var failure *api.Failure
+			if !errors.As(err, &failure) || failure.Code != "DEPENDENCY_UNAVAILABLE" || failure.Status != http.StatusServiceUnavailable || !failure.Retryable {
+				t.Fatalf("release after admission loss = %#v, %v, want retryable 503 DEPENDENCY_UNAVAILABLE", released, err)
+			}
+			if len(released.Data) != 0 {
+				t.Fatalf("release after admission loss returned %d bytes, want 0", len(released.Data))
+			}
+			if token.used != 1 {
+				t.Fatalf("token.used = %d, want 1", token.used)
+			}
+			if len(nonZeroRecords) != 0 {
+				t.Fatalf("audit records observed live prepared output: %v", nonZeroRecords)
+			}
+			if !sawSignRefusal || sawTransitionDuringRetry {
+				t.Fatalf("sawSignRefusal = %t sawTransitionDuringRetry = %t, want sign refusal without in-flight transition audit", sawSignRefusal, sawTransitionDuringRetry)
+			}
+
+			var sawPostExecuteTransition bool
+			var postTransitionZeroed bool
+			auditWrapper.onRecord = func(draft audit.Draft) {
+				if draft.Operation == "runtime-admission" && draft.Decision == "deny" && draft.Outcome == "not-admitted" {
+					sawPostExecuteTransition = true
+					postTransitionZeroed = len(capturedStore.prepared) == 1 && len(capturedStore.prepared[0]) > 0 && allBytesZero(capturedStore.prepared[0])
+				}
+			}
+			if status := admissionGate.Check(ctx); status.Admitted || !sawPostExecuteTransition || !postTransitionZeroed {
+				t.Fatalf("post-Execute Check admitted=%t sawPostExecuteTransition=%t postTransitionZeroed=%t, want unadmitted transition reported after zeroing", status.Admitted, sawPostExecuteTransition, postTransitionZeroed)
+			}
+		})
 	}
 }
