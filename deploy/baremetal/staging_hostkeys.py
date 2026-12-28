@@ -61,6 +61,7 @@ MAX_PUBKEY_BYTES = 4096
 MAX_PRIVKEY_BYTES = 16 * 1024
 _NON_ED25519_PREFIXES = ("ssh-rsa", "ecdsa-", "sk-")
 _NON_ED25519_MARKERS = ("(RSA)", "(ECDSA)", "(DSA)")
+_PUBKEY_WS_RE = re.compile(r"[ \t]+")
 
 
 def raw_host_key(line):
@@ -70,7 +71,7 @@ def raw_host_key(line):
         line = line[:-1]
     require("\n" not in line and "\r" not in line and "\0" not in line,
             "the SSH host key must be a single line")
-    fields = line.split()
+    fields = _PUBKEY_WS_RE.split(line.strip(" \t"), maxsplit=2)
     require(len(fields) >= 2 and fields[0] == KEY_TYPE,
             "the SSH host key must be %s" % KEY_TYPE)
     try:
