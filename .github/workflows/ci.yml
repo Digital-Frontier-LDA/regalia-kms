@@ -1206,7 +1206,7 @@ jobs:
               out.write(f"short_sha={got['commit'][:12]}\n")
           PY
       - name: Rename artifact files with TEST prefix
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           cd "$RUNNER_TEMP/test-rootfs"
           mv rootfs.tar TEST-rootfs.tar
@@ -1216,7 +1216,7 @@ jobs:
           rm -f rootfs.tar.sha256
           sha256sum -c TEST-rootfs.tar.sha256
       - name: Upload TEST rootfs artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: TEST-rootfs-${{ steps.verify.outputs.short_sha }}
@@ -1224,6 +1224,634 @@ jobs:
             ${{ runner.temp }}/test-rootfs/TEST-rootfs.tar
             ${{ runner.temp }}/test-rootfs/TEST-rootfs-build.json
             ${{ runner.temp }}/test-rootfs/TEST-rootfs.tar.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  # Test material only, never used for production (production needs two independent builders).
+  # Builds the staging variant of rootfs.tar, usr.erofs and usr.verity twice in separate directories
+  # inside a digest-pinned Debian 13 container from the same fixed snapshot as rootfs-reproducible,
+  # fails on any hash mismatch between the two builds or any unexpected package difference versus
+  # production, and uploads unsigned artifacts only on pushes to main; nothing is signed and no
+  # TEST-manifest.json is made here.
+  # The staging build's openssh-server install creates temporary SSH host keys inside the image tree, which deploy/baremetal/image/build-rootfs.sh deletes (lines 368 and 420); this job holds no signing key of any kind.
+  # The verify step checks both finished rootfs.tar archives (tar -tf and tar -xOf to stdout, no extraction to disk) for absent etc/ssh/ssh_host_* and var/lib/regalia-staging/ssh/* entries, empty sshd_config Include directories, no overrides or drop-ins for regalia-staging-sshd.service, no symlinked parents, byte-identical staging sshd_config, regalia-staging-sshd.service, sshd-hostkey-check.sh and sshd-dropins-check.sh against deploy/baremetal/image/staging/, and a single HostKey /var/lib/regalia-staging/ssh/ssh_host_ed25519_key in sshd_config.
+  test-staging-image:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    needs: rootfs-reproducible
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    container:
+      image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+      options: --privileged
+    env:
+      REGALIA_SNAPSHOT: "20261023T210712Z"
+    steps:
+      - name: Install build prerequisites from snapshot.debian.org
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+          cat > /etc/apt/sources.list <<EOF
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/${REGALIA_SNAPSHOT} trixie main
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/${REGALIA_SNAPSHOT} trixie-updates main
+          deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian-security/${REGALIA_SNAPSHOT} trixie-security main
+          EOF
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update -qq
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 install -y -qq --no-install-recommends \
+            ca-certificates curl git gpgv mmdebstrap debian-archive-keyring python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rootfs-listing-and-record
+          path: ${{ runner.temp }}/ref-rootfs
+      - name: Build the staging rootfs and /usr images twice in separate directories
+        id: build
+        shell: bash
+        run: |
+          grep -qxF "SNAPSHOT=\"\${REGALIA_SNAPSHOT:-$REGALIA_SNAPSHOT}\"" e2e/rootfs-reproducible.sh \
+            || { echo "::error::REGALIA_SNAPSHOT ($REGALIA_SNAPSHOT) does not match e2e/rootfs-reproducible.sh"; exit 1; }
+          TREE1="$(mktemp -d "$RUNNER_TEMP/test-staging-1.XXXXXX")"
+          TREE2="$(mktemp -d "$RUNNER_TEMP/test-staging-2.XXXXXX")"
+          mkdir -p "$TREE1/tmp" "$TREE1/out" "$TREE2/tmp" "$TREE2/out"
+          echo "### staging build 1 ($TREE1)"
+          TMPDIR="$TREE1/tmp" bash deploy/baremetal/image/build-rootfs.sh \
+            --snapshot "$REGALIA_SNAPSHOT" \
+            --variant staging \
+            --go "$(command -v go)" \
+            --out "$TREE1/out"
+          echo "### staging build 2 ($TREE2)"
+          TMPDIR="$TREE2/tmp" bash deploy/baremetal/image/build-rootfs.sh \
+            --snapshot "$REGALIA_SNAPSHOT" \
+            --variant staging \
+            --go "$(command -v go)" \
+            --out "$TREE2/out"
+          {
+            echo "build1_dir=$TREE1/out"
+            echo "build2_dir=$TREE2/out"
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify dual builds match and package differences match allowlist
+        id: verify
+        shell: bash
+        env:
+          BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
+          BUILD2_DIR: ${{ steps.build.outputs.build2_dir }}
+          REF_RECORD: ${{ runner.temp }}/ref-rootfs/build-1/rootfs-build.json
+          ALLOWLIST: deploy/baremetal/image/staging/package-diffs.txt
+          STAGING_DIR: deploy/baremetal/image/staging
+        run: |
+          python3 -I - "$BUILD1_DIR" "$BUILD2_DIR" "$REF_RECORD" "$ALLOWLIST" "$GITHUB_OUTPUT" "${STAGING_DIR:-deploy/baremetal/image/staging}" <<'PY'
+          import hashlib, json, os, posixpath, re, shlex, stat, subprocess, sys, tarfile
+
+          build1_dir, build2_dir, ref_record_path, allowlist_path, github_output, staging_dir = sys.argv[1:7]
+          if os.path.realpath(build1_dir) == os.path.realpath(build2_dir):
+              print(f"::error::BUILD1_DIR and BUILD2_DIR are the same directory: {build1_dir}")
+              sys.exit(1)
+
+          def regular_file_id(path, label):
+              try:
+                  st = os.lstat(path)
+              except OSError as exc:
+                  print(f"::error::{label} cannot be inspected: {path}: {exc}")
+                  sys.exit(1)
+              if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                  print(f"::error::{label} must be a regular file (not a symlink): {path}")
+                  sys.exit(1)
+              return (st.st_dev, st.st_ino)
+
+          for filename in ("rootfs-build.json", "rootfs.tar", "usr.erofs", "usr.verity"):
+              id1 = regular_file_id(os.path.join(build1_dir, filename), f"build-1 {filename}")
+              id2 = regular_file_id(os.path.join(build2_dir, filename), f"build-2 {filename}")
+              if id1 == id2:
+                  print(f"::error::{filename} in build-1 and build-2 are the same file (device:inode {id1[0]}:{id1[1]})")
+                  sys.exit(1)
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def load_json_with_sha(path, label):
+              try:
+                  with open(path, "rb") as f:
+                      raw = f.read()
+              except OSError as exc:
+                  print(f"::error::{label} cannot be read: {path}: {exc}")
+                  sys.exit(1)
+              try:
+                  data = json.loads(raw.decode("utf-8"))
+              except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                  print(f"::error::{label} is not valid JSON: {path}: {exc}")
+                  sys.exit(1)
+              if not isinstance(data, dict):
+                  print(f"::error::{label} must be a JSON object: {path}")
+                  sys.exit(1)
+              return hashlib.sha256(raw).hexdigest(), data
+
+          rec1_sha, rec1 = load_json_with_sha(os.path.join(build1_dir, "rootfs-build.json"), "build-1 rootfs-build.json")
+          rec2_sha, rec2 = load_json_with_sha(os.path.join(build2_dir, "rootfs-build.json"), "build-2 rootfs-build.json")
+          _ref_sha, ref = load_json_with_sha(ref_record_path, "rootfs-reproducible rootfs-build.json")
+
+          if rec1.get("variant") != "staging":
+              print(f"::error::build-1 variant is {rec1.get('variant')!r}, expected 'staging'")
+              sys.exit(1)
+          if rec2.get("variant") != "staging":
+              print(f"::error::build-2 variant is {rec2.get('variant')!r}, expected 'staging'")
+              sys.exit(1)
+          if ref.get("variant") != "production":
+              print(f"::error::rootfs-reproducible variant is {ref.get('variant')!r}, expected 'production'")
+              sys.exit(1)
+
+          for label, rec in (("build-1", rec1), ("build-2", rec2), ("rootfs-reproducible", ref)):
+              commit = rec.get("commit")
+              if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+                  print(f"::error::{label} commit is invalid: {commit!r}")
+                  sys.exit(1)
+          if rec1["commit"] != rec2["commit"]:
+              print(f"::error::commit mismatch: build-1 {rec1['commit']} != build-2 {rec2['commit']}")
+              sys.exit(1)
+          if rec1["commit"] != ref["commit"]:
+              print(f"::error::commit mismatch: test-staging-image {rec1['commit']} != rootfs-reproducible {ref['commit']}")
+              sys.exit(1)
+
+          DEBIAN_PKG_RE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+          SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+          def is_valid_debian_version(ver):
+              if not isinstance(ver, str) or not ver:
+                  return False
+              has_epoch = ":" in ver
+              rest = ver
+              if has_epoch:
+                  epoch, rest = rest.split(":", 1)
+                  if not re.fullmatch(r"[0-9]+", epoch):
+                      return False
+              has_revision = "-" in rest
+              if has_revision:
+                  upstream, revision = rest.rsplit("-", 1)
+                  if not re.fullmatch(r"[A-Za-z0-9.+~]+", revision):
+                      return False
+              else:
+                  upstream = rest
+              upstream_chars = "A-Za-z0-9.+~" + (":" if has_epoch else "") + ("-" if has_revision else "")
+              return bool(re.fullmatch(r"[0-9][" + upstream_chars + r"]*", upstream))
+
+          def get_sha256_field(rec, label, *keys):
+              cur = rec
+              for k in keys:
+                  if not isinstance(cur, dict) or k not in cur:
+                      print(f"::error::{label} is missing {'.'.join(keys)}")
+                      sys.exit(1)
+                  cur = cur[k]
+              if not isinstance(cur, str) or not SHA256_RE.fullmatch(cur):
+                  print(f"::error::{label} {'.'.join(keys)} is invalid: {cur!r}")
+                  sys.exit(1)
+              return cur
+
+          checks = (
+              ("rootfs.tar", ("rootfs_sha256",)),
+              ("usr.erofs", ("usr", "erofs_sha256")),
+              ("usr.verity", ("usr", "verity_sha256")),
+          )
+          verified_digests = {}
+          for filename, key_path in checks:
+              d1 = sha256_file(os.path.join(build1_dir, filename))
+              d2 = sha256_file(os.path.join(build2_dir, filename))
+              exp1 = get_sha256_field(rec1, "build-1", *key_path)
+              exp2 = get_sha256_field(rec2, "build-2", *key_path)
+              if d1 != exp1:
+                  print(f"::error::{filename} sha256 {d1} != build-1 record {exp1}")
+                  sys.exit(1)
+              if d2 != exp2:
+                  print(f"::error::{filename} sha256 {d2} != build-2 record {exp2}")
+                  sys.exit(1)
+              if d1 != d2:
+                  print(f"::error::{filename} sha256 mismatch: build-1 {d1} != build-2 {d2}")
+                  sys.exit(1)
+              verified_digests[filename] = d1
+              print(f"{filename} sha256 verified identical across both staging builds: {d1}")
+
+          roothash = get_sha256_field(rec1, "build-1", "usr", "roothash")
+          if rec1 != rec2 or rec1_sha != rec2_sha:
+              print("::error::build-1 and build-2 rootfs-build.json records differ")
+              sys.exit(1)
+          print(f"usr.roothash verified identical across both staging builds: {roothash}")
+
+          EXPECTED_HOSTKEY = "/var/lib/regalia-staging/ssh/ssh_host_ed25519_key"
+          UNIT_NAME = "regalia-staging-sshd.service"
+          REQUIRED_STAGING_FILES = (
+              ("usr/lib/regalia-staging/sshd_config", "sshd_config", False),
+              (f"usr/lib/systemd/system/{UNIT_NAME}", UNIT_NAME, False),
+              ("usr/lib/regalia-staging/sshd-hostkey-check.sh", "sshd-hostkey-check.sh", True),
+              ("usr/lib/regalia-staging/sshd-dropins-check.sh", "sshd-dropins-check.sh", True),
+          )
+          SYSTEMD_UNIT_DIRS = (
+              "etc/systemd/system.control",
+              "etc/systemd/system",
+              "etc/systemd/system.attached",
+              "usr/share/factory/etc/systemd/system.control",
+              "usr/share/factory/etc/systemd/system",
+              "usr/share/factory/etc/systemd/system.attached",
+              "run/systemd/system.control",
+              "run/systemd/transient",
+              "run/systemd/generator.early",
+              "run/systemd/system",
+              "run/systemd/system.attached",
+              "run/systemd/generator",
+              "run/systemd/generator.late",
+              "usr/local/lib/systemd/system",
+              "usr/lib/systemd/system",
+              "lib/systemd/system",
+          )
+          UNIT_DROPIN_DIRS = (
+              f"{UNIT_NAME}.d",
+              "regalia-staging-.service.d",
+              "regalia-.service.d",
+              "service.d",
+          )
+
+          def normalize_tar_path(name):
+              if ".." in name.split("/"):
+                  return None
+              p = posixpath.normpath(name)
+              while p.startswith("/"):
+                  p = p[1:]
+              if p == ".." or p.startswith("../"):
+                  return None
+              return p
+
+          def path_ancestors(norm):
+              if not norm or norm == ".":
+                  return []
+              parts = norm.split("/")
+              return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+          expected_files = {}
+          for tar_norm, src_name, need_exec in REQUIRED_STAGING_FILES:
+              src_path = os.path.join(staging_dir, src_name)
+              regular_file_id(src_path, f"checkout {src_name}")
+              expected_files[tar_norm] = (src_path, sha256_file(src_path), need_exec)
+
+          checkout_sshd_config_path = expected_files["usr/lib/regalia-staging/sshd_config"][0]
+          try:
+              with open(checkout_sshd_config_path, encoding="utf-8") as f:
+                  checkout_sshd_config = f.read()
+          except (OSError, UnicodeDecodeError) as exc:
+              print(f"::error::checkout sshd_config cannot be read: {checkout_sshd_config_path}: {exc}")
+              sys.exit(1)
+
+          hostkeys = []
+          include_dirs = []
+          for raw_line in checkout_sshd_config.splitlines():
+              line = raw_line.strip()
+              if not line or line.startswith("#"):
+                  continue
+              m = re.match(r"^([^\s=]+)(?:\s*=\s*|\s+)(.*)$", line)
+              if m:
+                  keyword, value = m.group(1), m.group(2).strip()
+              else:
+                  keyword, value = line, ""
+              kw = keyword.lower()
+              if kw == "hostkey":
+                  hostkeys.append(value)
+              elif kw == "include":
+                  try:
+                      patterns = shlex.split(value)
+                  except ValueError as exc:
+                      print(f"::error::checkout {checkout_sshd_config_path} Include cannot be parsed: {value!r}: {exc}")
+                      sys.exit(1)
+                  if not patterns:
+                      print(f"::error::checkout {checkout_sshd_config_path} has empty Include directive")
+                      sys.exit(1)
+                  for pattern in patterns:
+                      full = pattern if pattern.startswith("/") else "/etc/ssh/" + pattern
+                      raw_parts = [part for part in full.split("/") if part and part != "."]
+                      if ".." in raw_parts:
+                          print(f"::error::checkout {checkout_sshd_config_path} Include contains '..': {pattern!r}")
+                          sys.exit(1)
+                      prefix_parts = []
+                      for part in raw_parts:
+                          if any(ch in part for ch in "*?["):
+                              break
+                          prefix_parts.append(part)
+                      if not prefix_parts:
+                          print(f"::error::checkout {checkout_sshd_config_path} Include has no directory prefix: {pattern!r}")
+                          sys.exit(1)
+                      inc_dir = "/".join(prefix_parts)
+                      if inc_dir not in include_dirs:
+                          include_dirs.append(inc_dir)
+                      if inc_dir == "etc" or inc_dir.startswith("etc/"):
+                          factory_inc = "usr/share/factory/" + inc_dir
+                          if factory_inc not in include_dirs:
+                              include_dirs.append(factory_inc)
+
+          if hostkeys != [EXPECTED_HOSTKEY]:
+              print(
+                  f"::error::checkout {checkout_sshd_config_path} must name only HostKey {EXPECTED_HOSTKEY} "
+                  f"(found {hostkeys!r})"
+              )
+              sys.exit(1)
+
+          UNIT_OVERRIDE_PATHS = {
+              f"{unit_dir}/{UNIT_NAME}"
+              for unit_dir in SYSTEMD_UNIT_DIRS
+              if unit_dir != "usr/lib/systemd/system"
+          }
+          UNIT_DROPIN_PREFIXES = tuple(
+              f"{unit_dir}/{dropin}"
+              for unit_dir in SYSTEMD_UNIT_DIRS
+              for dropin in UNIT_DROPIN_DIRS
+          )
+
+          MUST_BE_DIR_PATHS = set()
+          for base in ("etc/ssh", "usr/share/factory/etc/ssh", "var/lib/regalia-staging/ssh"):
+              MUST_BE_DIR_PATHS.add(base)
+              MUST_BE_DIR_PATHS.update(path_ancestors(base))
+          for inc_dir in include_dirs:
+              MUST_BE_DIR_PATHS.add(inc_dir)
+              MUST_BE_DIR_PATHS.update(path_ancestors(inc_dir))
+          for unit_dir in SYSTEMD_UNIT_DIRS:
+              if unit_dir == "lib" or unit_dir.startswith("lib/"):
+                  continue
+              MUST_BE_DIR_PATHS.add(unit_dir)
+              MUST_BE_DIR_PATHS.update(path_ancestors(unit_dir))
+          for req_path in expected_files:
+              MUST_BE_DIR_PATHS.update(path_ancestors(req_path))
+
+          def forbidden_entry_reason(norm):
+              if (
+                  norm.startswith("etc/ssh/ssh_host_")
+                  or norm.startswith("usr/share/factory/etc/ssh/ssh_host_")
+                  or norm.startswith("var/lib/regalia-staging/ssh/")
+              ):
+                  return "forbidden SSH host-key entry"
+              if norm in UNIT_OVERRIDE_PATHS:
+                  return f"forbidden override for {UNIT_NAME}"
+              for prefix in UNIT_DROPIN_PREFIXES:
+                  if norm == prefix or norm.startswith(prefix + "/"):
+                      return f"forbidden drop-in for {UNIT_NAME}"
+              for inc_dir in include_dirs:
+                  if norm.startswith(inc_dir + "/"):
+                      return "forbidden file under sshd_config Include directory"
+              return None
+
+          def check_rootfs_ssh(tar_path, label):
+              try:
+                  listed = subprocess.run(
+                      ["tar", "-tf", tar_path],
+                      capture_output=True,
+                      encoding="utf-8",
+                      errors="surrogateescape",
+                  )
+              except (OSError, subprocess.SubprocessError) as exc:
+                  print(f"::error::{label} tar -tf failed for {tar_path}: {exc}")
+                  sys.exit(1)
+              if listed.returncode != 0:
+                  err = (listed.stderr or listed.stdout or "").strip()
+                  print(f"::error::{label} tar -tf exited {listed.returncode} for {tar_path}: {err}")
+                  sys.exit(1)
+
+              entries = [line for line in listed.stdout.splitlines() if line]
+              if not entries:
+                  print(f"::error::{label} rootfs.tar listing is empty: {tar_path}")
+                  sys.exit(1)
+
+              for raw in entries:
+                  norm = normalize_tar_path(raw)
+                  if norm is None:
+                      print(f"::error::{label} rootfs.tar contains unsafe path traversal entry: {raw}")
+                      sys.exit(1)
+                  reason = forbidden_entry_reason(norm)
+                  if reason is not None:
+                      print(f"::error::{label} rootfs.tar contains {reason}: {raw}")
+                      sys.exit(1)
+
+              found_required = {}
+              symlink_paths = set()
+              all_members = []
+              try:
+                  with tarfile.open(tar_path, "r:") as tf:
+                      for member in tf:
+                          norm = normalize_tar_path(member.name)
+                          if norm is None:
+                              print(f"::error::{label} rootfs.tar contains unsafe path traversal entry: {member.name}")
+                              sys.exit(1)
+                          reason = forbidden_entry_reason(norm)
+                          if reason is not None:
+                              print(f"::error::{label} rootfs.tar contains {reason}: {member.name}")
+                              sys.exit(1)
+                          if member.issym():
+                              symlink_paths.add(norm)
+                          all_members.append((norm, member.name))
+                          if norm in MUST_BE_DIR_PATHS and not member.isdir():
+                              print(f"::error::{label} rootfs.tar {norm} must be a directory: {member.name}")
+                              sys.exit(1)
+                          if norm in expected_files:
+                              _src_path, _exp_sha, need_exec = expected_files[norm]
+                              if norm in found_required:
+                                  print(f"::error::{label} rootfs.tar contains duplicate entry for {norm}")
+                                  sys.exit(1)
+                              if member.issym():
+                                  print(f"::error::{label} rootfs.tar {norm} must be a regular file, not a symlink: {member.name}")
+                                  sys.exit(1)
+                              if member.islnk():
+                                  print(f"::error::{label} rootfs.tar {norm} must be a regular file, not a hardlink: {member.name}")
+                                  sys.exit(1)
+                              if not member.isfile():
+                                  print(f"::error::{label} rootfs.tar {norm} is not a regular file: {member.name}")
+                                  sys.exit(1)
+                              if need_exec and not (member.mode & 0o111):
+                                  print(f"::error::{label} rootfs.tar {norm} must be an executable regular file: {member.name}")
+                                  sys.exit(1)
+                              found_required[norm] = member.name
+              except (OSError, tarfile.TarError) as exc:
+                  print(f"::error::{label} failed reading tar archive {tar_path}: {exc}")
+                  sys.exit(1)
+
+              for norm, raw_name in all_members:
+                  for parent in path_ancestors(norm):
+                      if parent in symlink_paths:
+                          print(f"::error::{label} rootfs.tar member {raw_name} has symlinked parent {parent}")
+                          sys.exit(1)
+
+              for tar_norm, (src_path, exp_sha, need_exec) in expected_files.items():
+                  if tar_norm not in found_required:
+                      kind = "executable" if need_exec else "file"
+                      print(f"::error::{label} rootfs.tar is missing required {kind}: {tar_norm}")
+                      sys.exit(1)
+                  raw_name = found_required[tar_norm]
+                  try:
+                      extracted = subprocess.run(
+                          ["tar", "-xOf", tar_path, "--", raw_name],
+                          capture_output=True,
+                      )
+                  except (OSError, subprocess.SubprocessError) as exc:
+                      print(f"::error::{label} tar -xOf failed for {tar_norm} in {tar_path}: {exc}")
+                      sys.exit(1)
+                  if extracted.returncode != 0:
+                      err = extracted.stderr.decode("utf-8", errors="replace").strip()
+                      print(f"::error::{label} tar -xOf exited {extracted.returncode} for {tar_norm} in {tar_path}: {err}")
+                      sys.exit(1)
+                  actual_sha = hashlib.sha256(extracted.stdout).hexdigest()
+                  if actual_sha != exp_sha:
+                      print(
+                          f"::error::{label} rootfs.tar {tar_norm} sha256 mismatch against {src_path}: "
+                          f"{actual_sha} != {exp_sha}"
+                      )
+                      sys.exit(1)
+
+              print(f"{label} rootfs.tar SSH host-key absence and sshd configuration verified.")
+
+          for label, build_dir in (("build-1", build1_dir), ("build-2", build2_dir)):
+              check_rootfs_ssh(os.path.join(build_dir, "rootfs.tar"), label)
+
+          def parse_packages(rec, label):
+              entries = rec.get("packages")
+              if not isinstance(entries, list) or not entries:
+                  print(f"::error::{label} has no packages list")
+                  sys.exit(1)
+              expected_sha = get_sha256_field(rec, label, "packages_sha256")
+              out = {}
+              for entry in entries:
+                  if not isinstance(entry, str) or entry.count("=") != 1:
+                      print(f"::error::{label} has malformed package entry: {entry!r}")
+                      sys.exit(1)
+                  name, ver = entry.split("=", 1)
+                  if not DEBIAN_PKG_RE.fullmatch(name) or not is_valid_debian_version(ver):
+                      print(f"::error::{label} has malformed package entry: {entry!r}")
+                      sys.exit(1)
+                  if name in out:
+                      print(f"::error::{label} lists package {name} more than once")
+                      sys.exit(1)
+                  out[name] = ver
+              actual_sha = hashlib.sha256(("".join(f"{entry}\n" for entry in entries)).encode("utf-8")).hexdigest()
+              if actual_sha != expected_sha:
+                  print(f"::error::{label} packages_sha256 mismatch: computed {actual_sha} != recorded {expected_sha}")
+                  sys.exit(1)
+              return out
+
+          ref_pkgs = parse_packages(ref, "rootfs-reproducible")
+          stg_pkgs = parse_packages(rec1, "staging build-1")
+          actual = {}
+          for name in sorted(set(ref_pkgs) | set(stg_pkgs)):
+              if name not in ref_pkgs:
+                  actual[("added", name, "")] = f"+ {name}={stg_pkgs[name]}"
+              elif name not in stg_pkgs:
+                  actual[("removed", name, "")] = f"- {name}={ref_pkgs[name]}"
+              elif ref_pkgs[name] != stg_pkgs[name]:
+                  actual[("changed", name, f"{ref_pkgs[name]} -> {stg_pkgs[name]}")] = (
+                      f"~ {name}: {ref_pkgs[name]} -> {stg_pkgs[name]}"
+                  )
+
+          print(f"Package differences (staging vs production): {len(actual)}")
+          for diff_item in sorted(actual):
+              print(actual[diff_item])
+
+          allowed = {}
+          seen_pkg_kinds = set()
+          with open(allowlist_path, encoding="utf-8") as f:
+              for lineno, raw in enumerate(f, 1):
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  fields = [part.strip() for part in line.split("|")]
+                  if not fields or fields[0] not in ("added", "removed", "changed"):
+                      print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
+                      sys.exit(1)
+                  kind = fields[0]
+                  if kind == "changed":
+                      if len(fields) != 4:
+                          print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
+                          sys.exit(1)
+                      pkg, ver_spec, reason = fields[1], fields[2], fields[3]
+                      ver_parts = [part.strip() for part in ver_spec.split("->")]
+                      if (
+                          len(ver_parts) != 2
+                          or not is_valid_debian_version(ver_parts[0])
+                          or not is_valid_debian_version(ver_parts[1])
+                          or ver_parts[0] == ver_parts[1]
+                      ):
+                          print(f"::error::{allowlist_path}:{lineno}: malformed allowlist version spec: {line!r}")
+                          sys.exit(1)
+                      diff_item = (kind, pkg, f"{ver_parts[0]} -> {ver_parts[1]}")
+                  else:
+                      if len(fields) != 3:
+                          print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
+                          sys.exit(1)
+                      pkg, reason = fields[1], fields[2]
+                      diff_item = (kind, pkg, "")
+                  if not DEBIAN_PKG_RE.fullmatch(pkg) or not reason:
+                      print(f"::error::{allowlist_path}:{lineno}: malformed allowlist entry: {line!r}")
+                      sys.exit(1)
+                  if (kind, pkg) in seen_pkg_kinds:
+                      print(f"::error::{allowlist_path}:{lineno}: duplicate allowlist entry: {kind} {pkg}")
+                      sys.exit(1)
+                  seen_pkg_kinds.add((kind, pkg))
+                  allowed[diff_item] = reason
+          if not allowed:
+              print(f"::error::{allowlist_path} contains no allowlist entries")
+              sys.exit(1)
+
+          failed = False
+          for kind, name, ver_spec in sorted(set(actual) - set(allowed)):
+              print(f"::error::unexpected package difference ({kind}): {actual[(kind, name, ver_spec)]}")
+              failed = True
+          for kind, name, ver_spec in sorted(set(allowed) - set(actual)):
+              detail = f"{name} ({ver_spec})" if ver_spec else name
+              print(f"::error::allowlisted package difference not observed ({kind}): {detail} ({allowed[(kind, name, ver_spec)]})")
+              failed = True
+          if failed:
+              sys.exit(1)
+
+          print("All package differences match the allowlist exactly.")
+          with open(github_output, "a", encoding="utf-8") as out:
+              out.write(f"short_sha={rec1['commit'][:12]}\n")
+              out.write(f"usr_erofs_sha256={verified_digests['usr.erofs']}\n")
+              out.write(f"usr_verity_sha256={verified_digests['usr.verity']}\n")
+              out.write(f"rootfs_build_json_sha256={rec1_sha}\n")
+          PY
+      - name: Rename staging TEST image files and verify checksums
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          BUILD1_DIR: ${{ steps.build.outputs.build1_dir }}
+          USR_EROFS_SHA256: ${{ steps.verify.outputs.usr_erofs_sha256 }}
+          USR_VERITY_SHA256: ${{ steps.verify.outputs.usr_verity_sha256 }}
+          ROOTFS_BUILD_JSON_SHA256: ${{ steps.verify.outputs.rootfs_build_json_sha256 }}
+        run: |
+          for sha in "${USR_EROFS_SHA256:-}" "${USR_VERITY_SHA256:-}" "${ROOTFS_BUILD_JSON_SHA256:-}"; do
+            case "$sha" in
+              *[!0-9a-f]*|'') echo "::error::missing or invalid verified sha256 output"; exit 1 ;;
+            esac
+            [ "${#sha}" -eq 64 ] || { echo "::error::missing or invalid verified sha256 output"; exit 1; }
+          done
+          cd "$BUILD1_DIR"
+          mv usr.erofs TEST-usr.erofs
+          mv usr.verity TEST-usr.verity
+          mv rootfs-build.json TEST-rootfs-build.json
+          printf '%s  TEST-usr.erofs\n%s  TEST-usr.verity\n%s  TEST-rootfs-build.json\n' \
+            "$USR_EROFS_SHA256" "$USR_VERITY_SHA256" "$ROOTFS_BUILD_JSON_SHA256" \
+            > TEST-staging-images.sha256
+          cat TEST-staging-images.sha256
+          sha256sum -c TEST-staging-images.sha256
+      - name: Upload TEST staging image artifacts
+        if: github.repository == 'Digital-Frontier-LDA/regalia-kms' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: TEST-staging-images-${{ steps.verify.outputs.short_sha }}
+          path: |
+            ${{ steps.build.outputs.build1_dir }}/TEST-usr.erofs
+            ${{ steps.build.outputs.build1_dir }}/TEST-usr.verity
+            ${{ steps.build.outputs.build1_dir }}/TEST-rootfs-build.json
+            ${{ steps.build.outputs.build1_dir }}/TEST-staging-images.sha256
           if-no-files-found: error
           retention-days: 3
 
@@ -1452,7 +2080,7 @@ jobs:
   # satisfy it; marking the pull request ready runs everything, and then it can pass.
   ci-gate:
     if: ${{ always() }}
-    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, test-rootfs-image, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
+    needs: [build-test, e2e-swtpm, e2e-netns-disk, e2e-sandbox-policy, known-polkit-rules-debian13, govulncheck, pkcs11-e2e, privileged-and-fuzz, cosmos-node, unlock-boot-qemu, verity-boot-qemu, initrd-reproducible, rootfs-reproducible, test-rootfs-image, test-staging-image, initrd-reproducible-debian, initrd-reproducible-compare, peer-unlock-swtpm, pcrlock-luks-swtpm, uki-build]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -1463,7 +2091,7 @@ jobs:
         run: |
           bad="$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"' <<<"$NEEDS")"
           n="$(jq 'length' <<<"$NEEDS")"
-          [ "$n" -eq 19 ] || { echo "::error::ci-gate sees $n jobs, not 19"; exit 1; }
+          [ "$n" -eq 20 ] || { echo "::error::ci-gate sees $n jobs, not 20"; exit 1; }
           if [ -n "$bad" ]; then
             { echo "### ci-gate: not every job succeeded"; while read -r line; do echo "- $line"; done <<<"$bad"; } >> "$GITHUB_STEP_SUMMARY"
             echo "::error::not every job succeeded:"; echo "$bad"
