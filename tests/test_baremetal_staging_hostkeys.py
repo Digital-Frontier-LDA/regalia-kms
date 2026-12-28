@@ -196,7 +196,7 @@ class StagingHostKeysTest(unittest.TestCase):
         for label, pub_text in add_cases:
             with self.subTest(cmd="add", label=label):
                 pub_path = self.write("bad.pub", pub_text)
-                rc, _, err = run_cli("add", new_target, "birch", pub_path)
+                rc, _, err = run_cli("add", "--new", new_target, "birch", pub_path)
                 self.assertNotEqual(rc, 0)
                 self.assertTrue(err.strip())
                 self.assertFalse(os.path.exists(new_target))
@@ -212,7 +212,7 @@ class StagingHostKeysTest(unittest.TestCase):
         pub1_path = self.write("alder.pub", self.pub1)
         pub2_path = self.write("birch.pub", self.pub2)
 
-        rc, _, err = run_cli("add", path, "alder", pub1_path)
+        rc, _, err = run_cli("add", "--new", path, "alder", pub1_path)
         self.assertEqual(rc, 0, err)
         with open(path, "rb") as f:
             before = f.read()
@@ -240,7 +240,7 @@ class StagingHostKeysTest(unittest.TestCase):
         os.mkdir(dir_pub)
 
         target = os.path.join(self.d, "hostkeys.txt")
-        rc, _, err = run_cli("add", target, "alder", pub1_path)
+        rc, _, err = run_cli("add", "--new", target, "alder", pub1_path)
         self.assertEqual(rc, 0, err)
         with open(target, "rb") as f:
             before = f.read()
@@ -302,7 +302,7 @@ class StagingHostKeysTest(unittest.TestCase):
         pub1_path = self.write("alder.pub", self.pub1)
         pub2_path = self.write("birch.pub", self.pub2)
 
-        rc, _, err = run_cli("add", path, "alder", pub1_path)
+        rc, _, err = run_cli("add", "--new", path, "alder", pub1_path)
         self.assertEqual(rc, 0, err)
         rc, _, err = run_cli("add", path, "birch", pub2_path)
         self.assertEqual(rc, 0, err)
@@ -318,7 +318,7 @@ class StagingHostKeysTest(unittest.TestCase):
 
     def test_check_refuses_shared_key_under_second_node_when_add_skipped(self):
         path = os.path.join(self.d, "hostkeys.txt")
-        rc, _, err = run_cli("add", path, "alder", self.pub1_path)
+        rc, _, err = run_cli("add", "--new", path, "alder", self.pub1_path)
         self.assertEqual(rc, 0, err)
 
         rc, _, err = self.run_check(path, "birch", self.priv1, self.pub1)
@@ -397,7 +397,7 @@ class StagingHostKeysTest(unittest.TestCase):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "secret", "-f", k_enc], check=True)
 
         path = os.path.join(self.d, "hostkeys.txt")
-        rc, _, err = run_cli("add", path, "alder", k1 + ".pub")
+        rc, _, err = run_cli("add", "--new", path, "alder", k1 + ".pub")
         self.assertEqual(rc, 0, err)
         rc, _, err = run_cli("add", path, "birch", k2 + ".pub")
         self.assertEqual(rc, 0, err)
@@ -438,6 +438,118 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertLess(step.index(cmd), step.index("regalia-staging/ssh/ssh_host_ed25519_key"))
         stop = step[step.index("*STOP:*"):]
         self.assertIn("staging_hostkeys.py check", stop)
+        self.assertIn("do not install the pair", stop.lower())
+
+    def test_add_missing_file_without_new_is_refused_and_with_new_works(self):
+        path = os.path.join(self.d, "hostkeys.txt")
+
+        rc, _, err = run_cli("add", path, "alder", self.pub1_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--new", err)
+        self.assertFalse(os.path.exists(path))
+        self.assert_no_temp_files()
+
+        rc, _, err = run_cli("add", "--new", path, "alder", self.pub1_path)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path, "rb") as f:
+            before = f.read()
+
+        rc, _, err = run_cli("add", "--new", path, "birch", self.pub2_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("already exists", err)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assert_no_temp_files()
+
+        rc, _, err = run_cli("add", path, "birch", self.pub2_path)
+        self.assertEqual(rc, 0, err)
+        with open(path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "alder %s\nbirch %s\n" % (self.fp1, self.fp2))
+
+    def test_add_refuses_same_key_with_different_comment(self):
+        path = os.path.join(self.d, "hostkeys.txt")
+        pub_diff_comment, _, _ = make_pub(0x11, "root@birch")
+        pub_no_comment, _, _ = make_pub(0x11, "")
+        pub_diff_path = self.write("diff-comment.pub", pub_diff_comment)
+        pub_no_path = self.write("no-comment.pub", pub_no_comment)
+
+        rc, _, err = run_cli("add", "--new", path, "alder", self.pub1_path)
+        self.assertEqual(rc, 0, err)
+        with open(path, "rb") as f:
+            before = f.read()
+
+        for node, pub_path in (("birch", pub_diff_path), ("cedar", pub_no_path)):
+            with self.subTest(node=node):
+                rc, _, err = run_cli("add", path, node, pub_path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("alder", err)
+                self.assertIn(node, err)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), before)
+                self.assert_no_temp_files()
+
+    def test_bad_node_name_is_refused(self):
+        bad_nodes = ("Alder", "-bad", "bad_name", "", "a" * 33, "alder birch", "alder/birch", "../alder")
+        new_path = os.path.join(self.d, "new-hostkeys.txt")
+        existing_body = ("alder %s\n" % self.fp1).encode("utf-8")
+        existing_path = self.write("existing-hostkeys.txt", existing_body)
+
+        for node in bad_nodes:
+            with self.subTest(node=node):
+                rc, _, err = run_cli("add", "--new", new_path, node, self.pub2_path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("invalid node name", err)
+                self.assertFalse(os.path.exists(new_path))
+
+                rc, _, err = run_cli("add", existing_path, node, self.pub2_path)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("invalid node name", err)
+                with open(existing_path, "rb") as f:
+                    self.assertEqual(f.read(), existing_body)
+
+                rc, _, err = self.run_check(existing_path, node, self.priv1, self.pub1)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("invalid node name", err)
+
+    def test_options_prefixed_pub_line_is_refused(self):
+        path = os.path.join(self.d, "hostkeys.txt")
+        opts_pub = self.write("opts.pub", 'from="10.0.0.1" ' + self.pub1)
+        rc, _, err = run_cli("add", "--new", path, "alder", opts_pub)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("ssh-ed25519", err)
+        self.assertFalse(os.path.exists(path))
+
+    def test_size_limits_are_refused(self):
+        oversized_hostkeys = self.write("big-hostkeys.txt", b"a" * (staging_hostkeys.MAX_BYTES + 1))
+        rc, _, err = self.run_check(oversized_hostkeys, "alder", self.priv1, self.pub1)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("exceeds", err)
+
+        rc, _, err = run_cli("add", oversized_hostkeys, "birch", self.pub2_path)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("exceeds", err)
+
+        oversized_pub = self.write("big.pub", self.pub1.rstrip("\n") + " " + "x" * staging_hostkeys.MAX_PUBKEY_BYTES + "\n")
+        target = os.path.join(self.d, "hostkeys.txt")
+        rc, _, err = run_cli("add", "--new", target, "alder", oversized_pub)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("exceeds", err)
+        self.assertFalse(os.path.exists(target))
+
+    def test_staging_run_1_6_requires_new_for_first_node_and_stop_on_refusal(self):
+        with open(STAGING_RUN, "r", encoding="utf-8") as f:
+            sheet = f.read()
+        start = sheet.index("\n**1.6 The per-host TEST inputs")
+        end = sheet.index("\n**1.7 Name", start + 1)
+        step = sheet[start:end]
+        self.assertIn("staging_hostkeys.py add --new ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub", step)
+        self.assertIn("first staging node", step.lower())
+        self.assertIn("staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub", step)
+        self.assertIn("do not install the pair", step.lower())
+        stop = step[step.index("*STOP:*"):]
+        self.assertIn("add", stop)
+        self.assertIn("check", stop)
         self.assertIn("do not install the pair", stop.lower())
 
     def test_helpers_agree_with_ssh_trust(self):
