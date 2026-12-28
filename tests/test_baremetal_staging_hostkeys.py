@@ -1157,6 +1157,32 @@ class StagingHostKeysTest(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertEqual(calls, [])
 
+    def test_staging_run_1_3_and_1_6_restrict_staging_build_dir_to_0700(self):
+        with open(STAGING_RUN, "r", encoding="utf-8") as f:
+            sheet = f.read()
+        sec13 = sheet[sheet.index("\n**1.3 The TEST root key"):sheet.index("\n**1.4 Build the set")]
+        sec16 = sheet[sheet.index("\n**1.6 The per-host TEST inputs"):sheet.index("\n**1.7 Name")]
+        mkdir_cmd = "mkdir -p ~/staging-build"
+        chmod_cmd = "chmod 0700 ~/staging-build"
+        for section in (sec13, sec16):
+            self.assertIn(mkdir_cmd, section)
+            self.assertIn(chmod_cmd, section)
+            self.assertLess(section.index(mkdir_cmd), section.index(chmod_cmd))
+        self.assertLess(sec13.index(chmod_cmd), sec13.index("~/staging-build/root-key.json"))
+        self.assertLess(sec16.index(chmod_cmd), sec16.index("~/staging-build/ssh_host_ed25519_key"))
+
+        lines = sheet.splitlines()
+        mkdir_indices = [i for i, line in enumerate(lines) if mkdir_cmd in line]
+        self.assertEqual(len(mkdir_indices), 2)
+        for i in mkdir_indices:
+            line = lines[i]
+            same_line = chmod_cmd in line and line.index(mkdir_cmd) < line.index(chmod_cmd)
+            next_line = i + 1 < len(lines) and lines[i + 1].strip() == chmod_cmd
+            self.assertTrue(
+                same_line or next_line,
+                "STAGING-RUN.md line %d: %r must be immediately followed by %r" % (i + 1, line, chmod_cmd),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
