@@ -61,9 +61,13 @@ type FileState struct {
 	// yet); until it is, nothing in the daemon stands a void, and the store's write re-checks
 	// the record anyway, so the replay has one line to stand a void where it belongs.
 	voidedReservations map[string]struct{}
-	closed             bool
-	failed             bool
-	path               string
+	// reservationStateEpochs maps each committed reservation's match facts to
+	// its recorded state epoch (including 0), reconstructed on open and updated
+	// on Reserve so pending-only voids can verify the live state epoch.
+	reservationStateEpochs map[reservationMatchKey]reservationEpochRecord
+	closed                 bool
+	failed                 bool
+	path                   string
 	// directory is the journal's own directory, opened once at OpenFileState and held for the
 	// state's life: the journal is opened relative to it, and the result store works only
 	// through it — nothing is placed or read through the journal's configured path again (the store's path
@@ -537,7 +541,76 @@ func (state *FileState) apply(reservation Reservation) error {
 		state.sequences[reservation.SequenceKey] = *reservation.Sequence
 		state.noteSequenceBounds(reservation.SequenceKey, *reservation.Sequence)
 	}
+	if state.reservationStateEpochs == nil {
+		state.reservationStateEpochs = make(map[reservationMatchKey]reservationEpochRecord)
+	}
+	matchKey := reservationKeyFromReservation(reservation)
+	if existing, exists := state.reservationStateEpochs[matchKey]; exists {
+		if existing.stateEpoch != reservation.StateEpoch {
+			existing.ambiguous = true
+			state.reservationStateEpochs[matchKey] = existing
+		}
+	} else {
+		state.reservationStateEpochs[matchKey] = reservationEpochRecord{stateEpoch: reservation.StateEpoch}
+	}
 	return nil
+}
+
+type reservationMatchKey struct {
+	objectID      string
+	principal     string
+	nonce         string
+	purpose       string
+	environment   string
+	payloadSHA256 string
+	hasSequence   bool
+	sequence      uint64
+	expiresAt     string
+}
+
+type reservationEpochRecord struct {
+	stateEpoch int64
+	ambiguous  bool
+}
+
+func reservationKeyFromReservation(reservation Reservation) reservationMatchKey {
+	var hasSequence bool
+	var sequence uint64
+	if reservation.Sequence != nil {
+		hasSequence = true
+		sequence = *reservation.Sequence
+	}
+	return reservationMatchKey{
+		objectID:      reservation.ObjectID,
+		principal:     reservation.Principal,
+		nonce:         reservation.Nonce,
+		purpose:       reservation.Purpose,
+		environment:   reservation.Environment,
+		payloadSHA256: reservation.PayloadSHA256,
+		hasSequence:   hasSequence,
+		sequence:      sequence,
+		expiresAt:     reservation.ExpiresAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func reservationKeyFromMarker(marker ResultStoreMarker) reservationMatchKey {
+	var hasSequence bool
+	var sequence uint64
+	if marker.Sequence != nil {
+		hasSequence = true
+		sequence = *marker.Sequence
+	}
+	return reservationMatchKey{
+		objectID:      marker.ObjectID,
+		principal:     marker.Principal,
+		nonce:         marker.Nonce,
+		purpose:       marker.Purpose,
+		environment:   marker.Environment,
+		payloadSHA256: marker.PayloadSHA256,
+		hasSequence:   hasSequence,
+		sequence:      sequence,
+		expiresAt:     marker.ExpiresAt.UTC().Format(time.RFC3339Nano),
+	}
 }
 
 func (state *FileState) Ready(context.Context) bool {
