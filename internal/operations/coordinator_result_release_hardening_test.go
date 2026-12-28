@@ -1057,3 +1057,65 @@ func TestStoreWriteZeroesPrivateCloneBeforeSignalingCompletion(t *testing.T) {
 		t.Fatalf("sawRefusal = %t wasZeroed = %t, want store-write private clone already zeroed when not-admitted is recorded", sawRefusal, wasZeroed)
 	}
 }
+
+func stripMarkerState(t *testing.T, markerPath string) {
+	t.Helper()
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	delete(doc, "state")
+	updated, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyMarkerReleasesOnIdenticalRetryAndKeepsCreatedRefusalSemantics(t *testing.T) {
+	t.Run("releases to identical retry and verifies trail", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		entry := d.execute(t)
+		stripMarkerState(t, filepath.Join(d.results, d.resultKey(t)+".created"))
+		d.wantDelivery(t, entry)
+		if err := VerifyReleaseTrail(d.events(t), d.store.FileState); err != nil {
+			t.Fatalf("VerifyReleaseTrail failed for legacy marker: %v", err)
+		}
+	})
+
+	t.Run("usual release conditions still apply to legacy marker", func(t *testing.T) {
+		d := newReleaseDrill(t, "cosmos")
+		entry := d.execute(t)
+		key := d.resultKey(t)
+		entryPath := filepath.Join(d.results, key)
+		stripMarkerState(t, entryPath+".created")
+
+		d.stateEpoch++
+		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+		d.stateEpoch--
+
+		savedNow := d.now
+		d.now = entry.ExpiresAt.Add(time.Second)
+		d.wantRefusal(t, d.retry, http.StatusForbidden, "DENIED")
+		d.now = savedNow
+
+		if err := os.WriteFile(entryPath, []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d.wantRefusal(t, d.retry, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE")
+
+		if err := os.Remove(entryPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.store.PrepareRelease(t.Context(), entry.ResultStoreMarker); !errors.Is(err, policy.ErrNoStoredResult) {
+			t.Fatalf("PrepareRelease with legacy marker and absent entry = %v, want ErrNoStoredResult", err)
+		}
+		d.wantRefusal(t, d.retry, http.StatusConflict, "CONFLICT")
+	})
+}

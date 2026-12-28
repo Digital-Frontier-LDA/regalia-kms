@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestReadResultStoreEntryRefusesCorruptMarkerWhenEntryIsAbsent(t *testing.T) {
@@ -336,4 +337,188 @@ func TestPartialDecodeErrorZeroesDecodedEntryBytes(t *testing.T) {
 		t.Fatal("InspectResultStoreKey partial decode returned nil error")
 	}
 	assertDecodedZeroed(t, decoded)
+}
+
+func writeLegacyMarker(t *testing.T, markerPath string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	delete(doc, "state")
+	updated, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return updated
+}
+
+func reserveFixture(t *testing.T, state *FileState, entry ResultStoreEntry) {
+	t.Helper()
+	err := state.Reserve(t.Context(), Reservation{
+		PolicyID:      entry.PolicyID,
+		ObjectID:      entry.ObjectID,
+		Epoch:         entry.FencingEpoch,
+		StateEpoch:    entry.StateEpoch,
+		Principal:     entry.Principal,
+		Nonce:         entry.Nonce,
+		UTCDate:       entry.ExpiresAt.UTC().Format(utcDateLayout),
+		Amounts:       map[string]uint64{"ureg": 1},
+		DailyCaps:     map[string]uint64{"ureg": 100},
+		Sequence:      entry.Sequence,
+		SequenceKey:   "akashnet-2:7",
+		Purpose:       entry.Purpose,
+		Environment:   entry.Environment,
+		PayloadSHA256: entry.PayloadSHA256,
+		ExpiresAt:     entry.ExpiresAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyMarkerReadVoidAndCollectionSemantics(t *testing.T) {
+	t.Run("legacy marker is read as created and never voided", func(t *testing.T) {
+		state := openState(t)
+		entry := releaseEntryFixture()
+		reserveFixture(t, state, entry)
+		if err := state.StoreResult(t.Context(), entry); err != nil {
+			t.Fatal(err)
+		}
+		key := resultStoreKey(entry.ResultStoreMarker)
+		entryPath := filepath.Join(state.path+resultStoreSuffix, key)
+		markerPath := entryPath + resultStoreMarkerSuffix
+		legacyBytes := writeLegacyMarker(t, markerPath)
+
+		if _, err := state.ReadResultStoreEntry(entry); err != nil {
+			t.Fatalf("ReadResultStoreEntry with legacy marker = %v, want nil", err)
+		}
+		if _, err := state.ReadResultStoreMarker(entry); err != nil {
+			t.Fatalf("ReadResultStoreMarker with legacy marker = %v, want nil", err)
+		}
+		if _, err := state.PrepareRelease(t.Context(), entry.ResultStoreMarker); err != nil {
+			t.Fatalf("PrepareRelease with legacy marker = %v, want nil", err)
+		}
+		evidence, err := state.InspectResultStoreKey(key)
+		if err != nil || !evidence.HasEntry || !evidence.HasMarker || evidence.MarkerState != resultMarkerStateCreated {
+			t.Fatalf("InspectResultStoreKey with legacy marker = (%#v, %v), want HasEntry=true HasMarker=true MarkerState=created", evidence, err)
+		}
+		if err := state.VoidPendingResult(t.Context(), entry.ResultStoreMarker, entry.StateEpoch); !errors.Is(err, ErrResultVoidRefused) {
+			t.Fatalf("VoidPendingResult with legacy marker and entry = %v, want ErrResultVoidRefused", err)
+		}
+
+		if err := os.Remove(entryPath); err != nil {
+			t.Fatal(err)
+		}
+		evidence, err = state.InspectResultStoreKey(key)
+		if err != nil || evidence.HasEntry || !evidence.HasMarker || evidence.MarkerState != resultMarkerStateCreated {
+			t.Fatalf("InspectResultStoreKey with legacy marker alone = (%#v, %v), want HasEntry=false HasMarker=true MarkerState=created", evidence, err)
+		}
+		if _, err := state.ReadResultStoreEntry(entry); !errors.Is(err, ErrNoStoredResult) {
+			t.Fatalf("ReadResultStoreEntry with legacy marker alone = %v, want ErrNoStoredResult", err)
+		}
+		if _, err := state.PrepareRelease(t.Context(), entry.ResultStoreMarker); !errors.Is(err, ErrNoStoredResult) {
+			t.Fatalf("PrepareRelease with legacy marker alone = %v, want ErrNoStoredResult", err)
+		}
+		if err := state.VoidPendingResult(t.Context(), entry.ResultStoreMarker, entry.StateEpoch); !errors.Is(err, ErrResultVoidRefused) {
+			t.Fatalf("VoidPendingResult with legacy marker alone = %v, want ErrResultVoidRefused", err)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("legacy marker was removed by VoidPendingResult: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name  string
+			value any
+		}{
+			{"explicit empty state", ""},
+			{"explicit null state", nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var doc map[string]any
+				if err := json.Unmarshal(legacyBytes, &doc); err != nil {
+					t.Fatal(err)
+				}
+				doc["state"] = tc.value
+				mutated, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(markerPath, mutated, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := state.ReadResultStoreEntry(entry); err == nil || errors.Is(err, ErrNoStoredResult) {
+					t.Fatalf("ReadResultStoreEntry(%s) = %v, want non-absence error", tc.name, err)
+				}
+				if _, err := state.InspectResultStoreKey(key); err == nil {
+					t.Fatalf("InspectResultStoreKey(%s) = nil, want error", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("collection of expired legacy entry proceeds and collects keys after it", func(t *testing.T) {
+		state := openState(t)
+		e1 := releaseEntryFixture()
+		e1.Nonce = "legacy-collect-1"
+		e2 := releaseEntryFixture()
+		e2.Nonce = "legacy-collect-2"
+		k1 := resultStoreKey(e1.ResultStoreMarker)
+		k2 := resultStoreKey(e2.ResultStoreMarker)
+		legacyEntry, laterEntry := e1, e2
+		legacyKey, laterKey := k1, k2
+		if legacyKey > laterKey {
+			legacyEntry, laterEntry = e2, e1
+			legacyKey, laterKey = k2, k1
+		}
+		if err := state.StoreResult(t.Context(), legacyEntry); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.StoreResult(t.Context(), laterEntry); err != nil {
+			t.Fatal(err)
+		}
+		storeDir := state.path + resultStoreSuffix
+		legacyEntryPath := filepath.Join(storeDir, legacyKey)
+		legacyMarkerPath := legacyEntryPath + resultStoreMarkerSuffix
+		laterEntryPath := filepath.Join(storeDir, laterKey)
+		laterMarkerPath := laterEntryPath + resultStoreMarkerSuffix
+		writeLegacyMarker(t, legacyMarkerPath)
+
+		collectAt := legacyEntry.ExpiresAt.Add(time.Second)
+		if err := state.CollectExpiredResults(t.Context(), collectAt); err != nil {
+			t.Fatalf("CollectExpiredResults with expired legacy entry = %v, want nil", err)
+		}
+		for _, p := range []string{legacyEntryPath, laterEntryPath} {
+			if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expired entry %s still present after collection (err=%v)", p, err)
+			}
+		}
+		for _, p := range []string{legacyMarkerPath, laterMarkerPath} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("marker %s missing after collection: %v", p, err)
+			}
+		}
+
+		if err := state.StoreResult(t.Context(), laterEntry); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.CollectExpiredResults(t.Context(), collectAt); err != nil {
+			t.Fatalf("CollectExpiredResults with collected legacy marker before expired entry = %v, want nil", err)
+		}
+		if _, err := os.Stat(laterEntryPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("later expired entry %s still present after second collection (err=%v)", laterEntryPath, err)
+		}
+		for _, p := range []string{legacyMarkerPath, laterMarkerPath} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("marker %s missing after second collection: %v", p, err)
+			}
+		}
+	})
 }
