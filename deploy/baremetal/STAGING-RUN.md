@@ -74,8 +74,9 @@ Plus the clean checkout at the recorded commit (1.1): the installer makes the fi
 checkout's own `bootnext.py` (`install-host.sh:102`, `540`), so section 2.4 runs from the checkout's root, and
 2.3 checks the checkout holds the recorded commit and nothing else.
 
-Plus the per-host TEST inputs of section 1.6 (host key pair, authorized_keys line, TEST site.json and the TEST
-ruleset, TEST config.json and its PKI files, audit-ship TEST inputs, the networkd and sshd drop-in files).
+Plus the per-host TEST inputs of section 1.6 (host key pair, the operator's staging host-key file,
+authorized_keys line, TEST site.json and the TEST ruleset, TEST config.json and its PKI files, audit-ship
+TEST inputs, the networkd and sshd drop-in files).
 
 ## 1. Before the day (on a build machine)
 
@@ -187,6 +188,9 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   For every later staging node, omit `--new` so a missing or mistyped file is refused instead of started fresh:
   `python3 -Es deploy/baremetal/staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
   If `add` or `check` refuses, STOP and do not install the pair.
+  The file `~/staging-build/staging-hostkeys.txt` lives outside the checkout (`~/staging-build/` on the build
+  machine, or beside the checkout on the laptop) and travels with the per-host files to the live ISO where
+  section 2.5 runs (only the key pair is installed onto `/var`; `staging-hostkeys.txt` is not copied onto `/var`).
   The pair goes in the staging directory outside the checkout
   (`~/staging-build/`, section 1.3's directory on the build machine; made beside the checkout on the
   laptop): a private key in the tree, or any untracked file in it, fails 2.3's clean check.
@@ -371,7 +375,7 @@ serial**, privately, before anything is written to it.
 *Duration:* 15 min. *STOP:* no `/sys/firmware/efi`; a required tool missing with no fix; the target disk not
 nameable by serial (`install-host.sh` refuses a disk that reports none).
 
-**2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set: `~/staging-build/staging-artifacts` only, never all of `~/staging-build`, which also holds the root key and the TEST lockout value) and the clean
+**2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set: `~/staging-build/staging-artifacts` only, never all of `~/staging-build`, which also holds the root key and the TEST lockout value), the per-host TEST inputs of section 1.6 by name (including `~/staging-build/staging-hostkeys.txt`, travelling alongside the per-host files to the live ISO where section 2.5 runs), and the clean
 checkout at the recorded commit over the owner's transfer path (section 0). In the set, first `sha256sum TEST-manifest.json` against the recorded value (section 1.5): STOP here if
 it differs. Then every install input, the Secure Boot certificate included, and `rootfs/TEST-rootfs.tar` (not an install
 input, but the source of section 2.5's group numbers), against its digest in that manifest — not against
@@ -462,9 +466,11 @@ SHIP_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="re
 ```
 
 immediately before installing the host key pair, check the pair about to be installed against the operator's
-staging host-key file (it derives the public key from the private key with `ssh-keygen -y -P "" -f`, verifies
-the adjacent `.pub` matches it, and refuses unless the file is valid and lists `<node>` with that exact key
-and no other node with it; if it refuses, STOP and do not install the pair onto `/var`):
+staging host-key file (`<per-host>/staging-hostkeys.txt`, the carried copy of `~/staging-build/staging-hostkeys.txt`
+brought alongside the per-host files; it is not copied onto `/var`): it derives the public key from the private
+key with `ssh-keygen -y -P "" -f`, verifies the adjacent `.pub` matches it, and refuses unless the file is valid
+and lists `<node>` with that exact key and no other node with it; if it refuses, STOP and do not install the pair
+onto `/var`:
 
 ```sh
 python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key
@@ -927,7 +933,9 @@ record but the private run record):**
 - **The escrow copy of the TEST TPM lockout authorization**, made, escrowed and read back at section 1.8: without it
   2.7a cannot be done. The value's own file is not brought (1.8).
 - **The per-host TEST inputs of section 1.6**, made off-box: the staging SSH host key pair (with the
-  fingerprint pinned from it), the operator's `authorized_keys` line, the TEST site.json and the TEST ruleset
+  fingerprint pinned from it), the operator's staging host-key file (`~/staging-build/staging-hostkeys.txt`,
+  travelling alongside the per-host files to the live ISO for section 2.5's check and not installed onto `/var`),
+  the operator's `authorized_keys` line, the TEST site.json and the TEST ruleset
   (`regalia-kms.nft`), the TEST config.json with its PKI and policy files (validated by `-check-config`),
   `opensc.conf`, the audit-ship TEST inputs, the networkd file and the sshd drop-in.
 - **The build inputs:** the recorded main commit, the pinned snapshot, and the TEST root key (section 1.3).

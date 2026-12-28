@@ -568,7 +568,7 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertIn("~/staging-build/staging-hostkeys.txt", sec16)
         self.assertIn("outside the checkout", sec16)
         self.assertIn("travels with the per-host files to the live ISO where section 2.5 runs", sec16)
-        self.assertIn("not onto `/var`", sec16)
+        self.assertIn("not copied onto `/var`", sec16)
 
         sec23 = section("\n**2.3 Copy the set", "\n**2.3a Confirm")
         self.assertIn("~/staging-build/staging-hostkeys.txt", sec23)
