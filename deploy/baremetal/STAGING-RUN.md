@@ -505,12 +505,13 @@ python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostke
 If any step after `mkdir` fails, including a refusal by `check`, remove only the directory you just
 created with `rm -rf -- "$HOME/staging-key-copy"` before retrying. Never install a pair from a failed attempt.
 
+For removable media, install the host key pair below from `$HOME/staging-key-copy/ssh_host_ed25519_key` and
+`$HOME/staging-key-copy/ssh_host_ed25519_key.pub`; once the listing below shows both on `/var`, remove the copy
+with `rm -rf -- "$HOME/staging-key-copy"`.
+
 After `check` succeeds, write the files of section 1.6 under `/mnt/lib/` at their /var names:
 `regalia-staging/authorized_keys` (0600), `regalia-staging/ssh/ssh_host_ed25519_key{,.pub}` (0600/0644, root's,
-the modes `image/staging/sshd-hostkey-check.sh` refuses without). For removable media, install this pair from
-`$HOME/staging-key-copy/ssh_host_ed25519_key` and `$HOME/staging-key-copy/ssh_host_ed25519_key.pub`; once the
-listing below shows both on `/var`, remove the copy with `rm -rf -- "$HOME/staging-key-copy"`.
-Continue with `regalia-staging/sshd_config.d/10-staging.conf`
+the modes `image/staging/sshd-hostkey-check.sh` refuses without), `regalia-staging/sshd_config.d/10-staging.conf`
 (0600), `regalia-staging/network/10-regalia-staging.network` (0644), `regalia-etc/regalia-kms/config.json`
 (0640 root:$KMS_GID, as the e2e installs it root:regalia-kms, `kms-hardened-serve.sh:157-158`), the KMS's own
 files the config names, each at the /var twin of the /etc name the config points to (the e2e installs the

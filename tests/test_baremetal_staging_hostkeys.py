@@ -475,12 +475,16 @@ class StagingHostKeysTest(unittest.TestCase):
         )
         self.assertIn("same copied pair from `$key_dir`", instructions)
         self.assertIn("/mnt/lib/", instructions)
-        install_pair = step[step.index(install_line):step.index("regalia-staging/sshd_config.d/")]
         self.assertIn(
-            "For removable media, install this pair from `$HOME/staging-key-copy/ssh_host_ed25519_key` and "
+            "Before copying either file, verify that the directory is real, is owned by the operator and has mode `0700`.",
+            instructions,
+        )
+        self.assertIn("instead of the pair on the media", instructions)
+        self.assertIn(
+            "For removable media, install the host key pair below from `$HOME/staging-key-copy/ssh_host_ed25519_key` and "
             "`$HOME/staging-key-copy/ssh_host_ed25519_key.pub`; once the listing below shows both on `/var`, "
             'remove the copy with `rm -rf -- "$HOME/staging-key-copy"`.',
-            " ".join(install_pair.split()),
+            instructions,
         )
         stop = step[step.index("*STOP:*"):]
         self.assertIn("the directory check fails, either copy fails", stop)
@@ -1202,6 +1206,7 @@ class StagingHostKeysTest(unittest.TestCase):
         mkdir_cmd = "mkdir -p ~/staging-build"
         chmod_cmd = "chmod 0700 ~/staging-build"
         self.assertIn(mkdir_cmd + " && \\\n" + chmod_cmd, sec16)
+        self.assertIn("If either command fails, STOP.", sec16)
         for section in (sec13, sec16):
             self.assertIn(mkdir_cmd, section)
             self.assertIn(chmod_cmd, section)
