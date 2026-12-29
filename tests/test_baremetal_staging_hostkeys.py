@@ -444,24 +444,50 @@ class StagingHostKeysTest(unittest.TestCase):
         end = sheet.index("\n**2.6 First boot", start + 1)
         step = sheet[start:end]
         direct_cmd = "staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key"
-        copy_priv = "install -m 0600 <per-host>/ssh_host_ed25519_key <key copy>"
-        copy_pub = "install -m 0644 <per-host>/ssh_host_ed25519_key.pub <key copy>.pub"
-        copy_cmd = "staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <key copy>"
+        copy_priv = 'install -m 0600 <per-host>/ssh_host_ed25519_key "$key_dir/ssh_host_ed25519_key"'
+        copy_pub = 'install -m 0644 <per-host>/ssh_host_ed25519_key.pub "$key_dir/ssh_host_ed25519_key.pub"'
+        copy_cmd = 'staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> "$key_dir/ssh_host_ed25519_key"'
         install_line = "regalia-staging/ssh/ssh_host_ed25519_key"
-        for expected in (direct_cmd, copy_priv, copy_pub, copy_cmd):
-            self.assertIn(expected, step)
-        # A failed copy must stop the chain, so check never sees a pair left there earlier.
-        self.assertIn(copy_priv + " && \\\n" + copy_pub + " && \\\npython3 -Es deploy/baremetal/" + copy_cmd, step)
-        self.assertLess(step.index(copy_priv), step.index(copy_cmd))
-        self.assertLess(step.index(copy_pub), step.index(copy_cmd))
+        self.assertIn(direct_cmd, step)
+        # A failed directory check must prevent both copies, and a failed copy must prevent check.
+        chain = " && \\\n".join((
+            'key_dir="$HOME/staging-key-copy"',
+            'mkdir -m 0700 "$key_dir"',
+            '[ -d "$key_dir" ] && [ ! -L "$key_dir" ]',
+            """[ "$(stat -c '%u:%a' -- "$key_dir")" = "$(id -u):700" ]""",
+            copy_priv,
+            copy_pub,
+            "python3 -Es deploy/baremetal/" + copy_cmd,
+        ))
         self.assertLess(step.index(direct_cmd), step.index(install_line))
-        self.assertLess(step.index(copy_cmd), step.index(install_line))
-        after_removable = " ".join(step[step.index("removable media"):step.index(install_line)].split())
-        self.assertIn("same copied pair", after_removable)
-        self.assertIn("<key copy>", after_removable)
-        self.assertIn("<key copy>.pub", after_removable)
-        self.assertIn("/mnt/lib/", after_removable)
+        media_start = step.index("If `<per-host>/ssh_host_ed25519_key` came from removable media")
+        removable = step[media_start:step.index(install_line)]
+        self.assertIn(chain, removable)
+        instructions = " ".join(removable.split())
+        self.assertIn(
+            "If any command fails, including if the directory already exists, STOP and do not install the pair.",
+            instructions,
+        )
+        self.assertIn(
+            "If any step after `mkdir` fails, including a refusal by `check`, remove only the directory you just "
+            'created with `rm -rf -- "$HOME/staging-key-copy"` before retrying. Never install a pair from a failed attempt.',
+            instructions,
+        )
+        self.assertIn("same copied pair from `$key_dir`", instructions)
+        self.assertIn("/mnt/lib/", instructions)
+        self.assertIn(
+            "Before copying either file, verify that the directory is real, is owned by the operator and has mode `0700`.",
+            instructions,
+        )
+        self.assertIn("instead of the pair on the media", instructions)
+        self.assertIn(
+            "For removable media, install the host key pair below from `$HOME/staging-key-copy/ssh_host_ed25519_key` and "
+            "`$HOME/staging-key-copy/ssh_host_ed25519_key.pub`; once the listing below shows both on `/var`, "
+            'remove the copy with `rm -rf -- "$HOME/staging-key-copy"`.',
+            instructions,
+        )
         stop = step[step.index("*STOP:*"):]
+        self.assertIn("the directory check fails, either copy fails", stop)
         self.assertIn("staging_hostkeys.py check", stop)
         self.assertIn("do not install the pair", stop.lower())
 
@@ -1179,6 +1205,8 @@ class StagingHostKeysTest(unittest.TestCase):
         sec16 = sheet[sheet.index("\n**1.6 The per-host TEST inputs"):sheet.index("\n**1.7 Name")]
         mkdir_cmd = "mkdir -p ~/staging-build"
         chmod_cmd = "chmod 0700 ~/staging-build"
+        self.assertIn(mkdir_cmd + " && \\\n" + chmod_cmd, sec16)
+        self.assertIn("If either command fails, STOP.", sec16)
         for section in (sec13, sec16):
             self.assertIn(mkdir_cmd, section)
             self.assertIn(chmod_cmd, section)

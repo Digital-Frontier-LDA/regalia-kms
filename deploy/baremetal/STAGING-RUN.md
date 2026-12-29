@@ -175,8 +175,14 @@ files the image gates on (`deploy/baremetal/image/etc-inventory.txt` [per-host],
 [per-host]), staged onto /var in section 2.5. None of them is written by a repository command: **[NOT ON MAIN]**
 there is no staging per-host installer on main (the units' comments refer to one, "stage-perhost",
 `deploy/baremetal/image/staging/sshd-hostkey-check.sh`), so each file is made off-box and carried to the
-host. The files made here go in `~/staging-build/` (section 1.3's directory): `mkdir -p ~/staging-build && chmod 0700 ~/staging-build`
-first (making it where it is missing and restricting an existing directory to the operator) — a `go build -o` and a shell redirect do not make parent directories.
+host. On the laptop or build machine, prepare `~/staging-build/` outside the checkout before writing
+any per-host files. Restrict it to the operator even if it already exists from section 1.3.
+If either command fails, STOP.
+
+```sh
+mkdir -p ~/staging-build && \
+chmod 0700 ~/staging-build
+```
 
 - **The staging SSH host key**, made once off-box, per node, so the operator pins its fingerprint and no
   connection ever trusts a key on first use (`image/staging/sshd-hostkey-check.sh`: sshd never makes one):
@@ -481,17 +487,29 @@ python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostke
 ```
 
 If `<per-host>/ssh_host_ed25519_key` came from removable media (`ssh-keygen -y` refuses group/other-readable
-keys), copy the pair into an operator-owned `0700` directory first (`<key copy>` and `<key copy>.pub`), run
-`check` on `<key copy>`, and install that same copied pair (`<key copy>` and `<key copy>.pub`) under `/mnt/lib/`
-below instead of `<per-host>/ssh_host_ed25519_key{,.pub}`. The commands are chained: if either copy fails, nothing is checked; STOP, and do not install a pair left there earlier:
+keys), create a fresh directory in the operator's home on the live ISO. Before copying either file,
+verify that the directory is real, is owned by the operator and has mode `0700`. If any command fails,
+including if the directory already exists, STOP and do not install the pair. After `check` succeeds,
+install that same copied pair from `$key_dir` under `/mnt/lib/` below instead of the pair on the media.
 
 ```sh
-install -m 0600 <per-host>/ssh_host_ed25519_key <key copy> && \
-install -m 0644 <per-host>/ssh_host_ed25519_key.pub <key copy>.pub && \
-python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <key copy>
+key_dir="$HOME/staging-key-copy" && \
+mkdir -m 0700 "$key_dir" && \
+[ -d "$key_dir" ] && [ ! -L "$key_dir" ] && \
+[ "$(stat -c '%u:%a' -- "$key_dir")" = "$(id -u):700" ] && \
+install -m 0600 <per-host>/ssh_host_ed25519_key "$key_dir/ssh_host_ed25519_key" && \
+install -m 0644 <per-host>/ssh_host_ed25519_key.pub "$key_dir/ssh_host_ed25519_key.pub" && \
+python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> "$key_dir/ssh_host_ed25519_key"
 ```
 
-then write, under `/mnt/lib/`, the files of section 1.6 at their /var names:
+If any step after `mkdir` fails, including a refusal by `check`, remove only the directory you just
+created with `rm -rf -- "$HOME/staging-key-copy"` before retrying. Never install a pair from a failed attempt.
+
+For removable media, install the host key pair below from `$HOME/staging-key-copy/ssh_host_ed25519_key` and
+`$HOME/staging-key-copy/ssh_host_ed25519_key.pub`; once the listing below shows both on `/var`, remove the copy
+with `rm -rf -- "$HOME/staging-key-copy"`.
+
+After `check` succeeds, write the files of section 1.6 under `/mnt/lib/` at their /var names:
 `regalia-staging/authorized_keys` (0600), `regalia-staging/ssh/ssh_host_ed25519_key{,.pub}` (0600/0644, root's,
 the modes `image/staging/sshd-hostkey-check.sh` refuses without), `regalia-staging/sshd_config.d/10-staging.conf`
 (0600), `regalia-staging/network/10-regalia-staging.network` (0644), `regalia-etc/regalia-kms/config.json`
@@ -520,9 +538,10 @@ KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:445; the rules
 sheet's own choice. Correct a wrong owner or mode here (`chown`, `chmod`) and list again; then
 `umount /mnt && cryptsetup close regalia-var`.
 *Expected:* exactly the staged files, each with the owner, group and mode above.
-*Duration:* 15 min. *STOP:* `staging_hostkeys.py check` refuses the host-key file or the key pair (do not install the pair onto `/var`), a missing or extra file, or an owner, group or mode that still differs — do not boot the
-host on it; the LUKS volume will not open with the passphrase (wrong disk or wrong volume —
-stop; do not retry passphrases at the console).
+*Duration:* 15 min. *STOP:* if the directory check fails, either copy fails, or `staging_hostkeys.py check`
+refuses the host-key file or the key pair, do not install the pair onto `/var`. If a file is missing or
+extra, or an owner, group or mode still differs, do not boot the host. If the LUKS volume will not open
+with the passphrase (wrong disk or wrong volume), stop and do not retry passphrases at the console.
 
 **2.6 First boot; the console on tty1.** Before the first boot, append the TEST certificate to db in RBSU, from
 the file on iLO virtual media (README "Our certificate in db"; the README's order, README:69: **install, then
