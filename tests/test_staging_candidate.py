@@ -1,5 +1,6 @@
 """Dispatch, signing, installation inputs and key checks for the TEST candidate."""
 import base64
+import bz2
 import gzip
 import hashlib
 import io
@@ -10,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 from cryptography.hazmat.primitives import serialization
@@ -18,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from deploy.baremetal import uki
 from tests import test_baremetal_uki as uki_fixture
 from tests.test_baremetal_install_host import run_installer_step1
-from tools.check_staging_candidate import check_candidate, check_uki, private_needles
+from tools.check_staging_candidate import check_candidate, check_uki, private_needles, scan_rootfs
 from tools.staging_manifest import INSTALL_INPUTS, ROLES, write_manifest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -300,13 +302,42 @@ class CandidateScan(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "private key material"):
                         check_candidate(self.directory, self.needles)
 
+    def rootfs_with_member(self, name, contents):
+        path = self.directory / "rootfs.tar"
+        member = tarfile.TarInfo("usr/share/" + name)
+        member.size = len(contents)
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(contents))
+        return path
+
     def test_compressed_rootfs_member(self):
-        for suffix, compress in (("gz", gzip.compress), ("xz", lzma.compress)):
-            with self.subTest(suffix=suffix):
-                member = tarfile.TarInfo("usr/share/example." + suffix)
-                contents = compress(base64.b64encode(self.seed))
-                member.size = len(contents)
-                with tarfile.open(self.directory / "rootfs.tar", "w") as archive:
-                    archive.addfile(member, io.BytesIO(contents))
-                with self.assertRaisesRegex(ValueError, "private key material"):
-                    check_candidate(self.directory, self.needles)
+        payload = base64.b64encode(self.seed)
+        cases = [
+            ("example.gz", gzip.compress(payload), "private key material"),
+            ("example.xz", lzma.compress(payload), "private key material"),
+            ("example.bz2", bz2.compress(payload), "private key material"),
+            ("example.bin", gzip.compress(payload), "private key material"),
+        ]
+        try:
+            from compression import zstd
+        except ImportError:
+            # Even a valid empty frame must be refused without a decoder.
+            empty_frame = b"\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00"
+            cases.append(("example", empty_frame, "cannot scan zstd rootfs member"))
+        else:
+            cases.append(("example", zstd.compress(payload), "private key material"))
+        for name, contents, error in cases:
+            with self.subTest(name=name):
+                path = self.rootfs_with_member(name, contents)
+                # Small compressed frames can contain the literal payload. Exercise
+                # the member scan independently of the raw tar scan.
+                with self.assertRaisesRegex(ValueError, error):
+                    scan_rootfs(path, self.needles)
+
+    def test_rootfs_member_unpack_limit(self):
+        with mock.patch.object(uki, "MAX_UNPACKED", 64):
+            self.rootfs_with_member("example", bz2.compress(bytes(64)))
+            check_candidate(self.directory, self.needles)
+            self.rootfs_with_member("example", bz2.compress(bytes(65)))
+            with self.assertRaisesRegex(ValueError, "compressed rootfs member too large"):
+                check_candidate(self.directory, self.needles)

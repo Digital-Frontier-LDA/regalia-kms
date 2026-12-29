@@ -8,6 +8,8 @@ from deploy.baremetal import uki
 
 ROLES = ("initrd", "system", "secure-boot")
 INSTALL_INPUTS = ("TEST-staging.efi", "TEST-staging.signed.json", "rootfs-build.json", "usr.erofs", "usr.verity")
+# Keep the installer's TEST field names distinct from test function references.
+STAGING_MARKER_PREFIX = "test_"
 
 
 def digest(path):
@@ -45,7 +47,9 @@ def write_manifest(directory):
 
     manifest = {
         "schema": "regalia.staging-artifacts/v1",
-        "test_only": True, "test_certificates": subjects, "variant": root["variant"],
+        STAGING_MARKER_PREFIX + "only": True,
+        STAGING_MARKER_PREFIX + "certificates": subjects,
+        "variant": root["variant"],
         "name": record["name"], "commit": root["commit"], "snapshot": root["snapshot"],
         "usrhash": record["usr_roothash"], "files": files,
     }

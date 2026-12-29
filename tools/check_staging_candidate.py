@@ -1,5 +1,6 @@
 """Check the flat TEST artifact before upload, without printing file contents."""
 import base64
+import bz2
 import gzip
 import hashlib
 import lzma
@@ -54,19 +55,39 @@ def scan_initrd(path, needles):
                     scan(contents, needles)
 
 
+def scan_rootfs_member(member, needles):
+    header = member.read(6)
+    if header.startswith(b"\x1f\x8b"):
+        decompress = gzip.open
+    elif header.startswith(b"\xfd7zXZ\x00"):
+        decompress = lzma.open
+    elif header.startswith(b"BZh"):
+        decompress = bz2.open
+    elif header.startswith(b"\x28\xb5\x2f\xfd"):
+        try:
+            from compression import zstd
+        except ImportError:
+            raise ValueError("cannot scan zstd rootfs member without a standard-library decoder") from None
+        decompress = zstd.open
+    else:
+        return  # The raw tar was already scanned.
+
+    member.seek(0)
+    contents = bytearray()
+    with decompress(member, "rb") as stream:
+        while chunk := stream.read(min(1024 * 1024, uki.MAX_UNPACKED - len(contents) + 1)):
+            if len(contents) + len(chunk) > uki.MAX_UNPACKED:
+                raise ValueError("compressed rootfs member too large to scan")
+            contents.extend(chunk)
+    scan(contents, needles)
+
+
 def scan_rootfs(path, needles):
     with tarfile.open(path, "r:") as archive:
         for member in archive:
-            if not member.isfile() or not member.name.endswith((".gz", ".xz")):
-                continue
-            decompress = gzip.open if member.name.endswith(".gz") else lzma.open
-            with archive.extractfile(member) as compressed, decompress(compressed, "rb") as stream:
-                contents = bytearray()
-                while chunk := stream.read(1024 * 1024):
-                    contents.extend(chunk)
-                    if len(contents) > uki.MAX_UNPACKED:
-                        raise ValueError("compressed rootfs member too large to scan")
-                scan(contents, needles)
+            if member.isfile():
+                with archive.extractfile(member) as contents:
+                    scan_rootfs_member(contents, needles)
 
 
 def private_needles(private):
