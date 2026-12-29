@@ -450,6 +450,8 @@ class StagingHostKeysTest(unittest.TestCase):
         install_line = "regalia-staging/ssh/ssh_host_ed25519_key"
         for expected in (direct_cmd, copy_priv, copy_pub, copy_cmd):
             self.assertIn(expected, step)
+        # A failed copy must stop the chain, so check never sees a pair left there earlier.
+        self.assertIn(copy_priv + " && \\\n" + copy_pub + " && \\\npython3 -Es deploy/baremetal/" + copy_cmd, step)
         self.assertLess(step.index(copy_priv), step.index(copy_cmd))
         self.assertLess(step.index(copy_pub), step.index(copy_cmd))
         self.assertLess(step.index(direct_cmd), step.index(install_line))
