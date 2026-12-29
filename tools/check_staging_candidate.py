@@ -11,7 +11,11 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
 from deploy.baremetal import uki
+from tools.staging_manifest import ROLES
 
 # The daemon itself contains the words PRIVATE KEY. Require a PEM header and
 # the start of encoded data. Also catch JSON-escaped line endings and PGP armor.
@@ -65,15 +69,32 @@ def scan_rootfs(path, needles):
                 scan(contents, needles)
 
 
-def check_candidate(directory, seed):
+def private_needles(private):
+    seed = (private / "seed").read_bytes()
     if len(seed) != 32:
         raise ValueError("invalid TEST seed length")
-    fingerprint = hashlib.sha256(seed).digest()
+    material = {seed}
+    for role in ROLES:
+        pem = (private / f"TEST-{role}.key").read_bytes()
+        key = serialization.load_pem_private_key(pem, password=None)
+        if not isinstance(key, rsa.RSAPrivateKey) or key.key_size != uki.KEY_BITS:
+            raise ValueError("unexpected TEST signing key")
+        material.add(pem)
+        for encoding in (serialization.PrivateFormat.PKCS8, serialization.PrivateFormat.TraditionalOpenSSL):
+            material.add(key.private_bytes(serialization.Encoding.DER, encoding, serialization.NoEncryption()))
+        # A partial export may omit the PEM wrapper and the public modulus.
+        numbers = key.private_numbers()
+        for number in (numbers.d, numbers.p, numbers.q):
+            material.add(number.to_bytes((number.bit_length() + 7) // 8, "big"))
+
     needles = set()
-    for raw in (seed, fingerprint):
+    for raw in material | {hashlib.sha256(value).digest() for value in material}:
         hex_bytes = raw.hex().encode("ascii")
         needles.update((raw, hex_bytes, hex_bytes.upper(), base64.b64encode(raw).rstrip(b"=")))
+    return needles
 
+
+def check_candidate(directory, needles):
     # Search binary files across page boundaries without copying the whole tar into memory.
     for path in directory.iterdir():
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
@@ -86,22 +107,28 @@ def check_candidate(directory, seed):
             scan_rootfs(path, needles)
 
 
-def check_uki(directory):
+def check_uki(directory, *, signed):
     # Bind the job's usrhash check to the actual .cmdline. The embedded initrd
     # must be exactly the scanned archive plus the builder's plain cpio prefix.
-    record = uki.load_record((directory / "TEST-staging.record.json").read_bytes(), signed=False)
-    image = uki.read(directory / "TEST-staging.unsigned.efi")
-    if uki.sha256(image) != record["unsigned_sha256"]:
-        raise ValueError("unsigned UKI digest mismatch")
+    record_name = "TEST-staging.signed.json" if signed else "TEST-staging.record.json"
+    record = uki.load_record((directory / record_name).read_bytes(), signed=signed)
+    image = uki.read(directory / ("TEST-staging.efi" if signed else "TEST-staging.unsigned.efi"))
+    expected = record["signed"]["image_sha256"] if signed else record["unsigned_sha256"]
+    if uki.sha256(image) != expected:
+        raise ValueError("UKI digest mismatch")
     parts = uki.measured(image)
     if parts["cmdline"] != record["cmdline"].encode("ascii"):
         raise ValueError("UKI command line differs from its record")
     prefix = uki.cmdline_initrd_prefix(parts["cmdline"])
     if parts["initrd"] != prefix + uki.read(directory / "initrd.img"):
         raise ValueError("UKI contains a different initrd")
+    return record
 
 
 if __name__ == "__main__":
     candidate = Path(sys.argv[1])
-    check_candidate(candidate, Path(sys.argv[2]).read_bytes())
-    check_uki(candidate)
+    check_candidate(candidate, private_needles(Path(sys.argv[2])))
+    unsigned = check_uki(candidate, signed=False)
+    signed = check_uki(candidate, signed=True)
+    if unsigned != {k: v for k, v in signed.items() if k != "signed"}:
+        raise ValueError("signed and unsigned UKI records disagree")
