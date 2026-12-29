@@ -179,9 +179,14 @@ python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["root_public"]; o
 # that module's entries (initrd-inventory.e2e.txt); the initrd-reproducible job builds the production one itself
 deploy/baremetal/initrd/build-initrd.sh --e2e --snapshot "$SNAPSHOT" --go "$GO" --keyring "$KEYRING" --root-key "$W/root-key.json" --out "$W/initrd-build" \
   || { echo "unlock-boot-qemu: the initrd builder failed"
-       # a mismatched inventory leaves its three files in --out: keep them with the diagnostics CI uploads (#620's run)
+       # Keep only the builder's text diagnostics before the work directory is removed.
        if [ -n "${REGALIA_DIAG_DIR:-}" ]; then
-         mkdir -p "$REGALIA_DIAG_DIR"; cp -- "$W"/initrd-build/initrd-inventory.* "$W"/initrd-build/initrd-dracut.log "$REGALIA_DIAG_DIR"/ 2>/dev/null || true
+         mkdir -p "$REGALIA_DIAG_DIR"
+         for diagnostic in "$W"/initrd-build/initrd-inventory.* "$W"/initrd-build/initrd-dracut.log \
+                           "$W"/initrd-build/initrd-unpack.stderr "$W"/initrd-build/initrd-space.txt; do
+           [ -f "$diagnostic" ] || continue
+           cp -- "$diagnostic" "$REGALIA_DIAG_DIR"/ || echo "could not save $diagnostic" >&2
+         done
        fi
        exit 2; }
 BIN="$W/initrd-build/regalia-unlock"          # the client the builder compiled: the initrd's, and the host's

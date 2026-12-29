@@ -17,6 +17,25 @@
 #   their writers die of SIGPIPE ("grep: write error: Broken pipe"), which read as the failure's cause; it was only a
 #   symptom of a mismatch already found.
 
+# Check the archive inventory before relying on extraction. The pinned amd64 coreutils cat
+# needs libc.so.6 and /lib64/ld-linux-x86-64.so.2. Check both links and the loader itself
+# in the reviewed merged-/usr layout. The full ELF check still runs on the unpacked tree.
+archive_dependencies(){
+  awk '
+    $3 == "f" && $6 == "usr/bin/cat" { cat = 1 }
+    $3 == "f" && $6 == "usr/lib/x86_64-linux-gnu/libc.so.6" { libc = 1 }
+    $3 == "l" && $6 == "lib64" && $7 == "usr/lib64" { lib64 = 1 }
+    $3 == "l" && $6 == "usr/lib64/ld-linux-x86-64.so.2" && $7 == "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" { link = 1 }
+    $3 == "f" && $6 == "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" { loader = 1 }
+    END {
+      if (!cat) print "initrd archive missing /usr/bin/cat"
+      if (!libc) print "initrd archive missing libc.so.6 required by /usr/bin/cat"
+      if (!(lib64 && link && loader)) print "initrd archive missing or broken loader /lib64/ld-linux-x86-64.so.2 required by /usr/bin/cat"
+      exit !(cat && libc && lib64 && link && loader)
+    }
+  ' "$1" >&2
+}
+
 inventory_check(){
   local committed="$1" built="$2" work="$3" out="$4" status=0 counts
   grep -v '^#' "$committed" > "$work/inventory.committed.txt" || status=$?

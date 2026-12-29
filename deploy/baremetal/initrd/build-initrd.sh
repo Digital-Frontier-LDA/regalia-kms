@@ -40,7 +40,8 @@
 # `uki.py build --unlock-client` takes), DIR/initrd-listing.txt (one line per entry: path,
 # type, mode, uid, gid, size, links, sha256, link target) and DIR/initrd-build.json (regalia.initrd-build/v2: the inputs
 # and the result, and verified_packages: every package file of the initrd checked against its .deb along
-# Debian's signed chain by deploy/baremetal/debverify.py, #246), the record moved in last; a refusal leaves DIR empty.
+# Debian's signed chain by deploy/baremetal/debverify.py), the record moved in last. A failed check can leave
+# text diagnostics.
 # Measured on two runners and a Debian 13 container, in two directories and in a hostile environment
 # (e2e/initrd-reproducible.sh): byte-identical.
 #
@@ -244,23 +245,37 @@ python3 -BEs -m deploy.baremetal.uki initrd-inventory --initrd "$W/stage/initrd.
   || die "the initrd's inventory could not be written"
 mkdir -p "$OUT"
 
-mkdir "$ROOT/tmp/unpacked"
-inroot sh -c 'cd /tmp/unpacked && lsinitrd --unpack /tmp/initrd.img' >/dev/null 2>&1 || die "cannot unpack the initrd"
+keep_dracut_log(){ cp -- "$W/dracut.log" "$OUT/initrd-dracut.log"; }
+keep_dependency_diagnostics(){
+  # A full filesystem must not mask the original failure.
+  keep_dracut_log || echo "could not save dracut's log" >&2
+  cp -- "$W/inventory.txt" "$OUT/initrd-inventory.built.txt" || echo "could not save the archive inventory" >&2
+  cp -- "$W/unpack.stderr" "$OUT/initrd-unpack.stderr" || echo "could not save unpack stderr" >&2
+  { df -Pk "$W"; df -Pi "$W"; } > "$OUT/initrd-space.txt" || echo "could not save filesystem usage" >&2
+}
+unpack_initrd(){
+  mkdir "$ROOT/tmp/unpacked" && inroot sh -c 'cd /tmp/unpacked && lsinitrd --unpack /tmp/initrd.img'
+} >/dev/null 2>"$W/unpack.stderr"
+
+# Dracut can report successful dependency resolution without installing the libraries.
+# On refusal, unpack once for diagnostics only. Its result cannot override the archive check.
+archive_dependencies "$W/inventory.txt" || {
+  unpack_initrd || echo "the diagnostic unpack also failed" >&2
+  keep_dependency_diagnostics
+  die "dracut exited 0 but the initrd archive failed the /usr/bin/cat dependency check (above). Diagnostics in $OUT"
+}
+unpack_initrd || { keep_dependency_diagnostics; die "dracut exited 0 but the initrd could not be unpacked. Diagnostics in $OUT"; }
+
 # (no mtime: the unpacked copy carries the time it was unpacked; the archive's own times are covered by its sha256.
 # The link count IS listed: cpio restores hard links, and a file stored once or twice is another archive, #248)
 (cd "$ROOT/tmp/unpacked" && find . -mindepth 1 -printf '%P\t%y\t%m\t%U\t%G\t%s\t%n\t%l\n' | sort | while IFS=$'\t' read -r p y m u g s n l; do
    h=""; [ "$y" = f ] && h="$(sha256sum < "$p" | cut -d' ' -f1)"
    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$y" "$m" "$u" "$g" "$s" "$n" "$h" "$l"
  done) > "$W/stage/initrd-listing.txt"
-# No hard-linked file: whether dracut links two identical files depended on the clock (#248), so a file with
-# more than one link means --nohardlink was dropped or a dracut update links some other way. Refused. Regular
-# files only: a directory's link count is its subdirectories plus two, and nothing else in an initrd is linked.
-# dracut's log leaves a failed build from here on, beside the inventories: its lazy pass is what resolves libraries
-keep_dracut_log(){ cp -- "$W/dracut.log" "$OUT/initrd-dracut.log"; }
-# EVERY DYNAMIC ELF FILE WITH ITS LOADER AND ITS LIBRARIES: #620's run 40636249776 built an initrd with no libc
-# and no loader, and only the inventory's 51-line difference refused it. Said first, and by what is missing.
+# Check every dynamic program and its transitive dependencies in the unpacked image.
 python3 -BEs -m deploy.baremetal.elfclosure --root "$ROOT/tmp/unpacked" \
-  || { keep_dracut_log; die "dracut built an initrd whose programs lack their loader or libraries (above); dracut's log is $OUT/initrd-dracut.log"; }
+  || { keep_dependency_diagnostics; die "dracut exited 0 but the unpacked initrd failed ELF closure (above). Diagnostics in $OUT"; }
+# Regular files with multiple links would make the archive depend on build timing.
 linked="$(awk -F'\t' '$2 == "f" && $7 > 1 {print $1 " (" $7 " links)"}' "$W/stage/initrd-listing.txt" | head -5)"
 [ -z "$linked" ] || die "the initrd holds hard-linked files, which make the archive depend on the build's timing (#248): $(tr '\n' ' ' <<< "$linked")"
 inroot dpkg-query -W -f '${Package}=${Version}\n' | sort > "$W/packages.txt"
@@ -321,7 +336,7 @@ with open(sys.argv[3], "w") as f:
     json.dump(record, f, indent=1, sort_keys=True)
     f.write("\n")
 PY
-# into --out last, the record after the files it describes: a refusal before this leaves --out empty
+# Publish only after all checks pass, with the record last.
 cp "$W/regalia-unlock" "$W/stage/regalia-unlock"
 if [ "$E2E" = yes ]; then
   mv "$INVENTORY" "$OUT/initrd-inventory.e2e.txt"

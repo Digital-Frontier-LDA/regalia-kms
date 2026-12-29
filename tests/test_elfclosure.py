@@ -202,7 +202,8 @@ class BuilderRunsIt(unittest.TestCase):
         repo_files = re.search(r"^REPO_FILES=\(([^)]*)\)", BUILDER, re.M).group(1).split()
         self.assertIn("deploy/baremetal/elfclosure.py", repo_files, "its hash goes in the build record (#266)")
         self.assertRegex(BUILDER, r'python3 -BEs -m deploy\.baremetal\.elfclosure --root "\$ROOT/tmp/unpacked" \\\n'
-                                  r'  \|\| \{ keep_dracut_log; die ')
+                                  r'  \|\| \{ keep_dependency_diagnostics; die ')
+        self.assertRegex(BUILDER, r'keep_dependency_diagnostics\(\)\{\n(?:  #.*\n)*  keep_dracut_log\b')
         self.assertIn('keep_dracut_log(){ cp -- "$W/dracut.log" "$OUT/initrd-dracut.log"; }', BUILDER)
         # before the inventory: the cause is named before the 51-line symptom
         self.assertLess(BUILDER.index("deploy.baremetal.elfclosure --root"), BUILDER.index('inventory_check "$INVENTORY"'))
