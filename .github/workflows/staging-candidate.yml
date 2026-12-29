@@ -1,0 +1,110 @@
+name: Unsigned staging candidate (TEST only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The tree builders need mounts and chroots. Use CI's Debian 13 image for ukify.
+    container:
+      image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the tree and image tools
+        run: |
+          apt-get update -qq >/dev/null 2>&1
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl git gpgv mmdebstrap debian-archive-keyring python3 python3-cryptography \
+            cpio zstd systemd systemd-ukify openssl jq >/dev/null 2>&1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the root filesystem from the dispatched commit
+        id: source
+        run: |
+          test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "short_sha=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          bash deploy/baremetal/image/build-rootfs.sh --snapshot 20261023T210712Z \
+            --go "$(command -v go)" --out "$RUNNER_TEMP/rootfs" >/dev/null 2>&1
+          jq -e --arg sha "$GITHUB_SHA" '.commit == $sha' "$RUNNER_TEMP/rootfs/rootfs-build.json"
+
+      - name: Fetch and verify the pinned kernel and stub
+        run: |
+          for role in linux stub; do
+            python3 -BEs -m deploy.baremetal.bootpins fetch "$role" "$RUNNER_TEMP/$role.deb" >/dev/null 2>&1
+            python3 -BEs -m deploy.baremetal.bootpins unpack "$role" "$RUNNER_TEMP/$role.deb" "$RUNNER_TEMP/$role"
+          done
+
+      - name: Generate the TEST membership root and build the initrd
+        run: |
+          # Only the canonical public record goes to the builders. Keep the seed in memory-backed storage.
+          mkdir -m 700 /dev/shm/test-root
+          python3 -I - "$RUNNER_TEMP/root-key.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+          os.umask(0o077)
+          key = Ed25519PrivateKey.generate()
+          with open("/dev/shm/test-root/seed", "xb") as seed:
+              seed.write(key.private_bytes_raw())
+          Path(sys.argv[1]).write_text(json.dumps(key.public_key().public_bytes_raw().hex()))
+          PY
+          bash deploy/baremetal/initrd/build-initrd.sh --snapshot 20261023T210712Z --go "$(command -v go)" \
+            --root-key "$RUNNER_TEMP/root-key.json" --out "$RUNNER_TEMP/initrd" >/dev/null 2>&1
+          jq -e --arg sha "$GITHUB_SHA" '.commit == $sha' "$RUNNER_TEMP/initrd/initrd-build.json"
+
+      - name: Build one unsigned TEST image with the root filesystem's usrhash
+        run: |
+          work="$RUNNER_TEMP"
+          # The UKI needs a public PCR key. Discard its private half in the pipe.
+          openssl genrsa 2048 | openssl rsa -pubout -out "$work/TEST-system.pub"
+          printf '%s\n' 'quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot rootflags=x-systemd.device-timeout=0' > "$work/cmdline"
+          tar -xOf "$work/rootfs/rootfs.tar" ./usr/lib/os-release > "$work/os-release"
+          python3 -BEs -m deploy.baremetal.uki build --name TEST-staging --out "$work/uki" \
+            --linux "$work/linux" --linux-package "$work/linux.deb" --stub "$work/stub" --stub-package "$work/stub.deb" \
+            --uname "$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)" \
+            --initrd "$work/initrd/initrd.img" --initrd-build "$work/initrd/initrd-build.json" \
+            --unlock-client "$work/initrd/regalia-unlock" --root-key "$work/root-key.json" \
+            --cmdline "$work/cmdline" --os-release "$work/os-release" --pcrpkey "$work/TEST-system.pub" \
+            --usr-record "$work/rootfs/rootfs-build.json" >/dev/null 2>&1
+          jq -e --slurpfile root "$work/rootfs/rootfs-build.json" \
+            '$root[0].usr.roothash as $hash | .usr_roothash == $hash and
+             (.cmdline | split(" ") | index("usrhash=" + $hash) != null)' "$work/uki/TEST-staging.record.json"
+
+      - name: Assemble and checksum only the TEST files
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir candidate
+          mv rootfs/{rootfs.tar,rootfs-build.json,rootfs-listing.txt} initrd/{initrd.img,initrd-build.json} \
+            uki/{TEST-staging.unsigned.efi,TEST-staging.record.json} root-key.json candidate/
+          cd candidate
+          printf 'TEST candidate, unsigned, test keys only, NOT FOR PRODUCTION\nCommit %s\n' "$GITHUB_SHA" > README-TEST.txt
+          sha256sum -- * > SHA256SUMS
+
+      - name: Reject private keys and the TEST seed or its fingerprint before upload
+        run: python3 -I tools/check_staging_candidate.py "$RUNNER_TEMP/candidate" /dev/shm/test-root/seed
+
+      - name: Delete the TEST membership private key even on failure
+        if: always()
+        run: rm -f -- /dev/shm/test-root/seed
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: staging-candidate-TEST-NOT-FOR-PRODUCTION-${{ steps.source.outputs.short_sha }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 7
