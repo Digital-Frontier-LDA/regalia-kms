@@ -21,6 +21,22 @@
 #   the snapshot's signed index (and in the initrd again by debverify), and only a whole attempt's tree is used.
 # * The waits are 30 s then 90 s (TREE_RETRY_WAITS, which the tests set to 0). Each retry says which URL failed.
 
+# dash only accepts one digit in mmdebstrap's apt hook (cat >&N). Keep Bash's own close-on-exec script fd.
+close_inherited_fds(){
+  local path fd key flags cloexec=02000000
+  for path in /proc/self/fd/[0-9]*; do
+    fd="${path##*/}"
+    [[ $fd =~ ^[0-9]+$ ]] || die "cannot list inherited descriptors in /proc/self/fd"
+    [[ $fd == [012] || ! -L $path ]] && continue
+    while read -r key flags; do
+      [[ $key != flags: ]] || break
+    done < "/proc/self/fdinfo/$fd" || die "cannot inspect open fd $fd"
+    [[ $key == flags: && $flags =~ ^[0-7]+$ ]] || die "cannot read flags for open fd $fd"
+    (( (8#$flags & cloexec) == 0 )) || continue
+    exec {fd}>&- || die "cannot close inherited fd $fd"
+  done
+}
+
 retry_tree(){
   local log="$1" target="$2" base="${TREE_RETRY_BASE:-}" waits status=0 attempt=1 url resolved within
   shift 2

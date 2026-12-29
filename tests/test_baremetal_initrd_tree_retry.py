@@ -36,6 +36,28 @@ esac
 '''
 
 
+class BuilderDescriptors(unittest.TestCase):
+    def test_both_builders_close_inherited_fds_before_the_first_mmdebstrap(self):
+        for builder in ("image/build-rootfs.sh", "initrd/build-initrd.sh"):
+            with self.subTest(builder=builder):
+                with open(os.path.join(HERE, "..", "deploy", "baremetal", builder), encoding="utf-8") as f:
+                    code = "".join(line for line in f if not line.lstrip().startswith("#"))
+                before, call, _ = code.partition("mmdebstrap --")
+                self.assertTrue(call, "expected a mmdebstrap invocation")
+                self.assertIn('. "$REPO/deploy/baremetal/initrd/tree-retry.sh"\nclose_inherited_fds\n', before)
+
+    def test_the_guard_closes_live_descriptors_above_stderr(self):
+        with open(LIB, encoding="utf-8") as f:
+            code = "".join(line for line in f if not line.lstrip().startswith("#"))
+        _, definition, body = code.partition("\nclose_inherited_fds(){\n")
+        self.assertTrue(definition, "missing descriptor cleanup")
+        guard = body.partition("\n}")[0]
+        self.assertIn("for path in /proc/self/fd/[0-9]*; do", guard)
+        self.assertIn('fd="${path##*/}"', guard)
+        self.assertIn("[[ $fd == [012] || ! -L $path ]] && continue", guard)
+        self.assertIn("exec {fd}>&- || die", guard)
+
+
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
 class RetryTree(unittest.TestCase):
     def setUp(self):

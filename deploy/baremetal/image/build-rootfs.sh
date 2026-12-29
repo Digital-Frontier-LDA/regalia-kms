@@ -125,11 +125,11 @@ case "$VARIANT" in production|staging) ;; *) die "--variant must be production o
   "$STAGING_DIR"/sshd_config "$STAGING_DIR"/banner "$STAGING_DIR"/journald.conf "$STAGING_DIR"/networkd.conf \
   "$STAGING_DIR"/regalia-staging.tmpfiles.conf "$STAGING_DIR"/issue "$STAGING_DIR"/sshd-dropins-check.sh "$STAGING_DIR"/sshd-hostkey-check.sh)
 
-# the commit, clean, read as its owner (build-initrd.sh's rules, the same file)
 # shellcheck source=deploy/baremetal/initrd/repo-git.sh
 . "$REPO/deploy/baremetal/initrd/repo-git.sh"
 # shellcheck source=deploy/baremetal/initrd/tree-retry.sh
 . "$REPO/deploy/baremetal/initrd/tree-retry.sh"
+close_inherited_fds
 repo_git_check || die "the checkout is refused (above)"
 echo "build-rootfs: the checkout is read as uid $(repo_git_uid) (top $(stat -c %u "$REPO"), .git $(stat -c %u "$REPO/.git"))"
 COMMIT="$(repo_git rev-parse --verify HEAD)" || die "$REPO is not a git checkout"
