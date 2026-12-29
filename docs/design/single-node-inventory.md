@@ -493,10 +493,10 @@ Not counted (false positives checked and left out):
 | `deploy/baremetal/rollout.py:287-289` | a | the state of every node that may authorize is required (all N files). |
 | | | *2026-12-24 (6790883b): this is now the multi-node rule. Under `single-node` the owner's state is the only witness.* |
 | `deploy/baremetal/update.py:19-22` | a | "asks each other node that may authorize for a lease … two nonce and two lease requests per peer". The load is per peer, but the sync limit (6 per 60 s) is per caller, so it holds for any N. |
-| `deploy/baremetal/update.py:35` | a | "a moment after both peers vouched": "both" is a literal 2-peer assumption. |
-| `deploy/baremetal/update.py:97-98` | b | authorizers()` excludes self, so it is empty for N=1. |
-| `deploy/baremetal/update.py:258-259` | a | "Its peers %s vouch" joined with " and ": wording that assumes two peers. |
-| `deploy/baremetal/update.py:343-346` | b | promote` requires at least one peer lease ("no peer gave this boot a lease"). Always refused for N=1. |
+| `deploy/baremetal/update.py:36` | a | "a moment after both peers vouched": "both" is a literal 2-peer assumption. |
+| `deploy/baremetal/update.py:98-99` | b | authorizers()` excludes self, so it is empty for N=1. |
+| `deploy/baremetal/update.py:259-260` | a | "Its peers %s vouch" joined with " and ": wording that assumes two peers. |
+| `deploy/baremetal/update.py:344-347` | b | promote` requires at least one peer lease ("no peer gave this boot a lease"). Always refused for N=1. |
 | | | *2026-12-24 (6790883b, 748e6f91): at N=1 the node's own lease for this boot is now the evidence, so `promote` can pass. On an installed node `promote` can pass once the node has its lease, after the steps after enrolment (README section 9a) (regalia-kms-2kmi).* |
 | `e2e/rolling-policy-swtpm.sh:2` | c | "rolled through three nodes on three software TPMs": runs tests.test_baremetal_rollout.OnSwtpm, NODES = ("a","b","c") at tests/test_baremetal_rollout.py:1083 |
 | `e2e/rolling-policy-swtpm.sh:8` | c | "judges the other two" |
@@ -520,7 +520,7 @@ Not counted (false positives checked and left out):
 | `tests/test_baremetal_rollout_cli.py:65, 291, 301` | c | "abc" documents and states. |
 | `tests/test_baremetal_rollout.py:45-47, 110` | c | CURRENT/BOTH/NEXT for "abc". |
 | `tests/test_baremetal_rollout.py:604` | b | "for up to the lease lifetime two nodes can be off their feet. Three cannot.": rolling serving floor |
-| `tests/test_baremetal_update.py:130, 134, 172` | c | peers ["b","c"]. |
+| `tests/test_baremetal_update.py:129, 133, 171` | c | peers ["b","c"]. |
 
 ## Re-anchor and recovery (71)
 
