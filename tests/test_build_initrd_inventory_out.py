@@ -84,6 +84,32 @@ class InventoryCheck(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("is missing", err)
 
+    def test_archive_dependencies_require_cat_libc_and_the_complete_loader_path(self):
+        rows = (LIB.parent / "initrd-inventory.txt").read_text().splitlines()
+        entries = {row.split()[5]: row for row in rows if row and not row.startswith("#")}
+        archive = pathlib.Path(self.work) / "inventory.txt"
+        loader = "ld-linux-x86-64.so.2"
+        multiarch = "usr/lib/x86_64-linux-gnu/"
+        libc = multiarch + "libc.so.6"
+        link = "usr/lib64/" + loader
+        for changes, missing in [
+            ({}, []),
+            ({"usr/bin/cat": ""}, ["/usr/bin/cat"]),
+            ({libc: ""}, ["libc.so.6"]),
+            ({"lib64": ""}, [loader]),
+            ({link: ""}, [loader]),
+            ({link: entries[link].rsplit(" ", 1)[0] + " ../wrong"}, [loader]),
+            ({multiarch + loader: ""}, [loader]),
+            ({libc: "", multiarch + loader: ""}, ["libc.so.6", loader]),
+        ]:
+            with self.subTest(changes=changes):
+                archive.write_text("".join(row + "\n" for row in dict(entries, **changes).values() if row))
+                done = subprocess.run(["bash", "-c", '. "$1"; archive_dependencies "$2"', "check", str(LIB), str(archive)],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 1 if missing else 0, done.stderr)
+                for name in missing:
+                    self.assertIn(name, done.stderr)
+
 
 class BuilderUsesIt(unittest.TestCase):
     def test_build_initrd_sources_it_records_it_and_dies_on_its_answer(self):
@@ -96,8 +122,32 @@ class BuilderUsesIt(unittest.TestCase):
         self.assertNotRegex(BUILDER, r"\|\s*cmp\b")
         self.assertNotRegex(BUILDER, r'"\$INVENTORY"\)?\s*[^\n]*\|\s*head\b')
 
-    def test_unlock_boot_qemu_keeps_the_three_files_with_its_diagnostics(self):
-        self.assertIn('cp -- "$W"/initrd-build/initrd-inventory.* "$W"/initrd-build/initrd-dracut.log "$REGALIA_DIAG_DIR"/', UNLOCK)
+    def test_archive_check_is_fatal_before_elfclosure_and_publication(self):
+        dracut = BUILDER.index("\ninroot dracut ")
+        inventory = BUILDER.index('initrd-inventory --initrd "$W/stage/initrd.img"')
+        guard = BUILDER.index('\narchive_dependencies "$W/inventory.txt"')
+        closure = BUILDER.index("deploy.baremetal.elfclosure --root")
+        publish = BUILDER.index("\nfor f in initrd.img regalia-unlock initrd-listing.txt initrd-build.json")
+        self.assertTrue(dracut < inventory < guard < closure < publish)
+        self.assertIn('> "$W/inventory.txt"', BUILDER[inventory:guard])
+        self.assertRegex(BUILDER[guard:closure],
+                         r'^\narchive_dependencies "\$W/inventory\.txt" \|\| \{\n'
+                         r'  unpack_initrd \|\| echo .*\n  keep_dependency_diagnostics\n'
+                         r'  die "dracut exited 0 .*"\n\}\n'
+                         r'unpack_initrd \|\| \{ keep_dependency_diagnostics; die "[^"\n]+"; \}\n')
+        self.assertRegex(BUILDER, r'(?m)^die\(\)\{ .*exit 2; \}$')
+        self.assertNotRegex(BUILDER[:closure], r'"\$OUT/(?:initrd\.img|initrd-build\.json)"')
+
+    def test_dependency_diagnostics_reach_the_boot_job(self):
+        diagnostics = BUILDER.split("keep_dependency_diagnostics(){\n", 1)[1].split("\n}", 1)[0]
+        self.assertIn('cp -- "$W/inventory.txt" "$OUT/initrd-inventory.built.txt"', diagnostics)
+        self.assertIn('2>"$W/unpack.stderr"', BUILDER)
+        self.assertIn('cp -- "$W/unpack.stderr" "$OUT/initrd-unpack.stderr"', diagnostics)
+        self.assertIn('df -Pk "$W"; df -Pi "$W"; } > "$OUT/initrd-space.txt"', diagnostics)
+        copy = UNLOCK.split("for diagnostic in ", 1)[1].split("done", 1)[0]
+        for name in ("initrd-inventory.*", "initrd-dracut.log", "initrd-unpack.stderr", "initrd-space.txt"):
+            self.assertIn('"$W"/initrd-build/' + name, copy)
+        self.assertIn('cp -- "$diagnostic" "$REGALIA_DIAG_DIR"/', copy)
 
 
 if __name__ == "__main__":
