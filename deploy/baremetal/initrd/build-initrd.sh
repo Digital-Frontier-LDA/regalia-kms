@@ -130,6 +130,7 @@ python3 -I -c 'import cryptography' 2>/dev/null || die "python3-cryptography is 
 . "$REPO/deploy/baremetal/initrd/repo-git.sh"
 # shellcheck source=deploy/baremetal/initrd/tree-retry.sh
 . "$REPO/deploy/baremetal/initrd/tree-retry.sh"
+close_inherited_fds
 # shellcheck source=deploy/baremetal/initrd/inventory-check.sh
 . "$REPO/deploy/baremetal/initrd/inventory-check.sh"
 repo_git_check || die "the checkout is refused (above)"
