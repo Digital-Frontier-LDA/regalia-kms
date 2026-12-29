@@ -74,8 +74,9 @@ Plus the clean checkout at the recorded commit (1.1): the installer makes the fi
 checkout's own `bootnext.py` (`install-host.sh:102`, `540`), so section 2.4 runs from the checkout's root, and
 2.3 checks the checkout holds the recorded commit and nothing else.
 
-Plus the per-host TEST inputs of section 1.6 (host key pair, authorized_keys line, TEST site.json and the TEST
-ruleset, TEST config.json and its PKI files, audit-ship TEST inputs, the networkd and sshd drop-in files).
+Plus the per-host TEST inputs of section 1.6 (host key pair, the operator's staging host-key file,
+authorized_keys line, TEST site.json and the TEST ruleset, TEST config.json and its PKI files, audit-ship
+TEST inputs, the networkd and sshd drop-in files).
 
 ## 1. Before the day (on a build machine)
 
@@ -109,6 +110,7 @@ For a TEST build, derive one the way the QEMU job does (`e2e/unlock-boot-qemu.sh
 
 ```sh
 mkdir -p ~/staging-build   # the build's own files, OUTSIDE the checkout: the builders refuse a dirty tree
+chmod 0700 ~/staging-build
 python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))["root_public"]; open(sys.argv[2],"wb").write(json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode())' \
   tests/vectors/highwater-v1.json ~/staging-build/root-key.json
 ```
@@ -173,15 +175,27 @@ files the image gates on (`deploy/baremetal/image/etc-inventory.txt` [per-host],
 [per-host]), staged onto /var in section 2.5. None of them is written by a repository command: **[NOT ON MAIN]**
 there is no staging per-host installer on main (the units' comments refer to one, "stage-perhost",
 `deploy/baremetal/image/staging/sshd-hostkey-check.sh`), so each file is made off-box and carried to the
-host. The files made here go in `~/staging-build/` (section 1.3's directory): `mkdir -p ~/staging-build`
-first where it is missing — a `go build -o` and a shell redirect do not make parent directories.
+host. The files made here go in `~/staging-build/` (section 1.3's directory): `mkdir -p ~/staging-build && chmod 0700 ~/staging-build`
+first (making it where it is missing and restricting an existing directory to the operator) — a `go build -o` and a shell redirect do not make parent directories.
 
 - **The staging SSH host key**, made once off-box, per node, so the operator pins its fingerprint and no
   connection ever trusts a key on first use (`image/staging/sshd-hostkey-check.sh`: sshd never makes one):
   `ssh-keygen -t ed25519 -f ~/staging-build/ssh_host_ed25519_key` **[standard tool, not a repository
   command]**, then check the pair the way the host will: `ssh-keygen -y -P "" -f
   ~/staging-build/ssh_host_ed25519_key` equals `~/staging-build/ssh_host_ed25519_key.pub`'s algorithm and
-  blob. Record the fingerprint privately. The pair goes in the staging directory outside the checkout
+  blob. Add the node's key to the operator's staging host-key file outside the checkout (no two staging
+  nodes may share an SSH host key); section 1.5 left the shell in `~/staging-build/staging-artifacts`, so
+  return to the checkout root first (`cd <the checkout at the recorded commit>`) so the script path resolves.
+  Pass `--new` only when creating the file for the first staging node:
+  `cd <the checkout at the recorded commit> && python3 -Es deploy/baremetal/staging_hostkeys.py add --new ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
+  For every later staging node, return to the checkout root (`cd <the checkout at the recorded commit>`) so
+  the script path resolves, and omit `--new` so a missing or mistyped file is refused instead of started fresh:
+  `cd <the checkout at the recorded commit> && python3 -Es deploy/baremetal/staging_hostkeys.py add ~/staging-build/staging-hostkeys.txt <node> ~/staging-build/ssh_host_ed25519_key.pub`.
+  If `add` or `check` refuses, STOP and do not install the pair.
+  The file `~/staging-build/staging-hostkeys.txt` lives outside the checkout (`~/staging-build/` on the build
+  machine, or beside the checkout on the laptop) and travels with the per-host files to the live ISO where
+  section 2.5 runs (only the key pair is installed onto `/var`; `staging-hostkeys.txt` is not copied onto `/var`).
+  The pair goes in the staging directory outside the checkout
   (`~/staging-build/`, section 1.3's directory on the build machine; made beside the checkout on the
   laptop): a private key in the tree, or any untracked file in it, fails 2.3's clean check.
 - **The operator's SSH public key** for `/var/lib/regalia-staging/authorized_keys` (the unit's
@@ -263,7 +277,7 @@ first where it is missing — a `go build -o` and a shell redirect do not make p
   `/var/lib/regalia-etc/regalia/audit-ship.env` (the units' `EnvironmentFile=`,
   `units/regalia-audit-prune@.service`) and `/var/lib/regalia-etc/regalia/audit-ship/` (the TEST client
   certificate and key, the collector CA, the receipt keys; `etc-inventory.txt`). **[content is per-host]**
-*Duration:* 30 min. *STOP:* the TEST config fails `-check-config` — fix it off-box; do not carry a config the
+*Duration:* 30 min. *STOP:* `staging_hostkeys.py add` or `check` refuses (do not install the pair); or the TEST config fails `-check-config` — fix it off-box; do not carry a config the
 daemon would refuse.
 
 **1.7 Name the staging host (owner).** In the private run record, the owner writes which server is the staging host and
@@ -349,13 +363,13 @@ check, on the live system:
 
 ```sh
 ls /sys/firmware/efi                # must exist: install-host.sh:457-458 refuses a non-UEFI live medium
-for t in sfdisk wipefs losetup blockdev cryptsetup veritysetup mkfs.ext4 mkfs.vfat dd python3 lsblk blkid udevadm efibootmgr git; do command -v "$t" >/dev/null || echo "MISSING: $t"; done
+for t in sfdisk wipefs losetup blockdev cryptsetup veritysetup mkfs.ext4 mkfs.vfat dd python3 lsblk blkid udevadm efibootmgr git ssh-keygen; do command -v "$t" >/dev/null || echo "MISSING: $t"; done
 lsblk -o NAME,SERIAL,SIZE,MODEL
 ```
 
 The second line is the installer's own tool check (`install-host.sh:141`) plus `efibootmgr`, which its
-firmware-entry step needs after the disk is written (`bootnext.py:52`), and `git`, which 2.3 and 2.4 run on
-the checkout, on this live ISO. Known gap: a live ISO may lack
+firmware-entry step needs after the disk is written (`bootnext.py:52`), `git`, which 2.3 and 2.4 run on
+the checkout, and `ssh-keygen`, which 2.5 runs to check the host key pair, on this live ISO. Known gap: a live ISO may lack
 `mkfs.vfat` (dosfstools) — if it is missing, STOP here and either install dosfstools into the live system's
 RAM from the pinned snapshot (verifying the .deb against the signed index) or use a
 live ISO that carries it. If the host's clock is far off, set the live system's clock to the current UTC
@@ -365,7 +379,7 @@ serial**, privately, before anything is written to it.
 *Duration:* 15 min. *STOP:* no `/sys/firmware/efi`; a required tool missing with no fix; the target disk not
 nameable by serial (`install-host.sh` refuses a disk that reports none).
 
-**2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set: `~/staging-build/staging-artifacts` only, never all of `~/staging-build`, which also holds the root key and the TEST lockout value) and the clean
+**2.3 Copy the set and the checkout; verify both.** Bring the section-1 directory (the set: `~/staging-build/staging-artifacts` only, never all of `~/staging-build`, which also holds the root key and the TEST lockout value), the per-host TEST inputs of section 1.6 by name (including `~/staging-build/staging-hostkeys.txt`, travelling alongside the per-host files to the live ISO where section 2.5 runs), and the clean
 checkout at the recorded commit over the owner's transfer path (section 0). In the set, first `sha256sum TEST-manifest.json` against the recorded value (section 1.5): STOP here if
 it differs. Then every install input, the Secure Boot certificate included, and `rootfs/TEST-rootfs.tar` (not an install
 input, but the source of section 2.5's group numbers), against its digest in that manifest — not against
@@ -455,6 +469,28 @@ KMS_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="reg
 SHIP_GID="$(tar -xOf <set>/rootfs/TEST-rootfs.tar ./etc/group | awk -F: '$1=="regalia-audit-ship"{print $3}')"
 ```
 
+immediately before installing the host key pair, check the pair about to be installed against the operator's
+staging host-key file (`<per-host>/staging-hostkeys.txt`, the carried copy of `~/staging-build/staging-hostkeys.txt`
+brought alongside the per-host files; it is not copied onto `/var`): it derives the public key from the private
+key with `ssh-keygen -y -P "" -f`, verifies the adjacent `.pub` matches it, and refuses unless the file is valid
+and lists `<node>` with that exact key and no other node with it; if it refuses, STOP and do not install the pair
+onto `/var`. Without removable media, run `check` on `<per-host>/ssh_host_ed25519_key`:
+
+```sh
+python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <per-host>/ssh_host_ed25519_key
+```
+
+If `<per-host>/ssh_host_ed25519_key` came from removable media (`ssh-keygen -y` refuses group/other-readable
+keys), copy the pair into an operator-owned `0700` directory first (`<key copy>` and `<key copy>.pub`), run
+`check` on `<key copy>`, and install that same copied pair (`<key copy>` and `<key copy>.pub`) under `/mnt/lib/`
+below instead of `<per-host>/ssh_host_ed25519_key{,.pub}`. The commands are chained: if either copy fails, nothing is checked; STOP, and do not install a pair left there earlier:
+
+```sh
+install -m 0600 <per-host>/ssh_host_ed25519_key <key copy> && \
+install -m 0644 <per-host>/ssh_host_ed25519_key.pub <key copy>.pub && \
+python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <key copy>
+```
+
 then write, under `/mnt/lib/`, the files of section 1.6 at their /var names:
 `regalia-staging/authorized_keys` (0600), `regalia-staging/ssh/ssh_host_ed25519_key{,.pub}` (0600/0644, root's,
 the modes `image/staging/sshd-hostkey-check.sh` refuses without), `regalia-staging/sshd_config.d/10-staging.conf`
@@ -484,7 +520,7 @@ KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:445; the rules
 sheet's own choice. Correct a wrong owner or mode here (`chown`, `chmod`) and list again; then
 `umount /mnt && cryptsetup close regalia-var`.
 *Expected:* exactly the staged files, each with the owner, group and mode above.
-*Duration:* 15 min. *STOP:* a missing or extra file, or an owner, group or mode that still differs — do not boot the
+*Duration:* 15 min. *STOP:* `staging_hostkeys.py check` refuses the host-key file or the key pair (do not install the pair onto `/var`), a missing or extra file, or an owner, group or mode that still differs — do not boot the
 host on it; the LUKS volume will not open with the passphrase (wrong disk or wrong volume —
 stop; do not retry passphrases at the console).
 
@@ -912,7 +948,9 @@ record but the private run record):**
 - **The escrow copy of the TEST TPM lockout authorization**, made, escrowed and read back at section 1.8: without it
   2.7a cannot be done. The value's own file is not brought (1.8).
 - **The per-host TEST inputs of section 1.6**, made off-box: the staging SSH host key pair (with the
-  fingerprint pinned from it), the operator's `authorized_keys` line, the TEST site.json and the TEST ruleset
+  fingerprint pinned from it), the operator's staging host-key file (`~/staging-build/staging-hostkeys.txt`,
+  travelling alongside the per-host files to the live ISO for section 2.5's check and not installed onto `/var`),
+  the operator's `authorized_keys` line, the TEST site.json and the TEST ruleset
   (`regalia-kms.nft`), the TEST config.json with its PKI and policy files (validated by `-check-config`),
   `opensc.conf`, the audit-ship TEST inputs, the networkd file and the sshd drop-in.
 - **The build inputs:** the recorded main commit, the pinned snapshot, and the TEST root key (section 1.3).
@@ -983,7 +1021,7 @@ writer (1.6: composed from `config/daemon.example.json` and the e2e's configurat
 `etc-inventory.txt`, so tty1 is read-only and the staging sshd is the interactive path); the per-host content
 of the networkd file and the sshd drop-in (1.6: per-host, not in the repository); and the standard-tool steps,
 which are the operating system's, not this repository's: `journalctl --directory` (3.8), `nft` (1.6),
-`ssh-keygen` (1.6), the two Python lines of 1.8, `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
+`ssh-keygen` (1.6, 2.5), the two Python lines of 1.8, `ip` (3.6 — the device and module lists there are the kernel's `/sys` and `/proc`, not
 tools), `tpm2_pcrread` (3.7), `date -u -s` (2.2).
 
 ## 5. After enrolment: etcd, the operational state and the first lease

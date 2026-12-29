@@ -319,6 +319,9 @@ KNOWN = (
     # seal-hsm-pin.sh (shell, no ownerauth.py): --ownerauth-stdin, the value through a root-only tmpfs file (#242 C2)
     ("deploy/seal-hsm-pin.sh", "tpm2_evictcontrol -Q -C o"),
     ("deploy/seal-hsm-pin.sh", "tpm2_createprimary -Q -C o"),
+    # not a TPM call: ssh-keygen's -P is an SSH private key's passphrase, empty on purpose, so that an encrypted host
+    # key is refused instead of prompting (staging_hostkeys derives the public half of the key about to be installed).
+    ("deploy/baremetal/staging_hostkeys.py", '["ssh-keygen", "-y", "-P", "", "-f"'),
 )
 OWNER = re.compile(r"-C\s*o\b|-C[\"']?\s*,\s*[\"'](?:o|owner|0x40000001)[\"']|--hierarchy\b")
 CHANGEAUTH_OWNER = re.compile(r"changeauth.*-c[\"']?\s*,?\s*[\"']?(?:o|owner)\b")
