@@ -4,6 +4,8 @@
 # Connection reset by peer") is not one of the failures apt's own Acquire::Retries retries, so one reset failed a whole
 # reproducible build in its first second (run 37395663372, attempt 1; attempt 2 passed).
 #
+#   close_inherited_fds                close inherited descriptors above stderr before building a tree. mmdebstrap's
+#                                      apt hook passes 'cat >&N' to /bin/sh, and dash accepts only one digit for N.
 #   TREE_RETRY_BASE=DIR                the builder's own working directory (its mktemp -d), which every TARGET must lie
 #                                      strictly inside: set by the builder right after it makes it.
 #   retry_tree LOG TARGET COMMAND...   run COMMAND (which builds the tree at TARGET) with its output in LOG, at most three
@@ -21,7 +23,7 @@
 #   the snapshot's signed index (and in the initrd again by debverify), and only a whole attempt's tree is used.
 # * The waits are 30 s then 90 s (TREE_RETRY_WAITS, which the tests set to 0). Each retry says which URL failed.
 
-# dash only accepts one digit in mmdebstrap's apt hook (cat >&N). Keep Bash's own close-on-exec script fd.
+# Keep Bash's own close-on-exec script fd.
 close_inherited_fds(){
   local path fd key flags cloexec=02000000
   for path in /proc/self/fd/[0-9]*; do

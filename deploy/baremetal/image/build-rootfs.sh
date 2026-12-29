@@ -124,7 +124,7 @@ case "$VARIANT" in production|staging) ;; *) die "--variant must be production o
 [ "$VARIANT" = production ] || REPO_FILES+=("$STAGING_DIR"/packages.txt "$STAGING_DIR"/regalia-staging-sshd.service \
   "$STAGING_DIR"/sshd_config "$STAGING_DIR"/banner "$STAGING_DIR"/journald.conf "$STAGING_DIR"/networkd.conf \
   "$STAGING_DIR"/regalia-staging.tmpfiles.conf "$STAGING_DIR"/issue "$STAGING_DIR"/sshd-dropins-check.sh "$STAGING_DIR"/sshd-hostkey-check.sh)
-
+# the commit, clean, read as its owner (build-initrd.sh's rules, the same file)
 # shellcheck source=deploy/baremetal/initrd/repo-git.sh
 . "$REPO/deploy/baremetal/initrd/repo-git.sh"
 # shellcheck source=deploy/baremetal/initrd/tree-retry.sh
