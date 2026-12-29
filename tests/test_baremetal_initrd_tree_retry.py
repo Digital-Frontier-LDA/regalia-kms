@@ -36,6 +36,69 @@ esac
 '''
 
 
+class BuilderDescriptors(unittest.TestCase):
+    def test_both_builders_close_inherited_fds_before_the_first_mmdebstrap(self):
+        for builder in ("image/build-rootfs.sh", "initrd/build-initrd.sh"):
+            with self.subTest(builder=builder):
+                with open(os.path.join(HERE, "..", "deploy", "baremetal", builder), encoding="utf-8") as f:
+                    code = "".join(line for line in f if not line.lstrip().startswith("#"))
+                before, call, _ = code.partition("mmdebstrap --")
+                self.assertTrue(call, "expected a mmdebstrap invocation")
+                self.assertIn('. "$REPO/deploy/baremetal/initrd/tree-retry.sh"\nclose_inherited_fds\n', before)
+
+    def test_the_guard_closes_live_descriptors_above_stderr(self):
+        with open(LIB, encoding="utf-8") as f:
+            code = "".join(line for line in f if not line.lstrip().startswith("#"))
+        _, definition, body = code.partition("\nclose_inherited_fds(){\n")
+        self.assertTrue(definition, "missing descriptor cleanup")
+        guard = body.partition("\n}")[0]
+        self.assertIn("for path in /proc/self/fd/[0-9]*; do", guard)
+        self.assertIn('fd="${path##*/}"', guard)
+        self.assertIn("[[ $fd == [012] || ! -L $path ]] && continue", guard)
+        self.assertIn("exec {fd}>&- || die", guard)
+
+
+@unittest.skipUnless(os.path.isdir("/proc/self/fdinfo") and shutil.which("bash"), "Linux fdinfo and bash are required")
+class CloseInheritedFds(unittest.TestCase):
+    def run_guard(self, body):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".sh") as script:
+            script.write('set -euo pipefail\ndie(){ echo "$*" >&2; exit 2; }\n. "$1"\n')
+            script.write(body)
+            script.flush()
+            done = subprocess.run(["bash", script.name, LIB], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.splitlines()
+
+    def test_closes_single_and_multi_digit_fds_and_keeps_stdio(self):
+        result = self.run_guard(r'''
+exec 3</dev/null 22</dev/null
+[[ -L /proc/self/fd/3 && -L /proc/self/fd/22 ]] || die "could not open both descriptors"
+close_inherited_fds
+for n in 0 1 2 3 22; do
+  if [[ -L /proc/self/fd/$n ]]; then echo "$n open"; else echo "$n closed"; fi
+done
+''')
+        self.assertEqual(result, ["0 open", "1 open", "2 open", "3 closed", "22 closed"])
+
+    def test_keeps_bash_close_on_exec_script_fd(self):
+        result = self.run_guard(r'''
+script_fd=""
+for path in /proc/self/fd/*; do
+  [[ $path -ef "$0" ]] || continue
+  while read -r key flags; do
+    if [[ $key == flags: ]] && (( 8#$flags & 02000000 )); then
+      script_fd=$path
+      break 2
+    fi
+  done < "/proc/self/fdinfo/${path##*/}"
+done
+[[ -n "$script_fd" ]] || die "no close-on-exec descriptor for the script"
+close_inherited_fds
+if [[ $script_fd -ef "$0" ]]; then echo "script open"; else echo "script closed"; fi
+''')
+        self.assertEqual(result, ["script open"])
+
+
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
 class RetryTree(unittest.TestCase):
     def setUp(self):
