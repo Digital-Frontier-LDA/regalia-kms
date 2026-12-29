@@ -23,9 +23,9 @@ APPLY refuses unless all of this holds, from the host's own state, never from fi
      bucket is full refuses, and apply then refuses too. Those leases are evidence for this decision only: they are held in a
      root-only directory of their own under /run, never the admission service's, and deleted when the
      command exits. A peer that refuses is reported, and not asked again;
-  4  BootOrder starts with the entry this host booted (the fallback after the one trial boot), and the
-     entry's image, read from the ESP this host booted from, measures NEXT's PCR 11 in each phase
-     (bootnext.trial, which checks this again before it writes BootNext).
+  4  BootOrder starts with the running entry. The trial image on the booted ESP measures NEXT's PCR 11
+     in each phase (bootnext.trial checks again) and its usrhash matches the approved set.
+  5  Every deployed Cosmos fee denomination has a per-transaction transfer cap in the same policy.
 Then it prints the plan and the deadline, asks for a typed phrase, records the request (and which peers'
 leases justified it) on the update trail, sets BootNext, records that, and reboots. ONCE BOOTNEXT IS ARMED,
 anything that stops the reboot (the trail write, a failed `systemctl reboot`) clears it again and reads that
@@ -193,9 +193,8 @@ def apply(host, entry, esp, typed, record, deadline_minutes=DEFAULT_DEADLINE_MIN
     """See the module text. Returns the BootNext outcome; the host is then rebooted (host.reboot).
 
     Under the single-node profile (docs/design/single-node.md 4.6, regalia-kms-dx7.8) there is no peer to ask
-    for a lease: `planned_outage` is the operator's word that the only node may go down, and it is what
-    `may_reboot` asks for (refused without it; refused under any other profile). No body is asked, and the
-    trail records the decision (planned_outage, topology) on every event of the run."""
+    for a lease. Only that profile requires and accepts `planned_outage`. Both profiles check the deployed
+    Cosmos fee caps before confirmation and again before arming BootNext."""
     event = {"event": "update-apply", "node_id": host.node_id, "entry": entry,
              "planned_outage": planned_outage}
     try:
@@ -222,28 +221,29 @@ def apply(host, entry, esp, typed, record, deadline_minutes=DEFAULT_DEADLINE_MIN
         target = measurements.target(document, node_id)
         require(running["label"] != target["label"], "%s already runs its target %s: there is nothing to apply" % (node_id, target["label"]))
         session = host.session()
-        # the single-node profile asks no body: there is no peer whose lease would vouch (the operator's
-        # --planned-outage is the decision, and may_reboot refuses it under any other profile)
-        single_node = membership.profile(manifest) == membership.SINGLE_NODE
+        single_node = event["topology"] == membership.SINGLE_NODE
+        # Check before asking any peer. With no peers, let may_reboot require the outage declaration first.
+        if not single_node:
+            policy_digest = policy_preflight(host.daemon_config)
         leases, refused = ({}, {}) if single_node else fresh_leases(host, manifest, authorizers(manifest, node_id), session)
         event.update({"from": running["label"], "to": target["label"], "epoch": manifest["epoch"], "manifest_digest": membership.digest(manifest),
                       "lease_issuers": sorted(leases), "no_lease": refused})
         now = host.now()
-        # the node's own verifier state judges the turn (which peers it has seen on their target); a single node
-        # verifies no peer, so it holds none (no attest.json is ever written there), and may_reboot reads none
-        # under the profile: it is not read, or a single-node apply would stop on a missing file (dx7.10.2)
+        # A single node verifies no peers and has no attest.json.
         own_state = _NO_PEER_STATE if single_node else host.own_state()
         try:
             verdict = rollout.may_reboot(manifest, document, node_id, running["label"], session, own_state, list(leases.values()),
                                          now, planned_outage=planned_outage, run=host.run)
         except Refused as refusal:
             raise Refused("%s%s" % (refusal, "".join("; %s gave no lease: %s" % (p, refused[p]) for p in sorted(refused)))) from None
+        if single_node:
+            policy_digest = policy_preflight(host.daemon_config)
         boot = host.boot()
         # the fallback: once BootNext is used, the firmware follows BootOrder, which must start with the image running now
         require(boot["order"][:1] == [boot["current"]], "BootOrder starts with %s, not with Boot%s, the image this host runs: after the "
                 "trial boot a reset would not come back to it (efibootmgr --bootorder %s,…)" % (",".join(boot["order"][:1]) or "nothing",
                                                                                                boot["current"], boot["current"]))
-        bootnext.measures(bootnext.image(esp, entry, boot, **host.where), target)       # shown before the phrase; trial() checks again
+        _check_target(bootnext.image(esp, entry, boot, **host.where), target)
     except (Refused, attest.Refused, OSError, ValueError) as failure:
         _denied(record, event, failure)
         raise
@@ -272,9 +272,12 @@ def apply(host, entry, esp, typed, record, deadline_minutes=DEFAULT_DEADLINE_MIN
         failure = Refused("not confirmed: nothing was changed")
         _denied(record, dict(event, aborted=True), failure)
         raise failure
-    # The leases vouch for this boot NOW, for a few minutes. Once the operator has answered, they are asked for
-    # again and may_reboot judges the fresh ones on the authenticated clock: a slow confirmation never arms
-    # BootNext on evidence from before it (the single-node profile re-asks no body: there is nothing to ask)
+    try:
+        require(policy_preflight(host.daemon_config) == policy_digest, "the deployed policy changed during confirmation. Run apply again")
+    except Refused as failure:
+        _denied(record, event, failure)
+        raise
+    # Renew the leases after a slow confirmation and check them on the authenticated clock.
     try:
         leases, refused = ({}, {}) if single_node else fresh_leases(host, manifest, authorizers(manifest, node_id), session)
         event.update({"lease_issuers": sorted(leases), "no_lease": refused})
@@ -319,10 +322,7 @@ def promote(host, esp, typed, record, say=print, planned_outage=False):
              "planned_outage": planned_outage}
     try:
         manifest = host.manifest()
-        # the topology is read from the manifest INSIDE the try: a chain that fails to verify is a DENY on the
-        # trail (module text: every exit is on it), and it is not read twice. Under single-node the update IS a
-        # planned outage (the host came up on a planned-outage apply, and promote is the local BootOrder step
-        # that follows), so the promote's trail says so on every event too, as the runbook's row promises.
+        # Record the planned outage on promotion too. A single node came up on a planned-outage apply.
         single_node = membership.profile(manifest) == membership.SINGLE_NODE
         event["topology"] = membership.profile(manifest)
         event["planned_outage"] = single_node or planned_outage
@@ -472,11 +472,88 @@ def status(host, esp):
             "promoted": first is not None and entries.get(first) == target["label"] and boot["next"] is None}
 
 
+# ---- read-only checks for apply ----
+
+def _check_target(image, target):
+    """The measured command line must name the /usr in the same signed set."""
+    from deploy.baremetal import uki
+    bootnext.measures(image, target)
+    require("signing" in target and attest.USR_KEY in target, "the approved set lacks signing keys or a /usr root hash")
+    try:
+        root_hash = uki.usrhash(dict(uki.sections(image))[".cmdline"].decode("ascii"))
+    except (Refused, KeyError, UnicodeError):
+        raise Refused("the image has no valid /usr root hash") from None
+    require(root_hash == target[attest.USR_KEY], "the image's /usr root hash differs from the approved set")
+
+
+def _read_document(path, limit):
+    """Follow the deployed config link, then check the open file as the Go loaders do."""
+    import stat
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as f:
+        mode = os.fstat(f.fileno()).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o022 or not (mode & 0o444):
+            raise ValueError
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError
+    try:
+        return membership.load(raw.decode("utf-8"), limit=limit), raw
+    except Refused:
+        raise ValueError from None
+
+
+def _field(obj, name):
+    # Go matches JSON struct fields case-insensitively. Refuse ambiguous spellings.
+    # Denominations are map keys and must retain their exact spelling.
+    if not isinstance(obj, dict):
+        raise ValueError
+    values = [value for key, value in obj.items() if key.casefold() == name]
+    if len(values) > 1:
+        raise ValueError
+    return values[0] if values else None
+
+
+def _caps(cosmos, name):
+    caps = _field(cosmos, name)
+    if not isinstance(caps, dict) or not caps:
+        raise ValueError
+    if any(not key or type(cap) is not int or not 0 < cap < (1 << 64) for key, cap in caps.items()):
+        raise ValueError
+    return caps.keys()
+
+
+def policy_preflight(config_path):
+    """Check policy.New's fee denomination rule. Compare digests locally across confirmation."""
+    import hashlib
+    try:
+        config, _ = _read_document(config_path, 32 << 10)
+        path = _field(config, "policy_path")
+        if not isinstance(path, str) or not path:
+            raise ValueError
+        # The system service starts in /, regardless of the operator's working directory.
+        document, raw = _read_document(os.path.join("/", path), 512 << 10)
+        policies = _field(document, "policies")
+        version = _field(document, "schema_version")
+        if type(version) is not int or version != 1 or not isinstance(policies, list) or not policies:
+            raise ValueError
+        for policy in policies:
+            cosmos = _field(policy, "cosmos")
+            if cosmos is None:
+                continue
+            require(_caps(cosmos, "max_fee") <= _caps(cosmos, "max_per_transaction"),
+                    "deployed Cosmos policy has a fee-only denomination (max_fee requires a matching max_per_transaction cap)")
+        return hashlib.sha256(raw).digest()
+    except (OSError, ValueError):
+        # File errors and parser diagnostics can contain paths and policy data.
+        raise Refused("cannot read or validate the daemon configuration or deployed policy") from None
+
+
 # ---- the host ----
 
 class Host:
     """This node, as its services see it: the configuration, the store, the TPM, the sync client."""
     private_root = "/run"
+    daemon_config = "/etc/regalia-kms/config.json"  # regalia-kms.service's -config
 
     def __init__(self, cfg, run=subprocess.run):
         from deploy.baremetal import node

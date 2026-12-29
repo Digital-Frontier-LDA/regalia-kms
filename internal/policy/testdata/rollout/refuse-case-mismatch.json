@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "policies": [
+    {
+      "id": "transfer",
+      "object_id": "wallet",
+      "purpose": "transfer",
+      "environment": "test",
+      "operation": "sign",
+      "algorithm": "secp256k1",
+      "content_types": ["application/vnd.cosmos.tx+protobuf"],
+      "max_payload_bytes": 4096,
+      "max_future_seconds": 300,
+      "cosmos": {
+        "chain_ids": ["test-chain"],
+        "account_numbers": [1],
+        "message_types": ["/cosmos.bank.v1beta1.MsgSend"],
+        "sources": ["source"],
+        "destinations": ["destination"],
+        "max_gas_limit": 100000,
+        "max_fee": {"UATOM": 5},
+        "max_per_transaction": {"uatom": 100, "uosmo": 20},
+        "max_per_day": {"uatom": 200, "uosmo": 50}
+      }
+    }
+  ]
+}
