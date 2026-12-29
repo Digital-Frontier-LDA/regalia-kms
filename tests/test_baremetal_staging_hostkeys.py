@@ -477,7 +477,9 @@ class StagingHostKeysTest(unittest.TestCase):
         self.assertIn("/mnt/lib/", instructions)
         install_pair = step[step.index(install_line):step.index("regalia-staging/sshd_config.d/")]
         self.assertIn(
-            'For removable media, install this pair from `"$HOME/staging-key-copy/ssh_host_ed25519_key{,.pub}"`.',
+            "For removable media, install this pair from `$HOME/staging-key-copy/ssh_host_ed25519_key` and "
+            "`$HOME/staging-key-copy/ssh_host_ed25519_key.pub`; once the listing below shows both on `/var`, "
+            'remove the copy with `rm -rf -- "$HOME/staging-key-copy"`.',
             " ".join(install_pair.split()),
         )
         stop = step[step.index("*STOP:*"):]
