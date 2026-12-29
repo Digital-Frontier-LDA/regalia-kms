@@ -502,9 +502,14 @@ install -m 0644 <per-host>/ssh_host_ed25519_key.pub "$key_dir/ssh_host_ed25519_k
 python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> "$key_dir/ssh_host_ed25519_key"
 ```
 
-then write, under `/mnt/lib/`, the files of section 1.6 at their /var names:
+If any step after `mkdir` fails, including a refusal by `check`, remove only the directory you just
+created with `rm -rf -- "$HOME/staging-key-copy"` before retrying. Never install a pair from a failed attempt.
+
+After `check` succeeds, write the files of section 1.6 under `/mnt/lib/` at their /var names:
 `regalia-staging/authorized_keys` (0600), `regalia-staging/ssh/ssh_host_ed25519_key{,.pub}` (0600/0644, root's,
-the modes `image/staging/sshd-hostkey-check.sh` refuses without), `regalia-staging/sshd_config.d/10-staging.conf`
+the modes `image/staging/sshd-hostkey-check.sh` refuses without). For removable media, install this pair from
+`"$HOME/staging-key-copy/ssh_host_ed25519_key{,.pub}"`.
+Continue with `regalia-staging/sshd_config.d/10-staging.conf`
 (0600), `regalia-staging/network/10-regalia-staging.network` (0644), `regalia-etc/regalia-kms/config.json`
 (0640 root:$KMS_GID, as the e2e installs it root:regalia-kms, `kms-hardened-serve.sh:157-158`), the KMS's own
 files the config names, each at the /var twin of the /etc name the config points to (the e2e installs the
@@ -531,9 +536,10 @@ KMS files, `kms-hardened-serve.sh:157-158`; `opensc.conf`, README:445; the rules
 sheet's own choice. Correct a wrong owner or mode here (`chown`, `chmod`) and list again; then
 `umount /mnt && cryptsetup close regalia-var`.
 *Expected:* exactly the staged files, each with the owner, group and mode above.
-*Duration:* 15 min. *STOP:* `staging_hostkeys.py check` refuses the host-key file or the key pair (do not install the pair onto `/var`), a missing or extra file, or an owner, group or mode that still differs — do not boot the
-host on it; the LUKS volume will not open with the passphrase (wrong disk or wrong volume —
-stop; do not retry passphrases at the console).
+*Duration:* 15 min. *STOP:* if the directory check fails, either copy fails, or `staging_hostkeys.py check`
+refuses the host-key file or the key pair, do not install the pair onto `/var`. If a file is missing or
+extra, or an owner, group or mode still differs, do not boot the host. If the LUKS volume will not open
+with the passphrase (wrong disk or wrong volume), stop and do not retry passphrases at the console.
 
 **2.6 First boot; the console on tty1.** Before the first boot, append the TEST certificate to db in RBSU, from
 the file on iLO virtual media (README "Our certificate in db"; the README's order, README:69: **install, then

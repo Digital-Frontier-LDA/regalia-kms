@@ -460,12 +460,28 @@ class StagingHostKeysTest(unittest.TestCase):
             "python3 -Es deploy/baremetal/" + copy_cmd,
         ))
         self.assertLess(step.index(direct_cmd), step.index(install_line))
-        removable = step[step.index("removable media"):step.index(install_line)]
+        media_start = step.index("If `<per-host>/ssh_host_ed25519_key` came from removable media")
+        removable = step[media_start:step.index(install_line)]
         self.assertIn(chain, removable)
-        after_removable = " ".join(removable.split())
-        self.assertIn("same copied pair from `$key_dir`", after_removable)
-        self.assertIn("/mnt/lib/", after_removable)
+        instructions = " ".join(removable.split())
+        self.assertIn(
+            "If any command fails, including if the directory already exists, STOP and do not install the pair.",
+            instructions,
+        )
+        self.assertIn(
+            "If any step after `mkdir` fails, including a refusal by `check`, remove only the directory you just "
+            'created with `rm -rf -- "$HOME/staging-key-copy"` before retrying. Never install a pair from a failed attempt.',
+            instructions,
+        )
+        self.assertIn("same copied pair from `$key_dir`", instructions)
+        self.assertIn("/mnt/lib/", instructions)
+        install_pair = step[step.index(install_line):step.index("regalia-staging/sshd_config.d/")]
+        self.assertIn(
+            'For removable media, install this pair from `"$HOME/staging-key-copy/ssh_host_ed25519_key{,.pub}"`.',
+            " ".join(install_pair.split()),
+        )
         stop = step[step.index("*STOP:*"):]
+        self.assertIn("the directory check fails, either copy fails", stop)
         self.assertIn("staging_hostkeys.py check", stop)
         self.assertIn("do not install the pair", stop.lower())
 
