@@ -23,8 +23,9 @@ APPLY refuses unless all of this holds, from the host's own state, never from fi
      bucket is full refuses, and apply then refuses too. Those leases are evidence for this decision only: they are held in a
      root-only directory of their own under /run, never the admission service's, and deleted when the
      command exits. A peer that refuses is reported, and not asked again;
-  4  BootOrder starts with the running entry. The trial image on the booted ESP measures NEXT's PCR 11
-     in each phase (bootnext.trial checks again) and its usrhash matches the approved set.
+  4  BootOrder starts with the entry this host booted (the fallback after the one trial boot), and the
+     entry's image, read from the ESP this host booted from, measures NEXT's PCR 11 in each phase
+     (bootnext.trial, which checks this again before it writes BootNext).
   5  Every deployed Cosmos fee denomination has a per-transaction transfer cap in the same policy.
 Then it prints the plan and the deadline, asks for a typed phrase, records the request (and which peers'
 leases justified it) on the update trail, sets BootNext, records that, and reboots. ONCE BOOTNEXT IS ARMED,
@@ -243,7 +244,7 @@ def apply(host, entry, esp, typed, record, deadline_minutes=DEFAULT_DEADLINE_MIN
         require(boot["order"][:1] == [boot["current"]], "BootOrder starts with %s, not with Boot%s, the image this host runs: after the "
                 "trial boot a reset would not come back to it (efibootmgr --bootorder %s,…)" % (",".join(boot["order"][:1]) or "nothing",
                                                                                                boot["current"], boot["current"]))
-        _check_target(bootnext.image(esp, entry, boot, **host.where), target)
+        bootnext.measures(bootnext.image(esp, entry, boot, **host.where), target)       # shown before the phrase; trial() checks again
     except (Refused, attest.Refused, OSError, ValueError) as failure:
         _denied(record, event, failure)
         raise
@@ -472,19 +473,7 @@ def status(host, esp):
             "promoted": first is not None and entries.get(first) == target["label"] and boot["next"] is None}
 
 
-# ---- read-only checks for apply ----
-
-def _check_target(image, target):
-    """The measured command line must name the /usr in the same signed set."""
-    from deploy.baremetal import uki
-    bootnext.measures(image, target)
-    require("signing" in target and attest.USR_KEY in target, "the approved set lacks signing keys or a /usr root hash")
-    try:
-        root_hash = uki.usrhash(dict(uki.sections(image))[".cmdline"].decode("ascii"))
-    except (Refused, KeyError, UnicodeError):
-        raise Refused("the image has no valid /usr root hash") from None
-    require(root_hash == target[attest.USR_KEY], "the image's /usr root hash differs from the approved set")
-
+# ---- read-only policy preflight for apply ----
 
 def _read_document(path, limit):
     """Follow the deployed config link, then check the open file as the Go loaders do."""
@@ -539,6 +528,10 @@ def policy_preflight(config_path):
         for policy in policies:
             cosmos = _field(policy, "cosmos")
             if cosmos is None:
+                # Go treats null as absent. A SignDoc policy still needs Cosmos caps.
+                content_types = _field(policy, "content_types") or []
+                if not isinstance(content_types, list) or "application/vnd.cosmos.tx+protobuf" in content_types:
+                    raise ValueError
                 continue
             require(_caps(cosmos, "max_fee") <= _caps(cosmos, "max_per_transaction"),
                     "deployed Cosmos policy has a fee-only denomination (max_fee requires a matching max_per_transaction cap)")

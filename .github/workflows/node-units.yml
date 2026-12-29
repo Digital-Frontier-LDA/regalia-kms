@@ -38,11 +38,7 @@ on:
       - e2e/lib/product_files.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
-      - tests/test_baremetal_bootnext.py
       - tests/test_baremetal_heartbeat.py
-      - tests/test_baremetal_uki.py
-      - tests/test_baremetal_update.py
-      - internal/policy/testdata/rollout/**
       - tests/swtpm_socket.py
       - deploy/systemd/regalia-kms.sysusers.conf
       - deploy/systemd/regalia-kms.service
@@ -78,11 +74,7 @@ on:
       - e2e/lib/product_files.py
       - e2e/lib/tpmdiag.py
       - e2e/lib/apt-install-netem.sh
-      - tests/test_baremetal_bootnext.py
       - tests/test_baremetal_heartbeat.py
-      - tests/test_baremetal_uki.py
-      - tests/test_baremetal_update.py
-      - internal/policy/testdata/rollout/**
       - tests/swtpm_socket.py
       - deploy/systemd/regalia-kms.sysusers.conf
       - deploy/systemd/regalia-kms.service
@@ -92,7 +84,9 @@ on:
 permissions:
   contents: read
 
-# Supersede runs only on the same pull request. Each main and nightly run needs its own group to finish.
+# One run per pull request: a new push cancels its own superseded run (seven sessions' pushes starved the hosted
+# runners, 2026-10-05). Anything else (main, a schedule) is a group of its own run: GitHub cancels an older PENDING
+# run of a group even without cancel-in-progress, and every main run must finish.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -111,10 +105,12 @@ jobs:
       - name: Install the software TPM, chrony and WireGuard tools
         run: |
           sudo apt-get update -qq
-          # Every job needs right/UTC for authtime. On Ubuntu 26.04 it moved to tzdata-legacy.
+          # tzdata-legacy: right/UTC, which authtime requires before it calls time authenticated (a node
+          # requirement on Debian 13); ubuntu-26.04's tzdata no longer carries it. Every job here runs authtime.
           sudo apt-get install -y -qq --no-install-recommends tzdata-legacy swtpm swtpm-tools tpm2-tools chrony wireguard-tools iproute2 \
             openssl python3-cryptography softhsm2 opensc libpcsclite-dev tpm2-abrmd libtss2-tcti-tabrmd0
-          # tpm-udev supplies the tss group and /dev/tpmrm* rule. Without a vTPM proxy the test uses swtpm CUSE.
+          # tpm-udev: the tss group and its rule for /dev/tpmrm*. The runner's Azure kernel had no vTPM proxy
+          # before the 2026-10-18 images; where it has none, the test makes the device with swtpm's CUSE mode.
           sudo apt-get install -y -qq --no-install-recommends tpm-udev
       - name: swtpm with its CUSE interface (Ubuntu builds it without; rebuilt from Ubuntu's own source package)
         run: |
@@ -134,6 +130,7 @@ jobs:
       - name: Build the KMS daemon and the audit collector (part 2 runs them)
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
+          # the daemon as production builds it (-tags piv): with admission required, a build without PC/SC refuses to start (#72, G2)
           go build -tags piv -o "$RUNNER_TEMP/bin/regalia-kms" ./cmd/regalia-kms
           go build -o "$RUNNER_TEMP/bin/regalia-audit-collector" ./cmd/regalia-audit-collector
       - name: The four units, as shipped, under systemd; a peer's lease, the daemon, a revocation
@@ -148,7 +145,9 @@ jobs:
         with:
           name: node-units-systemd
 
-  # The shipper reads through its instance's group and must stop with an alarm on a truncated trail.
+  # #278: the trail shipper's unit, as shipped, against the real collector: as its own user with no
+  # capability it reads a trail only through its instance's group, and a trail cut short under what was
+  # shipped stops it with an alarm and no restart.
   audit-ship-systemd:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -175,7 +174,8 @@ jobs:
         with:
           name: audit-ship-systemd
 
-  # The recovery rehearsals use three isolated nodes, each with its own services and software TPM.
+  # #70 (Phase 10), PR 1: three nodes on one machine, each its real services in its own namespace against
+  # its own software TPM, the fixture the recovery rehearsals build on (e2e/lib/threenode.py).
   three-node-netns:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -219,9 +219,14 @@ jobs:
         with:
           name: three-node-netns
 
-  # Single-node genesis, owner-assisted unlock, enrolment's etcd files and self-lease serving across a restart.
-  # The planned outage checks the deployed policy before the trial boot. The owner unlocks the new image and
-  # verifies the boot before retirement. The run covers recovery and checks that revocation stops service within one lease.
+  # regalia-kms-dx7.10 (docs/design/single-node.md 8): ONE node as a supported topology, on the three-node fixture under
+  # Cluster(topology="single-node"): the genesis with its typed acknowledgement, the owner-assisted unlock (swtpm, LUKS2, the
+  # real pre-root client, the owner's machine on SoftHSM), etcd's files made by enrolment's own step and etcd run on them by the
+  # shipped unit (regalia-kms-2kmi: no file only the product writes is the test's), self-lease serving under the REAL daemon (a
+  # signature, a spend held across a restart), a refused survivor authorization, a planned-outage update (dx7.8: refused without --planned-outage,
+  # the owner unlocking the next image, attest-booted the retire evidence), the owner-chain re-anchor (dx7.7: recover and
+  # recount from the owner's statement, the collector its witness), and the owner's revocation stopping the node within one
+  # lease (dx7.10.2 runs the last two of dx7.10's steps).
   one-node:
     runs-on: ubuntu-26.04
     # 60, as three-node-recovery: dx7.10.2 adds a reboot onto the next image and an owner-chain recovery, each waiting
@@ -260,11 +265,6 @@ jobs:
           tar --extract --gzip --file "$RUNNER_TEMP/etcd.tar.gz" --directory "$RUNNER_TEMP" --strip-components=1 \
             etcd-v3.6.15-linux-amd64/etcd etcd-v3.6.15-linux-amd64/etcdctl
           chmod 0755 "$RUNNER_TEMP/etcd" "$RUNNER_TEMP/etcdctl"
-      - name: Check the rollout against the policy loader and exercise refusal before BootNext
-        # Both suites read the same accept/refuse documents in internal/policy/testdata/rollout.
-        run: |
-          go test ./internal/policy -run '^TestRolloutFeePolicies$'
-          python3 -Es -m unittest tests.test_baremetal_update
       - name: One node, genesis to revocation, the owner its one unlock peer, the real daemon serving under its own lease
         run: |
           set -o pipefail

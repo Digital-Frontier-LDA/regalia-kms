@@ -890,7 +890,7 @@ DECLARED = (
     "judge = rollout.may_reboot\n"
     "rollout.may_reboot = lambda *a, **k: verdicts.append(judge(*a, **k)) or verdicts[-1]\n"
     "h.boot = lambda: {'current': '0001', 'next': None, 'order': ['0001', '0002'], 'entries': {}}\n"
-    "bootnext.image = lambda esp, entry, boot, **where: bytes.fromhex(d['image'])\n"
+    "bootnext.image = lambda esp, entry, boot, **where: entry\n"
     "bootnext.measures = lambda data, accepted: None\n"
     "bootnext.trial = lambda entry, esp, accepted, run, **where: armed.append(entry) or {'measured': accepted['label']}\n"
     "bootnext.clear_next = lambda run: None\n"
@@ -1008,13 +1008,9 @@ def planned_outage_update(cluster, kms, etcd):
         "admission": [{k: e.get(k) for k in ("at", "event", "outcome", "peer", "epoch", "reason")}
                       for e in admission_trail(cluster, "a") if e.get("at", 0) >= int(since) - 60][-8:]})
 
-    # Keep the fixture's PCRs, but check a UKI command line and the running service's actual policy.
-    from tests.test_baremetal_bootnext import image as uki_image
-    target = measurements.target(cluster.document, "a")
-    image = uki_image(b"quiet usrhash=" + target["usr_roothash"].encode("ascii"))
     done = cluster.as_root("a", "update-planned-%d" % time.monotonic_ns(), ["/usr/bin/python3", "-Es", "-c", DECLARED],
                            input=json.dumps({"cfg": str(cfg), "trail": str(trail), "esp": str(cluster.esp("a")),
-                                             "daemon_config": str(kms.etc / "config.json"), "image": image.hex()}), in_ns=True)
+                                             "daemon_config": str(kms.etc / "config.json")}), in_ns=True)
     if done.returncode != 0:
         raise RuntimeError("update apply --planned-outage on a failed (%d): %s" % (done.returncode, (done.stderr or done.stdout)[-800:]))
     applied = json.loads(done.stdout.strip().splitlines()[-1])

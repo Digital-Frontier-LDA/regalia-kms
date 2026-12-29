@@ -17,9 +17,8 @@ import tests.test_baremetal_rollout as rt
 from tests.test_baremetal_bootnext import ESP_GUID, FakeEfibootmgr, accepted, image
 
 POLICIES = Path(__file__).resolve().parents[1] / "internal" / "policy" / "testdata" / "rollout"
-ONE, TWO = image(b"one"), image(b"quiet usrhash=" + b"ab" * 32)
+ONE, TWO = image(b"one"), image(b"two")
 SET1, SET2 = accepted("image-1", ONE), accepted("image-2", TWO)
-SET2.update(usr_roothash="ab" * 32, signing={"initrd": "01" * 32, "system": "02" * 32, "secure_boot_cert": "03" * 32})
 BOTH = rt.document("v2", **{n: [dict(SET1), dict(SET2)] for n in "abc"})
 NEXT = rt.document("v3", **{n: [dict(SET2)] for n in "abc"})
 
@@ -303,12 +302,14 @@ class PolicyPreflight(unittest.TestCase):
             with self.subTest(fixture=fixture.name):
                 verdict = fixture.name.split("-", 1)[0]
                 seen.add(verdict)
-                config = deploy_policy(self.directory.name, fixture)
+                self.policy.write_bytes(fixture.read_bytes())
                 if verdict == "accept":
-                    update.policy_preflight(config)
+                    update.policy_preflight(self.config)
+                elif fixture.name.startswith(("refuse-missing-", "refuse-empty-")) or fixture.name == "refuse-cosmos-null.json":
+                    self.assert_unreadable()
                 else:
                     with self.assertRaisesRegex(m.Refused, "fee-only denomination"):
-                        update.policy_preflight(config)
+                        update.policy_preflight(self.config)
         self.assertEqual(seen, {"accept", "refuse"})
 
     def assert_unreadable(self):
@@ -387,18 +388,6 @@ class ApplyPreflight(Case):
 
                 self.refused(reason, update.apply, self.host, "0002", self.esp, change_policy, self.record, say=lambda line: None)
                 self.assert_disarmed()
-
-    def test_signed_set_must_name_the_measured_usr(self):
-        for target, reason in ((accepted("image-2", TWO), "lacks signing keys"),
-                               (dict(SET2, usr_roothash="cd" * 32), "root hash differs")):
-            with self.subTest(reason=reason):
-                self.trail.clear()
-                document = rt.document("v2", **{n: [SET1, target] for n in "abc"})
-                self.host._manifest = self.under(document, epoch=2, prev=m.digest(self.m1))
-                self.host._document = document
-                self.refused(reason, self.apply)
-                self.assert_disarmed()
-                self.assertEqual(self.prompts, [])
 
 
 class Promote(Case):

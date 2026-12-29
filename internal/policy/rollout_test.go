@@ -10,7 +10,7 @@ import (
 )
 
 // The rollout preflight reads the same documents in tests/test_baremetal_update.py.
-// A refusal by any other guard would leave the fee rule untested.
+// Check which guard refused each document so an earlier failure cannot mask the fee rule.
 func TestRolloutFeePolicies(t *testing.T) {
 	paths, err := filepath.Glob("testdata/rollout/*.json")
 	if err != nil {
@@ -37,8 +37,15 @@ func TestRolloutFeePolicies(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "refuse":
-				if err == nil || !strings.Contains(err.Error(), "no matching per-transaction transfer cap") {
-					t.Fatalf("want fee-only refusal, got %v", err)
+				reason := "no matching per-transaction transfer cap"
+				switch {
+				case strings.HasPrefix(name, "refuse-missing-"), strings.HasPrefix(name, "refuse-empty-"):
+					reason = "Cosmos policy dimensions must be explicit"
+				case name == "refuse-cosmos-null.json":
+					reason = "with no Cosmos section"
+				}
+				if err == nil || !strings.Contains(err.Error(), reason) {
+					t.Fatalf("want refusal containing %q, got %v", reason, err)
 				}
 			default:
 				t.Fatal("fixture name must start with accept- or refuse-")

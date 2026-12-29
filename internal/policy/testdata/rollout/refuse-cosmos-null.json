@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "policies": [
+    {
+      "id": "transfer",
+      "object_id": "wallet",
+      "purpose": "transfer",
+      "environment": "test",
+      "operation": "sign",
+      "algorithm": "secp256k1",
+      "content_types": ["application/vnd.cosmos.tx+protobuf"],
+      "max_payload_bytes": 4096,
+      "max_future_seconds": 300,
+      "cosmos": null
+    }
+  ]
+}
