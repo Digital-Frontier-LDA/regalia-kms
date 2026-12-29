@@ -483,11 +483,11 @@ python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostke
 If `<per-host>/ssh_host_ed25519_key` came from removable media (`ssh-keygen -y` refuses group/other-readable
 keys), copy the pair into an operator-owned `0700` directory first (`<key copy>` and `<key copy>.pub`), run
 `check` on `<key copy>`, and install that same copied pair (`<key copy>` and `<key copy>.pub`) under `/mnt/lib/`
-below instead of `<per-host>/ssh_host_ed25519_key{,.pub}`:
+below instead of `<per-host>/ssh_host_ed25519_key{,.pub}`. The commands are chained: if either copy fails, nothing is checked; STOP, and do not install a pair left there earlier:
 
 ```sh
-install -m 0600 <per-host>/ssh_host_ed25519_key <key copy>
-install -m 0644 <per-host>/ssh_host_ed25519_key.pub <key copy>.pub
+install -m 0600 <per-host>/ssh_host_ed25519_key <key copy> && \
+install -m 0644 <per-host>/ssh_host_ed25519_key.pub <key copy>.pub && \
 python3 -Es deploy/baremetal/staging_hostkeys.py check <per-host>/staging-hostkeys.txt <node> <key copy>
 ```
 
