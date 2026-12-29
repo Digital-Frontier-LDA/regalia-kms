@@ -1,6 +1,7 @@
 # shellcheck shell=bash
-# Sourced by build-initrd.sh (#246, #330): this initrd's inventory against the COMMITTED one, the reviewed one, line for
-# line, CLASS and ORIGIN included, and on a mismatch everything needed to read why, kept.
+# Sourced by build-initrd.sh (#246, #330). Before unpacking, archive_dependencies checks the archive
+# inventory for cat, libc and the dynamic loader. Later, inventory_check compares every line with the
+# reviewed inventory, including CLASS and ORIGIN, and keeps both inventories and the diff on a mismatch.
 #
 #   inventory_check COMMITTED BUILT WORK OUT   0 when BUILT equals COMMITTED without its comment lines; 1 when they
 #                                              differ; 2 when either cannot be read. WORK is the builder's working

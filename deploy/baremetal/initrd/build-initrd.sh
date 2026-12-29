@@ -40,8 +40,8 @@
 # `uki.py build --unlock-client` takes), DIR/initrd-listing.txt (one line per entry: path,
 # type, mode, uid, gid, size, links, sha256, link target) and DIR/initrd-build.json (regalia.initrd-build/v2: the inputs
 # and the result, and verified_packages: every package file of the initrd checked against its .deb along
-# Debian's signed chain by deploy/baremetal/debverify.py), the record moved in last. A failed check can leave
-# text diagnostics.
+# Debian's signed chain by deploy/baremetal/debverify.py, #246), the record moved in last. A failed check can
+# leave text diagnostics.
 # Measured on two runners and a Debian 13 container, in two directories and in a hostile environment
 # (e2e/initrd-reproducible.sh): byte-identical.
 #
@@ -272,10 +272,12 @@ unpack_initrd || { keep_dependency_diagnostics; die "dracut exited 0 but the ini
    h=""; [ "$y" = f ] && h="$(sha256sum < "$p" | cut -d' ' -f1)"
    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$y" "$m" "$u" "$g" "$s" "$n" "$h" "$l"
  done) > "$W/stage/initrd-listing.txt"
-# Check every dynamic program and its transitive dependencies in the unpacked image.
+# Run 40636249776 (#620) built an initrd with no libc and no loader. Check every dynamic program
+# and its transitive dependencies so failures name what is missing before the inventory comparison.
 python3 -BEs -m deploy.baremetal.elfclosure --root "$ROOT/tmp/unpacked" \
   || { keep_dependency_diagnostics; die "dracut exited 0 but the unpacked initrd failed ELF closure (above). Diagnostics in $OUT"; }
-# Regular files with multiple links would make the archive depend on build timing.
+# Dracut's hard linking depended on build timing (#248). Check only regular files because
+# a directory's link count is its number of subdirectories plus two.
 linked="$(awk -F'\t' '$2 == "f" && $7 > 1 {print $1 " (" $7 " links)"}' "$W/stage/initrd-listing.txt" | head -5)"
 [ -z "$linked" ] || die "the initrd holds hard-linked files, which make the archive depend on the build's timing (#248): $(tr '\n' ' ' <<< "$linked")"
 inroot dpkg-query -W -f '${Package}=${Version}\n' | sort > "$W/packages.txt"

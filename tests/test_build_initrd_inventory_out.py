@@ -133,7 +133,8 @@ class BuilderUsesIt(unittest.TestCase):
         self.assertRegex(BUILDER[guard:closure],
                          r'^\narchive_dependencies "\$W/inventory\.txt" \|\| \{\n'
                          r'  unpack_initrd \|\| echo .*\n  keep_dependency_diagnostics\n'
-                         r'  die "dracut exited 0 .*"\n\}\n')
+                         r'  die "dracut exited 0 .*"\n\}\n'
+                         r'unpack_initrd \|\| \{ keep_dependency_diagnostics; die "[^"\n]+"; \}\n')
         self.assertRegex(BUILDER, r'(?m)^die\(\)\{ .*exit 2; \}$')
         self.assertNotRegex(BUILDER[:closure], r'"\$OUT/(?:initrd\.img|initrd-build\.json)"')
 
