@@ -333,16 +333,49 @@ class CandidateScan(unittest.TestCase):
                     check_candidate(self.directory, self.needles)
                 self.assertIn("usr.erofs: PEM private key block (%s)" % expected, str(caught.exception))
 
-    def test_one_line_pem_block_ending_at_nul_quote_or_end_header_fails(self):
-        # A compiled program may store the whole key on one line: the first base64 run is
-        # then followed directly by a NUL byte, by the closing header, or by a double
-        # quote. Each block is refused and named with the fixed label.
-        for tail in (b"\x00", b"-----END EC PRIVATE KEY-----", b'"'):
+    def test_one_line_pem_block_glued_to_long_base64_fails(self):
+        # A compiled program may store the whole key on one line: the header is glued to a
+        # long base64 run that ends at a non-base64 byte or at end of data. Each block is
+        # refused and named with the fixed label.
+        payload = base64.b64encode(b"0123456789abcdef" * 3)  # 64 base64 chars, no padding
+        for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                     b"-----END EC PRIVATE KEY-----", b""):
             with self.subTest(tail=tail):
-                self.archive.write_bytes(b"-----BEGIN EC PRIVATE KEY-----MIIBVAIA" + tail)
+                self.archive.write_bytes(b"-----BEGIN EC PRIVATE KEY-----" + payload + tail)
                 with self.assertRaises(ValueError) as caught:
                     check_candidate(self.directory, self.needles)
                 self.assertIn("usr.erofs: PEM private key block (EC PRIVATE KEY)", str(caught.exception))
+
+    def test_one_line_pem_block_glued_with_separators_fails(self):
+        # The key may sit in the C string after the header's own NUL terminator, and spaces
+        # may separate the header from the key: both are refused and named with the fixed
+        # label.
+        payload = base64.b64encode(b"0123456789abcdef" * 3)
+        for content in (b"-----BEGIN EC PRIVATE KEY-----\x00" + payload + b"\x00",
+                        b"-----BEGIN EC PRIVATE KEY----- " + payload + b"\n"):
+            with self.subTest(content=content):
+                self.archive.write_bytes(content)
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (EC PRIVATE KEY)", str(caught.exception))
+
+    def test_glued_branch_refuses_short_runs_and_prose(self):
+        # Without a line break, a base64 run shorter than 16 characters is prose, not a
+        # key: ordinary text over a header is not a hit.
+        for content in (b"Expected -----BEGIN PRIVATE KEY----- header\x00",
+                        b"Missing -----BEGIN PRIVATE KEY----- marker\n",
+                        b"-----BEGIN PRIVATE KEY----- see RFC 5958\x00",
+                        b"-----BEGIN PRIVATE KEY-----ABCDEFGHIJKLMNO\x00"):
+            with self.subTest(content=content):
+                self.archive.write_bytes(content)
+                check_candidate(self.directory, self.needles)
+
+    def test_long_whitespace_run_after_the_header_is_bounded(self):
+        # A huge run of spaces after the header must not slow the scan down: the whitespace
+        # runs in the new branch are bounded (the old line-break rule keeps its own), and
+        # this is not a hit. The scan completing is the assertion.
+        self.archive.write_bytes(b"-----BEGIN PRIVATE KEY-----" + b" " * 200000 + b"x")
+        check_candidate(self.directory, self.needles)
 
     def test_pem_label_of_a_header_without_a_line_break(self):
         # Base64 glued to the closing dashes: the label is still the fixed header name and

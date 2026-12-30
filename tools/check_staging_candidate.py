@@ -18,17 +18,23 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from deploy.baremetal import uki
 from tools.staging_manifest import ROLES
 
-# The daemon itself contains the words PRIVATE KEY. Require a PEM header and
-# the start of encoded data. Also catch JSON-escaped line endings and PGP armor, and a
-# header with nothing after it but base64 (a compiled program may store a key as
-# concatenated C strings, so the line break after the header may be missing). The first
-# base64 run may also end at a NUL byte, a double quote, or the closing header, when the
-# whole key is stored on one line.
+# The daemon itself contains the words PRIVATE KEY. Require a PEM header and the start of
+# encoded data. The line-break rule is the old one: a line break after the header (real or
+# JSON-escaped), optional "Key: value" lines, then a base64 run of 2+ characters ending at
+# a line break, end of data, a NUL byte, a double quote, or the closing header. A compiled
+# program may instead store a key as concatenated C strings with no line break at all, so
+# also accept a glued run of at least 16 base64 characters that ends at a non-base64 byte:
+# short runs do not count, so prose over a header is not a hit.
 EOL = rb"(?:\r?\n|(?:\\r)?\\n)"
-PRIVATE_PEM = re.compile(
-    rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*(?:" + EOL + rb")?"
+LINE_BREAK_PEM = (
+    rb"(?:" + EOL + rb")"
     + rb"(?:[A-Za-z-]+:[^\r\n\\]*" + EOL + rb")*(?:" + EOL + rb")?"
     + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$|\x00|\"|-----END )"
+)
+PRIVATE_PEM = re.compile(
+    rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*(?:"
+    + LINE_BREAK_PEM
+    + rb"|\x00?[ \t]{0,64}[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])"
 )
 
 # A refusal lists the hits it collected, but collection stops at this many:
