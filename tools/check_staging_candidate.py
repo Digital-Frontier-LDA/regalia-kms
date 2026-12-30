@@ -35,6 +35,7 @@ PRIVATE_PEM = re.compile(
     rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*(?:"
     + LINE_BREAK_PEM
     + rb"|\x00?[ \t]{0,64}[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])"
+    + rb")"
 )
 
 # A refusal lists the hits it collected, but collection stops at this many:
