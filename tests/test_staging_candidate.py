@@ -442,6 +442,31 @@ class CandidateScan(unittest.TestCase):
         self.archive.write_bytes(b"-----BEGIN PGP PRIVATE KEY BLOCK-----\x00loggingEnabledByDefault\x00")
         check_candidate(self.directory, self.needles)
 
+    def test_glued_pgp_new_format_lengths_fail_under_a_pgp_header(self):
+        # The new-format 0xC5 secret-key packet: a two-octet length (192-223 plus the
+        # next byte, plus 192 -- here encoding 210) and a five-octet length (a 0xFF
+        # followed by a four-octet big-endian length), then version 4. Each is
+        # refused under a PGP header, glued or after one NUL.
+        two_octet = base64.b64encode(b"\xc5\xc0\x12\x04\x65\x00\x00\x00\x13\x05\x2b\x81" + bytes(36))
+        five_octet = base64.b64encode(b"\xc5\xff\x00\x00\x00\x3e\x04\x65\x00\x00\x00\x13\x05" + bytes(35))
+        for line in (two_octet, five_octet):
+            for separator in (b"", b"\x00"):
+                with self.subTest(line=line[:4], separator=separator):
+                    self.archive.write_bytes(b"-----BEGIN PGP PRIVATE KEY BLOCK-----"
+                                             + separator + line + b"\x00")
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (PGP PRIVATE KEY BLOCK)",
+                                  str(caught.exception))
+
+    def test_later_header_does_not_flag_an_earlier_candidate(self):
+        # The PGP decision reads only the header the candidate itself matched, up to the
+        # start of its run: a PGP header later in the file does not flag a run under a
+        # non-PGP header, even if that run decodes to a PGP-like byte.
+        self.archive.write_bytes(b"-----BEGIN PRIVATE KEY-----\x00lastBlockChecksum\x00"
+                                 b"-----BEGIN PGP PUBLIC KEY BLOCK-----\x00")
+        check_candidate(self.directory, self.needles)
+
     def test_pgp_tag_bytes_after_a_non_pgp_header_are_not_hits(self):
         # The packet-tag test applies only under a PGP header: runs that decode to a
         # PGP-like first byte after any other header are not key data.

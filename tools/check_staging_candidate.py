@@ -93,10 +93,11 @@ def _der_key_start(b):
 def _pgp_secret_key_packet(b):
     # An OpenPGP secret-key packet: an old-format tag whose low two bits give
     # the length type (0x94 one byte, 0x95 two, 0x96 four, 0x97 none), or the
-    # new-format 0xC5 (a one-octet length under 192, or a two-octet length of
-    # 192-223 plus the next byte), then a version byte the secret-key data
-    # carries. The length, in every length form, is plausible for a key: 20 to
-    # 65535 bytes.
+    # new-format 0xC5 (a one-octet length under 192, a two-octet length of
+    # 192-223 plus the next byte plus 192, or a 0xFF followed by a four-octet
+    # big-endian length), then a version byte the secret-key data carries.
+    # The length, in every length form, is plausible for a key: 20 to 65535
+    # bytes.
     if len(b) < 2:
         return False
     tag = b[0]
@@ -108,6 +109,8 @@ def _pgp_secret_key_packet(b):
             version_at = 2
         elif b[1] < 224:
             version_at = 3
+        elif b[1] == 0xFF:
+            version_at = 6
         else:
             return False
         versions = (4, 5, 6)
@@ -125,8 +128,11 @@ def _pgp_secret_key_packet(b):
         length = None
     elif b[1] < 192:
         length = b[1]
+    elif b[1] < 224:
+        length = (b[1] - 192) * 256 + b[2] + 192
     else:
-        length = (b[1] - 192) * 256 + b[2]
+        # A 0xFF first length octet: a four-octet big-endian length.
+        length = b[2] * 256 ** 3 + b[3] * 256 ** 2 + b[4] * 256 + b[5]
     if length is not None and not 20 <= length <= 65535:
         return False
     return b[version_at] in versions
@@ -346,8 +352,8 @@ def find_hits(data, needles, start=0, end=None):
     # the search but counts nothing and does not set the truncated flag, so a
     # long stretch of harmless runs cannot push a real key past the cap. The
     # run is read from the buffer in a slice of at most 96 bytes, never copied
-    # whole; the PGP decision reads at most the first 64 bytes of the matched
-    # header.
+    # whole; the PGP decision reads the header the candidate matched (up to the
+    # start of the run, at most 64 bytes), never past it.
     pos = start
     found = 0
     while pos < end:
@@ -355,7 +361,7 @@ def find_hits(data, needles, start=0, end=None):
         if match is None:
             break
         run = data[match.start(1):min(match.end(1), match.start(1) + 96)]
-        header = data[match.start():match.start() + 64]
+        header = data[match.start():min(match.start(1), match.start() + 64)]
         if match.start() not in pem_starts and key_shaped(run, b"PGP" in header):
             if found == HIT_LIMIT:
                 capped = True
