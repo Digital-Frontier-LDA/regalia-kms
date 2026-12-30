@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from deploy.baremetal import bootnext, measurements, rollout, update
 from deploy.baremetal import membership as m
@@ -15,6 +16,7 @@ import tests.test_baremetal_lease as lt
 import tests.test_baremetal_rollout as rt
 from tests.test_baremetal_bootnext import ESP_GUID, FakeEfibootmgr, accepted, image
 
+POLICIES = Path(__file__).resolve().parents[1] / "internal" / "policy" / "testdata" / "rollout"
 ONE, TWO = image(b"one"), image(b"two")
 SET1, SET2 = accepted("image-1", ONE), accepted("image-2", TWO)
 BOTH = rt.document("v2", **{n: [dict(SET1), dict(SET2)] for n in "abc"})
@@ -92,17 +94,14 @@ class FakeHost:
 class Case(rt.Case):
     def setUp(self):
         super().setUp()
-        self.private = tempfile.mkdtemp()
-        self.esp = tempfile.mkdtemp()
-        for d in (self.private, self.esp):
-            self.addCleanup(shutil.rmtree, d, True)
+        self.private, self.esp = tempfile.mkdtemp(dir=self.d), tempfile.mkdtemp(dir=self.d)
         os.makedirs(os.path.join(self.esp, "EFI", "Linux"))
         for name, data in (("image-1.efi", ONE), ("image-2.efi", TWO), ("image-3.efi", image(b"three"))):
-            with open(os.path.join(self.esp, "EFI", "Linux", name), "wb") as f:
-                f.write(data)
+            Path(self.esp, "EFI", "Linux", name).write_bytes(data)
         self.m1 = self.under(rt.document("v1", **{n: [dict(SET1)] for n in "abc"}))
         self.m2 = self.under(BOTH, epoch=2, prev=m.digest(self.m1))
         self.host = FakeHost(self, self.m2, BOTH)
+        self.host.daemon_config = deploy_policy(self.d, POLICIES / "accept-subset.json")
         self.trail, self.prompts = [], []
 
     def record(self, event):
@@ -280,6 +279,117 @@ class Apply(Case):
         self.assertEqual({e["outcome"] for e in self.trail}, {"DENY"})
 
 
+def deploy_policy(directory, fixture):
+    policy = Path(directory, "private-policy.json")
+    policy.write_bytes(fixture.read_bytes())
+    config = Path(directory, "config.json")
+    config.write_text(json.dumps({"policy_path": str(policy), "site": "private-value"}))
+    for path in (policy, config):
+        path.chmod(0o600)
+    return config
+
+
+class PolicyPreflight(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.config = deploy_policy(self.directory.name, POLICIES / "accept-subset.json")
+        self.policy = self.config.with_name("private-policy.json")
+
+    def test_shared_rollout_policies(self):
+        seen = set()
+        for fixture in sorted(POLICIES.glob("*.json")):
+            with self.subTest(fixture=fixture.name):
+                verdict = fixture.name.split("-", 1)[0]
+                seen.add(verdict)
+                self.policy.write_bytes(fixture.read_bytes())
+                if verdict == "accept":
+                    update.policy_preflight(self.config)
+                elif fixture.name.startswith(("refuse-missing-", "refuse-empty-")) or fixture.name == "refuse-cosmos-null.json":
+                    self.assert_unreadable()
+                else:
+                    with self.assertRaisesRegex(m.Refused, "fee-only denomination"):
+                        update.policy_preflight(self.config)
+        self.assertEqual(seen, {"accept", "refuse"})
+
+    def assert_unreadable(self):
+        with self.assertRaises(m.Refused) as caught:
+            update.policy_preflight(self.config)
+        self.assertEqual(str(caught.exception), "cannot read or validate the daemon configuration or deployed policy")
+
+    def test_missing_policy_config_or_path(self):
+        self.policy.unlink()
+        self.assert_unreadable()
+        self.config.write_text("{}")
+        self.assert_unreadable()
+        self.config.unlink()
+        self.assert_unreadable()
+
+    def test_unreadable_files_even_as_root(self):
+        for path in (self.config, self.policy):
+            with self.subTest(file=path.name):
+                path.chmod(0)
+                self.assert_unreadable()
+                path.chmod(0o600)
+
+    def test_malformed_and_ambiguous_documents_fail_closed(self):
+        for data in (b'{', b'{}', b'{"schema_version":1,"policies":[]}', b'{"private-value":1,"private-value":2}',
+                     b'{"schema_version":1,"policies":[{"cosmos":{"max_fee":[]}}]}',
+                     b'{"schema_version":1,"policies":[{"cosmos":null,"COSMOS":{}}]}',
+                     self.policy.read_bytes() + b' ' * (512 << 10)):
+            with self.subTest(size=len(data)):
+                self.policy.write_bytes(data)
+                self.assert_unreadable()
+
+
+class ApplyPreflight(Case):
+    def assert_disarmed(self):
+        self.assertEqual((self.bootnexts(), self.host.firmware.next, self.host.rebooted), ([], None, 0))
+        self.assertEqual([event["outcome"] for event in self.trail], ["DENY"])
+
+    def test_cli_and_refusal_reason_do_not_expose_policy_or_config_values(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from deploy.baremetal import node
+        path = self.host.daemon_config.with_name("private-policy.json")
+        document = json.loads(path.read_bytes())
+        document["policies"][-1]["cosmos"]["max_fee"]["private-denom"] = 10
+        path.write_text(json.dumps(document))
+        output = io.StringIO()
+        with mock.patch.object(update.os, "geteuid", return_value=0), mock.patch.object(node, "load"), \
+                mock.patch.object(update, "Host", return_value=self.host), mock.patch.object(update, "close_cut"), \
+                mock.patch.object(update.trails, "append", side_effect=lambda path, event: self.record(event)), \
+                contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+            status = update.main(["apply", "--config", "config.json", "--entry", "0002", "--esp", self.esp], typed=self.typed(""))
+        self.assertEqual(status, 1)
+        self.assert_disarmed()
+        self.assertEqual((self.prompts, self.host.asked), ([], []))
+        reason = "deployed Cosmos policy has a fee-only denomination (max_fee requires a matching max_per_transaction cap)"
+        self.assertEqual(output.getvalue(), "apply: NO: " + reason + "\n")
+        self.assertEqual(self.trail[0]["reason"], reason)
+
+    def test_missing_policy_stops_before_leases(self):
+        self.host.daemon_config.with_name("private-policy.json").unlink()
+        self.refused("cannot read", self.apply)
+        self.assert_disarmed()
+        self.assertEqual((self.prompts, self.host.asked), ([], []))
+
+    def test_recheck_after_confirmation(self):
+        for fixture, reason in (("refuse-later-policy.json", "fee-only denomination"),
+                                ("accept-equal-keys.json", "policy changed")):
+            with self.subTest(fixture=fixture):
+                self.trail.clear()
+                deploy_policy(self.d, POLICIES / "accept-subset.json")
+
+                def change_policy(prompt):
+                    deploy_policy(self.d, POLICIES / fixture)
+                    return prompt.split("'")[1]
+
+                self.refused(reason, update.apply, self.host, "0002", self.esp, change_policy, self.record, say=lambda line: None)
+                self.assert_disarmed()
+
+
 class Promote(Case):
     def promote(self, answer="make 0002 the default on a"):
         return update.promote(self.host, self.esp, self.typed(answer), self.record, say=lambda line: None)
@@ -323,6 +433,12 @@ class SingleNode(Case):
     def apply(self, answer="reboot a into image-2", entry="0002", planned_outage=False):
         return update.apply(self.host, entry, self.esp, self.typed(answer), self.record,
                             planned_outage=planned_outage, say=lambda line: None)
+
+    def test_planned_outage_cannot_bypass_the_fee_check(self):
+        deploy_policy(self.d, POLICIES / "refuse-later-policy.json")
+        self.refused("fee-only denomination", self.apply, planned_outage=True)
+        self.assertEqual((self.prompts, self.bootnexts(), self.host.rebooted), ([], [], 0))
+        self.assertEqual([event["outcome"] for event in self.trail], ["DENY"])
 
     def test_apply_under_the_single_node_profile_is_a_planned_outage_and_asks_no_body(self):
         done = self.apply(planned_outage=True)

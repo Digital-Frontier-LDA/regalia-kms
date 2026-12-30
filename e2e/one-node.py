@@ -882,6 +882,7 @@ DECLARED = (
     "from deploy.baremetal import bootnext, node, rollout, trails, update\n"
     "d = json.load(sys.stdin)\n"
     "h = update.Host(node.load(d['cfg']))\n"
+    "h.daemon_config = d['daemon_config']\n"
     "m = h.manifest()\n"
     "doc = h.document(m)\n"
     "running = update.running_set(doc, h.node_id, h.pcrs)['label']\n"
@@ -1008,7 +1009,8 @@ def planned_outage_update(cluster, kms, etcd):
                       for e in admission_trail(cluster, "a") if e.get("at", 0) >= int(since) - 60][-8:]})
 
     done = cluster.as_root("a", "update-planned-%d" % time.monotonic_ns(), ["/usr/bin/python3", "-Es", "-c", DECLARED],
-                           input=json.dumps({"cfg": str(cfg), "trail": str(trail), "esp": str(cluster.esp("a"))}), in_ns=True)
+                           input=json.dumps({"cfg": str(cfg), "trail": str(trail), "esp": str(cluster.esp("a")),
+                                             "daemon_config": str(kms.etc / "config.json")}), in_ns=True)
     if done.returncode != 0:
         raise RuntimeError("update apply --planned-outage on a failed (%d): %s" % (done.returncode, (done.stderr or done.stdout)[-800:]))
     applied = json.loads(done.stdout.strip().splitlines()[-1])
