@@ -209,7 +209,7 @@ NOT_ACCESS = {
     "deploy/baremetal/image/etc-inventory.txt": (4, "the host key's /etc path, and that no sshd reads it"),
     "deploy/baremetal/imagevariant.py": (25, "the check that refuses an SSH server in a production image, and the names it refuses"),
     "deploy/baremetal/units/00-regalia-etc.tmpfiles.conf": (3, "the host key's link to /var"),
-    "tools/check_staging_candidate.py": (1, "the leak scan recognises one private-key container format by its magic bytes, so such a key in an image is refused; it runs nothing and opens no connection"),
+    "tools/check_staging_candidate.py": (1, "the leak scan recognises one private-key container format by its magic bytes, so such a key in an image is refused; this check compares bytes only and opens no connection"),
     "tools/custody_manifest.py": (1, "a private key header it refuses in a manifest"),
 }
 

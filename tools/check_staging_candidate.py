@@ -46,20 +46,79 @@ NOBREAK_CANDIDATE = re.compile(
     + rb"(?:" + EOL + rb"|\x00)?"
     + rb"[ \t]{0,64}([A-Za-z0-9+/]{16,})(?![A-Za-z0-9+/])"
 )
-# The v1 private-key container body starts with this magic; an OpenPGP secret-key
-# packet starts with one of these tag bytes.
+# The v1 private-key container body starts with this magic.
 KEY_CONTAINER_MAGIC = b"openssh-key-v1\x00"
-PGP_SECRET_KEY_FIRST_BYTES = (0x94, 0x95, 0x96, 0x97, 0xC5)
 
 
-def key_shaped(run):
-    # Does the base64 run start like private-key data? Decode the first 4*k characters
-    # (k = min(len(run)//4, 24); the run is at least 16 characters) and look at the
-    # decoded bytes: a DER SEQUENCE with a valid length whose next element is an INTEGER
-    # or a SEQUENCE, the v1 private-key container magic, or an OpenPGP secret-key
-    # packet tag byte. A decode error is not key-shaped. This is a shape test on a few
-    # decoded bytes, not a parser: it admits the three common private-key encodings and
-    # rejects prose, identifiers, and base64 of plain data.
+def _der_key_start(b):
+    # A plausible private-key DER start: a SEQUENCE long enough to hold a key
+    # (a short-form length 0x20-0x7f, or a long form whose value fits its form:
+    # 0x81 needs >= 0x80, 0x82 needs >= 0x100, 0x83 needs >= 0x10000), whose
+    # first element is the INTEGER version 0 or 1, or a SEQUENCE that holds an
+    # OID right inside (encrypted PKCS8: 30 len 30 len 06).
+    if len(b) < 2 or b[0] != 0x30:
+        return False
+    length = b[1]
+    if 0x20 <= length < 0x80:
+        offset = 2
+    elif length == 0x81:
+        if len(b) < 3 or b[2] < 0x80:
+            return False
+        offset = 3
+    elif length == 0x82:
+        if len(b) < 4 or b[2] == 0:
+            return False
+        offset = 4
+    elif length == 0x83:
+        if len(b) < 5 or b[2] == 0:
+            return False
+        offset = 5
+    else:
+        return False
+    if len(b) <= offset:
+        return False
+    if b[offset] == 0x02:
+        # The INTEGER version, as RSA, EC, DSA and PKCS8 (incl. Ed25519's
+        # "30 2e 02 01 00") carry it.
+        return len(b) > offset + 2 and b[offset + 1] == 0x01 and b[offset + 2] in (0x00, 0x01)
+    return (b[offset] == 0x30 and len(b) > offset + 4 and 0x01 < b[offset + 1] < 0x80
+            and b[offset + 2] == 0x30 and 0x01 < b[offset + 3] < 0x80 and b[offset + 4] == 0x06)
+
+
+def _pgp_secret_key_packet(b):
+    # An OpenPGP secret-key packet: an old-format tag whose low two bits give
+    # the length type (0x94 one byte, 0x95 two, 0x96 four, 0x97 none), or the
+    # new-format 0xC5 (a one-octet length under 192, or a two-octet length of
+    # 192-223 plus the next byte), then a version byte the secret-key data
+    # carries.
+    if len(b) < 2:
+        return False
+    tag = b[0]
+    if tag in (0x94, 0x95, 0x96, 0x97):
+        version_at = 1 + {0x94: 1, 0x95: 2, 0x96: 4, 0x97: 0}[tag]
+        versions = (3, 4, 5, 6)
+    elif tag == 0xC5:
+        if b[1] < 192:
+            version_at = 2
+        elif b[1] < 224:
+            version_at = 3
+        else:
+            return False
+        versions = (4, 5, 6)
+    else:
+        return False
+    return len(b) > version_at and b[version_at] in versions
+
+
+def key_shaped(run, pgp=False):
+    # Does the base64 run start like private-key data? The run is at most the
+    # first 96 bytes of the candidate (at least 16 characters); decode the first
+    # 4*k characters (k = min(len(run)//4, 24)) and look at the decoded bytes:
+    # a plausible DER key start, the v1 private-key container magic, or -- under
+    # a PGP header only -- an OpenPGP secret-key packet. A decode error is not
+    # key-shaped. This is a shape test on a few decoded bytes, not a parser: it
+    # admits the common private-key encodings and rejects prose, identifiers,
+    # and base64 of plain data.
     k = min(len(run) // 4, 24)
     if 4 * k < 16:
         return False
@@ -69,25 +128,15 @@ def key_shaped(run):
         return False
     if not decoded:
         return False
-    if decoded[0] == 0x30 and len(decoded) >= 2:
-        # DER: a SEQUENCE with a short-form length, or a long-form one whose extra
-        # length bytes are present; the next element must be an INTEGER or a SEQUENCE.
-        if decoded[1] < 0x80:
-            offset = 2
-        elif decoded[1] in (0x81, 0x82, 0x83):
-            offset = 2 + (decoded[1] - 0x80)
-            if len(decoded) < offset:
-                return False
-        else:
-            return False
-        if len(decoded) > offset and decoded[offset] in (0x02, 0x30):
-            return True
-    if len(decoded) >= len(KEY_CONTAINER_MAGIC):
-        if decoded[:len(KEY_CONTAINER_MAGIC)] == KEY_CONTAINER_MAGIC:
-            return True
-    elif len(decoded) >= 12 and decoded[:12] == KEY_CONTAINER_MAGIC[:12]:
+    if _der_key_start(decoded):
         return True
-    return decoded[0] in PGP_SECRET_KEY_FIRST_BYTES
+    magic = KEY_CONTAINER_MAGIC
+    if len(decoded) >= len(magic):
+        if decoded[:len(magic)] == magic:
+            return True
+    elif len(decoded) >= 12 and decoded[:12] == magic[:12]:
+        return True
+    return pgp and _pgp_secret_key_packet(decoded)
 
 # A refusal lists the hits it collected, but collection stops at this many:
 # beyond it the rest is only reported as "more hits not listed".
@@ -269,19 +318,24 @@ def find_hits(data, needles, start=0, end=None):
         pem_starts.add(match.start())
         pos = match.end()
     # A no-line-break candidate is a hit only when its run decodes to key-shaped
-    # bytes; one the line-break rule already reported at the same offset is not listed
-    # twice. Bounded like every other search: at most HIT_LIMIT candidate positions.
+    # bytes; one the line-break rule already reported at the same offset is not
+    # listed twice. Only real hits count: a run that is not key-shaped advances
+    # the search but counts nothing and does not set the truncated flag, so a
+    # long stretch of harmless runs cannot push a real key past the cap. The
+    # run is read from the buffer in a slice of at most 96 bytes, never copied
+    # whole.
     pos = start
     found = 0
     while pos < end:
         match = NOBREAK_CANDIDATE.search(data, pos, end)
         if match is None:
             break
-        if found == HIT_LIMIT:
-            capped = True
-            break
-        found += 1
-        if match.start() not in pem_starts and key_shaped(match.group(1)):
+        run = data[match.start(1):min(match.end(1), match.start(1) + 96)]
+        if match.start() not in pem_starts and key_shaped(run, b"PGP" in data[match.start():match.start(1)]):
+            if found == HIT_LIMIT:
+                capped = True
+                break
+            found += 1
             if len(hits) >= HIT_LIMIT:
                 capped = True
                 break
