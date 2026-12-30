@@ -493,6 +493,32 @@ class CandidateScan(unittest.TestCase):
                     self.assertIn("usr.erofs: PEM private key block (ENCRYPTED PRIVATE KEY)",
                                   str(caught.exception))
 
+    def test_glued_encrypted_pkcs8_long_form_inner_sequence_fails(self):
+        # An encrypted PKCS8 block whose algorithm SEQUENCE carries a long-form
+        # length (30 81 91 06 09 ..), the real start 30 82 05 68 30 81 91 06 09 2a
+        # 86 48 86 f7 0d 01 05 0d: under an ENCRYPTED PRIVATE KEY header, glued or
+        # after one NUL, and ended by each terminator the candidate admits, it is
+        # refused and named with the fixed label.
+        line = base64.b64encode(b"\x30\x82\x05\x68\x30\x81\x91\x06\x09\x2a\x86\x48\x86"
+                                b"\xf7\x0d\x01\x05\x0d" + bytes(range(18, 48)))
+        for separator in (b"", b"\x00"):
+            for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                         b"-----END ENCRYPTED PRIVATE KEY-----", b""):
+                with self.subTest(separator=separator, tail=tail):
+                    self.archive.write_bytes(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+                                             + separator + line + tail)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (ENCRYPTED PRIVATE KEY)",
+                                  str(caught.exception))
+
+    def test_encrypted_pkcs8_without_an_oid_is_not_a_hit(self):
+        # The same long-form bytes with the OID tag replaced by a NULL tag (no OID
+        # inside the algorithm SEQUENCE) is not key-shaped, not a hit.
+        line = base64.b64encode(b"\x30\x82\x05\x68\x30\x81\x91\x05" + bytes(range(11, 48)))
+        self.archive.write_bytes(b"-----BEGIN ENCRYPTED PRIVATE KEY-----\x00" + line + b"\x00")
+        check_candidate(self.directory, self.needles)
+
     def test_glued_pgp_secret_key_packet_fails_only_under_a_pgp_header(self):
         # A real-shaped OpenPGP secret-key packet (tag 0x95, its two-octet length,
         # version 4) is refused under a PGP header and not refused, the same bytes,

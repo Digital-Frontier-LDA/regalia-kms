@@ -85,9 +85,25 @@ def _der_key_start(b):
         # "30 2e 02 01 00") carry it.
         return len(b) > offset + 2 and b[offset + 1] == 0x01 and b[offset + 2] in (0x00, 0x01)
     # Encrypted PKCS8: the first element is the algorithm SEQUENCE and the OID sits
-    # directly inside it: 30 len 06.
-    return (b[offset] == 0x30 and len(b) > offset + 2 and 0x01 < b[offset + 1] < 0x80
-            and b[offset + 2] == 0x06)
+    # directly inside it. The inner SEQUENCE takes the same length forms as the
+    # outer one: a short form, or 0x81 or 0x82 followed by its length bytes, then
+    # the OID tag right after those bytes.
+    if b[offset] != 0x30:
+        return False
+    inner = b[offset + 1]
+    if 0x20 <= inner < 0x80:
+        oid_at = offset + 2
+    elif inner == 0x81:
+        if len(b) <= offset + 2 or b[offset + 2] < 0x80:
+            return False
+        oid_at = offset + 3
+    elif inner == 0x82:
+        if len(b) <= offset + 3 or b[offset + 2] == 0:
+            return False
+        oid_at = offset + 4
+    else:
+        return False
+    return len(b) > oid_at and b[oid_at] == 0x06
 
 
 def _pgp_secret_key_packet(b):
