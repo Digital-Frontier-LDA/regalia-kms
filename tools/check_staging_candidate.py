@@ -425,9 +425,10 @@ EXCEPTED_MAX_BLOCKS = 12
 
 # A recorded excepted block runs through the end of its -----END ...----- line,
 # at most this many bytes; a block with no END line within the bound is not
-# recorded, so raw copies of it are not excepted.
+# recorded, so raw copies of it are not excepted. The END label mirrors the
+# BEGIN label: prefix words, PRIVATE KEY, and an optional BLOCK.
 EXCEPTED_BLOCK_MAX = 8 * 1024
-_END_LINE = re.compile(rb"-----END [A-Z0-9-]+-----")
+_END_LINE = re.compile(rb"-----END (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----")
 
 
 def _excepted_path(name):
