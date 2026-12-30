@@ -1,0 +1,190 @@
+name: TEST-signed staging candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The tree builders need mounts and chroots. Use CI's Debian 13 image for ukify.
+    container:
+      image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the tree and image tools
+        run: |
+          # Keep diagnostics, omitting download endpoints and the builder's issue reference.
+          cat > "$RUNNER_TEMP/public-log.sed" <<'SED'
+          s@https?://[^[:space:]]+@[download]@g
+          s/\[IP: [^]]+\]/[address]/g
+          s/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/[address]/g
+          s/\b([[:alnum:]-]+\.)+(org|net|com|io|dev)\b/[host]/g
+          s/ STAGING VARIANT \([^)]+\)/ STAGING VARIANT/
+          SED
+          apt-get update -qq 2>&1 | sed -uE -f "$RUNNER_TEMP/public-log.sed"
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl git gpgv mmdebstrap debian-archive-keyring python3 python3-cryptography \
+            cpio zstd lz4 systemd systemd-ukify sbsigntool openssl jq cryptsetup-bin \
+            2>&1 | sed -uE -f "$RUNNER_TEMP/public-log.sed"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the staging root filesystem from the dispatched commit
+        id: source
+        run: |
+          test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "short_sha=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          bash deploy/baremetal/image/build-rootfs.sh --snapshot 20261023T210712Z \
+            --variant staging --go "$(command -v go)" --out "$RUNNER_TEMP/rootfs" \
+            2>&1 | sed -uE -f "$RUNNER_TEMP/public-log.sed"
+          jq -e --arg sha "$GITHUB_SHA" '.commit == $sha and .variant == "staging"' "$RUNNER_TEMP/rootfs/rootfs-build.json"
+
+      - name: Fetch and verify the pinned kernel and stub
+        run: |
+          for role in linux stub; do
+            python3 -BEs -m deploy.baremetal.bootpins fetch "$role" "$RUNNER_TEMP/$role.deb" \
+              2>&1 | sed -uE -f "$RUNNER_TEMP/public-log.sed"
+            python3 -BEs -m deploy.baremetal.bootpins unpack "$role" "$RUNNER_TEMP/$role.deb" "$RUNNER_TEMP/$role"
+          done
+
+      - name: Generate the TEST membership root
+        run: |
+          # Only the canonical public record goes to the builders. Keep the seed in memory-backed storage.
+          mkdir -m 700 /dev/shm/test-root
+          python3 -I - "$RUNNER_TEMP/root-key.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+          os.umask(0o077)
+          key = Ed25519PrivateKey.generate()
+          with open("/dev/shm/test-root/seed", "xb") as seed:
+              seed.write(key.private_bytes_raw())
+          Path(sys.argv[1]).write_text(json.dumps(key.public_key().public_bytes_raw().hex()))
+          PY
+
+      - name: Build the host initrd with the public TEST root
+        run: |
+          bash deploy/baremetal/initrd/build-initrd.sh --snapshot 20261023T210712Z --go "$(command -v go)" \
+            --root-key "$RUNNER_TEMP/root-key.json" --out "$RUNNER_TEMP/initrd" \
+            2>&1 | sed -uE -f "$RUNNER_TEMP/public-log.sed"
+          jq -e --arg sha "$GITHUB_SHA" '.commit == $sha' "$RUNNER_TEMP/initrd/initrd-build.json"
+
+      - name: Generate separate TEST keys for both PCR phases and Secure Boot
+        run: |
+          umask 077
+          for role in initrd system secure-boot; do
+            key="/dev/shm/test-root/TEST-$role.key"
+            openssl genrsa -out "$key" 2048
+            openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/TEST-$role.pub"
+            openssl req -new -x509 -key "$key" -out "$RUNNER_TEMP/TEST-$role.crt" \
+              -subj "/CN=TEST $role key, not for production/" -days 30
+          done
+
+      - name: Build matching UKI records and sign with the TEST keys
+        run: |
+          work="$RUNNER_TEMP"
+          printf '%s\n' 'quiet systemd.import_credentials=no init_on_free=1 init_on_alloc=1 rd.shell=0 rd.emergency=reboot rootflags=x-systemd.device-timeout=0 regalia.staging=1' > "$work/cmdline"
+          tar -xOf "$work/rootfs/rootfs.tar" ./usr/lib/os-release > "$work/os-release"
+          release="$(python3 -BEs -m deploy.baremetal.bootpins kernel-release)"
+          inputs=(
+            --linux "$work/linux" --stub "$work/stub" --uname "$release"
+            --initrd "$work/initrd/initrd.img" --initrd-build "$work/initrd/initrd-build.json"
+            --root-key "$work/root-key.json" --usr-record "$work/rootfs/rootfs-build.json"
+            --cmdline "$work/cmdline" --os-release "$work/os-release" --pcrpkey "$work/TEST-system.pub"
+            --initrd-inventory deploy/baremetal/initrd/initrd-inventory.txt
+          )
+          # As in the staging builder, repeat only the UKI build on this TEST runner.
+          for out in uki uki-second; do
+            python3 -BEs -m deploy.baremetal.uki build "${inputs[@]}" --name TEST-staging --out "$work/$out" \
+              --linux-package "$work/linux.deb" --stub-package "$work/stub.deb" \
+              --unlock-client "$work/initrd/regalia-unlock"
+          done
+          python3 -BEs -m deploy.baremetal.uki sign "${inputs[@]}" --out "$work/uki" \
+            --record "$work/uki/TEST-staging.record.json" --second-record "$work/uki-second/TEST-staging.record.json" \
+            --initrd-key /dev/shm/test-root/TEST-initrd.key --initrd-cert "$work/TEST-initrd.crt" \
+            --system-key /dev/shm/test-root/TEST-system.key --system-cert "$work/TEST-system.crt" \
+            --secure-boot-key /dev/shm/test-root/TEST-secure-boot.key --secure-boot-cert "$work/TEST-secure-boot.crt"
+
+      - name: Check the UKI usrhash against the retained verity pair
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir candidate
+          mv rootfs/{rootfs.tar,rootfs-build.json,rootfs-listing.txt,usr.erofs,usr.verity} \
+            initrd/{initrd.img,initrd-build.json} \
+            uki/{TEST-staging.unsigned.efi,TEST-staging.record.json} \
+            uki/{TEST-staging.efi,TEST-staging.signed.json} \
+            TEST-{initrd,system,secure-boot}.{pub,crt} root-key.json candidate/
+          cd candidate
+          jq -er '"\(.rootfs_sha256)  rootfs.tar\n\(.usr.erofs_sha256)  usr.erofs\n\(.usr.verity_sha256)  usr.verity"' \
+            rootfs-build.json | sha256sum --check -
+          hash="$(jq -er '.usr.roothash | select(test("^[0-9a-f]{64}$"))' rootfs-build.json)"
+          veritysetup verify usr.erofs usr.verity "$hash"
+          jq -e --arg hash "$hash" '
+            .usr_roothash == $hash and
+            (.cmdline | split(" ") |
+              (map(select(startswith("usrhash="))) == ["usrhash=" + $hash]) and
+              (map(select(startswith("regalia.staging="))) == ["regalia.staging=1"]))
+          ' TEST-staging.signed.json
+
+      - name: Verify the retained UKI and write the TEST installation manifest
+        run: |
+          set_dir="$RUNNER_TEMP/candidate"
+          python3 -BEs -m deploy.baremetal.uki verify \
+            --image "$set_dir/TEST-staging.efi" --record "$set_dir/TEST-staging.signed.json" \
+            --initrd-pub "$set_dir/TEST-initrd.pub" --system-pub "$set_dir/TEST-system.pub" \
+            --secure-boot-cert "$set_dir/TEST-secure-boot.crt"
+          python3 -BEs -m tools.staging_manifest "$set_dir"
+
+      - name: Document and checksum the TEST candidate
+        run: |
+          cd "$RUNNER_TEMP/candidate"
+          cat > README-TEST.txt <<EOF
+          TEST-signed staging candidate, test keys only, NOT FOR PRODUCTION
+          Commit $GITHUB_SHA
+          The staging rootfs includes staging services that require regalia.staging=1
+          on the UKI command line. The host initrd trusts a disposable TEST membership
+          root and excludes the QEMU test module.
+
+          All four keys are TEST keys generated for this run. root-key.json holds
+          the public membership root. TEST-initrd and TEST-system sign the two
+          PCR 11 policies. TEST-secure-boot signs the UKI. Each signing role has
+          a public key (.pub) and certificate (.crt). No private keys are retained.
+          Neither image can boot under a production trust anchor alone. Secure
+          Boot must trust this run's TEST signer or explicitly allow the image.
+          No firmware trust settings are changed here.
+
+          Check SHA256SUMS before use. For install-host.sh use --staging with
+          --manifest TEST-manifest.json --uki TEST-staging.efi
+          --uki-record TEST-staging.signed.json --rootfs-record rootfs-build.json
+          --usr usr.erofs --usr-verity usr.verity
+          The manifest binds the files by digest and has no separate signature.
+          TEST-staging.unsigned.efi and TEST-staging.record.json are for comparison.
+          EOF
+          sha256sum -- * > SHA256SUMS
+
+      - name: Scan for all four TEST private keys and their fingerprints
+        run: python3 -BEs -m tools.check_staging_candidate "$RUNNER_TEMP/candidate" /dev/shm/test-root
+
+      - name: Delete every TEST private key even on failure
+        if: always()
+        run: rm -f -- /dev/shm/test-root/seed /dev/shm/test-root/TEST-{initrd,system,secure-boot}.key
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: staging-candidate-TEST-NOT-FOR-PRODUCTION-${{ steps.source.outputs.short_sha }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 7
