@@ -44,6 +44,10 @@ Dpkg_KEEP = 8
 # nothing more is stored, only a not-kept counter.
 Dpkg_BUDGET = 1000
 
+# At most this many omitted stems are remembered per hit path (the rest are only
+# a lower bound); each remembered one draws on the global budget.
+Dpkg_OMITTED = 64
+
 # The only PEM labels a message may carry, chosen by the code: the matched bytes
 # are never copied into a message.
 PEM_LABELS = ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY",
@@ -372,7 +376,9 @@ def _dpkg_pass(path, wanted):
     not-kept counter.
     """
     seen = {"sysimage": {}, "var": {}}        # {location: {hit path: [(stem, is_list), ordered, <= Dpkg_KEEP]}}
-    extra = {"sysimage": {}, "var": {}}       # {location: {hit path: omitted distinct stems}}
+    omitted = {"sysimage": {}, "var": {}}     # {location: {hit path: set of stems, at most Dpkg_OMITTED}}
+    omitted_capped = {"sysimage": {}, "var": {}}  # {location: {hit path: bool}} -- the count is a lower bound
+    owner_dropped = {"sysimage": set(), "var": set()}  # hit paths whose .list stems were omitted
     records = {"sysimage": {}, "var": {}}    # {location: {stem: {hit path: md5}}}
     unknown_count = {"sysimage": 0, "var": 0}        # unusable files, per location
     md5_digests, path_count = {}, {}
@@ -387,9 +393,23 @@ def _dpkg_pass(path, wanted):
         stored += 1
         return True
 
+    def mark_omitted(location, n, stem, is_list, over_budget=False):
+        # One omitted stem counts once: a per-path set, at most Dpkg_OMITTED stems,
+        # each stored one drawn on the global budget. Past the bound, or over the
+        # budget, the count is only a lower bound ("at least"). A .list stem that was
+        # omitted means owner information was dropped for the path.
+        stems = omitted[location].setdefault(n, set())
+        if stem not in stems:
+            if len(stems) >= Dpkg_OMITTED or over_budget or not keep():
+                omitted_capped[location][n] = True
+            else:
+                stems.add(stem)
+        if is_list:
+            owner_dropped[location].add(n)
+
     def add_stem(location, n, stem, is_list):
-        # One shared per-path stem list (at most Dpkg_KEEP, from both kinds) and one
-        # overflow counter: a stem seen in both a .list and a .md5sums counts once.
+        # One shared per-path stem list (at most Dpkg_KEEP, from both kinds): a stem
+        # seen in both a .list and a .md5sums counts once.
         entries = seen[location].setdefault(n, [])
         for i, (s, was_list) in enumerate(entries):
             if s == stem:
@@ -397,9 +417,11 @@ def _dpkg_pass(path, wanted):
                     entries[i] = (stem, True)
                 return
         if len(entries) >= Dpkg_KEEP:
-            extra[location][n] = extra[location].get(n, 0) + 1
+            mark_omitted(location, n, stem, is_list)
         elif keep():
             entries.append((stem, is_list))
+        else:
+            mark_omitted(location, n, stem, is_list, over_budget=True)
 
     with tarfile.open(path, "r:") as archive:
         for member in archive:
@@ -447,18 +469,20 @@ def _dpkg_pass(path, wanted):
                             add_stem(location, n, stem, False)
                             # A checksum record is kept only for a kept stem, lazily on
                             # the first wanted row: a package with no hit path leaves no
-                            # record at all.
+                            # record at all. Every stored row draws on the budget; a row
+                            # refused by it counts as not kept.
                             if not any(s == stem for s, _ in seen[location][n]):
                                 continue
                             package = records[location].get(stem)
                             if package is not None and n in package:
                                 continue
-                            if package is None and not keep():
+                            if not keep():
                                 continue
                             if package is None:
                                 package = records[location].setdefault(stem, {})
                             package[n] = line[:32]
-    return {"seen": seen, "extra": extra, "records": records,
+    return {"seen": seen, "omitted": omitted, "omitted_capped": omitted_capped,
+            "owner_dropped": owner_dropped, "records": records,
             "unknown_count": unknown_count,
             "md5_digests": md5_digests, "path_count": path_count,
             "unkept": unkept}
@@ -472,19 +496,27 @@ def rootfs_package_notes(path, member_names, needle_forms=()):
     One pass over the archive answers only about the hit paths; dpkg files that are too
     large to read, or unreadable, leave a per-location count, and a hit with no usable owner
     under a nonzero count is "ownership unknown", never "no owning package". A hit path may
-    be listed by several packages: at most Dpkg_KEEP are kept, the rest are reported as
-    "and N more packages list this path", and everything the lookup stores draws on one
-    global budget; once it is used up the report says "package details incomplete: N more
-    records not kept". The note is one of:
+    be listed by several packages: at most Dpkg_KEEP are kept, the omitted ones are
+    remembered per path (at most Dpkg_OMITTED of them, the count exact; past the bound it is
+    a lower bound, "and at least N more packages list this path"), and everything the lookup
+    stores draws on one global budget; once it is used up the report says "package details
+    incomplete: N more records not kept". A hit with no usable owner is "ownership unknown"
+    (unreadable dpkg data, or owner information dropped by a cap or the budget), never
+    "no owning package", which is said only when the lookup for the path was complete. The
+    note is one of:
     "package <name>, matches its md5sums", "package <name>, differs from its md5sums",
-    "package <name>, no md5sums record", "no owning package",
+    "package <name>, no md5sums record", "package <name>, checksum comparison unavailable",
+    "no owning package",
     "ownership unknown (N dpkg files unreadable or too large)",
+    "ownership unknown (lookup incomplete)",
     "duplicate member, md5 verdict not given".
     Returns (notes, unkept): the per-member notes and the budget's not-kept count.
     """
     wanted = {_norm_path(name) for name in member_names}
     data = _dpkg_pass(path, wanted)
-    seen, extra = data["seen"], data["extra"]
+    seen = data["seen"]
+    omitted, omitted_capped = data["omitted"], data["omitted_capped"]
+    owner_dropped = data["owner_dropped"]
     records, unknown_count = data["records"], data["unknown_count"]
     md5_digests, path_count = data["md5_digests"], data["path_count"]
     unkept = data["unkept"]
@@ -504,13 +536,20 @@ def rootfs_package_notes(path, member_names, needle_forms=()):
                 # Dpkg data in this location could not be used; ownership cannot be decided.
                 notes[name] = ("ownership unknown (%d dpkg files unreadable or too large)"
                                % unknown_count[location])
+            elif norm in owner_dropped[location]:
+                # A cap or the budget dropped owner information for this path.
+                notes[name] = "ownership unknown (lookup incomplete)"
             else:
+                # The lookup for this path was complete: nothing owns it.
                 notes[name] = "no owning package"
             continue
         owner = owner_stems[0]
         recorded = records[location].get(owner, {}).get(norm)
-        if recorded is None or norm not in md5_digests:
+        if recorded is None:
             note = "package %s, no md5sums record" % escape_name(owner, needle_forms)
+        elif norm not in md5_digests:
+            # The record is kept, but the member's digest was not computed (budget).
+            note = "package %s, checksum comparison unavailable" % escape_name(owner, needle_forms)
         else:
             verdict = ("matches its md5sums" if md5_digests[norm] == recorded
                        else "differs from its md5sums")
@@ -519,9 +558,12 @@ def rootfs_package_notes(path, member_names, needle_forms=()):
         others = [s for s, _ in entries if s != owner]
         if others:
             note += "; also listed by " + ", ".join(escape_name(s, needle_forms) for s in others)
-        more = extra[location].get(norm, 0)
+        more = len(omitted[location].get(norm, set()))
         if more:
-            note += "; and %d more packages list this path" % more
+            if omitted_capped[location].get(norm):
+                note += "; and at least %d more packages list this path" % more
+            else:
+                note += "; and %d more packages list this path" % more
         notes[name] = note
     return notes, unkept
 

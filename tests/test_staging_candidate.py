@@ -600,12 +600,15 @@ class CandidateScan(unittest.TestCase):
         data = _dpkg_pass(path, {hit_path})
         entries = data["seen"]["var"][hit_path]
         self.assertEqual(entries, [("pkg%d" % i, True) for i in range(8)])
-        self.assertEqual(data["extra"]["var"][hit_path], 492)
+        # 492 omitted stems are more than the per-path memory: the count is the lower
+        # bound of what was remembered.
+        self.assertEqual(len(data["omitted"]["var"][hit_path]), 64)
+        self.assertTrue(data["omitted_capped"]["var"][hit_path])
         notes, unkept = rootfs_package_notes(path, [hit_path])
         note = notes[hit_path]
         for i in range(8):
             self.assertIn("pkg%d" % i, note)
-        self.assertIn("and 492 more packages list this path", note)
+        self.assertIn("and at least 64 more packages list this path", note)
         self.assertEqual(unkept, 0)
 
     def test_md5sums_records_capped_with_owners(self):
@@ -638,7 +641,8 @@ class CandidateScan(unittest.TestCase):
         # and upgraded to the owner; 7 of the other packages fill the rest of the cap.
         self.assertEqual(data["seen"]["var"][hit_path],
                          [("fakepkg", True)] + [("pkg%d" % i, False) for i in range(1, 8)])
-        self.assertEqual(data["extra"]["var"][hit_path], 492)
+        self.assertEqual(len(data["omitted"]["var"][hit_path]), 64)
+        self.assertTrue(data["omitted_capped"]["var"][hit_path])
         recorded = [stem for stem, package in data["records"]["var"].items()
                     if hit_path in package]
         self.assertEqual(len(recorded), 8)
@@ -647,7 +651,7 @@ class CandidateScan(unittest.TestCase):
         note = notes[hit_path]
         self.assertIn("package fakepkg, matches its md5sums", note)
         self.assertIn("also listed by pkg1, pkg2, pkg3, pkg4, pkg5, pkg6, pkg7", note)
-        self.assertIn("and 492 more packages list this path", note)
+        self.assertIn("and at least 64 more packages list this path", note)
         self.assertEqual(unkept, 0)
 
     def test_package_lookup_global_budget(self):
@@ -688,6 +692,126 @@ class CandidateScan(unittest.TestCase):
         stored += len(data["path_count"]) + len(data["md5_digests"])
         self.assertEqual(stored, Dpkg_BUDGET)
         self.assertEqual(data["unkept"], sets * 18 - Dpkg_BUDGET)
+
+    def test_omitted_stem_seen_in_both_files_counts_once(self):
+        # Nine packages, each with a .list and a .md5sums naming the hit: the 9th is
+        # omitted, and -- seen in both its .list and its .md5sums -- it counts once.
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        zero_md5 = "0" * 32
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        listing = ("/%s\n" % hit_path).encode("ascii")
+        record = ("%s  %s\n" % (zero_md5, hit_path)).encode("ascii")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            for i in range(9):
+                stem = "pkg%d" % i
+                list_member = tarfile.TarInfo("var/lib/dpkg/info/%s.list" % stem)
+                list_member.size = len(listing)
+                archive.addfile(list_member, io.BytesIO(listing))
+                record_member = tarfile.TarInfo("var/lib/dpkg/info/%s.md5sums" % stem)
+                record_member.size = len(record)
+                archive.addfile(record_member, io.BytesIO(record))
+        data = _dpkg_pass(path, {hit_path})
+        self.assertEqual(len(data["omitted"]["var"][hit_path]), 1)
+        self.assertNotIn(hit_path, data["omitted_capped"]["var"])
+        notes, _ = rootfs_package_notes(path, [hit_path])
+        note = notes[hit_path]
+        self.assertIn("and 1 more packages list this path", note)
+        self.assertNotIn("at least", note)
+
+    def test_lookup_budget_over_many_paths(self):
+        # 200 hit paths x 4 packages each: more stored records than the global budget.
+        # At most the budget is stored, and the refusal carries the incomplete line.
+        from tools.check_staging_candidate import Dpkg_BUDGET
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for i in range(200):
+                hit_path = "usr/s%03d.bin" % i
+                member = tarfile.TarInfo(hit_path)
+                member.size = len(self.seed)
+                archive.addfile(member, io.BytesIO(self.seed))
+                for suffix in "abcd":
+                    stem = "p%03d-%s" % (i, suffix)
+                    listing = ("/%s\n" % hit_path).encode("ascii")
+                    list_member = tarfile.TarInfo("var/lib/dpkg/info/%s.list" % stem)
+                    list_member.size = len(listing)
+                    archive.addfile(list_member, io.BytesIO(listing))
+                    record = ("0" * 32 + "  %s\n" % hit_path).encode("ascii")
+                    record_member = tarfile.TarInfo("var/lib/dpkg/info/%s.md5sums" % stem)
+                    record_member.size = len(record)
+                    archive.addfile(record_member, io.BytesIO(record))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("package details incomplete: 1000 more records not kept", message)
+        data = _dpkg_pass(path, {"usr/s%03d.bin" % i for i in range(200)})
+        stored = 0
+        for per_location in data["seen"].values():
+            for entries in per_location.values():
+                stored += len(entries)
+        for per_location in data["records"].values():
+            for package in per_location.values():
+                stored += len(package)
+        for per_location in data["omitted"].values():
+            for stems in per_location.values():
+                stored += len(stems)
+        stored += len(data["path_count"]) + len(data["md5_digests"])
+        self.assertLessEqual(stored, Dpkg_BUDGET)
+        self.assertEqual(data["unkept"], 200 * 10 - Dpkg_BUDGET)
+
+    def test_dropped_owner_reports_lookup_incomplete(self):
+        # Eight checksum-only stems fill the per-path cap before the owning .list arrives:
+        # the owner is omitted, so the note says the lookup is incomplete, not that no
+        # package owns the path.
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        zero_md5 = "0" * 32
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            for i in range(8):
+                record = ("%s  %s\n" % (zero_md5, hit_path)).encode("ascii")
+                record_member = tarfile.TarInfo("var/lib/dpkg/info/pkg%d.md5sums" % i)
+                record_member.size = len(record)
+                archive.addfile(record_member, io.BytesIO(record))
+            listing = ("/%s\n" % hit_path).encode("ascii")
+            list_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.list")
+            list_member.size = len(listing)
+            archive.addfile(list_member, io.BytesIO(listing))
+        notes, _ = rootfs_package_notes(path, [hit_path])
+        self.assertEqual(notes[hit_path], "ownership unknown (lookup incomplete)")
+
+    def test_record_without_digest_reports_unavailable(self):
+        # The checksum record is kept, but the member's digest was skipped by the budget:
+        # the note says the comparison is unavailable, not that there is no record.
+        zero_md5 = "0" * 32
+        paths = ("usr/a.bin", "usr/b.bin", "usr/c.bin")
+        listing = ("/%s\n" % paths[2]).encode("ascii")
+        record = ("%s  %s\n" % (zero_md5, paths[2])).encode("ascii")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name in paths[:2]:
+                member = tarfile.TarInfo(name)
+                member.size = len(self.seed)
+                archive.addfile(member, io.BytesIO(self.seed))
+            list_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.list")
+            list_member.size = len(listing)
+            archive.addfile(list_member, io.BytesIO(listing))
+            record_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.md5sums")
+            record_member.size = len(record)
+            archive.addfile(record_member, io.BytesIO(record))
+            member = tarfile.TarInfo(paths[2])
+            member.size = len(self.seed)
+            archive.addfile(member, io.BytesIO(self.seed))
+        with mock.patch.object(checker, "Dpkg_BUDGET", 6):
+            notes, unkept = rootfs_package_notes(path, list(paths))
+        self.assertEqual(notes[paths[2]], "package fakepkg, checksum comparison unavailable")
+        self.assertEqual(notes[paths[0]], "no owning package")
+        self.assertEqual(notes[paths[1]], "no owning package")
+        self.assertEqual(unkept, 2)
 
     def test_unusable_files_keep_no_per_stem_storage(self):
         # 500 unusable dpkg files (oversized under a small cap): no per-stem storage is
