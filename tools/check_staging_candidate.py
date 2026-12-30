@@ -85,13 +85,13 @@ def _der_key_start(b):
         # "30 2e 02 01 00") carry it.
         return len(b) > offset + 2 and b[offset + 1] == 0x01 and b[offset + 2] in (0x00, 0x01)
     # Encrypted PKCS8: the first element is the algorithm SEQUENCE and the OID sits
-    # directly inside it. The inner SEQUENCE takes the same length forms as the
-    # outer one: a short form, or 0x81 or 0x82 followed by its length bytes, then
-    # the OID tag right after those bytes.
-    if b[offset] != 0x30:
+    # directly inside it. The inner SEQUENCE takes a short form (floor 0x0a: an old
+    # encrypted PKCS8 algorithm SEQUENCE is 28 bytes), or 0x81 or 0x82 followed by
+    # its length bytes, then the OID tag right after those bytes.
+    if b[offset] != 0x30 or len(b) <= offset + 1:
         return False
     inner = b[offset + 1]
-    if 0x20 <= inner < 0x80:
+    if 0x0a <= inner < 0x80:
         oid_at = offset + 2
     elif inner == 0x81:
         if len(b) <= offset + 2 or b[offset + 2] < 0x80:

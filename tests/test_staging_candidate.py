@@ -519,6 +519,23 @@ class CandidateScan(unittest.TestCase):
         self.archive.write_bytes(b"-----BEGIN ENCRYPTED PRIVATE KEY-----\x00" + line + b"\x00")
         check_candidate(self.directory, self.needles)
 
+    def test_glued_pbes1_encrypted_pkcs8_fails(self):
+        # Older encrypted PKCS8 (PBES1) carries a 28-byte algorithm SEQUENCE
+        # (30 1c 06 0a ..): the inner short-form floor is 0x0a, so the real start
+        # 30 82 01 a6 30 1c 06 0a 2a 86 48 86 f7 0d 01 0c 01 03 (base64
+        # MIIBpjAcBgoqhkiG9w0BDAED) is refused under an ENCRYPTED PRIVATE KEY
+        # header, glued or after one NUL.
+        line = base64.b64encode(b"\x30\x82\x01\xa6\x30\x1c\x06\x0a\x2a\x86\x48\x86"
+                                b"\xf7\x0d\x01\x0c\x01\x03" + bytes(range(18, 48)))
+        for separator in (b"", b"\x00"):
+            with self.subTest(separator=separator):
+                self.archive.write_bytes(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+                                         + separator + line + b"\x00")
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (ENCRYPTED PRIVATE KEY)",
+                              str(caught.exception))
+
     def test_glued_pgp_secret_key_packet_fails_only_under_a_pgp_header(self):
         # A real-shaped OpenPGP secret-key packet (tag 0x95, its two-octet length,
         # version 4) is refused under a PGP header and not refused, the same bytes,
