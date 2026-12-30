@@ -18,23 +18,34 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from deploy.baremetal import uki
 from tools.staging_manifest import ROLES
 
-# The daemon itself contains the words PRIVATE KEY. Require a PEM header and the start of
-# encoded data. The line-break rule is the old one: a line break after the header (real or
-# JSON-escaped), optional "Key: value" lines, then a base64 run of 2+ characters ending at
-# a line break, end of data, a NUL byte, a double quote, or the closing header. A compiled
-# program may instead store a key as concatenated C strings with no line break at all, so
-# also accept a glued run of at least 16 base64 characters that ends at a non-base64 byte:
-# short runs do not count, so prose over a header is not a hit.
+# The daemon itself contains the words PRIVATE KEY. Require a PEM header and the shape of
+# key data. Every PEM private-key body is base64 of DER, so it starts with 'M' (the DER
+# SEQUENCE tag 0x30), and its first line is long, with a digit, '+' or '/' among its first
+# 40 characters. DER_RUN is that shape: 40+ base64 characters starting with M, ending at
+# any non-base64 byte or end of data. After the header, one of three rules:
+# A. the old rule, unchanged: a line break (real or JSON-escaped), optional "Key: value"
+#    lines, an optional blank line, then a base64 run of 2+ characters ending at a line
+#    break or end of data.
+# B. a line break plus DER-shaped data: the same line-break prefix, but the run is DER_RUN,
+#    so a key line that ends at a NUL byte, a double quote, the closing header, or other
+#    punctuation is a hit.
+# C. glued: no line break at all -- a compiled program may store a key as concatenated C
+#    strings -- an optional NUL, then DER_RUN. The whitespace runs in B and C are bounded,
+#    so a huge run of spaces cannot slow the scan; prose over a header (short, digitless,
+#    or not starting with M) is never a hit.
 EOL = rb"(?:\r?\n|(?:\\r)?\\n)"
-LINE_BREAK_PEM = (
+DER_RUN = rb"M(?=[A-Za-z0-9+/]{0,39}[0-9+/])[A-Za-z0-9+/]{39,}={0,2}(?![A-Za-z0-9+/=])"
+# The line-break prefix shared by the first two rules: a line break (real or
+# JSON-escaped), optional "Key: value" lines, an optional blank line.
+AFTER_LINE_BREAK = (
     rb"(?:" + EOL + rb")"
     + rb"(?:[A-Za-z-]+:[^\r\n\\]*" + EOL + rb")*(?:" + EOL + rb")?"
-    + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$|\x00|\"|-----END )"
 )
 PRIVATE_PEM = re.compile(
     rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*(?:"
-    + LINE_BREAK_PEM
-    + rb"|\x00?[ \t]{0,64}[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])"
+    + AFTER_LINE_BREAK + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$)"
+    + rb"|" + AFTER_LINE_BREAK + rb"[ \t]{0,64}" + DER_RUN
+    + rb"|\x00?[ \t]{0,64}" + DER_RUN
     + rb")"
 )
 

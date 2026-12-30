@@ -27,6 +27,15 @@ from tools.staging_manifest import INSTALL_INPUTS, ROLES, write_manifest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
+# Base64 filler for the DER-shaped fixtures: all base64 characters, a digit among the
+# first 40, and long enough that each prefix below plus the filler gives 64 characters.
+DER_FILLER = b"9aB2cD3eF4gH5iJ6kL7mN8oP0qR1sT2uV3wX4yZ5A6b7C8d9E0f1G2h3I4j5K6l7M8n9"
+
+
+def der_line(prefix):
+    """A 64-character DER-shaped line: a real key-format prefix, then base64 filler."""
+    return (prefix + DER_FILLER)[:64]
+
 
 class CandidateWorkflow(unittest.TestCase):
     def setUp(self):
@@ -318,20 +327,21 @@ class CandidateScan(unittest.TestCase):
     def test_pem_header_without_a_line_break_after_it_fails(self):
         # A compiled program may store a key as concatenated C strings: the header is
         # directly followed by base64, or separated from it by spaces or tabs, and the
-        # block's lines may end in CR LF. Each is refused and named with the fixed label.
-        payload = base64.b64encode(b"fixture data only" * 6)
-        for header, separator, linebreak, expected in (
-                (b"EC PRIVATE KEY", b"", b"\n", "EC PRIVATE KEY"),
-                (b"PRIVATE KEY", b"", b"\r\n", "PRIVATE KEY"),
-                (b"RSA PRIVATE KEY", b" ", b"\n", "RSA PRIVATE KEY"),
-                (b"PRIVATE KEY", b"\t", b"\n", "PRIVATE KEY")):
-            with self.subTest(header=header, separator=separator, linebreak=linebreak):
-                self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + separator + payload[:48]
-                                         + linebreak + payload[48:] + linebreak + b"-----END " + header
-                                         + b"-----" + linebreak)
-                with self.assertRaises(ValueError) as caught:
-                    check_candidate(self.directory, self.needles)
-                self.assertIn("usr.erofs: PEM private key block (%s)" % expected, str(caught.exception))
+        # block's lines may end in CR LF. The run is DER-shaped. Each is refused and named
+        # with the fixed label.
+        for header, line, linebreak, expected in (
+                (b"EC PRIVATE KEY", der_line(b"MHcCAQEEI"), b"\n", "EC PRIVATE KEY"),
+                (b"PRIVATE KEY", der_line(b"MIIEvQIBADAN"), b"\r\n", "PRIVATE KEY"),
+                (b"RSA PRIVATE KEY", der_line(b"MIIEowIBAAKC"), b"\n", "RSA PRIVATE KEY"),
+                (b"PRIVATE KEY", der_line(b"MC4CAQAwBQYDK2Vw"), b"\n", "PRIVATE KEY")):
+            for separator in (b"", b" ", b"\t"):
+                with self.subTest(header=header, separator=separator, linebreak=linebreak):
+                    self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + separator + line
+                                             + linebreak + DER_FILLER[:64] + linebreak + b"-----END " + header
+                                             + b"-----" + linebreak)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (%s)" % expected, str(caught.exception))
 
     def test_one_line_pem_block_glued_to_long_base64_fails(self):
         # A compiled program may store the whole key on one line: the header is glued to a
@@ -346,13 +356,33 @@ class CandidateScan(unittest.TestCase):
                     check_candidate(self.directory, self.needles)
                 self.assertIn("usr.erofs: PEM private key block (EC PRIVATE KEY)", str(caught.exception))
 
+    def test_one_line_pem_block_glued_to_realistic_key_lines_fails(self):
+        # Real key formats, glued to the header: EC, PKCS8, RSA and Ed25519 PKCS8, each a
+        # 64-character DER-shaped line, ended by every terminator the glued rule admits --
+        # a line break, a NUL byte, a double quote, a comma, a closing parenthesis, a
+        # backslash, the closing header, or end of data.
+        for header, line in (
+                (b"EC PRIVATE KEY", der_line(b"MHcCAQEEI")),
+                (b"PRIVATE KEY", der_line(b"MIIEvQIBADAN")),
+                (b"RSA PRIVATE KEY", der_line(b"MIIEowIBAAKC")),
+                (b"PRIVATE KEY", der_line(b"MC4CAQAwBQYDK2Vw"))):
+            for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                         b"-----END EC PRIVATE KEY-----", b""):
+                with self.subTest(line=line[:9], tail=tail):
+                    self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + line + tail)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (%s)" % header.decode("ascii"),
+                                  str(caught.exception))
+
     def test_one_line_pem_block_glued_with_separators_fails(self):
         # The key may sit in the C string after the header's own NUL terminator, and spaces
-        # may separate the header from the key: both are refused and named with the fixed
-        # label.
+        # may separate the header from the key; a line break before the key is the other
+        # spelling. Each is refused and named with the fixed label.
         payload = base64.b64encode(b"0123456789abcdef" * 3)
         for content in (b"-----BEGIN EC PRIVATE KEY-----\x00" + payload + b"\x00",
-                        b"-----BEGIN EC PRIVATE KEY----- " + payload + b"\n"):
+                        b"-----BEGIN EC PRIVATE KEY----- " + payload + b"\n",
+                        b"-----BEGIN EC PRIVATE KEY-----\n" + der_line(b"MHcCAQEEI") + b"\x00"):
             with self.subTest(content=content):
                 self.archive.write_bytes(content)
                 with self.assertRaises(ValueError) as caught:
@@ -360,12 +390,18 @@ class CandidateScan(unittest.TestCase):
                 self.assertIn("usr.erofs: PEM private key block (EC PRIVATE KEY)", str(caught.exception))
 
     def test_glued_branch_refuses_short_runs_and_prose(self):
-        # Without a line break, a base64 run shorter than 16 characters is prose, not a
-        # key: ordinary text over a header is not a hit.
+        # Ordinary text over a header is not key data: none of these is a hit -- prose or a
+        # symbol glued to the header, a run that is too short, digitless, or not starting
+        # with M, and a short line after a line break.
         for content in (b"Expected -----BEGIN PRIVATE KEY----- header\x00",
                         b"Missing -----BEGIN PRIVATE KEY----- marker\n",
                         b"-----BEGIN PRIVATE KEY----- see RFC 5958\x00",
-                        b"-----BEGIN PRIVATE KEY-----ABCDEFGHIJKLMNO\x00"):
+                        b"-----BEGIN PRIVATE KEY-----ABCDEFGHIJKLMNO\x00",
+                        b"Insert -----BEGIN PRIVATE KEY----- programmatically.\x00",
+                        b"-----BEGIN PRIVATE KEY-----\x00InvalidPasswordException\x00",
+                        b"-----BEGIN PRIVATE KEY----- Misconfiguration\x00",
+                        b"-----BEGIN PRIVATE KEY-----\x00/usr/lib/ssl/private\x00",
+                        b"-----BEGIN PRIVATE KEY-----\nREDACTED\x00"):
             with self.subTest(content=content):
                 self.archive.write_bytes(content)
                 check_candidate(self.directory, self.needles)
