@@ -17,10 +17,12 @@ import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+import tools.check_staging_candidate as checker
+
 from deploy.baremetal import uki
 from tests import test_baremetal_uki as uki_fixture
 from tests.test_baremetal_install_host import run_installer_step1
-from tools.check_staging_candidate import check_candidate, check_uki, private_needles, scan_rootfs
+from tools.check_staging_candidate import HIT_LIMIT, Hits, _dpkg_pass, check_candidate, check_uki, private_needles, rootfs_package_notes, scan_rootfs
 from tools.staging_manifest import INSTALL_INPUTS, ROLES, write_manifest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -245,15 +247,24 @@ class CandidateScan(unittest.TestCase):
 
     def test_each_signing_key_and_private_fingerprint_block_upload(self):
         initrd = self.directory / "initrd.img"
+        expected = ("TEST-{role} key PEM (raw)", "TEST-{role} key DER PKCS8 (raw)",
+                    "TEST-{role} key DER PKCS8 (base64)", "sha256 of TEST-{role} key PEM (raw)",
+                    "sha256 of TEST-{role} key DER PKCS8 (hex)")
         for role in ("initrd", "system", "secure-boot"):
             with self.subTest(role=role):
                 pem = (self.private / f"TEST-{role}.key").read_bytes()
                 der = base64.b64decode(b"".join(pem.splitlines()[1:-1]))
-                for value in (pem, der, base64.b64encode(der), hashlib.sha256(pem).digest(),
-                              hashlib.sha256(der).hexdigest().encode()):
+                for what, value in zip(expected, (pem, der, base64.b64encode(der),
+                                                  hashlib.sha256(pem).digest(),
+                                                  hashlib.sha256(der).hexdigest().encode())):
                     initrd.write_bytes(gzip.compress(uki.cmdline_initrd_prefix(value)))
-                    with self.assertRaisesRegex(ValueError, "private key material"):
+                    with self.assertRaises(ValueError) as caught:
                         check_candidate(self.directory, self.needles)
+                    message = str(caught.exception)
+                    # WHERE: the compressed stream index; WHAT: which key and in which form.
+                    self.assertIn("initrd.img stream 1", message)
+                    self.assertNotIn("cpio entry", message)
+                    self.assertIn(what.format(role=role), message)
 
     def test_public_signing_keys_pass(self):
         for role in ROLES:
@@ -273,24 +284,36 @@ class CandidateScan(unittest.TestCase):
             with self.subTest(label=label):
                 self.archive.write_bytes(b"\0-----BEGIN " + label + b"-----\r\n" + payload[:64] + b"\r\n"
                                          + payload[64:] + b"\r\n-----END " + label + b"-----\n")
-                with self.assertRaisesRegex(ValueError, "private key material"):
+                with self.assertRaises(ValueError) as caught:
                     check_candidate(self.directory, self.needles)
+                if label == b"OPENSSH PRIVATE KEY":
+                    # Not in the fixed vocabulary: the block is still refused, reported with
+                    # the fixed fallback.
+                    expected = "other PRIVATE KEY label"
+                else:
+                    expected = label.decode("ascii")
+                self.assertIn("usr.erofs: PEM private key block (%s)" % expected,
+                              str(caught.exception))
 
     def test_private_bytes_and_fingerprint_in_any_file_fail(self):
         self.archive.write_bytes(b"clean")
-        for raw in (self.seed, hashlib.sha256(self.seed).digest()):
-            for value in (raw, raw.hex().encode(), base64.b64encode(raw)):
+        for label, raw in (("seed", self.seed), ("sha256 of seed", hashlib.sha256(self.seed).digest())):
+            for value, form in ((raw, "raw"), (raw.hex().encode(), "hex"), (base64.b64encode(raw), "base64")):
                 (self.directory / "SHA256SUMS").write_bytes(b"x" * 4095 + value + b"\0")
-                with self.assertRaisesRegex(ValueError, "private key material"):
+                with self.assertRaises(ValueError) as caught:
                     check_candidate(self.directory, self.needles)
+                self.assertIn("SHA256SUMS: %s (%s)" % (label, form), str(caught.exception))
 
     def test_escaped_pem_and_armored_blocks_fail(self):
+        shown = {b"RSA PRIVATE KEY": "RSA PRIVATE KEY",
+                 b"PGP PRIVATE KEY BLOCK": "PGP PRIVATE KEY BLOCK"}
         for header in (b"RSA PRIVATE KEY", b"PGP PRIVATE KEY BLOCK"):
             for newline in (br"\n", br"\r\n", b"\n"):
                 with self.subTest(header=header, newline=newline):
                     self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + newline * 2 + b"YWJjZA==" + newline)
-                    with self.assertRaisesRegex(ValueError, "private key material"):
+                    with self.assertRaises(ValueError) as caught:
                         check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (%s)" % shown[header], str(caught.exception))
 
     def test_compressed_initrd_after_early_cpio(self):
         path = self.directory / "initrd.img"
@@ -299,10 +322,15 @@ class CandidateScan(unittest.TestCase):
             with self.subTest(compress=compress):
                 path.write_bytes(prefix + compress(uki.cmdline_initrd_prefix(b"clean")))
                 check_candidate(self.directory, self.needles)
-                for raw in (self.seed, hashlib.sha256(self.seed).digest()):
+                for label, raw in (("seed (raw)", self.seed),
+                                   ("sha256 of seed (raw)", hashlib.sha256(self.seed).digest())):
                     path.write_bytes(prefix + compress(uki.cmdline_initrd_prefix(raw)))
-                    with self.assertRaisesRegex(ValueError, "private key material"):
+                    with self.assertRaises(ValueError) as caught:
                         check_candidate(self.directory, self.needles)
+                    message = str(caught.exception)
+                    self.assertIn("initrd.img stream 1", message)
+                    self.assertNotIn("cpio entry", message)
+                    self.assertIn(label, message)
 
     def rootfs_with_member(self, name, contents):
         path = self.directory / "rootfs.tar"
@@ -315,31 +343,692 @@ class CandidateScan(unittest.TestCase):
     def test_compressed_rootfs_member(self):
         payload = base64.b64encode(self.seed)
         cases = [
-            ("example.gz", gzip.compress(payload), "private key material"),
-            ("example.xz", lzma.compress(payload), "private key material"),
-            ("example.bz2", bz2.compress(payload), "private key material"),
-            ("example.bin", gzip.compress(payload), "private key material"),
+            ("example.gz", gzip.compress(payload), "gzip"),
+            ("example.xz", lzma.compress(payload), "xz"),
+            ("example.bz2", bz2.compress(payload), "bzip2"),
+            ("example.bin", gzip.compress(payload), "gzip"),
         ]
         try:
             from compression import zstd
         except ImportError:
             # Even a valid empty frame must be refused without a decoder.
             empty_frame = b"\x28\xb5\x2f\xfd\x20\x00\x01\x00\x00"
-            cases.append(("example", empty_frame, "cannot scan zstd rootfs member"))
+            cases.append(("example", empty_frame, None))
         else:
-            cases.append(("example", zstd.compress(payload), "private key material"))
-        for name, contents, error in cases:
+            cases.append(("example", zstd.compress(payload), "zstd"))
+        for name, contents, kind in cases:
             with self.subTest(name=name):
                 path = self.rootfs_with_member(name, contents)
                 # Small compressed frames can contain the literal payload. Exercise
                 # the member scan independently of the raw tar scan.
-                with self.assertRaisesRegex(ValueError, error):
-                    scan_rootfs(path, self.needles)
+                hits = Hits()
+                if kind is None:
+                    with self.assertRaisesRegex(ValueError, "cannot scan zstd rootfs member"):
+                        scan_rootfs(path, self.needles, hits)
+                else:
+                    # WHERE: the member path and how it was compressed; WHAT: which form of
+                    # which key matched inside it. The stored frame may itself hold the
+                    # payload, so a (raw) line for the same member is expected too.
+                    scan_rootfs(path, self.needles, hits)
+                    self.assertIn(("rootfs.tar member usr/share/%s (%s)" % (name, kind),
+                                   "seed (base64)", "usr/share/%s" % name), hits.entries)
+                    for place, _what, _member in hits.entries:
+                        self.assertTrue(place.startswith("rootfs.tar member usr/share/%s (" % name), place)
 
     def test_rootfs_member_unpack_limit(self):
         with mock.patch.object(uki, "MAX_UNPACKED", 64):
             self.rootfs_with_member("example", bz2.compress(bytes(64)))
             check_candidate(self.directory, self.needles)
             self.rootfs_with_member("example", bz2.compress(bytes(65)))
-            with self.assertRaisesRegex(ValueError, "compressed rootfs member too large"):
+            with self.assertRaises(ValueError) as caught:
                 check_candidate(self.directory, self.needles)
+            # The error is refused fail-closed, named by its type only.
+            self.assertIn("scan error (type only): ValueError", str(caught.exception))
+
+    def test_refusal_names_where_and_what(self):
+        # A planted hit: the member path, how it was compressed, which key form matched,
+        # and no owning package (this tar carries no dpkg data).
+        self.rootfs_with_member("leak.gz", gzip.compress(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member usr/share/leak.gz (gzip): seed (raw)", message)
+        self.assertIn("; no owning package", message)
+
+    def test_refusal_message_carries_no_needle_bytes_or_encodings(self):
+        # The refusal may name WHERE and WHAT; never the matched bytes, their hex, or their
+        # base64.
+        self.rootfs_with_member("leak.gz", gzip.compress(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        # The needles are value -> label; the needle values are the keys (bytes).
+        for needle in self.needles:
+            self.assertNotIn(needle, message.encode("utf-8"))
+            self.assertNotIn(needle.hex(), message.lower())
+            self.assertNotIn(base64.b64encode(needle).rstrip(b"="), message.encode("utf-8"))
+
+    def rootfs_with_package(self, info_prefix, stored, altered=False):
+        # A hit member owned by a fake package, with the package's dpkg records under the
+        # given info directory: the image's /usr/lib/sysimage, or the older /var/lib.
+        member_name = "usr/share/doc/fakepkg/README.gz"
+        member = tarfile.TarInfo(member_name)
+        member.size = len(stored)
+        md5 = hashlib.md5(stored, usedforsecurity=False).hexdigest()
+        if altered:
+            md5 = ("0" if md5[0] != "0" else "1") + md5[1:]
+        listing = b"/usr/share/doc/fakepkg/README.gz\n"
+        md5sums = md5.encode("ascii") + b"  usr/share/doc/fakepkg/README.gz\n"
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(stored))
+            for name, content in ((info_prefix + "fakepkg.list", listing),
+                                  (info_prefix + "fakepkg.md5sums", md5sums)):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
+        return path
+
+    def test_rootfs_hit_names_owning_package_and_md5sums_verdict(self):
+        # The dpkg database lives under /usr in the image and under /var in older trees;
+        # both locations must be read from the tar itself.
+        stored = gzip.compress(self.seed)
+        for prefix in ("./usr/lib/sysimage/dpkg/info/", "./var/lib/dpkg/info/"):
+            with self.subTest(prefix=prefix):
+                self.rootfs_with_package(prefix, stored)
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                message = str(caught.exception)
+                self.assertIn("rootfs.tar member usr/share/doc/fakepkg/README.gz (gzip): seed (raw)", message)
+                self.assertIn("; package fakepkg, matches its md5sums", message)
+        # An altered copy no longer matches the package's record.
+        self.rootfs_with_package("./usr/lib/sysimage/dpkg/info/", stored, altered=True)
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member usr/share/doc/fakepkg/README.gz (gzip): seed (raw)", message)
+        self.assertIn("; package fakepkg, differs from its md5sums", message)
+
+    def test_refusal_lists_every_hit_in_one_run(self):
+        members = [
+            ("usr/share/one/leak.gz", gzip.compress(b"-----BEGIN RSA PRIVATE KEY-----\r\nYWJjZA==\r\n")),
+            ("usr/share/two/leak.gz", gzip.compress(self.seed)),
+        ]
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name, content in members:
+                member = tarfile.TarInfo(name)
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member usr/share/one/leak.gz (gzip): PEM private key block (RSA PRIVATE KEY)",
+                      message)
+        self.assertIn("rootfs.tar member usr/share/two/leak.gz (gzip): seed (raw)", message)
+
+    def test_needles_name_every_material_and_form(self):
+        # Each material (sampled on one role) and each form, raw and sha256 of it, is named.
+        labels = set(self.needles.values())
+        materials = ("seed", "TEST-initrd key PEM", "TEST-initrd key DER PKCS8",
+                     "TEST-initrd key DER traditional", "TEST-initrd key private number d",
+                     "TEST-initrd key private number p", "TEST-initrd key private number q")
+        for material in materials:
+            for form in ("raw", "hex", "HEX", "base64"):
+                self.assertIn("%s (%s)" % (material, form), labels)
+                self.assertIn("sha256 of %s (%s)" % (material, form), labels)
+
+    def raw_member_with_package(self, stored, info_prefix="./usr/lib/sysimage/dpkg/info/"):
+        # A plain (uncompressed) member owned by a fake package, with the package's dpkg
+        # records under the given info directory.
+        member_name = "usr/share/doc/fakepkg/plain.bin"
+        member = tarfile.TarInfo(member_name)
+        member.size = len(stored)
+        md5 = hashlib.md5(stored, usedforsecurity=False).hexdigest()
+        listing = b"/usr/share/doc/fakepkg/plain.bin\n"
+        md5sums = md5.encode("ascii") + b"  usr/share/doc/fakepkg/plain.bin\n"
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(stored))
+            for name, content in ((info_prefix + "fakepkg.list", listing),
+                                  (info_prefix + "fakepkg.md5sums", md5sums)):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                archive.addfile(info, io.BytesIO(content))
+        return path
+
+    def test_raw_member_hit_reports_member_owner_and_md5(self):
+        # A plain file reports its member path, "raw", its owner and the md5 verdict, and
+        # is not listed twice for the whole-file hit that holds the same bytes.
+        self.raw_member_with_package(self.seed)
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        line = ("rootfs.tar member usr/share/doc/fakepkg/plain.bin (raw): seed (raw); "
+                "package fakepkg, matches its md5sums")
+        self.assertEqual(message.count(line), 1)
+        # No de-duplication: the whole-file hit that holds the same bytes is listed too.
+        self.assertIn("rootfs.tar (whole file): seed (raw)", message)
+
+    def test_names_are_escaped(self):
+        # A member name carrying non-printable bytes is not printed in escaped form: the
+        # whole name is withheld. A fully printable name is printed, its ':' escaped so it
+        # can never start with "::".
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name in ("bad\nname::error::\u00e9", "ok::name"):
+                member = tarfile.TarInfo(name)
+                member.size = len(self.seed)
+                archive.addfile(member, io.BytesIO(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member <name withheld: non-printable bytes> (raw): seed (raw)",
+                      message)
+        self.assertIn("rootfs.tar member ok\\x3a\\x3aname (raw): seed (raw)", message)
+        self.assertNotIn("bad\nname", message)
+
+    def test_non_printable_name_is_not_printed_escaped(self):
+        # A member name carrying non-printable, non-NUL, non-'/' bytes (the seed is the
+        # member CONTENT, never the name): no escaped form of the name is printed at all --
+        # the whole name is withheld. A NUL in a tar member name cannot be relied on to
+        # survive the archive, so the name is fixed.
+        member = tarfile.TarInfo("usr/\u00e9\u0001\u007fkey.bin")
+        member.size = len(self.seed)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member <name withheld: non-printable bytes> (raw): seed (raw)",
+                      message)
+        self.assertNotIn("\\x", message)
+
+        # Second case: the name carries the seed's raw bytes with every NUL and '/' replaced,
+        # so it is deterministic through the archive and the needle-form comparison runs
+        # against a name built from the seed itself.
+        raw = self.seed.replace(b"\x00", b"X").replace(b"/", b"X")
+        member = tarfile.TarInfo("usr/" + raw.decode("latin-1") + ".bin")
+        member.size = len(self.seed)
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member <name withheld: non-printable bytes> (raw): seed (raw)",
+                      message)
+        self.assertNotIn("\\x", message)
+
+    def test_package_lookup_indexes_only_hit_paths(self):
+        # A .list full of unrelated entries: the dpkg pass reads the data to answer the hit
+        # paths only -- the hit's record is kept, nothing else is indexed.
+        member = tarfile.TarInfo("usr/share/doc/fakepkg/plain.bin")
+        member.size = len(self.seed)
+        lines = ["/usr/share/doc/fakepkg/plain.bin"]
+        lines += ["/usr/lib/python3/dist-packages/pkg%d/mod%d.py" % (i, i)
+                  for i in range(2000)]
+        list_data = ("\n".join(lines) + "\n").encode("ascii")
+        list_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.list")
+        list_member.size = len(list_data)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            archive.addfile(list_member, io.BytesIO(list_data))
+        data = _dpkg_pass(path, {"usr/share/doc/fakepkg/plain.bin"})
+        self.assertEqual(data["seen"]["var"], {"usr/share/doc/fakepkg/plain.bin": [("fakepkg", True)]})
+        self.assertEqual(data["seen"]["sysimage"], {})
+        self.assertEqual(len(data["path_count"]), 1)
+        self.assertEqual(data["md5_digests"],
+                         {"usr/share/doc/fakepkg/plain.bin":
+                          hashlib.md5(self.seed, usedforsecurity=False).hexdigest()})
+
+    def test_many_owners_keep_at_most_8_records(self):
+        # 500 distinct stems all list the hit path: at most 8 owner records are kept, and
+        # the rest are reported as "and N more packages list this path".
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        line = ("/%s\n" % hit_path).encode("ascii")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            for i in range(500):
+                list_member = tarfile.TarInfo("var/lib/dpkg/info/pkg%d.list" % i)
+                list_member.size = len(line)
+                archive.addfile(list_member, io.BytesIO(line))
+        data = _dpkg_pass(path, {hit_path})
+        entries = data["seen"]["var"][hit_path]
+        self.assertEqual(entries, [("pkg%d" % i, True) for i in range(8)])
+        # 492 omitted stems are more than the per-path memory: the count is the lower
+        # bound of what was remembered.
+        self.assertEqual(len(data["omitted"]["var"][hit_path]), 64)
+        self.assertTrue(data["omitted_capped"]["var"][hit_path])
+        notes, unkept = rootfs_package_notes(path, [hit_path])
+        note = notes[hit_path]
+        for i in range(8):
+            self.assertIn("pkg%d" % i, note)
+        self.assertIn("and at least 64 more packages list this path", note)
+        self.assertEqual(unkept, 0)
+
+    def test_md5sums_records_capped_with_owners(self):
+        # 500 distinct nonempty .md5sums files naming one hit, placed BEFORE the owning
+        # .list: the kept stems stay at most 8 (from both kinds together), and the right
+        # owner's verdict is shown.
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        hit_md5 = hashlib.md5(self.seed, usedforsecurity=False).hexdigest()
+        zero_md5 = "0" * 32
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        owner_record = ("%s  %s\n" % (hit_md5, hit_path)).encode("ascii")
+        owner_record_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.md5sums")
+        owner_record_member.size = len(owner_record)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            archive.addfile(owner_record_member, io.BytesIO(owner_record))
+            for i in range(1, 500):
+                other = ("%s  %s\n" % (zero_md5, hit_path)).encode("ascii")
+                other_member = tarfile.TarInfo("var/lib/dpkg/info/pkg%d.md5sums" % i)
+                other_member.size = len(other)
+                archive.addfile(other_member, io.BytesIO(other))
+            listing = ("/%s\n" % hit_path).encode("ascii")
+            list_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.list")
+            list_member.size = len(listing)
+            archive.addfile(list_member, io.BytesIO(listing))
+        data = _dpkg_pass(path, {hit_path})
+        # The owner's stem is kept (seen in both a .md5sums and the .list, counted once)
+        # and upgraded to the owner; 7 of the other packages fill the rest of the cap.
+        self.assertEqual(data["seen"]["var"][hit_path],
+                         [("fakepkg", True)] + [("pkg%d" % i, False) for i in range(1, 8)])
+        self.assertEqual(len(data["omitted"]["var"][hit_path]), 64)
+        self.assertTrue(data["omitted_capped"]["var"][hit_path])
+        recorded = [stem for stem, package in data["records"]["var"].items()
+                    if hit_path in package]
+        self.assertEqual(len(recorded), 8)
+        self.assertIn("fakepkg", recorded)
+        notes, unkept = rootfs_package_notes(path, [hit_path])
+        note = notes[hit_path]
+        self.assertIn("package fakepkg, matches its md5sums", note)
+        self.assertIn("also listed by pkg1, pkg2, pkg3, pkg4, pkg5, pkg6, pkg7", note)
+        self.assertIn("and at least 64 more packages list this path", note)
+        self.assertEqual(unkept, 0)
+
+    def test_package_lookup_global_budget(self):
+        # More distinct records than the global budget, across .list and .md5sums for hit
+        # paths: at most Dpkg_BUDGET are stored, the rest are only counted, and the report
+        # says so -- the refusal itself is unchanged.
+        from tools.check_staging_candidate import Dpkg_BUDGET
+        sets = 60  # 60 hit paths x (1 count + 1 digest + 8 stems + 8 records) = 1080 attempts
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for i in range(sets):
+                hit_path = "usr/share/doc/sets/thing%d.bin" % i
+                member = tarfile.TarInfo(hit_path)
+                member.size = len(self.seed)
+                archive.addfile(member, io.BytesIO(self.seed))
+                for suffix in "abcdefgh":
+                    stem = "set%d-%s" % (i, suffix)
+                    listing = ("/%s\n" % hit_path).encode("ascii")
+                    list_member = tarfile.TarInfo("var/lib/dpkg/info/%s.list" % stem)
+                    list_member.size = len(listing)
+                    archive.addfile(list_member, io.BytesIO(listing))
+                    record = ("0" * 32 + "  %s\n" % hit_path).encode("ascii")
+                    record_member = tarfile.TarInfo("var/lib/dpkg/info/%s.md5sums" % stem)
+                    record_member.size = len(record)
+                    archive.addfile(record_member, io.BytesIO(record))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("package details incomplete: 80 more records not kept", message)
+        data = _dpkg_pass(path, {"usr/share/doc/sets/thing%d.bin" % i for i in range(sets)})
+        stored = 0
+        for per_location in data["seen"].values():
+            for entries in per_location.values():
+                stored += len(entries)
+        for per_location in data["records"].values():
+            for package in per_location.values():
+                stored += len(package)
+        stored += len(data["path_count"]) + len(data["md5_digests"])
+        self.assertEqual(stored, Dpkg_BUDGET)
+        self.assertEqual(data["unkept"], sets * 18 - Dpkg_BUDGET)
+
+    def test_omitted_stem_seen_in_both_files_counts_once(self):
+        # Nine packages, each with a .list and a .md5sums naming the hit: the 9th is
+        # omitted, and -- seen in both its .list and its .md5sums -- it counts once.
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        zero_md5 = "0" * 32
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        listing = ("/%s\n" % hit_path).encode("ascii")
+        record = ("%s  %s\n" % (zero_md5, hit_path)).encode("ascii")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            for i in range(9):
+                stem = "pkg%d" % i
+                list_member = tarfile.TarInfo("var/lib/dpkg/info/%s.list" % stem)
+                list_member.size = len(listing)
+                archive.addfile(list_member, io.BytesIO(listing))
+                record_member = tarfile.TarInfo("var/lib/dpkg/info/%s.md5sums" % stem)
+                record_member.size = len(record)
+                archive.addfile(record_member, io.BytesIO(record))
+        data = _dpkg_pass(path, {hit_path})
+        self.assertEqual(len(data["omitted"]["var"][hit_path]), 1)
+        self.assertNotIn(hit_path, data["omitted_capped"]["var"])
+        notes, _ = rootfs_package_notes(path, [hit_path])
+        note = notes[hit_path]
+        self.assertIn("and 1 more packages list this path", note)
+        self.assertNotIn("at least", note)
+
+    def test_lookup_budget_over_many_paths(self):
+        # 200 hit paths x 4 packages each: more stored records than the global budget.
+        # At most the budget is stored, and the refusal carries the incomplete line.
+        from tools.check_staging_candidate import Dpkg_BUDGET
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for i in range(200):
+                hit_path = "usr/s%03d.bin" % i
+                member = tarfile.TarInfo(hit_path)
+                member.size = len(self.seed)
+                archive.addfile(member, io.BytesIO(self.seed))
+                for suffix in "abcd":
+                    stem = "p%03d-%s" % (i, suffix)
+                    listing = ("/%s\n" % hit_path).encode("ascii")
+                    list_member = tarfile.TarInfo("var/lib/dpkg/info/%s.list" % stem)
+                    list_member.size = len(listing)
+                    archive.addfile(list_member, io.BytesIO(listing))
+                    record = ("0" * 32 + "  %s\n" % hit_path).encode("ascii")
+                    record_member = tarfile.TarInfo("var/lib/dpkg/info/%s.md5sums" % stem)
+                    record_member.size = len(record)
+                    archive.addfile(record_member, io.BytesIO(record))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("package details incomplete: 1000 more records not kept", message)
+        data = _dpkg_pass(path, {"usr/s%03d.bin" % i for i in range(200)})
+        stored = 0
+        for per_location in data["seen"].values():
+            for entries in per_location.values():
+                stored += len(entries)
+        for per_location in data["records"].values():
+            for package in per_location.values():
+                stored += len(package)
+        for per_location in data["omitted"].values():
+            for stems in per_location.values():
+                stored += len(stems)
+        stored += len(data["path_count"]) + len(data["md5_digests"])
+        self.assertLessEqual(stored, Dpkg_BUDGET)
+        self.assertEqual(data["unkept"], 200 * 10 - Dpkg_BUDGET)
+
+    def test_dropped_owner_reports_lookup_incomplete(self):
+        # Eight checksum-only stems fill the per-path cap before the owning .list arrives:
+        # the owner is omitted, so the note says the lookup is incomplete, not that no
+        # package owns the path.
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        zero_md5 = "0" * 32
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            for i in range(8):
+                record = ("%s  %s\n" % (zero_md5, hit_path)).encode("ascii")
+                record_member = tarfile.TarInfo("var/lib/dpkg/info/pkg%d.md5sums" % i)
+                record_member.size = len(record)
+                archive.addfile(record_member, io.BytesIO(record))
+            listing = ("/%s\n" % hit_path).encode("ascii")
+            list_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.list")
+            list_member.size = len(listing)
+            archive.addfile(list_member, io.BytesIO(listing))
+        notes, _ = rootfs_package_notes(path, [hit_path])
+        self.assertEqual(notes[hit_path], "ownership unknown (lookup incomplete)")
+
+    def test_record_without_digest_reports_unavailable(self):
+        # The checksum record is kept, but the member's digest was skipped by the budget:
+        # the note says the comparison is unavailable, not that there is no record.
+        zero_md5 = "0" * 32
+        paths = ("usr/a.bin", "usr/b.bin", "usr/c.bin")
+        listing = ("/%s\n" % paths[2]).encode("ascii")
+        record = ("%s  %s\n" % (zero_md5, paths[2])).encode("ascii")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name in paths[:2]:
+                member = tarfile.TarInfo(name)
+                member.size = len(self.seed)
+                archive.addfile(member, io.BytesIO(self.seed))
+            list_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.list")
+            list_member.size = len(listing)
+            archive.addfile(list_member, io.BytesIO(listing))
+            record_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.md5sums")
+            record_member.size = len(record)
+            archive.addfile(record_member, io.BytesIO(record))
+            member = tarfile.TarInfo(paths[2])
+            member.size = len(self.seed)
+            archive.addfile(member, io.BytesIO(self.seed))
+        with mock.patch.object(checker, "Dpkg_BUDGET", 6):
+            notes, unkept = rootfs_package_notes(path, list(paths))
+        self.assertEqual(notes[paths[2]], "package fakepkg, checksum comparison unavailable")
+        self.assertEqual(notes[paths[0]], "no owning package")
+        self.assertEqual(notes[paths[1]], "no owning package")
+        self.assertEqual(unkept, 2)
+
+    def test_unusable_files_keep_no_per_stem_storage(self):
+        # 500 unusable dpkg files (oversized under a small cap): no per-stem storage is
+        # kept at all -- only the per-location counter.
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        line = ("/%s\n" % hit_path).encode("ascii")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            for i in range(500):
+                list_member = tarfile.TarInfo("var/lib/dpkg/info/pkg%d.list" % i)
+                list_member.size = len(line)
+                archive.addfile(list_member, io.BytesIO(line))
+        with mock.patch.object(checker, "Dpkg_MAX", 10):
+            data = _dpkg_pass(path, {hit_path})
+        self.assertEqual(data["unknown_count"]["var"], 500)
+        self.assertEqual(data["unknown_count"]["sysimage"], 0)
+        self.assertNotIn("unknown", data)
+
+    def test_package_lookup_keeps_only_hit_package_records(self):
+        # One hit plus 500 unrelated empty .md5sums files: the records map holds only the
+        # hit's package -- a record is created lazily on the first wanted row, so a package
+        # with no hit path leaves no record at all.
+        hit_path = "usr/share/doc/fakepkg/plain.bin"
+        hit_md5 = hashlib.md5(self.seed, usedforsecurity=False).hexdigest()
+        record = ("%s  %s\n" % (hit_md5, hit_path)).encode("ascii")
+        member = tarfile.TarInfo(hit_path)
+        member.size = len(self.seed)
+        record_member = tarfile.TarInfo("var/lib/dpkg/info/fakepkg.md5sums")
+        record_member.size = len(record)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            for i in range(500):
+                empty = tarfile.TarInfo("var/lib/dpkg/info/pkg%d.md5sums" % i)
+                empty.size = 0
+                archive.addfile(empty, io.BytesIO(b""))
+            archive.addfile(record_member, io.BytesIO(record))
+        data = _dpkg_pass(path, {hit_path})
+        self.assertEqual(data["records"]["var"], {"fakepkg": {hit_path: hit_md5}})
+        self.assertEqual(data["records"]["sysimage"], {})
+
+    def test_pem_label_containing_a_needle_is_reported_fixed(self):
+        # The BEGIN label carries the seed in uppercase hex: the block is reported with the
+        # fixed "other" label, and the needle's bytes never reach the message.
+        header = "-----BEGIN " + self.seed.hex().upper() + " PRIVATE KEY-----\n"
+        self.archive.write_bytes((header + "YWJjZA==\n").encode("ascii"))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("usr.erofs: PEM private key block (other PRIVATE KEY label)", message)
+        self.assertNotIn(self.seed.hex().upper(), message)
+        self.assertNotIn(self.seed.hex(), message)
+
+    def test_hit_collection_caps_at_limit(self):
+        (self.directory / "many.bin").write_bytes((b"x" * 16 + self.seed) * 500)
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertEqual(message.count("\n  many.bin: seed (raw)"), HIT_LIMIT)
+        self.assertIn("more hits not listed", message)
+        self.assertLessEqual(len(message.splitlines()), HIT_LIMIT + 2)
+
+    def test_later_oversize_member_keeps_earlier_hits(self):
+        with mock.patch.object(uki, "MAX_UNPACKED", 64):
+            path = self.directory / "rootfs.tar"
+            with tarfile.open(path, "w") as archive:
+                for name, content in (("a/leak.gz", gzip.compress(self.seed)),
+                                      ("b/big.bz2", bz2.compress(bytes(65)))):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(content)
+                    archive.addfile(member, io.BytesIO(content))
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+            message = str(caught.exception)
+            self.assertIn("rootfs.tar member a/leak.gz (gzip): seed (raw)", message)
+            self.assertIn("scan error (type only): ValueError", message)
+
+    def test_dpkg_data_larger_than_8_mib_is_not_used(self):
+        path = self.directory / "rootfs.tar"
+        member = tarfile.TarInfo("usr/share/doc/fakepkg/plain.bin")
+        member.size = len(self.seed)
+        listing = b"/usr/share/doc/fakepkg/plain.bin\n"
+        too_big = b"0" * (8 * 1024 * 1024 + 1)
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+            info = tarfile.TarInfo("./usr/lib/sysimage/dpkg/info/fakepkg.list")
+            info.size = len(listing)
+            archive.addfile(info, io.BytesIO(listing))
+            md5s = tarfile.TarInfo("./usr/lib/sysimage/dpkg/info/fakepkg.md5sums")
+            md5s.size = len(too_big)
+            archive.addfile(md5s, io.BytesIO(too_big))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member usr/share/doc/fakepkg/plain.bin (raw): seed (raw)", message)
+        self.assertIn("package fakepkg, no md5sums record", message)
+
+    def test_duplicate_member_gets_no_md5_verdict(self):
+        path = self.directory / "rootfs.tar"
+        member_name = "usr/share/doc/fakepkg/README.gz"
+        md5 = hashlib.md5(self.seed, usedforsecurity=False).hexdigest()
+        listing = b"/usr/share/doc/fakepkg/README.gz\n"
+        md5sums = md5.encode("ascii") + b"  usr/share/doc/fakepkg/README.gz\n"
+        with tarfile.open(path, "w") as archive:
+            for content in (self.seed, b"clean"):
+                member = tarfile.TarInfo(member_name)
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+            info = tarfile.TarInfo("./usr/lib/sysimage/dpkg/info/fakepkg.list")
+            info.size = len(listing)
+            archive.addfile(info, io.BytesIO(listing))
+            md5s = tarfile.TarInfo("./usr/lib/sysimage/dpkg/info/fakepkg.md5sums")
+            md5s.size = len(md5sums)
+            archive.addfile(md5s, io.BytesIO(md5sums))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        line = ("rootfs.tar member usr/share/doc/fakepkg/README.gz (raw): seed (raw); "
+                "duplicate member, md5 verdict not given")
+        self.assertEqual(message.count(line), 1)
+
+    def test_scan_error_with_empty_message_refuses(self):
+        # Fail closed: a scan that dies with an empty message (MemoryError) must still
+        # refuse, named by its type only.
+        initrd = self.directory / "initrd.img"
+        initrd.write_bytes(gzip.compress(uki.cmdline_initrd_prefix(b"clean")))
+        with mock.patch.object(uki, "read", side_effect=MemoryError()):
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertNotIn("private key material", message)
+        self.assertIn("scan error (type only): MemoryError", message)
+
+    def test_member_name_carrying_a_needle_is_withheld(self):
+        # A member name carrying the seed in hex and a 40-char hex run: the message prints
+        # the withheld marker and no needle form at all.
+        run = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        name = "usr/leak-%s-%s.bin" % (self.seed.hex(), run)
+        member = tarfile.TarInfo(name)
+        member.size = len(self.seed)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member usr/leak-<withheld>-<long run withheld>.bin (raw): seed (raw)",
+                      message)
+        for needle in self.needles:
+            for form in (needle.hex(), needle.hex().upper(),
+                         base64.b64encode(needle).decode("ascii")):
+                self.assertNotIn(form, message)
+            if needle.isascii():
+                self.assertNotIn(needle.decode("ascii"), message)
+
+    def test_each_planted_form_is_detected_and_named(self):
+        # Detection is by the planted bytes, not by the label: each form of the seed, planted
+        # exactly, is refused and named as that form.
+        for value, form in ((self.seed, "seed (raw)"),
+                            (self.seed.hex().encode("ascii"), "seed (hex)"),
+                            (self.seed.hex().upper().encode("ascii"), "seed (HEX)"),
+                            (base64.b64encode(self.seed), "seed (base64)")):
+            with self.subTest(form=form):
+                self.archive.write_bytes(value)
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: %s" % form, str(caught.exception))
+
+    def test_base64_run_withheld_per_path_component(self):
+        # A 24-character base64 run in one component is withheld; an ordinary path of short
+        # components is shown in full, separators and all.
+        component = "a1b2c3d4e5f6g7h8i9j0kLmN"
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name in ("usr/" + component + ".bin", "usr/share/doc/fakepkg/README.gz"):
+                member = tarfile.TarInfo(name)
+                member.size = len(self.seed)
+                archive.addfile(member, io.BytesIO(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member usr/<long run withheld>.bin (raw): seed (raw)", message)
+        self.assertIn("rootfs.tar member usr/share/doc/fakepkg/README.gz (raw): seed (raw)", message)
+        self.assertNotIn(component, message)
+
+    def test_raw_ascii_needle_with_colon_in_name_is_withheld(self):
+        # A raw ASCII needle with a colon in a member name is withheld against the ORIGINAL
+        # name, before escaping, so its escaped form is never printed.
+        needle = b"AB:CD"
+        needles = dict(self.needles)
+        needles[needle] = "planted needle (raw)"
+        member = tarfile.TarInfo("usr/%s.txt" % needle.decode("ascii"))
+        member.size = len(self.seed)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, needles)
+        message = str(caught.exception)
+        self.assertIn("rootfs.tar member usr/<withheld>.txt (raw): seed (raw)", message)
+        self.assertNotIn("AB:CD", message)
+        self.assertNotIn("AB\\x3aCD", message)
+
+    def test_sparse_member_gets_no_raw_member_place(self):
+        # A sparse member (TarInfo.issparse()) stores fewer blocks than its size, so its raw
+        # member place is not attributed; the whole-file scan still covers its stored bytes.
+        member = tarfile.TarInfo("usr/holey.bin")
+        member.size = len(self.seed)
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            archive.addfile(member, io.BytesIO(self.seed))
+        with mock.patch.object(tarfile.TarInfo, "issparse", return_value=True):
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertNotIn("rootfs.tar member", message)
+        self.assertIn("rootfs.tar (whole file): seed (raw)", message)
