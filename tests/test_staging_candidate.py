@@ -315,6 +315,45 @@ class CandidateScan(unittest.TestCase):
                         check_candidate(self.directory, self.needles)
                     self.assertIn("usr.erofs: PEM private key block (%s)" % shown[header], str(caught.exception))
 
+    def test_pem_header_without_a_line_break_after_it_fails(self):
+        # A compiled program may store a key as concatenated C strings: the header is
+        # directly followed by base64, or separated from it by spaces or tabs, and the
+        # block's lines may end in CR LF. Each is refused and named with the fixed label.
+        payload = base64.b64encode(b"fixture data only" * 6)
+        for header, separator, linebreak, expected in (
+                (b"EC PRIVATE KEY", b"", b"\n", "EC PRIVATE KEY"),
+                (b"PRIVATE KEY", b"", b"\r\n", "PRIVATE KEY"),
+                (b"RSA PRIVATE KEY", b" ", b"\n", "RSA PRIVATE KEY"),
+                (b"PRIVATE KEY", b"\t", b"\n", "PRIVATE KEY")):
+            with self.subTest(header=header, separator=separator, linebreak=linebreak):
+                self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + separator + payload[:48]
+                                         + linebreak + payload[48:] + linebreak + b"-----END " + header
+                                         + b"-----" + linebreak)
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (%s)" % expected, str(caught.exception))
+
+    def test_pem_label_of_a_header_without_a_line_break(self):
+        # Base64 glued to the closing dashes: the label is still the fixed header name and
+        # never carries base64.
+        for raw, expected in (
+                (b"-----BEGIN EC PRIVATE KEY-----MHcCAQEEIAfixturebase64data\n", "EC PRIVATE KEY"),
+                (b"-----BEGIN PRIVATE KEY----- MIIBIGEDCAfixturedata\n", "PRIVATE KEY"),
+                (b"-----BEGIN RSA PRIVATE KEY-----\tMIIBIGEDCAfixturedata\n", "RSA PRIVATE KEY"),
+                (b"-----BEGIN PGP PRIVATE KEY BLOCK-----MHcCAQEEIAfixturedata\n", "PGP PRIVATE KEY BLOCK")):
+            with self.subTest(expected=expected):
+                self.assertEqual(checker.pem_label(raw, 0), expected)
+
+    def test_header_followed_by_non_base64_is_not_a_hit(self):
+        # The bare words, a header over "!!", and a header over plain English words are not
+        # PEM blocks: the base64 start and end rule still applies, so none is a hit.
+        for content in (b"\x7fELF\0unsafe audit metadata\0PRIVATE KEY\0",
+                        b"-----BEGIN PRIVATE KEY-----!!\n",
+                        b"-----BEGIN PRIVATE KEY----- the quick brown fox\n"):
+            with self.subTest(content=content):
+                self.archive.write_bytes(content)
+                check_candidate(self.directory, self.needles)
+
     def test_compressed_initrd_after_early_cpio(self):
         path = self.directory / "initrd.img"
         prefix = uki.cmdline_initrd_prefix(b"quiet") + bytes(8)

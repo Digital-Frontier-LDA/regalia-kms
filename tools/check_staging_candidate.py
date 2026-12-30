@@ -19,10 +19,12 @@ from deploy.baremetal import uki
 from tools.staging_manifest import ROLES
 
 # The daemon itself contains the words PRIVATE KEY. Require a PEM header and
-# the start of encoded data. Also catch JSON-escaped line endings and PGP armor.
+# the start of encoded data. Also catch JSON-escaped line endings and PGP armor, and a
+# header with nothing after it but base64 (a compiled program may store a key as
+# concatenated C strings, so the line break after the header may be missing).
 EOL = rb"(?:\r?\n|(?:\\r)?\\n)"
 PRIVATE_PEM = re.compile(
-    rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*" + EOL
+    rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*(?:" + EOL + rb")?"
     + rb"(?:[A-Za-z-]+:[^\r\n\\]*" + EOL + rb")*(?:" + EOL + rb")?"
     + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$)"
 )
@@ -69,9 +71,12 @@ def pem_label(data, pos):
     match = PEM_LABEL_WORDS.match(rest)
     if match is None:
         return "other PRIVATE KEY label"
-    # The word class admits '-', so the last word has swallowed the header's closing dashes;
-    # drop them before comparing ("RSA PRIVATE KEY-----" -> "RSA PRIVATE KEY").
-    words = match.group(0).decode("ascii").rstrip("-").split(" ")
+    # The word class admits '-', so the last word has swallowed the header's closing dashes,
+    # and when base64 follows the header without a line break it is glued to them
+    # ("KEY-----MHcCAQEEIA"); split at the dashes (and drop a trailing partial run, when
+    # the 64-byte window cuts the header short) so the label stops at the header and
+    # never carries base64.
+    words = match.group(0).decode("ascii").rsplit("-----", 1)[0].rstrip("-").split(" ")
     if "PRIVATE" not in words:
         return "other PRIVATE KEY label"
     i = words.index("PRIVATE")
