@@ -80,6 +80,8 @@ class CandidateWorkflow(unittest.TestCase):
     def test_two_build_records_then_sign_and_verify_with_separate_test_keys(self):
         keys, build, assemble, verify = self.steps[-8:-4]
         self.assertIn("sbsigntool", self.text)
+        # tpm2-tools provides the tpm2-tss libraries systemd-measure needs to calculate the PCR 11 policy digest
+        self.assertIn("sbsigntool tpm2-tools", self.text)
         self.assertIn("umask 077", keys["run"])
         self.assertIn("for role in initrd system secure-boot; do", keys["run"])
         self.assertIn('key="/dev/shm/test-root/TEST-$role.key"', keys["run"])

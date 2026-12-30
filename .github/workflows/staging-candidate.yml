@@ -31,7 +31,7 @@ jobs:
           apt-get update -qq 2>&1 | sed -uE -f "$RUNNER_TEMP/public-log.sed"
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             ca-certificates curl git gpgv mmdebstrap debian-archive-keyring python3 python3-cryptography \
-            cpio zstd lz4 systemd systemd-ukify sbsigntool openssl jq cryptsetup-bin \
+            cpio zstd lz4 systemd systemd-ukify sbsigntool tpm2-tools openssl jq cryptsetup-bin \
             2>&1 | sed -uE -f "$RUNNER_TEMP/public-log.sed"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
