@@ -400,6 +400,86 @@ def find_hits(data, needles, start=0, end=None):
     return hits, capped
 
 
+# The one narrow exception: GnuTLS compiles its published self-test keys into the
+# Debian library, so one exact member of one exact version carries PEM blocks that
+# are not leaks. A new package version has a new digest, and the exception falls
+# away. Only the member at EXCEPTED_PATH (compared after stripping a leading "./"
+# or "/") whose whole content hashes to EXCEPTED_SHA256 (Debian libgnutls30t64
+# 3.8.9-3+deb13u4 amd64) qualifies, and it may hold at most EXCEPTED_MAX_BLOCKS
+# PEM blocks.
+EXCEPTED_PATH = "usr/lib/x86_64-linux-gnu/libgnutls.so.30.40.3"
+EXCEPTED_SHA256 = "4b14edde42e7cbeefd8a6d88d035e096f2e6412a535388bb1d073a1c196e2822"
+EXCEPTED_MAX_BLOCKS = 12
+
+
+def _excepted_path(name):
+    # The one form the member name is compared in: after stripping a leading
+    # "./" or "/".
+    if name.startswith("./"):
+        name = name[2:]
+    elif name.startswith("/"):
+        name = name[1:]
+    return name == EXCEPTED_PATH
+
+
+def excepted_block_info(data, start=0, end=None):
+    # The PEM blocks of one region: (count, the set of their matched byte spans,
+    # from header to the end of the matched run), or None when the region holds
+    # more than EXCEPTED_MAX_BLOCKS blocks, in which case nothing in it is
+    # excepted.
+    if end is None:
+        end = len(data)
+    found, _capped = find_hits(data, {}, start, end)
+    blocks = [bytes(data[block_start:block_end])
+              for block_start, block_end, what in found
+              if what.startswith("PEM private key block")]
+    if len(blocks) > EXCEPTED_MAX_BLOCKS:
+        return None
+    return len(blocks), set(blocks)
+
+
+def excepted_block_spans(rootfs):
+    # A raw scan can run before the member scan (directory order), so read the
+    # excepted member once at the start: it qualifies only when path and digest
+    # both match. An absent member, a different digest, or more than
+    # EXCEPTED_MAX_BLOCKS blocks leaves the set empty and excepts nothing.
+    if rootfs is None:
+        return set()
+    try:
+        with tarfile.open(rootfs, "r:") as archive:
+            stream = None
+            for member in archive:
+                if member.isfile() and member.offset_data is not None and _excepted_path(member.name):
+                    stream = archive.extractfile(member)
+                    break
+            if stream is None:
+                return set()
+            with stream:
+                data = stream.read()
+    except Exception:
+        return set()
+    if hashlib.sha256(data).hexdigest() != EXCEPTED_SHA256:
+        return set()
+    info = excepted_block_info(data)
+    return info[1] if info is not None else set()
+
+
+def _pem_hit_excepted(data, start, end, what, spans):
+    # A raw-copy hit is excepted only when it is a PEM block whose bytes are
+    # exactly one of the recorded excepted block spans. Needle hits (our key
+    # material, any encoding) are never excepted, and any other PEM hit is
+    # refused as today.
+    return (what.startswith("PEM private key block") and bool(spans)
+            and bytes(data[start:end]) in spans)
+
+
+def excepted_line(place, count):
+    # One report line per excepted file: where, the pinned digest, how many
+    # self-test blocks. Block bytes are never printed.
+    return ("excepted: %s sha256 %s: %d self-test PEM blocks "
+            "(published library test keys)" % (place, EXCEPTED_SHA256, count))
+
+
 class Hits:
     """Every hit of one run. Collection stops at HIT_LIMIT; the rest is not listed."""
 
@@ -416,7 +496,7 @@ class Hits:
         self.entries.append((place, what, member))
 
 
-def scan_initrd(path, needles, hits):
+def scan_initrd(path, needles, hits, spans=None, excepted_lines=None):
     # Dracut may put an uncompressed early archive before the compressed cpio.
     # Scan whole streams, including entries shadowed by later ones. Never extract
     # archive paths or follow links as root. The report carries the stream index only.
@@ -438,12 +518,18 @@ def scan_initrd(path, needles, hits):
                 del unpacked
                 with mmap.mmap(archive.fileno(), 0, access=mmap.ACCESS_READ) as contents:
                     found, capped = find_hits(contents, needles)
+                    excepted_here = 0
                     for _start, _end, what in found:
+                        if _pem_hit_excepted(contents, _start, _end, what, spans):
+                            excepted_here += 1
+                            continue
                         hits.add("initrd.img stream %d" % stream, what)
                         if hits.truncated:
                             break
                     if capped:
                         hits.truncated = True
+                    if excepted_here and excepted_lines is not None:
+                        excepted_lines.append(excepted_line("initrd.img stream %d" % stream, excepted_here))
 
 
 def _rootfs_layout(path):
@@ -487,10 +573,12 @@ def scan_rootfs_member(member):
     return kind, contents
 
 
-def _scan_rootfs_members(path, needles, hits, needle_forms, data):
+def _scan_rootfs_members(path, needles, hits, needle_forms, data, spans, excepted_lines):
     # The raw member scan never copies: each search runs with bounds on the one mapping,
     # [offset_data, offset_data + size). A sparse member gets no raw member place: the
-    # whole-file scan still covers its stored bytes.
+    # whole-file scan still covers its stored bytes. An excepted member's PEM blocks are
+    # excepted here and recorded by exact span for the raw scans; its needle hits are
+    # never excepted.
     with tarfile.open(path, "r:") as archive:
         for name, offset_data, member_size, sparse, member in _rootfs_layout(path):
             if hits.truncated:
@@ -498,7 +586,18 @@ def _scan_rootfs_members(path, needles, hits, needle_forms, data):
             if not sparse and member_size:
                 place = "rootfs.tar member %s (raw)" % escape_name(name, needle_forms)
                 found, capped = find_hits(data, needles, offset_data, offset_data + member_size)
+                excepted = None
+                if _excepted_path(name) and \
+                        hashlib.sha256(data[offset_data:offset_data + member_size]).hexdigest() == EXCEPTED_SHA256:
+                    excepted = excepted_block_info(data, offset_data, offset_data + member_size)
+                if excepted is not None and excepted[0]:
+                    if spans is not None:
+                        spans.update(excepted[1])
+                    if excepted_lines is not None:
+                        excepted_lines.append(excepted_line(EXCEPTED_PATH, excepted[0]))
                 for _start, _end, what in found:
+                    if excepted is not None and excepted[0] and what.startswith("PEM private key block"):
+                        continue
                     hits.add(place, what, name)
                     if hits.truncated:
                         break
@@ -521,16 +620,16 @@ def _scan_rootfs_members(path, needles, hits, needle_forms, data):
                 hits.truncated = True
 
 
-def scan_rootfs(path, needles, hits, needle_forms=(), data=None):
+def scan_rootfs(path, needles, hits, needle_forms=(), data=None, spans=None, excepted_lines=None):
     # The caller maps the tar once; the member scan searches that mapping, never a slice of
     # it. A direct call (no mapping given) maps the tar itself. Signed members are
     # additionally scanned decompressed, bounded by uki.MAX_UNPACKED; only a signed member's
     # bytes pass through the archive.
     if data is not None:
-        _scan_rootfs_members(path, needles, hits, needle_forms, data)
+        _scan_rootfs_members(path, needles, hits, needle_forms, data, spans, excepted_lines)
         return
     with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
-        _scan_rootfs_members(path, needles, hits, needle_forms, mapping)
+        _scan_rootfs_members(path, needles, hits, needle_forms, mapping, spans, excepted_lines)
 
 
 # The image keeps dpkg's database under /usr (build-rootfs.sh moves it there); older trees
@@ -788,6 +887,11 @@ def check_candidate(directory, needles):
     # may carry bytes), and the exit is non-zero.
     hits = Hits()
     needle_forms = needle_text_forms(needles)
+    # A raw scan can run before the member scan (directory order), so the excepted
+    # block spans are computed first, reading that member once at the start.
+    rootfs_candidate = directory / "rootfs.tar"
+    spans = excepted_block_spans(rootfs_candidate if rootfs_candidate.is_file() else None)
+    excepted_lines = []
     rootfs = None
     error = None
     for path in directory.iterdir():
@@ -805,36 +909,51 @@ def check_candidate(directory, needles):
                 if path.name == "rootfs.tar":
                     rootfs = path
                     try:
-                        scan_rootfs(path, needles, hits, needle_forms, data)
+                        scan_rootfs(path, needles, hits, needle_forms, data, spans, excepted_lines)
                     except BaseException as exc:
                         if error is None:
                             error = type(exc).__name__
                     if not hits.truncated:
                         found, capped = find_hits(data, needles)
+                        excepted_here = 0
                         for _start, _end, what in found:
+                            if _pem_hit_excepted(data, _start, _end, what, spans):
+                                excepted_here += 1
+                                continue
                             hits.add("rootfs.tar (whole file)", what)
                             if hits.truncated:
                                 break
                         if capped:
                             hits.truncated = True
+                        if excepted_here:
+                            excepted_lines.append(excepted_line("rootfs.tar (whole file)", excepted_here))
                 else:
                     if path.name == "initrd.img":
                         try:
-                            scan_initrd(path, needles, hits)
+                            scan_initrd(path, needles, hits, spans, excepted_lines)
                         except BaseException as exc:
                             if error is None:
                                 error = type(exc).__name__
                     if not hits.truncated:
+                        place = escape_name(path.name, needle_forms)
                         found, capped = find_hits(data, needles)
+                        excepted_here = 0
                         for _start, _end, what in found:
-                            hits.add(escape_name(path.name, needle_forms), what)
+                            if _pem_hit_excepted(data, _start, _end, what, spans):
+                                excepted_here += 1
+                                continue
+                            hits.add(place, what)
                             if hits.truncated:
                                 break
                         if capped:
                             hits.truncated = True
+                        if excepted_here:
+                            excepted_lines.append(excepted_line(place, excepted_here))
         except BaseException as exc:
             if error is None:
                 error = type(exc).__name__
+    if excepted_lines:
+        print("\n".join(excepted_lines))
     if not hits.entries and error is None:
         return
     if hits.entries:

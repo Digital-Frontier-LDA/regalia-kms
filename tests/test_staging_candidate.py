@@ -1,6 +1,7 @@
 """Dispatch, signing, installation inputs and key checks for the TEST candidate."""
 import base64
 import bz2
+import contextlib
 import gzip
 import hashlib
 import io
@@ -1362,3 +1363,133 @@ class CandidateScan(unittest.TestCase):
         message = str(caught.exception)
         self.assertNotIn("rootfs.tar member", message)
         self.assertIn("rootfs.tar (whole file): seed (raw)", message)
+
+
+class ExceptedSelfTestBlocks(unittest.TestCase):
+    # The one narrow exception, with a fake path and digest patched over the
+    # constants: no real library is needed.
+
+    FAKE_PATH = "usr/lib/fake/libexcepted.so.1"
+
+    @classmethod
+    def setUpClass(cls):
+        private = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(private.cleanup)
+        cls.seed = bytes(range(32))
+        cls.private = Path(private.name)
+        (cls.private / "seed").write_bytes(cls.seed)
+        for role in ("initrd", "system", "secure-boot"):
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            (cls.private / f"TEST-{role}.key").write_bytes(key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        cls.needles = private_needles(cls.private)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        # A line-break PEM block shaped like a real RSA key start.
+        self.block = (b"-----BEGIN RSA PRIVATE KEY-----\r\n"
+                      + base64.b64encode(b"\x30\x82\x04\xa4\x02\x01\x00" + bytes(range(41))) + b"\r\n"
+                      + b"-----END RSA PRIVATE KEY-----\r\n")
+
+    def tar_with_members(self, members):
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name, contents in members:
+                member = tarfile.TarInfo(name)
+                member.size = len(contents)
+                archive.addfile(member, io.BytesIO(contents))
+        return path
+
+    def patched(self, content, path=None, digest=None):
+        # The fake path, and the content's own digest unless a digest is given:
+        # the digest constant is what the scanner compares against.
+        return mock.patch.multiple(checker, EXCEPTED_PATH=path or self.FAKE_PATH,
+                                   EXCEPTED_SHA256=digest or hashlib.sha256(content).hexdigest())
+
+    def test_excepted_member_passes_and_is_reported(self):
+        # A member at the excepted path with the pinned digest, holding two PEM
+        # blocks, passes, and one excepted line per excepted file is printed.
+        content = self.block + self.block
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                check_candidate(self.directory, self.needles)
+        line = ("excepted: %s sha256 %s: 2 self-test PEM blocks (published library test keys)"
+                % (self.FAKE_PATH, hashlib.sha256(content).hexdigest()))
+        self.assertIn(line, out.getvalue())
+
+    def test_same_path_different_digest_is_refused(self):
+        content = self.block + self.block
+        with self.patched(content, digest="f" * 64):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        self.assertIn("rootfs.tar member %s (raw): PEM private key block (RSA PRIVATE KEY)" % self.FAKE_PATH,
+                      str(caught.exception))
+
+    def test_same_digest_other_path_is_refused(self):
+        content = self.block + self.block
+        with self.patched(content):
+            self.tar_with_members([("usr/lib/fake/libother.so.1", content)])
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        self.assertIn("rootfs.tar member usr/lib/fake/libother.so.1 (raw): PEM private key block (RSA PRIVATE KEY)",
+                      str(caught.exception))
+
+    def test_more_blocks_than_the_max_is_refused(self):
+        # More than EXCEPTED_MAX_BLOCKS PEM blocks in the excepted member: not
+        # excepted, refused.
+        content = self.block * 13
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        self.assertIn("rootfs.tar member %s (raw): PEM private key block (RSA PRIVATE KEY)" % self.FAKE_PATH,
+                      str(caught.exception))
+
+    def test_same_block_bytes_in_another_member_is_refused(self):
+        # The excepted member is excepted, but the same block bytes in another
+        # member are not: refused.
+        content = self.block + self.block
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content),
+                                   ("usr/lib/fake/libcopy.so.1", self.block)])
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        self.assertIn("rootfs.tar member usr/lib/fake/libcopy.so.1 (raw): PEM private key block (RSA PRIVATE KEY)",
+                      str(caught.exception))
+
+    def test_raw_copy_of_an_excepted_block(self):
+        content = self.block + self.block
+        digest = hashlib.sha256(content).hexdigest()
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            # A raw file holding the exact bytes of one excepted block: its PEM
+            # hit is excepted, and the run passes with the excepted line printed.
+            (self.directory / "copy.bin").write_bytes(self.block)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                check_candidate(self.directory, self.needles)
+            self.assertIn("excepted: copy.bin sha256 %s: 1 self-test PEM blocks (published library test keys)"
+                          % digest, out.getvalue())
+        # One changed byte in the block: not an excepted span, refused as today.
+        changed = self.block.replace(b"MII", b"XII", 1)
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            (self.directory / "copy.bin").write_bytes(changed)
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        self.assertIn("copy.bin: PEM private key block (RSA PRIVATE KEY)", str(caught.exception))
+
+    def test_needle_in_the_excepted_member_is_refused(self):
+        # Our key material inside the excepted member is never excepted, even
+        # though its PEM blocks are: refused, naming the needle.
+        content = self.block + self.block + self.seed
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        self.assertIn("rootfs.tar member %s (raw): seed (raw)" % self.FAKE_PATH, str(caught.exception))
