@@ -21,12 +21,14 @@ from tools.staging_manifest import ROLES
 # The daemon itself contains the words PRIVATE KEY. Require a PEM header and
 # the start of encoded data. Also catch JSON-escaped line endings and PGP armor, and a
 # header with nothing after it but base64 (a compiled program may store a key as
-# concatenated C strings, so the line break after the header may be missing).
+# concatenated C strings, so the line break after the header may be missing). The first
+# base64 run may also end at a NUL byte, a double quote, or the closing header, when the
+# whole key is stored on one line.
 EOL = rb"(?:\r?\n|(?:\\r)?\\n)"
 PRIVATE_PEM = re.compile(
     rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*(?:" + EOL + rb")?"
     + rb"(?:[A-Za-z-]+:[^\r\n\\]*" + EOL + rb")*(?:" + EOL + rb")?"
-    + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$)"
+    + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$|\x00\"|-----END )"
 )
 
 # A refusal lists the hits it collected, but collection stops at this many:
@@ -71,12 +73,23 @@ def pem_label(data, pos):
     match = PEM_LABEL_WORDS.match(rest)
     if match is None:
         return "other PRIVATE KEY label"
-    # The word class admits '-', so the last word has swallowed the header's closing dashes,
-    # and when base64 follows the header without a line break it is glued to them
-    # ("KEY-----MHcCAQEEIA"); split at the dashes (and drop a trailing partial run, when
-    # the 64-byte window cuts the header short) so the label stops at the header and
-    # never carries base64.
-    words = match.group(0).decode("ascii").rsplit("-----", 1)[0].rstrip("-").split(" ")
+    # The word class admits '-', so the word holding the header's closing dashes has
+    # swallowed them, and base64 following the header without a line break is glued to
+    # them ("KEY-----MHcCAQEEIA"), with the "-----END " header possibly in the window too.
+    # The closing dashes always sit in the word ending the header -- the one that ends in
+    # "KEY" or "BLOCK" before the dashes; a dash run anywhere else is inside a prefix word.
+    # Stop at that word so the label stops at the header and never carries base64.
+    raw_words = match.group(0).decode("ascii").split(" ")
+    words = []
+    for index, word in enumerate(raw_words):
+        head, dashes, _tail = word.partition("-----")
+        if not dashes:
+            words.append(word.rstrip("-") if index == len(raw_words) - 1 else word)
+            continue
+        if head in ("KEY", "BLOCK"):
+            words.append(head)
+            break
+        words.append(word)
     if "PRIVATE" not in words:
         return "other PRIVATE KEY label"
     i = words.index("PRIVATE")

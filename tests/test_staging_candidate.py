@@ -333,6 +333,17 @@ class CandidateScan(unittest.TestCase):
                     check_candidate(self.directory, self.needles)
                 self.assertIn("usr.erofs: PEM private key block (%s)" % expected, str(caught.exception))
 
+    def test_one_line_pem_block_ending_at_nul_quote_or_end_header_fails(self):
+        # A compiled program may store the whole key on one line: the first base64 run is
+        # then followed directly by a NUL byte, by the closing header, or by a double
+        # quote. Each block is refused and named with the fixed label.
+        for tail in (b"\x00", b"-----END EC PRIVATE KEY-----", b'"'):
+            with self.subTest(tail=tail):
+                self.archive.write_bytes(b"-----BEGIN EC PRIVATE KEY-----MIIBVAIA" + tail)
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (EC PRIVATE KEY)", str(caught.exception))
+
     def test_pem_label_of_a_header_without_a_line_break(self):
         # Base64 glued to the closing dashes: the label is still the fixed header name and
         # never carries base64.
