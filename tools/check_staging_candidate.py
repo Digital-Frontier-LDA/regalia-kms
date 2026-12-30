@@ -27,19 +27,200 @@ PRIVATE_PEM = re.compile(
     + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$)"
 )
 
+# A refusal lists the hits it collected, but collection stops at this many:
+# beyond it the rest is only reported as "more hits not listed".
+HIT_LIMIT = 200
 
-def scan(data, needles):
-    if PRIVATE_PEM.search(data) or any(data.find(value) >= 0 for value in needles):
-        raise ValueError("private key material detected in TEST artifact")
+# The most of a dpkg .list/.md5sums file read for the package note; larger data
+# is refused, not read.
+Dpkg_MAX = 8 * 1024 * 1024
+
+# At most this many package stems are kept per hit path, from .list and .md5sums
+# together; the rest are only counted.
+Dpkg_KEEP = 8
+
+# A single budget for everything the package naming lookup stores (kept stems,
+# checksum records, duplicate counts, hit member digests): once it is used up,
+# nothing more is stored, only a not-kept counter.
+Dpkg_BUDGET = 1000
+
+# The only PEM labels a message may carry, chosen by the code: the matched bytes
+# are never copied into a message.
+PEM_LABELS = ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY",
+              "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK")
+
+# Naming only: at most 64 bytes from a detection match, at most 4 words of [A-Z0-9-]{1,20}
+# after "-----BEGIN ". The detection regex itself is untouched; this only names a match.
+PEM_LABEL_WORDS = re.compile(rb"[A-Z0-9-]{1,20}(?: [A-Z0-9-]{1,20}){0,3}")
+PEM_LABEL_SPAN = 64
 
 
-def scan_initrd(path, needles):
+def pem_label(data, pos):
+    # A bounded name only: from at most 64 bytes at the detection match, take at most 4 words
+    # of [A-Z0-9-]{1,20} after "-----BEGIN ". The fixed label is the words up to "PRIVATE
+    # KEY", plus " BLOCK" when it follows; anything else is the fixed fallback, so a label
+    # can never carry a secret and a run of words can never be copied unbounded.
+    window = data[pos:pos + PEM_LABEL_SPAN]
+    rest = window[len(b"-----BEGIN "):]
+    match = PEM_LABEL_WORDS.match(rest)
+    if match is None:
+        return "other PRIVATE KEY label"
+    # The word class admits '-', so the last word has swallowed the header's closing dashes;
+    # drop them before comparing ("RSA PRIVATE KEY-----" -> "RSA PRIVATE KEY").
+    words = match.group(0).decode("ascii").rstrip("-").split(" ")
+    if "PRIVATE" not in words:
+        return "other PRIVATE KEY label"
+    i = words.index("PRIVATE")
+    if i + 1 >= len(words) or words[i + 1] != "KEY":
+        return "other PRIVATE KEY label"
+    label = " ".join(words[:i + 2])
+    if i + 2 < len(words) and words[i + 2] == "BLOCK":
+        label += " BLOCK"
+    return label if label in PEM_LABELS else "other PRIVATE KEY label"
+
+
+# A name must never carry a secret: after escaping, an exact needle form is withheld wherever
+# it sits, and so is a run of 16+ hex characters, or 20+ base64 characters ([A-Za-z0-9+=],
+# no '/') within a single path component -- '/' is a separator, never part of a run, so an
+# ordinary path is shown in full.
+HEX_RUN = re.compile(r"[0-9a-fA-F]{16,}")
+B64_RUN = re.compile(r"[A-Za-z0-9+=]{20,}")
+
+
+def needle_text_forms(needles):
+    """Every needle spelling that is printable ASCII (raw, hex, HEX, base64), for withholding
+    from names: a name must never carry a secret, in any of its forms."""
+    forms = set()
+    for value in needles:
+        hex_text = value.hex()
+        forms.add(hex_text)
+        forms.add(hex_text.upper())
+        forms.add(base64.b64encode(value).decode("ascii"))
+        forms.add(base64.b64encode(value).rstrip(b"=").decode("ascii"))
+        if value.isascii():
+            forms.add(value.decode("ascii"))
+    return forms
+
+
+def escape_name(name, needle_forms=()):
+    # Withhold secrets against the ORIGINAL name first, before anything is escaped: any exact
+    # printable needle form, longest first. Escaping first would break the match.
+    for form in sorted(needle_forms, key=len, reverse=True):
+        if form in name:
+            name = name.replace(form, "<withheld>")
+    # A name carrying ANY byte outside printable ASCII is not printed in escaped form: the
+    # escapes could spell something. The whole name is withheld.
+    if any(ord(ch) < 32 or ord(ch) > 126 for ch in name):
+        return "<name withheld: non-printable bytes>"
+    # Then escape ':' so a name can never carry a newline or start with "::".
+    text = name.replace(":", "\\x3a")
+    # Then the run rules per path component: '/' is a separator, never part of a run, so an
+    # ordinary path is shown in full.
+    text = "/".join(
+        B64_RUN.sub("<long run withheld>", HEX_RUN.sub("<long run withheld>", part))
+        for part in text.split("/"))
+    return text if len(text) <= 200 else text[:200] + "..."
+
+
+def forms(raw, label):
+    """The four spellings one material can wear in an artifact, each named by its material and
+    form: a message may say which form matched, never the matched bytes."""
+    hex_bytes = raw.hex().encode("ascii")
+    return ((raw, f"{label} (raw)"), (hex_bytes, f"{label} (hex)"),
+            (hex_bytes.upper(), f"{label} (HEX)"), (base64.b64encode(raw).rstrip(b"="), f"{label} (base64)"))
+
+
+def private_needles(private):
+    seed = (private / "seed").read_bytes()
+    if len(seed) != 32:
+        raise ValueError("invalid TEST seed length")
+    material = [("seed", seed)]
+    for role in ROLES:
+        pem = (private / f"TEST-{role}.key").read_bytes()
+        key = serialization.load_pem_private_key(pem, password=None)
+        if not isinstance(key, rsa.RSAPrivateKey) or key.key_size != uki.KEY_BITS:
+            raise ValueError("unexpected TEST signing key")
+        # A partial export may omit the PEM wrapper and the public modulus.
+        numbers = key.private_numbers()
+        material += [
+            (f"TEST-{role} key PEM", pem),
+            (f"TEST-{role} key DER PKCS8",
+             key.private_bytes(serialization.Encoding.DER,
+                               serialization.PrivateFormat.PKCS8,
+                               serialization.NoEncryption())),
+            (f"TEST-{role} key DER traditional",
+             key.private_bytes(serialization.Encoding.DER,
+                               serialization.PrivateFormat.TraditionalOpenSSL,
+                               serialization.NoEncryption())),
+        ] + [(f"TEST-{role} key private number {name}",
+              number.to_bytes((number.bit_length() + 7) // 8, "big"))
+             for name, number in (("d", numbers.d), ("p", numbers.p), ("q", numbers.q))]
+    # value -> the material and form it names. The value set is exactly the old one: every
+    # material and its sha256, each raw, hex, HEX and base64.
+    needles = {}
+    for label, raw in material:
+        for value, what in forms(raw, label) + forms(hashlib.sha256(raw).digest(), f"sha256 of {label}"):
+            needles.setdefault(value, what)
+    return needles
+
+
+def find_hits(data, needles, start=0, end=None):
+    """Every hit in `data` within [start, end), as (start, end, what), bounded: at most
+    HIT_LIMIT positions per search (the PEM regex, and each needle) per scan. The searches
+    use find/search bounds on the buffer itself, never a copy of it. Returns (hits, capped):
+    capped is true when a search stopped at its cap with more positions still matching, so the
+    run must say more were not listed. The offsets locate a hit; they are never printed: a
+    message may name WHERE and WHAT, never the matched bytes or where in the secret they sat."""
+    if end is None:
+        end = len(data)
+    hits = []
+    capped = False
+    pos = start
+    while pos < end:
+        match = PRIVATE_PEM.search(data, pos, end)
+        if match is None:
+            break
+        if len(hits) >= HIT_LIMIT:
+            capped = True
+            break
+        hits.append((match.start(), match.end(), "PEM private key block (%s)" % pem_label(data, match.start())))
+        pos = match.end()
+    for value, label in needles.items():
+        next_start = data.find(value, start, end)
+        found = 0
+        while next_start >= 0 and found < HIT_LIMIT:
+            hits.append((next_start, next_start + len(value), label))
+            next_start = data.find(value, next_start + 1, end)
+            found += 1
+        if found == HIT_LIMIT and next_start >= 0:
+            capped = True
+    return hits, capped
+
+
+class Hits:
+    """Every hit of one run. Collection stops at HIT_LIMIT; the rest is not listed."""
+
+    def __init__(self):
+        self.entries = []
+        self.truncated = False
+
+    def add(self, place, what, member=None):
+        if self.truncated:
+            return
+        if len(self.entries) >= HIT_LIMIT:
+            self.truncated = True
+            return
+        self.entries.append((place, what, member))
+
+
+def scan_initrd(path, needles, hits):
     # Dracut may put an uncompressed early archive before the compressed cpio.
     # Scan whole streams, including entries shadowed by later ones. Never extract
-    # archive paths or follow links as root.
+    # archive paths or follow links as root. The report carries the stream index only.
     data = uki.read(path)
+    stream = 0
     with tempfile.TemporaryDirectory() as work:
-        while data:
+        while data and not hits.truncated:
             data = data.lstrip(b"\0")
             if not data:
                 break
@@ -47,30 +228,51 @@ def scan_initrd(path, needles):
                 data = data[uki._cpio(data, 0, {}):]
                 continue
             unpacked, data = uki._stream(data, subprocess.run, uki.TOOLS)
+            stream += 1
             with tempfile.TemporaryFile(dir=work) as archive:
                 archive.write(unpacked)
                 archive.flush()
                 del unpacked
                 with mmap.mmap(archive.fileno(), 0, access=mmap.ACCESS_READ) as contents:
-                    scan(contents, needles)
+                    found, capped = find_hits(contents, needles)
+                    for _start, _end, what in found:
+                        hits.add("initrd.img stream %d" % stream, what)
+                        if hits.truncated:
+                            break
+                    if capped:
+                        hits.truncated = True
 
 
-def scan_rootfs_member(member, needles):
+def _rootfs_layout(path):
+    """The data layout of the tar's regular members, from the header stream alone, in order:
+    (name, offset_data, size, sparse, member). A member is sparse when TarInfo.issparse() says
+    so: for a sparse member the stored bytes are not the logical bytes, so it is a sparse
+    member, place not attributed -- the whole-file scan still covers its stored bytes."""
+    with tarfile.open(path, "r:") as archive:
+        for member in archive:
+            if member.isfile() and member.offset_data is not None:
+                yield (member.name, member.offset_data, member.size, member.issparse(), member)
+
+
+def scan_rootfs_member(member):
+    # A raw member's stored bytes are scanned in place within the tar's mapping, so this only
+    # decompresses members with a recognised signature. Returns (kind, contents), or None for
+    # a raw member.
     header = member.read(6)
     if header.startswith(b"\x1f\x8b"):
-        decompress = gzip.open
+        decompress, kind = gzip.open, "gzip"
     elif header.startswith(b"\xfd7zXZ\x00"):
-        decompress = lzma.open
+        decompress, kind = lzma.open, "xz"
     elif header.startswith(b"BZh"):
-        decompress = bz2.open
+        decompress, kind = bz2.open, "bzip2"
     elif header.startswith(b"\x28\xb5\x2f\xfd"):
         try:
             from compression import zstd
         except ImportError:
             raise ValueError("cannot scan zstd rootfs member without a standard-library decoder") from None
-        decompress = zstd.open
+        decompress, kind = zstd.open, "zstd"
     else:
-        return  # The raw tar was already scanned.
+        return None
 
     member.seek(0)
     contents = bytearray()
@@ -79,53 +281,338 @@ def scan_rootfs_member(member, needles):
             if len(contents) + len(chunk) > uki.MAX_UNPACKED:
                 raise ValueError("compressed rootfs member too large to scan")
             contents.extend(chunk)
-    scan(contents, needles)
+    return kind, contents
 
 
-def scan_rootfs(path, needles):
+def _scan_rootfs_members(path, needles, hits, needle_forms, data):
+    # The raw member scan never copies: each search runs with bounds on the one mapping,
+    # [offset_data, offset_data + size). A sparse member gets no raw member place: the
+    # whole-file scan still covers its stored bytes.
+    with tarfile.open(path, "r:") as archive:
+        for name, offset_data, member_size, sparse, member in _rootfs_layout(path):
+            if hits.truncated:
+                break
+            if not sparse and member_size:
+                place = "rootfs.tar member %s (raw)" % escape_name(name, needle_forms)
+                found, capped = find_hits(data, needles, offset_data, offset_data + member_size)
+                for _start, _end, what in found:
+                    hits.add(place, what, name)
+                    if hits.truncated:
+                        break
+                if capped:
+                    hits.truncated = True
+            if hits.truncated:
+                break
+            with archive.extractfile(member) as contents:
+                unpacked = scan_rootfs_member(contents)
+            if unpacked is None:
+                continue
+            kind, unpacked_data = unpacked
+            place = "rootfs.tar member %s (%s)" % (escape_name(name, needle_forms), kind)
+            found, capped = find_hits(unpacked_data, needles)
+            for _start, _end, what in found:
+                hits.add(place, what, name)
+                if hits.truncated:
+                    break
+            if capped:
+                hits.truncated = True
+
+
+def scan_rootfs(path, needles, hits, needle_forms=(), data=None):
+    # The caller maps the tar once; the member scan searches that mapping, never a slice of
+    # it. A direct call (no mapping given) maps the tar itself. Signed members are
+    # additionally scanned decompressed, bounded by uki.MAX_UNPACKED; only a signed member's
+    # bytes pass through the archive.
+    if data is not None:
+        _scan_rootfs_members(path, needles, hits, needle_forms, data)
+        return
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
+        _scan_rootfs_members(path, needles, hits, needle_forms, mapping)
+
+
+# The image keeps dpkg's database under /usr (build-rootfs.sh moves it there); older trees
+# still carry it under /var. Only the tar's own data is read, never the network.
+DpkgINFO_DIRS = (
+    ("sysimage", "usr/lib/sysimage/dpkg/info"),
+    ("var", "var/lib/dpkg/info"),
+)
+
+
+def _norm_path(path):
+    # The one form every path is compared in: a bare relative path, with neither the
+    # "/" of a .list line, nor the "./" of a tar member, nor the bare form of a md5sums line.
+    for prefix in ("./", "/"):
+        if path.startswith(prefix):
+            path = path[len(prefix):]
+    return path
+
+
+def _dpkg_info_member(name):
+    """(location, stem, kind) for a dpkg .list/.md5sums member of either database directory,
+    with or without a leading ./ on the member name; None otherwise."""
+    for location, directory in DpkgINFO_DIRS:
+        for prefix in ("./" + directory + "/", directory + "/"):
+            if name.startswith(prefix) and name.endswith((".list", ".md5sums")):
+                stem = name[len(prefix):]
+                if name.endswith(".list"):
+                    return location, stem[:-len(".list")], "list"
+                return location, stem[:-len(".md5sums")], "md5sums"
+    return None
+
+
+def _dpkg_pass(path, wanted):
+    """One pass over the archive, answering only about the hit paths (at most HIT_LIMIT of
+    them): the hit members' md5 digests (streamed, never copied), the dpkg package stems
+    for those paths only (at most Dpkg_KEEP kept per path, from .list and .md5sums together,
+    the rest only counted), checksum records for kept stems, a per-location count of dpkg
+    files that were too large or unreadable, and how often each hit path occurs. Nothing
+    else is indexed: a .list is read to find the hit paths inside it, not to map the whole
+    system; unusable dpkg data leaves only its counter. Every stored entry draws on one
+    global budget (Dpkg_BUDGET); once it is used up, nothing more is stored, only the
+    not-kept counter.
+    """
+    seen = {"sysimage": {}, "var": {}}        # {location: {hit path: [(stem, is_list), ordered, <= Dpkg_KEEP]}}
+    extra = {"sysimage": {}, "var": {}}       # {location: {hit path: omitted distinct stems}}
+    records = {"sysimage": {}, "var": {}}    # {location: {stem: {hit path: md5}}}
+    unknown_count = {"sysimage": 0, "var": 0}        # unusable files, per location
+    md5_digests, path_count = {}, {}
+    stored, unkept = 0, 0
+
+    def keep():
+        # The one global budget for the whole lookup: True when the entry may be stored.
+        nonlocal stored, unkept
+        if stored >= Dpkg_BUDGET:
+            unkept += 1
+            return False
+        stored += 1
+        return True
+
+    def add_stem(location, n, stem, is_list):
+        # One shared per-path stem list (at most Dpkg_KEEP, from both kinds) and one
+        # overflow counter: a stem seen in both a .list and a .md5sums counts once.
+        entries = seen[location].setdefault(n, [])
+        for i, (s, was_list) in enumerate(entries):
+            if s == stem:
+                if is_list and not was_list:
+                    entries[i] = (stem, True)
+                return
+        if len(entries) >= Dpkg_KEEP:
+            extra[location][n] = extra[location].get(n, 0) + 1
+        elif keep():
+            entries.append((stem, is_list))
+
     with tarfile.open(path, "r:") as archive:
         for member in archive:
-            if member.isfile():
-                with archive.extractfile(member) as contents:
-                    scan_rootfs_member(contents, needles)
+            norm = _norm_path(member.name)
+            if norm in wanted:
+                if norm in path_count:
+                    path_count[norm] += 1
+                elif keep():
+                    path_count[norm] = 1
+            if not member.isfile():
+                continue
+            if norm in wanted and norm not in md5_digests and keep():
+                md5 = hashlib.md5(usedforsecurity=False)
+                with archive.extractfile(member) as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        md5.update(chunk)
+                md5_digests[norm] = md5.hexdigest()
+            info = _dpkg_info_member(member.name)
+            if info is None:
+                continue
+            location, stem, kind = info
+            try:
+                with archive.extractfile(member) as stream:
+                    blob = stream.read(Dpkg_MAX + 1)
+            except Exception:
+                unknown_count[location] += 1
+                continue
+            if len(blob) > Dpkg_MAX:
+                unknown_count[location] += 1
+                continue
+            text = blob.decode("utf-8", "replace")
+            if kind == "list":
+                for line in text.splitlines():
+                    if line.strip():
+                        n = _norm_path(line)
+                        if n in wanted:
+                            add_stem(location, n, stem, True)
+            else:
+                for line in text.splitlines():
+                    # "md5  path", or "md5 *path" for a conffile.
+                    if len(line) > 34 and re.fullmatch(r"[0-9a-f]{32}", line[:32]) \
+                            and line[32] == " " and line[33] in (" ", "*"):
+                        n = _norm_path(line[34:])
+                        if n in wanted:
+                            add_stem(location, n, stem, False)
+                            # A checksum record is kept only for a kept stem, lazily on
+                            # the first wanted row: a package with no hit path leaves no
+                            # record at all.
+                            if not any(s == stem for s, _ in seen[location][n]):
+                                continue
+                            package = records[location].get(stem)
+                            if package is not None and n in package:
+                                continue
+                            if package is None and not keep():
+                                continue
+                            if package is None:
+                                package = records[location].setdefault(stem, {})
+                            package[n] = line[:32]
+    return {"seen": seen, "extra": extra, "records": records,
+            "unknown_count": unknown_count,
+            "md5_digests": md5_digests, "path_count": path_count,
+            "unkept": unkept}
 
 
-def private_needles(private):
-    seed = (private / "seed").read_bytes()
-    if len(seed) != 32:
-        raise ValueError("invalid TEST seed length")
-    material = {seed}
-    for role in ROLES:
-        pem = (private / f"TEST-{role}.key").read_bytes()
-        key = serialization.load_pem_private_key(pem, password=None)
-        if not isinstance(key, rsa.RSAPrivateKey) or key.key_size != uki.KEY_BITS:
-            raise ValueError("unexpected TEST signing key")
-        material.add(pem)
-        for encoding in (serialization.PrivateFormat.PKCS8, serialization.PrivateFormat.TraditionalOpenSSL):
-            material.add(key.private_bytes(serialization.Encoding.DER, encoding, serialization.NoEncryption()))
-        # A partial export may omit the PEM wrapper and the public modulus.
-        numbers = key.private_numbers()
-        for number in (numbers.d, numbers.p, numbers.q):
-            material.add(number.to_bytes((number.bit_length() + 7) // 8, "big"))
+def rootfs_package_notes(path, member_names, needle_forms=()):
+    """For every hit member, from the tar's own dpkg data: which package owns it, and whether
+    the member's stored bytes match that package's recorded md5sums. This separates a real
+    leak from an unrelated key example a package ships inside one of its files. The md5 only
+    compares the bytes against Debian's own record; it is never a security decision.
+    One pass over the archive answers only about the hit paths; dpkg files that are too
+    large to read, or unreadable, leave a per-location count, and a hit with no usable owner
+    under a nonzero count is "ownership unknown", never "no owning package". A hit path may
+    be listed by several packages: at most Dpkg_KEEP are kept, the rest are reported as
+    "and N more packages list this path", and everything the lookup stores draws on one
+    global budget; once it is used up the report says "package details incomplete: N more
+    records not kept". The note is one of:
+    "package <name>, matches its md5sums", "package <name>, differs from its md5sums",
+    "package <name>, no md5sums record", "no owning package",
+    "ownership unknown (N dpkg files unreadable or too large)",
+    "duplicate member, md5 verdict not given".
+    Returns (notes, unkept): the per-member notes and the budget's not-kept count.
+    """
+    wanted = {_norm_path(name) for name in member_names}
+    data = _dpkg_pass(path, wanted)
+    seen, extra = data["seen"], data["extra"]
+    records, unknown_count = data["records"], data["unknown_count"]
+    md5_digests, path_count = data["md5_digests"], data["path_count"]
+    unkept = data["unkept"]
+    # The database lives in one of the two directories; the image's /usr copy wins.
+    location = "sysimage" if (seen["sysimage"] or records["sysimage"]
+                              or unknown_count["sysimage"]) else "var"
+    notes = {}
+    for name in member_names:
+        norm = _norm_path(name)
+        if path_count.get(norm, 0) > 1:
+            notes[name] = "duplicate member, md5 verdict not given"
+            continue
+        entries = seen[location].get(norm)
+        owner_stems = [s for s, is_list in entries if is_list] if entries else []
+        if not owner_stems:
+            if unknown_count[location]:
+                # Dpkg data in this location could not be used; ownership cannot be decided.
+                notes[name] = ("ownership unknown (%d dpkg files unreadable or too large)"
+                               % unknown_count[location])
+            else:
+                notes[name] = "no owning package"
+            continue
+        owner = owner_stems[0]
+        recorded = records[location].get(owner, {}).get(norm)
+        if recorded is None or norm not in md5_digests:
+            note = "package %s, no md5sums record" % escape_name(owner, needle_forms)
+        else:
+            verdict = ("matches its md5sums" if md5_digests[norm] == recorded
+                       else "differs from its md5sums")
+            note = "package %s, %s" % (escape_name(owner, needle_forms), verdict)
+        # Every kept package for this path is named, up to Dpkg_KEEP of them.
+        others = [s for s, _ in entries if s != owner]
+        if others:
+            note += "; also listed by " + ", ".join(escape_name(s, needle_forms) for s in others)
+        more = extra[location].get(norm, 0)
+        if more:
+            note += "; and %d more packages list this path" % more
+        notes[name] = note
+    return notes, unkept
 
-    needles = set()
-    for raw in material | {hashlib.sha256(value).digest() for value in material}:
-        hex_bytes = raw.hex().encode("ascii")
-        needles.update((raw, hex_bytes, hex_bytes.upper(), base64.b64encode(raw).rstrip(b"=")))
-    return needles
+
+def render_hits(hits, notes):
+    lines = ["private key material detected in TEST artifact:"]
+    for place, what, member in hits.entries:
+        line = "  %s: %s" % (place, what)
+        note = notes.get(member) if member is not None else None
+        if note:
+            line += "; " + note
+        lines.append(line)
+    if hits.truncated:
+        lines.append("  more hits not listed")
+    return "\n".join(lines)
 
 
 def check_candidate(directory, needles):
     # Search binary files across page boundaries without copying the whole tar into memory.
+    # A refusal names every hit it collected (HIT_LIMIT of them) and refuses once, at the
+    # end, exactly as before. Any error -- an open, a mmap, a search, a scan -- fails closed:
+    # the hits found so far are printed, then the error's type name (never its message, which
+    # may carry bytes), and the exit is non-zero.
+    hits = Hits()
+    needle_forms = needle_text_forms(needles)
+    rootfs = None
+    error = None
     for path in directory.iterdir():
-        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
-            raise ValueError("unexpected entry in TEST artifact")
-        with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            scan(data, needles)
-        if path.name == "initrd.img":
-            scan_initrd(path, needles)
-        elif path.name == "rootfs.tar":
-            scan_rootfs(path, needles)
+        if hits.truncated:
+            break
+        try:
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                if error is None:
+                    error = "unexpected entry in TEST artifact"
+                continue
+            with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                # Member and initrd hits are collected and listed before whole-file hits, so
+                # whole-file hits get whatever room is left of the cap and cannot push them
+                # out of it. The tar is this one mapping: scan_rootfs searches it in place.
+                if path.name == "rootfs.tar":
+                    rootfs = path
+                    try:
+                        scan_rootfs(path, needles, hits, needle_forms, data)
+                    except BaseException as exc:
+                        if error is None:
+                            error = type(exc).__name__
+                    if not hits.truncated:
+                        found, capped = find_hits(data, needles)
+                        for _start, _end, what in found:
+                            hits.add("rootfs.tar (whole file)", what)
+                            if hits.truncated:
+                                break
+                        if capped:
+                            hits.truncated = True
+                else:
+                    if path.name == "initrd.img":
+                        try:
+                            scan_initrd(path, needles, hits)
+                        except BaseException as exc:
+                            if error is None:
+                                error = type(exc).__name__
+                    if not hits.truncated:
+                        found, capped = find_hits(data, needles)
+                        for _start, _end, what in found:
+                            hits.add(escape_name(path.name, needle_forms), what)
+                            if hits.truncated:
+                                break
+                        if capped:
+                            hits.truncated = True
+        except BaseException as exc:
+            if error is None:
+                error = type(exc).__name__
+    if not hits.entries and error is None:
+        return
+    if hits.entries:
+        member_names = {member for _place, _what, member in hits.entries if member is not None}
+        notes = {}
+        unkept = 0
+        if member_names:
+            try:
+                notes, unkept = rootfs_package_notes(rootfs, member_names, needle_forms)
+            except Exception as exc:
+                if error is None:
+                    error = type(exc).__name__
+        message = render_hits(hits, notes)
+        if unkept:
+            message += "\npackage details incomplete: %d more records not kept" % unkept
+        if error is not None:
+            raise ValueError(message + "\nscan error (type only): %s" % error)
+        raise ValueError(message)
+    raise ValueError("scan error (type only): %s" % error)
 
 
 def check_uki(directory, *, signed):
