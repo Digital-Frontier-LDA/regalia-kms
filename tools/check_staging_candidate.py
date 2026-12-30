@@ -1,5 +1,6 @@
 """Check the flat TEST artifact before upload, without printing file contents."""
 import base64
+import binascii
 import bz2
 import gzip
 import hashlib
@@ -18,36 +19,75 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from deploy.baremetal import uki
 from tools.staging_manifest import ROLES
 
-# The daemon itself contains the words PRIVATE KEY. Require a PEM header and the shape of
-# key data. Every PEM private-key body is base64 of DER, so it starts with 'M' (the DER
-# SEQUENCE tag 0x30), and its first line is long, with a digit, '+' or '/' among its first
-# 40 characters. DER_RUN is that shape: 40+ base64 characters starting with M, ending at
-# any non-base64 byte or end of data. After the header, one of three rules:
-# A. the old rule, unchanged: a line break (real or JSON-escaped), optional "Key: value"
-#    lines, an optional blank line, then a base64 run of 2+ characters ending at a line
-#    break or end of data.
-# B. a line break plus DER-shaped data: the same line-break prefix, but the run is DER_RUN,
-#    so a key line that ends at a NUL byte, a double quote, the closing header, or other
-#    punctuation is a hit.
-# C. glued: no line break at all -- a compiled program may store a key as concatenated C
-#    strings -- an optional NUL, then DER_RUN. The whitespace runs in B and C are bounded,
-#    so a huge run of spaces cannot slow the scan; prose over a header (short, digitless,
-#    or not starting with M) is never a hit.
+# The daemon itself contains the words PRIVATE KEY. Require a PEM header and key-shaped
+# data, not just the words. PRIVATE_PEM is the old line-break rule, unchanged: a line
+# break after the header (real or JSON-escaped), optional "Key: value" lines, an optional
+# blank line, then a base64 run of 2+ characters ending at a line break or end of data.
+# A compiled program may instead store a key as concatenated C strings with no line break
+# at all, so NOBREAK_CANDIDATE looks for the header followed (by at most 64 spaces, one
+# line break or NUL, and at most 64 more spaces) by a base64 run of 16+ characters; a
+# candidate is a hit only when key_shaped says the run's decoded bytes start like
+# private-key data (a DER sequence, the OpenSSH key magic, or an OpenPGP secret-key
+# packet). Prose over a header, C identifiers, and base64 of plain data do not decode to
+# any of those shapes and are not hits; the whitespace runs are bounded, so a huge run of
+# spaces cannot slow the scan.
 EOL = rb"(?:\r?\n|(?:\\r)?\\n)"
-DER_RUN = rb"M(?=[A-Za-z0-9+/]{0,39}[0-9+/])[A-Za-z0-9+/]{39,}={0,2}(?![A-Za-z0-9+/=])"
-# The line-break prefix shared by the first two rules: a line break (real or
-# JSON-escaped), optional "Key: value" lines, an optional blank line.
-AFTER_LINE_BREAK = (
-    rb"(?:" + EOL + rb")"
-    + rb"(?:[A-Za-z-]+:[^\r\n\\]*" + EOL + rb")*(?:" + EOL + rb")?"
-)
 PRIVATE_PEM = re.compile(
-    rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*(?:"
-    + AFTER_LINE_BREAK + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$)"
-    + rb"|" + AFTER_LINE_BREAK + rb"[ \t]{0,64}" + DER_RUN
-    + rb"|\x00?[ \t]{0,64}" + DER_RUN
-    + rb")"
+    rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*" + EOL
+    + rb"(?:[A-Za-z-]+:[^\r\n\\]*" + EOL + rb")*(?:" + EOL + rb")?"
+    + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$)"
 )
+# The no-line-break candidate: the header, at most 64 spaces, one line break or NUL,
+# at most 64 more spaces, then a captured base64 run of 16+ characters at a run
+# boundary. A candidate is a hit only when key_shaped says the run's decoded bytes
+# start like private-key data.
+NOBREAK_CANDIDATE = re.compile(
+    rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]{0,64}"
+    + rb"(?:" + EOL + rb"|\x00)?"
+    + rb"[ \t]{0,64}([A-Za-z0-9+/]{16,})(?![A-Za-z0-9+/])"
+)
+# The OpenSSH key body starts with this magic; an OpenPGP secret-key packet starts
+# with one of these tag bytes.
+OPENSSH_KEY_MAGIC = b"openssh-key-v1\x00"
+PGP_SECRET_KEY_FIRST_BYTES = (0x94, 0x95, 0x96, 0x97, 0xC5)
+
+
+def key_shaped(run):
+    # Does the base64 run start like private-key data? Decode the first 4*k characters
+    # (k = min(len(run)//4, 24); the run is at least 16 characters) and look at the
+    # decoded bytes: a DER SEQUENCE with a valid length whose next element is an INTEGER
+    # or a SEQUENCE, the OpenSSH openssh-key-v1 magic, or an OpenPGP secret-key packet
+    # tag byte. A decode error is not key-shaped. This is a shape test on a few decoded
+    # bytes, not a parser: it admits the three common private-key encodings and rejects
+    # prose, identifiers, and base64 of plain data.
+    k = min(len(run) // 4, 24)
+    if 4 * k < 16:
+        return False
+    try:
+        decoded = base64.b64decode(run[:4 * k], validate=True)
+    except binascii.Error:
+        return False
+    if not decoded:
+        return False
+    if decoded[0] == 0x30 and len(decoded) >= 2:
+        # DER: a SEQUENCE with a short-form length, or a long-form one whose extra
+        # length bytes are present; the next element must be an INTEGER or a SEQUENCE.
+        if decoded[1] < 0x80:
+            offset = 2
+        elif decoded[1] in (0x81, 0x82, 0x83):
+            offset = 2 + (decoded[1] - 0x80)
+            if len(decoded) < offset:
+                return False
+        else:
+            return False
+        if len(decoded) > offset and decoded[offset] in (0x02, 0x30):
+            return True
+    if len(decoded) >= len(OPENSSH_KEY_MAGIC):
+        if decoded[:len(OPENSSH_KEY_MAGIC)] == OPENSSH_KEY_MAGIC:
+            return True
+    elif len(decoded) >= 12 and decoded[:12] == OPENSSH_KEY_MAGIC[:12]:
+        return True
+    return decoded[0] in PGP_SECRET_KEY_FIRST_BYTES
 
 # A refusal lists the hits it collected, but collection stops at this many:
 # beyond it the rest is only reported as "more hits not listed".
@@ -206,7 +246,8 @@ def private_needles(private):
 
 def find_hits(data, needles, start=0, end=None):
     """Every hit in `data` within [start, end), as (start, end, what), bounded: at most
-    HIT_LIMIT positions per search (the PEM regex, and each needle) per scan. The searches
+    HIT_LIMIT positions per search (the PEM regex, the no-line-break candidate, and each
+    needle) per scan. The searches
     use find/search bounds on the buffer itself, never a copy of it. Returns (hits, capped):
     capped is true when a search stopped at its cap with more positions still matching, so the
     run must say more were not listed. The offsets locate a hit; they are never printed: a
@@ -215,6 +256,7 @@ def find_hits(data, needles, start=0, end=None):
         end = len(data)
     hits = []
     capped = False
+    pem_starts = set()
     pos = start
     while pos < end:
         match = PRIVATE_PEM.search(data, pos, end)
@@ -224,6 +266,26 @@ def find_hits(data, needles, start=0, end=None):
             capped = True
             break
         hits.append((match.start(), match.end(), "PEM private key block (%s)" % pem_label(data, match.start())))
+        pem_starts.add(match.start())
+        pos = match.end()
+    # A no-line-break candidate is a hit only when its run decodes to key-shaped
+    # bytes; one the line-break rule already reported at the same offset is not listed
+    # twice. Bounded like every other search: at most HIT_LIMIT candidate positions.
+    pos = start
+    found = 0
+    while pos < end:
+        match = NOBREAK_CANDIDATE.search(data, pos, end)
+        if match is None:
+            break
+        if found == HIT_LIMIT:
+            capped = True
+            break
+        found += 1
+        if match.start() not in pem_starts and key_shaped(match.group(1)):
+            if len(hits) >= HIT_LIMIT:
+                capped = True
+                break
+            hits.append((match.start(), match.end(), "PEM private key block (%s)" % pem_label(data, match.start())))
         pos = match.end()
     for value, label in needles.items():
         next_start = data.find(value, start, end)
